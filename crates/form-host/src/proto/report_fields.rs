@@ -647,16 +647,19 @@ fn collect_report_child_fields(
     out: &mut String,
 ) -> Result<(), QueryError> {
     let mut added: Vec<(String, bool)> = Vec::new();
+    let is_obj_ds = is_object_dataset_schema(schema)?;
     if parent.is_empty() {
-        let (fields, with_params) = if field_use == 6 {
-            (Vec::new(), has_available_params(schema)?)
+        let with_params = if field_use == 6 {
+            has_available_params(schema)?
+        } else if is_obj_ds {
+            write_object_dataset_root_fields(cfg, schema, field_use, sort, out, &mut added)?;
+            has_available_params(schema)?
         } else {
-            filter_fields_ordered(cfg, schema, sort)?
-        };
-        if field_use != 6 {
+            let (fields, wp) = filter_fields_ordered(cfg, schema, sort)?;
             let resources = resource_paths(schema)?;
             write_root_report_fields(fields, &resources, field_use, out, &mut added)?;
-        }
+            wp
+        };
         if ((0x299u16 >> field_use) & 1) != 0 {
             out.push_str(
                 "<item><dataPathInt>SystemFields</dataPathInt><dataPathRus>СистемныеПоля</dataPathRus>\
@@ -675,21 +678,62 @@ fn collect_report_child_fields(
     } else if is(parent, "SystemFields") || is(parent, "СистемныеПоля") {
         write_system_fields_children(field_use, out);
     } else if is(parent, "DataParameters") || is(parent, "ПараметрыДанных") {
-        write_data_parameters_children(schema, out)?;
+        write_data_parameters_children(cfg, schema, out)?;
     } else if let Some((base_path, folder_kind)) = super::dcs::parse_date_folder_suffix(parent) {
-        let (fields, _) = filter_fields(cfg, schema)?;
-        if let Some(resolved) = super::dcs::resolve_field_path(cfg, None, &fields, base_path)?
-            && let Kind::Date(fr) = resolved.kind
-        {
-            super::dcs::write_date_leaves(
-                out,
-                &resolved.int,
-                &resolved.rus,
-                &resolved.title,
-                fr,
-                folder_kind,
-                field_use,
-            );
+        if is_obj_ds {
+            let fields = collect_object_dataset_fields(cfg, schema, field_use)?;
+            if let Some(f) = fields.iter().find(|f| is(&f.data_path, base_path))
+                && f.has_date
+            {
+                let fr: &'static str = match f.date_fractions.as_str() {
+                    "Date" => "Date",
+                    "Time" => "Time",
+                    _ => "DateTime",
+                };
+                super::dcs::write_date_leaves(
+                    out,
+                    &f.data_path,
+                    &f.data_path,
+                    &f.title,
+                    fr,
+                    folder_kind,
+                    field_use,
+                );
+            }
+        } else {
+            let (fields, _) = filter_fields(cfg, schema)?;
+            if let Some(resolved) = super::dcs::resolve_field_path(cfg, None, &fields, base_path)?
+                && let Kind::Date(fr) = resolved.kind
+            {
+                super::dcs::write_date_leaves(
+                    out,
+                    &resolved.int,
+                    &resolved.rus,
+                    &resolved.title,
+                    fr,
+                    folder_kind,
+                    field_use,
+                );
+            }
+        }
+    } else if is_obj_ds {
+        let fields = collect_object_dataset_fields(cfg, schema, field_use)?;
+        let resources = resource_paths(schema)?;
+        if let Some(f) = fields.iter().find(|f| is(&f.data_path, parent)) {
+            if !f.is_calculated && f.has_date && (field_use < 6 || field_use == 9) {
+                super::dcs::write_date_folders(
+                    out,
+                    &f.data_path,
+                    &f.data_path,
+                    &f.title,
+                    &mut added,
+                );
+            }
+            let is_res =
+                !f.data_path.contains('.') && resources.iter().any(|r| is(r, &f.data_path));
+            if is_res && f.is_numeric_or_untyped && !matches!(field_use, 2 | 7 | 8) {
+                write_resource_percent_children(out, &f.data_path, &f.data_path, &f.title);
+            }
         }
     } else {
         let (fields, _) = filter_fields(cfg, schema)?;
@@ -894,7 +938,11 @@ fn has_available_params(schema: &[u8]) -> Result<bool, QueryError> {
         .any(|c| c.tag_name().name() == "parameter" && param_available_as_field(c)))
 }
 
-fn write_data_parameters_children(schema: &[u8], out: &mut String) -> Result<(), QueryError> {
+fn write_data_parameters_children(
+    cfg: &Configuration,
+    schema: &[u8],
+    out: &mut String,
+) -> Result<(), QueryError> {
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
     let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the schema: {e}")))?;
@@ -903,12 +951,16 @@ fn write_data_parameters_children(schema: &[u8], out: &mut String) -> Result<(),
         .children()
         .filter(|c| c.tag_name().name() == "parameter" && param_available_as_field(*c))
     {
-        write_schema_param_item(p, out);
+        write_schema_param_item(cfg, p, out)?;
     }
     Ok(())
 }
 
-fn write_schema_param_item(p: roxmltree::Node, out: &mut String) {
+fn write_schema_param_item(
+    cfg: &Configuration,
+    p: roxmltree::Node,
+    out: &mut String,
+) -> Result<(), QueryError> {
     let name = kid_text(p, "name");
     let title = kid(p, "title")
         .and_then(title_text)
@@ -921,15 +973,50 @@ fn write_schema_param_item(p: roxmltree::Node, out: &mut String) {
     super::xml::escape(&title, out);
     out.push_str("</title>");
 
-    let has_available_value = kid(p, "availableValue").is_some();
-    let compare_kind = write_param_value_type(kid(p, "valueType"), has_available_value, out);
+    let vt = kid(p, "valueType");
+    let avs: Vec<_> = p
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "availableValue")
+        .collect();
+    let single_null_av = avs.len() == 1
+        && kid(avs[0], "value").is_some_and(|v| {
+            v.attribute(("http://www.w3.org/2001/XMLSchema-instance", "nil")) == Some("true")
+        });
+    let has_available_value = !avs.is_empty();
+    let compare_kind = if single_null_av {
+        let _ = write_param_value_type(vt, false, out);
+        0
+    } else {
+        write_param_value_type(vt, has_available_value, out)
+    };
     out.push_str("<isLeaf>true</isLeaf>");
     if compare_kind != 0 {
         out.push_str(&format!(
             "<availableCompareKind>{compare_kind}</availableCompareKind>"
         ));
     }
+    if let Some(av_inner) = super::report_cd::build_available_values_inner(
+        p,
+        vt,
+        Some(cfg),
+        None,
+        super::report_cd::XmlNsMode::ChildFields,
+    )? {
+        out.push_str("<availableValue>");
+        out.push_str(&av_inner);
+        out.push_str("</availableValue>");
+    }
+    if let Some(ip_node) = kid(p, "inputParameters") {
+        let ip = super::report_cd::parse_input_params(
+            ip_node,
+            Some(cfg),
+            None,
+            super::report_cd::XmlNsMode::ChildFields,
+        )?;
+        ip.write_xml(out);
+    }
     out.push_str("</item>");
+    Ok(())
 }
 
 fn write_param_value_type(
@@ -1396,15 +1483,30 @@ fn filter_fields_ordered(
                 typed
             }
             _ => {
-                if parts.len() != 2 {
+                if parts.len() > 2 {
+                    let base =
+                        register_field(cfg, source.object, source.table.as_deref(), &parts[1])?;
+                    if let Typed::Value(Kind::Ref(ref r), _, _) = base
+                        && let Some(cat_name) = r.strip_prefix("CatalogRef.")
+                        && let Some(cat_obj) = cfg
+                            .objects
+                            .iter()
+                            .find(|o| o.kind == MdKind::Catalog && is(&o.name, cat_name))
+                    {
+                        catalog_path(cfg, cat_obj, &parts[2..])?
+                    } else {
+                        return Err(unobserved(format!("the fields of the field {path}")));
+                    }
+                } else if parts.len() != 2 {
                     return Err(unobserved(format!("the fields of the field {path}")));
+                } else {
+                    if let Some(table) = source.table.as_deref()
+                        && own_title.is_none()
+                    {
+                        own_title = register_title(source.object, table, &parts[1]);
+                    }
+                    register_field(cfg, source.object, source.table.as_deref(), &parts[1])?
                 }
-                if let Some(table) = source.table.as_deref()
-                    && own_title.is_none()
-                {
-                    own_title = register_title(source.object, table, &parts[1]);
-                }
-                register_field(cfg, source.object, source.table.as_deref(), &parts[1])?
             }
         };
         let (kind, own, own_ref) = match typed {
@@ -1464,4 +1566,772 @@ fn filter_fields_ordered(
         fields.sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
     }
     Ok((fields, with_params))
+}
+
+const XSI_NS: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+fn is_object_dataset_schema(schema: &[u8]) -> Result<bool, QueryError> {
+    let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
+    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .map_err(|e| unobserved(format!("the schema: {e}")))?;
+    let sets: Vec<_> = doc
+        .root_element()
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "dataSet")
+        .collect();
+    if sets.is_empty() {
+        return Ok(false);
+    }
+    fn all_object(n: roxmltree::Node) -> bool {
+        match n.attribute((XSI_NS, "type")) {
+            Some("DataSetObject") => true,
+            Some("DataSetUnion") => {
+                let items: Vec<_> = n
+                    .children()
+                    .filter(|c| c.is_element() && c.tag_name().name() == "item")
+                    .collect();
+                !items.is_empty() && items.into_iter().all(all_object)
+            }
+            _ => false,
+        }
+    }
+    Ok(sets.into_iter().all(all_object))
+}
+
+#[derive(Clone, Debug)]
+struct ObjectTypeInfo {
+    xml: Option<String>,
+    has_ref_children: bool,
+    has_date: bool,
+    date_fractions: String,
+    is_numeric_or_untyped: bool,
+    has_unlimited_string: bool,
+    raw_compare_kind: u32,
+}
+
+impl ObjectTypeInfo {
+    fn empty() -> Self {
+        Self {
+            xml: None,
+            has_ref_children: false,
+            has_date: false,
+            date_fractions: String::from("DateTime"),
+            is_numeric_or_untyped: true,
+            has_unlimited_string: false,
+            raw_compare_kind: 1_048_575,
+        }
+    }
+
+    fn number_unbounded() -> Self {
+        Self {
+            xml: Some(String::from(
+                "<valueType><Type xmlns=\"http://v8.1c.ru/8.1/data/core\">xs:decimal</Type>\
+                 <NumberQualifiers xmlns=\"http://v8.1c.ru/8.1/data/core\"><Digits>0</Digits>\
+                 <FractionDigits>0</FractionDigits><AllowedSign>Any</AllowedSign></NumberQualifiers></valueType>",
+            )),
+            has_ref_children: false,
+            has_date: false,
+            date_fractions: String::from("DateTime"),
+            is_numeric_or_untyped: true,
+            has_unlimited_string: false,
+            raw_compare_kind: 51_391,
+        }
+    }
+
+    fn date(fractions: &str) -> Self {
+        Self {
+            xml: Some(format!(
+                "<valueType><Type xmlns=\"http://v8.1c.ru/8.1/data/core\">xs:dateTime</Type>\
+                 <DateQualifiers xmlns=\"http://v8.1c.ru/8.1/data/core\"><DateFractions>{fractions}</DateFractions></DateQualifiers></valueType>"
+            )),
+            has_ref_children: false,
+            has_date: true,
+            date_fractions: fractions.to_string(),
+            is_numeric_or_untyped: false,
+            has_unlimited_string: false,
+            raw_compare_kind: 51_391,
+        }
+    }
+
+    fn string(len: usize) -> Self {
+        Self {
+            xml: Some(format!(
+                "<valueType><Type xmlns=\"http://v8.1c.ru/8.1/data/core\">xs:string</Type>\
+                 <StringQualifiers xmlns=\"http://v8.1c.ru/8.1/data/core\"><Length>{len}</Length>\
+                 <AllowedLength>Variable</AllowedLength></StringQualifiers></valueType>"
+            )),
+            has_ref_children: false,
+            has_date: false,
+            date_fractions: String::from("DateTime"),
+            is_numeric_or_untyped: false,
+            has_unlimited_string: len == 0,
+            raw_compare_kind: if len == 0 { 1_033_280 } else { 1_035_519 },
+        }
+    }
+
+    fn boolean() -> Self {
+        Self {
+            xml: Some(String::from(
+                "<valueType><Type xmlns=\"http://v8.1c.ru/8.1/data/core\">xs:boolean</Type></valueType>",
+            )),
+            has_ref_children: false,
+            has_date: false,
+            date_fractions: String::from("DateTime"),
+            is_numeric_or_untyped: false,
+            has_unlimited_string: false,
+            raw_compare_kind: 49_155,
+        }
+    }
+}
+
+fn is_ref_type_with_attrs(local: &str) -> bool {
+    if local.starts_with("EnumRef.") || local == "EnumRef" {
+        return false;
+    }
+    local.contains("Ref.")
+        || matches!(
+            local,
+            "CatalogRef"
+                | "DocumentRef"
+                | "ChartOfCharacteristicTypesRef"
+                | "ChartOfAccountsRef"
+                | "ChartOfCalculationTypesRef"
+                | "BusinessProcessRef"
+                | "TaskRef"
+                | "ExchangePlanRef"
+                | "AnyRef"
+        )
+}
+
+fn analyze_object_value_type(vt: Option<roxmltree::Node>) -> Result<ObjectTypeInfo, QueryError> {
+    let Some(vt) = vt else {
+        return Ok(ObjectTypeInfo::empty());
+    };
+    let types: Vec<_> = vt
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "Type")
+        .collect();
+    let type_sets: Vec<_> = vt
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "TypeSet")
+        .collect();
+    let type_ids: Vec<_> = vt
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "TypeId")
+        .collect();
+    if types.is_empty() && type_sets.is_empty() && type_ids.is_empty() {
+        return Ok(ObjectTypeInfo::empty());
+    }
+    let mut xml = String::new();
+    super::report_cd::write_value_type(
+        Some(vt),
+        "valueType",
+        super::report_cd::XmlNsMode::ChildFields,
+        &mut xml,
+    )?;
+
+    let mut has_ref_children = false;
+    let mut has_date = false;
+    let mut date_fractions = String::from("DateTime");
+    let mut has_num = false;
+    let mut has_unlimited_string = false;
+    let mut has_uncomparable = false;
+    let mut mask: u32 = 0;
+
+    for t in &types {
+        let raw = t.text().unwrap_or("").trim();
+        let local = raw.split_once(':').map(|(_, l)| l).unwrap_or(raw);
+        if raw == "xs:decimal" || local == "decimal" {
+            has_num = true;
+            mask |= 51_391;
+        } else if raw == "xs:dateTime" || local == "dateTime" {
+            has_date = true;
+            if let Some(dq) = kid(vt, "DateQualifiers") {
+                let fr = kid_text(dq, "DateFractions").trim();
+                if !fr.is_empty() {
+                    date_fractions = fr.to_string();
+                }
+            }
+            mask |= 51_391;
+        } else if raw == "xs:boolean" || local == "boolean" {
+            mask |= 49_155;
+        } else if raw == "xs:string" || local == "string" {
+            let len: usize = kid(vt, "StringQualifiers")
+                .map(|sq| kid_text(sq, "Length").trim().parse().unwrap_or(0))
+                .unwrap_or(0);
+            if len == 0 {
+                has_unlimited_string = true;
+            } else {
+                mask |= 1_035_519;
+            }
+        } else if raw == "xs:base64Binary" || local == "base64Binary" {
+            let len: usize = kid(vt, "BinaryDataQualifiers")
+                .map(|bq| kid_text(bq, "Length").trim().parse().unwrap_or(0))
+                .unwrap_or(0);
+            if len == 0 {
+                has_uncomparable = true;
+            } else {
+                mask |= 51_331;
+            }
+        } else if is_ref_type_with_attrs(local) {
+            has_ref_children = true;
+            mask |= 64_387;
+        } else if local.starts_with("EnumRef.") {
+            mask |= 64_387;
+        } else if matches!(local, "UUID" | "Type") {
+            mask |= 51_331;
+        } else if matches!(
+            local,
+            "ValueStorage" | "StandardPeriod" | "StandardBeginningDate"
+        ) {
+            has_uncomparable = true;
+        }
+    }
+    for ts in &type_sets {
+        let raw = ts.text().unwrap_or("").trim();
+        let local = raw.split_once(':').map(|(_, l)| l).unwrap_or(raw);
+        if is_ref_type_with_attrs(local) {
+            has_ref_children = true;
+            mask |= 64_387;
+        } else if local == "EnumRef" {
+            mask |= 64_387;
+        }
+    }
+
+    let raw_compare_kind = if has_unlimited_string {
+        1_033_280
+    } else if has_uncomparable && mask == 0 {
+        0
+    } else {
+        mask
+    };
+
+    Ok(ObjectTypeInfo {
+        xml: Some(xml),
+        has_ref_children,
+        has_date,
+        date_fractions,
+        is_numeric_or_untyped: has_num,
+        has_unlimited_string,
+        raw_compare_kind,
+    })
+}
+
+fn infer_calc_expr_type(expr: &str, known: &[ObjectField]) -> ObjectTypeInfo {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return ObjectTypeInfo::empty();
+    }
+    let folded = bsl_prim::fold_name(trimmed);
+    if matches!(folded.as_str(), "истина" | "ложь" | "true" | "false") {
+        return ObjectTypeInfo::boolean();
+    }
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if !inner.contains('"') {
+            return ObjectTypeInfo::string(inner.chars().count());
+        }
+    }
+    if trimmed.parse::<f64>().is_ok() {
+        return ObjectTypeInfo::number_unbounded();
+    }
+    if let Some(f) = known.iter().find(|f| is(&f.data_path, trimmed)) {
+        return f.ty.clone();
+    }
+    if let Some(open) = trimmed.find('(')
+        && trimmed.ends_with(')')
+    {
+        let fn_name = bsl_prim::fold_name(trimmed[..open].trim());
+        let args_str = &trimmed[open + 1..trimmed.len() - 1];
+        if matches!(
+            fn_name.as_str(),
+            "началопериода" | "beginofperiod" | "конецпериода" | "endofperiod"
+        ) {
+            let parts: Vec<&str> = args_str.split(',').collect();
+            let fr = parts
+                .get(1)
+                .map(|s| bsl_prim::fold_name(s.trim().trim_matches('"')))
+                .filter(|p| {
+                    matches!(
+                        p.as_str(),
+                        "день"
+                            | "day"
+                            | "неделя"
+                            | "week"
+                            | "декада"
+                            | "tendays"
+                            | "месяц"
+                            | "month"
+                            | "квартал"
+                            | "quarter"
+                            | "полугодие"
+                            | "halfyear"
+                            | "год"
+                            | "year"
+                    )
+                })
+                .map(|_| "Date")
+                .unwrap_or("DateTime");
+            return ObjectTypeInfo::date(fr);
+        }
+        if matches!(
+            fn_name.as_str(),
+            "сумма" | "sum" | "количество" | "count" | "среднее" | "avg"
+        ) {
+            return ObjectTypeInfo::number_unbounded();
+        }
+        if matches!(fn_name.as_str(), "представление" | "presentation") {
+            return ObjectTypeInfo::string(0);
+        }
+    }
+    if trimmed.contains('+') {
+        let mut saw_str = false;
+        let mut saw_num = false;
+        for part in trimmed.split('+') {
+            let t = infer_calc_expr_type(part, known);
+            if t.has_unlimited_string || t.raw_compare_kind == 1_035_519 {
+                saw_str = true;
+            } else if t.is_numeric_or_untyped && t.xml.is_some() {
+                saw_num = true;
+            }
+        }
+        if saw_str && !saw_num {
+            return ObjectTypeInfo::string(0);
+        }
+        if saw_num {
+            return ObjectTypeInfo::number_unbounded();
+        }
+    }
+    if trimmed.contains('-') || trimmed.contains('*') || trimmed.contains('/') {
+        return ObjectTypeInfo::number_unbounded();
+    }
+    ObjectTypeInfo::empty()
+}
+
+#[derive(Clone, Debug)]
+struct ObjectField {
+    data_path: String,
+    title: String,
+    ty: ObjectTypeInfo,
+    is_calculated: bool,
+    is_folder: bool,
+    is_table: bool,
+    has_date: bool,
+    date_fractions: String,
+    is_numeric_or_untyped: bool,
+    use_field: bool,
+    use_condition: bool,
+    use_order: bool,
+    use_group: bool,
+    available_value_xml: Option<String>,
+    single_null_av: bool,
+    input_params: super::report_cd::InputParams,
+}
+
+impl ObjectField {
+    fn allowed_for(&self, field_use: u8) -> bool {
+        match field_use {
+            0 | 4 | 9 => self.use_field,
+            1 => self.use_group,
+            2 => self.use_condition,
+            3 => self.use_condition && self.use_field,
+            5 => self.use_order,
+            7 | 8 => true,
+            _ => false,
+        }
+    }
+}
+
+fn read_use_restrictions(n: roxmltree::Node) -> (bool, bool, bool, bool) {
+    let Some(ur) = kid(n, "useRestriction") else {
+        return (true, true, true, true);
+    };
+    let flag = |name: &str| {
+        kid(ur, name)
+            .and_then(|c| c.text())
+            .is_none_or(|t| !t.trim().eq_ignore_ascii_case("true"))
+    };
+    (
+        flag("field"),
+        flag("condition"),
+        flag("group"),
+        flag("order"),
+    )
+}
+
+fn read_field_available_value(
+    cfg: &Configuration,
+    n: roxmltree::Node,
+    vt: Option<roxmltree::Node>,
+) -> Result<(Option<String>, bool), QueryError> {
+    let avs: Vec<_> = n
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "availableValue")
+        .collect();
+    if avs.is_empty() {
+        return Ok((None, false));
+    }
+    let single_null = avs.len() == 1
+        && kid(avs[0], "value").is_some_and(|v| v.attribute((XSI_NS, "nil")) == Some("true"));
+    let xml = super::report_cd::build_available_values_inner(
+        n,
+        vt,
+        Some(cfg),
+        None,
+        super::report_cd::XmlNsMode::ChildFields,
+    )?;
+    Ok((xml, single_null))
+}
+
+fn excluded_hierarchical_datasets(root: roxmltree::Node) -> Vec<String> {
+    let mut self_links: Vec<(String, String)> = Vec::new();
+    let mut other_links: Vec<(String, String)> = Vec::new();
+    for link in root
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "dataSetLink")
+    {
+        let src = kid_text(link, "sourceDataSet").trim();
+        let dst = kid_text(link, "destinationDataSet").trim();
+        let parent_expr = kid_text(link, "parentExpression").trim();
+        if dst.is_empty() || parent_expr.is_empty() {
+            continue;
+        }
+        if is(src, dst) {
+            self_links.push((dst.to_string(), parent_expr.to_string()));
+        } else {
+            other_links.push((dst.to_string(), parent_expr.to_string()));
+        }
+    }
+    let mut excluded = Vec::new();
+    for (dst, pexpr) in &self_links {
+        if self_links.iter().filter(|(d, _)| is(d, dst)).count() == 1
+            && other_links.iter().any(|(d, p)| is(d, dst) && is(p, pexpr))
+        {
+            excluded.push(dst.clone());
+        }
+    }
+    excluded
+}
+
+fn collect_object_dataset_fields(
+    cfg: &Configuration,
+    schema: &[u8],
+    field_use: u8,
+) -> Result<Vec<ObjectField>, QueryError> {
+    let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
+    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .map_err(|e| unobserved(format!("the schema: {e}")))?;
+    let root = doc.root_element();
+    let excluded = excluded_hierarchical_datasets(root);
+
+    let mut ds_fields: Vec<ObjectField> = Vec::new();
+    fn visit_dataset(
+        cfg: &Configuration,
+        ds: roxmltree::Node,
+        excluded: &[String],
+        out: &mut Vec<ObjectField>,
+    ) -> Result<(), QueryError> {
+        let ds_name = kid_text(ds, "name").trim();
+        if excluded.iter().any(|e| is(e, ds_name)) {
+            return Ok(());
+        }
+        if ds.attribute((XSI_NS, "type")) == Some("DataSetUnion") {
+            for item in ds
+                .children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "item")
+            {
+                visit_dataset(cfg, item, excluded, out)?;
+            }
+            return Ok(());
+        }
+        for f in ds
+            .children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "field")
+        {
+            let ftype = f.attribute((XSI_NS, "type")).unwrap_or("DataSetFieldField");
+            let dp = kid_text(f, "dataPath").trim();
+            let data_path = if dp.is_empty() {
+                kid_text(f, "field").trim()
+            } else {
+                dp
+            };
+            if data_path.is_empty() {
+                continue;
+            }
+            let title = kid(f, "title")
+                .and_then(super::report_cd::title_text)
+                .unwrap_or_else(|| super::report_cd::name_to_synonym(data_path));
+            let (use_field, use_condition, use_group, use_order) = read_use_restrictions(f);
+            if ftype == "DataSetFieldFolder" {
+                if !out.iter().any(|x| is(&x.data_path, data_path)) {
+                    out.push(ObjectField {
+                        data_path: data_path.to_string(),
+                        title,
+                        ty: ObjectTypeInfo::empty(),
+                        is_calculated: false,
+                        is_folder: true,
+                        is_table: false,
+                        has_date: false,
+                        date_fractions: String::from("DateTime"),
+                        is_numeric_or_untyped: false,
+                        use_field,
+                        use_condition,
+                        use_order,
+                        use_group,
+                        available_value_xml: None,
+                        single_null_av: false,
+                        input_params: super::report_cd::InputParams::default(),
+                    });
+                }
+                continue;
+            }
+            let vt = kid(f, "valueType");
+            let ty = analyze_object_value_type(vt)?;
+            let is_table = ftype == "DataSetFieldNestedDataSet";
+            let (available_value_xml, single_null_av) = read_field_available_value(cfg, f, vt)?;
+            let input_params = match kid(f, "inputParameters") {
+                Some(ip) => super::report_cd::parse_input_params(
+                    ip,
+                    Some(cfg),
+                    None,
+                    super::report_cd::XmlNsMode::ChildFields,
+                )?,
+                None => super::report_cd::InputParams::default(),
+            };
+            if let Some(existing) = out.iter_mut().find(|x| is(&x.data_path, data_path)) {
+                existing.ty.has_ref_children |= ty.has_ref_children;
+                existing.ty.has_date |= ty.has_date;
+                existing.has_date |= ty.has_date;
+                existing.is_table |= is_table;
+                existing.ty.has_unlimited_string |= ty.has_unlimited_string;
+                if existing.ty.has_unlimited_string {
+                    existing.ty.raw_compare_kind = 1_033_280;
+                } else {
+                    existing.ty.raw_compare_kind &= ty.raw_compare_kind;
+                }
+                if existing.input_params.is_empty() && !input_params.is_empty() {
+                    existing.input_params = input_params;
+                }
+            } else {
+                let has_date = ty.has_date;
+                let date_fractions = ty.date_fractions.clone();
+                let is_numeric_or_untyped = ty.is_numeric_or_untyped;
+                out.push(ObjectField {
+                    data_path: data_path.to_string(),
+                    title,
+                    ty,
+                    is_calculated: false,
+                    is_folder: false,
+                    is_table,
+                    has_date,
+                    date_fractions,
+                    is_numeric_or_untyped,
+                    use_field,
+                    use_condition,
+                    use_order,
+                    use_group,
+                    available_value_xml,
+                    single_null_av,
+                    input_params,
+                });
+            }
+        }
+        Ok(())
+    }
+    for ds in root
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "dataSet")
+    {
+        visit_dataset(cfg, ds, &excluded, &mut ds_fields)?;
+    }
+
+    let mut calc_fields: Vec<ObjectField> = Vec::new();
+    for cf in root
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "calculatedField")
+    {
+        let data_path = kid_text(cf, "dataPath").trim();
+        if data_path.is_empty() {
+            continue;
+        }
+        let title = kid(cf, "title")
+            .and_then(super::report_cd::title_text)
+            .unwrap_or_else(|| super::report_cd::name_to_synonym(data_path));
+        let (use_field, use_condition, use_group, use_order) = read_use_restrictions(cf);
+        let vt = kid(cf, "valueType");
+        let explicit_ty = analyze_object_value_type(vt)?;
+        let ty = if explicit_ty.xml.is_some() {
+            explicit_ty
+        } else {
+            let mut known = ds_fields.clone();
+            known.extend(calc_fields.iter().cloned());
+            infer_calc_expr_type(kid_text(cf, "expression"), &known)
+        };
+        let (available_value_xml, single_null_av) = read_field_available_value(cfg, cf, vt)?;
+        let input_params = match kid(cf, "inputParameters") {
+            Some(ip) => super::report_cd::parse_input_params(
+                ip,
+                Some(cfg),
+                None,
+                super::report_cd::XmlNsMode::ChildFields,
+            )?,
+            None => super::report_cd::InputParams::default(),
+        };
+        let has_date = ty.has_date;
+        let date_fractions = ty.date_fractions.clone();
+        let is_numeric_or_untyped = ty.is_numeric_or_untyped;
+        calc_fields.push(ObjectField {
+            data_path: data_path.to_string(),
+            title,
+            ty,
+            is_calculated: true,
+            is_folder: false,
+            is_table: false,
+            has_date,
+            date_fractions,
+            is_numeric_or_untyped,
+            use_field,
+            use_condition,
+            use_order,
+            use_group,
+            available_value_xml,
+            single_null_av,
+            input_params,
+        });
+    }
+
+    let mut combined: Vec<ObjectField> = Vec::new();
+    for cf in calc_fields {
+        if cf.allowed_for(field_use) {
+            combined.push(cf);
+        }
+    }
+    for df in ds_fields {
+        if field_use != 8 && combined.iter().any(|c| is(&c.data_path, &df.data_path)) {
+            continue;
+        }
+        if df.allowed_for(field_use) {
+            combined.push(df);
+        }
+    }
+    Ok(combined)
+}
+
+fn write_object_dataset_root_fields(
+    cfg: &Configuration,
+    schema: &[u8],
+    field_use: u8,
+    sort: bool,
+    out: &mut String,
+    added: &mut Vec<(String, bool)>,
+) -> Result<(), QueryError> {
+    let resources = resource_paths(schema)?;
+    let fields = collect_object_dataset_fields(cfg, schema, field_use)?;
+    let want_compare = matches!(field_use, 2 | 3 | 4 | 9);
+
+    struct ReadyItem {
+        data_path: String,
+        title: String,
+        is_resource: bool,
+        is_leaf: bool,
+        xml: String,
+    }
+    let mut items: Vec<ReadyItem> = Vec::new();
+    for f in fields {
+        let in_totals = resources.iter().any(|r| is(r, &f.data_path));
+        let is_resource = if f.is_calculated {
+            field_use != 2 && in_totals
+        } else {
+            !matches!(field_use, 2 | 7 | 8) && in_totals
+        };
+        let compare_kind = if want_compare && !f.is_folder {
+            if f.available_value_xml.is_some() {
+                if f.single_null_av { 0 } else { 51_331 }
+            } else {
+                f.ty.raw_compare_kind
+            }
+        } else {
+            0
+        };
+        if matches!(field_use, 2..=4) && !f.is_folder && compare_kind == 0 {
+            continue;
+        }
+        let is_leaf = if f.is_folder {
+            false
+        } else if f.is_calculated {
+            !(is_resource && !matches!(field_use, 2 | 7 | 8) && f.is_numeric_or_untyped)
+        } else {
+            let mut leaf = !f.ty.has_ref_children && !f.is_table;
+            if is_resource && !matches!(field_use, 2 | 7 | 8) && f.is_numeric_or_untyped {
+                leaf = false;
+            }
+            if f.has_date && (field_use < 6 || field_use == 9) {
+                leaf = false;
+            }
+            leaf
+        };
+
+        let mut item = String::from("<item><dataPathInt>");
+        super::xml::escape(&f.data_path, &mut item);
+        item.push_str("</dataPathInt><title>");
+        super::xml::escape(&f.title, &mut item);
+        item.push_str("</title>");
+        if !f.is_folder
+            && let Some(vt_xml) = &f.ty.xml
+        {
+            item.push_str(vt_xml);
+        }
+        if is_resource {
+            item.push_str("<isResource>true</isResource>");
+        }
+        if f.is_folder {
+            item.push_str("<isFolder>true</isFolder>");
+        }
+        if f.is_table {
+            item.push_str("<isTable>true</isTable>");
+        }
+        if is_leaf {
+            item.push_str("<isLeaf>true</isLeaf>");
+        }
+        if want_compare && compare_kind != 0 {
+            item.push_str(&format!(
+                "<availableCompareKind>{compare_kind}</availableCompareKind>"
+            ));
+        }
+        if want_compare && let Some(av_xml) = &f.available_value_xml {
+            item.push_str("<availableValue>");
+            item.push_str(av_xml);
+            item.push_str("</availableValue>");
+        }
+        if want_compare {
+            f.input_params.write_xml(&mut item);
+        }
+        if field_use == 1 && f.has_date && !f.is_folder {
+            item.push_str(
+                "<isDateAdditionAvailable xsi:type=\"xs:boolean\">true</isDateAdditionAvailable>",
+            );
+        }
+        item.push_str("</item>");
+        items.push(ReadyItem {
+            data_path: f.data_path,
+            title: f.title,
+            is_resource,
+            is_leaf,
+            xml: item,
+        });
+    }
+
+    if sort {
+        items.sort_by_cached_key(|i| {
+            (
+                i.is_resource,
+                bsl_prim::fold_name(&i.title).replace('ё', "е"),
+            )
+        });
+    }
+    for i in items {
+        out.push_str(&i.xml);
+        added.push((i.data_path, i.is_leaf));
+    }
+    Ok(())
 }

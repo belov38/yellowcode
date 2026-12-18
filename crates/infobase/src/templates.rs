@@ -42,13 +42,18 @@ impl UnmeteredCache {
 pub struct TemplateReader {
     db: Arc<Database>,
     cache: Arc<Mutex<Option<UnmeteredCache>>>,
+    extension_templates: Arc<HashMap<Guid, Template>>,
 }
 
 impl TemplateReader {
-    pub(crate) fn new(db: Arc<Database>) -> TemplateReader {
+    pub(crate) fn new(
+        db: Arc<Database>,
+        extension_templates: Arc<HashMap<Guid, Template>>,
+    ) -> TemplateReader {
         TemplateReader {
             db,
             cache: Arc::new(Mutex::new(None)),
+            extension_templates,
         }
     }
 
@@ -69,6 +74,9 @@ impl TemplateReader {
     }
 
     pub fn read(&self, id: Guid, common: bool) -> Result<Option<memory_budget::Charged<Template>>> {
+        if let Some(tpl) = self.extension_templates.get(&id) {
+            return Ok(Some(charge_unmetered(tpl.clone())?));
+        }
         let txn = self.db.read();
         let Some(budget) = txn.memory_budget().cloned() else {
             let mut guard = self

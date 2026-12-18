@@ -130,6 +130,8 @@ fn recipe_no_document(start: &str, refused: bool, states: &[String]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenedForm {
     pub id: String,
+    pub alt_id: Option<String>,
+    pub confver: Option<String>,
     pub fid: String,
     pub remote_key: String,
     pub fover: Option<String>,
@@ -146,6 +148,8 @@ impl OpenedForm {
     pub(crate) fn none() -> OpenedForm {
         OpenedForm {
             id: String::new(),
+            alt_id: None,
+            confver: None,
             fid: String::new(),
             remote_key: String::new(),
             fover: None,
@@ -600,6 +604,8 @@ pub fn read_opened(body: &[u8]) -> Result<OpenedForm, ReportError> {
             r.text(NS_WS, local)?.ok_or_else(|| r.missing(local))
         };
         let id = text_req("id")?;
+        let alt_id = r.text(NS_WS, "altId")?;
+        let confver = r.text(NS_WS, "mainConfigVersion")?;
         let fid = text_req("fid")?;
         let remote_key = text_req("remotekey")?;
         let fover = r.text(NS_WS, "fover")?;
@@ -626,6 +632,8 @@ pub fn read_opened(body: &[u8]) -> Result<OpenedForm, ReportError> {
         };
         Ok(OpenedForm {
             id,
+            alt_id,
+            confver,
             fid,
             remote_key,
             fover,

@@ -215,6 +215,7 @@ pub struct BalanceRowsL {
     pub resources: Vec<BalanceResourceL>,
     pub date: Option<bsl_prim::BslDate>,
     pub period: Option<FieldId>,
+    pub account_cond_kind: bool,
 }
 
 impl BalanceRowsL {
@@ -1117,7 +1118,33 @@ impl Lower<'_> {
             }
         }
         let keys = group_keys.len();
-        let res_base = keys + usize::from(outer_has_account);
+        let secured = self.b.security.accounting_sources.contains_key(&v.src);
+        let has_secured_chart = self
+            .b
+            .security
+            .accounting_sources
+            .get(&v.src)
+            .and_then(|s| s.chart)
+            .is_some();
+        let account_qf = table
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.role == FieldRole::Std(StdRole::Account))
+            .and_then(|(idx, _)| u16::try_from(idx).ok().map(QFieldId));
+        let account_cond_kind = !outer_has_account
+            && !secured
+            && !has_secured_chart
+            && v.cond
+                .as_ref()
+                .zip(account_qf)
+                .is_some_and(|(cond, acct_qf)| {
+                    balance_conjuncts(cond)
+                        .into_iter()
+                        .any(|c| is_pure_balance_account_conjunct(c, v.inner, acct_qf))
+                });
+        let need_kind = outer_has_account || account_cond_kind;
+        let res_base = keys + usize::from(need_kind);
         p16(raw::width(dims, resources.len()) as i64)?;
         let zero = || PExpr::Lit(QValue::Number(bsl_prim::Number::zero()));
         let compare = |op, a, b| PExpr::Compare(op, Box::new(a), Box::new(b));
@@ -1126,8 +1153,8 @@ impl Lower<'_> {
             whens: vec![(pred, yes)],
             else_: Some(Box::new(zero())),
         };
-        let mut aggs = Vec::with_capacity(usize::from(outer_has_account) + resources.len());
-        if outer_has_account {
+        let mut aggs = Vec::with_capacity(usize::from(need_kind) + resources.len());
+        if need_kind {
             aggs.push(AggL {
                 f: Func::Max,
                 distinct: false,
@@ -1215,15 +1242,25 @@ impl Lower<'_> {
                         PExpr::Lit(QValue::Number(bsl_prim::Number::from(n))),
                     )
                 };
+                let not_null = PExpr::IsNull {
+                    l: Box::new(b.clone()),
+                    not: true,
+                };
                 match c {
-                    0 => b,
-                    1 if outer_has_account => case(
-                        PExpr::Or(vec![is_kind(0), PExpr::And(vec![is_kind(2), positive])]),
+                    0 => case(not_null, b),
+                    1 if need_kind => case(
+                        PExpr::And(vec![
+                            not_null,
+                            PExpr::Or(vec![is_kind(0), PExpr::And(vec![is_kind(2), positive])]),
+                        ]),
                         b,
                     ),
                     1 => case(positive, b),
-                    2 if outer_has_account => case(
-                        PExpr::Or(vec![is_kind(1), PExpr::And(vec![is_kind(2), negative])]),
+                    2 if need_kind => case(
+                        PExpr::And(vec![
+                            not_null,
+                            PExpr::Or(vec![is_kind(1), PExpr::And(vec![is_kind(2), negative])]),
+                        ]),
                         PExpr::Neg(Box::new(b)),
                     ),
                     2 => case(negative, PExpr::Neg(Box::new(b))),
@@ -1258,7 +1295,8 @@ impl Lower<'_> {
             v,
             base + usize::from(chart_layout.is_some_and(|l| l.signal.is_some())),
         )?;
-        let ext1 = if let (false, Some(memory)) = (ext_ordinals.is_empty(), self.phase.memory()) {
+        let ext1 = if !ext_ordinals.is_empty() {
+            let memory = self.phase.memory();
             if ext_ordinals.len() > 64 {
                 return Err(balance_later("Q6a-AccountingBalanceExtDimensionLayout"));
             }
@@ -1454,7 +1492,6 @@ impl Lower<'_> {
         } else {
             None
         };
-        let secured = self.b.security.accounting_sources.contains_key(&v.src);
         let areas = self
             .b
             .security
@@ -1478,12 +1515,6 @@ impl Lower<'_> {
             .and_then(|l| l.signal)
             .map(|_| p16(base as i64))
             .transpose()?;
-        let account_qf = table
-            .fields
-            .iter()
-            .enumerate()
-            .find(|(_, f)| f.role == FieldRole::Std(StdRole::Account))
-            .and_then(|(idx, _)| u16::try_from(idx).ok().map(QFieldId));
         let post_cond: Option<Expr> = if let (Some(cond), Some(acct_qf)) = (&v.cond, account_qf)
             && !secured
             && chart_input.is_none()
@@ -1632,6 +1663,7 @@ impl Lower<'_> {
                 resources,
                 date,
                 period,
+                account_cond_kind,
                 chart_input,
                 chart_layout,
                 policy_fields,

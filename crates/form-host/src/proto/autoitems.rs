@@ -2341,19 +2341,12 @@ pub(crate) fn list_form_bar_85(
     added: &[AddedCommand],
     choose_folders: bool,
     explicit: &[String],
+    full_global: bool,
     rights: &super::rights::FormRights,
 ) -> Result<Vec<AutoItem>, String> {
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
-    if !added.is_empty() {
-        return Err("commands the form puts into its command bar".to_string());
-    }
-    if choose_folders {
-        return Err("a list to choose a group".to_string());
-    }
-    if let Some(c) = explicit.iter().find(|c| *c != "Create") {
-        return Err(format!("a button of the standard command {c} in the bar"));
-    }
+    let has_explicit = |name: &str| explicit.iter().any(|c| c == name);
     let (editable, journal) = match o {
         None => (false, None),
         Some(o) => match o.kind {
@@ -2385,9 +2378,9 @@ pub(crate) fn list_form_bar_85(
             _ => return Err(format!("a list of {}", full_name_en(o))),
         },
     };
-    let create = editable && !explicit.iter().any(|c| c == "Create");
+    let create = editable && !has_explicit("Create");
     let mut out = Vec::new();
-    if choice {
+    if choice && !has_explicit("Choose") {
         out.push(AutoItem {
             default_button: true,
             ..b("Выбрать", "Выбрать")
@@ -2409,20 +2402,25 @@ pub(crate) fn list_form_bar_85(
             ..AutoItem::group(format!("{p}Создать"), "Popup", "Создать", children)
         });
     } else if create {
+        let create_btn = if choose_folders {
+            AutoItem::hidden(format!("{p}Создать"))
+        } else {
+            AutoItem {
+                location: Some("InCommandBar"),
+                ..b("Создать", "Создать")
+            }
+        };
         out.push(AutoItem {
             untitled: true,
             ..AutoItem::group(
                 format!("{p}ГруппаКомандТаблица"),
                 "ButtonGroup",
                 "",
-                vec![AutoItem {
-                    location: Some("InCommandBar"),
-                    ..b("Создать", "Создать")
-                }],
+                vec![create_btn],
             )
         });
     }
-    if choice {
+    if choice && !has_explicit("EditList") {
         out.push(AutoItem {
             untitled: true,
             ..AutoItem::group(
@@ -2433,16 +2431,53 @@ pub(crate) fn list_form_bar_85(
             )
         });
     }
-    out.extend(
-        menus_and_tail(
-            Vec::new(),
-            empty_based_on(),
-            group_menus(cfg, None, added, rights),
-            own,
-        )
+    let (imp, based, groups) = if full_global {
+        let owner = o.filter(|o| ref_type_prefix(o.kind).is_some());
+        let imp = match o {
+            Some(o) => important(cfg, o, rights),
+            None => Vec::new(),
+        };
+        let based = match o {
+            Some(o) => based_on(
+                cfg,
+                o,
+                p,
+                &rights.based_on_denied,
+                &rights.cmd_denied,
+                added,
+            ),
+            None => empty_based_on(),
+        };
+        (imp, based, group_menus(cfg, owner, added, rights))
+    } else {
+        let mut imp_own: Vec<&AddedCommand> = added
+            .iter()
+            .filter(|a| a.group == IMPORTANT_GROUP)
+            .collect();
+        imp_own.sort_by_key(|a| a.index);
+        let mut imp = Vec::new();
+        for a in imp_own {
+            let Some(name) = a.command.strip_prefix("Form.Command.") else {
+                continue;
+            };
+            if rights.is_form_cmd_denied(name) {
+                continue;
+            }
+            let mut item = AutoItem::button(format!("{p}{name}"), &a.title);
+            if let Some(id) = &a.form_id {
+                item.command = Some(format!("{id}:{}", super::elements::COMMAND_CLASS));
+                item.auto_cmds = true;
+            }
+            imp.push(item);
+        }
+        (imp, empty_based_on(), group_menus(cfg, None, added, rights))
+    };
+    let tail_and_menus = menus_and_tail(imp, based, groups, own)
         .into_iter()
-        .filter(|a| a.name != "ФормаСоздатьНаОсновании"),
-    );
+        .filter(|a| full_global || a.name != "ФормаСоздатьНаОсновании")
+        .filter(|a| !(a.name == "ФормаИзменитьФорму" && has_explicit("CustomizeForm")))
+        .filter(|a| !(a.name == "ФормаСправка" && has_explicit("Help")));
+    out.extend(tail_and_menus);
     commands(&mut out, Main::List);
     Ok(out)
 }
@@ -2663,6 +2698,7 @@ type ReportCommand = (
 );
 
 const IN_SUBMENU: Option<&str> = Some("InAdditionalSubmenu");
+const IN_BAR: Option<&str> = Some("InCommandBar");
 const IN_BAR_AND_SUBMENU: Option<&str> = Some("InCommandBarAndInAdditionalSubmenu");
 
 const REPORT_COMMANDS: &[ReportCommand] = &[
@@ -2764,6 +2800,117 @@ const REPORT_COMMANDS: &[ReportCommand] = &[
     ),
 ];
 
+const REPORT_COMMANDS_85: &[ReportCommand] = &[
+    (
+        Some(("КомандыОсновные", "Основная")),
+        "Сформировать",
+        "0:b5e6da6b-cec4-450c-876a-6a5f0837f6cc",
+        None,
+    ),
+    (
+        Some(("КомандыОсновные", "Основная")),
+        "ЗагрузитьВариант",
+        "0:b08b7a35-583a-4756-b814-0436ff9139c0",
+        IN_BAR,
+    ),
+    (
+        Some(("КомандыОсновные", "Основная")),
+        "НастройкиОтчета",
+        "0:0fb774df-ec1c-4e23-9ed1-e089974f74bf",
+        None,
+    ),
+    (
+        Some(("Варианты", "Варианты")),
+        "ИзменитьВариант",
+        "0:fb9d7977-258a-440a-9b59-0a650c86f6a2",
+        IN_SUBMENU,
+    ),
+    (
+        Some(("Варианты", "Варианты")),
+        "СохранитьВариант",
+        "0:9bffcf73-7b1d-4a8d-bf23-5e051af3ee29",
+        IN_SUBMENU,
+    ),
+    (
+        Some(("Настройки", "Настройки")),
+        "ЗагрузитьНастройкиОтчета",
+        "0:b0c9afb6-320c-4e36-be21-8f6d48116415",
+        IN_SUBMENU,
+    ),
+    (
+        Some(("Настройки", "Настройки")),
+        "СохранитьНастройкиОтчета",
+        "0:7910bb04-ddcc-4e5d-89f0-104c6ad0f187",
+        IN_SUBMENU,
+    ),
+    (
+        Some(("Настройки", "Настройки")),
+        "СтандартныеНастройки",
+        "0:c8f1bd8c-b4d1-46d5-97b3-929b5606b6c3",
+        IN_SUBMENU,
+    ),
+    (
+        Some(("Настройки", "Настройки")),
+        "ИзменитьСоставНастроек",
+        "0:3ea8bf45-5f33-4545-a3bb-29f80666b627",
+        IN_SUBMENU,
+    ),
+    (
+        Some(("Настройки", "Настройки")),
+        "ОчиститьОформлениеДиаграмм",
+        "0:77fe7401-0b78-44e2-be82-9a5b2b760070",
+        None,
+    ),
+    (
+        Some(("Поиск", "Поиск")),
+        "Найти",
+        "RESULT:0cf34151-92d3-42fd-954f-5938433908a4",
+        None,
+    ),
+    (
+        Some(("Поиск", "Поиск")),
+        "НайтиСледующий",
+        "RESULT:29fc1bfc-7bf8-4849-9b4b-3e42d12ebcbb",
+        None,
+    ),
+    (
+        Some(("Поиск", "Поиск")),
+        "НайтиПредыдущий",
+        "RESULT:474180f3-c5bd-49bf-bfd4-fddb03918295",
+        None,
+    ),
+    (
+        None,
+        "НовоеОкно",
+        "0:03df6ee5-883c-4cc6-b319-d886d1a9b2c8",
+        IN_SUBMENU,
+    ),
+    (
+        None,
+        "Сохранить",
+        "0:a6d73055-3730-42e7-8934-3145ee987141",
+        IN_SUBMENU,
+    ),
+    (
+        None,
+        "Печать",
+        "0:a11fe36e-0b45-4c07-80b3-2346b660a51e",
+        IN_SUBMENU,
+    ),
+    (
+        None,
+        "ПредварительныйПросмотр",
+        "0:1ba5803f-cfd6-4fd4-b31f-8f98015de04d",
+        IN_SUBMENU,
+    ),
+    (
+        None,
+        "КомпактныйРежимОтображения",
+        "0:45bea91e-d9e5-4756-b5e6-375ab84b6903",
+        None,
+    ),
+];
+
 const RESULT_COMMANDS: &[&str] = &[
     "Сформировать",
     "Найти",
@@ -2771,8 +2918,11 @@ const RESULT_COMMANDS: &[&str] = &[
     "НайтиПредыдущий",
     "Сохранить",
     "Печать",
+    "ПредварительныйПросмотр",
     "КомпактныйРежимОтображения",
 ];
+
+const RESULT_SEARCH_COMMANDS: &[&str] = &["Найти", "НайтиСледующий", "НайтиПредыдущий"];
 
 const REPORT_DEFAULT_CAPABLE: &[&str] = &[
     "Сформировать",
@@ -2794,11 +2944,33 @@ pub(crate) fn report_form_bar_with(
     need_default: bool,
 ) -> Vec<AutoItem> {
     let p = "Форма";
+    let v85 = super::generated::is_version_85(cfg);
+    let compat = super::session::compat_code(cfg);
     let result_field = result;
     let mut out: Vec<AutoItem> = Vec::new();
-    let mut placed_default = !need_default;
-    for (group, name, command, location) in REPORT_COMMANDS {
-        let Some(result) = result.or_else(|| (!RESULT_COMMANDS.contains(name)).then_some(0)) else {
+    if v85 {
+        out.push(AutoItem::group(
+            format!("{p}КомандыОсновные"),
+            "ButtonGroup",
+            "Основная",
+            Vec::new(),
+        ));
+    }
+    let mut placed_default = !need_default || v85;
+    let table = if v85 {
+        REPORT_COMMANDS_85
+    } else {
+        REPORT_COMMANDS
+    };
+    for (group, name, command, location) in table {
+        let has_result = if RESULT_SEARCH_COMMANDS.contains(name) {
+            result
+        } else if RESULT_COMMANDS.contains(name) {
+            result.or_else(|| (v85 && compat <= 80314).then_some(0))
+        } else {
+            Some(result.unwrap_or(0))
+        };
+        let Some(result) = has_result else {
             continue;
         };
         let cmd_id = command.replace("RESULT", &result.to_string());
@@ -2807,8 +2979,12 @@ pub(crate) fn report_form_bar_with(
         }
         let mut b = AutoItem::button(format!("{p}{name}"), "");
         b.command = Some(cmd_id);
-        b.location = *location;
-        let can_def = if explicit_cmds.is_empty() && result_field.is_none() && own {
+        b.location = if v85 && *name == "ЗагрузитьВариант" && compat <= 80214 {
+            IN_SUBMENU
+        } else {
+            *location
+        };
+        let can_def = if v85 || (explicit_cmds.is_empty() && result_field.is_none() && own) {
             false
         } else {
             REPORT_DEFAULT_CAPABLE.contains(name)
@@ -2875,6 +3051,18 @@ const SETTINGS_COMMANDS: &[ReportCommand] = &[
         IN_SUBMENU,
     ),
 ];
+
+pub(crate) fn report_settings_form_bar(
+    cfg: &Configuration,
+    added: &[AddedCommand],
+    rights: &super::rights::FormRights,
+) -> Vec<AutoItem> {
+    if super::generated::is_version_85(cfg) {
+        editing_bar(cfg, &SETTINGS_COMMANDS[..1], added, rights)
+    } else {
+        editing_bar(cfg, SETTINGS_COMMANDS, added, rights)
+    }
+}
 
 pub(crate) fn settings_form_bar(
     cfg: &Configuration,
@@ -4461,14 +4649,6 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
 
 fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> TableItems {
     if let TableData::DynamicList { object, main } = s.data {
-        if s.v85 && s.form_group {
-            return TableItems {
-                refused: Some(format!(
-                    "a table with a group of the form commands in the interface 8.5 ({name})"
-                )),
-                ..TableItems::default()
-            };
-        }
         let o = object.and_then(|i| cfg.objects.get(i));
         if s.v85 && (!s.platform || o.is_none()) {
             return list_table_items_85(cfg, o, name, id, s, main);

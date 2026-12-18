@@ -161,7 +161,7 @@ pub(super) fn instantiate_host_form(
         Err(bsl_vm::CallError::Exc(e)) => return Err(e),
         Err(bsl_vm::CallError::Host(e)) => return Err(ex.error(e)),
     };
-    let (module, text, fid, names) = {
+    let (module, text, fid, names, ext_compiled) = {
         let bb = b.borrow();
         let run = bb.frm(k);
         let module = run.module_name().unwrap_or("Форма").to_string();
@@ -177,7 +177,12 @@ pub(super) fn instantiate_host_form(
             (d.code.exports.clone(), d.code.app_vars.clone())
         });
         let names = super::names::ClientNames::new(run, exports, app_vars);
-        (module, text, fid, names)
+        let ext_compiled = if run.ext_modules().is_empty() {
+            Ok(Vec::new())
+        } else {
+            super::compile_ext_forms(run, &names)
+        };
+        (module, text, fid, names, ext_compiled)
     };
     let compiled = match text {
         Some(t) => super::compile_form(&t, &module, &names)
@@ -187,6 +192,7 @@ pub(super) fn instantiate_host_form(
             return Err(stop(ex, &t, false));
         }
     };
+    let ext_compiled = ext_compiled.map_err(|(t, _)| stop(ex, &format!("{module}: {t}"), false))?;
     let (obj, types, kept_vars) = {
         let Some(d) = host_data(ex) else {
             return Err(ex.error(HostError::text(
@@ -204,12 +210,13 @@ pub(super) fn instantiate_host_form(
         let kept_vars = d.host_form_vars.get(&fid).cloned();
         (obj, types, kept_vars)
     };
-    let inst = ex.instantiate(&compiled, ModuleContext::Form(obj))?;
+    let inst = ex.instantiate(&compiled, ModuleContext::Form(obj.clone()))?;
     let body = super::restore_host_form_vars(ex, &inst, kept_vars.as_deref(), types)?;
     if let Some(d) = host_data(ex) {
         d.forms.push((k, inst.clone()));
         d.host_form_body.push((k, body));
     }
+    super::instantiate_ext_forms(ex, k, &ext_compiled, obj)?;
     Ok(inst)
 }
 
@@ -262,7 +269,7 @@ fn journal(ex: &mut Execution, what: &str, k: usize, detail: Option<String>) {
     }
 }
 
-fn handler(ex: &mut Execution, k: usize, e: FormEvent) -> Option<String> {
+fn event_chain(ex: &mut Execution, k: usize, e: FormEvent) -> Option<onec_client::FormEventChain> {
     let bridge = host_data(ex)?.bridge.clone();
     let mut b = bridge.borrow_mut();
     let b = &mut *b;
@@ -271,11 +278,24 @@ fn handler(ex: &mut Execution, k: usize, e: FormEvent) -> Option<String> {
     } else {
         &mut b.ui.forms.get_mut(k - 1)?.run
     };
-    if let Err(e) = b.session.form_events(run) {
-        let w = format!("the events of the form were not read: {e}");
+    if let Err(err) = b.session.form_events(run) {
+        let w = format!("the events of the form were not read: {err}");
         run.view_mut().warnings.push(w);
     }
-    run.handler_of(e).map(str::to_string)
+    if let Some(chain) = run.form_event_chain(e)
+        && !chain.is_empty()
+    {
+        return Some(chain.clone());
+    }
+    run.handler_of(e).map(|h| onec_client::FormEventChain {
+        slots: vec![onec_client::EventHandlerSlot {
+            handlers: vec![(h.to_string(), onec_client::HandlerCallType::Before)],
+        }],
+    })
+}
+
+fn handler(ex: &mut Execution, k: usize, e: FormEvent) -> Option<String> {
+    event_chain(ex, k, e).and_then(|c| c.first_handler().map(str::to_string))
 }
 
 fn run_event(
@@ -284,25 +304,22 @@ fn run_event(
     e: FormEvent,
     args: &mut [Arg],
 ) -> Result<bool, Exception> {
-    let Some(name) = handler(ex, k, e) else {
+    let Some(chain) = event_chain(ex, k, e) else {
         return Ok(false);
     };
-    let inst = host_data(ex).and_then(|d| {
-        d.forms
-            .iter()
-            .find(|(i, _)| *i == k)
-            .map(|(_, inst)| inst.clone())
-    });
-    let Some(inst) = inst else {
+    let has_base = host_data(ex).is_some_and(|d| d.forms.iter().any(|(i, _)| *i == k));
+    if !has_base {
         return Ok(false);
+    }
+    let (cancel_idx, std_idx) = match e {
+        FormEvent::OnOpen | FormEvent::BeforeWrite => (Some(0), None),
+        FormEvent::BeforeClose => (Some(0), Some(3)),
+        FormEvent::ChoiceProcessing => (None, Some(2)),
+        FormEvent::OnClose | FormEvent::AfterWrite | FormEvent::NotificationProcessing => {
+            (None, None)
+        }
     };
-    let params = inst
-        .module()
-        .method(&name)
-        .map_or(args.len(), |(_, m)| m.params.len());
-    let (given, _) = args.split_at_mut(params.min(args.len()));
-    let r = super::running_as(ex, k, |ex| ex.call(&inst, &name, given));
-    r?;
+    super::call_form_chain(ex, k, &chain, args, cancel_idx, std_idx)?;
     Ok(true)
 }
 
@@ -696,6 +713,15 @@ fn instantiate(
             result: None,
         });
     }
+    let ext_compiled = {
+        let bb = b.borrow();
+        let run = bb.frm(k);
+        if run.ext_modules().is_empty() {
+            Ok(Vec::new())
+        } else {
+            super::compile_ext_forms(run, &names)
+        }
+    };
     let compiled = match text {
         Some(t) => super::compile_form(&t, &module, &names)
             .map_err(|(t, _)| CallError::Exc(stop(ex, &format!("{module}: {t}"), false)))?,
@@ -704,13 +730,16 @@ fn instantiate(
             return Err(CallError::Exc(stop(ex, &t, false)));
         }
     };
+    let ext_compiled = ext_compiled
+        .map_err(|(t, _)| CallError::Exc(stop(ex, &format!("{module}: {t}"), false)))?;
     let VmValue::Object(obj) = object else {
         return Err(HostError::text("Нет формы", "No form").into());
     };
-    let inst = ex.instantiate(&compiled, ModuleContext::Form(obj))?;
+    let inst = ex.instantiate(&compiled, ModuleContext::Form(obj.clone()))?;
     if let Some(d) = host_data(ex) {
         d.forms.push((k, inst));
     }
+    super::instantiate_ext_forms(ex, k, &ext_compiled, obj)?;
     Ok(k)
 }
 

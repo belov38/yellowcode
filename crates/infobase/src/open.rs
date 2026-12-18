@@ -125,6 +125,7 @@ pub struct Infobase {
     pinned: Vec<TableId>,
     extension_logic: crate::extensions::ExtensionLogic,
     extension_model_refusal: Option<String>,
+    extension_templates: Arc<std::collections::HashMap<brace::Guid, mdconf::templates::Template>>,
     store: Arc<Store1cd>,
     dbnames: MaybeCharged<DbNames>,
     schema: MaybeCharged<Arc<LogicalSchema>>,
@@ -213,6 +214,7 @@ fn extension_moved_tables(
     map: &StorageMap,
     main: &LogicalSchema,
     extension: &LogicalSchema,
+    composed: bool,
 ) -> Result<Vec<TableId>> {
     use ibschema::logical::Table;
     fn check(logical: &str, main: &Table, extension: &Table) -> Result<()> {
@@ -231,22 +233,37 @@ fn extension_moved_tables(
         Ok(())
     }
     let mut moved = Vec::new();
-    let mut push = |logical: &str, main: &Table, extension: &Table| -> Result<()> {
-        check(logical, main, extension)?;
-        let id = map.table_by_name(logical).ok_or_else(|| {
-            Error::Inconsistent(format!("{logical}: in DBSCHEMA but not in the storage map"))
-        })?;
-        moved.push(id);
-        Ok(())
-    };
+    let push =
+        |moved: &mut Vec<TableId>, logical: &str, main: &Table, extension: &Table| -> Result<()> {
+            check(logical, main, extension)?;
+            let id = map.table_by_name(logical).ok_or_else(|| {
+                Error::Inconsistent(format!("{logical}: in DBSCHEMA but not in the storage map"))
+            })?;
+            moved.push(id);
+            Ok(())
+        };
     for et in &extension.tables {
         let Some(mt) = main.tables.iter().find(|t| t.name == et.name) else {
+            if composed {
+                if let Some(id) = map.table_by_name(&et.name) {
+                    moved.push(id);
+                }
+                for en in &et.nested {
+                    if let Some(id) = map.table_by_name(&format!("{}.{}", et.name, en.name)) {
+                        moved.push(id);
+                    }
+                }
+            }
             continue;
         };
-        push(&et.name, mt, et)?;
+        push(&mut moved, &et.name, mt, et)?;
         for en in &et.nested {
             if let Some(mn) = mt.nested.iter().find(|n| n.name == en.name) {
-                push(&format!("{}.{}", et.name, en.name), mn, en)?;
+                push(&mut moved, &format!("{}.{}", et.name, en.name), mn, en)?;
+            } else if composed
+                && let Some(id) = map.table_by_name(&format!("{}.{}", et.name, en.name))
+            {
+                moved.push(id);
             }
         }
     }
@@ -562,6 +579,7 @@ impl Infobase {
             extension_logic = crate::extensions::ExtensionLogic::default();
         }
         let mut extension_model_refusal = None;
+        let mut extension_templates = std::collections::HashMap::new();
         let mut composed = false;
         let (map, config) = match config {
             Some(cfg) if extension_storage || extension_rows => {
@@ -573,8 +591,9 @@ impl Infobase {
                     &dbnames,
                     composable,
                 ) {
-                    Ok((map, model)) => {
+                    Ok((map, model, templates)) => {
                         composed = true;
+                        extension_templates = templates;
                         (map, Some(Arc::new(model)))
                     }
                     Err(why) => {
@@ -608,7 +627,7 @@ impl Infobase {
         }
         let gate = WriterGate::new();
         let moved = match &extension_schema {
-            Some(extension) => extension_moved_tables(&map, &main_schema, extension)?,
+            Some(extension) => extension_moved_tables(&map, &main_schema, extension, composed)?,
             None => Vec::new(),
         };
         let (mut refused, unobserved) = moved_refusals(&map, &moved, composed);
@@ -639,6 +658,7 @@ impl Infobase {
             pinned,
             extension_logic,
             extension_model_refusal,
+            extension_templates: Arc::new(extension_templates),
             store,
             dbnames: MaybeCharged::Legacy(dbnames),
             schema: kept_schema,
@@ -653,7 +673,14 @@ impl Infobase {
         extension: Option<&LogicalSchema>,
         dbnames: &DbNames,
         composable: bool,
-    ) -> std::result::Result<(StorageMap, Configuration), String> {
+    ) -> std::result::Result<
+        (
+            StorageMap,
+            Configuration,
+            std::collections::HashMap<brace::Guid, mdconf::templates::Template>,
+        ),
+        String,
+    > {
         if !composable {
             return Err("the main model differs from the rules".into());
         }
@@ -662,7 +689,7 @@ impl Infobase {
         let mut map = StorageMap::new(Arc::new(composed.schema), &composed.built)
             .map_err(|e| format!("the storage map of the model with the extensions: {e}"))?;
         map.set_scheduled_jobs(rules::scheduled_job_links(&composed.config, dbnames));
-        Ok((map, composed.config))
+        Ok((map, composed.config, composed.templates))
     }
 
     fn open_metered(
@@ -916,8 +943,9 @@ impl Infobase {
         let gate = WriterGate::new();
         let moved = match &extension_schema {
             Some(extension) => {
+                let composed = old_schema.is_some();
                 let main = old_schema.as_deref().unwrap_or(&schema);
-                extension_moved_tables(&map, main, extension)?
+                extension_moved_tables(&map, main, extension, composed)?
             }
             None => Vec::new(),
         };
@@ -953,6 +981,7 @@ impl Infobase {
             pinned: Vec::new(),
             extension_logic: Default::default(),
             extension_model_refusal,
+            extension_templates: Arc::new(std::collections::HashMap::new()),
             store,
             dbnames: MaybeCharged::Charged(dbnames),
             schema: MaybeCharged::Charged(schema),
@@ -984,7 +1013,10 @@ impl Infobase {
         self.config.clone()
     }
     pub fn template_reader(&self) -> crate::templates::TemplateReader {
-        crate::templates::TemplateReader::new(Arc::clone(self.raw.db_arc()))
+        crate::templates::TemplateReader::new(
+            Arc::clone(self.raw.db_arc()),
+            Arc::clone(&self.extension_templates),
+        )
     }
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings

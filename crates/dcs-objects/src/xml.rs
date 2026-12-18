@@ -287,6 +287,13 @@ const ELEMS: &[(&str, &str, &str, &str, &str)] = &[
         "DataCompositionChartGroup",
     ),
     (
+        "DataCompositionChartGroup",
+        "item",
+        "",
+        "Structure",
+        "DataCompositionChartGroup",
+    ),
+    (
         "DataCompositionGroupFields",
         "item",
         "GroupItemField",
@@ -313,6 +320,7 @@ const RENAMES: &[(&str, &str, &str)] = &[
     ("DataCompositionGroup", "groupItems", "GroupFields"),
     ("DataCompositionChartGroup", "groupItems", "GroupFields"),
     ("DataCompositionTableGroup", "groupItems", "GroupFields"),
+    ("*", "groupState", "State"),
     ("*", "periodAdditionType", "AdditionType"),
     ("*", "periodAdditionBegin", "BeginOfPeriod"),
     ("*", "periodAdditionEnd", "EndOfPeriod"),
@@ -325,6 +333,11 @@ const RENAMES: &[(&str, &str, &str)] = &[
     ),
     (
         "DataCompositionSchemaCalculatedField",
+        "inputParameters",
+        "EditParameters",
+    ),
+    (
+        "DataCompositionSchemaParameter",
         "inputParameters",
         "EditParameters",
     ),
@@ -445,6 +458,7 @@ fn user_item_spec_id(xsi: &str) -> Option<&'static str> {
         "StructureItemTable" => "DataCompositionTable",
         "StructureItemChart" => "DataCompositionChart",
         "TableGroup" => "DataCompositionTableGroup",
+        "ChartGroup" => "DataCompositionChartGroup",
         "ConditionalAppearanceItem" => "DataCompositionConditionalAppearanceItem",
         "SelectedItemField" => "DataCompositionSelectedField",
         "SelectedItemFolder" => "DataCompositionSelectedFieldGroup",
@@ -466,7 +480,7 @@ pub(crate) fn read_user_settings_into<S: Src>(
     for c in el.kids() {
         if c.name() == "additionalProperties" {
             let extra = additional_properties(ex, c)?;
-            node.assign("AdditionalProperties", extra);
+            node.set_tracked_structure("AdditionalProperties", extra);
             continue;
         }
         if c.name() != "item" {
@@ -482,6 +496,13 @@ pub(crate) fn read_user_settings_into<S: Src>(
         if spec_id == "DataCompositionSettingsParameterValue" {
             child.assign("Use", Value::Bool(true));
         }
+        if child.spec_prop("ViewMode").is_some()
+            && let Some(auto) = platform_catalog::catalog()
+                .find_type("DataCompositionSettingsItemViewMode")
+                .and_then(|t| bsl_stdlib::enums::enum_value(t, "Auto"))
+        {
+            child.assign("ViewMode", auto);
+        }
         read_into(ex, c, &child)?;
         child.set_user(true);
     }
@@ -489,6 +510,9 @@ pub(crate) fn read_user_settings_into<S: Src>(
 }
 
 fn additional_properties<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
+    if el.nil() {
+        return Err(fail("ДополнительныеСвойства: не структура"));
+    }
     if el.raw_is_data() {
         let v = el.object_value(ex)?;
         return match bsl_stdlib::structure_fields(&v) {
@@ -884,10 +908,17 @@ fn value<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
 
 pub(crate) fn collection_prop(key: &str, name: &str) -> Option<(&'static str, &'static str)> {
     let (coll, rest) = match key {
-        "DataCompositionSettings" => ("Structure", name.strip_prefix("items")?),
+        "DataCompositionSettings"
+        | "DataCompositionGroup"
+        | "DataCompositionTableGroup"
+        | "DataCompositionChartGroup" => ("Structure", name.strip_prefix("items")?),
         "DataCompositionTable" => match name.strip_prefix("rows") {
             Some(r) => ("Rows", r),
             None => ("Columns", name.strip_prefix("columns")?),
+        },
+        "DataCompositionChart" => match name.strip_prefix("points") {
+            Some(r) => ("Points", r),
+            None => ("Series", name.strip_prefix("series")?),
         },
         _ => return None,
     };
@@ -1078,7 +1109,9 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
     }
     let is_param_val = matches!(
         key,
-        "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
+        "DataCompositionSettingsParameterValue"
+            | "DataCompositionParameterValue"
+            | "OutputParameterValue"
     );
     let param_vals: Vec<S> = if is_param_val {
         el.kids()
@@ -1128,7 +1161,9 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
         if name == "item"
             && matches!(
                 key,
-                "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
+                "DataCompositionSettingsParameterValue"
+                    | "DataCompositionParameterValue"
+                    | "OutputParameterValue"
             )
         {
             if let Some(coll) = node.nested_values()
@@ -1347,6 +1382,7 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
                         node.key(),
                         "DataCompositionSettingsParameterValue"
                             | "DataCompositionParameterValue"
+                            | "OutputParameterValue"
                             | "DataCompositionSchemaParameter"
                     ) =>
             {
@@ -1367,7 +1403,10 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
                     node.assign(VALUE_RAW, Value::from(xml.as_str()));
                 }
             }
-            Init::Structure => {}
+            Init::Structure => {
+                let extra = additional_properties(ex, c)?;
+                node.set_tracked_structure(prop.en, extra);
+            }
         }
     }
     Ok(())

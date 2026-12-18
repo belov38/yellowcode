@@ -45,9 +45,59 @@ impl EventHandler {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandlerCallType {
+    Before,
+    After,
+    Override,
+}
+
+impl HandlerCallType {
+    pub(super) fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            None | Some("Before") => Some(Self::Before),
+            Some("After") => Some(Self::After),
+            Some("Override") => Some(Self::Override),
+            Some(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EventHandlerSlot {
+    pub handlers: Vec<(String, HandlerCallType)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FormEventChain {
+    pub slots: Vec<EventHandlerSlot>,
+}
+
+impl FormEventChain {
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(|s| s.handlers.is_empty())
+    }
+
+    pub fn handler_names(&self) -> Vec<&str> {
+        self.slots
+            .iter()
+            .flat_map(|s| s.handlers.iter().map(|(n, _)| n.as_str()))
+            .collect()
+    }
+
+    pub fn first_handler(&self) -> Option<&str> {
+        self.slots
+            .iter()
+            .flat_map(|s| s.handlers.iter())
+            .next()
+            .map(|(n, _)| n.as_str())
+    }
+}
+
 pub(super) struct HandlerContext<'a, 'c, 'f> {
     pub(super) methods: &'a [ServerMethod],
     pub(super) client: Option<&'a str>,
+    pub(super) ext_clients: &'a [String],
     pub(super) whole: bool,
     pub(super) commons: Option<&'a mut Commons<'c, 'f>>,
     pub(super) fields: Vec<String>,
@@ -117,18 +167,76 @@ pub(super) fn read_handlers(body: &[u8]) -> Result<Vec<RawHandler>, FormError> {
     Ok(out)
 }
 
+pub(super) fn read_slots(parent: Node) -> FormEventChain {
+    let mut slots = Vec::new();
+    for hs in parent
+        .children()
+        .filter(|n| n.is_element() && local(n) == "handlers")
+    {
+        let mut handlers = Vec::new();
+        for h in hs
+            .children()
+            .filter(|n| n.is_element() && local(n) == "handler")
+        {
+            let Some(name) = h.attribute("handlerName").filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let ct =
+                HandlerCallType::parse(h.attribute("callType")).unwrap_or(HandlerCallType::Before);
+            handlers.push((name.to_string(), ct));
+        }
+        slots.push(EventHandlerSlot { handlers });
+    }
+    FormEventChain { slots }
+}
+
+pub(super) fn read_event_chains(
+    body: &[u8],
+) -> Result<Vec<(Option<String>, String, FormEventChain)>, FormError> {
+    const A: &str = "logForm/elements";
+    let text = xml::value_text(body);
+    let doc = Document::parse(&text).map_err(|e| shape(A, e.to_string()))?;
+    let mut out = Vec::new();
+    for e in doc.root_element().descendants().filter(|n| {
+        n.is_element() && n.tag_name().namespace() == Some(NS_LF) && local(n) == "event"
+    }) {
+        if e.ancestors()
+            .any(|a| a.is_element() && local(&a) == "navigator")
+        {
+            continue;
+        }
+        let Some(id) = e.attribute("id") else {
+            continue;
+        };
+        let chain = read_slots(e);
+        if chain.is_empty() {
+            continue;
+        }
+        out.push((item_of(e), id.to_ascii_lowercase(), chain));
+    }
+    Ok(out)
+}
+
 pub(super) fn handlers_of(
     body: &[u8],
     cx: &mut HandlerContext,
 ) -> Result<Vec<EventHandler>, FormError> {
     let code = cx.client.map(Code::of);
+    let ext_codes: Vec<Code> = cx.ext_clients.iter().map(|s| Code::of(s)).collect();
     let items = super::items::read_elements(body)
         .map(|i| i.list)
         .unwrap_or_default();
     let mut out = Vec::new();
     for (item, event_id, handler, call_type) in read_handlers(body)? {
         let names = event_of(&event_id);
-        let (place, calls) = place_of(&handler, names, call_type.is_some(), code.as_ref(), cx);
+        let (place, calls) = place_of(
+            &handler,
+            names,
+            call_type.is_some(),
+            code.as_ref(),
+            &ext_codes,
+            cx,
+        );
         let reports = match (&place, &item, &code) {
             (HandlerPlace::Client, Some(group), Some(code))
                 if names.is_some_and(|(en, _)| en == "OnCurrentPageChange") =>
@@ -160,12 +268,19 @@ fn place_of(
     names: Option<(&str, &str)>,
     extension: bool,
     code: Option<&Code>,
+    ext_codes: &[Code],
     cx: &mut HandlerContext,
 ) -> (HandlerPlace, Vec<String>) {
     if find_method(cx.methods, handler).is_some()
         || names.is_some_and(|(en, _)| en.ends_with("AtServer"))
     {
         return (HandlerPlace::Server, Vec::new());
+    }
+    for ext_code in ext_codes.iter().rev() {
+        if let Some(body) = body_of(&ext_code.text, handler) {
+            let calls = calls_of(ext_code, body, cx.methods, cx.commons.as_deref_mut());
+            return (HandlerPlace::Client, calls);
+        }
     }
     let Some(code) = code else {
         return (

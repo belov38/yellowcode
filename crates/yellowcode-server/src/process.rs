@@ -221,6 +221,7 @@ pub struct RuntimeProcess {
     notice: OnceLock<Notice>,
     idle_clock_offset_ns: std::sync::atomic::AtomicU64,
     separation: OnceLock<LogSeparation>,
+    extension_logic: yellowcode_core::service::thin::ExtensionLogic,
 }
 
 struct LogSeparation {
@@ -252,6 +253,14 @@ fn opaque_id() -> Result<[u8; 16], ProcessError> {
 impl RuntimeProcess {
     pub fn refuse_web_services(&mut self, names: Vec<String>) {
         self.ws.extension = names;
+    }
+
+    pub fn set_extension_logic(&mut self, logic: yellowcode_core::service::thin::ExtensionLogic) {
+        self.extension_logic = logic;
+    }
+
+    pub(crate) fn extension_logic(&self) -> &yellowcode_core::service::thin::ExtensionLogic {
+        &self.extension_logic
     }
 
     pub fn open(
@@ -324,6 +333,7 @@ impl RuntimeProcess {
                 notice: OnceLock::new(),
                 idle_clock_offset_ns: std::sync::atomic::AtomicU64::new(0),
                 separation: OnceLock::new(),
+                extension_logic: yellowcode_core::service::thin::ExtensionLogic::default(),
             })
         }))
         .unwrap_or(Err(ProcessError::Internal))

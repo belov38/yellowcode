@@ -13,7 +13,8 @@ pub(crate) use accounting_balance_and_turnovers::{
 };
 pub(crate) mod accounting_balance_payload;
 pub use accounting_balance_payload::{
-    BalanceExt1L, BalanceExtEdL, BalanceExtSlotL, BalanceFieldCheckL, BalanceValueCheckL,
+    BalanceBuf, BalanceExt1L, BalanceExtEdL, BalanceExtSlotL, BalanceFieldCheckL,
+    BalanceValueCheckL,
 };
 mod accounting_security;
 pub use accounting_balance::{

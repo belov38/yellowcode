@@ -24,6 +24,29 @@ pub struct FormLayout {
     pub hyperlink_images: BTreeSet<String>,
     pub loaded_images: BTreeSet<String>,
     pub form_width: Option<u32>,
+    pub v85: bool,
+    pub group_scroll_on_compress: BTreeSet<String>,
+    pub group_show_as_card: BTreeSet<String>,
+    pub group_collapsible_btn_in_parent: BTreeSet<String>,
+    pub group_separate_panel: BTreeSet<String>,
+    table_main_fields: BTreeMap<String, Option<String>>,
+    table_hyperlinks: BTreeMap<String, TableHyperlinks>,
+    column_hyperlinks: BTreeMap<String, ColumnHyperlink>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TableHyperlinks {
+    choice_mode: bool,
+    multiple_choice: bool,
+    cell_hyperlinks_repr: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ColumnHyperlink {
+    mode: Option<String>,
+    explicit_hyperlink: bool,
+    repr: Option<String>,
+    display_variant: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -45,6 +68,14 @@ pub struct ItemSize {
     pub show_data: bool,
     pub title_plcm: Option<String>,
     pub height_in_table_rows: Option<u32>,
+    pub elem_type: Option<String>,
+    pub group_repr: Option<String>,
+    pub pages_tabs: Option<String>,
+    pub multi_line: bool,
+    pub orientation: Option<String>,
+    pub columns_count: Option<u32>,
+    pub radio_items: usize,
+    pub behavior: Option<String>,
     pub buttons: u32,
     pub sized: bool,
 }
@@ -85,6 +116,63 @@ impl FormLayout {
 
     pub fn is_folder_choice(&self, name: &str) -> bool {
         self.folder_choice.contains(name)
+    }
+
+    pub fn is_dlist_table(&self, table: &str) -> bool {
+        self.table_main_fields.contains_key(table)
+    }
+
+    pub fn dlist_main_field(&self, table: &str) -> Option<&str> {
+        self.table_main_fields
+            .get(table)
+            .and_then(Option::as_deref)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_dlist_main_field(&mut self, table: String, main_field: Option<String>) {
+        self.table_main_fields.insert(table, main_field);
+    }
+
+    pub fn table_choice_mode(&self, table: &str) -> bool {
+        self.table_hyperlinks
+            .get(table)
+            .is_some_and(|t| t.choice_mode)
+    }
+
+    pub fn table_multiple_choice(&self, table: &str) -> bool {
+        self.table_hyperlinks
+            .get(table)
+            .is_some_and(|t| t.multiple_choice)
+    }
+
+    pub fn table_cell_hyperlinks_repr(&self, table: &str) -> Option<&str> {
+        self.table_hyperlinks
+            .get(table)
+            .and_then(|t| t.cell_hyperlinks_repr.as_deref())
+    }
+
+    pub fn column_mode(&self, col: &str) -> Option<&str> {
+        self.column_hyperlinks
+            .get(col)
+            .and_then(|c| c.mode.as_deref())
+    }
+
+    pub fn column_explicit_hyperlink(&self, col: &str) -> bool {
+        self.column_hyperlinks
+            .get(col)
+            .is_some_and(|c| c.explicit_hyperlink)
+    }
+
+    pub fn column_hyperlink_repr(&self, col: &str) -> Option<&str> {
+        self.column_hyperlinks
+            .get(col)
+            .and_then(|c| c.repr.as_deref())
+    }
+
+    pub fn column_hyperlink_display_variant(&self, col: &str) -> Option<&str> {
+        self.column_hyperlinks
+            .get(col)
+            .and_then(|c| c.display_variant.as_deref())
     }
 
     pub fn items(&self) -> BTreeSet<&str> {
@@ -145,7 +233,11 @@ impl FormLayout {
                 self.apply_items(part, false);
             }
             if hippo.attribute("full") == Some("true") {
-                let mut l = FormLayout::default();
+                let mut l = FormLayout {
+                    v85: self.v85,
+                    table_main_fields: self.table_main_fields.clone(),
+                    ..FormLayout::default()
+                };
                 l.apply_items(hippo, true);
                 *self = l;
             }
@@ -235,43 +327,147 @@ impl FormLayout {
                 }
                 size.hor_stretch = flag("horStretch").or(size.hor_stretch);
                 size.ver_stretch = flag("verStretch").or(size.ver_stretch);
-                if name.is_empty()
-                    && elem
-                        .attributes()
-                        .any(|a| a.name() == "type" && a.value().ends_with("Form"))
-                {
+                let xsi_type = elem
+                    .attributes()
+                    .find(|a| a.name() == "type")
+                    .map(|a| a.value().rsplit(':').next().unwrap_or(a.value()));
+                if let Some(t) = xsi_type {
+                    size.elem_type = Some(t.to_string());
+                    match t {
+                        "LogGroup" => {
+                            if let Some(r) = elem.attribute("repr") {
+                                size.group_repr = Some(r.to_string());
+                            }
+                            if let Some(bhv) = elem.attribute("behavior") {
+                                size.behavior = Some(bhv.to_string());
+                            }
+                        }
+                        "Pages" => {
+                            if let Some(tabs) = elem.attribute("tabs") {
+                                size.pages_tabs = Some(tabs.to_string());
+                            }
+                        }
+                        "TextBox" => {
+                            if let Some(ml) = flag("multiLine") {
+                                size.multi_line = ml;
+                            }
+                        }
+                        "ProgressBar" | "TrackBar" | "RadioGroup" => {
+                            if let Some(ori) = elem.attribute("orientation") {
+                                size.orientation = Some(ori.to_string());
+                            }
+                            if let Some(cnt) = num(elem, "clmnsCnt") {
+                                size.columns_count = Some(cnt);
+                            }
+                            if let Some(titles) = elem.children().find(|n| {
+                                n.tag_name().namespace() == Some(NS_HIPPO)
+                                    && n.tag_name().name() == "titles"
+                            }) {
+                                size.radio_items = titles
+                                    .children()
+                                    .filter(|c| c.tag_name().name() == "item")
+                                    .count();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if name.is_empty() && xsi_type == Some("Form") {
                     self.form_width = num(elem, "width").filter(|&w| w > 0).or(self.form_width);
                 }
-                if full && !name.is_empty() && elem.attributes().any(|a| a.name() == "type") {
+                if full && !name.is_empty() && xsi_type.is_some() {
                     self.typed_elems = true;
                 }
-                if elem
-                    .attributes()
-                    .any(|a| a.name() == "type" && a.value().ends_with("TableColumn"))
-                    && let Some(f) = elem.attribute("format").filter(|f| !f.is_empty())
-                {
-                    self.column_formats
-                        .insert(form_item(name).to_string(), f.to_string());
+                if xsi_type == Some("Table") {
+                    let entry = self
+                        .table_hyperlinks
+                        .entry(form_item(name).to_string())
+                        .or_default();
+                    if let Some(cm) = flag("choiceMode") {
+                        entry.choice_mode = cm;
+                    }
+                    if let Some(mc) = flag("multipleChoice") {
+                        entry.multiple_choice = mc;
+                    }
+                    if let Some(repr) = elem.attribute("cellHyperlinksRepresentation") {
+                        entry.cell_hyperlinks_repr = Some(repr.to_string());
+                    }
                 }
-                if elem
-                    .attributes()
-                    .any(|a| a.name() == "type" && a.value().ends_with("LogGroup"))
-                    && let Some(bk) = elem.children().find(|n| {
-                        n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "bkClr"
+                if xsi_type == Some("TableColumn") {
+                    if let Some(f) = elem.attribute("format").filter(|f| !f.is_empty()) {
+                        self.column_formats
+                            .insert(form_item(name).to_string(), f.to_string());
+                    }
+                    let entry = self
+                        .column_hyperlinks
+                        .entry(form_item(name).to_string())
+                        .or_default();
+                    if let Some(m) = elem.attribute("mode") {
+                        entry.mode = Some(m.to_string());
+                    }
+                    if let Some(h) = flag("hyper") {
+                        entry.explicit_hyperlink = h;
+                    }
+                    if let Some(r) = elem.attribute("cellHyperlinkRepresentation") {
+                        entry.repr = Some(r.to_string());
+                    }
+                    if let Some(v) = elem.attribute("cellHyperlinkDisplayVariant") {
+                        entry.display_variant = Some(v.to_string());
+                    }
+                }
+                if xsi_type == Some("Pages") && name.ends_with("#scrl") {
+                    self.group_scroll_on_compress
+                        .insert(form_item(name).to_string());
+                }
+                if xsi_type == Some("SeparatePanel")
+                    && let Some(e) = elem.children().find(|n| {
+                        n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "e"
                     })
                 {
-                    let nil = bk
-                        .attributes()
-                        .any(|a| a.name() == "nil" && a.value() == "true");
-                    let non_auto = !nil
-                        && bk.text().is_some_and(|t| {
-                            let t = t.trim();
-                            !t.is_empty() && !t.eq_ignore_ascii_case("auto")
-                        });
-                    if non_auto {
-                        self.group_back_color.insert(form_item(name).to_string());
-                    } else {
-                        self.group_back_color.remove(form_item(name));
+                    let fi = e.attribute("formItem").unwrap_or_else(|| form_item(name));
+                    if !fi.is_empty() {
+                        self.group_separate_panel.insert(fi.to_string());
+                    }
+                }
+                if xsi_type == Some("LogGroup") {
+                    let fi = form_item(name).to_string();
+                    if let Some(sc) = flag("scrollOnCompress") {
+                        if sc && elem.attribute("behavior") != Some("PopUp") {
+                            self.group_scroll_on_compress.insert(fi.clone());
+                        } else if !sc {
+                            self.group_scroll_on_compress.remove(&fi);
+                        }
+                    }
+                    if let Some(card) = flag("showAsCard") {
+                        if card {
+                            self.group_show_as_card.insert(fi.clone());
+                        } else {
+                            self.group_show_as_card.remove(&fi);
+                        }
+                    }
+                    if let Some(btn_in_parent) = flag("collapsibleButtonInParentElement") {
+                        if btn_in_parent {
+                            self.group_collapsible_btn_in_parent.insert(fi.clone());
+                        } else {
+                            self.group_collapsible_btn_in_parent.remove(&fi);
+                        }
+                    }
+                    if let Some(bk) = elem.children().find(|n| {
+                        n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "bkClr"
+                    }) {
+                        let nil = bk
+                            .attributes()
+                            .any(|a| a.name() == "nil" && a.value() == "true");
+                        let non_auto = !nil
+                            && bk.text().is_some_and(|t| {
+                                let t = t.trim();
+                                !t.is_empty() && !t.eq_ignore_ascii_case("auto")
+                            });
+                        if non_auto {
+                            self.group_back_color.insert(fi);
+                        } else {
+                            self.group_back_color.remove(&fi);
+                        }
                     }
                 }
                 if elem
@@ -429,10 +625,17 @@ impl FormLayout {
         self.parents.retain(|n, _| !gone.contains(n));
         self.sizes.retain(|n, _| !gone.contains(n));
         for g in &gone {
-            self.quick_choice.remove(form_item(g));
-            self.folder_choice.remove(form_item(g));
-            self.group_back_color.remove(form_item(g));
-            self.picture_buttons.remove(form_item(g));
+            let fi = form_item(g);
+            self.quick_choice.remove(fi);
+            self.folder_choice.remove(fi);
+            self.group_back_color.remove(fi);
+            self.group_scroll_on_compress.remove(fi);
+            self.group_show_as_card.remove(fi);
+            self.group_collapsible_btn_in_parent.remove(fi);
+            self.group_separate_panel.remove(fi);
+            self.picture_buttons.remove(fi);
+            self.table_hyperlinks.remove(fi);
+            self.column_hyperlinks.remove(fi);
             self.item_refs.remove(g);
         }
     }
@@ -447,21 +650,39 @@ impl<R: RandomSource> Session<R> {
             .login_info()
             .and_then(|i| i.roles_id.clone())
             .unwrap_or_else(|| "0".to_string());
-        let path = layouter_query(
+        let eff_conf = if run.form.id.starts_with("urn:form:ext:") {
+            run.form.confver.as_deref().unwrap_or(&run.conf)
+        } else {
+            &run.conf
+        };
+        let mut path = layouter_query(
             &self.version.clone(),
             &crate::object::form_id_query(&run.form.id),
-            &run.conf,
+            eff_conf,
             &roles,
             run.form.fover.as_deref(),
             &run.form.fop,
             self.iweb(),
         );
+        if run.form.id.starts_with("urn:form:ext:")
+            && let Some(alt) = run.form.alt_id.as_deref()
+        {
+            path.push_str("&altFormId=");
+            path.push_str(&crate::object::form_id_query(alt));
+        }
         let h = self.headers("application/xml", false, false);
         let read = self
             .step("logForm/layouter", "GET", &path, &h, &[], &[200])
             .and_then(|resp| Self::decoded(&resp));
         match read.map(|body| FormLayout::read(&body)) {
             Ok(Some(mut l)) => {
+                l.v85 = (self.iweb() & 0xc0) != 0;
+                for list in &run.lists {
+                    if let Some(it) = run.item(list.table) {
+                        l.table_main_fields
+                            .insert(it.name.clone(), list.roles.main_field.clone());
+                    }
+                }
                 if let Some(t) = run.opening_layout.take() {
                     l.apply_answer(&t);
                 }

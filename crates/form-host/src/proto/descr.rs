@@ -25,6 +25,9 @@ pub(crate) const PICTURE: &str = "e6f51714-91cb-4dce-94fe-90ae3e3e1ad1";
 pub(crate) const UUID: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
 const CATALOG_M12: &str = UUID;
 const VALUE_STORAGE: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
+const BINARY_DATA: &str = "87126200-3e98-44e0-b931-ccb1d7edc497";
+const UNDEFINED_UUID: &str = "ee8d3e7c-f930-4a76-8aad-4ff9083a6ea6";
+const ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
 const DATA_VERSION_ID: &str = "0:d76ce62e-8a83-411b-a657-26aefb7346c8";
 pub(crate) const SOURCE_LINE_ID: &str = "0:ea567876-4490-492c-9f16-52943bd0db4c";
 pub(crate) const RECORD_TYPE: &str = "5a49abd5-936d-4f46-8499-9cb204efe378";
@@ -49,6 +52,7 @@ pub(crate) struct FieldType {
     pub(crate) fixed_length: bool,
     pub(crate) number: Option<(u32, u32, bool)>,
     pub(crate) date: Option<DateFractions>,
+    pub(crate) binary: Option<(u32, bool)>,
     pub(crate) type_set: Option<String>,
 }
 
@@ -73,11 +77,15 @@ impl FieldType {
     }
 
     fn attrs(&self) -> Vec<(&'static str, String)> {
-        let mut a = Vec::new();
-        if let Some(l) = self.length {
-            a.push(("length", l.to_string()));
+        if self.ids.is_empty() {
+            return Vec::new();
         }
-        if let Some((d, f, nonneg)) = self.number {
+        let has_num = self.ids.iter().any(|id| id == NUMBER);
+        let has_str = self.ids.iter().any(|id| id == STRING);
+        let has_date = self.ids.iter().any(|id| id == DATE);
+        let has_bin = self.ids.iter().any(|id| id == BINARY_DATA);
+        let mut a = Vec::new();
+        if has_num && let Some((d, f, nonneg)) = self.number {
             if d != 10 {
                 a.push(("digits", d.to_string()));
             }
@@ -88,10 +96,28 @@ impl FieldType {
                 a.push(("unsigned", "true".to_string()));
             }
         }
-        match self.date {
-            Some(DateFractions::Date) => a.push(("dateFraction", "Date".to_string())),
-            Some(DateFractions::Time) => a.push(("dateFraction", "Time".to_string())),
-            _ => {}
+        if has_str {
+            if let Some(l) = self.length {
+                a.push(("length", l.to_string()));
+            }
+            if self.fixed_length {
+                a.push(("fixed", "true".to_string()));
+            }
+        }
+        if has_date {
+            match self.date {
+                Some(DateFractions::Date) => a.push(("dateFraction", "Date".to_string())),
+                Some(DateFractions::Time) => a.push(("dateFraction", "Time".to_string())),
+                _ => {}
+            }
+        }
+        if has_bin && let Some((len, fixed)) = self.binary {
+            if len != 0 {
+                a.push(("binaryLength", len.to_string()));
+            }
+            if fixed {
+                a.push(("binaryFixed", "true".to_string()));
+            }
         }
         a
     }
@@ -209,61 +235,321 @@ fn type_id(cfg: &Configuration, name: &str) -> Option<String> {
         .types
         .iter()
         .find(|(_, n)| n.as_str() == name)
-        .map(|(id, _)| id.to_string())
+        .map(|(id, _)| id.to_string().to_lowercase())
+}
+
+fn general_type_set_spec(q: &str) -> Option<(&'static str, Option<&'static str>)> {
+    Some(match q {
+        "cfg:AnyRef" | "cfg:AnyIBRef" | "ent:AnyRef" | "ent:AnyIBRef" => {
+            ("280f5f0e-9c8a-49cc-bf6d-4d296cc17a63", None)
+        }
+        "cfg:CatalogRef" => ("e2cb8e3e-31d7-4ebb-8cd2-3187c9586dce", Some("CatalogRef.")),
+        "cfg:CatalogObject" => (
+            "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
+            Some("CatalogObject."),
+        ),
+        "cfg:DocumentRef" => ("f72bc2d7-45ee-4e28-84f8-87e13876a85b", Some("DocumentRef.")),
+        "cfg:DocumentObject" => (
+            "38bfd075-3e63-4aaa-a93e-94521380d579",
+            Some("DocumentObject."),
+        ),
+        "cfg:EnumRef" => ("474c3bf6-08b5-4ddc-a2ad-989cedf11583", Some("EnumRef.")),
+        "cfg:ChartOfCharacteristicTypesRef" => (
+            "8f03014d-120b-4706-a0d8-d914e8fb56f3",
+            Some("ChartOfCharacteristicTypesRef."),
+        ),
+        "cfg:ChartOfCharacteristicTypesObject" => (
+            "99892482-ed55-4fb5-a7f7-20888820a758",
+            Some("ChartOfCharacteristicTypesObject."),
+        ),
+        "cfg:ChartOfAccountsRef" => (
+            "71b5c8fd-60d6-4b3f-abd6-99e41a45d05c",
+            Some("ChartOfAccountsRef."),
+        ),
+        "cfg:ChartOfAccountsObject" => (
+            "ac606d60-0209-4159-8e4c-794bc091ce38",
+            Some("ChartOfAccountsObject."),
+        ),
+        "cfg:ChartOfCalculationTypesRef" => (
+            "58624d2c-d2af-4161-bd55-e2c2e2f2c0e6",
+            Some("ChartOfCalculationTypesRef."),
+        ),
+        "cfg:ChartOfCalculationTypesObject" => (
+            "593cd424-0877-470d-91f9-b90a982059b4",
+            Some("ChartOfCalculationTypesObject."),
+        ),
+        "cfg:ExchangePlanRef" => (
+            "b07cb0a1-1ca9-4efd-8824-140e7c7fe683",
+            Some("ExchangePlanRef."),
+        ),
+        "cfg:ExchangePlanObject" => (
+            "0a52f9de-73ea-4507-81e8-66217bead73a",
+            Some("ExchangePlanObject."),
+        ),
+        "cfg:BusinessProcessRef" => (
+            "1ea9fa7c-007b-4d21-8e10-1c311e80703f",
+            Some("BusinessProcessRef."),
+        ),
+        "cfg:BusinessProcessObject" => (
+            "214fa4d8-6ba4-4748-a5e1-6332b5887780",
+            Some("BusinessProcessObject."),
+        ),
+        "cfg:BusinessProcessRoutePointRef" => (
+            "11e5f865-1501-40c6-b4d4-022095a296a5",
+            Some("BusinessProcessRoutePointRef."),
+        ),
+        "cfg:TaskRef" => ("f2e2c026-7780-42d0-8008-4d5ba4a2432e", Some("TaskRef.")),
+        "cfg:TaskObject" => ("6291e9b3-8df5-44e1-b6b2-d9fe008016c0", Some("TaskObject.")),
+        "cfg:ConstantValueManager" => (
+            "cc48cafe-e438-41a6-a8fc-b4e5abc0f313",
+            Some("ConstantValueManager."),
+        ),
+        "cfg:InformationRegisterRecordSet" => (
+            "07a69271-b204-40d7-842e-a5ce48c0c9bc",
+            Some("InformationRegisterRecordSet."),
+        ),
+        "cfg:AccumulationRegisterRecordSet" => (
+            "90639d75-0c70-4dce-994e-17840d13a3e3",
+            Some("AccumulationRegisterRecordSet."),
+        ),
+        "cfg:AccountingRegisterRecordSet" => (
+            "725c537f-a2e4-4714-85c4-77a4e36fb9eb",
+            Some("AccountingRegisterRecordSet."),
+        ),
+        "cfg:CalculationRegisterRecordSet" => (
+            "7d1d8e6f-ac14-4591-9de5-ac13d7220fa9",
+            Some("CalculationRegisterRecordSet."),
+        ),
+        "cfg:CalculationRegisterRecalculationRecordSet" => (
+            "c18ca26c-c18e-4da0-af61-fe6160d9ad11",
+            Some("CalculationRegisterRecalculationRecordSet."),
+        ),
+        "cfg:SequenceRecordSet" => (
+            "8c14f598-c69f-412d-bc22-8bd651798244",
+            Some("SequenceRecordSet."),
+        ),
+        _ => return None,
+    })
+}
+
+fn md_type_set_target<'a>(
+    cfg: &'a Configuration,
+    q: &str,
+) -> Option<(String, Option<&'a TypeDescription>)> {
+    if let Some(name) = q.strip_prefix("cfg:Characteristic.") {
+        let obj = cfg.objects.iter().find(|o| {
+            o.kind == MdKind::ChartOfCharacteristicTypes && crate::names::same(&o.name, name)
+        })?;
+        let uuid = obj
+            .generated_types
+            .iter()
+            .find(|g| g.category == "Characteristic")
+            .map(|g| g.type_id.to_string().to_lowercase())
+            .or_else(|| type_id(cfg, &format!("Characteristic.{}", obj.name)))
+            .unwrap_or_else(|| obj.id.to_string().to_lowercase());
+        let inner = match obj.prop("Type") {
+            Some(Value::Type(td)) => Some(td),
+            _ => None,
+        };
+        return Some((uuid, inner));
+    }
+    if let Some(name) = q.strip_prefix("cfg:DefinedType.") {
+        let obj = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::DefinedType && crate::names::same(&o.name, name))?;
+        let uuid = obj
+            .generated_types
+            .iter()
+            .find(|g| g.category == "DefinedType")
+            .map(|g| g.type_id.to_string().to_lowercase())
+            .or_else(|| type_id(cfg, &format!("DefinedType.{}", obj.name)))
+            .unwrap_or_else(|| obj.id.to_string().to_lowercase());
+        let inner = match obj.prop("Type") {
+            Some(Value::Type(td)) => Some(td),
+            _ => None,
+        };
+        return Some((uuid, inner));
+    }
+    None
+}
+
+fn direct_qname_uuid(cfg: &Configuration, q: &str) -> Result<String, DescrError> {
+    let id = match q {
+        "xs:string" => STRING.to_string(),
+        "xs:decimal" => NUMBER.to_string(),
+        "xs:boolean" => BOOLEAN.to_string(),
+        "xs:dateTime" => DATE.to_string(),
+        "xs:base64Binary" => BINARY_DATA.to_string(),
+        "cfg:DynamicList" => DYNAMIC_LIST.to_string(),
+        "v8:UUID" => UUID.to_string(),
+        "v8:ValueStorage" => VALUE_STORAGE.to_string(),
+        "v8:ValueListType" => VALUE_LIST.to_string(),
+        "v8:StandardPeriod" => STANDARD_PERIOD.to_string(),
+        "v8:TypeDescription" => TYPE_DESCRIPTION.to_string(),
+        "v8ui:Picture" => PICTURE.to_string(),
+        "dcsset:SettingsComposer" => settings_composer_type_id()
+            .ok_or_else(|| DescrError::Unobserved("the type of a settings composer".into()))?,
+        "dcsset:AvailableFields" => DCS_AVAILABLE_FIELDS.to_string(),
+        "dcscor:Field" => DCS_FIELD.to_string(),
+        "dcsset:GroupItemField" => DCS_GROUP_ITEM_FIELD.to_string(),
+        "dcsset:ConditionalAppearanceItem" => DCS_COND_APPEARANCE_ITEM.to_string(),
+        "v8:Array" => ARRAY.to_string(),
+        _ => {
+            if let Some((uuid, _)) = general_type_set_spec(q) {
+                uuid.to_string()
+            } else if let Some((uuid, _)) = md_type_set_target(cfg, q) {
+                uuid
+            } else if let Some(applied) = q.strip_prefix("cfg:") {
+                type_id(cfg, applied)
+                    .ok_or_else(|| DescrError::Unobserved(format!("form attribute type {q}")))?
+            } else {
+                platform_type_id(q)
+                    .ok_or_else(|| DescrError::Unobserved(format!("form attribute type {q}")))?
+            }
+        }
+    };
+    Ok(id)
+}
+
+fn finalize_ids(ids: &mut Vec<String>) {
+    ids.retain(|id| !id.is_empty() && id != UNDEFINED_UUID && id != ZERO_UUID);
+    ids.sort();
+    ids.dedup();
+}
+
+fn expand_stage2(
+    cfg: &Configuration,
+    entries: &[(String, String)],
+    out: &mut FieldType,
+) -> Result<(), DescrError> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    for (uuid, q) in sorted {
+        if let Some((_, prefix)) = general_type_set_spec(&q) {
+            match prefix {
+                None => out.ids.extend(any_ref_ids(cfg)),
+                Some(p) => out.ids.extend(
+                    cfg.index
+                        .types
+                        .iter()
+                        .filter(|(_, n)| n.starts_with(p))
+                        .map(|(id, _)| id.to_string().to_lowercase()),
+                ),
+            }
+            continue;
+        }
+        if let Some((_, inner_opt)) = md_type_set_target(cfg, &q) {
+            let Some(inner) = inner_opt else {
+                continue;
+            };
+            for r in &inner.types {
+                let mq = r.name.to_string();
+                let mid = direct_qname_uuid(cfg, &mq)?;
+                out.ids.push(mid.clone());
+                match mid.as_str() {
+                    DATE => {
+                        out.date = Some(inner.date.unwrap_or(DateFractions::DateTime));
+                    }
+                    NUMBER => {
+                        out.number = Some(
+                            inner
+                                .number
+                                .map_or((10, 0, false), |n| (n.digits, n.fraction, n.nonnegative)),
+                        );
+                    }
+                    STRING => {
+                        out.length = Some(inner.string.map_or(0, |s| s.length));
+                        out.fixed_length = inner.string.is_some_and(|s| s.fixed);
+                    }
+                    BINARY_DATA => {
+                        out.binary = Some((0, false));
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        out.ids.push(uuid);
+    }
+    finalize_ids(&mut out.ids);
+    Ok(())
 }
 
 fn type_of(cfg: &Configuration, t: &TypeDescription) -> Result<FieldType, DescrError> {
+    let single_q = (t.types.len() == 1).then(|| t.types[0].name.to_string());
+    let effective = if let Some(q) = single_q.as_deref()
+        && q.starts_with("cfg:DefinedType.")
+        && let Some((_, Some(inner))) = md_type_set_target(cfg, q)
+        && !inner.types.is_empty()
+    {
+        inner
+    } else {
+        t
+    };
+
+    let mut out = FieldType {
+        length: effective.string.map(|s| s.length).or_else(|| {
+            effective
+                .types
+                .iter()
+                .any(|r| r.name.to_string() == "xs:string")
+                .then_some(0)
+        }),
+        fixed_length: effective.string.is_some_and(|s| s.fixed),
+        number: effective
+            .number
+            .map(|n| (n.digits, n.fraction, n.nonnegative))
+            .or_else(|| {
+                effective
+                    .types
+                    .iter()
+                    .any(|r| r.name.to_string() == "xs:decimal")
+                    .then_some((10, 0, false))
+            }),
+        date: effective.date.or_else(|| {
+            effective
+                .types
+                .iter()
+                .any(|r| r.name.to_string() == "xs:dateTime")
+                .then_some(DateFractions::DateTime)
+        }),
+        binary: effective
+            .types
+            .iter()
+            .any(|r| r.name.to_string() == "xs:base64Binary")
+            .then_some((0, false)),
+        ..FieldType::default()
+    };
+
+    let mut entries = Vec::with_capacity(effective.types.len());
+    for r in &effective.types {
+        let q = r.name.to_string();
+        let uuid = direct_qname_uuid(cfg, &q).map_err(|_| {
+            if r.set {
+                DescrError::Unobserved(format!("type set {q}"))
+            } else {
+                DescrError::Unobserved(format!("type {q}"))
+            }
+        })?;
+        entries.push((uuid, q));
+    }
+    expand_stage2(cfg, &entries, &mut out)?;
+
     if let [r] = t.types.as_slice()
         && r.set
-        && let Some(chart_name) = r.name.to_string().strip_prefix("cfg:Characteristic.")
     {
-        let chart = cfg
-            .objects
-            .iter()
-            .find(|o| o.kind == MdKind::ChartOfCharacteristicTypes && o.name == chart_name)
-            .ok_or_else(|| DescrError::Unobserved(format!("type set {}", r.name)))?;
-        let Some(Value::Type(ct)) = chart.prop("Type") else {
-            return Err(DescrError::Unobserved(format!(
-                "type set {} without Type",
-                r.name
-            )));
-        };
-        let mut out = type_of(cfg, ct)?;
-        out.ids.sort();
-        out.ids.dedup();
-        out.type_set = Some(r.name.to_string());
-        return Ok(out);
-    }
-    let mut out = FieldType::default();
-    for r in &t.types {
         let q = r.name.to_string();
-        let id = match q.as_str() {
-            "xs:string" => {
-                out.length = Some(t.string.map_or(0, |s| s.length));
-                out.fixed_length = t.string.is_some_and(|s| s.fixed);
-                STRING.to_string()
-            }
-            "xs:decimal" => {
-                let n = t.number;
-                out.number =
-                    Some(n.map_or((10, 0, false), |n| (n.digits, n.fraction, n.nonnegative)));
-                NUMBER.to_string()
-            }
-            "xs:boolean" => BOOLEAN.to_string(),
-            "xs:dateTime" => {
-                out.date = Some(t.date.unwrap_or(DateFractions::DateTime));
-                DATE.to_string()
-            }
-            "v8:UUID" => UUID.to_string(),
-            "v8:ValueStorage" => VALUE_STORAGE.to_string(),
-            "v8:ValueListType" => VALUE_LIST.to_string(),
-            q => match q.strip_prefix("cfg:") {
-                Some(applied) => type_id(cfg, applied)
-                    .ok_or_else(|| DescrError::Unobserved(format!("type {q}")))?,
-                None => return Err(DescrError::Unobserved(format!("type {q}"))),
-            },
-        };
-        out.ids.push(id);
+        if q.starts_with("cfg:Characteristic.") {
+            out.type_set = Some(q);
+        } else if matches!(
+            q.as_str(),
+            "cfg:AnyRef" | "cfg:AnyIBRef" | "ent:AnyRef" | "ent:AnyIBRef"
+        ) {
+            out.type_set = Some("cfg:AnyRef".to_string());
+        } else if general_type_set_spec(&q).is_some() {
+            out.type_set = Some(q);
+        }
     }
     Ok(out)
 }
@@ -285,16 +571,7 @@ fn any_ref_ids(cfg: &Configuration) -> Vec<String> {
         .types
         .iter()
         .filter(|(_, n)| KINDS.iter().any(|k| n.starts_with(k)))
-        .map(|(id, _)| id.to_string())
-        .collect()
-}
-
-fn exchange_plan_ref_ids(cfg: &Configuration) -> Vec<String> {
-    cfg.index
-        .types
-        .iter()
-        .filter(|(_, n)| n.starts_with("ExchangePlanRef."))
-        .map(|(id, _)| id.to_string())
+        .map(|(id, _)| id.to_string().to_lowercase())
         .collect()
 }
 
@@ -308,11 +585,13 @@ pub(crate) fn added_type(
     let Some(td) = bsl_stdlib::type_description_of(types) else {
         return Ok(out);
     };
+    let mut entries: Vec<(String, String)> = Vec::new();
     for &t in td.types() {
-        let id = match t {
+        match t {
             TypeId::STRING => {
                 out.length = Some(td.string().length);
-                STRING.to_string()
+                out.fixed_length = td.string().allowed == bsl_stdlib::AllowedLength::Fixed;
+                entries.push((STRING.to_string(), "xs:string".to_string()));
             }
             TypeId::NUMBER => {
                 let n = td.number();
@@ -321,118 +600,132 @@ pub(crate) fn added_type(
                     n.fraction,
                     n.sign == bsl_stdlib::AllowedSign::Nonnegative,
                 ));
-                NUMBER.to_string()
+                entries.push((NUMBER.to_string(), "xs:decimal".to_string()));
             }
-            TypeId::BOOL => BOOLEAN.to_string(),
+            TypeId::BOOL => entries.push((BOOLEAN.to_string(), "xs:boolean".to_string())),
             TypeId::DATE => {
                 out.date = Some(match td.date().parts {
                     bsl_stdlib::DateParts::Date => DateFractions::Date,
                     bsl_stdlib::DateParts::Time => DateFractions::Time,
                     bsl_stdlib::DateParts::DateTime => DateFractions::DateTime,
                 });
-                DATE.to_string()
+                entries.push((DATE.to_string(), "xs:dateTime".to_string()));
             }
             t if t == crate::names::type_id("СписокЗначений") => {
-                VALUE_LIST.to_string()
+                entries.push((VALUE_LIST.to_string(), "v8:ValueListType".to_string()));
             }
-            t => ex
-                .runtime()
-                .types()
-                .app_type(t)
-                .and_then(|i| type_id(cfg, &i.name_en))
-                .ok_or_else(|| DescrError::Unobserved("the type of an added attribute".into()))?,
-        };
-        out.ids.push(id);
+            t if t == crate::names::type_id("СтандартныйПериод") => {
+                entries.push((STANDARD_PERIOD.to_string(), "v8:StandardPeriod".to_string()));
+            }
+            t if t == crate::names::type_id("УникальныйИдентификатор") => {
+                entries.push((UUID.to_string(), "v8:UUID".to_string()));
+            }
+            t if t == crate::names::type_id("ДвоичныеДанные") => {
+                out.binary = Some((0, false));
+                entries.push((BINARY_DATA.to_string(), "xs:base64Binary".to_string()));
+            }
+            t if t == crate::names::type_id("ХранилищеЗначения") => {
+                entries.push((VALUE_STORAGE.to_string(), "v8:ValueStorage".to_string()));
+            }
+            t if t == crate::names::type_id("ОписаниеТипов") => {
+                entries.push((
+                    TYPE_DESCRIPTION.to_string(),
+                    "v8:TypeDescription".to_string(),
+                ));
+            }
+            t if t == crate::names::type_id("ФорматированнаяСтрока") => {
+                entries.push((
+                    FORMATTED_STRING.to_string(),
+                    "v8ui:FormattedString".to_string(),
+                ));
+            }
+            t if t == crate::names::type_id("Картинка") => {
+                entries.push((PICTURE.to_string(), "v8ui:Picture".to_string()));
+            }
+            t => {
+                let q = ex
+                    .runtime()
+                    .types()
+                    .app_type(t)
+                    .map(|i| format!("cfg:{}", i.name_en))
+                    .ok_or_else(|| {
+                        DescrError::Unobserved("the type of an added attribute".into())
+                    })?;
+                let uuid = direct_qname_uuid(cfg, &q)
+                    .map_err(|_| DescrError::Unobserved("the type of an added attribute".into()))?;
+                entries.push((uuid, q));
+            }
+        }
     }
+    if let [(_, q)] = entries.as_slice()
+        && q.starts_with("cfg:DefinedType.")
+        && let Some((_, Some(inner))) = md_type_set_target(cfg, q)
+        && !inner.types.is_empty()
+    {
+        return type_of(cfg, inner);
+    }
+    expand_stage2(cfg, &entries, &mut out)?;
     Ok(out)
 }
 
 pub(crate) fn type_element(out: &mut String, t: &FieldType) {
     let mut ids = t.ids.clone();
-    ids.sort();
+    finalize_ids(&mut ids);
     let a = t.attrs();
     let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
     leaf(out, "uo:type", &a, &ids.join(" "));
 }
 
 fn form_type(cfg: &Configuration, t: &form_model::TypeDesc) -> Result<FieldType, DescrError> {
+    if let [single] = t.types.as_slice()
+        && single.starts_with("cfg:DefinedType.")
+        && let Some((_, Some(inner))) = md_type_set_target(cfg, single)
+        && !inner.types.is_empty()
+    {
+        return type_of(cfg, inner);
+    }
+
     let mut out = FieldType::default();
+    let mut entries = Vec::with_capacity(t.types.len());
     for q in &t.types {
-        let id = match q.as_str() {
+        match q.as_str() {
             "xs:string" => {
                 out.length = Some(t.string_len.unwrap_or(0));
-                STRING.to_string()
             }
             "xs:decimal" => {
                 let (d, f) = t.number.unwrap_or((10, 0));
                 out.number = Some((d, f, false));
-                NUMBER.to_string()
             }
-            "xs:boolean" => BOOLEAN.to_string(),
             "xs:dateTime" => {
                 out.date = Some(match t.date {
                     Some(form_model::DateParts::Date) => DateFractions::Date,
                     Some(form_model::DateParts::Time) => DateFractions::Time,
                     _ => DateFractions::DateTime,
                 });
-                DATE.to_string()
             }
-            "cfg:DynamicList" => DYNAMIC_LIST.to_string(),
-            "v8:UUID" => UUID.to_string(),
-            "v8:ValueStorage" => VALUE_STORAGE.to_string(),
-            "v8:ValueListType" => VALUE_LIST.to_string(),
-            "v8:StandardPeriod" => STANDARD_PERIOD.to_string(),
-            "v8:TypeDescription" => TYPE_DESCRIPTION.to_string(),
-            "v8ui:Picture" => PICTURE.to_string(),
-            "dcsset:SettingsComposer" => settings_composer_type_id()
-                .ok_or_else(|| DescrError::Unobserved("the type of a settings composer".into()))?,
-            "dcsset:AvailableFields" => DCS_AVAILABLE_FIELDS.to_string(),
-            "dcscor:Field" => DCS_FIELD.to_string(),
-            "dcsset:GroupItemField" => DCS_GROUP_ITEM_FIELD.to_string(),
-            "dcsset:ConditionalAppearanceItem" => DCS_COND_APPEARANCE_ITEM.to_string(),
-            "v8:Array" => ARRAY.to_string(),
-            "cfg:AnyIBRef" => {
-                out.ids.extend(any_ref_ids(cfg));
-                if t.types.len() == 1 {
-                    out.type_set = Some("cfg:AnyRef".to_string());
-                }
-                continue;
+            "xs:base64Binary" => {
+                out.binary = Some((0, false));
             }
-            "cfg:AnyRef" => {
-                out.ids.extend(any_ref_ids(cfg));
+            _ => {}
+        }
+        let uuid = direct_qname_uuid(cfg, q)?;
+        entries.push((uuid, q.clone()));
+    }
+    expand_stage2(cfg, &entries, &mut out)?;
+
+    if t.types.len() == 1 {
+        let q = t.types[0].as_str();
+        match q {
+            "cfg:AnyIBRef" | "cfg:AnyRef" | "ent:AnyRef" | "ent:AnyIBRef" => {
                 out.type_set = Some("cfg:AnyRef".to_string());
-                continue;
             }
-            "cfg:ExchangePlanRef" => {
-                out.ids.extend(exchange_plan_ref_ids(cfg));
-                if t.types.len() == 1 {
-                    out.type_set = Some("cfg:ExchangePlanRef".to_string());
-                }
-                continue;
+            _ if q.starts_with("cfg:Characteristic.") || general_type_set_spec(q).is_some() => {
+                out.type_set = Some(q.to_string());
             }
-            "cfg:DocumentRef" | "cfg:CatalogRef" => {
-                let prefix = format!("{}.", &q[4..]);
-                out.ids.extend(
-                    cfg.index
-                        .types
-                        .iter()
-                        .filter(|(_, n)| n.starts_with(&prefix))
-                        .map(|(id, _)| id.to_string()),
-                );
-                if t.types.len() == 1 {
-                    out.type_set = Some(q.to_string());
-                }
-                continue;
-            }
-            q => match q.strip_prefix("cfg:") {
-                Some(applied) if applied.contains("Ref.") => type_id(cfg, applied)
-                    .ok_or_else(|| DescrError::Unobserved(format!("type {q}")))?,
-                None => platform_type_id(q)
-                    .ok_or_else(|| DescrError::Unobserved(format!("form attribute type {q}")))?,
-                _ => return Err(DescrError::Unobserved(format!("form attribute type {q}"))),
-            },
-        };
-        out.ids.push(id);
+            _ => {}
+        }
+    } else if t.types.iter().any(|q| q == "cfg:AnyRef") {
+        out.type_set = Some("cfg:AnyRef".to_string());
     }
     Ok(out)
 }
@@ -1722,11 +2015,14 @@ pub(crate) fn form_xml_arc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<s
     if let Some(text) = super::pform::form_xml(id) {
         return Some(text);
     }
+    if let Some(text) = super::extmd::form_xml(id) {
+        return Some(text);
+    }
     if let Some(g) = super::generated::of_pseudo(cfg, id) {
         return super::generated::form_xml(cfg, &g).ok().map(Arc::from);
     }
     if let Some(text) = mdconf_form_xml_cached(cfg, id) {
-        return Some(text);
+        return Some(super::adopted::merge_xml(cfg, id, text));
     }
     if let Some(o) = cfg
         .objects
@@ -1739,7 +2035,8 @@ pub(crate) fn form_xml_arc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<s
             .join("Form.xml");
         let file = cfg.xml_origin.as_ref()?.get(&path)?;
         let text = std::str::from_utf8(file.bytes()).ok()?;
-        return Some(Arc::from(text.trim_start_matches('\u{feff}')));
+        let arc = Arc::from(text.trim_start_matches('\u{feff}'));
+        return Some(super::adopted::merge_xml(cfg, id, arc));
     }
     let name = cfg.index.names.get(&id)?;
     let mut parts = name.split('.');
@@ -1756,7 +2053,8 @@ pub(crate) fn form_xml_arc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<s
         .join("Form.xml");
     let file = cfg.xml_origin.as_ref()?.get(&path)?;
     let text = std::str::from_utf8(file.bytes()).ok()?;
-    Some(Arc::from(text.trim_start_matches('\u{feff}')))
+    let arc = Arc::from(text.trim_start_matches('\u{feff}'));
+    Some(super::adopted::merge_xml(cfg, id, arc))
 }
 
 pub(crate) fn form_xml_text(cfg: &Configuration, id: brace::Guid) -> Option<String> {

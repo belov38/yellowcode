@@ -1,7 +1,7 @@
 use bsl_vm::{Arg, Execution, Value};
 use form_model::Item;
 
-use super::descr::{Descr, FieldKind};
+use super::descr::Descr;
 use super::elements::DECORATION_CLICK_EVENT;
 use super::query::QueryError;
 use super::xml::{end, escape, leaf, open};
@@ -62,6 +62,15 @@ fn xml_name(ex: &Execution, t: bsl_vm::TypeId) -> Result<String, QueryError> {
         bsl_vm::TypeId::DATE => "xs:dateTime".into(),
         t if t == crate::names::type_id("СписокЗначений") => {
             "v8:ValueListType".into()
+        }
+        t if t == crate::names::type_id("СтандартныйПериод") => {
+            "v8:StandardPeriod".into()
+        }
+        t if t == crate::names::type_id("УникальныйИдентификатор") => {
+            "v8:UUID".into()
+        }
+        t if t == crate::names::type_id("ОписаниеТипов") => {
+            "v8:TypeDescription".into()
         }
         t => match ex.runtime().types().app_type(t) {
             Some(i) => format!("cfg:{}", i.name_en),
@@ -355,18 +364,31 @@ pub(crate) fn created_since(
         return Ok(String::new());
     };
     let created = all.created();
-    if created.len() <= from {
+    let has_moves = from == 0 && all.has_moves();
+    if created.len() <= from && !has_moves {
         return Ok(String::new());
     }
     let root = descr.structure("root");
     let next = root.map_or(0, |r| super::query::first_added_id(&r.fields));
-    let attribute = |name: &str| -> Option<(String, Option<Value>)> {
+    let attribute = |name: &str| -> Option<(String, Option<Value>, bool)> {
         if let Some(k) = added.iter().position(|a| crate::names::same(&a.name, name)) {
-            return Some(((next + k as i64).to_string(), Some(added[k].types.clone())));
+            return Some((
+                (next + k as i64).to_string(),
+                Some(added[k].types.clone()),
+                true,
+            ));
         }
         root?.fields.iter().find_map(|f| {
-            (f.name.as_deref() == Some(name) && matches!(f.ty, FieldKind::Value(_)))
-                .then(|| (f.id.clone(), None))
+            f.name
+                .as_deref()
+                .is_some_and(|n| crate::names::same(n, name))
+                .then(|| {
+                    (
+                        f.id.clone(),
+                        None,
+                        matches!(f.ty, super::descr::FieldKind::Value(_)),
+                    )
+                })
         })
     };
     let mut out = String::new();
@@ -374,27 +396,98 @@ pub(crate) fn created_since(
         id_in(items, name).or_else(|| {
             created
                 .iter()
-                .position(|(x, _)| x.name() == name)
+                .position(|(x, _)| crate::names::same(x.name(), name))
                 .map(|k| created_id(base, items, &created, k))
+                .or_else(|| {
+                    let stem = name.strip_suffix("КонтекстноеМеню")?;
+                    created
+                        .iter()
+                        .position(|(x, _)| crate::names::same(x.name(), stem))
+                        .map(|k| created_id(base, items, &created, k) + 1)
+                })
         })
     };
-    for (k, (it, c)) in created.iter().enumerate().skip(from) {
+    let emit_created_at = |out: &mut String,
+                           ex: &mut Execution,
+                           k: usize,
+                           it: &ItemObject,
+                           c: &Created|
+     -> Result<(), QueryError> {
         let id = created_id(base, items, &created, k).to_string();
         let pid = c.parent.as_deref().and_then(id_of).unwrap_or(0).to_string();
         let aid = c.before.as_deref().and_then(id_of).unwrap_or(0).to_string();
         if it.is_type("ГруппаФормы") {
-            created_group(ex, &mut out, it, &id, &pid, &aid)?;
-            continue;
+            return created_group(ex, out, it, &id, &pid, &aid);
         }
         if it.is_type("КнопкаФормы") {
-            created_button(ex, form, &mut out, it, &id, &pid, &aid)?;
-            continue;
+            return created_button(ex, form, out, it, &id, &pid, &aid);
         }
         if it.is_type("ДекорацияФормы") {
-            created_decoration(ex, &mut out, it, &id, &pid, &aid)?;
-            continue;
+            return created_decoration(ex, out, it, &id, &pid, &aid);
         }
-        created_field(ex, &mut out, it, &id, &pid, &aid, &attribute)?;
+        created_field(ex, out, it, &id, &pid, &aid, &attribute)
+    };
+    if has_moves {
+        for op in all.item_ops() {
+            match op {
+                crate::items::ItemOp::Create(name) => {
+                    if let Some((k, (it, c))) = created
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (x, _))| crate::names::same(x.name(), &name))
+                    {
+                        emit_created_at(&mut out, ex, k, it, c)?;
+                    }
+                }
+                crate::items::ItemOp::Move {
+                    item,
+                    parent,
+                    after_before,
+                    kind_change,
+                } => {
+                    if let Some(obj) = all.by_name(&item)
+                        && obj.is_type("КнопкаФормы")
+                        && created
+                            .iter()
+                            .any(|(x, _)| crate::names::same(x.name(), &item))
+                        && !matches!(
+                            obj.property("ИмяКоманды"),
+                            Some(Value::String(s)) if !s.to_string_lossy().is_empty()
+                        )
+                    {
+                        continue;
+                    }
+                    let Some(id) = id_of(&item) else {
+                        continue;
+                    };
+                    let id_s = id.to_string();
+                    let pid_s = parent.as_deref().and_then(id_of).unwrap_or(0).to_string();
+                    let aid_s = after_before
+                        .as_deref()
+                        .and_then(id_of)
+                        .unwrap_or(0)
+                        .to_string();
+                    if let Some((tag, kind)) = kind_change {
+                        part(&mut out, tag, &id_s, &[("kind", kind)], "");
+                    }
+                    open(
+                        &mut out,
+                        "lf:elemcs",
+                        &[
+                            ("type", "2"),
+                            ("id", &id_s),
+                            ("pid", &pid_s),
+                            ("aid", &aid_s),
+                        ],
+                        true,
+                    );
+                }
+            }
+        }
+    } else {
+        for (k, (it, c)) in created.iter().enumerate().skip(from) {
+            emit_created_at(&mut out, ex, k, it, c)?;
+        }
     }
     if from == 0 {
         emit_described_popup_kind_changes(items, all, &mut out);
@@ -424,7 +517,7 @@ fn emit_described_popup_kind_changes(items: &[Item], all: &ItemsObject, out: &mu
     }
 }
 
-type AttributeOf<'a> = dyn Fn(&str) -> Option<(String, Option<Value>)> + 'a;
+type AttributeOf<'a> = dyn Fn(&str) -> Option<(String, Option<Value>, bool)> + 'a;
 
 fn choice_params_part(ex: &mut Execution, it: &ItemObject) -> Result<String, QueryError> {
     let mut out = String::new();
@@ -467,15 +560,18 @@ fn choice_params_part(ex: &mut Execution, it: &ItemObject) -> Result<String, Que
     Ok(out)
 }
 
-const INPUT_DATA: [(&str, &str); 10] = [
+const INPUT_DATA: [(&str, &str); 13] = [
     ("Ширина", "width"),
     ("РастягиватьПоГоризонтали", "horStretch"),
+    ("АвтоМаксимальнаяШирина", "autoMaxWidth"),
+    ("МаксимальнаяШирина", "maxWidth"),
     ("КнопкаСпискаВыбора", "choiceListBtn"),
     ("КнопкаВыбора", "choiceBtn"),
     ("КнопкаОчистки", "clearBtn"),
     ("КнопкаРегулирования", "spinBtn"),
     ("КнопкаОткрытия", "openBtn"),
     ("БыстрыйВыбор", "quickChoice"),
+    ("ВыборГруппИЭлементов", "choice"),
     ("АвтоОтметкаНезаполненного", "autoMark"),
     ("РедактированиеТекста", "textEdit"),
 ];
@@ -499,7 +595,7 @@ fn attr_value(v: &Value) -> Option<String> {
     match v {
         Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
         Value::Number(n) => n.to_i64().map(|n| n.to_string()),
-        _ => None,
+        _ => bsl_stdlib::api::system_enum_names(v).map(|(_, n)| n.to_string()),
     }
 }
 
@@ -552,6 +648,138 @@ fn val_list_part(ex: &mut Execution, list: &Value, field: &str) -> Result<String
     Ok(out)
 }
 
+fn resolve_field_path(
+    ex: &mut Execution,
+    path: &str,
+    attribute: &AttributeOf<'_>,
+    prop_part: &mut String,
+    name_part: &mut String,
+    tdp_part: &mut String,
+) -> Result<(), QueryError> {
+    if let Some((attr_id, types, true)) = attribute(path) {
+        prop_part.push_str("<lf:prop>");
+        leaf(prop_part, "lf:id", &[], &attr_id);
+        prop_part.push_str("</lf:prop>");
+        leaf(name_part, "lf:propName", &[], &path.to_uppercase());
+        if let Some(types) = types {
+            tdp(tdp_part, ex, &types)?;
+        }
+        return Ok(());
+    }
+    if let Some((head, tail)) = path.split_once('.')
+        && let Some((attr_id, _, _)) = attribute(head)
+    {
+        if crate::names::same(tail, "ДатаНачала") || crate::names::same(tail, "StartDate")
+        {
+            prop_part.push_str("<lf:prop>");
+            leaf(prop_part, "lf:id", &[], &attr_id);
+            leaf(prop_part, "lf:id", &[], "1");
+            prop_part.push_str("</lf:prop>");
+            leaf(
+                name_part,
+                "lf:propName",
+                &[],
+                &format!("{}.STARTDATE", head.to_uppercase()),
+            );
+            tdp_part.push_str(
+                "<lf:tdp><v8:Type>xs:dateTime</v8:Type>\
+                 <v8:DateQualifiers><v8:DateFractions>Date</v8:DateFractions></v8:DateQualifiers></lf:tdp>",
+            );
+            return Ok(());
+        }
+        if crate::names::same(tail, "ДатаОкончания") || crate::names::same(tail, "EndDate")
+        {
+            prop_part.push_str("<lf:prop>");
+            leaf(prop_part, "lf:id", &[], &attr_id);
+            leaf(prop_part, "lf:id", &[], "2");
+            prop_part.push_str("</lf:prop>");
+            leaf(
+                name_part,
+                "lf:propName",
+                &[],
+                &format!("{}.ENDDATE", head.to_uppercase()),
+            );
+            tdp_part.push_str(
+                "<lf:tdp><v8:Type>xs:dateTime</v8:Type>\
+                 <v8:DateQualifiers><v8:DateFractions>Date</v8:DateFractions></v8:DateQualifiers></lf:tdp>",
+            );
+            return Ok(());
+        }
+        if let Some((idx, part_en, part_id, bool_tdp)) = parse_user_settings_tail(tail) {
+            const USER_SETTINGS: &str = "e67e2953-cebe-4d97-bb93-12b17e6384f8";
+            prop_part.push_str("<lf:prop>");
+            leaf(prop_part, "lf:id", &[], &attr_id);
+            leaf(prop_part, "lf:id", &[], super::descr::REPORT_COMPOSER);
+            leaf(prop_part, "lf:id", &[], "1");
+            leaf(prop_part, "lf:id", &[], &format!("{idx}:{USER_SETTINGS}"));
+            leaf(prop_part, "lf:id", &[], part_id);
+            prop_part.push_str("</lf:prop>");
+            leaf(
+                name_part,
+                "lf:propName",
+                &[],
+                &format!(
+                    "{}.SETTINGSCOMPOSER.USERSETTINGS[{idx}].{part_en}",
+                    head.to_uppercase()
+                ),
+            );
+            if bool_tdp {
+                tdp_part.push_str("<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>");
+            }
+            return Ok(());
+        }
+    }
+    Err(QueryError::Unobserved(format!(
+        "a field the code added on the data {path}"
+    )))
+}
+
+fn parse_user_settings_tail(tail: &str) -> Option<(usize, &'static str, &'static str, bool)> {
+    let segs: Vec<&str> = tail.split('.').collect();
+    if segs.len() < 3 {
+        return None;
+    }
+    if !(crate::names::same(segs[0], "КомпоновщикНастроек")
+        || crate::names::same(segs[0], "SettingsComposer"))
+    {
+        return None;
+    }
+    let (idx, part_seg) = if let Some((us, rest)) = segs[1].split_once('[')
+        && (crate::names::same(us, "ПользовательскиеНастройки")
+            || crate::names::same(us, "UserSettings"))
+        && let Some(idx_s) = rest.strip_suffix(']')
+    {
+        (idx_s.parse::<usize>().ok()?, *segs.get(2)?)
+    } else if (crate::names::same(segs[1], "ПользовательскиеНастройки")
+        || crate::names::same(segs[1], "UserSettings"))
+        && segs.len() >= 4
+        && let Some((items_kw, rest)) = segs[2].split_once('[')
+        && (crate::names::same(items_kw, "Элементы") || crate::names::same(items_kw, "Items"))
+        && let Some(idx_s) = rest.strip_suffix(']')
+    {
+        (idx_s.parse::<usize>().ok()?, *segs.get(3)?)
+    } else {
+        return None;
+    };
+    if crate::names::same(part_seg, "Использование") || crate::names::same(part_seg, "Use")
+    {
+        Some((idx, "USE", "10000", true))
+    } else if crate::names::same(part_seg, "ВидСравнения")
+        || crate::names::same(part_seg, "ComparisonType")
+    {
+        Some((idx, "COMPARISONTYPE", "10003", false))
+    } else if crate::names::same(part_seg, "Значение") || crate::names::same(part_seg, "Value")
+    {
+        Some((idx, "VALUE", "10005", false))
+    } else if crate::names::same(part_seg, "ПравоеЗначение")
+        || crate::names::same(part_seg, "RightValue")
+    {
+        Some((idx, "RIGHTVALUE", "10005", false))
+    } else {
+        None
+    }
+}
+
 fn created_field(
     ex: &mut Execution,
     out: &mut String,
@@ -583,18 +811,14 @@ fn created_field(
     let (mut prop_part, mut name_part, mut tdp_part) =
         (String::new(), String::new(), String::new());
     if !path.is_empty() {
-        let Some((attr_id, types)) = attribute(&path) else {
-            return Err(QueryError::Unobserved(format!(
-                "a field the code added on the data {path}"
-            )));
-        };
-        prop_part.push_str("<lf:prop>");
-        leaf(&mut prop_part, "lf:id", &[], &attr_id);
-        prop_part.push_str("</lf:prop>");
-        leaf(&mut name_part, "lf:propName", &[], &path.to_uppercase());
-        if let Some(types) = types {
-            tdp(&mut tdp_part, ex, &types)?;
-        }
+        resolve_field_path(
+            ex,
+            &path,
+            attribute,
+            &mut prop_part,
+            &mut name_part,
+            &mut tdp_part,
+        )?;
     }
     let title = match it.property("Заголовок") {
         Some(Value::String(t)) => t.to_string_lossy(),
@@ -990,12 +1214,12 @@ fn created_group(
     let (mut title, mut pic, mut importance) = (None, None, None);
     let (mut show_title, mut grouping, mut hor_stretch) = (None, None, None);
     let (mut title_color, mut title_font): (Option<String>, Option<String>) = (None, None);
-    let (mut sub_repres, mut usual_repres, mut h_spacing, mut v_spacing): (
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-    ) = (None, None, None, None);
+    let mut sub_repres: Option<&str> = None;
+    let mut usual_repres: Option<&str> = None;
+    let mut usual_bhv: Option<&str> = None;
+    let mut usual_united: Option<&str> = None;
+    let mut h_spacing: Option<&str> = None;
+    let mut v_spacing: Option<&str> = None;
     let (mut pages_repres, mut page_grouping, mut page_title): (
         Option<&str>,
         Option<&str>,
@@ -1070,6 +1294,25 @@ fn created_group(
                     String::new(),
                 ));
                 importance = Some(n);
+            }
+            "Поведение" if kind == "UsualGroup" => {
+                let n =
+                    enum_name(&v, "UsualGroupBehavior").ok_or_else(|| refuse("the behavior"))?;
+                changes.push(("usual", Vec::new(), format!("<lf:usualData bhv=\"{n}\"/>")));
+                usual_bhv = Some(n);
+            }
+            "Объединенная" if kind == "UsualGroup" => {
+                let a = if matches!(v, Value::Bool(true)) {
+                    "true"
+                } else {
+                    "false"
+                };
+                changes.push((
+                    "usual",
+                    Vec::new(),
+                    format!("<lf:usualData united=\"{a}\"/>"),
+                ));
+                usual_united = Some(a);
             }
             "ОтображатьЗаголовок" if kind == "UsualGroup" => {
                 let b = matches!(v, Value::Bool(true));
@@ -1181,10 +1424,12 @@ fn created_group(
     }
     let usual: Vec<(&str, &str)> = [
         ("repres", usual_repres),
+        ("bhv", usual_bhv),
         ("showTitle", show_title),
         ("grouping", grouping),
         ("horizontalSpacing", h_spacing),
         ("verticalSpacing", v_spacing),
+        ("united", usual_united),
     ]
     .into_iter()
     .filter_map(|(a, v)| v.map(|v| (a, v)))
@@ -1766,8 +2011,8 @@ pub(crate) fn added_commands(
 }
 
 fn has_surviving_bar_children(parent_name: &str, created: &[(Rc<ItemObject>, Created)]) -> bool {
-    created.iter().any(|(x, xc)| {
-        if xc.parent.as_deref() != Some(parent_name) {
+    created.iter().any(|(x, _)| {
+        if x.parent_name().as_deref() != Some(parent_name) {
             return false;
         }
         if x.is_type("КнопкаФормы") {
@@ -1788,8 +2033,8 @@ fn mark_subtree_handled(
     created: &[(Rc<ItemObject>, Created)],
     handled: &mut std::collections::HashSet<String>,
 ) {
-    for (x, xc) in created {
-        if xc.parent.as_deref() == Some(parent_name) {
+    for (x, _) in created {
+        if x.parent_name().as_deref() == Some(parent_name) {
             handled.insert(x.name().to_string());
             mark_subtree_handled(x.name(), created, handled);
         }
@@ -1807,6 +2052,20 @@ fn collect_described_popups<'a>(
         }
         collect_described_popups(&item.children, Some(item.name.as_str()), out);
         collect_described_popups(&item.parts, Some(item.name.as_str()), out);
+    }
+}
+
+fn collect_described_button_groups<'a>(
+    items: &'a [Item],
+    parent: Option<&'a str>,
+    out: &mut Vec<(&'a Item, Option<&'a str>)>,
+) {
+    for item in items {
+        if item.kind == form_model::ItemKind::ButtonGroup {
+            out.push((item, parent));
+        }
+        collect_described_button_groups(&item.children, Some(item.name.as_str()), out);
+        collect_described_button_groups(&item.parts, Some(item.name.as_str()), out);
     }
 }
 
@@ -2122,8 +2381,8 @@ fn emit_bar_children(
         }
         cur
     };
-    for (child, cc) in created {
-        if cc.parent.as_deref() != Some(container_name) {
+    for (child, _) in created {
+        if child.parent_name().as_deref() != Some(container_name) {
             continue;
         }
         if child.is_type("ГруппаФормы") {
@@ -2309,13 +2568,16 @@ pub(crate) fn created_bar_layout(
         .as_ref()
         .and_then(|v| v.as_object())
         .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>());
-    let root_of = |c: &Created| -> (Option<String>, bool) {
-        let mut parent = c.parent.clone();
+    let root_of = |it: &ItemObject| -> (Option<String>, bool) {
+        let mut parent = it.parent_name();
         let mut direct = true;
         while let Some(p) = parent.clone() {
-            match created.iter().find(|(x, _)| x.name() == p) {
-                Some((_, pc)) => {
-                    parent = pc.parent.clone();
+            match created
+                .iter()
+                .find(|(x, _)| crate::names::same(x.name(), &p))
+            {
+                Some((px, _)) => {
+                    parent = px.parent_name();
                     direct = false;
                 }
                 None => return (Some(p), direct),
@@ -2333,6 +2595,68 @@ pub(crate) fn created_bar_layout(
     let mut handled: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     if body {
+        let mut bgroups = Vec::new();
+        collect_described_button_groups(items, None, &mut bgroups);
+        let mut bg_next_idx: std::collections::BTreeMap<String, Option<usize>> =
+            std::collections::BTreeMap::new();
+        for (bg, bg_parent) in bgroups {
+            let has_created = created
+                .iter()
+                .skip(from)
+                .any(|(it, _)| root_of(it).0.as_deref() == Some(bg.name.as_str()));
+            if !has_created {
+                continue;
+            }
+            mark_subtree_handled(&bg.name, &created, &mut handled);
+            if !has_surviving_bar_children(&bg.name, &created) {
+                continue;
+            }
+            let Some(host_name) = bg_parent.or(auto_bar) else {
+                continue;
+            };
+            if !laid_out(host_name) {
+                continue;
+            }
+            let in_popup = find_described_item(items, host_name)
+                .is_some_and(|i| i.kind == form_model::ItemKind::Popup);
+            let mut host_esc = String::new();
+            escape(host_name, &mut host_esc);
+            let (mut pre, mut post) = (String::new(), String::new());
+            let next_idx = bg_next_idx
+                .entry(host_name.to_string())
+                .or_insert_with(|| bar_insert_index(layout, items, host_name, &bg.name));
+            let already_sep = laid_out(&format!("{}#beginSep", bg.name));
+            if !already_sep {
+                let b_idx = *next_idx;
+                if let Some(i) = next_idx.as_mut() {
+                    *i += 1;
+                }
+                emit_menu_separator(&mut pre, &bg.name, "begin", &host_esc, b_idx);
+            }
+            emit_bar_children(
+                ex,
+                &bg.name,
+                &host_esc,
+                next_idx,
+                in_popup,
+                is_v85,
+                &created,
+                commands,
+                pictures,
+                &mut pre,
+                &mut post,
+                &mut picmnf,
+            )?;
+            if !already_sep {
+                let e_idx = *next_idx;
+                if let Some(i) = next_idx.as_mut() {
+                    *i += 1;
+                }
+                emit_menu_separator(&mut pre, &bg.name, "end", &host_esc, e_idx);
+            }
+            parts.push((usize::MAX, pre, post));
+        }
+
         let mut popups = Vec::new();
         collect_described_popups(items, None, &mut popups);
         let mut bar_next_idx: std::collections::BTreeMap<String, Option<usize>> =
@@ -2341,7 +2665,7 @@ pub(crate) fn created_bar_layout(
             let has_created = created
                 .iter()
                 .skip(from)
-                .any(|(_, c)| root_of(c).0.as_deref() == Some(popup.name.as_str()));
+                .any(|(it, _)| root_of(it).0.as_deref() == Some(popup.name.as_str()));
             if !has_created {
                 continue;
             }
@@ -2455,7 +2779,7 @@ pub(crate) fn created_bar_layout(
         .and_then(|b| all.by_name(b))
         .map(|b| b.child_names())
         .unwrap_or_default();
-    for (it, c) in created.iter().skip(from) {
+    for (it, _) in created.iter().skip(from) {
         if handled.contains(it.name()) {
             continue;
         }
@@ -2484,10 +2808,14 @@ pub(crate) fn created_bar_layout(
                 "the layout of the item {name} the code added {what}"
             ))
         };
-        let (root, direct) = root_of(c);
+        let (root, direct) = root_of(it);
         let in_table_bar = root.as_deref().is_some_and(|r| {
             find_described_item(items, r)
                 .is_some_and(|i| i.kind == form_model::ItemKind::AutoCommandBar)
+        });
+        let in_named_bar = root.as_deref().is_some_and(|r| {
+            find_described_item(items, r)
+                .is_some_and(|i| i.kind == form_model::ItemKind::CommandBar)
         });
         let in_form_bar = root.is_some() && root.as_deref() == auto_bar;
         if in_table_bar && !in_form_bar {
@@ -2512,19 +2840,33 @@ pub(crate) fn created_bar_layout(
             } else {
                 created
                     .iter()
-                    .any(|(_, x)| x.parent.as_deref() == Some(name))
+                    .any(|(x, _)| x.parent_name().as_deref() == Some(name))
             };
             if !has_items && (is_button_group || !in_form_bar) {
                 continue;
             }
-            if !in_form_bar && !in_table_bar && body {
+            if !in_form_bar && !in_table_bar && !in_named_bar && body {
                 continue;
             }
             return Err(refuse(
                 "(a group with items or in the command bar of the form)",
             ));
         }
-        if !(in_form_bar && direct) {
+        if body
+            && (!in_form_bar && !in_named_bar)
+            && (it
+                .parent_name()
+                .as_deref()
+                .is_some_and(|p| p.ends_with("КонтекстноеМеню"))
+                || matches!(
+                    it.property("Вид")
+                        .and_then(|v| enum_name(&v, "FormButtonType")),
+                    Some("UsualButton" | "Hyperlink")
+                ))
+        {
+            continue;
+        }
+        if !((in_form_bar || in_named_bar) && direct) {
             return Err(refuse("(a button not in a command bar)"));
         }
         let kind = it
@@ -2536,7 +2878,12 @@ pub(crate) fn created_bar_layout(
         if !matches!(kind, Some("UsualButton" | "CommandBarButton")) || location.is_none() {
             return Err(refuse("(a kind or a location of the button)"));
         }
-        let target_bar = if laid_out("ФормаВерхняяКоманднаяПанель") {
+        let target_bar = if in_named_bar {
+            let Some(nb) = root.as_deref().filter(|r| laid_out(r)) else {
+                continue;
+            };
+            nb
+        } else if laid_out("ФормаВерхняяКоманднаяПанель") {
             "ФормаВерхняяКоманднаяПанель"
         } else if let Some(ab) = auto_bar
             && laid_out(ab)
@@ -2573,6 +2920,152 @@ pub(crate) fn created_bar_layout(
     let pre = parts.iter().map(|(_, p, _)| p.as_str()).collect();
     let post = parts.iter().map(|(_, _, q)| q.as_str()).collect();
     Ok((pre, post, picmnf))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_body_button(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    button_name: &str,
+    parent_name: &str,
+    pictures: &std::collections::BTreeMap<String, String>,
+    pre: &mut String,
+    post: &mut String,
+    picmnf: &mut String,
+) -> Result<(), QueryError> {
+    let Some(all) = items_of(form) else {
+        return Ok(());
+    };
+    let Some(b) = all.by_name(button_name) else {
+        return Ok(());
+    };
+    let command = match b.property("ИмяКоманды") {
+        Some(Value::String(s)) if !s.to_string_lossy().is_empty() => s.to_string_lossy(),
+        _ => return Ok(()),
+    };
+    let commands = form.form.property("Команды");
+    let commands = commands
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>());
+    let refuse = |what: &str| {
+        QueryError::Unobserved(format!(
+            "the layout of the body button {button_name} the code added {what}"
+        ))
+    };
+    let Some(cmd) = commands.and_then(|cs| cs.command(&command)) else {
+        return Err(refuse("(its command)"));
+    };
+    let btn_title = match b.property("Заголовок") {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let cmd_title = match cmd.prop("Заголовок") {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let title = flatten_eol(if !btn_title.is_empty() {
+        &btn_title
+    } else if !cmd_title.is_empty() {
+        &cmd_title
+    } else {
+        &command
+    });
+    let btn_pic = b
+        .property("Картинка")
+        .map(|v| command_pic_tag(ex, &v, pictures, picmnf, &refuse))
+        .transpose()?
+        .unwrap_or_default();
+    let pic = if !btn_pic.is_empty() {
+        btn_pic
+    } else if let Some(v) = cmd.prop("Картинка") {
+        command_pic_tag(ex, &v, pictures, picmnf, &refuse)?
+    } else {
+        String::new()
+    };
+    let has_pic = !pic.is_empty();
+    let own_repres = b
+        .property("Отображение")
+        .and_then(|v| enum_name(&v, "ButtonRepresentation"));
+    let cmd_repres = cmd
+        .prop("Отображение")
+        .and_then(|v| enum_name(&v, "ButtonRepresentation"));
+    let eff = match own_repres {
+        Some(r) if r != "Auto" => Some(r),
+        _ => cmd_repres.filter(|r| *r != "Auto"),
+    };
+    let mut bn = String::new();
+    escape(button_name, &mut bn);
+    let mut pn = String::new();
+    escape(parent_name, &mut pn);
+    let mut title_esc = String::new();
+    escape(&title, &mut title_esc);
+
+    let (repres_attr, middle, e_title, skip_picture) = match eff {
+        Some("Picture") if has_pic => (
+            " representation=\"Picture\"",
+            format!("{pic}<hlfl:pictTitle>{title_esc}</hlfl:pictTitle>"),
+            String::new(),
+            true,
+        ),
+        Some("PictureAndText") if has_pic => (
+            " representation=\"TextPicture\"",
+            pic,
+            format!("<hlfl:title>{title_esc}</hlfl:title>"),
+            false,
+        ),
+        _ => (
+            "",
+            String::new(),
+            format!("<hlfl:title>{title_esc}</hlfl:title>"),
+            false,
+        ),
+    };
+    let mut e_attrs = String::new();
+    if matches!(b.property("Видимость"), Some(Value::Bool(false))) {
+        e_attrs.push_str(" visible=\"false\"");
+    }
+    if matches!(b.property("Доступность"), Some(Value::Bool(false))) {
+        e_attrs.push_str(" enabled=\"false\"");
+    }
+    pre.push_str(&format!(
+        "<hlfl:item name=\"{bn}#richGroup\" create=\"true\"><hlfl:parent>{pn}</hlfl:parent>\
+<hlfl:elem xsi:type=\"hlfl:RichElement\"><hlfl:e formItem=\"{bn}\"/></hlfl:elem></hlfl:item>\
+<hlfl:item name=\"{bn}\" create=\"true\"><hlfl:parent>{bn}#richGroup</hlfl:parent>\
+<hlfl:elem xsi:type=\"hlfl:Button\"{repres_attr}>{middle}\
+<hlfl:e formItem=\"{bn}\"{e_attrs}>{e_title}<hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>"
+    ));
+
+    let btn_tip = match b.property("Подсказка") {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let cmd_tip = match cmd.prop("Подсказка") {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let tip = if !btn_tip.is_empty() {
+        btn_tip
+    } else {
+        cmd_tip
+    };
+    let skip = matches!(b.property("ПропускатьПриВводе"), Some(Value::Bool(true)))
+        || (skip_picture && !matches!(b.property("ПропускатьПриВводе"), Some(Value::Bool(false))));
+    if !tip.is_empty() || skip {
+        post.push_str(&format!(
+            "<hlfl:item name=\"{bn}\"><hlfl:elem xsi:type=\"hlfl:Button\">"
+        ));
+        if !tip.is_empty() {
+            post.push_str("<hlfl:tooltip>");
+            escape(&tip, post);
+            post.push_str("</hlfl:tooltip>");
+        }
+        if skip {
+            post.push_str("<hlfl:e skip=\"true\"/>");
+        }
+        post.push_str("</hlfl:elem></hlfl:item>");
+    }
+    Ok(())
 }
 
 const DECORATION_CLASS: &str = "291020d4-f904-41fe-8b69-24c27060ac6e";

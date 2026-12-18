@@ -1141,7 +1141,9 @@ impl In<'_, '_> {
         let mut d = match value_from_text(self.ex, model!(self), ty, &s.text, false) {
             Ok(d) => d,
             Err(CallError::Host(_))
-                if self.mode == ReadMode::Values && qunion && super::value_map::has_codec(ty) =>
+                if self.mode == ReadMode::Values
+                    && ((qunion && super::value_map::has_codec(ty))
+                        || super::value_map::is_mapped_enum(model!(self), ty)) =>
             {
                 return Ok(XdtoData::Value {
                     projection,

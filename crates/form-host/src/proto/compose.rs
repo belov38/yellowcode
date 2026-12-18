@@ -48,34 +48,57 @@ pub(crate) const CHECK: &str = "controller::checkBackgroundExecution";
 
 pub(crate) const CANCEL_BACKGROUND: &str = "controller::cancelBackgroundExecution";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposeOutcome {
+    Composed,
+    Skipped,
+}
+
 pub(crate) fn compose(
     ex: &mut Execution,
     cfg: &md_model::Configuration,
     o: &Opened,
     args: &[Value],
-) -> Result<(), QueryError> {
-    let [rows, _wait, mode, user, _flag] = args else {
+) -> Result<ComposeOutcome, QueryError> {
+    if args.len() > 5 {
         return Err(unobserved(format!("{} parameters", args.len())));
-    };
-    if number(mode) != Some(0) {
-        return Err(unobserved(format!("the mode {mode:?}")));
     }
-    if !matches!(number(user), Some(0..=2)) {
+    let rows = match args.first() {
+        None => 0,
+        Some(v) => number(v).ok_or_else(|| unobserved(format!("the first rows {v:?}")))?,
+    };
+    let mode = match args.get(2) {
+        None => 0,
+        Some(v) => number(v).ok_or_else(|| unobserved(format!("the mode {v:?}")))?,
+    };
+    if let Some(user) = args.get(3)
+        && number(user).is_none()
+    {
         return Err(unobserved(format!("the user settings {user:?}")));
     }
-    let document = run(ex, cfg, o)?;
-    let given = match number(rows) {
-        Some(0) => sheet_doc::set_whole(&document),
-        Some(n) => match u32::try_from(n) {
+    let skip_if_missing_required = match args.get(4) {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => return Err(unobserved(format!("the skip flag {v:?}"))),
+    };
+    if !matches!(mode, 0..=2) {
+        return Ok(ComposeOutcome::Skipped);
+    }
+    let direct = mode == 2;
+    let Some(document) = run(ex, cfg, o, skip_if_missing_required, direct)? else {
+        return Ok(ComposeOutcome::Skipped);
+    };
+    let given = match rows {
+        0 => sheet_doc::set_whole(&document),
+        n => match u32::try_from(n) {
             Ok(n) => sheet_doc::set_content_rows(&document, n),
             Err(_) => return Err(unobserved(format!("the first rows {n}"))),
         },
-        None => return Err(unobserved(format!("the first rows {rows:?}"))),
     };
     if !given {
         return Err(unobserved("the result of a composition not a document"));
     }
-    Ok(())
+    Ok(ComposeOutcome::Composed)
 }
 
 pub(crate) fn standard(
@@ -136,10 +159,84 @@ pub(crate) fn check(
             "checkBackgroundExecution with {args} parameters"
         )));
     }
-    run(ex, cfg, o).map(|_| ())
+    run(ex, cfg, o, false, false).map(|_| ())
 }
 
-fn run(ex: &mut Execution, cfg: &md_model::Configuration, o: &Opened) -> Result<Value, QueryError> {
+fn missing_required_parameter(
+    ex: &mut Execution,
+    schema: &Value,
+    settings: &Value,
+) -> Result<bool, QueryError> {
+    let params = ex.get_member(schema, "Параметры").map_err(code)?;
+    let p_count = match ex
+        .call_method(&params, "Количество", &mut [], true)
+        .map_err(code)?
+    {
+        Value::Number(n) => n.to_string().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    };
+    if p_count == 0 {
+        return Ok(false);
+    }
+    let dp = ex.get_member(settings, "ПараметрыДанных").map_err(code)?;
+    let dp_items = ex.get_member(&dp, "Элементы").map_err(code)?;
+    let dp_count = match ex
+        .call_method(&dp_items, "Количество", &mut [], true)
+        .map_err(code)?
+    {
+        Value::Number(n) => n.to_string().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    };
+    let mut given: Vec<(String, Value)> = Vec::new();
+    for i in 0..dp_count {
+        let item = ex
+            .call_method(&dp_items, "Получить", &mut [Arg::Val(Value::from(i))], true)
+            .map_err(code)?;
+        let param = ex.get_member(&item, "Параметр").map_err(code)?;
+        let pname = ex.present(&param).map_err(code)?.to_string_lossy();
+        let val = ex.get_member(&item, "Значение").map_err(code)?;
+        given.push((bsl_prim::fold_name(&pname), val));
+    }
+    for i in 0..p_count {
+        let p = ex
+            .call_method(&params, "Получить", &mut [Arg::Val(Value::from(i))], true)
+            .map_err(code)?;
+        if !matches!(
+            ex.get_member(&p, "ЗапрещатьНезаполненныеЗначения")
+                .map_err(code)?,
+            Value::Bool(true)
+        ) {
+            continue;
+        }
+        let use_val = ex.get_member(&p, "Использование").map_err(code)?;
+        let use_str = ex.present(&use_val).map_err(code)?.to_string_lossy();
+        if !matches!(use_str.as_ref(), "Всегда" | "Always") {
+            continue;
+        }
+        let name = ex.get_member(&p, "Имя").map_err(code)?;
+        let name = bsl_prim::fold_name(&ex.present(&name).map_err(code)?.to_string_lossy());
+        let val = given
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Value::Undefined);
+        let filled = ex
+            .call_global("ЗначениеЗаполнено", &mut [Arg::Val(val)])
+            .map_err(code)?;
+        if !matches!(filled, Value::Bool(true)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn run(
+    ex: &mut Execution,
+    cfg: &md_model::Configuration,
+    o: &Opened,
+    skip_if_missing_required: bool,
+    direct: bool,
+) -> Result<Option<Value>, QueryError> {
     let (id, _, _) = super::elements::locate(cfg, &o.form_id)
         .map_err(|_| unobserved("the form is not found"))?;
     let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
@@ -182,6 +279,9 @@ fn run(ex: &mut Execution, cfg: &md_model::Configuration, o: &Opened) -> Result<
     let schema = ex
         .get_member(&report, "СхемаКомпоновкиДанных")
         .map_err(code)?;
+    if skip_if_missing_required && missing_required_parameter(ex, &schema, &settings)? {
+        return Ok(None);
+    }
     let details = ex
         .construct_by_name("ДанныеРасшифровкиКомпоновкиДанных", &mut [])
         .map_err(code)?;
@@ -200,7 +300,7 @@ fn run(ex: &mut Execution, cfg: &md_model::Configuration, o: &Opened) -> Result<
             true,
         )
         .map_err(|e| {
-            if parameter_not_set(&e) {
+            if !direct && parameter_not_set(&e) {
                 QueryError::Raised(unknown_report_error())
             } else {
                 code(e)
@@ -259,7 +359,7 @@ fn run(ex: &mut Execution, cfg: &md_model::Configuration, o: &Opened) -> Result<
             .map_err(code)?;
         o.form.form.set_attribute(&name, address);
     }
-    Ok(document)
+    Ok(Some(document))
 }
 
 fn parameter_not_set(e: &bsl_vm::Exception) -> bool {

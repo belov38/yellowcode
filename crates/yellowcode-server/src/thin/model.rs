@@ -171,9 +171,11 @@ pub struct Model {
     pub any_ref_xml: Result<String, Refusal>,
     pub ref_set_types: Vec<(String, String)>,
     pub characteristic_types: Vec<(String, Result<String, Refusal>)>,
+    pub defined_types: Vec<(String, Result<String, Refusal>)>,
     pub defs_xml: String,
     pub clients: Vec<ClientModule>,
     pub servers: Vec<ServerModule>,
+    pub own_commands: HashMap<String, (String, String, String)>,
     pub ref_types: HashMap<String, String>,
     pub type_misc: HashMap<String, TypeMiscMeta>,
     pub window: Result<Window, Refusal>,
@@ -302,6 +304,20 @@ impl Model {
         storage: &StorageMap,
         access: &sections::Access<'_>,
     ) -> Result<Model, Refusal> {
+        Self::build_with_extensions(
+            c,
+            storage,
+            access,
+            &super::extensions::ExtModules::default(),
+        )
+    }
+
+    pub(crate) fn build_with_extensions(
+        c: &Configuration,
+        storage: &StorageMap,
+        access: &sections::Access<'_>,
+        ext: &super::extensions::ExtModules,
+    ) -> Result<Model, Refusal> {
         if config_text(c, "ScriptVariant").is_some_and(|v| v != "Russian") {
             return Err(Refusal("a script variant other than Russian".into()));
         }
@@ -316,14 +332,16 @@ impl Model {
         }
         .unwrap_or_else(|| name.clone());
         let compat = compat(c)?;
-        let types_xml = unserved(c).and_then(|()| types_xml(c, storage, &lang, compat));
+        let types_xml =
+            unserved(c).and_then(|()| types_xml(c, storage, &lang, compat, &ext.own_data_ids));
         let any_ref_xml = unserved(c).and_then(|()| any_ref_xml(c));
         let ref_set_types = ref_set_types(c);
         let characteristic_types = characteristic_types(c);
+        let defined_types = defined_types(c);
         let types_hash = hex(Sha256::digest(answer_bytes(&types_xml))
             .get(..16)
             .unwrap_or_default());
-        let (defs_xml, clients, servers) = modules(c, &config_id)?;
+        let (defs_xml, clients, servers) = modules(c, &config_id, ext)?;
         let module_ids = server_module_ids(c, &config_id);
         let window =
             unserved(c).and_then(|()| window(c, &config_id, &lang, interface, compat, access));
@@ -401,6 +419,10 @@ impl Model {
             }
             Err(r) => h.update(r.0.as_bytes()),
         }
+        if !ext.confver_salt.is_empty() {
+            h.update((ext.confver_salt.len() as u64).to_le_bytes());
+            h.update(&ext.confver_salt);
+        }
         let mut confver_bytes = [0u8; 16];
         for (to, from) in confver_bytes.iter_mut().zip(h.finalize()) {
             *to = from;
@@ -439,7 +461,9 @@ impl Model {
             any_ref_xml,
             ref_set_types,
             characteristic_types,
+            defined_types,
             defs_xml,
+            own_commands: ext.own_commands.clone(),
             clients,
             servers,
             ref_types,
@@ -743,14 +767,22 @@ fn languages(c: &Configuration) -> Result<(String, String), Refusal> {
         Some(Value::Text(t)) => t.rsplit('.').next().unwrap_or_default().to_owned(),
         _ => String::new(),
     };
-    let mut code = None;
+    let mut default_code = String::new();
+    for l in c.of_kind(MdKind::Language) {
+        if !default.is_empty() && l.name == default {
+            default_code = text(l.prop("LanguageCode")).unwrap_or_default().to_owned();
+            break;
+        }
+    }
+    if !default_code.is_empty() && default_code != "ru" {
+        return Err(Refusal(format!("the default language {default_code}")));
+    }
     let mut items = String::new();
     for l in c.of_kind(MdKind::Language) {
         let lc = text(l.prop("LanguageCode")).unwrap_or_default();
-        if l.name == default {
-            code = Some(lc.to_owned());
-        }
-        let shown = local(&l.synonym, lc).unwrap_or_else(|| l.name.clone());
+        let shown = local(&l.synonym, &default_code)
+            .or_else(|| local(&l.synonym, lc))
+            .unwrap_or_else(|| l.name.clone());
         items.push_str(&format!(
             "<app:lang id=\"{}\" code=\"{}\">{}</app:lang>",
             esc(lc),
@@ -758,15 +790,16 @@ fn languages(c: &Configuration) -> Result<(String, String), Refusal> {
             esc(&shown)
         ));
     }
-    let code =
-        code.ok_or_else(|| Refusal("a configuration without its default language".into()))?;
-    if code != "ru" {
-        return Err(Refusal(format!("the default language {code}")));
-    }
+    let alias = "ru";
     let langs = format!(
-        "<app:langs alias=\"{code}\" current=\"{code}\" default=\"{code}\">{items}</app:langs>"
+        "<app:langs alias=\"{alias}\" current=\"{default_code}\" default=\"{default_code}\">{items}</app:langs>"
     );
-    Ok((code, langs))
+    let lang = if default_code.is_empty() {
+        alias.to_owned()
+    } else {
+        default_code
+    };
+    Ok((lang, langs))
 }
 
 fn type_of<'o>(o: &'o MdObject, category: &str) -> Result<&'o md_model::GeneratedType, Refusal> {
@@ -935,27 +968,28 @@ fn record_presentation(o: &MdObject, lang: &str) -> Result<String, Refusal> {
 pub const ANY_REF: &str = "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63";
 
 fn any_ref_xml(c: &Configuration) -> Result<String, Refusal> {
-    let mut ids = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
     for o in &c.objects {
         match o.kind {
             MdKind::Enum
             | MdKind::Catalog
             | MdKind::ExchangePlan
             | MdKind::Document
-            | MdKind::ChartOfCharacteristicTypes => {
-                ids.push(type_of(o, "Ref")?.type_id.to_string().to_lowercase())
+            | MdKind::ChartOfCharacteristicTypes
+            | MdKind::ChartOfAccounts
+            | MdKind::ChartOfCalculationTypes
+            | MdKind::Task => {
+                ids.insert(type_of(o, "Ref")?.type_id.to_string().to_lowercase());
             }
-            k if REF_GROUPS.iter().any(|g| g.0 == k) => {
-                return Err(Refusal(format!(
-                    "cfg:AnyRef with {}.{} (a reference of this kind was not seen in it)",
-                    o.kind.as_str(),
-                    o.name
-                )));
+            MdKind::BusinessProcess => {
+                ids.insert(type_of(o, "Ref")?.type_id.to_string().to_lowercase());
+                if let Ok(rp) = type_of(o, "RoutePointRef") {
+                    ids.insert(rp.type_id.to_string().to_lowercase());
+                }
             }
             _ => {}
         }
     }
-    ids.sort();
     let mut r = format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
@@ -1098,56 +1132,141 @@ fn type_misc_index(c: &Configuration) -> HashMap<String, TypeMiscMeta> {
 }
 
 fn ref_set_types(c: &Configuration) -> Vec<(String, String)> {
-    const SETS: [(MdKind, &str, &str); 8] = [
+    const SETS: [(MdKind, &str, &str, &str); 21] = [
         (
             MdKind::Enum,
+            "Ref",
             "474c3bf6-08b5-4ddc-a2ad-989cedf11583",
             "EnumRef",
         ),
         (
             MdKind::Catalog,
+            "Ref",
             "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
             "CatalogRef",
         ),
         (
             MdKind::ExchangePlan,
+            "Ref",
             "0a52f9de-73ea-4507-81e8-66217bead73a",
             "ExchangePlanRef",
         ),
         (
             MdKind::Document,
+            "Ref",
             "38bfd075-3e63-4aaa-a93e-94521380d579",
             "DocumentRef",
         ),
         (
             MdKind::ChartOfCharacteristicTypes,
+            "Ref",
             "99892482-ed55-4fb5-a7f7-20888820a758",
             "ChartOfCharacteristicTypesRef",
         ),
         (
             MdKind::ChartOfAccounts,
+            "Ref",
             "ac606d60-0209-4159-8e4c-794bc091ce38",
             "ChartOfAccountsRef",
         ),
         (
+            MdKind::ChartOfCalculationTypes,
+            "Ref",
+            "593cd424-0877-470d-91f9-b90a982059b4",
+            "ChartOfCalculationTypesRef",
+        ),
+        (
             MdKind::BusinessProcess,
+            "Ref",
             "214fa4d8-6ba4-4748-a5e1-6332b5887780",
             "BusinessProcessRef",
         ),
         (
+            MdKind::BusinessProcess,
+            "RoutePointRef",
+            "11e5f865-1501-40c6-b4d4-022095a296a5",
+            "BusinessProcessRoutePointRef",
+        ),
+        (
             MdKind::Task,
+            "Ref",
             "6291e9b3-8df5-44e1-b6b2-d9fe008016c0",
             "TaskRef",
         ),
+        (
+            MdKind::Catalog,
+            "Object",
+            "e2cb8e3e-31d7-4ebb-8cd2-3187c9586dce",
+            "CatalogObject",
+        ),
+        (
+            MdKind::Document,
+            "Object",
+            "f72bc2d7-45ee-4e28-84f8-87e13876a85b",
+            "DocumentObject",
+        ),
+        (
+            MdKind::ChartOfCharacteristicTypes,
+            "Object",
+            "8f03014d-120b-4706-a0d8-d914e8fb56f3",
+            "ChartOfCharacteristicTypesObject",
+        ),
+        (
+            MdKind::ExchangePlan,
+            "Object",
+            "b07cb0a1-1ca9-4efd-8824-140e7c7fe683",
+            "ExchangePlanObject",
+        ),
+        (
+            MdKind::ChartOfAccounts,
+            "Object",
+            "71b5c8fd-60d6-4b3f-abd6-99e41a45d05c",
+            "ChartOfAccountsObject",
+        ),
+        (
+            MdKind::ChartOfCalculationTypes,
+            "Object",
+            "58624d2c-d2af-4161-bd55-e2c2e2f2c0e6",
+            "ChartOfCalculationTypesObject",
+        ),
+        (
+            MdKind::BusinessProcess,
+            "Object",
+            "1ea9fa7c-007b-4d21-8e10-1c311e80703f",
+            "BusinessProcessObject",
+        ),
+        (
+            MdKind::Task,
+            "Object",
+            "f2e2c026-7780-42d0-8008-4d5ba4a2432e",
+            "TaskObject",
+        ),
+        (
+            MdKind::InformationRegister,
+            "RecordSet",
+            "07a69271-b204-40d7-842e-a5ce48c0c9bc",
+            "InformationRegisterRecordSet",
+        ),
+        (
+            MdKind::Sequence,
+            "RecordSet",
+            "90639d75-0c70-4dce-994e-17840d13a3e3",
+            "SequenceRecordSet",
+        ),
+        (
+            MdKind::Constant,
+            "ValueManager",
+            "cc48cafe-e438-41a6-a8fc-b4e5abc0f313",
+            "ConstantValueManager",
+        ),
     ];
     let mut out = Vec::with_capacity(SETS.len());
-    for (kind, clsid, name) in SETS {
-        let mut ids: Vec<String> = c
+    for (kind, category, clsid, name) in SETS {
+        let ids: std::collections::BTreeSet<String> = c
             .of_kind(kind)
-            .filter_map(|o| type_of(o, "Ref").ok())
+            .filter_map(|o| type_of(o, category).ok())
             .map(|t| t.type_id.to_string().to_lowercase())
             .collect();
-        ids.sort();
         let mut r = format!(
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
@@ -1171,94 +1290,220 @@ fn characteristic_types(c: &Configuration) -> Vec<(String, Result<String, Refusa
                 .generated_types
                 .iter()
                 .find(|t| t.category == "Characteristic")?;
-            Some((
-                t.type_id.to_string().to_lowercase(),
-                characteristic_xml(c, o, &t.type_id.to_string()),
-            ))
+            let clsid = t.type_id.to_string().to_lowercase();
+            let qname = format!("cfg:Characteristic.{}", esc(&o.name));
+            Some((clsid.clone(), type_set_xml(c, o, &clsid, &qname)))
         })
         .collect()
 }
 
-fn characteristic_xml(c: &Configuration, o: &MdObject, clsid: &str) -> Result<String, Refusal> {
+fn defined_types(c: &Configuration) -> Vec<(String, Result<String, Refusal>)> {
+    c.of_kind(MdKind::DefinedType)
+        .filter_map(|o| {
+            let t = o
+                .generated_types
+                .iter()
+                .find(|t| t.category == "DefinedType")?;
+            let clsid = t.type_id.to_string().to_lowercase();
+            let qname = format!("cfg:DefinedType.{}", esc(&o.name));
+            Some((clsid.clone(), type_set_xml(c, o, &clsid, &qname)))
+        })
+        .collect()
+}
+
+fn resolve_type_set_member(c: &Configuration, t: &md_model::TypeRef) -> Option<String> {
+    let q = t.name.legacy_qname().unwrap_or_default();
+    let fixed = match q.as_str() {
+        "xs:boolean" => Some("5d4125ad-f6e7-4313-be32-f71d0ab60915"),
+        "xs:decimal" => Some("b0be78f2-0ee6-4d31-a3bb-77dd32ba5bec"),
+        "xs:string" => Some("9b6abf8b-0173-48e5-b0a0-83b21fcf63c5"),
+        "xs:dateTime" => Some("aae38c48-a877-411c-a6d3-fbaa1f83c4bd"),
+        "xs:base64Binary" => Some("87126200-3e98-44e0-b931-ccb1d7edc497"),
+        "xs:QName" => Some("3330818a-d0f6-466d-a8a1-75e98516f972"),
+        "v8:Null" => Some("af40a278-63bc-478e-91a8-19e0d16b10b5"),
+        "v8:Type" => Some("d47d59f8-73f0-481c-8b5e-f6384c0a4804"),
+        "v8:Undefined" => Some("ee8d3e7c-f930-4a76-8aad-4ff9083a6ea6"),
+        "v8:UUID" => Some("fc01b5df-97fe-449b-83d4-218a090e681e"),
+        "v8:ValueStorage" => Some("e199ca70-93cf-46ce-a54b-6edc88c3a296"),
+        "v8:TypeDescription" => Some("f5c65050-3bbb-11d5-b988-0050bae0a95d"),
+        "v8:ValueListType" => Some("4772b3b4-f4a3-49c0-a1a5-8cb5961511a3"),
+        "v8:ValueTable" => Some("acf6192e-81ca-46ef-93a6-5a6968b78663"),
+        "v8:ValueTree" => Some("e603c0f2-92fb-4d47-8f38-a44a381cf235"),
+        "v8:Array" => Some("51e7a0d2-530b-11d4-b98a-008048da3034"),
+        "v8:FixedArray" => Some("4500381b-db30-4a10-9db4-990038032acf"),
+        "v8:Structure" => Some("4238019d-7e49-4fc9-91db-b6b951d5cf8e"),
+        "v8:FixedStructure" => Some("3ee983d7-ace7-40f9-bb7e-2e916fcddd56"),
+        "v8:Map" => Some("3d48feae-a9c6-4c5a-a099-9eb6477630c6"),
+        "v8:FixedMap" => Some("220455ea-6c85-4513-996f-bbe79ed07774"),
+        "v8:StandardBeginningDate" => Some("0387f3a2-7df5-4804-948b-4580a51e4a15"),
+        "v8:StandardPeriod" => Some("2fdc88ec-7c9b-43cd-8ba5-873f043bdd88"),
+        "v8:NumberQualifiers" => Some("f6f6ce00-392c-49ed-8c6e-4e0295fd4051"),
+        "v8:StringQualifiers" => Some("a5e1773c-a947-455a-a2f7-c51736d3f2de"),
+        "v8:DateQualifiers" => Some("e73e1337-53df-4b30-a78c-ee1e8cf30fc0"),
+        "v8:BinaryDataQualifiers" => Some("73315712-166d-400d-adaf-287bd8f41b8d"),
+        "v8ui:Picture" => Some("e6f51714-91cb-4dce-94fe-90ae3e3e1ad1"),
+        "v8ui:Color" => Some("9cd510c7-abfc-11d4-9434-004095e12fc7"),
+        "v8ui:Font" => Some("9cd510c8-abfc-11d4-9434-004095e12fc7"),
+        "v8ui:Border" => Some("4d10ca00-111a-4d43-9c96-92cd773716de"),
+        "v8ui:Line" => Some("20da8ba7-aab3-445e-ae6b-6b206014abc9"),
+        "cfg:AnyRef" | "ent:AnyRef" | "ent:AnyIBRef" | "cfg:AnyIBRef" => Some(ANY_REF),
+        "cfg:CatalogRef" => Some("e61ef7b8-f3e1-4f4b-8ac7-676e90524997"),
+        "cfg:DocumentRef" => Some("38bfd075-3e63-4aaa-a93e-94521380d579"),
+        "cfg:EnumRef" => Some("474c3bf6-08b5-4ddc-a2ad-989cedf11583"),
+        "cfg:ChartOfCharacteristicTypesRef" => Some("99892482-ed55-4fb5-a7f7-20888820a758"),
+        "cfg:ExchangePlanRef" => Some("0a52f9de-73ea-4507-81e8-66217bead73a"),
+        "cfg:ChartOfAccountsRef" => Some("ac606d60-0209-4159-8e4c-794bc091ce38"),
+        "cfg:ChartOfCalculationTypesRef" => Some("593cd424-0877-470d-91f9-b90a982059b4"),
+        "cfg:BusinessProcessRef" => Some("214fa4d8-6ba4-4748-a5e1-6332b5887780"),
+        "cfg:BusinessProcessRoutePointRef" => Some("11e5f865-1501-40c6-b4d4-022095a296a5"),
+        "cfg:TaskRef" => Some("6291e9b3-8df5-44e1-b6b2-d9fe008016c0"),
+        "cfg:CatalogObject" => Some("e2cb8e3e-31d7-4ebb-8cd2-3187c9586dce"),
+        "cfg:DocumentObject" => Some("f72bc2d7-45ee-4e28-84f8-87e13876a85b"),
+        "cfg:ChartOfCharacteristicTypesObject" => Some("8f03014d-120b-4706-a0d8-d914e8fb56f3"),
+        "cfg:ExchangePlanObject" => Some("b07cb0a1-1ca9-4efd-8824-140e7c7fe683"),
+        "cfg:ChartOfAccountsObject" => Some("71b5c8fd-60d6-4b3f-abd6-99e41a45d05c"),
+        "cfg:ChartOfCalculationTypesObject" => Some("58624d2c-d2af-4161-bd55-e2c2e2f2c0e6"),
+        "cfg:BusinessProcessObject" => Some("1ea9fa7c-007b-4d21-8e10-1c311e80703f"),
+        "cfg:TaskObject" => Some("f2e2c026-7780-42d0-8008-4d5ba4a2432e"),
+        "cfg:InformationRegisterRecordSet" => Some("07a69271-b204-40d7-842e-a5ce48c0c9bc"),
+        "cfg:SequenceRecordSet" => Some("90639d75-0c70-4dce-994e-17840d13a3e3"),
+        "cfg:ConstantValueManager" => Some("cc48cafe-e438-41a6-a8fc-b4e5abc0f313"),
+        _ => None,
+    };
+    if let Some(id) = fixed {
+        return Some(id.to_owned());
+    }
+    if let Some(rest) = q.strip_prefix("cfg:")
+        && let Some((prefix, name)) = rest.split_once('.')
+    {
+        let target = match prefix {
+            "CatalogRef" => Some((MdKind::Catalog, "Ref")),
+            "CatalogObject" => Some((MdKind::Catalog, "Object")),
+            "DocumentRef" => Some((MdKind::Document, "Ref")),
+            "DocumentObject" => Some((MdKind::Document, "Object")),
+            "EnumRef" => Some((MdKind::Enum, "Ref")),
+            "ChartOfCharacteristicTypesRef" => Some((MdKind::ChartOfCharacteristicTypes, "Ref")),
+            "ChartOfCharacteristicTypesObject" => {
+                Some((MdKind::ChartOfCharacteristicTypes, "Object"))
+            }
+            "Characteristic" => Some((MdKind::ChartOfCharacteristicTypes, "Characteristic")),
+            "ChartOfAccountsRef" => Some((MdKind::ChartOfAccounts, "Ref")),
+            "ChartOfAccountsObject" => Some((MdKind::ChartOfAccounts, "Object")),
+            "ChartOfCalculationTypesRef" => Some((MdKind::ChartOfCalculationTypes, "Ref")),
+            "ChartOfCalculationTypesObject" => Some((MdKind::ChartOfCalculationTypes, "Object")),
+            "ExchangePlanRef" => Some((MdKind::ExchangePlan, "Ref")),
+            "ExchangePlanObject" => Some((MdKind::ExchangePlan, "Object")),
+            "BusinessProcessRef" => Some((MdKind::BusinessProcess, "Ref")),
+            "BusinessProcessObject" => Some((MdKind::BusinessProcess, "Object")),
+            "BusinessProcessRoutePointRef" => Some((MdKind::BusinessProcess, "RoutePointRef")),
+            "TaskRef" => Some((MdKind::Task, "Ref")),
+            "TaskObject" => Some((MdKind::Task, "Object")),
+            "DefinedType" => Some((MdKind::DefinedType, "DefinedType")),
+            "InformationRegisterRecordSet" => Some((MdKind::InformationRegister, "RecordSet")),
+            "AccumulationRegisterRecordSet" => Some((MdKind::AccumulationRegister, "RecordSet")),
+            "AccountingRegisterRecordSet" => Some((MdKind::AccountingRegister, "RecordSet")),
+            "CalculationRegisterRecordSet" => Some((MdKind::CalculationRegister, "RecordSet")),
+            "SequenceRecordSet" => Some((MdKind::Sequence, "RecordSet")),
+            "ConstantValueManager" => Some((MdKind::Constant, "ValueManager")),
+            _ => None,
+        };
+        if let Some((kind, category)) = target {
+            let obj = c
+                .of_kind(kind)
+                .find(|r| r.name == name)
+                .or_else(|| c.find(kind, name))?;
+            return type_of(obj, category)
+                .ok()
+                .map(|gt| gt.type_id.to_string().to_lowercase());
+        }
+    }
+    None
+}
+
+fn type_set_xml(
+    c: &Configuration,
+    o: &MdObject,
+    clsid: &str,
+    qname: &str,
+) -> Result<String, Refusal> {
     let unseen = |what: &str| {
         Refusal(format!(
-            "the value type of ChartOfCharacteristicTypes.{}: {what}",
+            "the value type of {}.{}: {what}",
+            o.kind.as_str(),
             o.name
         ))
     };
-    let Some(Value::Type(td)) = o.prop("Type") else {
-        return Err(unseen("no type"));
+    let td = match o.prop("Type") {
+        Some(Value::Type(td)) => td,
+        None => {
+            return Ok(format!(
+                "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+clsid=\"{clsid}\" name=\"{qname}\"></response>"
+            ));
+        }
+        Some(_) => return Err(unseen("no type")),
     };
-    let mut ids = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
     for t in &td.types {
-        let q = t.name.legacy_qname().unwrap_or_default();
-        let id = match q.as_str() {
-            "xs:string" => "9b6abf8b-0173-48e5-b0a0-83b21fcf63c5".to_string(),
-            "xs:decimal" => "b0be78f2-0ee6-4d31-a3bb-77dd32ba5bec".to_string(),
-            "xs:boolean" => "5d4125ad-f6e7-4313-be32-f71d0ab60915".to_string(),
-            "xs:dateTime" => "aae38c48-a877-411c-a6d3-fbaa1f83c4bd".to_string(),
-            q if q.starts_with("cfg:CatalogRef.") && !t.set => {
-                let name = &q["cfg:CatalogRef.".len()..];
-                let r = c
-                    .of_kind(MdKind::Catalog)
-                    .find(|r| r.name == name)
-                    .ok_or_else(|| unseen(&format!("the type {q}")))?;
-                type_of(r, "Ref")?.type_id.to_string().to_lowercase()
-            }
-            q if q.starts_with("cfg:ChartOfCharacteristicTypesRef.") && !t.set => {
-                let name = &q["cfg:ChartOfCharacteristicTypesRef.".len()..];
-                let r = c
-                    .of_kind(MdKind::ChartOfCharacteristicTypes)
-                    .find(|r| r.name == name)
-                    .ok_or_else(|| unseen(&format!("the type {q}")))?;
-                type_of(r, "Ref")?.type_id.to_string().to_lowercase()
-            }
-            other => return Err(unseen(&format!("the type {other}"))),
-        };
-        ids.push(id);
+        let id = resolve_type_set_member(c, t).ok_or_else(|| {
+            let q = t.name.legacy_qname().unwrap_or_default();
+            unseen(&format!("the type {q}"))
+        })?;
+        ids.insert(id);
     }
-    ids.sort();
     let mut r = format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
-clsid=\"{}\" name=\"cfg:Characteristic.{}\">",
-        clsid.to_lowercase(),
-        esc(&o.name)
+clsid=\"{clsid}\" name=\"{qname}\">"
     );
     for id in ids {
         r.push_str(&format!("<app:type>{id}</app:type>"));
     }
-    let has = |q: &str| {
-        td.types
-            .iter()
-            .any(|t| t.name.legacy_qname().as_deref() == Some(q))
-    };
-    if has("xs:string") {
-        match td.string {
-            Some(s) if !s.fixed && s.length > 0 => {
-                r.push_str(&format!("<app:string length=\"{}\"/>", s.length))
+    if let Some(s) = td.string {
+        if s.length != 0 {
+            r.push_str(&format!("<app:string length=\"{}\"", s.length));
+            if s.fixed {
+                r.push_str(" varying=\"false\"");
             }
-            _ => return Err(unseen("the qualifiers of the string")),
+            r.push_str("/>");
         }
     }
-    if has("xs:decimal") {
-        match td.number {
-            Some(n) if n.fraction == 0 && !n.nonnegative => {
-                r.push_str(&format!("<app:number length=\"{}\"/>", n.digits))
+    if let Some(n) = td.number {
+        let digits = n.digits.min(64);
+        let fraction = if digits == 0 { 0 } else { n.fraction };
+        if digits != 0 || n.nonnegative {
+            r.push_str("<app:number");
+            if digits != 0 {
+                r.push_str(&format!(" length=\"{digits}\""));
             }
-            Some(n) if !n.nonnegative => r.push_str(&format!(
-                "<app:number length=\"{}\" precision=\"{}\"/>",
-                n.digits, n.fraction
-            )),
-            _ => return Err(unseen("the qualifiers of the number")),
+            if fraction != 0 {
+                r.push_str(&format!(" precision=\"{fraction}\""));
+            }
+            if n.nonnegative {
+                r.push_str(" positive=\"true\"");
+            }
+            r.push_str("/>");
         }
     }
-    if has("xs:dateTime") {
-        match td.date {
-            Some(md_model::DateFractions::Date) => r.push_str("<app:date fractions=\"Date\"/>"),
-            _ => return Err(unseen("the fractions of the date")),
+    if let Some(d) = td.date {
+        match d {
+            md_model::DateFractions::Date => r.push_str("<app:date fractions=\"Date\"/>"),
+            md_model::DateFractions::Time => r.push_str("<app:date fractions=\"Time\"/>"),
+            md_model::DateFractions::DateTime => {}
+        }
+    }
+    if let Some(b) = td.binary {
+        if b.length != 0 {
+            r.push_str(&format!("<app:string length=\"{}\"", b.length));
+            if b.fixed {
+                r.push_str(" varying=\"false\"");
+            }
+            r.push_str("/>");
         }
     }
     r.push_str("</response>");
@@ -1296,7 +1541,15 @@ fn types_xml(
     storage: &StorageMap,
     lang: &str,
     compat: u32,
+    own_ext_ids: &std::collections::HashSet<String>,
 ) -> Result<String, Refusal> {
+    let ext_attr = |o: &MdObject| {
+        if own_ext_ids.contains(&o.id.to_string()) {
+            " extension=\"true\""
+        } else {
+            ""
+        }
+    };
     let mut r = String::from(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
@@ -1315,10 +1568,11 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
                 return Err(Refusal(format!("Enum.{} without values", o.name)));
             }
             r.push_str(&format!(
-                "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\">",
+                "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\"{}>",
                 type_of(o, "Ref")?.type_id,
                 table_of(o, storage, false)?,
-                esc(&o.name)
+                esc(&o.name),
+                ext_attr(o),
             ));
             for v in o.enum_values() {
                 r.push_str(&format!(
@@ -1362,10 +1616,11 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
         ));
         for o in objects {
             r.push_str(&format!(
-                "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\"/>",
+                "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\"{}/>",
                 type_of(o, "Ref")?.type_id,
                 table_of(o, storage, true)?,
-                esc(&o.name)
+                esc(&o.name),
+                ext_attr(o),
             ));
         }
         r.push_str("</app:refs>");
@@ -1590,7 +1845,11 @@ fn server_module_ids(c: &Configuration, config_id: &str) -> HashMap<String, Stri
 
 type Modules = (String, Vec<ClientModule>, Vec<ServerModule>);
 
-fn modules(c: &Configuration, config_id: &str) -> Result<Modules, Refusal> {
+fn modules(
+    c: &Configuration,
+    config_id: &str,
+    ext: &super::extensions::ExtModules,
+) -> Result<Modules, Refusal> {
     let mut r = String::from(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
@@ -1615,12 +1874,58 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     ));
     clients.push(ClientModule { id, source: main });
     let commons: Vec<&MdObject> = c.of_kind(MdKind::CommonModule).collect();
-    let id_of = |o: &MdObject, source: &[u8]| {
-        format!(
-            "urn:module:md:{}@property='{COMMON_PROPERTY}';version='{}'",
-            o.id,
-            version_of(source)
-        )
+    let id_of = |o: &MdObject, source: &[u8]| -> (String, Option<&str>, &str) {
+        let oid = o.id.to_string();
+        if let Some((ext_name, enc, sec)) = ext.own_common.get(&oid) {
+            (
+                format!(
+                    "urn:module:extnmd:{oid}@property='{COMMON_PROPERTY}';version='{}';extension='{enc}'",
+                    version_of(source)
+                ),
+                Some(ext_name.as_str()),
+                sec.as_str(),
+            )
+        } else {
+            (
+                format!(
+                    "urn:module:md:{oid}@property='{COMMON_PROPERTY}';version='{}'",
+                    version_of(source)
+                ),
+                None,
+                SECURITY_INFO,
+            )
+        }
+    };
+    let borrowed_xml = |base_name: &str, is_client_mod: bool, clients: &mut Vec<ClientModule>| {
+        let folded = base_name.to_lowercase();
+        let mut exts = String::new();
+        for (target, entry_id, ext_name, enc, raw_src, sec) in &ext.borrowed_common {
+            if target != &folded {
+                continue;
+            }
+            let src = if is_client_mod {
+                with_bom(raw_src)
+            } else {
+                raw_src.clone()
+            };
+            let eid = format!(
+                "urn:module:extnmd:{entry_id}@property='{COMMON_PROPERTY}';version='{}';extension='{enc}'",
+                version_of(&src)
+            );
+            exts.push_str(&format!(
+                "<m:extension id=\"{}\" name=\"{} ОбщийМодуль.{}.Модуль\" cached=\"0\"><m:securityInfo>{sec}</m:securityInfo></m:extension>",
+                esc(&eid),
+                esc(ext_name),
+                esc(base_name),
+            ));
+            if is_client_mod {
+                clients.push(ClientModule {
+                    id: eid,
+                    source: src,
+                });
+            }
+        }
+        exts
     };
     let client = |o: &MdObject| flag(o, "ClientManagedApplication");
     for global in [true, false] {
@@ -1629,17 +1934,26 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             .filter(|o| client(o) && flag(o, "Global") == global)
         {
             let source = with_bom(o.module(ModuleKind::Module).map_or(&[][..], |m| &m.source));
-            let id = id_of(o, &source);
+            let (id, own_ext, sec) = id_of(o, &source);
             let element = if global { "global" } else { "client" };
             let code = if global {
                 String::new()
             } else {
                 format!(" code=\"{}\"", esc(&o.name))
             };
+            let mod_name = match own_ext {
+                Some(ext_name) => format!("{ext_name} ОбщийМодуль.{}.Модуль", o.name),
+                None => format!("ОбщийМодуль.{}.Модуль", o.name),
+            };
+            let ext_children = if own_ext.is_none() {
+                borrowed_xml(&o.name, true, &mut clients)
+            } else {
+                String::new()
+            };
             r.push_str(&format!(
-                "<m:{element} id=\"{}\"{code} name=\"ОбщийМодуль.{}.Модуль\" cached=\"{}\"><m:securityInfo>{SECURITY_INFO}</m:securityInfo></m:{element}>",
+                "<m:{element} id=\"{}\"{code} name=\"{}\" cached=\"{}\"><m:securityInfo>{sec}</m:securityInfo>{ext_children}</m:{element}>",
                 esc(&id),
-                esc(&o.name),
+                esc(&mod_name),
                 cached(o)?
             ));
             clients.push(ClientModule { id, source });
@@ -1650,9 +1964,14 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         .filter(|o| !client(o) && flag(o, "Server") && flag(o, "ServerCall") && !flag(o, "Global"))
     {
         let source = o.module(ModuleKind::Module).map_or(&[][..], |m| &m.source);
-        let id = id_of(o, source);
+        let (id, own_ext, sec) = id_of(o, source);
+        let ext_children = if own_ext.is_none() {
+            borrowed_xml(&o.name, false, &mut clients)
+        } else {
+            String::new()
+        };
         r.push_str(&format!(
-            "<m:server id=\"{}\" code=\"{}\" cached=\"{}\"><m:securityInfo>{SECURITY_INFO}</m:securityInfo></m:server>",
+            "<m:server id=\"{}\" code=\"{}\" cached=\"{}\"><m:securityInfo>{sec}</m:securityInfo>{ext_children}</m:server>",
             esc(&id),
             esc(&o.name),
             cached(o)?

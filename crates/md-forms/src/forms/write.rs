@@ -293,6 +293,7 @@ pub(crate) const CUSTOM: &[(&str, &str, &str, Custom)] = {
         ("Form", "ReportResult", "c_ext_path", a::c_ext_path),
         ("Form", "DetailsData", "c_ext_path", a::c_ext_path),
         ("Form", "VariantAppearance", "c_ext_path", a::c_ext_path),
+        ("Form", "AutoShowState", "c_auto_show_state", a::c_auto_show_state),
         ("Form", "CustomSettingsFolder", "c_custom_settings_folder", a::c_custom_settings_folder),
         ("InputField", "ChoiceList", "c_choice_list", b::c_choice_list),
         ("RadioButtonField", "ChoiceList", "c_choice_list", b::c_choice_list),

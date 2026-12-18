@@ -284,9 +284,98 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
         }
         ("GET", "/e1cib/modules/src", _) => {
             let id = percent_decode(query(&req.path, "id").unwrap_or(""));
+            if id.starts_with("urn:module:extmd:") {
+                let src = st
+                    .forms
+                    .ext_md()
+                    .read()
+                    .ok()
+                    .and_then(|reg| reg.module_src(&id));
+                return match src {
+                    Some(t) => text(200, t),
+                    None => refused(&req.method, &req.path),
+                };
+            }
             match session::module_src(cfg, &id) {
                 Some(t) => text(200, t),
                 None => refused(&req.method, &req.path),
+            }
+        }
+        ("POST", "/e1cib/extmd/report" | "/e1cib/extmd/processing", _) => {
+            let kind = if route == "/e1cib/extmd/report" {
+                super::extmd::ExtMdKind::Report
+            } else {
+                super::extmd::ExtMdKind::DataProcessor
+            };
+            let (file_url, payload) = match super::extmd::parse_multipart_file(None, &req.body) {
+                Ok(v) => v,
+                Err(e) => return code_failed(&format!("extmd upload: {e}")),
+            };
+            let ext = match super::extmd::parse_external(cfg, kind, &file_url, &payload) {
+                Ok(v) => v,
+                Err(e) => return code_failed(&format!("extmd parse: {e}")),
+            };
+            let allowed = st
+                .forms
+                .ext_md()
+                .read()
+                .ok()
+                .is_some_and(|reg| reg.is_opersec_allowed(&ext.signature_b64, 2));
+            if !allowed {
+                return xml(
+                    400,
+                    super::extmd::interactive_security_exception_xml(&ext, 2),
+                );
+            }
+            let location = super::extmd::location_header(&ext);
+            if let Ok(mut reg) = st.forms.ext_md().write() {
+                reg.register(ext);
+            }
+            Response {
+                status: 201,
+                headers: vec![
+                    ("content-language".into(), "ru".into()),
+                    ("location".into(), location),
+                ],
+                body: Vec::new(),
+            }
+        }
+        ("POST", "/e1cib/opersec/insert", _) => {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body)
+                && let Some(sign) = v.get("sign").and_then(|s| s.as_str())
+                && let Some(oper) = v.get("oper").and_then(|n| n.as_i64())
+                && let Ok(mut reg) = st.forms.ext_md().write()
+            {
+                reg.allow_opersec(sign.to_string(), oper as i32);
+            }
+            text(200, Vec::new())
+        }
+        ("POST", "/e1cib/opersec/check", _) => {
+            let allowed = serde_json::from_slice::<serde_json::Value>(&req.body)
+                .ok()
+                .and_then(|v| {
+                    let sign = v.get("sign")?.as_str()?;
+                    let oper = v.get("oper")?.as_i64()? as i32;
+                    let ok = st
+                        .forms
+                        .ext_md()
+                        .read()
+                        .ok()?
+                        .is_opersec_allowed(sign, oper);
+                    Some(ok)
+                })
+                .unwrap_or(false);
+            Response {
+                status: 200,
+                headers: vec![(
+                    "content-type".into(),
+                    "application/json; charset=utf-8".into(),
+                )],
+                body: if allowed {
+                    b"true".to_vec()
+                } else {
+                    b"false".to_vec()
+                },
             }
         }
         _ if super::misc::serves(&req.method, &req.path) => {

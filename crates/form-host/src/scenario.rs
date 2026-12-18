@@ -45,13 +45,21 @@ pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filter: Option<u32>,
+    pub filter: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu: Option<MenuArg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_current: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +182,9 @@ pub const ACTIONS: &[&str] = &[
     "section",
     "list_menus",
     "click_menu",
+    "ui_click",
+    "open_external",
+    "sheet_text",
 ];
 
 pub const LIVE_ACTIONS: &[&str] = &["global_search", "drop_files"];

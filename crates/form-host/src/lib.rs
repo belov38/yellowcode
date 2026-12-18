@@ -12,6 +12,7 @@ pub mod data;
 pub(crate) mod data_settings;
 mod described;
 mod dlist_rows;
+pub(crate) mod extmd_obj;
 mod form;
 mod items;
 mod names;

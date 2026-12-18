@@ -514,3 +514,17 @@ dcscore:IDS_COLUMN_TITLE_DESC	Заголовок
 mngbase:IDS_REPORT_SETTINGS_FORM_PAGE_HEADER_GROUP_FIELDS	Группируемые поля
 # the text the test manager reads of an action of a control of an unfit kind (`replay/observe.rs`)
 testbase:IDS_TESTBASE_ERROR_DESCR_IMCOMPATIBLE_CONTROL_TYPE	Неподходящий тип элемента управления для вызванного действия.
+mngbase:IDS_GRIDCMD_EDITLIST	Редактировать список
+mngbase:IDS_GRIDCMD_EDITLISTDESCR	Редактировать список
+backend:IDS_CMD_DATAEXCHANGEMDCLASS_CREATE_INITIAL_IMAGE	Создать начальный образ...
+backend:IDS_CMD_DATAEXCHANGEMDCLASS_READ_CHANGES	Прочитать изменения...
+backend:IDS_CMD_DATAEXCHANGEMDCLASS_WRITE_CHANGES	Записать изменения...
+backend:IDS_PICTURE_CREATEINITIALIMAGE_DESCR	Создать начальный образ
+backend:IDS_PICTURE_READCHANGES_DESCR	Прочитать изменения
+backend:IDS_PICTURE_WRITECHANGES_DESCR	Записать изменения
+mngbase:IDS_FIELDCMD_MOXELINSERTLINESTOP_85	Вставить строки выше
+mngbase:IDS_FIELDCMD_MOXELINSERTLINESBOTTOM_85	Вставить строки ниже
+mngbase:IDS_FIELDCMD_MOXELINSERT_85	Вставить ячейки
+mngbase:IDS_FIELDCMD_MOXELSAVEASDESCR	Сохранить документ в новый файл
+mngbase:IDS_FIELDCMD_MOXELSELECTALL	Выделить все
+mngbase:IDS_FIELDCMD_MOXELSELECTALLDESCR	Выбрать весь документ

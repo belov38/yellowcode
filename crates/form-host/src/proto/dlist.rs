@@ -25,6 +25,74 @@ pub(crate) struct ListAttr {
     pub(crate) group_items: Vec<GroupItem>,
     pub(crate) user_filter_items: Vec<UserFilterItem>,
     pub(crate) appearance: Vec<CellAppearance>,
+    pub(crate) data_params: Vec<XmlDataParam>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum XmlParamVal {
+    Nil,
+    Scalar {
+        ty: String,
+        text: String,
+    },
+    StandardBeginningDate {
+        variant: String,
+        date: String,
+    },
+    StandardPeriod {
+        variant: String,
+        start_date: String,
+        end_date: String,
+    },
+    Expression(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct XmlDataParam {
+    pub(crate) name: String,
+    pub(crate) user_setting_id: Option<String>,
+    pub(crate) used: bool,
+    pub(crate) values: Vec<XmlParamVal>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ListDataParam {
+    pub(crate) name: String,
+    pub(crate) user_setting_id: Option<String>,
+    pub(crate) used: bool,
+    pub(crate) value: bsl_vm::Value,
+    pub(crate) explicit_value: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StashedOwnParams {
+    pub(crate) form_settings: Vec<XmlDataParam>,
+    pub(crate) runtime_settings: Vec<ListDataParam>,
+    pub(crate) fixed: Vec<ListDataParam>,
+}
+
+std::thread_local! {
+    static OPEN_LIST_PARAMS: std::cell::RefCell<
+        std::collections::HashMap<(brace::Guid, String), StashedOwnParams>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub(crate) fn stash_open_list_params(
+    form_id: brace::Guid,
+    attr_name: &str,
+    params: StashedOwnParams,
+) {
+    OPEN_LIST_PARAMS.with(|m| {
+        m.borrow_mut()
+            .insert((form_id, attr_name.to_string()), params);
+    });
+}
+
+pub(crate) fn get_open_list_params(
+    form_id: brace::Guid,
+    attr_name: &str,
+) -> Option<StashedOwnParams> {
+    OPEN_LIST_PARAMS.with(|m| m.borrow().get(&(form_id, attr_name.to_string())).cloned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +197,8 @@ pub(crate) struct UserFilterItem {
     pub(crate) comparison: String,
     pub(crate) user_setting_id: String,
     pub(crate) right_xml: Option<String>,
+    pub(crate) presentation: Option<String>,
+    pub(crate) user_setting_presentation: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -248,12 +318,17 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
                         .children()
                         .find(|c| c.tag_name().name() == "right")
                         .map(dcs_xml);
+                    let presentation = super::list_quick::child_string_value(it, "presentation");
+                    let user_setting_presentation =
+                        super::list_quick::child_string_value(it, "userSettingPresentation");
                     out.user_filter_items.push(UserFilterItem {
                         field,
                         use_flag: text("use"),
                         comparison,
                         user_setting_id: uid.to_string(),
                         right_xml,
+                        presentation,
+                        user_setting_presentation,
                     });
                 }
             }
@@ -322,6 +397,9 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
             if p.tag_name().name() == "conditionalAppearance" {
                 out.appearance = cell_appearance(p).unwrap_or_default();
             }
+            if p.tag_name().name() == "dataParameters" {
+                out.data_params = parse_xml_data_params(p);
+            }
             out.list_settings.push(Setting {
                 name: p.tag_name().name().to_string(),
                 xml: dcs_xml(p),
@@ -331,6 +409,105 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
         }
     }
     out
+}
+
+pub(crate) fn parse_xml_data_params(container: roxmltree::Node) -> Vec<XmlDataParam> {
+    let mut out = Vec::new();
+    for it in container
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "item")
+    {
+        if let Some(p) = parse_xml_data_param_item(it) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_xml_data_param_item(it: roxmltree::Node) -> Option<XmlDataParam> {
+    let child_text = |n: &str| {
+        it.children()
+            .find(|c| c.is_element() && c.tag_name().name() == n)
+            .and_then(|c| c.text())
+            .map(|t| t.trim().to_string())
+    };
+    let name = child_text("parameter").unwrap_or_default();
+    let user_setting_id = child_text("userSettingID").filter(|s| !s.is_empty());
+    if name.is_empty() && user_setting_id.is_none() {
+        return None;
+    }
+    let used = child_text("use").as_deref() != Some("false");
+    let mut values = Vec::new();
+    for v in it
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "value")
+    {
+        let nil = v.attribute(("http://www.w3.org/2001/XMLSchema-instance", "nil")) == Some("true");
+        if nil {
+            values.push(XmlParamVal::Nil);
+            continue;
+        }
+        let raw_ty = v
+            .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+            .unwrap_or("");
+        let ty = normalize_xsi_type(v, raw_ty);
+        let local = ty.rsplit(':').next().unwrap_or(&ty);
+        if local == "StandardBeginningDate" {
+            let sub = |n: &str| {
+                v.children()
+                    .find(|c| c.is_element() && c.tag_name().name() == n)
+                    .and_then(|c| c.text())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            values.push(XmlParamVal::StandardBeginningDate {
+                variant: sub("variant"),
+                date: sub("date"),
+            });
+        } else if local == "StandardPeriod" {
+            let sub = |n: &str| {
+                v.children()
+                    .find(|c| c.is_element() && c.tag_name().name() == n)
+                    .and_then(|c| c.text())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            values.push(XmlParamVal::StandardPeriod {
+                variant: sub("variant"),
+                start_date: sub("startDate"),
+                end_date: sub("endDate"),
+            });
+        } else if local == "DataCompositionExpression" {
+            values.push(XmlParamVal::Expression(
+                v.text().unwrap_or("").trim().to_string(),
+            ));
+        } else {
+            values.push(XmlParamVal::Scalar {
+                ty,
+                text: v.text().unwrap_or("").to_string(),
+            });
+        }
+    }
+    Some(XmlDataParam {
+        name,
+        user_setting_id,
+        used,
+        values,
+    })
+}
+
+fn normalize_xsi_type(node: roxmltree::Node, raw: &str) -> String {
+    if let Some((pfx, local)) = raw.split_once(':') {
+        if let Some(uri) = node.lookup_namespace_uri(Some(pfx))
+            && let Some(canon) = prefix_of(uri)
+        {
+            return format!("{canon}:{local}");
+        }
+        return raw.to_string();
+    }
+    raw.to_string()
 }
 
 fn dcs_xml(n: roxmltree::Node) -> String {
@@ -375,28 +552,52 @@ pub(crate) fn write_xml(n: roxmltree::Node, out: &mut String) {
     write_node(n, out);
 }
 
+fn is_v8_type_elem(n: roxmltree::Node) -> bool {
+    const V8_NS: &str = "http://v8.1c.ru/8.1/data/core";
+    if n.tag_name().name() == "Type" && n.tag_name().namespace() == Some(V8_NS) {
+        return true;
+    }
+    if let Some(t) = n.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type")) {
+        let (p, local) = t.split_once(':').map_or((None, t), |(p, l)| (Some(p), l));
+        if local == "Type" && n.lookup_namespace_uri(p) == Some(V8_NS) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_v8_type_text<'a>(
+    elem: roxmltree::Node<'a, '_>,
+    text: &'a str,
+) -> Option<(Option<(&'a str, &'a str)>, String)> {
+    let trimmed = text.trim();
+    if let Some((uri, local)) = trimmed.strip_prefix('{').and_then(|r| r.split_once('}')) {
+        if let Some(prefix) = prefix_of(uri) {
+            return Some((None, format!("{prefix}:{local}")));
+        }
+        if !uri.is_empty() {
+            return Some((Some(("d8p1", uri)), format!("d8p1:{local}")));
+        }
+    }
+    if let Some((p, local)) = trimmed.split_once(':')
+        && let Some(uri) = elem.lookup_namespace_uri(Some(p))
+    {
+        if let Some(prefix) = prefix_of(uri) {
+            return Some((None, format!("{prefix}:{local}")));
+        }
+        return Some((Some((p, uri)), format!("{p}:{local}")));
+    }
+    None
+}
+
 fn write_node(n: roxmltree::Node, out: &mut String) {
     if n.is_text() {
         let text = n.text().unwrap_or("");
         if let Some(parent) = n.parent_element()
-            && parent.tag_name().name() == "Type"
-            && parent.tag_name().namespace() == Some("http://v8.1c.ru/8.1/data/core")
-            && let Some((uri, local)) = text
-                .trim()
-                .strip_prefix('{')
-                .and_then(|r| r.split_once('}'))
-            && let Some(prefix) = prefix_of(uri)
+            && is_v8_type_elem(parent)
+            && let Some((_, rewritten)) = resolve_v8_type_text(parent, text)
         {
-            escape(&format!("{prefix}:{local}"), out);
-            return;
-        }
-        if let Some(parent) = n.parent_element()
-            && parent.tag_name().name() == "Type"
-            && parent.tag_name().namespace() == Some("http://v8.1c.ru/8.1/data/core")
-            && let Some((p, local)) = text.trim().split_once(':')
-            && let Some(prefix) = parent.lookup_namespace_uri(Some(p)).and_then(prefix_of)
-        {
-            escape(&format!("{prefix}:{local}"), out);
+            escape(&rewritten, out);
             return;
         }
         escape(text, out);
@@ -406,6 +607,52 @@ fn write_node(n: roxmltree::Node, out: &mut String) {
         return;
     }
     let name = qname(n, n.tag_name().namespace(), n.tag_name().name());
+    if matches!(
+        n.tag_name().name(),
+        "userSettingPresentation" | "presentation" | "value"
+    ) && matches!(
+        n.tag_name().namespace(),
+        Some(NS_DCS_SETTINGS | "http://v8.1c.ru/8.1/data-composition-system/core")
+    ) && let Some(t) = n.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+        && t.rsplit(':').next() == Some("LocalStringType")
+    {
+        let mut chosen: Option<&str> = None;
+        for it in n
+            .children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "item")
+        {
+            let lang = it
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "lang")
+                .and_then(|c| c.text())
+                .map(str::trim);
+            let content = it
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "content")
+                .and_then(|c| c.text())
+                .unwrap_or("");
+            if lang == Some("ru") {
+                chosen = Some(content);
+                break;
+            }
+            if chosen.is_none() {
+                chosen = Some(content);
+            }
+        }
+        let text = chosen.unwrap_or("");
+        out.push('<');
+        out.push_str(&name);
+        if text.is_empty() {
+            out.push_str(" xsi:type=\"xs:string\"/>");
+        } else {
+            out.push_str(" xsi:type=\"xs:string\">");
+            escape(text, out);
+            out.push_str("</");
+            out.push_str(&name);
+            out.push('>');
+        }
+        return;
+    }
     if let Some(t) = n.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
         && let Some((p, "DesignTimeValue")) = t.split_once(':')
         && n.lookup_namespace_uri(Some(p))
@@ -431,6 +678,16 @@ fn write_node(n: roxmltree::Node, out: &mut String) {
     }
     out.push('<');
     out.push_str(&name);
+    if is_v8_type_elem(n)
+        && let Some(text) = n.text()
+        && let Some((Some((p, uri)), _)) = resolve_v8_type_text(n, text)
+    {
+        out.push_str(" xmlns:");
+        out.push_str(p);
+        out.push_str("=\"");
+        escape(uri, out);
+        out.push('"');
+    }
     for a in n.attributes() {
         let an = qname(n, a.namespace(), a.name());
         let mut v = a.value().to_string();
@@ -544,6 +801,16 @@ pub(crate) struct OwnCol {
     pub(crate) en: Option<&'static str>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct OwnQueryParam {
+    pub(crate) int_name: String,
+    pub(crate) rus_name: String,
+    pub(crate) title: String,
+    pub(crate) hidden: bool,
+    pub(crate) is_vt_implicit: bool,
+    pub(crate) ty: md_model::TypeDescription,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OwnQueryMeta {
     pub(crate) exec_query: String,
@@ -561,6 +828,7 @@ pub(crate) struct OwnQueryMeta {
     pub(crate) record_type_col: Option<String>,
     pub(crate) dim_cols: Vec<(String, String)>,
     pub(crate) param_names: Vec<String>,
+    pub(crate) available_params: Vec<OwnQueryParam>,
 }
 
 pub(crate) struct MainTable<'a> {
@@ -568,6 +836,7 @@ pub(crate) struct MainTable<'a> {
     pub(crate) fields: Vec<ListField>,
     pub(crate) standard: Vec<(&'static str, &'static str)>,
     pub(crate) order: &'static str,
+    pub(crate) order_fields: &'static [&'static str],
     pub(crate) key_type: String,
     pub(crate) hierarchical: bool,
     pub(crate) slice_last: bool,
@@ -765,6 +1034,7 @@ pub(crate) fn main_table<'a>(
         "ChartOfCharacteristicTypes" | "ПланВидовХарактеристик" => {
             MdKind::ChartOfCharacteristicTypes
         }
+        "ChartOfAccounts" | "ПланСчетов" => MdKind::ChartOfAccounts,
         "Document" | "Документ" => MdKind::Document,
         "DocumentJournal" | "ЖурналДокументов" => MdKind::DocumentJournal,
         "InformationRegister" | "РегистрСведений" => MdKind::InformationRegister,
@@ -830,6 +1100,7 @@ pub(crate) fn main_table<'a>(
                 fields: vec![std(1, "Ref", "Ссылка")],
                 standard: vec![("Ref", "Ссылка")],
                 order: "",
+                order_fields: &[],
                 key_type: String::new(),
                 hierarchical: false,
                 slice_last: false,
@@ -883,6 +1154,10 @@ pub(crate) fn main_table<'a>(
             }
             if kind == MdKind::Catalog {
                 if hierarchical {
+                    if !matches!(o.prop("HierarchyType"), Some(MdValue::Text(t)) if t == "HierarchyOfItems")
+                    {
+                        fields.push(std(place("IsFolder"), "IsFolder", "ЭтоГруппа"));
+                    }
                     fields.push(std(place("Parent"), "Parent", "Родитель"));
                 }
                 fields.push(std(
@@ -926,26 +1201,26 @@ pub(crate) fn main_table<'a>(
                     });
                 }
             }
-            let order = if kind == MdKind::Catalog {
+            let order: &'static [&'static str] = if kind == MdKind::Catalog {
                 let as_code = matches!(
                     o.prop("DefaultPresentation"),
                     Some(MdValue::Text(t)) if t == "AsCode"
                 );
                 if as_code {
                     if num_prop(o, "CodeLength") > 0 {
-                        "Код"
+                        &["Код"]
                     } else {
-                        ""
+                        &[]
                     }
                 } else if num_prop(o, "DescriptionLength") > 0 {
-                    "Наименование"
+                    &["Наименование"]
                 } else {
-                    ""
+                    &[]
                 }
             } else if num_prop(o, "DescriptionLength") > 0 {
-                "Наименование"
+                &["Наименование"]
             } else {
-                "Код"
+                &["Код"]
             };
             MainTable {
                 computed: Vec::new(),
@@ -957,10 +1232,152 @@ pub(crate) fn main_table<'a>(
                 object: o,
                 fields,
                 standard,
-                order,
+                order: order.first().copied().unwrap_or(""),
+                order_fields: order,
                 key_type: generated(o, "Ref")
                     .ok_or_else(|| unobserved("the reference type of the main table"))?,
                 hierarchical,
+                slice_last: false,
+            }
+        }
+        MdKind::ChartOfAccounts => {
+            let len_or = |prop: &str, default: u32| {
+                text_prop(o, prop)
+                    .and_then(|t| t.parse::<u32>().ok())
+                    .unwrap_or(default)
+            };
+            let code_len = len_or("CodeLength", 9);
+            let descr_len = len_or("DescriptionLength", 25);
+            let order_len = num_prop(o, "OrderLength");
+            let max_ext_dim = num_prop(o, "MaxExtDimensionCount");
+            let auto_order_by_code = bool_prop(o, "AutoOrderByCode");
+            let as_desc = matches!(
+                o.prop("DefaultPresentation"),
+                Some(MdValue::Text(t)) if t == "AsDescription"
+            );
+            let mut standard = Vec::new();
+            if code_len > 0 {
+                standard.push(("Code", "Код"));
+            }
+            standard.push(("DeletionMark", "ПометкаУдаления"));
+            if descr_len > 0 {
+                standard.push(("Description", "Наименование"));
+            }
+            if max_ext_dim > 0 {
+                standard.push(("ExtDimensionTypes", "ВидыСубконто"));
+            }
+            standard.push(("OffBalance", "Забалансовый"));
+            if order_len > 0 {
+                standard.push(("Order", "Порядок"));
+            }
+            standard.push(("Parent", "Родитель"));
+            standard.push(("Predefined", "Предопределенный"));
+            if super::session::compat_code(cfg) >= 80303 {
+                standard.push(("PredefinedDataName", "ИмяПредопределенныхДанных"));
+            }
+            standard.push(("Ref", "Ссылка"));
+            standard.push(("Type", "Вид"));
+            standard.sort_by_key(|(en, _)| *en);
+            let place = |en: &str| {
+                standard
+                    .iter()
+                    .position(|(e, _)| *e == en)
+                    .and_then(|p| u32::try_from(p + 1).ok())
+                    .unwrap_or(0)
+            };
+            let mut fields = Vec::new();
+            if code_len > 0 {
+                fields.push(std(place("Code"), "Code", "Код"));
+            }
+            if descr_len > 0 {
+                fields.push(std(place("Description"), "Description", "Наименование"));
+            }
+            fields.push(std(REF_FIELD, "Ref", "Ссылка"));
+            fields.push(std(
+                place("DeletionMark"),
+                "DeletionMark",
+                "ПометкаУдаления",
+            ));
+            fields.push(std(place("OffBalance"), "OffBalance", "Забалансовый"));
+            if order_len > 0 {
+                fields.push(std(place("Order"), "Order", "Порядок"));
+            }
+            fields.push(std(place("Parent"), "Parent", "Родитель"));
+            fields.push(std(place("Predefined"), "Predefined", "Предопределенный"));
+            if super::session::compat_code(cfg) >= 80303 {
+                fields.push(std(
+                    place("PredefinedDataName"),
+                    "PredefinedDataName",
+                    "ИмяПредопределенныхДанных",
+                ));
+            }
+            fields.push(std(place("Type"), "Type", "Вид"));
+            let first_attribute = u32::try_from(standard.len() + 1).unwrap_or(u32::MAX);
+            let mut names: Vec<(&str, bool)> = o
+                .children
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c.tag,
+                        ChildTag::Attribute | ChildTag::AccountingFlag | ChildTag::TabularSection
+                    )
+                })
+                .map(|c| {
+                    (
+                        c.name.as_str(),
+                        matches!(c.tag, ChildTag::Attribute | ChildTag::AccountingFlag),
+                    )
+                })
+                .collect();
+            for ca in super::generated::catalog_common_attrs(cfg, o, true)
+                .into_iter()
+                .chain(super::generated::catalog_common_attrs(cfg, o, false))
+            {
+                names.push((ca.name.as_str(), true));
+            }
+            names.sort_by_key(|(n, _)| collation_key(n));
+            for (id, (n, selectable)) in (first_attribute..).zip(names) {
+                if selectable {
+                    fields.push(ListField {
+                        id,
+                        en: None,
+                        ru: n.to_string(),
+                        always: false,
+                    });
+                }
+            }
+            let order: &'static [&'static str] = if order_len > 0 {
+                if auto_order_by_code {
+                    if !as_desc && code_len > 0 {
+                        &["Код", "Порядок"]
+                    } else {
+                        &["Порядок"]
+                    }
+                } else {
+                    &["Порядок", "Порядок"]
+                }
+            } else if !as_desc && code_len > 0 {
+                &["Код"]
+            } else if as_desc && descr_len > 0 {
+                &["Наименование"]
+            } else {
+                &[]
+            };
+            MainTable {
+                computed: Vec::new(),
+                own_query: None,
+                own: None,
+                own_types: Vec::new(),
+                own_virtual: false,
+                cond: Vec::new(),
+                object: o,
+                fields,
+                standard,
+                order: order.first().copied().unwrap_or(""),
+                order_fields: order,
+                key_type: generated(o, "Ref")
+                    .ok_or_else(|| unobserved("the reference type of the main table"))?,
+                hierarchical: true,
                 slice_last: false,
             }
         }
@@ -996,6 +1413,7 @@ pub(crate) fn main_table<'a>(
                 fields,
                 standard,
                 order: "Дата",
+                order_fields: &["Дата"],
                 key_type: generated(o, "Ref")
                     .ok_or_else(|| unobserved("the reference type of the main table"))?,
                 hierarchical: false,
@@ -1031,6 +1449,7 @@ pub(crate) fn main_table<'a>(
                 fields,
                 standard,
                 order: "Дата",
+                order_fields: &["Дата"],
                 key_type: String::new(),
                 hierarchical: false,
                 slice_last: false,
@@ -1076,6 +1495,7 @@ pub(crate) fn main_table<'a>(
                 fields,
                 standard,
                 order: "Период",
+                order_fields: &["Период"],
                 key_type: generated(o, "RecordKey")
                     .ok_or_else(|| unobserved("the record key type of the main table"))?,
                 hierarchical: false,
@@ -1116,6 +1536,7 @@ pub(crate) fn main_table<'a>(
                         ("Recorder", "Регистратор"),
                     ],
                     order: "Период",
+                    order_fields: &["Период"],
                     key_type: generated(o, "RecordKey")
                         .ok_or_else(|| unobserved("the record key type of the main table"))?,
                     hierarchical: false,
@@ -1127,13 +1548,17 @@ pub(crate) fn main_table<'a>(
                     "a dynamic list of SliceLast of a nonperiodical information register",
                 ));
             }
-            let (fields, standard, order) = if periodic {
+            let (fields, standard, order): (
+                Vec<ListField>,
+                Vec<(&'static str, &'static str)>,
+                &'static [&'static str],
+            ) = if periodic {
                 let mut f = vec![std(1, "Period", "Период")];
                 f.extend(attrs(
                     2,
                     &[ChildTag::Dimension, ChildTag::Resource, ChildTag::Attribute],
                 ));
-                (f, vec![("Period", "Период")], "Период")
+                (f, vec![("Period", "Период")], &["Период"])
             } else {
                 (
                     attrs(
@@ -1141,7 +1566,7 @@ pub(crate) fn main_table<'a>(
                         &[ChildTag::Dimension, ChildTag::Resource, ChildTag::Attribute],
                     ),
                     Vec::new(),
-                    "",
+                    &[],
                 )
             };
             MainTable {
@@ -1154,7 +1579,8 @@ pub(crate) fn main_table<'a>(
                 object: o,
                 fields,
                 standard,
-                order,
+                order: order.first().copied().unwrap_or(""),
+                order_fields: order,
                 key_type: generated(o, "RecordKey")
                     .ok_or_else(|| unobserved("the record key type of the main table"))?,
                 hierarchical: false,
@@ -1770,7 +2196,7 @@ fn additional_data(
         for (en, ru) in pass2 {
             push(&mut names, en, ru);
         }
-        if t.own_virtual || !own.param_names.is_empty() {
+        if t.own_virtual || !own.param_names.is_empty() || !own.available_params.is_empty() {
             push(&mut names, Some("DataParameters"), "ПараметрыДанных");
         }
     } else {
@@ -1832,7 +2258,12 @@ fn additional_data(
                 t.object
                     .children
                     .iter()
-                    .filter(|c| matches!(c.tag, ChildTag::Attribute | ChildTag::Column))
+                    .filter(|c| {
+                        matches!(
+                            c.tag,
+                            ChildTag::Attribute | ChildTag::AccountingFlag | ChildTag::Column
+                        )
+                    })
                     .map(|c| c.name.as_str()),
             )
             .filter(|n| !used.iter().any(|u| u.en.is_none() && u.ru == *n))
@@ -1956,11 +2387,17 @@ pub(crate) fn base64_lines(bytes: &[u8]) -> String {
     out
 }
 
-fn order_item(field: &str) -> String {
-    format!(
-        "<dcsset:item xsi:type=\"dcsset:OrderItemField\" iID=\"1\"><dcsset:field>{field}</dcsset:field>\
-<dcsset:orderType>Asc</dcsset:orderType></dcsset:item>"
-    )
+fn auto_order_items(fields: &[&str]) -> String {
+    let mut s = String::new();
+    for (i, field) in fields.iter().enumerate() {
+        s.push_str(&format!(
+            "<dcsset:item xsi:type=\"dcsset:OrderItemField\" iID=\"{}\"><dcsset:field>",
+            i + 1
+        ));
+        escape(field, &mut s);
+        s.push_str("</dcsset:field><dcsset:orderType>Asc</dcsset:orderType></dcsset:item>");
+    }
+    s
 }
 
 fn order_items(order: &[(String, String)]) -> String {
@@ -2084,15 +2521,16 @@ fn item_named(items: &[form_model::Item], id: i32) -> Option<String> {
     })
 }
 
-fn with_order(s: &Setting, order: &str) -> String {
+fn with_order(s: &Setting, order: &[&str]) -> String {
     if s.name != "order" || s.has_items || order.is_empty() {
         return s.xml.clone();
     }
+    let items = auto_order_items(order);
     match s.xml.find('>') {
         Some(k) if !s.xml[..=k].ends_with("/>") => {
-            format!("{}{}{}", &s.xml[..=k], order_item(order), &s.xml[k + 1..])
+            format!("{}{}{}", &s.xml[..=k], items, &s.xml[k + 1..])
         }
-        _ => format!("<dcsset:order>{}</dcsset:order>", order_item(order)),
+        _ => format!("<dcsset:order>{items}</dcsset:order>"),
     }
 }
 
@@ -2103,8 +2541,18 @@ fn items_of(xml: &str) -> String {
         "dcsset:userSettingID",
         "dcsset:userSettingPresentation",
     ] {
-        while let Some(a) = s.find(&format!("<{tag}>")) {
+        loop {
+            let pos = s
+                .find(&format!("<{tag}>"))
+                .or_else(|| s.find(&format!("<{tag} ")));
+            let Some(a) = pos else { break };
             let close = format!("</{tag}>");
+            if let Some(gt) = s[a..].find('>')
+                && s[a..a + gt].ends_with('/')
+            {
+                s.replace_range(a..a + gt + 1, "");
+                continue;
+            }
             let Some(b) = s[a..].find(&close) else { break };
             s.replace_range(a..a + b + close.len(), "");
         }
@@ -2252,25 +2700,65 @@ pub(crate) fn write(
             out.push_str(&format!("<dl:DataPaths><dl:id>{id}</dl:id></dl:DataPaths>"));
         }
     }
-    let fixed = if open_filter.is_empty() {
-        format!("<dcsset:fixedSettings{UI_NS}/>")
-    } else {
-        let mut s = format!("<dcsset:fixedSettings{UI_NS}><dcsset:filter>");
+    let (runtime_settings_params, fixed_data_params) = match list {
+        Some(v) => (
+            read_list_data_params(ex, v, DataParamSlot::Settings)?,
+            read_list_data_params(ex, v, DataParamSlot::Fixed)?,
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    stash_open_list_params(
+        form_id,
+        name,
+        StashedOwnParams {
+            form_settings: attr.data_params.clone(),
+            runtime_settings: runtime_settings_params,
+            fixed: fixed_data_params.clone(),
+        },
+    );
+    let mut fixed_inner = String::new();
+    if !open_filter.is_empty() {
+        fixed_inner.push_str("<dcsset:filter>");
         for (i, (field, ty, val)) in open_filter.iter().enumerate() {
-            s.push_str(&format!(
+            fixed_inner.push_str(&format!(
                 "<dcsset:item xsi:type=\"dcsset:FilterItemComparison\" iID=\"{}\">\
 <dcsset:left xsi:type=\"dcscor:Field\">",
                 i + 1
             ));
-            escape(field, &mut s);
-            s.push_str("</dcsset:left><dcsset:comparisonType>Equal</dcsset:comparisonType><dcsset:right xsi:type=\"");
-            escape(ty, &mut s);
-            s.push_str("\">");
-            escape(val, &mut s);
-            s.push_str("</dcsset:right></dcsset:item>");
+            escape(field, &mut fixed_inner);
+            fixed_inner.push_str(
+                "</dcsset:left><dcsset:comparisonType>Equal</dcsset:comparisonType><dcsset:right xsi:type=\"",
+            );
+            escape(ty, &mut fixed_inner);
+            fixed_inner.push_str("\">");
+            escape(val, &mut fixed_inner);
+            fixed_inner.push_str("</dcsset:right></dcsset:item>");
         }
-        s.push_str("</dcsset:filter></dcsset:fixedSettings>");
-        s
+        fixed_inner.push_str("</dcsset:filter>");
+    }
+    let filled_fixed: Vec<&ListDataParam> = fixed_data_params
+        .iter()
+        .filter(|p| p.used || !matches!(p.value, bsl_vm::Value::Undefined))
+        .collect();
+    if !filled_fixed.is_empty() {
+        fixed_inner.push_str("<dcsset:dataParameters>");
+        for p in filled_fixed {
+            fixed_inner.push_str("<dcscor:item xsi:type=\"dcsset:SettingsParameterValue\">");
+            if !p.used {
+                fixed_inner.push_str("<dcscor:use>false</dcscor:use>");
+            }
+            fixed_inner.push_str("<dcscor:parameter>");
+            escape(&p.name, &mut fixed_inner);
+            fixed_inner.push_str("</dcscor:parameter>");
+            write_param_value_xml(&mut fixed_inner, ex, &p.value)?;
+            fixed_inner.push_str("</dcscor:item>");
+        }
+        fixed_inner.push_str("</dcsset:dataParameters>");
+    }
+    let fixed = if fixed_inner.is_empty() {
+        format!("<dcsset:fixedSettings{UI_NS}/>")
+    } else {
+        format!("<dcsset:fixedSettings{UI_NS}>{fixed_inner}</dcsset:fixedSettings>")
     };
     let loaded = loaded.filter(|_| !criterion);
     let pooled = if from_pool && !criterion {
@@ -2284,24 +2772,41 @@ pub(crate) fn write(
         (fixed, cache)
     } else if loaded.is_some() {
         (fixed, "<item/>".to_string())
-    } else if !attr.user_filter_items.is_empty() {
-        if list.is_some_and(crate::items::list_restricted) {
-            return Err(unobserved(super::host::RESTRICTED));
-        }
-        let fields =
-            super::dcs::cached_filter_fields(cfg, &t).unwrap_or_else(|_| "<item/>".to_string());
-        (fixed, fields)
-    } else if t.own_virtual {
-        (fixed, format!("<item>{PERIOD_PARAMETER}</item>"))
     } else {
-        (fixed, "<item/>".to_string())
+        let mut cache_inner = String::new();
+        if let Some(own) = &t.own {
+            for p in &own.available_params {
+                write_available_param(&mut cache_inner, p);
+            }
+        } else if t.own_virtual {
+            cache_inner.push_str(PERIOD_PARAMETER);
+        }
+        if !attr.user_filter_items.is_empty() {
+            if list.is_some_and(crate::items::list_restricted) {
+                return Err(unobserved(super::host::RESTRICTED));
+            }
+            let fields =
+                super::dcs::cached_filter_fields(cfg, &t).unwrap_or_else(|_| "<item/>".to_string());
+            if let Some(inner) = fields
+                .strip_prefix("<item>")
+                .and_then(|s| s.strip_suffix("</item>"))
+            {
+                cache_inner.push_str(inner);
+            }
+        }
+        let cache = if cache_inner.is_empty() {
+            "<item/>".to_string()
+        } else {
+            format!("<item>{cache_inner}</item>")
+        };
+        (fixed, cache)
     };
     let user_order = loaded
         .filter(|v| !v.order.is_empty())
         .map(|v| order_items(&v.order));
     out.push_str(&composer(
         &attr,
-        t.order,
+        t.order_fields,
         fid,
         name,
         connected.then_some(cache.as_str()),
@@ -2333,18 +2838,37 @@ pub(crate) fn write(
     )));
     out.push_str("</dl:AdditionalData>");
     out.push_str("<dl:EmptyParentValue xsi:nil=\"true\"/>");
-    let version = (if criterion {
+    let bsl_changes = list.map_or(0, crate::items::list_changes_delta);
+    let k_auto = u32::try_from(t.order_fields.len()).unwrap_or(0);
+    let base_version: u32 = if criterion {
         30
-    } else if generated && t.order.is_empty() {
-        28
-    } else if generated || has_user_settings(&attr) {
+    } else if generated {
+        28 + 6 * k_auto
+    } else if has_user_settings(&attr) {
         34
     } else {
         32
-    } - if query_numbering(cfg) { 2 } else { 0 }
-        + 2 * chars.len() as u32
-        - if pooled.is_some() { 4 } else { 0 })
-    .saturating_sub(if connected { 0 } else { 2 });
+    };
+    let explicit_order_skip: u32 =
+        if !criterion && !generated && !t.order_fields.is_empty() && !attr.order_items.is_empty() {
+            6
+        } else {
+            0
+        };
+    let extra_auto_order: u32 =
+        if !criterion && !generated && attr.order_items.is_empty() && k_auto > 1 {
+            6 * (k_auto - 1)
+        } else {
+            0
+        };
+    let version = (base_version
+        .saturating_sub(if query_numbering(cfg) { 2 } else { 0 })
+        .saturating_sub(explicit_order_skip)
+        + extra_auto_order
+        + bsl_changes
+        + 2 * chars.len() as u32)
+        .saturating_sub(if pooled.is_some() { 4 } else { 0 })
+        .saturating_sub(if connected { 0 } else { 2 });
     out.push_str(&format!("<dl:ChangesVersion>{version}</dl:ChangesVersion>"));
     out.push_str("</uo:v>");
     Ok(())
@@ -2570,10 +3094,11 @@ fn write_manual(
             .collect(),
         ..ListAttr::default()
     };
-    let auto_order = if l.code_order.is_some() {
-        ""
+    let auto_order_buf = [l.order.as_str()];
+    let auto_order: &[&str] = if l.code_order.is_some() || l.order.is_empty() {
+        &[]
     } else {
-        l.order.as_str()
+        &auto_order_buf
     };
     let mut settings = composer(
         &numbered,
@@ -3199,7 +3724,7 @@ fn hierarchical_names(l: &ManualList, names: &mut Vec<brace::binary::BinNode>, c
 )]
 fn composer(
     attr: &ListAttr,
-    order: &str,
+    order: &[&str],
     fid: &str,
     name: &str,
     cache: Option<&str>,
@@ -3218,7 +3743,7 @@ fn composer(
         if !order.is_empty() {
             c.push_str(&format!(
                 "<dcsset:order>{}</dcsset:order>",
-                order_item(order)
+                auto_order_items(order)
             ));
         }
         for s in &attr.list_settings {
@@ -3252,7 +3777,7 @@ fn composer(
 
 fn user_settings(
     attr: &ListAttr,
-    order: &str,
+    order: &[&str],
     user_order: Option<&str>,
 ) -> Result<String, QueryError> {
     let mut c = String::new();
@@ -3347,7 +3872,7 @@ pub(crate) fn current_user_settings(
     let attr = list_attr(form_text, &l.attr);
     let t = main_table(cfg, &l.main)?;
     let chosen = chosen_order(l);
-    user_settings(&attr, t.order, chosen.as_deref())
+    user_settings(&attr, t.order_fields, chosen.as_deref())
 }
 
 fn chosen_order(l: &super::rows::ListRef) -> Option<String> {
@@ -3398,7 +3923,7 @@ pub(crate) fn pool_cache(
     let uses = match loaded {
         Some(v) => v.cache_uses.clone(),
         None => {
-            let own = user_settings(attr, t.order, None).ok()?;
+            let own = user_settings(attr, t.order_fields, None).ok()?;
             let wire = super::rows::wire_user_settings_of(
                 &super::rows::stored_user_settings_of(&own).ok()?,
             )
@@ -3494,7 +4019,7 @@ fn variant_settings(
         }
     }
     let items = (!order.is_empty()).then(|| order_items(&order));
-    let ours = user_settings(attr, t.order, items.as_deref())?;
+    let ours = user_settings(attr, t.order_fields, items.as_deref())?;
     let ours = super::rows::wire_user_settings_of(&super::rows::stored_user_settings_of(&ours)?)?;
     if super::rows::variant_parts(&ours)?.1 != reduced {
         return Err(unobserved(
@@ -3526,6 +4051,7 @@ pub(crate) fn settings_value(
         | MdKind::InformationRegister
         | MdKind::AccumulationRegister
         | MdKind::ChartOfCharacteristicTypes
+        | MdKind::ChartOfAccounts
         | MdKind::FilterCriterion => false,
         MdKind::DocumentJournal => true,
         other => {
@@ -3548,7 +4074,7 @@ pub(crate) fn settings_value(
             .ok_or_else(|| unobserved("the user settings of a loaded variant"))?
         }
         _ => {
-            let opened = user_settings(&attr, t.order, chosen.as_deref())?;
+            let opened = user_settings(&attr, t.order_fields, chosen.as_deref())?;
             let Some(inner) = opened
                 .strip_prefix(&format!("<dcsset:userSettings{UI_NS}>"))
                 .and_then(|r| r.strip_suffix("</dcsset:userSettings>"))
@@ -3635,16 +4161,17 @@ pub(crate) fn user_settings_elchs(
     only: Option<&str>,
     last_id: impl FnOnce() -> Option<i32>,
 ) -> (String, Vec<QuickItems>) {
-    const USER_SETTINGS: &str = "e67e2953-cebe-4d97-bb93-12b17e6384f8";
     const BASE_ID: i32 = 20_000;
 
     let mut made = Vec::new();
-    if form_text.is_empty() {
+    let compat_code = super::session::compat_code(cfg);
+    if compat_code < 80303 || form_text.is_empty() {
         return (String::new(), made);
     }
     let Ok(doc) = roxmltree::Document::parse(form_text) else {
         return (String::new(), made);
     };
+    let v85 = super::session::window_interface(cfg) == "Версия8_5";
     let mut out = String::new();
     let mut last_id = Some(last_id);
     let mut next_id = BASE_ID;
@@ -3676,6 +4203,9 @@ pub(crate) fn user_settings_elchs(
         let Some(group_item) = desc.find(group_name) else {
             continue;
         };
+        if group_item.kind != form_model::ItemKind::UsualGroup {
+            continue;
+        }
         let Some(attr_desc) = desc.attributes.iter().find(|a| a.name == data_path) else {
             continue;
         };
@@ -3686,109 +4216,100 @@ pub(crate) fn user_settings_elchs(
         if attr.user_filter_items.is_empty() {
             continue;
         }
+        let mt_table = attr
+            .main_table
+            .as_deref()
+            .and_then(|mt| main_table(cfg, mt).ok());
         let owner = attr
             .main_table
             .as_deref()
             .and_then(|mt| main_table_object(cfg, mt));
-        let attr_upper = data_path.to_uppercase();
         let attr_id = attr_desc.id;
         if let Some(f) = last_id.take() {
             next_id = f().map_or(BASE_ID, |l| l + 1);
         }
-        let first = next_id;
-        for (idx, f) in attr.user_filter_items.iter().enumerate() {
-            let title = owner
-                .and_then(|o| o.children.iter().find(|c| c.name == f.field))
-                .and_then(|c| {
-                    c.synonym
-                        .0
-                        .iter()
-                        .find(|(l, _)| l == "ru")
-                        .or_else(|| c.synonym.0.first())
-                        .map(|(_, t)| t.as_str())
-                        .filter(|t| !t.is_empty())
-                })
-                .unwrap_or(&f.field);
-            let ids = QuickIds {
-                first: next_id,
-                root: group_item.id.to_string(),
-                prefix: format!("КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}"),
-                data_ids: [
-                    attr_id.to_string(),
-                    "-6".into(),
-                    "1".into(),
-                    format!("{idx}:{USER_SETTINGS}"),
-                ]
-                .into(),
-                data_name: format!("{attr_upper}.SETTINGSCOMPOSER.USERSETTINGS[{idx}]"),
-                title: title.to_string(),
-            };
-            let nodes = super::composer_items::quick_filter_item();
-            super::composer_items::write_created(&mut out, &ids, &nodes);
-            super::composer_items::write_types(&mut out, &ids, &nodes);
-            next_id += 14;
-        }
+        let specs: Vec<super::list_quick::QuickItemSpec> = attr
+            .user_filter_items
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| {
+                let (field_title, base_choice) = mt_table
+                    .as_ref()
+                    .and_then(|t| super::dcs::filter_field(cfg, t, &f.field).ok())
+                    .unwrap_or_else(|| {
+                        let title = owner
+                            .and_then(|o| o.children.iter().find(|c| c.name == f.field))
+                            .and_then(|c| {
+                                c.synonym
+                                    .0
+                                    .iter()
+                                    .find(|(l, _)| l == "ru")
+                                    .or_else(|| c.synonym.0.first())
+                                    .map(|(_, t)| t.as_str())
+                                    .filter(|t| !t.is_empty())
+                            })
+                            .unwrap_or(&f.field)
+                            .to_string();
+                        (title, "FoldersAndItems".to_string())
+                    });
+                let title = f
+                    .user_setting_presentation
+                    .as_deref()
+                    .or(f.presentation.as_deref())
+                    .map(str::to_string)
+                    .unwrap_or(field_title);
+                let kind = if f.presentation.is_some() {
+                    super::list_quick::QuickItemKind::CheckBoxOnly
+                } else {
+                    super::list_quick::QuickItemKind::FilterComparison {
+                        comparison: f.comparison.clone(),
+                        choice: super::list_quick::effective_choice(&base_choice, &f.comparison),
+                    }
+                };
+                super::list_quick::QuickItemSpec {
+                    index: idx,
+                    title,
+                    kind,
+                }
+            })
+            .collect();
+        let built = super::list_quick::build_quick_elchs(
+            &specs,
+            &super::list_quick::QuickBuildOpts {
+                group_id: group_item.id,
+                attr_id,
+                attr_name: data_path,
+                first_id: next_id,
+                v85,
+                compat_code,
+                screen_width: 0,
+            },
+        );
+        out.push_str(&built.elchs);
+        next_id = built.next_id;
         made.push(QuickItems {
             data_path: data_path.to_string(),
-            first,
-            count: attr.user_filter_items.len(),
+            deleted: built.deleted,
+            next_id: built.next_id,
         });
     }
     (out, made)
 }
 
-struct QuickIds {
-    first: i32,
-    root: String,
-    prefix: String,
-    data_ids: Vec<String>,
-    data_name: String,
-    title: String,
-}
-
-impl super::composer_items::Ids for QuickIds {
-    fn id(&self, at: super::composer_items::At) -> String {
-        (self.first + i32::from(at.1)).to_string()
-    }
-    fn root(&self) -> String {
-        self.root.clone()
-    }
-    fn prefix(&self) -> &str {
-        &self.prefix
-    }
-    fn data_ids(&self) -> &[String] {
-        &self.data_ids
-    }
-    fn data_name(&self) -> &str {
-        &self.data_name
-    }
-    fn item_title(&self) -> &str {
-        &self.title
-    }
-    fn item_choice(&self) -> &str {
-        "FoldersAndItems"
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct QuickItems {
     pub(crate) data_path: String,
-    pub(crate) first: i32,
-    pub(crate) count: usize,
+    deleted: Vec<i32>,
+    next_id: i32,
 }
 
 impl QuickItems {
     pub(crate) fn deleted(&self) -> Vec<i32> {
-        let mut out = Vec::new();
-        for k in 0..self.count {
-            let g = self.first + 14 * i32::try_from(k).unwrap_or(0);
-            out.extend([g + 2, g + 6, g + 10, g]);
-        }
-        out
+        self.deleted.clone()
     }
 
     pub(crate) fn next(&self) -> i32 {
-        self.first + 14 * i32::try_from(self.count).unwrap_or(0)
+        self.next_id
     }
 }
 
@@ -3801,6 +4322,7 @@ fn main_table_object<'a>(cfg: &'a Configuration, main_table: &str) -> Option<&'a
         "InformationRegister" => MdKind::InformationRegister,
         "AccumulationRegister" => MdKind::AccumulationRegister,
         "ChartOfCharacteristicTypes" => MdKind::ChartOfCharacteristicTypes,
+        "ChartOfAccounts" => MdKind::ChartOfAccounts,
         "FilterCriterion" => MdKind::FilterCriterion,
         _ => return None,
     };
@@ -4281,7 +4803,42 @@ fn strip_query_comments(text: &str) -> String {
     out
 }
 
-fn split_select_allowed(text: &str) -> Option<(bool, &str)> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SelectModifiers {
+    allowed: bool,
+    distinct: bool,
+    top: Option<u64>,
+    consumed_tokens: usize,
+}
+
+impl SelectModifiers {
+    fn outer_prefix(self) -> String {
+        let mut out = String::from("ВЫБРАТЬ");
+        if self.allowed {
+            out.push_str(" РАЗРЕШЕННЫЕ");
+        }
+        if self.distinct {
+            out.push_str(" РАЗЛИЧНЫЕ");
+        }
+        if let Some(n) = self.top {
+            out.push_str(&format!(" ПЕРВЫЕ {n}"));
+        }
+        out
+    }
+
+    fn inner_prefix(self) -> String {
+        let mut out = String::from("ВЫБРАТЬ");
+        if self.distinct {
+            out.push_str(" РАЗЛИЧНЫЕ");
+        }
+        if let Some(n) = self.top {
+            out.push_str(&format!(" ПЕРВЫЕ {n}"));
+        }
+        out
+    }
+}
+
+fn split_select_header(text: &str) -> Option<(SelectModifiers, &str)> {
     fn take_word(src: &str) -> (&str, &str) {
         let end = src
             .char_indices()
@@ -4289,19 +4846,44 @@ fn split_select_allowed(text: &str) -> Option<(bool, &str)> {
             .map_or(src.len(), |(i, _)| i);
         (&src[..end], &src[end..])
     }
-    let mut s = text.trim_start();
-    let (w, rest) = take_word(s);
+    let s = text.trim_start();
+    let (w, mut rest) = take_word(s);
     if !(same_word(w, "ВЫБРАТЬ") || same_word(w, "SELECT")) {
         return None;
     }
-    s = rest;
-    let s_trim = s.trim_start();
-    let (w2, rest2) = take_word(s_trim);
-    if same_word(w2, "РАЗРЕШЕННЫЕ") || same_word(w2, "ALLOWED") {
-        Some((true, rest2))
-    } else {
-        Some((false, s))
+    let mut mods = SelectModifiers {
+        consumed_tokens: 1,
+        ..Default::default()
+    };
+    loop {
+        let trimmed = rest.trim_start();
+        let (kw, after_kw) = take_word(trimmed);
+        if same_word(kw, "РАЗРЕШЕННЫЕ") || same_word(kw, "ALLOWED") {
+            mods.allowed = true;
+            mods.consumed_tokens += 1;
+            rest = after_kw;
+        } else if same_word(kw, "РАЗЛИЧНЫЕ") || same_word(kw, "DISTINCT") {
+            mods.distinct = true;
+            mods.consumed_tokens += 1;
+            rest = after_kw;
+        } else if same_word(kw, "ПЕРВЫЕ") || same_word(kw, "TOP") {
+            let after_top_ws = after_kw.trim_start();
+            let (num, after_num) = take_word(after_top_ws);
+            if !num.is_empty()
+                && num.chars().all(|c| c.is_ascii_digit())
+                && let Ok(n) = num.parse::<u64>()
+            {
+                mods.top = Some(n);
+                mods.consumed_tokens += 2;
+                rest = after_num;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
     }
+    Some((mods, rest))
 }
 
 fn select_items(select: &[String]) -> Vec<&[String]> {
@@ -4309,10 +4891,26 @@ fn select_items(select: &[String]) -> Vec<&[String]> {
         Some(w) if same_word(w, "ВЫБРАТЬ") || same_word(w, "SELECT") => &select[1..],
         _ => select,
     };
-    if let Some(w) = body.first()
-        && (same_word(w, "РАЗРЕШЕННЫЕ") || same_word(w, "ALLOWED"))
-    {
-        body = &body[1..];
+    loop {
+        match body.first() {
+            Some(w)
+                if same_word(w, "РАЗРЕШЕННЫЕ")
+                    || same_word(w, "ALLOWED")
+                    || same_word(w, "РАЗЛИЧНЫЕ")
+                    || same_word(w, "DISTINCT") =>
+            {
+                body = &body[1..];
+            }
+            Some(w)
+                if (same_word(w, "ПЕРВЫЕ") || same_word(w, "TOP"))
+                    && body.get(1).is_some_and(|n| {
+                        !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+                    }) =>
+            {
+                body = &body[2..];
+            }
+            _ => break,
+        }
     }
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -4943,6 +5541,7 @@ fn md_type(
                 "ChartOfCalculationTypesRef.",
                 "ExchangePlanRef.",
                 "BusinessProcessRef.",
+                "BusinessProcessRoutePointRef.",
                 "TaskRef.",
             ]
             .iter()
@@ -4950,12 +5549,63 @@ fn md_type(
         {
             uri = "http://v8.1c.ru/8.1/data/enterprise/current-config".to_string();
         }
-        if uri == "http://v8.1c.ru/data" && ["UUID", "TypeDescription"].contains(&local.as_str()) {
+        if uri == "http://v8.1c.ru/data"
+            && [
+                "Type",
+                "UUID",
+                "TypeDescription",
+                "ValueStorage",
+                "ObjectVersion",
+                "CompositeID",
+                "Array",
+                "FixedArray",
+                "Structure",
+                "FixedStructure",
+                "Map",
+                "FixedMap",
+                "ValueListType",
+                "ValueTable",
+                "ValueTree",
+                "StandardPeriod",
+                "StandardBeginningDate",
+                "LocalStringType",
+                "LocalFormattedStringType",
+                "AllowedSign",
+                "AllowedLength",
+                "DateFractions",
+                "NumberQualifiers",
+                "StringQualifiers",
+                "BinaryDataQualifiers",
+                "DateQualifiers",
+                "LocalStringItemType",
+                "ValueListItemType",
+                "FillCheckErrorStatus",
+                "FillChecking",
+                "MainClientApplicationWindowMode",
+                "SearchDirection",
+                "DataFillError",
+                "DataFillErrors",
+                "KeyAndValue",
+                "ValueTableColumn",
+                "ValueTableIndex",
+                "ValueTableRow",
+                "ValueTreeColumn",
+                "ValueTreeRow",
+                "StandardBeginningDateVariant",
+                "StandardPeriodVariant",
+                "GenericException",
+                "Exception",
+                "ErrorCategory",
+            ]
+            .contains(&local.as_str())
+        {
             uri = "http://v8.1c.ru/8.1/data/core".to_string();
         }
         if !(uri == "http://www.w3.org/2001/XMLSchema"
             || uri == "http://v8.1c.ru/8.1/data/enterprise/current-config"
-            || uri == "http://v8.1c.ru/8.1/data/core")
+            || uri == "http://v8.1c.ru/8.1/data/core"
+            || uri == "http://v8.1c.ru/8.1/data/enterprise"
+            || uri == "http://v8.1c.ru/8.1/data/ui")
         {
             return Err(unobserved(format!(
                 "the type {{{uri}}}{local} of a query column"
@@ -5029,6 +5679,10 @@ fn set_values(
 }
 
 pub(crate) fn rows_query(l: &ManualList) -> String {
+    rows_query_with_added(l).0
+}
+
+fn rows_query_with_added(l: &ManualList) -> (String, usize) {
     let qual = |f: &str| match &l.alias {
         Some(a) => format!("{a}.{f}"),
         None => f.to_string(),
@@ -5037,46 +5691,96 @@ pub(crate) fn rows_query(l: &ManualList) -> String {
         format!("\nГДЕ {} = &{FILTER_PARAM}", qual(&f.field))
     });
     let clean = strip_query_comments(&l.query);
-    let (has_allowed, rest) = split_select_allowed(&clean).unwrap_or((false, &clean));
-    let sel_kw = if has_allowed {
-        "ВЫБРАТЬ РАЗРЕШЕННЫЕ"
-    } else {
-        "ВЫБРАТЬ"
+    let (mods, rest) = split_select_header(&clean).unwrap_or((SelectModifiers::default(), &clean));
+    let sel_kw = mods.outer_prefix();
+    let clean_tokens = words(&clean);
+    let select = selection(&clean_tokens);
+    let mut add: Vec<String> = Vec::new();
+    let mut added_fields: Vec<String> = Vec::new();
+    let mut push_service = |ru: &str| {
+        add.push(format!("{} КАК {ru}", qual(ru)));
+        added_fields.push(ru.to_string());
+    };
+    let ensure_distinct_order_fields =
+        |fields: &[(&str, bool)], add: &mut Vec<String>, added_fields: &mut Vec<String>| {
+            if !mods.distinct {
+                return;
+            }
+            let mut ord_idx = 1usize;
+            for (f, _) in fields {
+                let in_select = column_of(select, l.alias.as_deref(), f).is_some();
+                let in_added = added_fields.iter().any(|a| same_word(a, f));
+                if !in_select && !in_added {
+                    let mut ord_alias = format!("{f}ПолеУпорядочивания{ord_idx}");
+                    while clean_tokens.iter().any(|t| same_word(t, &ord_alias)) {
+                        ord_idx += 1;
+                        ord_alias = format!("{f}ПолеУпорядочивания{ord_idx}");
+                    }
+                    add.push(format!("{} КАК {ord_alias}", qual(f)));
+                    added_fields.push((*f).to_string());
+                    ord_idx += 1;
+                }
+            }
+        };
+    let format_order = |fields: &[(&str, bool)]| -> String {
+        fields
+            .iter()
+            .map(|(f, desc)| format!("{}{}", qual(f), if *desc { " УБЫВ" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     if l.implicit_service {
-        let order = match &l.rows_order {
-            Some((field, desc)) => format!(
-                "{}{}, {}",
-                qual(field),
-                if *desc { " УБЫВ" } else { "" },
-                qual("Ссылка"),
-            ),
-            None => qual("Ссылка"),
-        };
-        if l.mark_selected {
-            return format!(
-                "{sel_kw} {} КАК Ссылка,{rest}{filter}\nУПОРЯДОЧИТЬ ПО {order}",
-                qual("Ссылка"),
-            );
+        push_service("Ссылка");
+        if !l.mark_selected {
+            push_service("ПометкаУдаления");
         }
-        return format!(
-            "{sel_kw} {} КАК Ссылка, {} КАК ПометкаУдаления,{rest}{filter}\nУПОРЯДОЧИТЬ ПО {order}",
-            qual("Ссылка"),
-            qual("ПометкаУдаления"),
+        let mut order_fields: Vec<(&str, bool)> = Vec::new();
+        if let Some((field, desc)) = &l.rows_order {
+            order_fields.push((field.as_str(), *desc));
+        }
+        order_fields.push(("Ссылка", false));
+        ensure_distinct_order_fields(&order_fields, &mut add, &mut added_fields);
+        let head = format!(" {},", add.join(", "));
+        return (
+            format!(
+                "{sel_kw}{head}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {}",
+                format_order(&order_fields)
+            ),
+            add.len(),
         );
     }
     if let Some((field, desc)) = &l.rows_order {
-        let dir = if *desc { " УБЫВ" } else { "" };
-        return format!(
-            "{sel_kw}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {}{dir}, {}",
-            qual(field),
-            qual("Ссылка"),
+        let order_fields = [(field.as_str(), *desc), ("Ссылка", false)];
+        ensure_distinct_order_fields(&order_fields, &mut add, &mut added_fields);
+        let head = if add.is_empty() {
+            String::new()
+        } else {
+            format!(" {},", add.join(", "))
+        };
+        return (
+            format!(
+                "{sel_kw}{head}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {}",
+                format_order(&order_fields)
+            ),
+            add.len(),
         );
     }
     if !l.table.hierarchical {
-        return format!("{sel_kw}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {}", qual("Ссылка"));
+        let order_fields = [("Ссылка", false)];
+        ensure_distinct_order_fields(&order_fields, &mut add, &mut added_fields);
+        let head = if add.is_empty() {
+            String::new()
+        } else {
+            format!(" {},", add.join(", "))
+        };
+        return (
+            format!(
+                "{sel_kw}{head}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {}",
+                format_order(&order_fields)
+            ),
+            add.len(),
+        );
     }
-    let mut add = Vec::new();
     for (en, ru) in MANUAL_SERVICE {
         let selected = match en {
             _ if l.aliased => true,
@@ -5085,40 +5789,48 @@ pub(crate) fn rows_query(l: &ManualList) -> String {
             _ => l.service_selected.contains(&ru),
         };
         if !selected {
-            add.push(format!("{} КАК {ru}", qual(ru)));
+            push_service(ru);
         }
     }
-    let head = if add.is_empty() {
-        String::new()
-    } else {
-        format!(" {},", add.join(", "))
-    };
     if let Some(o) = &l.code_order {
-        let keys: Vec<String> = o
+        let mut order_fields: Vec<(&str, bool)> = o
             .items
             .iter()
-            .map(|(f, desc)| format!("{}{}", qual(f), if *desc { " УБЫВ" } else { "" }))
+            .map(|(f, desc)| (f.as_str(), *desc))
             .collect();
+        order_fields.push(("Ссылка", false));
+        ensure_distinct_order_fields(&order_fields, &mut add, &mut added_fields);
         let head = if add.is_empty() {
             String::new()
         } else {
             format!(" {},", add.join(", "))
         };
-        return format!(
-            "{sel_kw}{head}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {}, {}",
-            keys.join(", "),
-            qual("Ссылка")
+        return (
+            format!(
+                "{sel_kw}{head}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {}",
+                format_order(&order_fields)
+            ),
+            add.len(),
         );
     }
-    let folders = if l.items_hierarchy {
+    let mut order_fields: Vec<(&str, bool)> = Vec::new();
+    if !l.items_hierarchy {
+        order_fields.push(("ЭтоГруппа", true));
+    }
+    order_fields.push(("Наименование", false));
+    order_fields.push(("Ссылка", false));
+    ensure_distinct_order_fields(&order_fields, &mut add, &mut added_fields);
+    let head = if add.is_empty() {
         String::new()
     } else {
-        format!("{} УБЫВ, ", qual("ЭтоГруппа"))
+        format!(" {},", add.join(", "))
     };
-    format!(
-        "{sel_kw}{head}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {folders}{}, {}",
-        qual("Наименование"),
-        qual("Ссылка"),
+    (
+        format!(
+            "{sel_kw}{head}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {}",
+            format_order(&order_fields)
+        ),
+        add.len(),
     )
 }
 
@@ -5240,45 +5952,62 @@ pub(crate) fn manual_list<'a>(
             "a dynamic list with a query of its own whose main table is {main} (only a catalog is given)"
         )));
     }
-    let kind_word = if table.object.kind == MdKind::ChartOfCharacteristicTypes {
-        "ПланВидовХарактеристик"
+    let (kind_word, kind_en) = if table.object.kind == MdKind::ChartOfCharacteristicTypes {
+        ("ПланВидовХарактеристик", "ChartOfCharacteristicTypes")
     } else {
-        "Справочник"
+        ("Справочник", "Catalog")
     };
     let owned = matches!(table.object.prop("Owners"), Some(MdValue::RefList(l)) if !l.is_empty());
     let plain = !table.hierarchical;
     let query = attr.query_text.clone().unwrap_or_default();
     let clean_query = strip_query_comments(&query);
     let tokens = words(&clean_query);
-    let Some((has_allowed, _)) = split_select_allowed(&clean_query) else {
+    let Some((mods, _)) = split_select_header(&clean_query) else {
         return Err(unobserved(
             "a dynamic list whose query does not start with ВЫБРАТЬ",
         ));
     };
-    let tail_tokens = if has_allowed {
-        &tokens[2..]
-    } else {
-        &tokens[1..]
-    };
-    for w in [
-        "ПЕРВЫЕ",
-        "РАЗЛИЧНЫЕ",
-        "РАЗРЕШЕННЫЕ",
-        "ALLOWED",
-        "ОБЪЕДИНИТЬ",
-        "СГРУППИРОВАТЬ",
-        "ПОМЕСТИТЬ",
-        "ИТОГИ",
-        "УПОРЯДОЧИТЬ",
-        "ИМЕЮЩИЕ",
-        ";",
-    ] {
-        if tail_tokens.iter().any(|t| same_word(t, w)) {
-            return Err(unobserved(format!("a dynamic list whose query has {w}")));
+    if mods.top.is_some() {
+        return Err(unobserved("a dynamic list whose query has ПЕРВЫЕ"));
+    }
+    let has_allowed = mods.allowed;
+    let tail_tokens = &tokens[mods.consumed_tokens.min(tokens.len())..];
+    {
+        let mut depth = 0usize;
+        for x in tail_tokens {
+            if x == "(" {
+                depth += 1;
+                continue;
+            }
+            if x == ")" {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            if depth != 0 {
+                continue;
+            }
+            for w in [
+                "ПЕРВЫЕ",
+                "РАЗРЕШЕННЫЕ",
+                "ALLOWED",
+                "ОБЪЕДИНИТЬ",
+                "СГРУППИРОВАТЬ",
+                "ПОМЕСТИТЬ",
+                "ИТОГИ",
+                "УПОРЯДОЧИТЬ",
+                "ИМЕЮЩИЕ",
+                ";",
+            ] {
+                if same_word(x, w) {
+                    return Err(unobserved(format!("a dynamic list whose query has {w}")));
+                }
+            }
         }
     }
     let full = format!("{kind_word}.{}", table.object.name);
-    let Some(alias) = catalog_table(&tokens, kind_word, &table.object.name) else {
+    let Some(alias) = catalog_table(&tokens, kind_word, &table.object.name)
+        .or_else(|| catalog_table(&tokens, kind_en, &table.object.name))
+    else {
         return Err(unobserved(format!(
             "a dynamic list whose query reads its main table {full} not once under an alias"
         )));
@@ -5495,8 +6224,7 @@ pub(crate) fn manual_list<'a>(
         let composite = !ty.types.is_empty()
             && ty.types.iter().all(|t| {
                 let n = t.name.to_string();
-                n.starts_with("cfg:CatalogRef.")
-                    || n.starts_with("cfg:EnumRef.")
+                n.starts_with("cfg:")
                     || [
                         "xs:boolean",
                         "xs:string",
@@ -5545,7 +6273,7 @@ pub(crate) fn manual_list<'a>(
                 bsl_vm::Value::String(s) => s.to_string_lossy(),
                 _ => String::new(),
             };
-            let xml_type = if tname.starts_with("CatalogRef.") || tname.starts_with("EnumRef.") {
+            let xml_type = if tname.contains("Ref.") {
                 format!("cfg:{tname}")
             } else if tname == "decimal" {
                 "xs:decimal".to_string()
@@ -5928,7 +6656,8 @@ pub(crate) fn manual_list<'a>(
             }
         }
     }
-    let result = run_query_checked(ex, &rows_query(&l), &l.values, has_allowed)?;
+    let (rq, added) = rows_query_with_added(&l);
+    let result = run_query_checked(ex, &rq, &l.values, has_allowed)?;
     let cols = ex.get_member(&result, "Колонки").map_err(code_err)?;
     let n = match ex
         .call_method(&cols, "Количество", &mut [], true)
@@ -5938,24 +6667,6 @@ pub(crate) fn manual_list<'a>(
         _ => 0,
     };
     let mut types = Vec::new();
-    let added = if plain {
-        match (implicit_service, l.mark_selected) {
-            (true, true) => 1,
-            (true, false) => 2,
-            _ => 0,
-        }
-    } else if l.aliased {
-        0
-    } else {
-        MANUAL_SERVICE
-            .iter()
-            .filter(|(en, ru)| match *en {
-                "Ref" => !l.ref_selected,
-                "IsFolder" => !(l.folder_selected || l.items_hierarchy),
-                _ => !l.service_selected.contains(ru),
-            })
-            .count()
-    };
     for i in added..n {
         let c = ex
             .call_method(
@@ -6300,16 +7011,18 @@ pub(crate) fn with_own_query(
     let query = attr.query_text.clone().unwrap_or_default();
     let clean = strip_query_comments(&query);
     let tokens = words(&clean);
-    let Some((has_allowed, after_select)) = split_select_allowed(&clean) else {
+    let Some((mods, after_select)) = split_select_header(&clean) else {
         return Err(unobserved(
             "a list of a document, journal or register whose query does not start with ВЫБРАТЬ",
         ));
     };
-    let tail_tokens = if has_allowed {
-        &tokens[2..]
-    } else {
-        &tokens[1..]
-    };
+    if mods.top.is_some() {
+        return Err(unobserved(
+            "a list of a document, journal or register whose query has ПЕРВЫЕ",
+        ));
+    }
+    let has_allowed = mods.allowed;
+    let tail_tokens = &tokens[mods.consumed_tokens.min(tokens.len())..];
     {
         let mut depth = 0usize;
         for x in tail_tokens {
@@ -6326,7 +7039,6 @@ pub(crate) fn with_own_query(
             }
             for w in [
                 "ПЕРВЫЕ",
-                "РАЗЛИЧНЫЕ",
                 "РАЗРЕШЕННЫЕ",
                 "ALLOWED",
                 "ОБЪЕДИНИТЬ",
@@ -6379,8 +7091,13 @@ pub(crate) fn with_own_query(
         None => f.to_string(),
     };
     let select = selection(&tokens);
-    let (clean_after_select, nested_tables) = strip_nested_tables(after_select);
-    let inner_base = format!("ВЫБРАТЬ{clean_after_select}");
+    let (clean_after_select, nested_tables) = if mods.distinct {
+        (after_select.to_string(), Vec::new())
+    } else {
+        strip_nested_tables(after_select)
+    };
+    let inner_prefix = mods.inner_prefix();
+    let inner_base = format!("{inner_prefix}{clean_after_select}");
     let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
     let probe = format!(
         "ВЫБРАТЬ {}ПЕРВЫЕ 0 * ИЗ ({inner_base}) КАК _П",
@@ -6684,22 +7401,16 @@ pub(crate) fn with_own_query(
         }
     }
     t.fields = new_fields;
-    t.own_virtual = tokens.windows(3).any(|w| {
-        w[0] == "."
-            && [
-                "Остатки",
-                "Обороты",
-                "ОстаткиИОбороты",
-                "СрезПоследних",
-                "СрезПервых",
-            ]
-            .iter()
-            .any(|v| same_word(&w[1], v))
-    });
+    let available_params = collect_own_query_params(ex, &tokens, &inner_base, &meta.param_names);
+    t.own_virtual = available_params.iter().any(|p| p.is_vt_implicit);
+    meta.available_params = available_params;
     let augmented = if add_select.is_empty() {
         inner_base
     } else {
-        format!("ВЫБРАТЬ {},{clean_after_select}", add_select.join(", "))
+        format!(
+            "{inner_prefix} {},{clean_after_select}",
+            add_select.join(", ")
+        )
     };
     meta.exec_query = augmented;
     t.own = Some(meta);
@@ -6931,6 +7642,7 @@ pub(crate) fn ref_xml_type(o: &MdObject) -> String {
         MdKind::ChartOfCharacteristicTypes => {
             format!("cfg:ChartOfCharacteristicTypesRef.{}", o.name)
         }
+        MdKind::ChartOfAccounts => format!("cfg:ChartOfAccountsRef.{}", o.name),
         _ => format!("cfg:CatalogRef.{}", o.name),
     }
 }
@@ -6951,6 +7663,995 @@ pub(crate) fn with_runtime_text(
         if !text.trim().is_empty() {
             out.query_text = Some(text);
         }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DataParamSlot {
+    Settings,
+    Fixed,
+}
+
+pub(crate) fn read_list_data_params(
+    ex: &mut bsl_vm::Execution,
+    list: &bsl_vm::Value,
+    slot: DataParamSlot,
+) -> Result<Vec<ListDataParam>, QueryError> {
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let params = match slot {
+        DataParamSlot::Fixed => ex.get_member(list, "Параметры").map_err(code)?,
+        DataParamSlot::Settings => {
+            let composer = ex.get_member(list, "КомпоновщикНастроек").map_err(code)?;
+            let settings = ex.get_member(&composer, "Настройки").map_err(code)?;
+            ex.get_member(&settings, "ПараметрыДанных").map_err(code)?
+        }
+    };
+    let items = ex.get_member(&params, "Элементы").map_err(code)?;
+    let n = match ex
+        .call_method(&items, "Количество", &mut [], true)
+        .map_err(code)?
+    {
+        bsl_vm::Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+        _ => 0,
+    };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let it = ex
+            .call_method(
+                &items,
+                "Получить",
+                &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(i as i64))],
+                true,
+            )
+            .map_err(code)?;
+        let param_obj = ex.get_member(&it, "Параметр").map_err(code)?;
+        let name = match ex
+            .call_global("Строка", &mut [bsl_vm::Arg::Val(param_obj)])
+            .map_err(code)?
+        {
+            bsl_vm::Value::String(s) => s.to_string_lossy(),
+            _ => continue,
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let used = matches!(
+            ex.get_member(&it, "Использование").map_err(code)?,
+            bsl_vm::Value::Bool(true)
+        );
+        let value = ex.get_member(&it, "Значение").map_err(code)?;
+        let user_setting_id = ex
+            .get_member(&it, "ИдентификаторПользовательскойНастройки")
+            .ok()
+            .and_then(|v| match v {
+                bsl_vm::Value::String(s) => {
+                    let t = s.to_string_lossy();
+                    (!t.is_empty()).then_some(t)
+                }
+                _ => None,
+            });
+        out.push(ListDataParam {
+            name,
+            user_setting_id,
+            used,
+            value,
+            explicit_value: true,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn write_param_value_xml(
+    out: &mut String,
+    ex: &mut bsl_vm::Execution,
+    v: &bsl_vm::Value,
+) -> Result<(), QueryError> {
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    if matches!(v, bsl_vm::Value::Undefined | bsl_vm::Value::Null) {
+        out.push_str("<dcscor:value xsi:nil=\"true\"/>");
+        return Ok(());
+    }
+    if ex.runtime().types().by_name("ValueList") == Some(v.type_id()) {
+        let n = match ex
+            .call_method(v, "Количество", &mut [], true)
+            .map_err(code)?
+        {
+            bsl_vm::Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+            _ => 0,
+        };
+        for i in 0..n {
+            let item = ex
+                .call_method(
+                    v,
+                    "Получить",
+                    &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(i as i64))],
+                    true,
+                )
+                .map_err(code)?;
+            let inner = ex.get_member(&item, "Значение").map_err(code)?;
+            write_param_value_xml(out, ex, &inner)?;
+        }
+        return Ok(());
+    }
+    if let Some(items) = array_items(ex, v)? {
+        for item in &items {
+            write_param_value_xml(out, ex, item)?;
+        }
+        return Ok(());
+    }
+    if ex.runtime().types().by_name("StandardBeginningDate") == Some(v.type_id()) {
+        let var = ex.get_member(v, "Вариант").map_err(code)?;
+        let var_txt = bsl_stdlib::api::system_enum_names(&var)
+            .map(|(_, en)| en)
+            .unwrap_or("Custom");
+        let dt = ex.get_member(v, "Дата").map_err(code)?;
+        let dt_txt = match ex
+            .call_global("XMLСтрока", &mut [bsl_vm::Arg::Val(dt)])
+            .map_err(code)?
+        {
+            bsl_vm::Value::String(s) => s.to_string_lossy(),
+            _ => "0001-01-01T00:00:00".to_string(),
+        };
+        out.push_str("<dcscor:value xsi:type=\"v8:StandardBeginningDate\"><v8:variant xsi:type=\"v8:StandardBeginningDateVariant\">");
+        escape(var_txt, out);
+        out.push_str("</v8:variant>");
+        if var_txt == "Custom" {
+            out.push_str("<v8:date>");
+            escape(&dt_txt, out);
+            out.push_str("</v8:date>");
+        }
+        out.push_str("</dcscor:value>");
+        return Ok(());
+    }
+    if ex.runtime().types().by_name("StandardPeriod") == Some(v.type_id()) {
+        let var = ex.get_member(v, "Вариант").map_err(code)?;
+        let var_txt = bsl_stdlib::api::system_enum_names(&var)
+            .map(|(_, en)| en)
+            .unwrap_or("Custom");
+        out.push_str("<dcscor:value xsi:type=\"v8:StandardPeriod\"><v8:variant xsi:type=\"v8:StandardPeriodVariant\">");
+        escape(var_txt, out);
+        out.push_str("</v8:variant>");
+        if var_txt == "Custom" {
+            for (prop, tag) in [
+                ("ДатаНачала", "v8:startDate"),
+                ("ДатаОкончания", "v8:endDate"),
+            ] {
+                if let Ok(d) = ex.get_member(v, prop)
+                    && let Ok(bsl_vm::Value::String(s)) =
+                        ex.call_global("XMLСтрока", &mut [bsl_vm::Arg::Val(d)])
+                {
+                    let txt = s.to_string_lossy();
+                    if !txt.is_empty() && txt != "0001-01-01T00:00:00" {
+                        out.push_str(&format!("<{tag}>"));
+                        escape(&txt, out);
+                        out.push_str(&format!("</{tag}>"));
+                    }
+                }
+            }
+        }
+        out.push_str("</dcscor:value>");
+        return Ok(());
+    }
+    let x = ex
+        .call_global("XMLТипЗнч", &mut [bsl_vm::Arg::Val(v.clone())])
+        .map_err(code)?;
+    let tname = match ex.get_member(&x, "ИмяТипа").map_err(code)? {
+        bsl_vm::Value::String(s) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let uri = match ex.get_member(&x, "URIПространстваИмен").map_err(code)? {
+        bsl_vm::Value::String(s) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let xml_type = match uri.as_str() {
+        "http://v8.1c.ru/8.1/data/enterprise/current-config" => format!("cfg:{tname}"),
+        "http://www.w3.org/2001/XMLSchema" => format!("xs:{tname}"),
+        "http://v8.1c.ru/8.1/data/core" | "http://v8.1c.ru/data" => format!("v8:{tname}"),
+        "http://v8.1c.ru/8.1/data/enterprise" => format!("ent:{tname}"),
+        _ if tname.contains("Ref.") => format!("cfg:{tname}"),
+        _ if matches!(
+            tname.as_str(),
+            "decimal" | "boolean" | "string" | "dateTime"
+        ) =>
+        {
+            format!("xs:{tname}")
+        }
+        _ if tname == "UUID" => "v8:UUID".to_string(),
+        _ => {
+            return Err(unobserved(format!(
+                "a dynamic list data parameter value of XML type {{{uri}}}{tname}"
+            )));
+        }
+    };
+    let text = match ex
+        .call_global("XMLСтрока", &mut [bsl_vm::Arg::Val(v.clone())])
+        .map_err(code)?
+    {
+        bsl_vm::Value::String(s) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        out.push_str("<dcscor:value xsi:type=\"");
+        escape(&xml_type, out);
+        out.push_str("\"/>");
+    } else {
+        out.push_str("<dcscor:value xsi:type=\"");
+        escape(&xml_type, out);
+        out.push_str("\">");
+        escape(&text, out);
+        out.push_str("</dcscor:value>");
+    }
+    Ok(())
+}
+
+fn write_available_param(out: &mut String, p: &OwnQueryParam) {
+    out.push_str("<parameter><dataPathInt>");
+    escape(&p.int_name, out);
+    out.push_str("</dataPathInt>");
+    if p.rus_name.is_empty() {
+        out.push_str("<dataPathRus/>");
+    } else {
+        out.push_str("<dataPathRus>");
+        escape(&p.rus_name, out);
+        out.push_str("</dataPathRus>");
+    }
+    out.push_str("<title>");
+    escape(&p.title, out);
+    out.push_str("</title>");
+    let ty = &p.ty;
+    if ty.types.is_empty() {
+        out.push_str("<valueType/><defaultValue xsi:nil=\"true\"/>");
+    } else {
+        out.push_str("<valueType>");
+        for t in &ty.types {
+            out.push_str("<v8:Type>");
+            escape(&t.name.to_string(), out);
+            out.push_str("</v8:Type>");
+        }
+        let has_ty = |wanted: &str| ty.types.iter().any(|t| t.name.to_string() == wanted);
+        if has_ty("xs:decimal")
+            && let Some(q) = ty.number
+        {
+            let sign = if q.nonnegative { "Nonnegative" } else { "Any" };
+            out.push_str(&format!(
+                "<v8:NumberQualifiers><v8:Digits>{}</v8:Digits><v8:FractionDigits>{}</v8:FractionDigits>\
+<v8:AllowedSign>{sign}</v8:AllowedSign></v8:NumberQualifiers>",
+                q.digits, q.fraction
+            ));
+        }
+        if has_ty("xs:string")
+            && let Some(q) = ty.string
+        {
+            let allowed = if q.fixed { "Fixed" } else { "Variable" };
+            out.push_str(&format!(
+                "<v8:StringQualifiers><v8:Length>{}</v8:Length><v8:AllowedLength>{allowed}</v8:AllowedLength>\
+</v8:StringQualifiers>",
+                q.length
+            ));
+        }
+        if has_ty("xs:dateTime")
+            && let Some(d) = ty.date
+        {
+            let fractions = match d {
+                md_model::DateFractions::Date => "Date",
+                md_model::DateFractions::Time => "Time",
+                md_model::DateFractions::DateTime => "DateTime",
+            };
+            out.push_str(&format!(
+                "<v8:DateQualifiers><v8:DateFractions>{fractions}</v8:DateFractions></v8:DateQualifiers>"
+            ));
+        }
+        out.push_str("</valueType>");
+        if ty.types.len() > 1 {
+            out.push_str("<defaultValue xsi:nil=\"true\"/>");
+        } else if let Some(first) = ty.types.first() {
+            let tn = first.name.to_string();
+            match tn.as_str() {
+                "xs:string" => out.push_str("<defaultValue xsi:type=\"xs:string\"/>"),
+                "xs:dateTime" => out.push_str(
+                    "<defaultValue xsi:type=\"xs:dateTime\">0001-01-01T00:00:00</defaultValue>",
+                ),
+                "xs:decimal" => {
+                    out.push_str("<defaultValue xsi:type=\"xs:decimal\">0</defaultValue>")
+                }
+                "xs:boolean" => {
+                    out.push_str("<defaultValue xsi:type=\"xs:boolean\">false</defaultValue>")
+                }
+                _ if tn.starts_with("cfg:EnumRef.") => {
+                    out.push_str("<defaultValue xsi:type=\"");
+                    escape(&tn, out);
+                    out.push_str("\"/>");
+                }
+                _ => {
+                    out.push_str("<defaultValue xsi:type=\"");
+                    escape(&tn, out);
+                    out.push_str("\">00000000-0000-0000-0000-000000000000</defaultValue>");
+                }
+            }
+        }
+    }
+    if p.hidden {
+        out.push_str("<visible>false</visible>");
+    }
+    out.push_str("</parameter>");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnVtPeriodKind {
+    SinglePeriod,
+    PeriodRange,
+}
+
+fn own_vt_period_kind(name: &str) -> Option<OwnVtPeriodKind> {
+    let f = bsl_prim::fold_name(name);
+    match f.as_str() {
+        "остатки" | "balances" | "срезпоследних" | "slicelast" | "срезпервых" | "slicefirst" => {
+            Some(OwnVtPeriodKind::SinglePeriod)
+        }
+        "обороты"
+        | "turnovers"
+        | "остаткииобороты"
+        | "balancesandturnovers"
+        | "оборотыдткт"
+        | "turnoversdrcr"
+        | "drcrturnovers"
+        | "движенияссубконто"
+        | "recordswithextdimensions"
+        | "фактическийпериоддействия"
+        | "actualactionperiod"
+        | "базовыеданные"
+        | "basedata" => Some(OwnVtPeriodKind::PeriodRange),
+        _ => None,
+    }
+}
+
+fn date_time_type_desc() -> md_model::TypeDescription {
+    md_model::TypeDescription {
+        types: vec![md_model::TypeRef {
+            name: md_model::XmlTypeName {
+                namespace: md_model::TypeNamespace::Fixed(md_model::FixedNamespace::Xs),
+                local: "dateTime".to_string(),
+            },
+            set: false,
+            type_id: None,
+        }],
+        date: Some(md_model::DateFractions::DateTime),
+        ..Default::default()
+    }
+}
+
+fn collect_own_query_params(
+    ex: &mut bsl_vm::Execution,
+    tokens: &[String],
+    inner_base: &str,
+    token_param_names: &[String],
+) -> Vec<OwnQueryParam> {
+    let mut out: Vec<OwnQueryParam> = Vec::new();
+    let mut add_or_merge = |p: OwnQueryParam| {
+        if let Some(existing) = out.iter_mut().find(|e| {
+            same_word(&e.int_name, &p.int_name)
+                || (!e.rus_name.is_empty() && same_word(&e.rus_name, &p.int_name))
+                || (!p.rus_name.is_empty() && same_word(&e.int_name, &p.rus_name))
+        }) {
+            existing.hidden &= p.hidden;
+            existing.is_vt_implicit |= p.is_vt_implicit;
+            if existing.ty.types.is_empty() && !p.ty.types.is_empty() {
+                existing.ty = p.ty;
+            }
+        } else {
+            out.push(p);
+        }
+    };
+
+    let mut i = 0usize;
+    while i + 1 < tokens.len() {
+        if tokens[i] == "."
+            && let Some(kind) = own_vt_period_kind(&tokens[i + 1])
+        {
+            let (slot0_empty, slot1_empty) = if tokens.get(i + 2).map(String::as_str) == Some("(") {
+                let mut depth = 1usize;
+                let mut arg_idx = 0usize;
+                let mut arg_has_tok = false;
+                let mut empty = [false; 2];
+                let mut j = i + 3;
+                while j < tokens.len() && depth > 0 {
+                    match tokens[j].as_str() {
+                        "(" => {
+                            depth += 1;
+                            arg_has_tok = true;
+                        }
+                        ")" => {
+                            depth -= 1;
+                            if depth == 0 && arg_idx < 2 && !arg_has_tok {
+                                empty[arg_idx] = true;
+                            }
+                        }
+                        "," if depth == 1 => {
+                            if arg_idx < 2 && !arg_has_tok {
+                                empty[arg_idx] = true;
+                            }
+                            arg_idx += 1;
+                            arg_has_tok = false;
+                        }
+                        _ => {
+                            arg_has_tok = true;
+                        }
+                    }
+                    j += 1;
+                }
+                (empty[0], empty[1] || arg_idx == 0)
+            } else {
+                (true, true)
+            };
+            match kind {
+                OwnVtPeriodKind::SinglePeriod => {
+                    if slot0_empty {
+                        add_or_merge(OwnQueryParam {
+                            int_name: "Period".to_string(),
+                            rus_name: "Период".to_string(),
+                            title: "Период".to_string(),
+                            hidden: false,
+                            is_vt_implicit: true,
+                            ty: date_time_type_desc(),
+                        });
+                    }
+                }
+                OwnVtPeriodKind::PeriodRange => {
+                    if slot0_empty {
+                        add_or_merge(OwnQueryParam {
+                            int_name: "BeginOfPeriod".to_string(),
+                            rus_name: "НачалоПериода".to_string(),
+                            title: "Начало периода".to_string(),
+                            hidden: false,
+                            is_vt_implicit: true,
+                            ty: date_time_type_desc(),
+                        });
+                    }
+                    if slot1_empty {
+                        add_or_merge(OwnQueryParam {
+                            int_name: "EndOfPeriod".to_string(),
+                            rus_name: "КонецПериода".to_string(),
+                            title: "Конец периода".to_string(),
+                            hidden: false,
+                            is_vt_implicit: true,
+                            ty: date_time_type_desc(),
+                        });
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if let Ok(q) = ex.construct_by_name(
+        "Запрос",
+        &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(inner_base))],
+    ) && let Ok(found) = ex.call_method(&q, "НайтиПараметры", &mut [], true)
+        && let Ok(bsl_vm::Value::Number(cnt)) = ex.call_method(&found, "Количество", &mut [], true)
+    {
+        let n = cnt.to_string().parse::<usize>().unwrap_or(0);
+        for idx in 0..n {
+            let Ok(p) = ex.index_get(&found, &bsl_vm::Value::from(idx as i64)) else {
+                continue;
+            };
+            let Ok(bsl_vm::Value::String(s)) = ex.get_member(&p, "Имя") else {
+                continue;
+            };
+            let pname = s.to_string_lossy();
+            if pname.is_empty() {
+                continue;
+            }
+            let ty = ex
+                .get_member(&p, "ТипЗначения")
+                .ok()
+                .and_then(|v| md_type(ex, &v).ok())
+                .unwrap_or_default();
+            add_or_merge(OwnQueryParam {
+                title: title_of(&pname),
+                int_name: pname,
+                rus_name: String::new(),
+                hidden: true,
+                is_vt_implicit: false,
+                ty,
+            });
+        }
+    }
+    for pname in token_param_names {
+        add_or_merge(OwnQueryParam {
+            title: title_of(pname),
+            int_name: pname.clone(),
+            rus_name: String::new(),
+            hidden: true,
+            is_vt_implicit: false,
+            ty: md_model::TypeDescription::default(),
+        });
+    }
+
+    out.sort_by_key(|p| collation_key(&p.int_name));
+    out
+}
+
+pub(crate) fn xml_param_val_to_bsl(
+    ex: &mut bsl_vm::Execution,
+    val: &XmlParamVal,
+) -> Result<bsl_vm::Value, QueryError> {
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    match val {
+        XmlParamVal::Nil => Ok(bsl_vm::Value::Undefined),
+        XmlParamVal::Scalar { ty, text } => {
+            if ty == "xs:string" {
+                Ok(bsl_vm::Value::from(text.as_str()))
+            } else if ty == "xs:boolean" {
+                Ok(bsl_vm::Value::Bool(text.trim() == "true"))
+            } else if matches!(
+                ty.as_str(),
+                "xs:decimal" | "xs:int" | "xs:integer" | "xs:double"
+            ) {
+                let t = text.trim();
+                super::call::xml_value(ex, "Число", if t.is_empty() { "0" } else { t })
+            } else if ty == "xs:dateTime" {
+                let t = text.trim();
+                super::call::xml_value(
+                    ex,
+                    "Дата",
+                    if t.is_empty() {
+                        "0001-01-01T00:00:00"
+                    } else {
+                        t
+                    },
+                )
+            } else if ty.is_empty() {
+                Ok(bsl_vm::Value::Undefined)
+            } else {
+                super::query::param_value(ex, ty, text.trim())
+            }
+        }
+        XmlParamVal::StandardBeginningDate { variant, date } => {
+            if variant == "Custom" {
+                let d = super::call::xml_value(
+                    ex,
+                    "Дата",
+                    if date.is_empty() {
+                        "0001-01-01T00:00:00"
+                    } else {
+                        date
+                    },
+                )?;
+                ex.construct_by_name("СтандартнаяДатаНачала", &mut [bsl_vm::Arg::Val(d)])
+                    .map_err(code)
+            } else {
+                let ev =
+                    bsl_stdlib::api::system_enum_value("ВариантСтандартнойДатыНачала", variant)
+                        .ok_or_else(|| {
+                            unobserved(format!("StandardBeginningDateVariant {variant}"))
+                        })?;
+                ex.construct_by_name("СтандартнаяДатаНачала", &mut [bsl_vm::Arg::Val(ev)])
+                    .map_err(code)
+            }
+        }
+        XmlParamVal::StandardPeriod {
+            variant,
+            start_date,
+            end_date,
+        } => {
+            if variant == "Custom" {
+                let s = super::call::xml_value(
+                    ex,
+                    "Дата",
+                    if start_date.is_empty() {
+                        "0001-01-01T00:00:00"
+                    } else {
+                        start_date
+                    },
+                )?;
+                let e = super::call::xml_value(
+                    ex,
+                    "Дата",
+                    if end_date.is_empty() {
+                        "0001-01-01T00:00:00"
+                    } else {
+                        end_date
+                    },
+                )?;
+                ex.construct_by_name(
+                    "СтандартныйПериод",
+                    &mut [bsl_vm::Arg::Val(s), bsl_vm::Arg::Val(e)],
+                )
+                .map_err(code)
+            } else {
+                let ev = bsl_stdlib::api::system_enum_value("ВариантСтандартногоПериода", variant)
+                    .ok_or_else(|| unobserved(format!("StandardPeriodVariant {variant}")))?;
+                ex.construct_by_name("СтандартныйПериод", &mut [bsl_vm::Arg::Val(ev)])
+                    .map_err(code)
+            }
+        }
+        XmlParamVal::Expression(expr) => {
+            if same_word(expr, "CurrentDate") || same_word(expr, "ТекущаяДата") {
+                ex.call_global("ТекущаяДатаСеанса", &mut [])
+                    .or_else(|_| ex.call_global("ТекущаяДата", &mut []))
+                    .map_err(code)
+            } else {
+                Ok(bsl_vm::Value::from(expr.as_str()))
+            }
+        }
+    }
+}
+
+pub(crate) fn xml_data_param_to_list_param(
+    ex: &mut bsl_vm::Execution,
+    p: &XmlDataParam,
+) -> Result<ListDataParam, QueryError> {
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let (value, explicit_value) = match p.values.as_slice() {
+        [] => (bsl_vm::Value::Undefined, false),
+        [one] => (xml_param_val_to_bsl(ex, one)?, true),
+        many => {
+            let vl = ex
+                .construct_by_name("СписокЗначений", &mut [])
+                .map_err(code)?;
+            for v in many {
+                let item_val = xml_param_val_to_bsl(ex, v)?;
+                ex.call_method(&vl, "Добавить", &mut [bsl_vm::Arg::Val(item_val)], false)
+                    .map_err(code)?;
+            }
+            (vl, true)
+        }
+    };
+    Ok(ListDataParam {
+        name: p.name.clone(),
+        user_setting_id: p.user_setting_id.clone(),
+        used: p.used,
+        value,
+        explicit_value,
+    })
+}
+
+fn default_value_for_param(
+    ex: &mut bsl_vm::Execution,
+    p: &OwnQueryParam,
+) -> Result<bsl_vm::Value, QueryError> {
+    if p.ty.types.len() != 1 {
+        return Ok(bsl_vm::Value::Undefined);
+    }
+    let Some(first) = p.ty.types.first() else {
+        return Ok(bsl_vm::Value::Undefined);
+    };
+    let tn = first.name.to_string();
+    match tn.as_str() {
+        "xs:string" => Ok(bsl_vm::Value::from("")),
+        "xs:boolean" => Ok(bsl_vm::Value::Bool(false)),
+        "xs:decimal" => super::call::xml_value(ex, "Число", "0"),
+        "xs:dateTime" => super::call::xml_value(ex, "Дата", "0001-01-01T00:00:00"),
+        _ if tn.starts_with("cfg:EnumRef.") => super::query::param_value(ex, &tn, ""),
+        _ => super::query::param_value(ex, &tn, "00000000-0000-0000-0000-000000000000"),
+    }
+}
+
+pub(crate) fn eval_dynamic_param_value(
+    ex: &mut bsl_vm::Execution,
+    v: &bsl_vm::Value,
+) -> Result<bsl_vm::Value, QueryError> {
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let types = ex.runtime().types();
+    if types.by_name("StandardBeginningDate") == Some(v.type_id()) {
+        return ex.get_member(v, "Дата").map_err(code);
+    }
+    if types.by_name("StandardPeriod") == Some(v.type_id()) {
+        let s = ex.get_member(v, "ДатаНачала").map_err(code)?;
+        let e = ex.get_member(v, "ДатаОкончания").map_err(code)?;
+        return ex
+            .construct_by_name(
+                "СтандартныйПериод",
+                &mut [bsl_vm::Arg::Val(s), bsl_vm::Arg::Val(e)],
+            )
+            .map_err(code);
+    }
+    if types.by_name("DataCompositionExpression") == Some(v.type_id()) {
+        let text = match ex
+            .get_member(v, "Выражение")
+            .or_else(|_| ex.call_global("Строка", &mut [bsl_vm::Arg::Val(v.clone())]))
+            .map_err(code)?
+        {
+            bsl_vm::Value::String(s) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        if same_word(text.trim(), "CurrentDate") || same_word(text.trim(), "ТекущаяДата")
+        {
+            return ex
+                .call_global("ТекущаяДатаСеанса", &mut [])
+                .or_else(|_| ex.call_global("ТекущаяДата", &mut []))
+                .map_err(code);
+        }
+    }
+    Ok(v.clone())
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ResolvedOwnParams {
+    pub(crate) query_params: Vec<(String, bsl_vm::Value)>,
+    pub(crate) vt_period: Option<String>,
+    pub(crate) vt_beg: Option<String>,
+    pub(crate) vt_end: Option<String>,
+}
+
+pub(crate) fn merge_own_query_params(
+    ex: &mut bsl_vm::Execution,
+    own: &OwnQueryMeta,
+    form_settings: &[XmlDataParam],
+    runtime_settings: &[ListDataParam],
+    user_params: &[XmlDataParam],
+    fixed_params: &[ListDataParam],
+) -> Result<ResolvedOwnParams, QueryError> {
+    let find_avail = |name: &str| -> Option<&OwnQueryParam> {
+        own.available_params.iter().find(|p| {
+            same_word(&p.int_name, name) || (!p.rus_name.is_empty() && same_word(&p.rus_name, name))
+        })
+    };
+    let same_param = |a: &str, b: &str| -> bool {
+        if same_word(a, b) {
+            return true;
+        }
+        match (find_avail(a), find_avail(b)) {
+            (Some(pa), Some(pb)) => same_word(&pa.int_name, &pb.int_name),
+            _ => false,
+        }
+    };
+
+    let mut merged: Vec<ListDataParam> = if !runtime_settings.is_empty() {
+        runtime_settings.to_vec()
+    } else {
+        let mut v = Vec::with_capacity(form_settings.len());
+        for fp in form_settings {
+            v.push(xml_data_param_to_list_param(ex, fp)?);
+        }
+        v
+    };
+
+    for up in user_params {
+        let lp = xml_data_param_to_list_param(ex, up)?;
+        let target = merged.iter_mut().find(|m| {
+            up.user_setting_id
+                .as_deref()
+                .is_some_and(|uid| m.user_setting_id.as_deref() == Some(uid))
+                || (!up.name.is_empty() && same_param(&m.name, &up.name))
+        });
+        if let Some(dst) = target {
+            dst.used = lp.used;
+            dst.value = lp.value;
+            dst.explicit_value = lp.explicit_value;
+        } else if !lp.name.is_empty() {
+            merged.push(lp);
+        }
+    }
+
+    for fp in fixed_params {
+        if !fp.used {
+            continue;
+        }
+        let Some(avail) = find_avail(&fp.name) else {
+            continue;
+        };
+        if let Some(dst) = merged.iter_mut().find(|m| same_param(&m.name, &fp.name)) {
+            if dst.used {
+                return Err(QueryError::Code(
+                    "Недопустимое значение фиксированного параметра данных".to_string(),
+                ));
+            }
+            dst.used = true;
+            dst.value = fp.value.clone();
+            dst.explicit_value = fp.explicit_value;
+        } else {
+            merged.push(ListDataParam {
+                name: avail.int_name.clone(),
+                user_setting_id: None,
+                used: true,
+                value: fp.value.clone(),
+                explicit_value: fp.explicit_value,
+            });
+        }
+    }
+
+    let mut resolved = ResolvedOwnParams::default();
+    for item in merged {
+        if !item.used {
+            continue;
+        }
+        let avail = find_avail(&item.name);
+        let raw_val = if item.explicit_value {
+            item.value
+        } else if let Some(av) = avail {
+            default_value_for_param(ex, av)?
+        } else {
+            bsl_vm::Value::Undefined
+        };
+        let evaluated = eval_dynamic_param_value(ex, &raw_val)?;
+        let explicit_name = own
+            .param_names
+            .iter()
+            .find(|q| same_param(q, &item.name))
+            .cloned();
+        if let Some(qname) = explicit_name {
+            resolved.query_params.push((qname, evaluated.clone()));
+        }
+        if let Some(av) = avail
+            && av.is_vt_implicit
+        {
+            match av.int_name.as_str() {
+                "Period" => {
+                    let pname = "_yc_vt_period".to_string();
+                    resolved.vt_period = Some(pname.clone());
+                    resolved.query_params.push((pname, evaluated));
+                }
+                "BeginOfPeriod" => {
+                    let pname = "_yc_vt_beg".to_string();
+                    resolved.vt_beg = Some(pname.clone());
+                    resolved.query_params.push((pname, evaluated));
+                }
+                "EndOfPeriod" => {
+                    let pname = "_yc_vt_end".to_string();
+                    resolved.vt_end = Some(pname.clone());
+                    resolved.query_params.push((pname, evaluated));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn inject_vt_params(
+    query: &str,
+    vt_period: Option<&str>,
+    vt_beg: Option<&str>,
+    vt_end: Option<&str>,
+) -> String {
+    if vt_period.is_none() && vt_beg.is_none() && vt_end.is_none() {
+        return query.to_string();
+    }
+    let bytes = query.as_bytes();
+    let mut out = String::with_capacity(query.len() + 32);
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < query.len() {
+        let Some(ch) = query[i..].chars().next() else {
+            break;
+        };
+        let clen = ch.len_utf8();
+        if in_str {
+            out.push(ch);
+            if ch == '"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += clen;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            i += clen;
+            continue;
+        }
+        if ch == '.' {
+            let mut k = i + 1;
+            while k < query.len() {
+                let Some(c2) = query[k..].chars().next() else {
+                    break;
+                };
+                if c2.is_alphanumeric() || c2 == '_' {
+                    k += c2.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let ident = &query[i + 1..k];
+            if let Some(kind) = own_vt_period_kind(ident) {
+                out.push('.');
+                out.push_str(ident);
+                let mut ws = k;
+                while ws < query.len() && query[ws..].starts_with([' ', '\t', '\r', '\n']) {
+                    ws += 1;
+                }
+                if query[ws..].starts_with('(') {
+                    let mut depth = 1usize;
+                    let mut s = ws + 1;
+                    let mut inner_str = false;
+                    let mut commas = Vec::new();
+                    let mut end_paren = None;
+                    while s < query.len() && depth > 0 {
+                        let Some(c3) = query[s..].chars().next() else {
+                            break;
+                        };
+                        let c3len = c3.len_utf8();
+                        if inner_str {
+                            if c3 == '"' {
+                                if bytes.get(s + 1) == Some(&b'"') {
+                                    s += 2;
+                                    continue;
+                                }
+                                inner_str = false;
+                            }
+                            s += c3len;
+                            continue;
+                        }
+                        match c3 {
+                            '"' => inner_str = true,
+                            '(' => depth += 1,
+                            ')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end_paren = Some(s);
+                                    break;
+                                }
+                            }
+                            ',' if depth == 1 => commas.push(s),
+                            _ => {}
+                        }
+                        s += c3len;
+                    }
+                    if let Some(ep) = end_paren {
+                        let mut parts: Vec<String> = Vec::new();
+                        let mut prev = ws + 1;
+                        for cp in commas {
+                            parts.push(query[prev..cp].to_string());
+                            prev = cp + 1;
+                        }
+                        parts.push(query[prev..ep].to_string());
+                        match kind {
+                            OwnVtPeriodKind::SinglePeriod => {
+                                if let Some(p) = vt_period
+                                    && parts.first().is_some_and(|a| a.trim().is_empty())
+                                {
+                                    parts[0] = format!("&{p}");
+                                }
+                            }
+                            OwnVtPeriodKind::PeriodRange => {
+                                if let Some(b) = vt_beg
+                                    && parts.first().is_some_and(|a| a.trim().is_empty())
+                                {
+                                    parts[0] = format!("&{b}");
+                                }
+                                if let Some(e) = vt_end {
+                                    if parts.len() == 1 {
+                                        parts.push(format!("&{e}"));
+                                    } else if parts.get(1).is_some_and(|a| a.trim().is_empty()) {
+                                        parts[1] = format!("&{e}");
+                                    }
+                                }
+                            }
+                        }
+                        out.push_str(&query[k..=ws]);
+                        out.push_str(&parts.join(","));
+                        out.push(')');
+                        i = ep + 1;
+                        continue;
+                    }
+                } else {
+                    match kind {
+                        OwnVtPeriodKind::SinglePeriod => {
+                            if let Some(p) = vt_period {
+                                out.push_str(&format!("(&{p})"));
+                            }
+                        }
+                        OwnVtPeriodKind::PeriodRange => match (vt_beg, vt_end) {
+                            (Some(b), Some(e)) => out.push_str(&format!("(&{b}, &{e})")),
+                            (Some(b), None) => out.push_str(&format!("(&{b}, )")),
+                            (None, Some(e)) => out.push_str(&format!("(, &{e})")),
+                            (None, None) => {}
+                        },
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += clen;
     }
     out
 }

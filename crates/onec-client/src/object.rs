@@ -17,6 +17,8 @@ pub(crate) const NS_LF: &str = "http://v8.1c.ru/8.2/managed-application/logform"
 const IGNORED: &[&str] = &[
     "fover",
     "assemblyVersion",
+    "mainConfigVersion",
+    "formver",
     "name",
     "objname",
     "property",
@@ -704,7 +706,24 @@ impl<R: RandomSource> Session<R> {
         conf: &str,
         answer: &[u8],
     ) -> Result<Vec<u8>, SessionError> {
-        let form_id = form_id_query(&form_id_of(answer).map_err(ObjectError::from)?);
+        let raw_id = form_id_of(answer).map_err(ObjectError::from)?;
+        let form_id = form_id_query(&raw_id);
+        let (eff_conf, alt_q) = if raw_id.starts_with("urn:form:ext:") {
+            let opened = crate::report::read_opened(answer).ok();
+            let eff = opened
+                .as_ref()
+                .and_then(|o| o.confver.as_deref())
+                .unwrap_or(conf)
+                .to_string();
+            let alt = opened
+                .as_ref()
+                .and_then(|o| o.alt_id.as_deref())
+                .map(|a| format!("&altFormId={}", form_id_query(a)))
+                .unwrap_or_default();
+            (eff, alt)
+        } else {
+            (conf.to_string(), String::new())
+        };
         let roles = self
             .login_info()
             .and_then(|i| i.roles_id.clone())
@@ -715,8 +734,8 @@ impl<R: RandomSource> Session<R> {
             "logForm/dataDescrWMethods",
             "GET",
             &format!(
-                "/e1cib/logForm?sysver={sysver}&cmd=dataDescrWMethods&formId={form_id}&confver={conf}\
-                 &rolesId={roles}"
+                "/e1cib/logForm?sysver={sysver}&cmd=dataDescrWMethods&formId={form_id}&confver={eff_conf}\
+                 &rolesId={roles}{alt_q}"
             ),
             &h,
             &[],

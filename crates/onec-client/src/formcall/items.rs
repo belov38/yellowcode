@@ -3448,15 +3448,30 @@ impl<R: RandomSource> Session<R> {
             .unwrap_or_else(|| "0".to_string());
         let sysver = self.version.clone();
         let h = self.headers("application/xml", false, false);
+        let eff_conf = if run.form.id.starts_with("urn:form:ext:") {
+            run.form.confver.as_deref().unwrap_or(&run.conf)
+        } else {
+            &run.conf
+        };
+        let alt_q = if run.form.id.starts_with("urn:form:ext:") {
+            run.form
+                .alt_id
+                .as_deref()
+                .map(|a| format!("&altFormId={}", crate::object::form_id_query(a)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let path = format!(
-            "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={}&rolesId={roles}",
+            "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={eff_conf}&rolesId={roles}{alt_q}",
             crate::object::form_id_query(&run.form.id),
-            run.conf
         );
         let resp = self.step("logForm/elements", "GET", &path, &h, &[], &[200])?;
         let body = Self::decoded(&resp)?;
         if run.events.is_none() {
             run.events = super::read_form_events(&body).ok();
+            run.event_chains = super::read_form_event_chains(&body).ok();
+            run.all_event_chains = super::handlers::read_event_chains(&body).ok();
             run.read_handlers(&body, &mut |id| self.client_module_text(id));
         }
         run.items_from(&body)?;

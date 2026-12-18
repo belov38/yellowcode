@@ -2,7 +2,110 @@ use crate::schema::{QTableId, QuerySchema, StorageBinding};
 use crate::{DateQ, ExecError, NumQ, QShared, QType, StrQ};
 use ibschema::logical::{TypeCode, VAR};
 use ibschema::storage::{FieldId, FieldInfo, IndexId, StorageMap, TableId};
-use memory_budget::{BudgetError, BudgetedVec, Category, Charged, RequestMemory, Shared};
+use memory_budget::{
+    BudgetError, BudgetedVec, Category, Charged, RequestMemory, Reservation, Shared,
+};
+use std::sync::Arc;
+
+pub enum BalanceBuf<T> {
+    Ordinary(Vec<T>),
+    Managed(Charged<Vec<T>>),
+}
+
+impl<T> BalanceBuf<T> {
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Ordinary(v) => v.as_slice(),
+            Self::Managed(v) => v.as_slice(),
+        }
+    }
+
+    pub fn reservation(&self) -> Option<&Reservation> {
+        match self {
+            Self::Ordinary(_) => None,
+            Self::Managed(v) => Some(v.reservation()),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for BalanceBuf<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq for BalanceBuf<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Eq> Eq for BalanceBuf<T> {}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for BalanceBuf<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+enum BufBuilder<T> {
+    Ordinary(Vec<T>),
+    Managed(BudgetedVec<T>),
+}
+
+impl<T> BufBuilder<T> {
+    fn new(memory: Option<&RequestMemory>) -> Result<Self, ExecError> {
+        match memory {
+            Some(memory) => BudgetedVec::new(&memory.budget, Category::Execution)
+                .map(Self::Managed)
+                .map_err(memory_error),
+            None => Ok(Self::Ordinary(Vec::new())),
+        }
+    }
+
+    fn with_capacity(memory: Option<&RequestMemory>, capacity: usize) -> Result<Self, ExecError> {
+        match memory {
+            Some(memory) => {
+                BudgetedVec::try_with_capacity(&memory.budget, Category::Execution, capacity)
+                    .map(Self::Managed)
+                    .map_err(memory_error)
+            }
+            None => Ok(Self::Ordinary(Vec::with_capacity(capacity))),
+        }
+    }
+
+    fn try_push(&mut self, value: T) -> Result<(), ExecError> {
+        match self {
+            Self::Ordinary(v) => {
+                v.push(value);
+                Ok(())
+            }
+            Self::Managed(v) => v.try_push(value).map_err(memory_error),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Ordinary(v) => v.as_mut_slice(),
+            Self::Managed(v) => v.as_mut_slice(),
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Ordinary(v) => v.truncate(len),
+            Self::Managed(v) => v.truncate(len),
+        }
+    }
+
+    fn finish(self) -> BalanceBuf<T> {
+        match self {
+            Self::Ordinary(v) => BalanceBuf::Ordinary(v),
+            Self::Managed(v) => BalanceBuf::Managed(v.into_charged_vec()),
+        }
+    }
+}
 
 pub struct BalanceValueCheckL {
     pub nullable: bool,
@@ -12,7 +115,7 @@ pub struct BalanceValueCheckL {
     pub string: Option<StrQ>,
     pub date: Option<DateQ>,
     pub uuid: bool,
-    pub reference_tags: Charged<Vec<u32>>,
+    pub reference_tags: BalanceBuf<u32>,
 }
 impl PartialEq for BalanceValueCheckL {
     fn eq(&self, other: &Self) -> bool {
@@ -61,13 +164,13 @@ pub struct BalanceExt1L {
     pub turnover_only: FieldId,
     pub dim_kind: Option<FieldId>,
     pub kind_ref_table: u32,
-    pub requested_kinds: Option<Charged<Vec<[u8; 16]>>>,
-    pub physical_values: Charged<Vec<[FieldId; 2]>>,
+    pub requested_kinds: Option<BalanceBuf<[u8; 16]>>,
+    pub physical_values: BalanceBuf<[FieldId; 2]>,
     pub ed: Option<BalanceExtEdL>,
-    pub ext_flag_fields: Charged<Vec<FieldId>>,
-    pub slots: Charged<Vec<BalanceExtSlotL>>,
+    pub ext_flag_fields: BalanceBuf<FieldId>,
+    pub slots: BalanceBuf<BalanceExtSlotL>,
     pub value_check: BalanceValueCheckL,
-    pub shared_checks: Charged<Vec<BalanceFieldCheckL>>,
+    pub shared_checks: BalanceBuf<BalanceFieldCheckL>,
 }
 impl PartialEq for BalanceExt1L {
     fn eq(&self, other: &Self) -> bool {
@@ -267,20 +370,17 @@ pub(super) fn value_check(
     physical: &FieldInfo,
     storage: &StorageBinding,
     map: &StorageMap,
-    memory: &RequestMemory,
+    memory: Option<&RequestMemory>,
 ) -> Result<BalanceValueCheckL, ExecError> {
     validate_shape(semantic, physical, storage, map)?;
     let uuid = semantic.others.contains(&crate::Other::Uuid);
-    let mut tags =
-        BudgetedVec::try_with_capacity(&memory.budget, Category::Execution, semantic.refs.len())
-            .map_err(memory_error)?;
+    let mut tags = BufBuilder::with_capacity(memory, semantic.refs.len())?;
     for atom in &semantic.refs {
         tags.try_push(
             storage
                 .ref_number(*atom)
                 .ok_or_else(|| fatal("accounting payload: unbound semantic reference"))?,
-        )
-        .map_err(memory_error)?;
+        )?;
     }
     tags.as_mut_slice().sort_unstable();
     let slice = tags.as_mut_slice();
@@ -292,8 +392,13 @@ pub(super) fn value_check(
         }
     }
     tags.truncate(unique);
-    let tags = tags.into_charged_vec();
-    assert!(tags.reservation().budget().same_scope(&memory.budget));
+    let tags = tags.finish();
+    if let Some(memory) = memory {
+        assert!(
+            tags.reservation()
+                .is_some_and(|res| res.budget().same_scope(&memory.budget))
+        );
+    }
     let carrier = physical
         .types
         .first()
@@ -352,13 +457,13 @@ pub(super) fn build<'a>(
     shared: impl Iterator<Item = Result<(FieldId, &'a QType), ExecError>>,
     storage: &StorageBinding,
     map: &StorageMap,
-    memory: &RequestMemory,
+    memory: Option<&RequestMemory>,
 ) -> Result<QShared<BalanceExt1L>, ExecError> {
     let (section, owner, ordinal, turnover_only) = identity;
     let main_info = map
         .try_table(main)
         .ok_or_else(|| fatal("accounting payload: missing main"))?;
-    let mut slots = BudgetedVec::new(&memory.budget, Category::Execution).map_err(memory_error)?;
+    let mut slots = BufBuilder::new(memory)?;
     let mut first_check: Option<BalanceValueCheckL> = None;
     for spec in slot_specs {
         let (slot_ordinal, values, semantic) = spec?;
@@ -395,40 +500,21 @@ pub(super) fn build<'a>(
                 drop(dr);
             }
         }
-        slots
-            .try_push(BalanceExtSlotL {
-                ordinal: slot_ordinal,
-                values,
-            })
-            .map_err(memory_error)?;
+        slots.try_push(BalanceExtSlotL {
+            ordinal: slot_ordinal,
+            values,
+        })?;
     }
     let dr = first_check.ok_or_else(|| fatal("accounting payload: missing subconto slots"))?;
-    let slots = slots.into_charged_vec();
+    let slots = slots.finish();
     let (dim_kind, kind_ref_table, requested_kinds, physical_values) = match ext_remap {
-        None => (
-            None,
-            0,
-            None,
-            BudgetedVec::new(&memory.budget, Category::Execution)
-                .map_err(memory_error)?
-                .into_charged_vec(),
-        ),
+        None => (None, 0, None, BufBuilder::new(memory)?.finish()),
         Some(remap) => {
-            let mut req = BudgetedVec::try_with_capacity(
-                &memory.budget,
-                Category::Execution,
-                remap.requested_kinds.len(),
-            )
-            .map_err(memory_error)?;
+            let mut req = BufBuilder::with_capacity(memory, remap.requested_kinds.len())?;
             for &id in remap.requested_kinds {
-                req.try_push(id).map_err(memory_error)?;
+                req.try_push(id)?;
             }
-            let mut phys = BudgetedVec::try_with_capacity(
-                &memory.budget,
-                Category::Execution,
-                remap.physical_slots.len(),
-            )
-            .map_err(memory_error)?;
+            let mut phys = BufBuilder::with_capacity(memory, remap.physical_slots.len())?;
             for (values, semantic) in remap.physical_slots {
                 let p_dr = value_check(
                     semantic,
@@ -454,17 +540,17 @@ pub(super) fn build<'a>(
                     ));
                 }
                 drop((p_dr, p_cr));
-                phys.try_push(values).map_err(memory_error)?;
+                phys.try_push(values)?;
             }
             (
                 Some(remap.dim_kind),
                 remap.kind_ref_table,
-                Some(req.into_charged_vec()),
-                phys.into_charged_vec(),
+                Some(req.finish()),
+                phys.finish(),
             )
         }
     };
-    let mut checks = BudgetedVec::new(&memory.budget, Category::Execution).map_err(memory_error)?;
+    let mut checks = BufBuilder::new(memory)?;
     for shared in shared {
         let (field, semantic) = shared?;
         let value = value_check(
@@ -476,49 +562,54 @@ pub(super) fn build<'a>(
             map,
             memory,
         )?;
-        checks
-            .try_push(BalanceFieldCheckL { field, value })
-            .map_err(memory_error)?;
+        checks.try_push(BalanceFieldCheckL { field, value })?;
     }
-    let checks = checks.into_charged_vec();
-    let mut charged_flags =
-        BudgetedVec::try_with_capacity(&memory.budget, Category::Execution, ext_flag_fields.len())
-            .map_err(memory_error)?;
+    let checks = checks.finish();
+    let mut charged_flags = BufBuilder::with_capacity(memory, ext_flag_fields.len())?;
     for &field in ext_flag_fields {
-        charged_flags.try_push(field).map_err(memory_error)?;
+        charged_flags.try_push(field)?;
     }
-    let ext_flag_fields = charged_flags.into_charged_vec();
-    assert!(slots.reservation().budget().same_scope(&memory.budget));
-    assert!(
-        ext_flag_fields
-            .reservation()
-            .budget()
-            .same_scope(&memory.budget)
-    );
-    assert!(
-        physical_values
-            .reservation()
-            .budget()
-            .same_scope(&memory.budget)
-    );
-    if let Some(ref req) = requested_kinds {
-        assert!(req.reservation().budget().same_scope(&memory.budget));
+    let ext_flag_fields = charged_flags.finish();
+    if let Some(memory) = memory {
+        assert!(
+            slots
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        );
+        assert!(
+            ext_flag_fields
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        );
+        assert!(
+            physical_values
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        );
+        if let Some(ref req) = requested_kinds {
+            assert!(
+                req.reservation()
+                    .is_some_and(|r| r.budget().same_scope(&memory.budget))
+            );
+        }
+        assert!(
+            checks
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        );
+        assert!(
+            dr.reference_tags
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        );
+        assert!(checks.iter().all(|check| {
+            check
+                .value
+                .reference_tags
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        }));
     }
-    assert!(checks.reservation().budget().same_scope(&memory.budget));
-    assert!(
-        dr.reference_tags
-            .reservation()
-            .budget()
-            .same_scope(&memory.budget)
-    );
-    assert!(checks.iter().all(|check| {
-        check
-            .value
-            .reference_tags
-            .reservation()
-            .budget()
-            .same_scope(&memory.budget)
-    }));
     let payload = BalanceExt1L {
         section,
         owner,
@@ -534,14 +625,19 @@ pub(super) fn build<'a>(
         value_check: dr,
         shared_checks: checks,
     };
-    let node = memory
-        .budget
-        .try_reserve(Category::Execution, 0)
-        .map_err(ExecError::Memory)?;
-    assert!(node.budget().same_scope(&memory.budget));
-    Ok(QShared::from_managed(
-        Shared::try_new(payload, node).map_err(memory_error)?,
-    ))
+    match memory {
+        Some(memory) => {
+            let node = memory
+                .budget
+                .try_reserve(Category::Execution, 0)
+                .map_err(ExecError::Memory)?;
+            assert!(node.budget().same_scope(&memory.budget));
+            Ok(QShared::from_managed(
+                Shared::try_new(payload, node).map_err(memory_error)?,
+            ))
+        }
+        None => Ok(QShared::from(Arc::new(payload))),
+    }
 }
 
 #[allow(
@@ -561,7 +657,7 @@ pub(super) fn build_ed<'a>(
     shared: impl Iterator<Item = Result<(FieldId, &'a QType), ExecError>>,
     storage: &StorageBinding,
     map: &StorageMap,
-    memory: &RequestMemory,
+    memory: Option<&RequestMemory>,
 ) -> Result<QShared<BalanceExt1L>, ExecError> {
     let (section, owner, ordinal, turnover_only) = identity;
     let main_info = map
@@ -582,34 +678,26 @@ pub(super) fn build_ed<'a>(
         map,
         memory,
     )?;
-    let mut slots =
-        BudgetedVec::try_with_capacity(&memory.budget, Category::Execution, ordinals.len())
-            .map_err(memory_error)?;
+    let mut slots = BufBuilder::with_capacity(memory, ordinals.len())?;
     for &slot_ordinal in ordinals {
-        slots
-            .try_push(BalanceExtSlotL {
-                ordinal: slot_ordinal,
-                values: [FieldId(0), FieldId(0)],
-            })
-            .map_err(memory_error)?;
+        slots.try_push(BalanceExtSlotL {
+            ordinal: slot_ordinal,
+            values: [FieldId(0), FieldId(0)],
+        })?;
     }
-    let slots = slots.into_charged_vec();
+    let slots = slots.finish();
     let requested_kinds = match requested_kinds {
         None => None,
         Some(ids) => {
-            let mut req =
-                BudgetedVec::try_with_capacity(&memory.budget, Category::Execution, ids.len())
-                    .map_err(memory_error)?;
+            let mut req = BufBuilder::with_capacity(memory, ids.len())?;
             for &id in ids {
-                req.try_push(id).map_err(memory_error)?;
+                req.try_push(id)?;
             }
-            Some(req.into_charged_vec())
+            Some(req.finish())
         }
     };
-    let physical_values = BudgetedVec::new(&memory.budget, Category::Execution)
-        .map_err(memory_error)?
-        .into_charged_vec();
-    let mut checks = BudgetedVec::new(&memory.budget, Category::Execution).map_err(memory_error)?;
+    let physical_values = BufBuilder::new(memory)?.finish();
+    let mut checks = BufBuilder::new(memory)?;
     for shared in shared {
         let (field, semantic) = shared?;
         let value = value_check(
@@ -621,50 +709,55 @@ pub(super) fn build_ed<'a>(
             map,
             memory,
         )?;
-        checks
-            .try_push(BalanceFieldCheckL { field, value })
-            .map_err(memory_error)?;
+        checks.try_push(BalanceFieldCheckL { field, value })?;
     }
-    let checks = checks.into_charged_vec();
-    let mut charged_flags =
-        BudgetedVec::try_with_capacity(&memory.budget, Category::Execution, ext_flag_fields.len())
-            .map_err(memory_error)?;
+    let checks = checks.finish();
+    let mut charged_flags = BufBuilder::with_capacity(memory, ext_flag_fields.len())?;
     for &field in ext_flag_fields {
-        charged_flags.try_push(field).map_err(memory_error)?;
+        charged_flags.try_push(field)?;
     }
-    let ext_flag_fields = charged_flags.into_charged_vec();
-    assert!(slots.reservation().budget().same_scope(&memory.budget));
-    assert!(
-        ext_flag_fields
-            .reservation()
-            .budget()
-            .same_scope(&memory.budget)
-    );
-    assert!(
-        physical_values
-            .reservation()
-            .budget()
-            .same_scope(&memory.budget)
-    );
-    if let Some(ref req) = requested_kinds {
-        assert!(req.reservation().budget().same_scope(&memory.budget));
+    let ext_flag_fields = charged_flags.finish();
+    if let Some(memory) = memory {
+        assert!(
+            slots
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        );
+        assert!(
+            ext_flag_fields
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        );
+        assert!(
+            physical_values
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        );
+        if let Some(ref req) = requested_kinds {
+            assert!(
+                req.reservation()
+                    .is_some_and(|r| r.budget().same_scope(&memory.budget))
+            );
+        }
+        assert!(
+            checks
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        );
+        assert!(
+            val_check
+                .reference_tags
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        );
+        assert!(checks.iter().all(|check| {
+            check
+                .value
+                .reference_tags
+                .reservation()
+                .is_some_and(|r| r.budget().same_scope(&memory.budget))
+        }));
     }
-    assert!(checks.reservation().budget().same_scope(&memory.budget));
-    assert!(
-        val_check
-            .reference_tags
-            .reservation()
-            .budget()
-            .same_scope(&memory.budget)
-    );
-    assert!(checks.iter().all(|check| {
-        check
-            .value
-            .reference_tags
-            .reservation()
-            .budget()
-            .same_scope(&memory.budget)
-    }));
     let payload = BalanceExt1L {
         section,
         owner,
@@ -680,12 +773,17 @@ pub(super) fn build_ed<'a>(
         value_check: val_check,
         shared_checks: checks,
     };
-    let node = memory
-        .budget
-        .try_reserve(Category::Execution, 0)
-        .map_err(ExecError::Memory)?;
-    assert!(node.budget().same_scope(&memory.budget));
-    Ok(QShared::from_managed(
-        Shared::try_new(payload, node).map_err(memory_error)?,
-    ))
+    match memory {
+        Some(memory) => {
+            let node = memory
+                .budget
+                .try_reserve(Category::Execution, 0)
+                .map_err(ExecError::Memory)?;
+            assert!(node.budget().same_scope(&memory.budget));
+            Ok(QShared::from_managed(
+                Shared::try_new(payload, node).map_err(memory_error)?,
+            ))
+        }
+        None => Ok(QShared::from(Arc::new(payload))),
+    }
 }

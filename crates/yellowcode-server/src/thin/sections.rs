@@ -14,13 +14,76 @@ enum Group {
     Tools,
 }
 
+const IMPORTANT_GROUP: &str = "1af6d528-0b86-4fba-ab95-bd7475db03ba";
 const NAVIGATOR_GROUP: &str = "77ea1b8f-dd79-4717-9dba-5628e7f348cf";
+const SEE_ALSO_GROUP: &str = "bc80566a-86a5-4e87-acd4-872239385a2e";
 const NAVIGATOR_GROUP_PICTURE: &str = "v8res://mngcore/GroupLists.zip";
+
+fn is_v85(c: &Configuration) -> bool {
+    c.props
+        .iter()
+        .find(|p| p.name == "InterfaceCompatibilityMode")
+        .and_then(|p| text(Some(&p.value)))
+        .is_some_and(|m| matches!(m, "Version8_5" | "Version8_5EnableTaxi"))
+}
+
+fn is_en(lang: &str) -> bool {
+    lang.eq_ignore_ascii_case("en")
+        || lang
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case("en_") || p.eq_ignore_ascii_case("en-"))
+}
+
+fn see_also_v85_text(lang: &str) -> &'static str {
+    if is_en(lang) { "Other" } else { "Прочее" }
+}
+
+fn root_section_text(lang: &str) -> &'static str {
+    if is_en(lang) {
+        "Quick menu"
+    } else {
+        texts::text(texts::ROOT_SECTION)
+    }
+}
+
+fn strip_action_suffix<'a>(text: &'a str, group_title: &str) -> &'a str {
+    if group_title.is_empty() {
+        return text;
+    }
+    let suffix = format!(": {group_title}");
+    let suffix_lower: Vec<char> = suffix.chars().flat_map(char::to_lowercase).collect();
+    let indices: Vec<(usize, char)> = text.char_indices().collect();
+    if indices.len() <= suffix_lower.len() {
+        return text;
+    }
+    let Some(&(cut, _)) = indices.get(indices.len() - suffix_lower.len()) else {
+        return text;
+    };
+    let Some(tail) = text.get(cut..) else {
+        return text;
+    };
+    let tail_lower: Vec<char> = tail.chars().flat_map(char::to_lowercase).collect();
+    if tail_lower == suffix_lower {
+        text.get(..cut).unwrap_or(text)
+    } else {
+        text
+    }
+}
+
+fn strip_menu_text(menu: &str, raw_text: &str, group_title: &str) -> String {
+    let stripped = strip_action_suffix(raw_text, group_title);
+    if stripped.len() == raw_text.len() {
+        return menu.to_owned();
+    }
+    let from = format!("<text>{}</text>", esc(raw_text));
+    let to = format!("<text>{}</text>", esc(stripped));
+    menu.replacen(&from, &to, 1)
+}
 
 const GROUPS: [(Group, &str, &str, texts::Text, &str, &str, u32); 6] = [
     (
         Group::Important,
-        "1af6d528-0b86-4fba-ab95-bd7475db03ba",
+        IMPORTANT_GROUP,
         "NavigationPanelImportant",
         texts::IMPORTANT_GROUP,
         "v8res://mngcore/GroupImpNav.zip",
@@ -38,7 +101,7 @@ const GROUPS: [(Group, &str, &str, texts::Text, &str, &str, u32); 6] = [
     ),
     (
         Group::SeeAlso,
-        "bc80566a-86a5-4e87-acd4-872239385a2e",
+        SEE_ALSO_GROUP,
         "NavigationPanelSeeAlso",
         texts::SEE_ALSO_GROUP,
         "v8res://mngcore/GroupSeeAlsoNav.zip",
@@ -146,6 +209,8 @@ pub struct Section {
     picture_tx: Option<i32>,
     picture_ty: Option<i32>,
     pub picture_std: bool,
+    is_v85: bool,
+    lang: String,
     root: Result<Node, Refusal>,
 }
 
@@ -237,7 +302,11 @@ impl Section {
         cats: u8,
     ) -> Result<Option<String>, String> {
         let root = self.root.as_ref().map_err(|r| r.0.clone())?;
-        let body = node_body_cats(root, hidden, true, cats)?;
+        let body = if self.is_v85 {
+            node_body_cats_v85(root, hidden, cats)?
+        } else {
+            node_body_cats(root, hidden, true, cats)?
+        };
         let Some(body) = body else {
             return Ok(None);
         };
@@ -254,6 +323,52 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     }
 
     pub fn func_menu_xml(&self, hidden: &HashSet<String>) -> Result<Option<String>, String> {
+        if self.is_v85 {
+            if self.navigator_xml(hidden)?.is_none() {
+                return Ok(Some(empty_func_menu()));
+            }
+            let root = self.root.as_ref().map_err(|r| r.0.clone())?;
+            let shown = |c: &&Command, g: Group| c.group == g && c.visible && !c.hidden_by(hidden);
+            let mut nav = Vec::new();
+            for group in [Group::Important, Group::Navigator] {
+                nav.extend(
+                    root.commands
+                        .iter()
+                        .filter(|c| shown(c, group))
+                        .map(|c| menu_item(&c.menu, false)),
+                );
+            }
+            let see_also: Vec<String> = root
+                .commands
+                .iter()
+                .filter(|c| shown(c, Group::SeeAlso))
+                .map(|c| menu_item(&c.menu, false))
+                .collect();
+            let mut sections = Vec::new();
+            collect_flat_menu_sections(&root.children, hidden, &mut sections);
+            let mut actions = Vec::new();
+            for group in [Group::Create, Group::Reports, Group::Tools] {
+                let (_, text, picture, _, _) = group.spec();
+                let title = texts::line(text, 0);
+                let cmds: Vec<String> = root
+                    .commands
+                    .iter()
+                    .filter(|c| shown(c, group))
+                    .map(|c| menu_item(&strip_menu_text(&c.menu, &c.text, title), false))
+                    .collect();
+                if cmds.is_empty() {
+                    continue;
+                }
+                actions.push(V85MenuGroup {
+                    text: title.to_owned(),
+                    picture: Some(picture),
+                    commands: cmds,
+                });
+            }
+            return Ok(Some(func_menu_v85(
+                nav, see_also, sections, actions, &self.lang,
+            )));
+        }
         if self.navigator_xml(hidden)?.is_none() {
             return Ok(None);
         }
@@ -380,16 +495,29 @@ impl Section {
             }
         };
         navigation(root, &mut out);
-        for child in &root.children {
-            if !child.children.is_empty() {
-                return Err(format!(
-                    "{} with nested sections in the global search",
-                    child.path
-                ));
+        fn walk_children(
+            children: &[Node],
+            is_v85: bool,
+            navigation: &impl Fn(&Node, &mut Vec<SearchEntry>),
+            actions: &impl Fn(&Node, &mut Vec<SearchEntry>),
+            out: &mut Vec<SearchEntry>,
+        ) -> Result<(), String> {
+            for child in children {
+                if !is_v85 && !child.children.is_empty() {
+                    return Err(format!(
+                        "{} with nested sections in the global search",
+                        child.path
+                    ));
+                }
+                navigation(child, out);
+                actions(child, out);
+                if is_v85 {
+                    walk_children(&child.children, true, navigation, actions, out)?;
+                }
             }
-            navigation(child, &mut out);
-            actions(child, &mut out);
+            Ok(())
         }
+        walk_children(&root.children, self.is_v85, &navigation, &actions, &mut out)?;
         out.extend(
             root.search
                 .iter()
@@ -563,6 +691,101 @@ fn menu_item(inside: &str, important: bool) -> String {
     format!("<command>{inside}{mark}</command>")
 }
 
+struct V85MenuGroup {
+    text: String,
+    picture: Option<&'static str>,
+    commands: Vec<String>,
+}
+
+fn empty_func_menu() -> String {
+    "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"
+        .to_owned()
+}
+
+fn collect_flat_menu_sections(
+    children: &[Node],
+    hidden: &HashSet<String>,
+    out: &mut Vec<V85MenuGroup>,
+) {
+    for child in children {
+        let mut cmds = Vec::new();
+        for group in [Group::Important, Group::Navigator] {
+            cmds.extend(
+                child
+                    .commands
+                    .iter()
+                    .filter(|c| c.group == group && c.visible && !c.hidden_by(hidden))
+                    .map(|c| menu_item(&c.menu, false)),
+            );
+        }
+        if !cmds.is_empty() {
+            out.push(V85MenuGroup {
+                text: child.shown.clone(),
+                picture: None,
+                commands: cmds,
+            });
+        }
+        collect_flat_menu_sections(&child.children, hidden, out);
+    }
+}
+
+fn func_menu_v85(
+    nav: Vec<String>,
+    see_also: Vec<String>,
+    custom_and_sections: Vec<V85MenuGroup>,
+    actions: Vec<V85MenuGroup>,
+    lang: &str,
+) -> String {
+    let mut body = String::new();
+    if !nav.is_empty() {
+        body.push_str(&format!(
+            "<group xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{}</group>",
+            nav.concat()
+        ));
+    }
+    if !see_also.is_empty() {
+        body.push_str(&format!(
+            "<group xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"><type>SeeAlso</type><text>{}</text>{}</group>",
+            esc(see_also_v85_text(lang)),
+            see_also.concat()
+        ));
+    }
+    for g in custom_and_sections {
+        if g.commands.is_empty() {
+            continue;
+        }
+        body.push_str(&format!(
+            "<group xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"><type>Group</type><text>{}</text>{}</group>",
+            esc(&g.text),
+            g.commands.concat()
+        ));
+    }
+    for g in actions {
+        if g.commands.is_empty() {
+            continue;
+        }
+        let pic = g
+            .picture
+            .map(|u| format!("<picture tx=\"0\" ty=\"0\" url=\"{u}\"/>"))
+            .unwrap_or_default();
+        body.push_str(&format!(
+            "<group xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"><type>Actions</type><text>{}</text>{pic}{}</group>",
+            esc(&g.text),
+            g.commands.concat()
+        ));
+    }
+    if body.is_empty() {
+        return empty_func_menu();
+    }
+    format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{body}</response>"
+    )
+}
+
 fn func_menu(
     nav: Vec<String>,
     blocks: Vec<MenuGroup>,
@@ -687,6 +910,116 @@ fn group_xml(node: &Node, hidden: &HashSet<String>, group: Group) -> Result<Stri
         esc(texts::line(text, 0)),
         esc(texts::line(text, 1))
     ))
+}
+
+fn merged_ordinary_group_xml(
+    node: &Node,
+    hidden: &HashSet<String>,
+    override_text: Option<&str>,
+) -> Result<String, String> {
+    let (id, text, picture, cat, order) = Group::Navigator.spec();
+    let mut commands = String::new();
+    for group in [Group::Important, Group::Navigator] {
+        for c in node
+            .commands
+            .iter()
+            .filter(|c| c.group == group && c.visible && !c.hidden_by(hidden))
+        {
+            if let Some(u) = &c.unseen {
+                return Err(u.clone());
+            }
+            commands.push_str(&c.xml);
+        }
+    }
+    if commands.is_empty() {
+        return Ok(String::new());
+    }
+    let group_text = override_text.unwrap_or_else(|| texts::line(text, 0));
+    Ok(format!(
+        "<cmi:group id=\"{id}\" cat=\"{cat}\" order=\"{order}\"><cmi:text>{}</cmi:text><cmi:tooltip>{}</cmi:tooltip>\
+<cmi:pic tx=\"0\" ty=\"0\" url=\"{picture}\"/>{commands}</cmi:group>",
+        esc(group_text),
+        esc(texts::line(text, 1))
+    ))
+}
+
+fn collect_flat_sections_xml(
+    children: &[Node],
+    hidden: &HashSet<String>,
+    out: &mut String,
+) -> Result<(), String> {
+    for child in children {
+        let mut cmds = String::new();
+        for group in [Group::Important, Group::Navigator] {
+            for c in child
+                .commands
+                .iter()
+                .filter(|c| c.group == group && c.visible && !c.hidden_by(hidden))
+            {
+                if let Some(u) = &c.unseen {
+                    return Err(u.clone());
+                }
+                cmds.push_str(&c.xml);
+            }
+        }
+        if !cmds.is_empty() {
+            let shown = esc(&child.shown);
+            out.push_str(&format!(
+                "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"><cmi:text>{shown}</cmi:text>\
+<cmi:tooltip>{shown}</cmi:tooltip>{cmds}</cmi:section>",
+                child.id,
+                esc(&child.path)
+            ));
+        }
+        collect_flat_sections_xml(&child.children, hidden, out)?;
+    }
+    Ok(())
+}
+
+fn node_body_nav_v85(
+    node: &Node,
+    hidden: &HashSet<String>,
+    override_text: Option<&str>,
+) -> Result<Option<String>, String> {
+    let mut out = String::new();
+    out.push_str(&merged_ordinary_group_xml(node, hidden, override_text)?);
+    for child in &node.children {
+        if let Some(body) = node_body_nav_v85(child, hidden, Some(&child.shown))? {
+            let shown = esc(&child.shown);
+            out.push_str(&format!(
+                "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"><cmi:text>{shown}</cmi:text>\
+<cmi:tooltip>{shown}</cmi:tooltip>{body}</cmi:section>",
+                child.id,
+                esc(&child.path)
+            ));
+        }
+    }
+    if override_text.is_none() {
+        out.push_str(&group_xml(node, hidden, Group::SeeAlso)?);
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
+fn node_body_cats_v85(
+    node: &Node,
+    hidden: &HashSet<String>,
+    cats: u8,
+) -> Result<Option<String>, String> {
+    if cats == 1 {
+        return node_body_nav_v85(node, hidden, None);
+    }
+    let mut out = String::new();
+    if cats & 1 != 0 {
+        out.push_str(&merged_ordinary_group_xml(node, hidden, None)?);
+        collect_flat_sections_xml(&node.children, hidden, &mut out)?;
+        out.push_str(&group_xml(node, hidden, Group::SeeAlso)?);
+    }
+    if cats & 4 != 0 {
+        for group in [Group::Create, Group::Reports, Group::Tools] {
+            out.push_str(&group_xml(node, hidden, group)?);
+        }
+    }
+    Ok((!out.is_empty()).then_some(out))
 }
 
 fn node_body_cats(
@@ -1173,7 +1506,6 @@ fn commands_of(
     }
     if o.kind == MdKind::CommonCommand {
         let group = text(o.prop("Group"));
-        let group_name = group;
         let group = group
             .and_then(Group::of)
             .ok_or_else(|| Refusal(format!("the group {} of {full}", group.unwrap_or("(none)"))))?;
@@ -1185,9 +1517,7 @@ fn commands_of(
                 Ok(p) => (p, None),
                 Err(r) => (None, Some(r.0)),
             };
-        let unseen = (group == Group::Create)
-            .then(|| format!("the group {} of {full}", group_name.unwrap_or_default()))
-            .or(pic_err);
+        let unseen = pic_err;
         out.push(part(
             o,
             Part {
@@ -1272,6 +1602,7 @@ struct Index<'c> {
     by_id: HashMap<String, &'c MdObject>,
     by_name: HashMap<String, &'c MdObject>,
     content_missed: bool,
+    is_v85: bool,
 }
 
 fn is_form_group(ix: &Index<'_>, g: &str) -> bool {
@@ -1301,6 +1632,7 @@ impl<'c> Index<'c> {
             by_id,
             by_name,
             content_missed,
+            is_v85: is_v85(c),
         }
     }
 }
@@ -1539,9 +1871,10 @@ fn node(
     if !commands.iter().any(|c| c.visible) && children.is_empty() {
         return Ok(None);
     }
-    if !commands
-        .iter()
-        .any(|c| c.visible && matches!(c.group, Group::Important | Group::Navigator))
+    if !ix.is_v85
+        && !commands
+            .iter()
+            .any(|c| c.visible && matches!(c.group, Group::Important | Group::Navigator))
         && !children.is_empty()
     {
         return Err(Refusal(format!(
@@ -1661,6 +1994,7 @@ pub(crate) fn sections(
         ordered.append(&mut top);
         top = ordered;
     }
+    let v85 = is_v85(c);
     let ix = Index::new(c);
     for s in top {
         let id = s.id.to_string();
@@ -1703,6 +2037,8 @@ pub(crate) fn sections(
             picture_tx: pic.as_ref().and_then(|p| p.tx),
             picture_ty: pic.as_ref().and_then(|p| p.ty),
             picture_std: pic.as_ref().is_some_and(|p| p.std),
+            is_v85: v85,
+            lang: lang.to_owned(),
             root: root.map_err(|r| Refusal(format!("the section {}: {}", s.name, r.0))),
         });
     }
@@ -2207,6 +2543,8 @@ impl PanelGroup {
 #[derive(Clone, Debug, Default)]
 pub struct MainSection {
     groups: Vec<PanelGroup>,
+    is_v85: bool,
+    lang: String,
 }
 
 impl MainSection {
@@ -2271,6 +2609,73 @@ impl MainSection {
     }
 
     pub fn func_menu_xml(&self) -> Result<String, String> {
+        if self.is_v85 {
+            let mut nav = Vec::new();
+            let mut see_also = Vec::new();
+            let mut custom_nav = Vec::new();
+            let mut actions = Vec::new();
+            for g in &self.groups {
+                if g.cat == "navigator" {
+                    let cmds: Vec<String> = g
+                        .commands
+                        .iter()
+                        .map(|c| {
+                            menu_item(
+                                &menu_command(
+                                    &c.id,
+                                    &c.name_rus,
+                                    &c.text,
+                                    c.tooltip.as_deref(),
+                                    None,
+                                ),
+                                false,
+                            )
+                        })
+                        .collect();
+                    if g.id.eq_ignore_ascii_case(IMPORTANT_GROUP)
+                        || g.id.eq_ignore_ascii_case(NAVIGATOR_GROUP)
+                    {
+                        nav.extend(cmds);
+                    } else if g.id.eq_ignore_ascii_case(SEE_ALSO_GROUP) {
+                        see_also.extend(cmds);
+                    } else if !cmds.is_empty() {
+                        custom_nav.push(V85MenuGroup {
+                            text: g.text.clone(),
+                            picture: None,
+                            commands: cmds,
+                        });
+                    }
+                } else {
+                    let cmds: Vec<String> = g
+                        .commands
+                        .iter()
+                        .map(|c| {
+                            let label = strip_action_suffix(&c.text, &g.text);
+                            menu_item(
+                                &menu_command(
+                                    &c.id,
+                                    &c.name_rus,
+                                    label,
+                                    c.tooltip.as_deref(),
+                                    None,
+                                ),
+                                false,
+                            )
+                        })
+                        .collect();
+                    if !cmds.is_empty() {
+                        actions.push(V85MenuGroup {
+                            text: g.text.clone(),
+                            picture: g.picture,
+                            commands: cmds,
+                        });
+                    }
+                }
+            }
+            return Ok(func_menu_v85(
+                nav, see_also, custom_nav, actions, &self.lang,
+            ));
+        }
         let mut nav = Vec::new();
         let mut actions = Vec::new();
         for g in &self.groups {
@@ -2501,19 +2906,13 @@ fn own_command(
     }
 }
 
-fn panel_group(ix: &Index<'_>, id: &str, lang: &str) -> Result<PanelGroup, Refusal> {
-    if id == NAVIGATOR_GROUP {
-        return Ok(PanelGroup {
-            id: NAVIGATOR_GROUP.to_owned(),
-            cat: "navigator",
-            order: 1,
-            text: texts::text(texts::NAVIGATOR_GROUP).to_owned(),
-            tooltip: Some(texts::text(texts::NAVIGATOR_GROUP).to_owned()),
-            picture: Some(NAVIGATOR_GROUP_PICTURE),
-            commands: Vec::new(),
-        });
-    }
-    if let Some(group) = Group::of(id).filter(|g| g.is_panel()) {
+fn panel_group(
+    c: &Configuration,
+    ix: &Index<'_>,
+    id: &str,
+    lang: &str,
+) -> Result<PanelGroup, Refusal> {
+    if let Some(group) = Group::of(id) {
         let (gid, text, picture, cat, order) = group.spec();
         return Ok(PanelGroup {
             id: gid.to_owned(),
@@ -2529,12 +2928,16 @@ fn panel_group(ix: &Index<'_>, id: &str, lang: &str) -> Result<PanelGroup, Refus
         return Err(Refusal(format!("the group {id} of the main section")));
     };
     let full = format!("CommandGroup.{}", g.name);
-    if text(g.prop("Category")) != Some("ActionsPanel") {
-        return Err(Refusal(format!(
-            "the category {} of {full}",
-            text(g.prop("Category")).unwrap_or("(none)")
-        )));
-    }
+    let cat = match text(g.prop("Category")) {
+        Some("ActionsPanel") => "panel",
+        Some("NavigationPanel") => "navigator",
+        other => {
+            return Err(Refusal(format!(
+                "the category {} of {full}",
+                other.unwrap_or("(none)")
+            )));
+        }
+    };
     own_command(
         &full,
         &[
@@ -2544,10 +2947,14 @@ fn panel_group(ix: &Index<'_>, id: &str, lang: &str) -> Result<PanelGroup, Refus
         text(g.prop("Representation")),
         lang,
     )?;
+    let idx = c
+        .of_kind(MdKind::CommandGroup)
+        .position(|cg| cg.id == g.id)
+        .unwrap_or(0) as u32;
     Ok(PanelGroup {
         id: g.id.to_string(),
-        cat: "panel",
-        order: 1000,
+        cat,
+        order: 1000 + idx,
         text: local(&g.synonym, lang).unwrap_or_else(|| g.name.clone()),
         tooltip: None,
         picture: None,
@@ -2577,8 +2984,13 @@ pub(crate) fn main_section(
     ci: Option<&md_model::parts::CommandInterface>,
     access: &Access<'_>,
 ) -> Result<MainSection, Refusal> {
+    let v85 = is_v85(c);
     let Some(ci) = ci else {
-        return Ok(MainSection::default());
+        return Ok(MainSection {
+            groups: Vec::new(),
+            is_v85: v85,
+            lang: lang.to_owned(),
+        });
     };
     let what = "the command interface of the main section (Ext/MainSectionCommandInterface.xml)";
     let s = settings(ci).ok_or_else(|| Refusal(format!("{what} in another form")))?;
@@ -2615,7 +3027,7 @@ pub(crate) fn main_section(
         let at = match groups.iter().position(|g| &g.id == group) {
             Some(at) => at,
             None => {
-                let g = panel_group(&ix, group, lang)?;
+                let g = panel_group(c, &ix, group, lang)?;
                 if groups.iter().any(|x| x.cat == g.cat && x.order == g.order) {
                     return Err(Refusal(format!(
                         "two groups of the category {} and the order {} in {what}",
@@ -2706,8 +3118,47 @@ pub(crate) fn main_section(
             )));
         }
     }
+    if v85 {
+        if let Some(imp_idx) = groups
+            .iter()
+            .position(|g| g.id.eq_ignore_ascii_case(IMPORTANT_GROUP))
+        {
+            let imp = groups.remove(imp_idx);
+            if !imp.commands.is_empty() {
+                if let Some(ord) = groups
+                    .iter_mut()
+                    .find(|g| g.id.eq_ignore_ascii_case(NAVIGATOR_GROUP))
+                {
+                    let mut merged = imp.commands;
+                    merged.append(&mut ord.commands);
+                    ord.commands = merged;
+                } else {
+                    let (_, text, picture, cat, order) = Group::Navigator.spec();
+                    groups.push(PanelGroup {
+                        id: NAVIGATOR_GROUP.to_owned(),
+                        cat,
+                        order,
+                        text: texts::line(text, 0).to_owned(),
+                        tooltip: Some(texts::line(text, 1).to_owned()),
+                        picture: Some(picture),
+                        commands: imp.commands,
+                    });
+                }
+            }
+        }
+        if let Some(ord) = groups
+            .iter_mut()
+            .find(|g| g.id.eq_ignore_ascii_case(NAVIGATOR_GROUP))
+        {
+            ord.text = root_section_text(lang).to_owned();
+        }
+    }
     groups.sort_by_key(|g| (g.cat != "navigator", g.order));
-    Ok(MainSection { groups })
+    Ok(MainSection {
+        groups,
+        is_v85: v85,
+        lang: lang.to_owned(),
+    })
 }
 
 pub(crate) fn shortcuts_xml(c: &Configuration, lang: &str) -> Result<String, Refusal> {

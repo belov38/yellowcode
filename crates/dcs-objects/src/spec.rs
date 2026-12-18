@@ -127,7 +127,24 @@ pub(crate) const CONSTRUCTIBLE: &[&str] = &[
     "DataCompositionSchema",
 ];
 
-const PARAM_METHODS: &[&str] = &["SetParameterValue", "FindParameterValue"];
+const PARAM_METHODS: &[&str] = &[
+    "SetParameterValue",
+    "FindParameterValue",
+    "GetIDByObject",
+    "GetObjectByID",
+];
+
+const SETTINGS_METHODS: &[&str] = &[
+    "GetIDByObject",
+    "GetObjectByID",
+    "HasItemSelection",
+    "HasItemFilter",
+    "HasItemOrder",
+    "HasItemConditionalAppearance",
+    "HasItemOutputParameters",
+];
+
+const ID_METHODS: &[&str] = &["GetIDByObject", "GetObjectByID"];
 
 const FILTER_ELEMS: &[&str] = &[
     "DataCompositionFilterItem",
@@ -261,6 +278,266 @@ pub(crate) const EDIT_PARAMS: &[&str] = &[
 ];
 pub(crate) const EDIT_PRESETS: &[Preset] = &[PS, PU, PU, PU, PS, PS, PF, PU];
 
+pub(crate) const OUTPUT_PARAM_NAMES: &[(&str, &str)] = &[
+    ("AppearanceTemplate", "МакетОформления"),
+    ("TotalsPlacement", "РасположениеИтогов"),
+    ("GroupFieldsPlacement", "РасположениеПолейГруппировки"),
+    ("GroupPlacement", "РасположениеГруппировки"),
+    ("AttributePlacement", "РасположениеРеквизитов"),
+    ("ResourcePlacement", "РасположениеРесурсов"),
+    (
+        "HorizontalOverallPlacement",
+        "ГоризонтальноеРасположениеОбщихИтогов",
+    ),
+    (
+        "VerticalOverallPlacement",
+        "ВертикальноеРасположениеОбщихИтогов",
+    ),
+    ("OverallsPlacement", "РасположениеОбщихИтогов"),
+    ("FieldsTitleType", "ТипЗаголовкаПолей"),
+    ("ChartType", "ТипДиаграммы"),
+    ("TitleOutput", "ВыводитьЗаголовок"),
+    ("Title", "Заголовок"),
+    ("DataParametersOutput", "ВыводитьПараметрыДанных"),
+    ("FilterOutput", "ВыводитьОтбор"),
+    ("ResourcesAutoPosition", "АвтоПозицияРесурсов"),
+    ("FixedLeft", "ФиксацияСлева"),
+    ("FixedTop", "ФиксацияСверху"),
+    ("RequiredDataRelevance", "ТребуемаяАктуальностьДанных"),
+    (
+        "RequiredDataRelevanceTime",
+        "ТребуемоеВремяАктуальностиДанных",
+    ),
+    ("DataRelevanceOutput", "ВыводитьАктуальностьДанных"),
+    ("DatabaseCopyOutput", "ВыводитьКопиюБазыДанных"),
+    ("DatabaseCopiesUse", "ИспользованиеКопийБазыДанных"),
+    ("UsedDatabaseCopies", "ИспользуемыеКопииБазыДанных"),
+    ("SavedPicturesDensity", "ПлотностьСохраняемыхКартинок"),
+    ("SortOutput", "ВыводитьСортировку"),
+    (
+        "ResultAutoCompositionOnOpen",
+        "АвтоКомпоновкаРезультатаПриОткрытии",
+    ),
+    (
+        "ResultAutoCompositionOnSettingsChange",
+        "АвтоКомпоновкаРезультатаПриИзмененииНастроек",
+    ),
+    ("RecordsCount", "КоличествоЗаписей"),
+    ("RecordsPercent", "ПроцентЗаписей"),
+    ("GroupUseVariant", "ВариантИспользованияГруппировки"),
+    (
+        "ChartType.AutoSeriesSeparation",
+        "ТипДиаграммы.АвтоРаздвижениеСерий",
+    ),
+    (
+        "ChartType.ShowDataTable",
+        "ТипДиаграммы.ОтображатьТаблицуДанных",
+    ),
+    ("ChartType.BaseValue", "ТипДиаграммы.БазовоеЗначение"),
+    (
+        "ChartType.HideBaseValue",
+        "ТипДиаграммы.ПропускатьБазовоеЗначение",
+    ),
+    ("ChartType.LabelType", "ТипДиаграммы.ВидПодписей"),
+    ("ChartType.MinValue", "ТипДиаграммы.МинимальноеЗначение"),
+    ("ChartType.MaxValue", "ТипДиаграммы.МаксимальноеЗначение"),
+    ("ChartType.Outline", "ТипДиаграммы.Окантовка"),
+    (
+        "ChartType.LegendPlacement",
+        "ТипДиаграммы.РасположениеЛегенды",
+    ),
+    (
+        "ChartType.GaugeChartQualityBands",
+        "ТипДиаграммы.ПолосыИзмерительнойДиаграммы",
+    ),
+    (
+        "ChartType.ResourcesPlacement",
+        "ТипДиаграммы.РасположениеРесурсов",
+    ),
+    (
+        "ChartType.ValuesBySeriesConnection",
+        "ТипДиаграммы.СоединениеЗначенийПоСериям",
+    ),
+    ("ChartType.Gradient", "ТипДиаграммы.Градиент"),
+    ("ChartType.Font", "ТипДиаграммы.Шрифт"),
+    ("ChartType.BackColor", "ТипДиаграммы.ЦветФона"),
+    ("ChartType.BorderStyle", "ТипДиаграммы.СтильГраницы"),
+    (
+        "ChartType.SemitransparencyMode",
+        "ТипДиаграммы.РежимПолупрозрачности",
+    ),
+    (
+        "ChartType.SeriesOrderInLegend",
+        "ТипДиаграммы.ПорядокСерийВЛегенде",
+    ),
+    ("ChartType.PointsScale", "ТипДиаграммы.ШкалаТочек"),
+    ("ChartType.ValuesScale", "ТипДиаграммы.ШкалаЗначений"),
+    ("ChartType.SeriesScale", "ТипДиаграммы.ШкалаСерий"),
+    (
+        "ChartType.ValuesBySeriesConnectionLines",
+        "ТипДиаграммы.ЛинииСоединенияЗначенийПоСериям",
+    ),
+    (
+        "ChartType.ValuesBySeriesConnectionColor",
+        "ТипДиаграммы.ЦветСоединенияЗначенийПоСериям",
+    ),
+    ("ChartType.SplineMode", "ТипДиаграммы.РежимСглаживания"),
+    (
+        "ChartType.SplineStrain",
+        "ТипДиаграммы.НатяжениеСглаживания",
+    ),
+    (
+        "ChartType.PointsAxisValuesSource",
+        "ТипДиаграммы.ИсточникЗначенийОсиТочек",
+    ),
+    ("ChartType.PointsAxisSeries", "ТипДиаграммы.СерияНаОсиТочек"),
+    (
+        "ChartType.BubbleSizeValuesSource",
+        "ТипДиаграммы.ИсточникЗначенияРазмераПузырька",
+    ),
+    (
+        "ChartType.BubbleSizeCommonSeries",
+        "ТипДиаграммы.ОбщаяСерияРазмераПузырька",
+    ),
+    (
+        "ChartType.BarChartPointsOrder",
+        "ТипДиаграммы.ПорядокОтображенияТочекГоризонтальнойГистограммы",
+    ),
+    ("ChartType.ValuesAxis", "ТипДиаграммы.ОсьЗначений"),
+    ("ChartType.PointsAxis", "ТипДиаграммы.ОсьТочек"),
+    (
+        "ChartType.BubbleChartNegativeValuesShowMode",
+        "ТипДиаграммы.ОтображениеОтрицательныхЗначенийПузырьковойДиаграммы",
+    ),
+    ("ChartType.PointsConnection", "ТипДиаграммы.СоединениеТочек"),
+    ("ChartType.ScaleLines", "ТипДиаграммы.ЛинииШкал"),
+    ("ChartType.ScaleColor", "ТипДиаграммы.ЦветШкал"),
+    (
+        "ChartType.BubbleSizing",
+        "ТипДиаграммы.ВлияниеРазмераНаПузырек",
+    ),
+    (
+        "ChartType.DefaultBubbleSize",
+        "ТипДиаграммы.РазмерПузырькаПоУмолчанию",
+    ),
+    (
+        "ChartType.MinBubbleSize",
+        "ТипДиаграммы.МинимальныйРазмерПузырька",
+    ),
+    (
+        "ChartType.MaxBubbleSize",
+        "ТипДиаграммы.МаксимальныйРазмерПузырька",
+    ),
+    (
+        "ChartType.ColorPaletteDescription",
+        "ТипДиаграммы.ОписаниеПалитрыЦветов",
+    ),
+    (
+        "ChartType.ReferenceBandsColorPaletteDescription",
+        "ТипДиаграммы.ОписаниеПалитрыЦветовИнформационныхИнтервалов",
+    ),
+    (
+        "ChartType.ValuesReferenceLines",
+        "ТипДиаграммы.ИнформационныеЛинииЗначений",
+    ),
+    (
+        "ChartType.ValuesReferenceBands",
+        "ТипДиаграммы.ИнформационныеИнтервалыЗначений",
+    ),
+    ("ChartType.ColorPalette", "ТипДиаграммы.ПалитраЦветов"),
+    (
+        "ChartType.GradientPaletteMaxColors",
+        "ТипДиаграммы.МаксимальноеКоличествоЦветовГрадиентнойПалитры",
+    ),
+    (
+        "ChartType.GradientPaletteStartColor",
+        "ТипДиаграммы.ЦветНачалаГрадиентнойПалитры",
+    ),
+    (
+        "ChartType.GradientPaletteEndColor",
+        "ТипДиаграммы.ЦветКонцаГрадиентнойПалитры",
+    ),
+    (
+        "ChartType.ValuesToolTipShowMode",
+        "ТипДиаграммы.ОтображениеПодсказкиЗначений",
+    ),
+    (
+        "ChartType.ValuesToolTipFillType",
+        "ТипДиаграммы.ЗаполнениеПодсказкиЗначений",
+    ),
+    (
+        "ChartType.ShowPointsPopupReferenceLine",
+        "ТипДиаграммы.ОтображатьВсплывающуюИнформационнуюЛиниюТочек",
+    ),
+    (
+        "ChartType.ShowValuesPopupReferenceLine",
+        "ТипДиаграммы.ОтображатьВсплывающуюИнформационнуюЛиниюЗначений",
+    ),
+    (
+        "ChartType.PointsReferenceLines",
+        "ТипДиаграммы.ИнформационныеЛинииТочек",
+    ),
+    (
+        "ChartType.PointsReferenceBands",
+        "ТипДиаграммы.ИнформационныеИнтервалыТочек",
+    ),
+    (
+        "ChartType.NonnumericValueUse",
+        "ТипДиаграммы.ИспользованиеНечисловыхЗначений",
+    ),
+    (
+        "ChartType.PointsConnectionAcrossSkippedValues",
+        "ТипДиаграммы.СоединениеТочекПриПропущенныхЗначениях",
+    ),
+    (
+        "ChartType.AdditionalValuesScale",
+        "ТипДиаграммы.ДополнительнаяШкалаЗначений",
+    ),
+    (
+        "ChartType.AdditionalValuesAxis",
+        "ТипДиаграммы.ДополнительнаяОсьЗначений",
+    ),
+    ("ChartType.SaveColors", "ТипДиаграммы.СохранениеЦветов"),
+    (
+        "ChartType.SaveColorsKey",
+        "ТипДиаграммы.КлючСохраненияЦветов",
+    ),
+    ("ChartType.BeginAngle", "ТипДиаграммы.НачальныйУгол"),
+    ("ChartType.EndAngle", "ТипДиаграммы.КонечныйУгол"),
+    (
+        "ChartType.DonutChartInnerRadius",
+        "ТипДиаграммы.ВнутреннийРадиусКольцевойДиаграммы",
+    ),
+    ("ChartType.SelectionMode", "ТипДиаграммы.РежимВыделения"),
+    (
+        "ChartType.Chart3DDepth",
+        "ТипДиаграммы.ГлубинаОбъемнойДиаграммы",
+    ),
+];
+
+pub(crate) fn output_param_ru(name: &str) -> Option<&'static str> {
+    let key = bsl_prim::fold_name(name);
+    OUTPUT_PARAM_NAMES
+        .iter()
+        .find(|(en, ru)| bsl_prim::fold_name(en) == key || bsl_prim::fold_name(ru) == key)
+        .map(|(_, ru)| *ru)
+}
+
+pub(crate) fn output_param_en(name: &str) -> Option<&'static str> {
+    let key = bsl_prim::fold_name(name);
+    OUTPUT_PARAM_NAMES
+        .iter()
+        .find(|(en, ru)| bsl_prim::fold_name(en) == key || bsl_prim::fold_name(ru) == key)
+        .map(|(en, _)| *en)
+}
+
+pub(crate) fn output_param_matches(a: &str, b: &str) -> bool {
+    match (output_param_en(a), output_param_en(b)) {
+        (Some(ea), Some(eb)) => ea == eb,
+        _ => false,
+    }
+}
+
 pub(crate) const OUTPUT_PARAMS: &[&str] = &[
     "МакетОформления",
     "РасположениеИтогов",
@@ -329,48 +606,51 @@ pub(crate) const TABLE_GROUP_OUTPUT_PARAMS: &[&str] = &[
 ];
 
 static SPECS: &[Spec] = &[
-    obj(
-        "DataCompositionSettings",
-        &[
-            p("Selection", Init::Child("DataCompositionSelectedFields")),
-            p("Filter", Init::Child("DataCompositionFilter")),
-            p("Order", Init::Child("DataCompositionOrder")),
-            p(
-                "DataParameters",
-                Init::Child("DataCompositionDataParameterValues"),
-            ),
-            p(
-                "OutputParameters",
-                Init::Child("DataCompositionOutputParameterValues"),
-            ),
-            p(
-                "ConditionalAppearance",
-                Init::Child("DataCompositionConditionalAppearance"),
-            ),
-            p(
-                "Structure",
-                Init::Child("DataCompositionSettingStructureItemCollection"),
-            ),
-            p("AdditionalProperties", Init::Structure),
-            p("Parent", Init::Undef),
-            p(
-                "SelectionAvailableFields",
-                Init::Child("DataCompositionAvailableFields"),
-            ),
-            p(
-                "FilterAvailableFields",
-                Init::Child("DataCompositionAvailableFields"),
-            ),
-            p(
-                "OrderAvailableFields",
-                Init::Child("DataCompositionAvailableFields"),
-            ),
-            p(
-                "GroupAvailableFields",
-                Init::Child("DataCompositionAvailableFields"),
-            ),
-        ],
-    ),
+    Spec {
+        methods: SETTINGS_METHODS,
+        ..obj(
+            "DataCompositionSettings",
+            &[
+                p("Selection", Init::Child("DataCompositionSelectedFields")),
+                p("Filter", Init::Child("DataCompositionFilter")),
+                p("Order", Init::Child("DataCompositionOrder")),
+                p(
+                    "DataParameters",
+                    Init::Child("DataCompositionDataParameterValues"),
+                ),
+                p(
+                    "OutputParameters",
+                    Init::Child("DataCompositionOutputParameterValues"),
+                ),
+                p(
+                    "ConditionalAppearance",
+                    Init::Child("DataCompositionConditionalAppearance"),
+                ),
+                p(
+                    "Structure",
+                    Init::Child("DataCompositionSettingStructureItemCollection"),
+                ),
+                p("AdditionalProperties", Init::Structure),
+                p("Parent", Init::Undef),
+                p(
+                    "SelectionAvailableFields",
+                    Init::Child("DataCompositionAvailableFields"),
+                ),
+                p(
+                    "FilterAvailableFields",
+                    Init::Child("DataCompositionAvailableFields"),
+                ),
+                p(
+                    "OrderAvailableFields",
+                    Init::Child("DataCompositionAvailableFields"),
+                ),
+                p(
+                    "GroupAvailableFields",
+                    Init::Child("DataCompositionAvailableFields"),
+                ),
+            ],
+        )
+    },
     Spec {
         methods: &["FindField"],
         ..obj(
@@ -388,15 +668,18 @@ static SPECS: &[Spec] = &[
     ),
     coll("DataCompositionChoiceParameters", &[], None),
     coll("DataCompositionChoiceParameterLinks", &[], None),
-    obj(
-        "DataCompositionFilter",
-        &[
-            p("Items", Init::Child("DataCompositionFilterItemCollection")),
-            p("UserSettingID", Init::Str("")),
-            p("UserSettingPresentation", Init::Str("")),
-            p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
-        ],
-    ),
+    Spec {
+        methods: ID_METHODS,
+        ..obj(
+            "DataCompositionFilter",
+            &[
+                p("Items", Init::Child("DataCompositionFilterItemCollection")),
+                p("UserSettingID", Init::Str("")),
+                p("UserSettingPresentation", Init::Str("")),
+                p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+            ],
+        )
+    },
     coll("DataCompositionFilterItemCollection", FILTER_ELEMS, None),
     elem(
         "DataCompositionFilterItem",
@@ -437,15 +720,18 @@ static SPECS: &[Spec] = &[
             p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
         ],
     ),
-    obj(
-        "DataCompositionOrder",
-        &[
-            p("Items", Init::Child("DataCompositionOrderItemCollection")),
-            p("UserSettingID", Init::Str("")),
-            p("UserSettingPresentation", Init::Str("")),
-            p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
-        ],
-    ),
+    Spec {
+        methods: ID_METHODS,
+        ..obj(
+            "DataCompositionOrder",
+            &[
+                p("Items", Init::Child("DataCompositionOrderItemCollection")),
+                p("UserSettingID", Init::Str("")),
+                p("UserSettingPresentation", Init::Str("")),
+                p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+            ],
+        )
+    },
     coll(
         "DataCompositionOrderItemCollection",
         &["DataCompositionOrderItem", "DataCompositionAutoOrderItem"],
@@ -467,18 +753,21 @@ static SPECS: &[Spec] = &[
         "DataCompositionAutoOrderItem",
         &[p("Use", Init::Bool(true))],
     ),
-    obj(
-        "DataCompositionSelectedFields",
-        &[
-            p(
-                "Items",
-                Init::Child("DataCompositionSelectedFieldCollection"),
-            ),
-            p("UserSettingID", Init::Str("")),
-            p("UserSettingPresentation", Init::Str("")),
-            p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
-        ],
-    ),
+    Spec {
+        methods: ID_METHODS,
+        ..obj(
+            "DataCompositionSelectedFields",
+            &[
+                p(
+                    "Items",
+                    Init::Child("DataCompositionSelectedFieldCollection"),
+                ),
+                p("UserSettingID", Init::Str("")),
+                p("UserSettingPresentation", Init::Str("")),
+                p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+            ],
+        )
+    },
     coll(
         "DataCompositionSelectedFieldCollection",
         &[
@@ -556,11 +845,38 @@ static SPECS: &[Spec] = &[
         ],
     ),
     Spec {
+        key: "OutputParameterValue",
+        ..elem(
+            "DataCompositionSettingsParameterValue",
+            &[
+                p("Parameter", Init::Param),
+                p("Value", Init::Undef),
+                p("Use", Init::Bool(false)),
+                p("UserSettingID", Init::Str("")),
+                p("UserSettingPresentation", Init::Str("")),
+                p("ViewMode", Init::Enum(VIEW, "Auto")),
+            ],
+        )
+    },
+    Spec {
+        key: "OutputParameterValueCollection",
+        ..coll(
+            "DataCompositionParameterValueCollection",
+            &[
+                "OutputParameterValue",
+                "DataCompositionParameterValue",
+                "DataCompositionSettingsParameterValue",
+            ],
+            Some("OutputParameterValue"),
+        )
+    },
+    Spec {
         methods: PARAM_METHODS,
         predefined: OUTPUT_PARAMS,
+        preset_item: "OutputParameterValue",
         ..obj(
             "DataCompositionOutputParameterValues",
-            &[p("Items", Init::Child("AppearanceValueCollection"))],
+            &[p("Items", Init::Child("OutputParameterValueCollection"))],
         )
     },
     Spec {
@@ -571,18 +887,21 @@ static SPECS: &[Spec] = &[
             Some("DataCompositionParameterValue"),
         )
     },
-    obj(
-        "DataCompositionConditionalAppearance",
-        &[
-            p(
-                "Items",
-                Init::Child("DataCompositionConditionalAppearanceItemCollection"),
-            ),
-            p("UserSettingID", Init::Str("")),
-            p("UserSettingPresentation", Init::Str("")),
-            p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
-        ],
-    ),
+    Spec {
+        methods: ID_METHODS,
+        ..obj(
+            "DataCompositionConditionalAppearance",
+            &[
+                p(
+                    "Items",
+                    Init::Child("DataCompositionConditionalAppearanceItemCollection"),
+                ),
+                p("UserSettingID", Init::Str("")),
+                p("UserSettingPresentation", Init::Str("")),
+                p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+            ],
+        )
+    },
     coll(
         "DataCompositionConditionalAppearanceItemCollection",
         &["DataCompositionConditionalAppearanceItem"],
@@ -725,17 +1044,19 @@ static SPECS: &[Spec] = &[
     Spec {
         methods: PARAM_METHODS,
         predefined: TABLE_OUTPUT_PARAMS,
+        preset_item: "OutputParameterValue",
         ..obj(
             "DataCompositionTableOutputParameterValues",
-            &[p("Items", Init::Child("AppearanceValueCollection"))],
+            &[p("Items", Init::Child("OutputParameterValueCollection"))],
         )
     },
     Spec {
         methods: PARAM_METHODS,
         predefined: TABLE_GROUP_OUTPUT_PARAMS,
+        preset_item: "OutputParameterValue",
         ..obj(
             "DataCompositionTableGroupOutputParameterValues",
-            &[p("Items", Init::Child("AppearanceValueCollection"))],
+            &[p("Items", Init::Child("OutputParameterValueCollection"))],
         )
     },
     elem(
@@ -764,13 +1085,16 @@ static SPECS: &[Spec] = &[
             p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
         ],
     ),
-    obj(
-        "DataCompositionGroupFields",
-        &[p(
-            "Items",
-            Init::Child("DataCompositionGroupFieldCollection"),
-        )],
-    ),
+    Spec {
+        methods: ID_METHODS,
+        ..obj(
+            "DataCompositionGroupFields",
+            &[p(
+                "Items",
+                Init::Child("DataCompositionGroupFieldCollection"),
+            )],
+        )
+    },
     coll(
         "DataCompositionGroupFieldCollection",
         &["DataCompositionGroupField", "DataCompositionAutoGroupField"],
@@ -868,17 +1192,19 @@ static SPECS: &[Spec] = &[
     Spec {
         methods: PARAM_METHODS,
         predefined: CHART_OUTPUT_PARAMS,
+        preset_item: "OutputParameterValue",
         ..obj(
             "DataCompositionChartOutputParameterValues",
-            &[p("Items", Init::Child("AppearanceValueCollection"))],
+            &[p("Items", Init::Child("OutputParameterValueCollection"))],
         )
     },
     Spec {
         methods: PARAM_METHODS,
         predefined: CHART_GROUP_OUTPUT_PARAMS,
+        preset_item: "OutputParameterValue",
         ..obj(
             "DataCompositionChartGroupOutputParameterValues",
-            &[p("Items", Init::Child("AppearanceValueCollection"))],
+            &[p("Items", Init::Child("OutputParameterValueCollection"))],
         )
     },
     Spec {
@@ -1147,6 +1473,10 @@ static SPECS: &[Spec] = &[
                 p("UseRestriction", Init::Bool(false)),
                 p("FunctionalOptionsParameter", Init::Str("")),
                 p("ValueType", Init::Types),
+                p(
+                    "EditParameters",
+                    Init::Child("DataCompositionEditParameters"),
+                ),
             ],
         )
     },

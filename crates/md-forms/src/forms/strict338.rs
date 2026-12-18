@@ -23,9 +23,6 @@ pub(crate) fn refusal(text: &str) -> Option<&'static str> {
             return Some("strict338:excluded-command-button");
         }
     }
-    if head.contains("<ReportFormType>") && !head.contains("<AutoShowState>") {
-        return Some("strict338:report-auto-show-state");
-    }
     if items(text).any(|b| {
         b.contains("<MarkRequiredComplete>")
             && [

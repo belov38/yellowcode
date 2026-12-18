@@ -48,6 +48,7 @@ const ITEM_TYPES: &[(&str, &str)] = &[
         "SettingsParameterValue",
     ),
     ("DataCompositionParameterValue", "SettingsParameterValue"),
+    ("OutputParameterValue", "SettingsParameterValue"),
 ];
 
 pub(crate) struct SettingsCodec;
@@ -520,11 +521,16 @@ fn param_set(it: &Rc<Node>) -> bool {
     if text("UserSettingID") || text("UserSettingPresentation") {
         return true;
     }
+    let default_vm = if it.key() == "OutputParameterValue" {
+        "Auto"
+    } else {
+        "QuickAccess"
+    };
     if it
         .prop_value("ViewMode")
         .as_ref()
         .and_then(bsl_stdlib::enums::as_enum_value)
-        .is_some_and(|e| e.name_en() != "QuickAccess")
+        .is_some_and(|e| e.name_en() != default_vm)
     {
         return true;
     }
@@ -820,12 +826,7 @@ fn write(
     let key = node.key();
     let user = node.is_user();
     for (name, pty, required) in props {
-        if user
-            && matches!(
-                name.as_str(),
-                "viewMode" | "userSettingPresentation" | "left"
-            )
-        {
+        if user && matches!(name.as_str(), "userSettingPresentation" | "left") {
             continue;
         }
         if key == "DataCompositionSettings" && name == "userFields" {
@@ -837,7 +838,9 @@ fn write(
         if name == "item" {
             let coll = if matches!(
                 key,
-                "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
+                "DataCompositionSettingsParameterValue"
+                    | "DataCompositionParameterValue"
+                    | "OutputParameterValue"
             ) {
                 node.child(crate::node::NESTED_VALUES)
                     .map(|c| c.items_rc())
@@ -848,7 +851,10 @@ fn write(
             let mut list = Vec::new();
             let params = node.spec_methods().contains(&"SetParameterValue");
             for it in coll {
-                if key == "DataCompositionTableGroup" && it.key() == "DataCompositionTableGroup" {
+                if (key == "DataCompositionTableGroup" && it.key() == "DataCompositionTableGroup")
+                    || (key == "DataCompositionChartGroup"
+                        && it.key() == "DataCompositionChartGroup")
+                {
                     list.push(write(ex, s, &it, &pty)?.unwrap_or(XdtoData::Object {
                         ty: pty.clone(),
                         props: Vec::new(),
@@ -943,7 +949,11 @@ fn write(
                     }
                 }
             }
-            Init::Structure => {}
+            Init::Structure => {
+                if bsl_stdlib::structure_fields(&v).is_some_and(|f| !f.is_empty()) {
+                    out.push((name, vec![s.to_data(ex, &v)?]));
+                }
+            }
             init => {
                 if en == "RightValue"
                     && let Some(items) =
@@ -960,7 +970,9 @@ fn write(
                 if en == "Value"
                     && matches!(
                         key,
-                        "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
+                        "DataCompositionSettingsParameterValue"
+                            | "DataCompositionParameterValue"
+                            | "OutputParameterValue"
                     )
                 {
                     if let Some(items) =
@@ -1017,6 +1029,13 @@ fn write(
                 let direction = key == "DataCompositionOrderItem" && name == "orderType";
                 let placement = key == "DataCompositionSelectedFieldGroup" && name == "placement";
                 let unused = en == "Use";
+                let init_owned;
+                let init = if user && name == "viewMode" {
+                    init_owned = Init::Enum("DataCompositionSettingsItemViewMode", "Auto");
+                    &init_owned
+                } else {
+                    init
+                };
                 if let Some(d) = scalar(
                     ex,
                     s,

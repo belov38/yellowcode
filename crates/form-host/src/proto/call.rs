@@ -4088,7 +4088,11 @@ pub(crate) fn call(
     body: &[u8],
     pictures: &std::collections::BTreeMap<String, String>,
 ) -> Result<String, QueryError> {
-    let cfg: &Configuration = &app.model().config;
+    let ext_active = super::extmd::active_ext();
+    let cfg: &Configuration = ext_active
+        .as_deref()
+        .map(|e| e.overlay_cfg.as_ref())
+        .unwrap_or(&app.model().config);
     let text = parse(body)?;
     if o.form_id == super::sysform_help::HELP_FORM_ID {
         return super::sysform_help::call(&text);
@@ -4180,6 +4184,7 @@ pub(crate) fn call(
     let mut user_settings_saved = false;
     let mut updated_us: Option<super::report_form::UpdatedUserSettings> = None;
     let mut loaded_variant = false;
+    let mut composed = false;
     let mut new_rrvm: Option<&'static str> = None;
     let title_before = o.form.form.title_now();
     let created_before = super::created::created_count(&o.form);
@@ -4258,7 +4263,8 @@ pub(crate) fn call(
                 _ => Value::Undefined,
             })
             .collect();
-        super::compose::compose(ex, cfg, o, &vals)?;
+        composed =
+            super::compose::compose(ex, cfg, o, &vals)? == super::compose::ComposeOutcome::Composed;
         Value::Undefined
     } else if method == SAVE_SETTING {
         save_setting(app, ex, o, &args)?;
@@ -4485,7 +4491,7 @@ pub(crate) fn call(
     } else {
         let mut data = String::new();
         let mut c = (0u64, 0u64);
-        let report = if method == super::compose::COMPOSE {
+        let report = if method == super::compose::COMPOSE && composed {
             ReportChanges::Composed
         } else if method == super::compose::STANDARD {
             ReportChanges::Standard
@@ -4546,7 +4552,9 @@ pub(crate) fn call(
         if current.is_none() {
             t = without_left_current(&t, &o.spec_items, &changed);
         }
-        if method == super::compose::COMPOSE || method == super::report_form::COMPACT_VIEW_MODE {
+        if (method == super::compose::COMPOSE && composed)
+            || method == super::report_form::COMPACT_VIEW_MODE
+        {
             t = without_states(&t);
         }
         if method == super::compose::CHECK {

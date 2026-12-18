@@ -4,13 +4,13 @@ use crate::bind::{key_error, msg};
 use crate::serial::cycle_fatal;
 use crate::serial::depth::DepthGuard;
 use crate::serial::kind::platform_type;
-use bsl_lib::xdto::{Model, QName};
+use bsl_lib::xdto::{Model, QName, TypeDef};
 use bsl_prim::Str;
 use bsl_vm::{
     AppXdto, CallError, Cause, Exception, Execution, FatalError, FatalKind, HostError, HostObject,
     ObjRef, TypeId, Value,
 };
-use platform_catalog::{TypeIdx, catalog};
+use platform_catalog::{TypeIdx, TypeKind, catalog};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -758,6 +758,9 @@ impl XdtoCtx {
             return Err(self.mismatch(ex));
         };
         let Some(codec) = codec_of_type(idx) else {
+            if let Some(ev) = o.as_any().downcast_ref::<crate::enums::EnumValue>() {
+                return self.enum_data(ex, o, ev);
+            }
             return Err(self.mismatch(ex));
         };
         if is_foreign_codec(idx) {
@@ -767,6 +770,31 @@ impl XdtoCtx {
         let r = codec.to_xdto(ex, o, self);
         self.leave();
         r
+    }
+
+    fn enum_data(
+        &mut self,
+        ex: &mut Execution,
+        o: &ObjRef,
+        ev: &crate::enums::EnumValue,
+    ) -> Result<XdtoData, Exception> {
+        let Some(ty) = enum_xdto_type(ev.type_idx()) else {
+            return Err(self.mismatch(ex));
+        };
+        if !matches!(self.factory.model.type_def(&ty), Some(TypeDef::Value(_))) {
+            return Err(self.mismatch(ex));
+        }
+        let lexical = ev.name_en();
+        if lexical.is_empty() {
+            return Err(self.mismatch(ex));
+        }
+        self.account(ex, lexical.len() as u64)?;
+        Ok(XdtoData::Value {
+            projection: None,
+            ty,
+            lexical: lexical.to_owned(),
+            value: Value::Object(o.clone()),
+        })
     }
 
     fn applied_data(
@@ -958,6 +986,15 @@ impl XdtoCtx {
             self.leave();
             return result;
         }
+        if let XdtoData::Value { lexical, .. } = d
+            && matches!(self.factory.model.type_def(ty), Some(TypeDef::Value(_)))
+            && let Some(&idx) = enum_type_by_xdto().get(ty)
+        {
+            return match enum_from_lexical(idx, lexical) {
+                Some(v) => Ok(v),
+                None => Err(self.lexical_error(ex, lexical, ty)),
+            };
+        }
         match d {
             XdtoData::Value { value, .. } => Ok(value.clone()),
             _ => {
@@ -1004,6 +1041,181 @@ pub(crate) fn type_qname(ex: &Execution, t: TypeId) -> QName {
         }
         _ => QName::new(NS_TYPES, &info.name_en),
     }
+}
+
+const ENUM_XDTO_OVERRIDES: &[(&str, &str, &str)] = &[(
+    "ScrollBarUse",
+    "http://v8.1c.ru/8.2/managed-application/logform",
+    "TableScrollBarUse",
+)];
+
+struct EnumXdtoMaps {
+    by_type: HashMap<u16, QName>,
+    by_name: HashMap<QName, TypeIdx>,
+}
+
+fn enum_xdto_maps() -> &'static EnumXdtoMaps {
+    static M: OnceLock<EnumXdtoMaps> = OnceLock::new();
+    M.get_or_init(|| {
+        let model = bsl_lib::xdto::platform_model();
+        let mut model_enums: HashMap<&str, Vec<&str>> = HashMap::new();
+        for pkg in &model.packages {
+            for td in &pkg.types {
+                if let TypeDef::Value(v) = td
+                    && !v.facets.enumeration.is_empty()
+                {
+                    model_enums
+                        .entry(v.name.name.as_str())
+                        .or_default()
+                        .push(pkg.ns.as_str());
+                }
+            }
+        }
+
+        let mut by_type: HashMap<u16, QName> = HashMap::new();
+        let mut by_name: HashMap<QName, TypeIdx> = HashMap::new();
+
+        for (i, info) in catalog().types().iter().enumerate() {
+            let Ok(i) = u16::try_from(i) else { break };
+            if info.kind != TypeKind::Enum || info.values.is_empty() {
+                continue;
+            }
+            if matches!(
+                info.id.as_str(),
+                "ErrorCategory"
+                    | "Chars"
+                    | "WebColors"
+                    | "StyleColors"
+                    | "StyleFonts"
+                    | "WindowsFonts"
+                    | "PaletteColors"
+            ) {
+                continue;
+            }
+            let idx = TypeIdx(i);
+            let q = if let Some((_, ns, name)) = ENUM_XDTO_OVERRIDES
+                .iter()
+                .find(|(id, _, _)| *id == info.id.as_str())
+            {
+                Some(QName::new(ns, name))
+            } else if let Some(x) = &info.xdto
+                && !x.name.contains('<')
+            {
+                let ns = if x.namespace == NS_OLD {
+                    NS_CORE
+                } else {
+                    x.namespace.as_str()
+                };
+                Some(QName::new(ns, &x.name))
+            } else if let Some(nss) = model_enums.get(info.name_en.as_str()) {
+                let is_md = info.id.contains("#metadata");
+                let mut candidates: Vec<&str> = nss
+                    .iter()
+                    .copied()
+                    .filter(|ns| {
+                        !ns.ends_with("/logform/layouter") && !ns.ends_with("/logform/hippo")
+                    })
+                    .filter(|ns| {
+                        if is_md {
+                            *ns == "http://v8.1c.ru/8.3/xcf/enums"
+                        } else {
+                            *ns != "http://v8.1c.ru/8.3/xcf/enums"
+                        }
+                    })
+                    .collect();
+                if candidates.is_empty() && nss.len() == 1 {
+                    candidates.push(nss[0]);
+                }
+                if candidates.len() == 1 {
+                    Some(QName::new(candidates[0], &info.name_en))
+                } else if candidates.len() > 1 {
+                    let picked = candidates
+                        .iter()
+                        .copied()
+                        .find(|ns| *ns == NS_CORE)
+                        .or_else(|| {
+                            candidates
+                                .iter()
+                                .copied()
+                                .find(|ns| *ns == "http://v8.1c.ru/8.2/managed-application/logform")
+                        })
+                        .unwrap_or(candidates[0]);
+                    Some(QName::new(picked, &info.name_en))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(q) = q
+                && matches!(model.type_def(&q), Some(TypeDef::Value(_)))
+            {
+                by_type.insert(idx.0, q.clone());
+                by_name.entry(q).or_insert(idx);
+            }
+        }
+        EnumXdtoMaps { by_type, by_name }
+    })
+}
+
+fn enum_xdto_type(idx: TypeIdx) -> Option<QName> {
+    enum_xdto_maps().by_type.get(&idx.0).cloned()
+}
+
+fn enum_type_by_xdto() -> &'static HashMap<QName, TypeIdx> {
+    &enum_xdto_maps().by_name
+}
+
+pub(crate) fn expected_type_qname(ex: &Execution, m: &Model, t: TypeId) -> QName {
+    if let Some(idx) = ex.runtime().types().catalog_type(t)
+        && let Some(q) = enum_xdto_type(idx)
+        && matches!(m.type_def(&q), Some(TypeDef::Value(_)))
+    {
+        return q;
+    }
+    type_qname(ex, t)
+}
+
+fn enum_from_lexical(idx: TypeIdx, text: &str) -> Option<Value> {
+    crate::enums::enum_value(idx, text).or_else(|| crate::enums::client_enum_value(idx, text))
+}
+
+pub(crate) fn is_mapped_enum(m: &Model, q: &QName) -> bool {
+    matches!(m.type_def(q), Some(TypeDef::Value(_))) && enum_type_by_xdto().contains_key(q)
+}
+
+pub(crate) fn enum_xml_string(m: &Model, v: &Value) -> Option<&'static str> {
+    let ev = crate::enums::as_enum_value(v)?;
+    let ty = enum_xdto_type(ev.type_idx())?;
+    if !matches!(m.type_def(&ty), Some(TypeDef::Value(_))) {
+        return None;
+    }
+    let name = ev.name_en();
+    (!name.is_empty()).then_some(name)
+}
+
+pub(crate) fn enum_xml_value(
+    ex: &Execution,
+    m: &Model,
+    t: TypeId,
+    text: &str,
+) -> Option<Result<Value, HostError>> {
+    let idx = ex.runtime().types().catalog_type(t)?;
+    let ty = enum_xdto_type(idx)?;
+    if !matches!(m.type_def(&ty), Some(TypeDef::Value(_))) {
+        return None;
+    }
+    Some(match enum_from_lexical(idx, text) {
+        Some(v) => Ok(v),
+        None => {
+            let line = text_for(
+                ex,
+                msg::XDTO_TYPE_MAPPING_LEXICAL,
+                &[text.to_string(), ty.name],
+            );
+            Err(headed(msg::XDTO_TYPE_MAPPING, &line))
+        }
+    })
 }
 
 fn by_xdto_name() -> &'static HashMap<QName, TypeIdx> {

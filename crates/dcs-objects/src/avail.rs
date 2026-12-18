@@ -279,16 +279,40 @@ impl AvailField {
         Ok(v)
     }
 
-    fn check_edit(&self) -> CallResult<()> {
-        if self
-            .declared()
-            .iter()
-            .any(|n| n.prop_value(EDIT_READ).is_some())
-        {
-            return Err(refuse("параметры редактирования поля схемы"));
-        }
-        Ok(())
+    fn edit_param(&self, param_ru: &str) -> CallResult<Option<Value>> {
+        let declared = self.declared();
+        edit_param_of(
+            &declared,
+            param_ru,
+            FIELDS,
+            "параметры редактирования поля схемы",
+        )
     }
+}
+
+fn edit_param_of(
+    nodes: &[Rc<Node>],
+    param_ru: &str,
+    owner: &str,
+    why: &str,
+) -> CallResult<Option<Value>> {
+    for n in nodes {
+        let Some(edit) = n.child("EditParameters") else {
+            if n.prop_value(EDIT_READ).is_some() {
+                return Err(refuse_in(owner, why));
+            }
+            continue;
+        };
+        if let Some(item) = edit.param(param_ru)
+            && matches!(item.prop_value("Use"), Some(Value::Bool(true)))
+        {
+            if item.prop_value(crate::node::VALUE_UNKNOWN).is_some() {
+                return Err(refuse_in(owner, why));
+            }
+            return Ok(Some(item.prop_value("Value").unwrap_or(Value::Undefined)));
+        }
+    }
+    Ok(None)
 }
 
 impl HostObject for AvailField {
@@ -309,22 +333,35 @@ impl HostObject for AvailField {
             "Table" => Ok(Value::Bool(false)),
             "ValueType" => self.value_type(ex),
             "QuickChoice" if self.filter => {
-                self.check_edit()?;
+                if let Some(Value::Bool(b)) = self.edit_param("БыстрыйВыбор")? {
+                    return Ok(Value::Bool(b));
+                }
                 let t = self.value_type(ex)?;
                 quick_choice(ex, &t, FIELDS)
             }
-            "Mask" | "ChoiceForm" | "EditFormat" if self.filter => {
-                self.check_edit()?;
-                Ok(Value::from(""))
+            "Mask" if self.filter => {
+                Ok(self.edit_param("Маска")?.unwrap_or_else(|| Value::from("")))
             }
+            "ChoiceForm" if self.filter => Ok(self
+                .edit_param("ФормаВыбора")?
+                .unwrap_or_else(|| Value::from(""))),
+            "EditFormat" if self.filter => Ok(self
+                .edit_param("ФорматРедактирования")?
+                .unwrap_or_else(|| Value::from(""))),
             "TypeLink" if self.filter => {
-                self.check_edit()?;
+                if self.edit_param("СвязьПоТипу")?.is_some() {
+                    return Err(refuse("параметры редактирования поля схемы"));
+                }
                 Ok(new_part("DataCompositionTypeLink"))
             }
             "AvailableValues" if self.filter => {
                 let declared = self.declared();
                 available_values(declared.first().map(|n| &**n), FIELDS)
             }
+            "ChoiceFoldersAndItems" if self.filter => Ok(self
+                .edit_param("ВыборГруппИЭлементов")?
+                .filter(|v| !matches!(v, Value::Undefined))
+                .unwrap_or_else(default_folders_and_items_use)),
             other => Err(refuse(other)),
         }
     }
@@ -334,11 +371,15 @@ impl HostObject for AvailField {
     fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         match catalog_member(self.ty, m, true) {
             "GetChoiceParameters" if self.filter => {
-                self.check_edit()?;
+                if self.edit_param("ПараметрыВыбора")?.is_some() {
+                    return Err(refuse("параметры редактирования поля схемы"));
+                }
                 Ok(new_part("DataCompositionChoiceParameters"))
             }
             "GetChoiceParameterLinks" if self.filter => {
-                self.check_edit()?;
+                if self.edit_param("СвязиПараметровВыбора")?.is_some() {
+                    return Err(refuse("параметры редактирования поля схемы"));
+                }
                 Ok(new_part("DataCompositionChoiceParameterLinks"))
             }
             other => Err(refuse(other)),
@@ -855,19 +896,41 @@ fn system_field(
     }
 }
 
+enum AvailParamsKind {
+    Schema(Rc<Node>),
+    Output(&'static [&'static str]),
+}
+
 pub(crate) struct AvailParams {
     ty: TypeIdx,
-    schema: Rc<Node>,
+    kind: AvailParamsKind,
 }
 
 pub(crate) fn available_parameters(schema: &Rc<Node>) -> Value {
     match platform_catalog::catalog().find_type("DataCompositionAvailableParameters") {
         Some(ty) => Value::Object(Rc::new(AvailParams {
             ty,
-            schema: schema.clone(),
+            kind: AvailParamsKind::Schema(schema.clone()),
         })),
         None => Value::Undefined,
     }
+}
+
+pub(crate) fn output_available_parameters(predefined: &'static [&'static str]) -> Value {
+    match platform_catalog::catalog().find_type("DataCompositionAvailableParameters") {
+        Some(ty) => Value::Object(Rc::new(AvailParams {
+            ty,
+            kind: AvailParamsKind::Output(predefined),
+        })),
+        None => Value::Undefined,
+    }
+}
+
+fn default_folders_and_items_use() -> Value {
+    platform_catalog::catalog()
+        .find_type("FoldersAndItemsUse")
+        .and_then(|t| bsl_stdlib::enums::enum_value(t, "FoldersAndItems"))
+        .unwrap_or(Value::Undefined)
 }
 
 impl HostObject for AvailParams {
@@ -876,6 +939,13 @@ impl HostObject for AvailParams {
     }
     fn as_any(&self) -> &dyn Any {
         self
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
+        let name = platform_catalog::catalog()
+            .type_info(self.ty)
+            .name_ru
+            .as_str();
+        Ok(Some(bsl_prim::Str::from(name)))
     }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
         Err(refuse_in(PARAMS, catalog_member(self.ty, m, false)))
@@ -888,16 +958,120 @@ impl HostObject for AvailParams {
             "FindParameter" => {
                 let v = bsl_stdlib::bind::arg_value(ex, args.first())?;
                 let Some(name) = crate::field::path_of(&v, crate::field::Kind::Parameter) else {
-                    return Err(refuse_in(
-                        PARAMS,
-                        "НайтиПараметр: не параметр компоновки данных",
-                    ));
+                    return match &self.kind {
+                        AvailParamsKind::Output(_) => {
+                            Err(bsl_stdlib::bind::type_mismatch(1).into())
+                        }
+                        AvailParamsKind::Schema(_) => Err(refuse_in(
+                            PARAMS,
+                            "НайтиПараметр: не параметр компоновки данных",
+                        )),
+                    };
                 };
-                if name.contains('.') {
-                    return Err(refuse_in(PARAMS, "НайтиПараметр: вложенный параметр"));
+                match &self.kind {
+                    AvailParamsKind::Schema(schema) => {
+                        if name.contains('.') {
+                            return Err(refuse_in(PARAMS, "НайтиПараметр: вложенный параметр"));
+                        }
+                        find_parameter(ex, schema, &name)
+                    }
+                    AvailParamsKind::Output(predefined) => find_output_parameter(predefined, &name),
                 }
-                find_parameter(ex, &self.schema, &name)
             }
+            other => Err(refuse_in(PARAMS, other)),
+        }
+    }
+}
+
+fn find_output_parameter(predefined: &'static [&'static str], name: &str) -> CallResult<Value> {
+    if name.is_empty() {
+        return Ok(Value::Undefined);
+    }
+    let Some(ty) = platform_catalog::catalog().find_type("DataCompositionAvailableParameter")
+    else {
+        return Ok(Value::Undefined);
+    };
+    let top = name.split('.').next().unwrap_or(name);
+    let in_owner = predefined
+        .iter()
+        .any(|p| fold(p) == fold(top) || crate::spec::output_param_matches(p, top));
+    if !in_owner {
+        return Ok(Value::Undefined);
+    }
+    let canonical = if name.contains('.') {
+        match crate::spec::output_param_ru(name) {
+            Some(ru) => ru.to_string(),
+            None => return Ok(Value::Undefined),
+        }
+    } else {
+        crate::spec::output_param_ru(name)
+            .unwrap_or(name)
+            .to_string()
+    };
+    let title = crate::quick::title_of_name(canonical.rsplit('.').next().unwrap_or(&canonical));
+    Ok(Value::Object(Rc::new(OutputAvailParam {
+        ty,
+        name: canonical,
+        title,
+    })))
+}
+
+struct OutputAvailParam {
+    ty: TypeIdx,
+    name: String,
+    title: String,
+}
+
+impl HostObject for OutputAvailParam {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        match catalog_member(self.ty, m, false) {
+            "Parameter" => Ok(crate::field::new_parameter(&self.name)),
+            "Title" => Ok(Value::from(self.title.as_str())),
+            "ValueType" => {
+                let en = crate::spec::output_param_en(&self.name).unwrap_or("");
+                if matches!(
+                    en,
+                    "Title" | "AppearanceTemplate" | "ChartType.SaveColorsKey"
+                ) {
+                    let s = bsl_stdlib::TypeDescription::new(
+                        &[TypeId::STRING],
+                        None,
+                        None,
+                        None,
+                        None,
+                        ex.runtime(),
+                    );
+                    Ok(bsl_stdlib::new_type_description(s))
+                } else {
+                    Ok(empty_types(ex))
+                }
+            }
+            "Use" => Ok(platform_catalog::catalog()
+                .find_type("DataCompositionParameterUse")
+                .and_then(|t| bsl_stdlib::enums::enum_value(t, "Auto"))
+                .unwrap_or(Value::Undefined)),
+            "Visible" => Ok(Value::Bool(true)),
+            "DenyIncompleteValues" | "ValueListAllowed" | "QuickChoice" => Ok(Value::Bool(false)),
+            "AvailableValues" => Ok(Value::Undefined),
+            "Mask" | "ChoiceForm" | "EditFormat" => Ok(Value::from("")),
+            "ChoiceFoldersAndItems" => Ok(default_folders_and_items_use()),
+            "TypeLink" => Ok(new_part("DataCompositionTypeLink")),
+            other => Err(refuse_in(PARAMS, other)),
+        }
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(refuse_in(PARAMS, catalog_member(self.ty, m, false)))
+    }
+    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        match catalog_member(self.ty, m, true) {
+            "GetChoiceParameters" => Ok(new_part("DataCompositionChoiceParameters")),
+            "GetChoiceParameterLinks" => Ok(new_part("DataCompositionChoiceParameterLinks")),
             other => Err(refuse_in(PARAMS, other)),
         }
     }
@@ -958,18 +1132,16 @@ impl AvailParam {
         Ok(v)
     }
 
-    fn check_edit(&self) -> CallResult<()> {
-        if self
-            .param
-            .as_ref()
-            .is_some_and(|p| p.prop_value(EDIT_READ).is_some())
-        {
-            return Err(refuse_in(
-                PARAMS,
-                "параметры редактирования параметра схемы",
-            ));
-        }
-        Ok(())
+    fn edit_param(&self, param_ru: &str) -> CallResult<Option<Value>> {
+        let Some(p) = &self.param else {
+            return Ok(None);
+        };
+        edit_param_of(
+            std::slice::from_ref(p),
+            param_ru,
+            PARAMS,
+            "параметры редактирования параметра схемы",
+        )
     }
 }
 
@@ -1000,16 +1172,30 @@ impl HostObject for AvailParam {
             "ValueListAllowed" => Ok(Value::Bool(p.is_some_and(|p| flag(p, "ValueListAllowed")))),
             "AvailableValues" => available_values(p, PARAMS),
             "QuickChoice" => {
-                self.check_edit()?;
+                if let Some(Value::Bool(b)) = self.edit_param("БыстрыйВыбор")? {
+                    return Ok(Value::Bool(b));
+                }
                 let t = self.value_type(ex)?;
                 quick_choice(ex, &t, PARAMS)
             }
-            "Mask" | "ChoiceForm" | "EditFormat" => {
-                self.check_edit()?;
-                Ok(Value::from(""))
-            }
+            "Mask" => Ok(self.edit_param("Маска")?.unwrap_or_else(|| Value::from(""))),
+            "ChoiceForm" => Ok(self
+                .edit_param("ФормаВыбора")?
+                .unwrap_or_else(|| Value::from(""))),
+            "EditFormat" => Ok(self
+                .edit_param("ФорматРедактирования")?
+                .unwrap_or_else(|| Value::from(""))),
+            "ChoiceFoldersAndItems" => Ok(self
+                .edit_param("ВыборГруппИЭлементов")?
+                .filter(|v| !matches!(v, Value::Undefined))
+                .unwrap_or_else(default_folders_and_items_use)),
             "TypeLink" => {
-                self.check_edit()?;
+                if self.edit_param("СвязьПоТипу")?.is_some() {
+                    return Err(refuse_in(
+                        PARAMS,
+                        "параметры редактирования параметра схемы",
+                    ));
+                }
                 Ok(new_part("DataCompositionTypeLink"))
             }
             other => Err(refuse_in(PARAMS, other)),
@@ -1021,11 +1207,21 @@ impl HostObject for AvailParam {
     fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         match catalog_member(self.ty, m, true) {
             "GetChoiceParameters" => {
-                self.check_edit()?;
+                if self.edit_param("ПараметрыВыбора")?.is_some() {
+                    return Err(refuse_in(
+                        PARAMS,
+                        "параметры редактирования параметра схемы",
+                    ));
+                }
                 Ok(new_part("DataCompositionChoiceParameters"))
             }
             "GetChoiceParameterLinks" => {
-                self.check_edit()?;
+                if self.edit_param("СвязиПараметровВыбора")?.is_some() {
+                    return Err(refuse_in(
+                        PARAMS,
+                        "параметры редактирования параметра схемы",
+                    ));
+                }
                 Ok(new_part("DataCompositionChoiceParameterLinks"))
             }
             other => Err(refuse_in(PARAMS, other)),

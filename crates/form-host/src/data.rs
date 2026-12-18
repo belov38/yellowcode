@@ -885,6 +885,13 @@ impl HostObject for FormRow {
 }
 
 pub(crate) fn applied_name(ex: &Execution, v: &Value) -> Option<String> {
+    if let Value::Object(o) = v
+        && let Some(ext) = o
+            .as_any()
+            .downcast_ref::<crate::extmd_obj::ExternalReportObject>()
+    {
+        return Some(ext.applied_name_ru());
+    }
     let t = v.type_id();
     ex.runtime().types().app_type(t).map(|i| i.name_ru.clone())
 }
@@ -1157,6 +1164,13 @@ const REPORT_COMPOSER: &str = "КомпоновщикНастроек";
 const REPORT_TYPE_ID: &str = "ИдентификаторТипаОтчета";
 
 fn report_type_id(ex: &Execution, v: &Value) -> Option<String> {
+    if let Value::Object(o) = v
+        && let Some(ext) = o
+            .as_any()
+            .downcast_ref::<crate::extmd_obj::ExternalReportObject>()
+    {
+        return ext.report_type_id_string();
+    }
     let info = ex.runtime().types().app_type(v.type_id())?;
     if !info.name_ru.starts_with("ОтчетОбъект.") {
         return None;

@@ -46,8 +46,13 @@ pub(crate) fn apply(
             composer_attrs.push(id);
         }
     }
+    let auto_show_state = tables
+        .guids
+        .get("FormBagKey21Enum")
+        .ok_or_else(|| Refusal::Table("FormBagKey21Enum".into()))?;
     let cx = Rules {
         ws,
+        auto_show_state,
         kinds,
         dl_attrs,
         composer_attrs,
@@ -126,6 +131,7 @@ pub(crate) fn table_bag_21_hits(d: &DecodedForm, tables: &UpgradeTables) -> usiz
 
 struct Rules<'a> {
     ws: &'a WriterSet,
+    auto_show_state: &'a str,
     kinds: FieldKinds,
     dl_attrs: Vec<String>,
     composer_attrs: Vec<String>,
@@ -264,7 +270,7 @@ fn form_rules(form: &mut Item, cx: &Rules<'_>, stats: &mut Stats) -> Result<(), 
         stats,
         "rt: form empty-handler events dropped",
     );
-    let mut pairs: Vec<(Node, Node)> = Vec::with_capacity(k + 2);
+    let mut pairs: Vec<(Node, Node)> = Vec::with_capacity(k + 3);
     for i in 0..k {
         pairs.push((
             form.body.get(19 + 2 * i).ok_or(Refusal::FormBag)?.clone(),
@@ -274,6 +280,18 @@ fn form_rules(form: &mut Item, cx: &Rules<'_>, stats: &mut Stats) -> Result<(), 
     let has = |pairs: &[(Node, Node)], key: &str| pairs.iter().any(|(k, _)| k.text() == Some(key));
     let mut added = 0;
     if has(&pairs, "7") {
+        if !has(&pairs, "21") {
+            pairs.push((
+                Node::atom("21"),
+                Node::list(vec![
+                    Node::str("#"),
+                    Node::atom(cx.auto_show_state),
+                    Node::int(0),
+                ]),
+            ));
+            stats.hit("rt: form bag key 21 added with 7");
+            added += 1;
+        }
         for (key, value) in &cx.ws.form_bag_with_key7 {
             if !has(&pairs, key) {
                 pairs.push((

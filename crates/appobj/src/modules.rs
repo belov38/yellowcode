@@ -164,6 +164,7 @@ struct Unprefixed<'a> {
     names: &'a AppNamesImpl,
     base: &'a str,
     methods: &'a HashSet<String>,
+    extra_attrs: &'a HashSet<String>,
 }
 
 impl AppNames for Unprefixed<'_> {
@@ -177,6 +178,9 @@ impl AppNames for Unprefixed<'_> {
         self.names.global_method(name, ctx)
     }
     fn context_value(&self, _module: &str, name: &str) -> Option<ContextValue> {
+        if self.extra_attrs.contains(&fold_name(name)) {
+            return Some(ContextValue::Member);
+        }
         self.names.context_value(self.base, name)
     }
     fn context_method(&self, _module: &str, name: &str) -> bool {
@@ -301,13 +305,23 @@ impl Modules {
     pub fn with_extensions(mut self, model: &AppModel, facts: &[crate::ExtensionFacts]) -> Modules {
         let mut order: Vec<usize> = (0..facts.len()).collect();
         order.sort_by_key(|&i| match facts.get(i).map(|e| &e.row) {
-            Some(Ok(row)) => (false, row.order, Some(row.id), i),
-            _ => (true, 0, None, i),
+            Some(Ok(row)) => (
+                false,
+                row.purpose_code,
+                row.scope_code,
+                row.order,
+                Some(row.id),
+                i,
+            ),
+            _ => (true, 0, 0, 0, None, i),
         });
         for i in order {
             let Some(e) = facts.get(i) else {
                 continue;
             };
+            if matches!(&e.info, Ok(info) if !info.active) {
+                continue;
+            }
             let safe = match &e.info {
                 Ok(info) if !info.security_profile.is_empty() => {
                     Err(format!("расширение «{}» с профилем безопасности", e.name))
@@ -481,6 +495,69 @@ impl Modules {
         self.entry(m).map(|e| e.name.as_str())
     }
 
+    pub fn compile_extension_form(
+        &self,
+        ext_name: &str,
+        base_module_name: &str,
+        text: &str,
+        extra_attrs: &[String],
+    ) -> Got {
+        let full_name = format!("{ext_name} {base_module_name}");
+        let mut methods = HashSet::new();
+        if let Some(b) = self.module_ref(base_module_name)
+            && let Ok(base) = self.compiled(b)
+        {
+            methods.extend(base.methods.iter().map(|m| m.name.folded.to_string()));
+        }
+        let attr_set: HashSet<String> = extra_attrs.iter().map(|a| fold_name(a)).collect();
+        let mut sorted: Vec<&String> = methods.iter().collect();
+        sorted.sort();
+        let mut sorted_attrs: Vec<&String> = attr_set.iter().collect();
+        sorted_attrs.sort();
+        let mut digest = Sha256::new();
+        digest.update(text.as_bytes());
+        for m in sorted {
+            digest.update([0]);
+            digest.update(m.as_bytes());
+        }
+        digest.update([1]);
+        for a in sorted_attrs {
+            digest.update([0]);
+            digest.update(a.as_bytes());
+        }
+        let hash: [u8; 32] = digest.finalize().into();
+        let ctx = ExecContext::Server;
+        let key = Key {
+            text: hash,
+            names: self.names.fingerprint(),
+            module: full_name.clone(),
+            kind: kind_bytes(ModuleKind::Form),
+            context: ctx,
+            compat: self.compat,
+        };
+        self.cache
+            .get_or_compile(key, || {
+                let unprefixed = Unprefixed {
+                    names: &self.names,
+                    base: base_module_name,
+                    methods: &methods,
+                    extra_attrs: &attr_set,
+                };
+                let o = CompileOptions {
+                    module_name: &full_name,
+                    kind: ModuleKind::Form,
+                    context: ctx,
+                    compat: self.compat,
+                    catalog: platform_catalog::catalog(),
+                    app: &unprefixed,
+                    extension: Some(ext_name),
+                };
+                let src = SourceText::from_module_utf8(&full_name, text.as_bytes());
+                compile(&src, &o)
+            })
+            .map_err(ModuleError::Compile)
+    }
+
     pub fn compiled(&self, m: ModuleRef) -> Got {
         let e = self.entry(m).ok_or(ModuleError::InvalidRef(m))?;
         e.compiled
@@ -519,10 +596,12 @@ impl Modules {
             compat: self.compat,
         };
         self.cache.get_or_compile(key, || {
+            let empty_attrs = HashSet::new();
             let unprefixed = extension.map(|x| Unprefixed {
                 names: &self.names,
                 base: &x.base,
                 methods: &methods,
+                extra_attrs: &empty_attrs,
             });
             let app: &dyn AppNames = match &unprefixed {
                 Some(u) => u,

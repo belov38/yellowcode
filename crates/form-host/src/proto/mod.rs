@@ -1,3 +1,4 @@
+pub mod adopted;
 pub(crate) mod appearance;
 pub(crate) mod autoitems;
 mod call;
@@ -18,6 +19,7 @@ pub mod descr;
 mod details;
 mod dlist;
 pub(crate) mod elements;
+pub mod extmd;
 pub mod files;
 pub(crate) mod fo;
 mod generated;

@@ -92,6 +92,7 @@ pub(super) struct FirstCursor<'a> {
     slots: Option<PaidVec<Slot>>,
     slot_flags: Option<PaidVec<bool>>,
     ed_state: Option<EdState<'a>>,
+    uniform_kind: u8,
     ready: bool,
     iter: Option<RowIter<'a>>,
     row: Option<PaidRow>,
@@ -133,38 +134,49 @@ impl<'a> FirstCursor<'a> {
         if step.secured && step.chart_layout.is_some() && chart_has_areas {
             return Err(areas_later());
         }
-        assert!(
-            cx.env
-                .memory
-                .zip(cx.env.lease)
-                .is_some_and(|(memory, lease)| {
+        if let Some(memory) = cx.env.memory {
+            let same = |res: Option<&memory_budget::Reservation>| {
+                res.is_some_and(|r| memory.budget.same_scope(r.budget()))
+            };
+            assert!(
+                cx.env.lease.is_some_and(|lease| {
                     lease.category() == memory_budget::Category::Execution
                         && memory.budget.same_scope(lease.budget())
-                        && memory.budget.same_scope(ext.slots.reservation().budget())
-                        && memory
-                            .budget
-                            .same_scope(ext.ext_flag_fields.reservation().budget())
-                        && memory
-                            .budget
-                            .same_scope(ext.physical_values.reservation().budget())
+                        && same(ext.slots.reservation())
+                        && same(ext.ext_flag_fields.reservation())
+                        && same(ext.physical_values.reservation())
                         && ext
                             .requested_kinds
                             .as_ref()
-                            .is_none_or(|req| memory.budget.same_scope(req.reservation().budget()))
-                        && memory
-                            .budget
-                            .same_scope(ext.value_check.reference_tags.reservation().budget())
-                        && memory
-                            .budget
-                            .same_scope(ext.shared_checks.reservation().budget())
-                        && ext.shared_checks.iter().all(|check| {
-                            memory
-                                .budget
-                                .same_scope(check.value.reference_tags.reservation().budget())
-                        })
+                            .is_none_or(|req| same(req.reservation()))
+                        && same(ext.value_check.reference_tags.reservation())
+                        && same(ext.shared_checks.reservation())
+                        && ext
+                            .shared_checks
+                            .iter()
+                            .all(|check| same(check.value.reference_tags.reservation()))
                 }),
-            "managed accounting request/lease scope invariant"
-        );
+                "managed accounting request/lease scope invariant"
+            );
+        } else {
+            assert!(
+                ext.slots.reservation().is_none()
+                    && ext.ext_flag_fields.reservation().is_none()
+                    && ext.physical_values.reservation().is_none()
+                    && ext
+                        .requested_kinds
+                        .as_ref()
+                        .is_none_or(|req| req.reservation().is_none())
+                    && ext.value_check.reference_tags.reservation().is_none()
+                    && ext.shared_checks.reservation().is_none()
+                    && ext.shared_checks.iter().all(|check| check
+                        .value
+                        .reference_tags
+                        .reservation()
+                        .is_none()),
+                "ordinary accounting cursor must not hold managed reservations"
+            );
+        }
         let mut fields = PaidVec::new(0, &cx.mem)?;
         if let Some(ed) = ext.ed {
             for field in [
@@ -331,6 +343,7 @@ impl<'a> FirstCursor<'a> {
             slots: None,
             slot_flags: None,
             ed_state,
+            uniform_kind: 2,
             ready: false,
             iter: None,
             row: None,
@@ -524,7 +537,17 @@ impl<'a> FirstCursor<'a> {
             .as_mut()
             .ok_or_else(|| fatal("closed subconto cursor"))?;
         accounts.sort_unstable_by_key(|entry| entry.id);
+        let uniform_kind = if step.account_cond_kind {
+            let mut kinds = accounts.iter().map(|entry| entry.kind);
+            match kinds.next() {
+                Some(first) if first <= 1 && kinds.all(|k| k == first) => first,
+                _ => 2,
+            }
+        } else {
+            2
+        };
         let no_accounts = accounts.is_empty();
+        self.uniform_kind = uniform_kind;
         let ext = ext1(step)?;
         if no_accounts {
             if let BalanceAreasL::Unseparated(t) = &step.areas {
@@ -1323,7 +1346,12 @@ impl<'a> FirstCursor<'a> {
                 .get(side)
                 .ok_or_else(|| fatal("subconto side offset"))?;
             *slot(&mut out, raw::DIMS)? = value(row, account)?.clone();
-            *slot(&mut out, raw::DIMS + 1)? = QValue::Number(Number::from(u32::from(entry.kind)));
+            let emitted_kind = if step.account_cond_kind {
+                self.uniform_kind
+            } else {
+                entry.kind
+            };
+            *slot(&mut out, raw::DIMS + 1)? = QValue::Number(Number::from(u32::from(emitted_kind)));
             for (pos, dim) in step.dims.iter().enumerate() {
                 let field = *dim
                     .main

@@ -374,13 +374,15 @@ impl Application {
         } else if let Some(area) = &o.options.data_area {
             o.store = area.bind(o.store)?;
         }
-        if let Some(why) = crate::extensions::whole_refusal(&o.options.extensions) {
+        let mut model = AppModel::build(o.config)?;
+        if let Some(why) =
+            crate::extensions::whole_refusal(&o.options.extensions, &model.subscriptions)
+        {
             o.store = Arc::new(crate::extensions::RefusingStore {
                 inner: o.store,
                 why,
             });
         }
-        let mut model = AppModel::build(o.config)?;
         model.bind(o.store.storage())?;
         let compat = compat_of(&model)?;
         let rights = RightsMatrix::build(&model.config);

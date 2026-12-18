@@ -60,6 +60,9 @@ pub struct FormSession {
     form_changes: std::collections::HashMap<String, u32>,
     stored_read: std::collections::HashSet<String>,
     settings_user: String,
+    ext_md: std::sync::Arc<std::sync::RwLock<super::extmd::ExtMdRegistry>>,
+    opened_ext:
+        std::collections::HashMap<String, (std::sync::Arc<super::extmd::LoadedExtMd>, String)>,
 }
 
 fn xml(status: u16, body: String) -> Response {
@@ -417,6 +420,8 @@ impl FormSession {
             form_changes: std::collections::HashMap::new(),
             stored_read: std::collections::HashSet::new(),
             settings_user: String::new(),
+            ext_md: std::sync::Arc::new(std::sync::RwLock::new(super::extmd::ExtMdRegistry::new())),
+            opened_ext: std::collections::HashMap::new(),
         }
     }
 
@@ -461,6 +466,28 @@ impl FormSession {
 
     pub fn set_settings_user(&mut self, name: &str) {
         self.settings_user = name.to_string();
+    }
+
+    pub fn set_ext_md(
+        &mut self,
+        reg: std::sync::Arc<std::sync::RwLock<super::extmd::ExtMdRegistry>>,
+    ) {
+        self.ext_md = reg;
+    }
+
+    pub fn ext_md(&self) -> &std::sync::Arc<std::sync::RwLock<super::extmd::ExtMdRegistry>> {
+        &self.ext_md
+    }
+
+    fn resolve_ext_form(
+        &self,
+        raw_id: &str,
+    ) -> Option<(std::sync::Arc<super::extmd::LoadedExtMd>, String)> {
+        let decoded = percent_decode(raw_id);
+        if !decoded.starts_with("urn:form:ext:") {
+            return None;
+        }
+        self.ext_md.read().ok()?.lookup_form_urn(&decoded)
     }
 
     fn read_stored(&mut self, app: &Application, id: &str, name: &str) -> Result<(), Response> {
@@ -785,7 +812,7 @@ impl FormSession {
                     | "getFieldInfo"
                     | "getAppearanceRestriction"),
                 ),
-            ) => match self.composer_request(app, cmd, body) {
+            ) => match self.composer_request(app, exs, cmd, body) {
                 Ok(body) => xml(200, body),
                 Err(e) => failed(e, &format!("dcs?cmd={cmd}"), "Отказ"),
             },
@@ -821,6 +848,48 @@ impl FormSession {
             }
             ("POST", "/e1cib/logForm", Some("query")) => {
                 let seq = self.next_seq(0);
+                let ext_open = extract_query_key(body).and_then(|key| {
+                    self.ext_md
+                        .read()
+                        .ok()
+                        .and_then(|reg| reg.lookup_by_form_key(&key))
+                        .map(|(ext, internal_key)| (key, ext, internal_key))
+                });
+                if let Some((orig_key, ext, internal_key)) = ext_open {
+                    let rewritten_body = replace_query_key(body, &orig_key, &internal_key);
+                    let _guard =
+                        super::extmd::ActiveExtGuard::enter(Some(std::sync::Arc::clone(&ext)));
+                    return match self.open(app, exs, &rewritten_body, seq, true) {
+                        Ok((body, opened)) => {
+                            let custom_form = opened
+                                .form_id
+                                .strip_prefix("urn:form:md:0:")
+                                .and_then(|u| ext.forms.iter().find(|f| f.id.to_string() == u));
+                            let (ext_form_id, alt_form_id) = match custom_form {
+                                Some(f) => (ext.custom_form_urn(f), Some(ext.wrapper_urn())),
+                                None => (ext.wrapper_urn(), None),
+                            };
+                            let rewritten = super::extmd::rewrite_query_answer(
+                                &ext,
+                                &ext_form_id,
+                                alt_form_id.as_deref(),
+                                &self.tokens.confver,
+                                &cfg.id.to_string(),
+                                custom_form,
+                                &body,
+                            );
+                            self.opened_ext.insert(
+                                opened.fid.to_lowercase(),
+                                (std::sync::Arc::clone(&ext), ext_form_id),
+                            );
+                            self.forms.push(opened);
+                            xml(200, rewritten)
+                        }
+                        Err(Ok(QueryError::Cancelled)) => form_unavailable(),
+                        Err(Ok(e)) => failed(e, "logForm?cmd=query", "Отказ при открытии формы"),
+                        Err(Err(r)) => r,
+                    };
+                }
                 if let Ok(ex) = exs.execution(app)
                     && let Some(denied) = super::query::view_denied(app, ex, body)
                 {
@@ -937,6 +1006,10 @@ impl FormSession {
                     Ok(ex) => ex,
                     Err(e) => return text(500, e.into_bytes()),
                 };
+                let ext_entry = self.opened_ext.get(&fid.to_lowercase()).cloned();
+                let _ext_guard = super::extmd::ActiveExtGuard::enter(
+                    ext_entry.as_ref().map(|(e, _)| std::sync::Arc::clone(e)),
+                );
                 let Some(o) = self.forms.get_mut(k) else {
                     return xml(400, unknown_form_body(BASE));
                 };
@@ -949,6 +1022,12 @@ impl FormSession {
                 } else {
                     super::call::call_without_context(app, ex, o, body)
                 };
+                let r = r.map(|body| match &ext_entry {
+                    Some((ext, ext_form_id)) => {
+                        super::extmd::rewrite_call_answer(ext, ext_form_id, &body)
+                    }
+                    None => body,
+                });
                 o.counters = counters;
                 if let Some(fid_lc) = call_fid_lc {
                     let req_fop = super::call::request_fop(body);
@@ -1370,7 +1449,9 @@ impl FormSession {
                     }
                 }
                 for fid in &closing {
-                    self.call_fop.remove(&fid.to_lowercase());
+                    let lc = fid.to_lowercase();
+                    self.call_fop.remove(&lc);
+                    self.opened_ext.remove(&lc);
                 }
                 for f in self
                     .forms
@@ -1440,9 +1521,21 @@ impl FormSession {
                 }
             }
             ("GET", "/e1cib/logForm", Some("elements")) => {
-                let Some(id) = query(path, "formId") else {
+                let Some(raw_id) = query(path, "formId") else {
                     return xml(400, unknown_form_body(BASE));
                 };
+                let ext_hit = self.resolve_ext_form(raw_id);
+                let _ext_guard = super::extmd::ActiveExtGuard::enter(
+                    ext_hit.as_ref().map(|(e, _)| std::sync::Arc::clone(e)),
+                );
+                let cfg: &Configuration = ext_hit
+                    .as_ref()
+                    .map(|(e, _)| e.overlay_cfg.as_ref())
+                    .unwrap_or(cfg);
+                let id = ext_hit
+                    .as_ref()
+                    .map(|(_, internal)| internal.as_str())
+                    .unwrap_or(raw_id);
                 if let Some(r) = self.unopened(id, "elements") {
                     return r;
                 }
@@ -1466,7 +1559,13 @@ impl FormSession {
                     Err(e) => return text(500, e.into_bytes()),
                 };
                 match super::elements::elements_with(cfg, id, &manual, &rights) {
-                    Ok(body) => xml(200, body),
+                    Ok(body) => {
+                        let body = match &ext_hit {
+                            Some((ext, _)) => super::extmd::rewrite_elements_answer(ext, &body),
+                            None => body,
+                        };
+                        xml(200, body)
+                    }
                     Err(DescrError::UnknownForm) => xml(400, unknown_form_body(BASE)),
                     Err(DescrError::Unobserved(what)) => {
                         not_implemented(&format!("elements of {what}"))
@@ -1474,9 +1573,21 @@ impl FormSession {
                 }
             }
             ("GET", "/e1cib/logForm", Some("layouter")) => {
-                let Some(id) = query(path, "formId") else {
+                let Some(raw_id) = query(path, "formId") else {
                     return xml(400, unknown_form_body(BASE));
                 };
+                let ext_hit = self.resolve_ext_form(raw_id);
+                let _ext_guard = super::extmd::ActiveExtGuard::enter(
+                    ext_hit.as_ref().map(|(e, _)| std::sync::Arc::clone(e)),
+                );
+                let cfg: &Configuration = ext_hit
+                    .as_ref()
+                    .map(|(e, _)| e.overlay_cfg.as_ref())
+                    .unwrap_or(cfg);
+                let id = ext_hit
+                    .as_ref()
+                    .map(|(_, internal)| internal.as_str())
+                    .unwrap_or(raw_id);
                 if let Some(r) = self.unopened(id, "layouter") {
                     return r;
                 }
@@ -1506,9 +1617,21 @@ impl FormSession {
                 r
             }
             ("GET", "/e1cib/logForm", Some("dataDescrWMethods")) => {
-                let Some(id) = query(path, "formId") else {
+                let Some(raw_id) = query(path, "formId") else {
                     return xml(400, unknown_form_body(BASE));
                 };
+                let ext_hit = self.resolve_ext_form(raw_id);
+                let _ext_guard = super::extmd::ActiveExtGuard::enter(
+                    ext_hit.as_ref().map(|(e, _)| std::sync::Arc::clone(e)),
+                );
+                let cfg: &Configuration = ext_hit
+                    .as_ref()
+                    .map(|(e, _)| e.overlay_cfg.as_ref())
+                    .unwrap_or(cfg);
+                let id = ext_hit
+                    .as_ref()
+                    .map(|(_, internal)| internal.as_str())
+                    .unwrap_or(raw_id);
                 if let Some(r) = self.unopened(id, "dataDescrWMethods") {
                     return r;
                 }
@@ -1609,7 +1732,11 @@ impl FormSession {
         custom: Option<&super::customize::Customization>,
         opened: Option<&super::query::Opened>,
     ) -> Result<(String, String), Response> {
-        let cfg: &Configuration = &app.model().config;
+        let ext_active = super::extmd::active_ext();
+        let cfg: &Configuration = ext_active
+            .as_deref()
+            .map(|e| e.overlay_cfg.as_ref())
+            .unwrap_or(&app.model().config);
         let (manual, mut rights) = match exs.execution(app) {
             Ok(ex) => {
                 if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
@@ -1959,7 +2086,10 @@ impl FormSession {
         super::characteristic::with_columns(&layout, &cols, &c.order, &widths).unwrap_or(layout)
     }
 
-    fn settings_list(&self, list_fid: &str) -> Result<&super::rows::ListRef, QueryError> {
+    fn settings_form_and_list(
+        &self,
+        list_fid: &str,
+    ) -> Result<(&super::query::Opened, &super::rows::ListRef), QueryError> {
         let form = self
             .forms
             .iter()
@@ -1968,13 +2098,17 @@ impl FormSession {
                 QueryError::Unobserved("the settings of a list of no opened form".into())
             })?;
         match form.lists.as_slice() {
-            [l] => Ok(l),
+            [l] => Ok((form, l)),
             _ => Err(QueryError::Unobserved(format!(
                 "the settings of a list of the form {} with {} lists",
                 form.form_id,
                 form.lists.len()
             ))),
         }
+    }
+
+    fn settings_list(&self, list_fid: &str) -> Result<&super::rows::ListRef, QueryError> {
+        self.settings_form_and_list(list_fid).map(|(_, l)| l)
     }
 
     fn open_list_settings(
@@ -2002,11 +2136,35 @@ impl FormSession {
     fn composer_request(
         &self,
         app: &Application,
+        exs: &mut dyn ExecSource,
         cmd: &str,
         body: &[u8],
     ) -> Result<String, QueryError> {
         let cfg: &Configuration = &app.model().config;
         let v85 = super::session::window_interface(cfg) == "Версия8_5";
+        if let Some(ext) = extract_xml_tag_text(body, "reportObjectType").and_then(|uuid| {
+            self.ext_md
+                .read()
+                .ok()
+                .and_then(|reg| reg.lookup_by_report_uuid(&uuid))
+        }) {
+            if cmd == "getAppearanceRestriction" {
+                return Ok(super::dcs::appearance_restriction(false, v85));
+            }
+            if cmd != "getChildFields" && cmd != "getFieldInfo" {
+                return Err(QueryError::Unobserved(format!("dcs?cmd={cmd} of a report")));
+            }
+            let schema = ext.main_dcs_xml.as_deref().ok_or_else(|| {
+                QueryError::Unobserved(format!(
+                    "dcs?cmd={cmd} of the external report {} without a main schema",
+                    ext.name
+                ))
+            })?;
+            if cmd == "getFieldInfo" {
+                return super::report_fields::field_info(body, schema);
+            }
+            return super::report_fields::child_fields(&ext.overlay_cfg, body, schema);
+        }
         if let Some(report) = super::report_fields::report_of(cfg, body) {
             if cmd == "getAppearanceRestriction" {
                 return Ok(super::dcs::appearance_restriction(false, v85));
@@ -2045,7 +2203,11 @@ impl FormSession {
                 "dcs?cmd={cmd} of a list without its settings form"
             )));
         }
-        let l = self.settings_list(&list_fid)?;
+        let (opened, l) = self.settings_form_and_list(&list_fid)?;
+        if cmd == "getInitialInfo" {
+            let query_text = self.list_query_text(cfg, app, exs, opened, l);
+            return super::dcs::initial_info_for_list(cfg, app, exs, query_text.as_deref(), body);
+        }
         if l.manual.is_some() {
             return Err(QueryError::Unobserved(
                 "the settings of a list with a query of its own".into(),
@@ -2054,20 +2216,79 @@ impl FormSession {
         if l.restricted {
             return Err(QueryError::Unobserved(RESTRICTED.into()));
         }
-        if cmd == "getInitialInfo" {
-            return Ok(super::dcs::initial_info());
-        }
         let t = super::dlist::main_table(cfg, &l.main)?;
         super::dcs::child_fields(cfg, body, &t)
     }
 
+    fn list_query_text(
+        &self,
+        cfg: &Configuration,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        opened: &super::query::Opened,
+        l: &super::rows::ListRef,
+    ) -> Option<String> {
+        let mut text = if let Some(m) = &l.manual {
+            super::descr::form_xml_text(cfg, m.form)
+                .and_then(|xml| super::dlist::list_attr(&xml, &m.attr).query_text)
+        } else {
+            l.own_query.clone()
+        };
+        if let Some(list_val) = opened.form.form.property(&l.attr)
+            && let Ok(ex) = exs.execution(app)
+        {
+            let is_manual = matches!(
+                ex.get_member(&list_val, "ПроизвольныйЗапрос"),
+                Ok(bsl_vm::Value::Bool(true))
+            );
+            if (is_manual || l.manual.is_some() || l.own_query.is_some())
+                && let Ok(bsl_vm::Value::String(s)) = ex.get_member(&list_val, "ТекстЗапроса")
+            {
+                let runtime = s.to_string_lossy();
+                if !runtime.trim().is_empty() {
+                    text = Some(runtime);
+                }
+            }
+        }
+        text
+    }
+
     pub fn clear(&mut self) {
         self.forms.clear();
+        self.opened_ext.clear();
         self.settings_forms.clear();
         self.messages.clear();
         self.layout_options.clear();
         self.call_fop.clear();
     }
+}
+
+fn extract_query_key(body: &[u8]) -> Option<String> {
+    extract_xml_tag_text(body, "key")
+}
+
+fn extract_xml_tag_text(body: &[u8], tag: &str) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')).ok()?;
+    doc.descendants()
+        .find(|n| n.tag_name().name() == tag)
+        .and_then(|n| n.text())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn replace_query_key(body: &[u8], orig: &str, replacement: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(body);
+    let mut esc_orig = String::new();
+    super::xml::escape(orig, &mut esc_orig);
+    let mut esc_repl = String::new();
+    super::xml::escape(replacement, &mut esc_repl);
+    text.replacen(
+        &format!("<key>{esc_orig}</key>"),
+        &format!("<key>{esc_repl}</key>"),
+        1,
+    )
+    .into_bytes()
 }
 
 pub(crate) const RESTRICTED: &str = "the available fields of a list with restrictions of the use of its fields (УстановитьОграниченияИспользованияВ…)";

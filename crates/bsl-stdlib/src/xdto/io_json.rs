@@ -920,7 +920,9 @@ impl In<'_> {
         } else {
             match value_from_text(self.ex, self.m, &target, &text, false) {
                 Err(CallError::Host(_))
-                    if text.starts_with('{') && super::is_qname_union(self.m, &target) =>
+                    if (text.starts_with('{') && super::is_qname_union(self.m, &target))
+                        || (self.mode == ReadMode::Values
+                            && super::value_map::is_mapped_enum(self.m, &target)) =>
                 {
                     Ok(XdtoData::Value {
                         projection: None,

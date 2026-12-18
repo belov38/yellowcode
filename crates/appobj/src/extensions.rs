@@ -419,15 +419,16 @@ pub(crate) fn metadata_facts(
     {
         return Err(why.clone());
     }
+    let mut active = Vec::new();
     for e in facts {
         match &e.info {
-            Ok(i) if i.active => {}
-            Ok(_) => return Err(format!("расширение «{}» не активно", e.name)),
+            Ok(i) if i.active => active.push(e),
+            Ok(_) => {}
             Err(why) => return Err(format!("расширение «{}»: {why}", e.name)),
         }
     }
-    facts
-        .iter()
+    active
+        .into_iter()
         .map(|e| match &e.structure {
             Ok(s) => Ok((e, s)),
             Err(why) => Err(format!("расширение «{}»: {why}", e.name)),
@@ -508,13 +509,22 @@ pub(crate) struct Refusals {
     >,
 }
 
-pub(crate) fn whole_refusal(facts: &[crate::ExtensionFacts]) -> Option<String> {
+pub(crate) fn whole_refusal(
+    facts: &[crate::ExtensionFacts],
+    composed_subs: &[crate::model::SubscriptionDef],
+) -> Option<String> {
     facts.iter().find_map(|e| {
         if let Some(why) = &e.unreadable {
             Some(format!("расширение «{}» не прочитано: {why}", e.name))
+        } else if matches!(&e.info, Ok(info) if !info.active) {
+            None
         } else {
             e.subscriptions
-                .first()
+                .iter()
+                .find(|s| {
+                    let want = fold_name(s);
+                    !composed_subs.iter().any(|c| fold_name(&c.name) == want)
+                })
                 .map(|s| format!("расширение «{}» подписано на событие ({s})", e.name))
         }
     })
@@ -523,7 +533,7 @@ pub(crate) fn whole_refusal(facts: &[crate::ExtensionFacts]) -> Option<String> {
 pub(crate) fn blocks_all(app: &Application) -> Option<String> {
     app.extension_refusals
         .global
-        .get_or_init(|| whole_refusal(&app.options().extensions))
+        .get_or_init(|| whole_refusal(&app.options().extensions, &app.model().subscriptions))
         .clone()
 }
 
@@ -823,6 +833,9 @@ impl Index {
         }
         let mut targets = std::collections::HashMap::new();
         for (i, e) in app.options().extensions.iter().enumerate() {
+            if matches!(&e.info, Ok(info) if !info.active) {
+                continue;
+            }
             for x in &e.intercepts {
                 if app
                     .modules()

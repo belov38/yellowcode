@@ -1091,6 +1091,17 @@ fn table_no_expand_tree(form_text: &str, table_name: &str) -> bool {
         && child("InitialTreeView").is_none_or(|v| v == "NoExpand")
 }
 
+fn table_representation(form_text: &str, table_name: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(form_text).ok()?;
+    let t = doc.descendants().find(|n| {
+        n.is_element() && n.tag_name().name() == "Table" && n.attribute("name") == Some(table_name)
+    })?;
+    t.children()
+        .find(|c| c.is_element() && c.tag_name().name() == "Representation")
+        .and_then(|c| c.text())
+        .map(|s| s.trim().to_string())
+}
+
 fn default_of(cfg: &Configuration, k: &str, n: &str, role: impl Fn(&str) -> bool) -> bool {
     let Some(kind) = ObjKind::from_word(k).map(|k| k.md_kind()) else {
         return false;
@@ -1106,6 +1117,7 @@ fn default_of(cfg: &Configuration, k: &str, n: &str, role: impl Fn(&str) -> bool
         MdKind::DocumentJournal => &["DefaultListForm", "DefaultForm"],
         MdKind::InformationRegister => &["DefaultListForm", "DefaultRecordForm"],
         MdKind::AccumulationRegister => &["DefaultListForm"],
+        MdKind::ChartOfAccounts => &["DefaultListForm", "DefaultChoiceForm"],
         _ => &[],
     };
     props.iter().any(|p| role(p))
@@ -1997,6 +2009,7 @@ fn list_tables_part(
                     o.kind,
                     MdKind::Catalog
                         | MdKind::ChartOfCharacteristicTypes
+                        | MdKind::ChartOfAccounts
                         | MdKind::Document
                         | MdKind::DocumentJournal
                         | MdKind::InformationRegister
@@ -2073,7 +2086,8 @@ fn list_tables_part(
             }
             continue;
         }
-        let folders = matches!(o.prop("Hierarchical"), Some(md_model::Value::Bool(true)))
+        let folders = o.kind != MdKind::ChartOfAccounts
+            && matches!(o.prop("Hierarchical"), Some(md_model::Value::Bool(true)))
             && !matches!(o.prop("HierarchyType"), Some(md_model::Value::Text(t)) if t == "HierarchyOfItems");
         let root = list_presentation(o);
         let mut dlp = String::new();
@@ -2093,30 +2107,84 @@ fn list_tables_part(
         let mut attrs = vec![("root", root)];
         let choose_folders =
             super::elements::folders_choice_text(form_text).as_deref() == Some(table.name.as_str());
-        if has("Create") && !choose_folders {
-            attrs.push(("alAdd", "true".to_string()));
-        }
-        if has("Copy") {
-            attrs.push(("alCopy", "true".to_string()));
-        }
-        if folders {
-            attrs.push(("alAddG", "true".to_string()));
-        }
-        let deletable = o.kind != md_model::MdKind::Catalog
-            || super::elements::interactive_delete(ex, &o.name) != Some(false);
-        for (k, c) in [
-            ("alDel", "Delete"),
-            ("alMDel", "SetDeletionMark"),
-            ("alUDel", "SetDeletionMark"),
-            ("alFind", "Find"),
-        ] {
-            if has(c) && (k != "alDel" || deletable) {
-                attrs.push((k, "true".to_string()));
+        if o.kind == MdKind::ChartOfAccounts {
+            let obj_name = o.name.clone();
+            let mut coa_right = |right: &str| -> bool {
+                (|| -> Result<bool, bsl_vm::Exception> {
+                    let md = ex.global_property("Метаданные")?;
+                    let coas = ex.get_member(&md, "ПланыСчетов")?;
+                    let target = ex.get_member(&coas, &obj_name)?;
+                    let v = ex.call_global(
+                        "ПравоДоступа",
+                        &mut [Arg::Val(Value::from(right)), Arg::Val(target)],
+                    )?;
+                    Ok(matches!(v, Value::Bool(true)))
+                })()
+                .unwrap_or(false)
+            };
+            let can_insert = coa_right("InteractiveInsert");
+            if has("Create") && !choose_folders && can_insert {
+                attrs.push(("alAdd", "true".to_string()));
             }
+            if has("Copy") && can_insert {
+                attrs.push(("alCopy", "true".to_string()));
+            }
+            if has("Delete") && coa_right("InteractiveDelete") {
+                attrs.push(("alDel", "true".to_string()));
+            }
+            if has("SetDeletionMark") {
+                let can_mark = coa_right("InteractiveSetDeletionMark");
+                let can_unmark = coa_right("InteractiveClearDeletionMark");
+                if super::session::compat_code(cfg) >= 80311 {
+                    if can_mark || can_unmark {
+                        attrs.push(("alMDel", "true".to_string()));
+                        attrs.push(("alUDel", "true".to_string()));
+                    }
+                } else {
+                    if can_mark {
+                        attrs.push(("alMDel", "true".to_string()));
+                    }
+                    if can_unmark {
+                        attrs.push(("alUDel", "true".to_string()));
+                    }
+                }
+            }
+            if has("Find") {
+                attrs.push(("alFind", "true".to_string()));
+            }
+            if has("SaveDynamicListSettings") {
+                attrs.push(("ssfid", format!("urn:form:md:20:{}", cfg.id)));
+            }
+            if has("LoadDynamicListSettings") {
+                attrs.push(("lsfid", format!("urn:form:md:19:{}", cfg.id)));
+            }
+            attrs.push(("objk", format!("{full_ru}.{}", table.name)));
+        } else {
+            if has("Create") && !choose_folders {
+                attrs.push(("alAdd", "true".to_string()));
+            }
+            if has("Copy") {
+                attrs.push(("alCopy", "true".to_string()));
+            }
+            if folders {
+                attrs.push(("alAddG", "true".to_string()));
+            }
+            let deletable = o.kind != md_model::MdKind::Catalog
+                || super::elements::interactive_delete(ex, &o.name) != Some(false);
+            for (k, c) in [
+                ("alDel", "Delete"),
+                ("alMDel", "SetDeletionMark"),
+                ("alUDel", "SetDeletionMark"),
+                ("alFind", "Find"),
+            ] {
+                if has(c) && (k != "alDel" || deletable) {
+                    attrs.push((k, "true".to_string()));
+                }
+            }
+            attrs.push(("ssfid", format!("urn:form:md:20:{}", cfg.id)));
+            attrs.push(("lsfid", format!("urn:form:md:19:{}", cfg.id)));
+            attrs.push(("objk", format!("{full_ru}.{}", table.name)));
         }
-        attrs.push(("ssfid", format!("urn:form:md:20:{}", cfg.id)));
-        attrs.push(("lsfid", format!("urn:form:md:19:{}", cfg.id)));
-        attrs.push(("objk", format!("{full_ru}.{}", table.name)));
         if matches!(o.prop("Owners"), Some(md_model::Value::RefList(l)) if !l.is_empty()) {
             let aliases = super::dlist::owner_field_aliases(cfg, &attr, o);
             let (ofni, ofnr) = if aliases.is_empty() {
@@ -2128,7 +2196,7 @@ fn list_tables_part(
             attrs.push(("ofni", ofni));
             attrs.push(("ofnr", ofnr));
         }
-        if folders {
+        if folders || o.kind == MdKind::ChartOfAccounts {
             attrs.push(("pfni", "Parent".to_string()));
             attrs.push(("pfnr", "Родитель".to_string()));
         }
@@ -2144,10 +2212,10 @@ fn list_tables_part(
         }
         dlp.push_str("</dlp>");
         let mut cr = String::new();
-        if o.kind == MdKind::Catalog
+        if matches!(o.kind, MdKind::Catalog | MdKind::ChartOfAccounts)
             && let Some((_, k)) = current.iter().find(|(id, _)| *id == table.id)
         {
-            let ty = format!("cfg:CatalogRef.{}", o.name);
+            let ty = super::dlist::ref_xml_type(o);
             let mut key = String::new();
             escape(k, &mut key);
             cr = format!(
@@ -2487,6 +2555,7 @@ fn form_of(form: &str, o: &MdObject) -> bool {
         MdKind::ChartOfCharacteristicTypes => {
             ["ПланВидовХарактеристик", "ChartOfCharacteristicTypes"]
         }
+        MdKind::ChartOfAccounts => ["ПланСчетов", "ChartOfAccounts"],
         MdKind::Document => ["Документ", "Document"],
         MdKind::DocumentJournal => ["ЖурналДокументов", "DocumentJournal"],
         MdKind::InformationRegister => ["РегистрСведений", "InformationRegister"],
@@ -3807,6 +3876,353 @@ fn type_name_of(ex: &mut Execution, v: &Value) -> String {
         .to_string()
 }
 
+const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+const NS_XS: &str = "http://www.w3.org/2001/XMLSchema";
+const NS_V8: &str = "http://v8.1c.ru/8.1/data/core";
+const NS_V8UI: &str = "http://v8.1c.ru/8.1/data/ui";
+const NS_UI_FONTS_SYS: &str = "http://v8.1c.ru/8.1/data/ui/fonts/system";
+const NS_UI_STYLE: &str = "http://v8.1c.ru/8.1/data/ui/style";
+
+fn xdto_preferred_prefix(uri: &str) -> Option<&'static str> {
+    match uri {
+        "http://v8.1c.ru/8.1/data-composition-system/core" => Some("dcscor"),
+        "http://v8.1c.ru/8.1/data-composition-system/settings" => Some("dcsset"),
+        "http://v8.1c.ru/8.1/data-composition-system/details" => Some("dcsdet"),
+        "http://v8.1c.ru/8.2/data/spreadsheet" => Some("mxl"),
+        "http://v8.1c.ru/8.1/data/enterprise" => Some("ent"),
+        "http://v8.1c.ru/8.2/managed-application/core" => Some("app"),
+        "http://v8.1c.ru/8.2/managed-application/cmi" => Some("cmi"),
+        "http://v8.1c.ru/8.2/managed-application/logform/layouter" => Some("lfl"),
+        "http://v8.1c.ru/8.2/managed-application/logform" => Some("lf"),
+        "http://v8.1c.ru/8.2/managed-application/modules" => Some("m"),
+        "http://v8.1c.ru/8.2/managed-application/user-settings" => Some("us"),
+        "http://v8.1c.ru/8.3/managed-application/logform/hippo" => Some("hlfl"),
+        "http://v8.1c.ru/8.2/managed-application/dynamic-list" => Some("dl"),
+        "http://v8.1c.ru/8.2/managed-application/dynamic-list-data" => Some("dld"),
+        "http://v8.1c.ru/8.2/mngsrv/ws" => Some("mng"),
+        _ => None,
+    }
+}
+
+fn resolve_node_qname<'a>(n: roxmltree::Node<'a, '_>, raw: &'a str) -> Option<(&'a str, &'a str)> {
+    let trimmed = raw.trim();
+    if let Some((uri, local)) = trimmed.strip_prefix('{').and_then(|r| r.split_once('}')) {
+        if !uri.is_empty() && !local.is_empty() && !local.chars().any(char::is_whitespace) {
+            return Some((uri, local));
+        }
+        return None;
+    }
+    if let Some((p, local)) = trimmed.split_once(':')
+        && !p.is_empty()
+        && !local.is_empty()
+        && !p.chars().any(char::is_whitespace)
+        && !local.chars().any(char::is_whitespace)
+        && let Some(uri) = n.lookup_namespace_uri(Some(p))
+    {
+        return Some((uri, local));
+    }
+    None
+}
+
+fn resolve_xsi_type<'a>(n: roxmltree::Node<'a, '_>) -> Option<(&'a str, &'a str)> {
+    let raw = n.attribute((NS_XSI, "type"))?;
+    match raw.split_once(':') {
+        Some((p, l)) => Some((n.lookup_namespace_uri(Some(p))?, l)),
+        None => Some((n.lookup_namespace_uri(None).unwrap_or(""), raw)),
+    }
+}
+
+fn is_qname_text_elem(n: roxmltree::Node) -> bool {
+    let ns = n.tag_name().namespace().unwrap_or("");
+    let local = n.tag_name().name();
+    if ns == NS_V8 && matches!(local, "Type" | "TypeSet") {
+        return true;
+    }
+    if local.ends_with("Color") || local == "color" {
+        return true;
+    }
+    if let Some((t_ns, t_local)) = resolve_xsi_type(n)
+        && matches!(
+            (t_ns, t_local),
+            (NS_V8, "Type") | (NS_XS, "QName") | (NS_V8UI, "Color")
+        )
+    {
+        return true;
+    }
+    false
+}
+
+struct XdtoXmlWriter<'a> {
+    out: &'a mut String,
+    scopes: Vec<std::collections::BTreeMap<String, String>>,
+}
+
+impl<'a> XdtoXmlWriter<'a> {
+    fn for_query_prop(out: &'a mut String) -> Self {
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(String::new(), "http://v8.1c.ru/8.2/mngsrv/ws".to_string());
+        for &(p, u) in yellowcode_core::remote::planner::ANSWER_PREFIXES {
+            root.insert(p.to_string(), u.to_string());
+        }
+        Self {
+            out,
+            scopes: vec![
+                root,
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+            ],
+        }
+    }
+
+    fn find_uri(&self, prefix: &str) -> Option<&str> {
+        for frame in self.scopes.iter().rev() {
+            if let Some(u) = frame.get(prefix) {
+                return Some(u.as_str());
+            }
+        }
+        None
+    }
+
+    fn find_prefix(&self, uri: &str) -> Option<&str> {
+        for frame in self.scopes.iter().rev() {
+            for (p, u) in frame {
+                if u == uri && self.find_uri(p) == Some(uri) {
+                    return Some(p.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    fn is_prefix_bound(&self, prefix: &str) -> bool {
+        self.scopes.iter().any(|f| f.contains_key(prefix))
+    }
+
+    fn ensure_prefix(&mut self, uri: &str, allow_default: bool) -> String {
+        if uri.is_empty() {
+            return String::new();
+        }
+        if uri == "http://www.w3.org/XML/1998/namespace" {
+            return "xml".to_string();
+        }
+        if let Some(p) = self.find_prefix(uri)
+            && (allow_default || !p.is_empty())
+        {
+            return p.to_string();
+        }
+        if let Some(pref) = xdto_preferred_prefix(uri)
+            && self.find_uri(pref).is_none_or(|u| u == uri)
+        {
+            if let Some(top) = self.scopes.last_mut() {
+                top.insert(pref.to_string(), uri.to_string());
+            }
+            return pref.to_string();
+        }
+        let depth = self.scopes.len();
+        let mut n = 1u64;
+        loop {
+            let cand = format!("d{depth}p{n}");
+            if !self.is_prefix_bound(&cand) {
+                if let Some(top) = self.scopes.last_mut() {
+                    top.insert(cand.clone(), uri.to_string());
+                }
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    fn format_qname(prefix: &str, local: &str) -> String {
+        if prefix.is_empty() {
+            local.to_string()
+        } else {
+            format!("{prefix}:{local}")
+        }
+    }
+
+    fn flush_current_decls(&mut self) {
+        if let Some(top) = self.scopes.last() {
+            for (p, u) in top {
+                if p.is_empty() {
+                    self.out.push_str(" xmlns=\"");
+                } else {
+                    self.out.push_str(" xmlns:");
+                    self.out.push_str(p);
+                    self.out.push_str("=\"");
+                }
+                escape(u, self.out);
+                self.out.push('"');
+            }
+        }
+    }
+
+    fn write_node(&mut self, n: roxmltree::Node) {
+        if !n.is_element() {
+            return;
+        }
+        self.scopes.push(std::collections::BTreeMap::new());
+
+        let elem_ns = n.tag_name().namespace().unwrap_or("");
+        let local = n.tag_name().name();
+        let tag = if elem_ns.is_empty() {
+            if self.find_uri("").is_some_and(|u| !u.is_empty())
+                && let Some(top) = self.scopes.last_mut()
+            {
+                top.insert(String::new(), String::new());
+            }
+            local.to_string()
+        } else if let Some(p) = self.find_prefix(elem_ns) {
+            Self::format_qname(p, local)
+        } else {
+            if let Some(top) = self.scopes.last_mut() {
+                top.insert(String::new(), elem_ns.to_string());
+            }
+            local.to_string()
+        };
+
+        let is_font = matches!(local, "Font" | "fnt" | "font")
+            || resolve_xsi_type(n) == Some((NS_V8UI, "Font"));
+        if is_font
+            && let Some(ref_val) = n.attribute("ref")
+            && let Some((ref_uri, _)) = resolve_node_qname(n, ref_val)
+        {
+            let reg = match ref_uri {
+                NS_UI_FONTS_SYS => Some("sys"),
+                NS_UI_STYLE => Some("style"),
+                _ => None,
+            };
+            if let Some(pref) = reg
+                && self.find_prefix(ref_uri).is_none()
+                && self.find_uri(pref).is_none()
+                && let Some(top) = self.scopes.last_mut()
+            {
+                top.insert(pref.to_string(), ref_uri.to_string());
+            }
+        }
+
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        for a in n.attributes() {
+            let val = if a.namespace() == Some(NS_XSI) && a.name() == "type" {
+                match resolve_xsi_type(n) {
+                    Some((uri, loc)) => {
+                        let p = self.ensure_prefix(uri, true);
+                        Self::format_qname(&p, loc)
+                    }
+                    None => a.value().to_string(),
+                }
+            } else if a.namespace().is_none()
+                && a.name() == "ref"
+                && let Some((uri, loc)) = resolve_node_qname(n, a.value())
+            {
+                let p = self.ensure_prefix(uri, true);
+                Self::format_qname(&p, loc)
+            } else {
+                a.value().to_string()
+            };
+            let qn = match a.namespace() {
+                Some(ans) => {
+                    let p = self.ensure_prefix(ans, false);
+                    Self::format_qname(&p, a.name())
+                }
+                None => a.name().to_string(),
+            };
+            attrs.push((qn, val));
+        }
+
+        let elem_kids: Vec<_> = n.children().filter(|c| c.is_element()).collect();
+        let leaf_text = if elem_kids.is_empty() {
+            let mut raw = String::new();
+            for c in n.children() {
+                if let Some(t) = c.text() {
+                    raw.push_str(t);
+                }
+            }
+            if !raw.is_empty()
+                && is_qname_text_elem(n)
+                && let Some((uri, loc)) = resolve_node_qname(n, &raw)
+            {
+                let p = self.ensure_prefix(uri, true);
+                Self::format_qname(&p, loc)
+            } else {
+                raw
+            }
+        } else {
+            String::new()
+        };
+
+        self.out.push('<');
+        self.out.push_str(&tag);
+        self.flush_current_decls();
+        for (qn, val) in &attrs {
+            self.out.push(' ');
+            self.out.push_str(qn);
+            self.out.push_str("=\"");
+            escape(val, self.out);
+            self.out.push('"');
+        }
+        if elem_kids.is_empty() && leaf_text.is_empty() {
+            self.out.push_str("/>");
+            self.scopes.pop();
+            return;
+        }
+        self.out.push('>');
+        if elem_kids.is_empty() {
+            escape(&leaf_text, self.out);
+        } else {
+            for c in elem_kids {
+                self.write_node(c);
+            }
+        }
+        self.out.push_str("</");
+        self.out.push_str(&tag);
+        self.out.push('>');
+        self.scopes.pop();
+    }
+}
+
+fn x_from_dcs_node(n: roxmltree::Node) -> yellowcode_core::remote::planner::X {
+    use yellowcode_core::remote::planner::{X, XText};
+    let mut x = X::new(n.tag_name().namespace().unwrap_or(""), n.tag_name().name());
+    for a in n.attributes() {
+        let ns = a.namespace().unwrap_or("");
+        let v = if ns == NS_XSI && a.name() == "type" {
+            match resolve_xsi_type(n) {
+                Some((uri, loc)) => XText::QName(uri.to_string(), loc.to_string()),
+                None => XText::Plain(a.value().to_string()),
+            }
+        } else if ns.is_empty()
+            && a.name() == "ref"
+            && let Some((uri, loc)) = resolve_node_qname(n, a.value())
+        {
+            XText::QName(uri.to_string(), loc.to_string())
+        } else {
+            XText::Plain(a.value().to_string())
+        };
+        x.attrs.push((ns.to_string(), a.name().to_string(), v));
+    }
+    let mut text = String::new();
+    for c in n.children() {
+        if c.is_element() {
+            x.kids.push(x_from_dcs_node(c));
+        } else if let Some(t) = c.text() {
+            text.push_str(t);
+        }
+    }
+    if !x.kids.is_empty() && text.trim().is_empty() {
+        text.clear();
+    }
+    x.text = if x.kids.is_empty()
+        && !text.is_empty()
+        && is_qname_text_elem(n)
+        && let Some((uri, loc)) = resolve_node_qname(n, &text)
+    {
+        XText::QName(uri.to_string(), loc.to_string())
+    } else {
+        XText::Plain(text)
+    };
+    x
+}
+
 fn write_xdto_typed(out: &mut String, ex: &mut Execution, v: &Value) -> Result<(), QueryError> {
     let mut what = type_name_of(ex, v);
     if let Some(fields) = bsl_stdlib::structure_fields(v) {
@@ -3845,21 +4261,44 @@ fn write_xdto_typed(out: &mut String, ex: &mut Execution, v: &Value) -> Result<(
     let doc = roxmltree::Document::parse(&text)
         .map_err(|e| QueryError::Unobserved(format!("an XDTO value of the form data: {e}")))?;
     let root = doc.root_element();
-    let ty = root
-        .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
-        .and_then(|t| {
-            let (p, l) = t.split_once(':').unwrap_or(("", t));
-            let ns = root.lookup_namespace_uri((!p.is_empty()).then_some(p))?;
-            Some(format!("{}:{l}", super::dlist::prefix_of(ns)?))
-        })
+    let (ty_ns, ty_local) = resolve_xsi_type(root)
         .ok_or_else(|| QueryError::Unobserved(format!("the type of an XDTO value: {text}")))?;
-    out.push_str("<uo:v xsi:type=\"");
-    out.push_str(&ty);
-    out.push_str("\">");
-    for c in root.children().filter(|c| c.is_element()) {
-        super::dlist::write_xml(c, out);
+    let mut writer = XdtoXmlWriter::for_query_prop(out);
+    let ty_prefix = writer.ensure_prefix(ty_ns, true);
+    let ty = XdtoXmlWriter::format_qname(&ty_prefix, ty_local);
+    let elem_kids: Vec<_> = root.children().filter(|c| c.is_element()).collect();
+    let leaf_text = if elem_kids.is_empty() {
+        let mut raw = String::new();
+        for c in root.children() {
+            if let Some(t) = c.text() {
+                raw.push_str(t);
+            }
+        }
+        if !raw.is_empty()
+            && is_qname_text_elem(root)
+            && let Some((uri, loc)) = resolve_node_qname(root, &raw)
+        {
+            let p = writer.ensure_prefix(uri, true);
+            XdtoXmlWriter::format_qname(&p, loc)
+        } else {
+            raw
+        }
+    } else {
+        String::new()
+    };
+    writer.out.push_str("<uo:v");
+    writer.flush_current_decls();
+    writer.out.push_str(" xsi:type=\"");
+    escape(&ty, writer.out);
+    writer.out.push_str("\">");
+    if elem_kids.is_empty() {
+        escape(&leaf_text, writer.out);
+    } else {
+        for c in elem_kids {
+            writer.write_node(c);
+        }
     }
-    out.push_str("</uo:v>");
+    writer.out.push_str("</uo:v>");
     Ok(())
 }
 
@@ -4020,11 +4459,12 @@ pub(crate) fn write_xdto(
     };
     let doc = roxmltree::Document::parse(&text)
         .map_err(|e| QueryError::Unobserved(format!("an XDTO value of the form data: {e}")))?;
-    out.push_str("<uo:v>");
+    let mut writer = XdtoXmlWriter::for_query_prop(out);
+    writer.out.push_str("<uo:v>");
     for c in doc.root_element().children().filter(|c| c.is_element()) {
-        super::dlist::write_xml(c, out);
+        writer.write_node(c);
     }
-    out.push_str("</uo:v>");
+    writer.out.push_str("</uo:v>");
     Ok(())
 }
 
@@ -4081,7 +4521,7 @@ fn settings_x(
     };
     let doc = roxmltree::Document::parse(&text)
         .map_err(|e| QueryError::Unobserved(format!("the settings of a composer: {e}")))?;
-    let mut x = yellowcode_core::remote::planner::X::from_node(doc.root_element(), false);
+    let mut x = x_from_dcs_node(doc.root_element());
     without_indent(&mut x);
     Ok(x)
 }
@@ -4271,7 +4711,10 @@ pub(crate) fn write_composer(
         out.push_str(&format!(
             "<fixedSettings xmlns=\"{NS_DCS_SETTINGS}\"{decls}>"
         ));
-        let mut w = Writer::new(out, &prefixes);
+        let mut w = match depth {
+            Some(d) => Writer::at_depth(out, &prefixes, d),
+            None => Writer::new(out, &prefixes),
+        };
         for k in &fixed.kids {
             w.element(k, NS_DCS_SETTINGS);
         }
@@ -5088,7 +5531,11 @@ pub(crate) fn query(
     pictures: &std::collections::BTreeMap<String, String>,
     pooled: &mut dyn FnMut(brace::Guid, &str) -> bool,
 ) -> Result<(String, Opened), QueryError> {
-    let cfg: &Configuration = &app.model().config;
+    let ext_active = super::extmd::active_ext();
+    let cfg: &Configuration = ext_active
+        .as_deref()
+        .map(|e| e.overlay_cfg.as_ref())
+        .unwrap_or(&app.model().config);
     let req = read_request(cfg, body)?;
     let mut pooled_lists: std::collections::HashMap<String, bool> =
         std::collections::HashMap::new();
@@ -5525,53 +5972,43 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
         el(&mut out, "securityInfo", SECURITY_INFO);
         el(&mut out, "assemblyVersion", conf);
         let (ctx, woc) = server_methods(&spec);
-        let methods_empty = ctx.is_empty() && woc.is_empty();
-        out.push_str(if methods_empty {
-            "<methods/>"
-        } else {
-            "<methods>"
-        });
-        for (tag, list) in [("srvMtd", &ctx), ("srvWOCMtd", &woc)] {
-            if list.is_empty() {
-                continue;
-            }
-            open(&mut out, tag, &[], false);
-            for (func, name, params) in list.iter() {
-                let p = params.len().to_string();
-                let mut a = vec![
-                    ("xmlns", "http://v8.1c.ru/8.2/managed-application/modules"),
-                    ("name", name.as_str()),
-                ];
-                if !params.is_empty() {
-                    a.push(("params", p.as_str()));
-                }
-                let marked: String = params
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (def, by_val))| *def || *by_val)
-                    .map(|(i, (def, by_val))| {
-                        format!(
-                            "<param pos=\"{i}\"{}{}/>",
-                            if *def { " def=\"true\"" } else { "" },
-                            if *by_val { " dir=\"In\"" } else { "" }
-                        )
-                    })
-                    .collect();
-                let tag = if *func { "func" } else { "proc" };
-                if marked.is_empty() {
-                    leaf(&mut out, tag, &a, "");
-                } else {
-                    open(&mut out, tag, &a, false);
-                    out.push_str(&marked);
-                    end(&mut out, tag);
-                }
-            }
-            end(&mut out, tag);
-        }
-        if !methods_empty {
-            out.push_str("</methods>");
-        }
+        write_methods(&mut out, &ctx, &woc);
         out.push_str("</moduleIds>");
+        if let Some(layers) = super::adopted::layers(cfg, t.form_id) {
+            for (layer, compiled) in layers.iter().zip(spec.ext_modules().iter()) {
+                out.push_str("<moduleIds>");
+                el(
+                    &mut out,
+                    "moduleName",
+                    &format!("{} {full_ru}.Форма", layer.ext_name),
+                );
+                el(
+                    &mut out,
+                    "contextModuleId",
+                    &super::adopted::ext_form_module_id(
+                        layer.ext_form_id,
+                        &layer.source,
+                        "3",
+                        &layer.encoded_ext_name,
+                    ),
+                );
+                el(
+                    &mut out,
+                    "woContextModuleId",
+                    &super::adopted::ext_form_module_id(
+                        layer.ext_form_id,
+                        &layer.source,
+                        "4",
+                        &layer.encoded_ext_name,
+                    ),
+                );
+                el(&mut out, "securityInfo", &layer.security_info);
+                el(&mut out, "assemblyVersion", conf);
+                let (ectx, ewoc) = module_server_methods(compiled);
+                write_methods(&mut out, &ectx, &ewoc);
+                out.push_str("</moduleIds>");
+            }
+        }
         let hidden = super::fo::hidden(cfg, ex, &form_id, &form.form.fo_params());
         out.push_str(&super::characteristic::with_tri(
             &super::fo::form_tri(cfg, &form_id, &hidden, &std::collections::BTreeMap::new()),
@@ -5664,11 +6101,6 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
         return Err(QueryError::Unobserved(format!(
             "the picture of the item {name} the code changed"
         )));
-    }
-    if form.form.items_reordered() {
-        return Err(QueryError::Unobserved(
-            "the items the code moved (Элементы.Переместить)".into(),
-        ));
     }
     let added_attributes = form.form.attribute_changes().added.clone();
     let created_base = (super::created::created_count(&form) > 0)
@@ -5937,6 +6369,28 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
         out.push_str("</lf:handlers>");
         end(&mut out, "command");
     }
+    for c in super::adopted::added_commands(cfg, t.form_id).iter() {
+        let id = format!("{}:{COMMAND_CLASS}", c.id);
+        let modifies = spec
+            .desc
+            .commands
+            .iter()
+            .any(|x| x.name == c.name && x.modifies_saved_data);
+        let mut attrs = vec![("id", id.as_str()), ("name", c.name.as_str())];
+        if modifies {
+            attrs.push(("modifiesData", "true"));
+        }
+        open(&mut out, "command", &attrs, false);
+        out.push_str("<lf:handlers>");
+        leaf(
+            &mut out,
+            "lf:handler",
+            &[("handlerName", &c.action), ("callType", "Before")],
+            "",
+        );
+        out.push_str("</lf:handlers>");
+        end(&mut out, "command");
+    }
     out.push_str(&super::created::added_commands(&form, &spec.desc.items)?);
     el(&mut out, "remotekey", &fid.to_uppercase());
     let root = descr
@@ -6112,7 +6566,7 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
             .form
             .attribute(name)
             .ok_or_else(|| QueryError::Unobserved(format!("the attribute {name}")))?;
-        if ty.ids == [VALUE_LIST] {
+        if ty.ids == [VALUE_LIST] || ty.ids == [STANDARD_PERIOD] {
             write_xdto(&mut props_inner, ex, &v)?;
         } else if !write_sheet(&mut props_inner, ex, &v, Some(&fid))? {
             write_field_value(&mut props_inner, ex, ty, &v)?;
@@ -6384,6 +6838,16 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
         Some(md_model::Value::Text(v)) => v == "true",
         _ => false,
     };
+    let v85 = matches!(
+        cfg.props
+            .iter()
+            .find(|p| p.name == "InterfaceCompatibilityMode")
+            .and_then(|p| match &p.value {
+                md_model::Value::Text(s) => Some(s.as_str()),
+                _ => None,
+            }),
+        Some("Version8_5" | "Version8_5EnableTaxi")
+    );
     let (ce, fsff) = if t.generated == Some(super::generated::GenKind::ReportVariant) {
         (Some(1), true)
     } else if let Some(g) = &user_generated {
@@ -6398,6 +6862,7 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
             &user_hidden,
             &rights.unviewable_items,
             autonumbered && objform,
+            v85,
         )
     };
     let mut m_attrs = String::new();
@@ -6679,12 +7144,11 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             .collect();
         let picture = super::rows::has_row_picture(&form_text, &name);
         let main_list = main_attr.is_some_and(|a| a.name == name);
+        let form_repres = table_representation(&form_text, &table_name);
         if main_list
             && empty_row_given
-            && matches!(
-                mt.object.prop("Hierarchical"),
-                Some(md_model::Value::Bool(true))
-            )
+            && mt.hierarchical
+            && form_repres.as_deref() != Some("List")
             && super::elements::table_root_row(&form_text, &table_name)
         {
             root_row = Some(table);
@@ -6713,16 +7177,21 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             .or_insert_with(|| pooled(t.form_id, &name))
             && super::dlist::pool_cache_of(cfg, &form_text, &name, loaded.as_ref()).is_some();
         let loaded = loaded.unwrap_or_default();
-        let loaded_order: Vec<(String, bool)> =
-            if loaded.order == [(mt.order.to_string(), "Asc".to_string())] {
-                Vec::new()
-            } else {
-                loaded
-                    .order
-                    .iter()
-                    .map(|(f, k)| (f.clone(), k == "Desc"))
-                    .collect()
-            };
+        let loaded_order: Vec<(String, bool)> = if loaded.order.len() == mt.order_fields.len()
+            && loaded
+                .order
+                .iter()
+                .zip(mt.order_fields.iter())
+                .all(|((f, k), a)| f == a && k == "Asc")
+        {
+            Vec::new()
+        } else {
+            loaded
+                .order
+                .iter()
+                .map(|(f, k)| (f.clone(), k == "Desc"))
+                .collect()
+        };
         let l = super::rows::ListRef {
             table,
             main: main.to_string(),
@@ -6793,10 +7262,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
                 .is_some_and(|v| crate::items::list_changes_delta(v) > 0);
         let no_expand_tree = given.is_none()
             && saved_repres.is_none()
-            && matches!(
-                mt.object.prop("Hierarchical"),
-                Some(md_model::Value::Bool(true))
-            )
+            && mt.hierarchical
             && table_no_expand_tree(&form_text, &table_name)
             && super::elements::table_root_row(&form_text, &table_name);
         if !connected || !visible {
@@ -6808,7 +7274,8 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             super::rows::write_dsfd_tree_empty(&mut part, table);
             dsfd.push_str(&part);
         } else {
-            let flat = saved_repres == Some("List");
+            let flat = saved_repres == Some("List")
+                || (saved_repres.is_none() && form_repres.as_deref() == Some("List"));
             match super::rows::write_dsfd(&mut part, app, ex, &l, given, flat) {
                 Ok(k) => {
                     dsfd.push_str(&part);
@@ -6937,14 +7404,31 @@ restoreRepresentation=\"true\"",
     let mut bar_picmnf = String::new();
     let off = super::call::opening_switched_off(&form, &all_items);
     let created_any = user_generated.is_none() && elchs.contains("<lf:elemcs type=\"0\"");
-    let opened = (!off.is_empty() || created_any)
+    let moved_any = user_generated.is_none() && elchs.contains("<lf:elemcs type=\"2\"");
+    let opened = (!off.is_empty() || created_any || moved_any)
         .then(|| opening_layout(cfg, &described_id, pictures))
         .flatten();
     let mut pre = match &opened {
         Some((_, layout)) if !off.is_empty() => super::hippo::opening_pre(layout, &off),
         _ => String::new(),
     };
-    pre.push_str(&title_pre);
+    let mut static_move_pre = String::new();
+    let mut static_moved_names: Vec<String> = Vec::new();
+    let mut active_elements_layout: Option<(String, String)> = None;
+    if moved_any
+        && let Some((elements, layout)) = &opened
+        && let Some(res) =
+            static_moves_layout(cfg, &described_id, &elchs, elements, layout, pictures)?
+    {
+        static_move_pre = res.diff_pre;
+        static_moved_names = res.moved_names;
+        active_elements_layout = Some((res.elements, res.layout));
+    }
+    if static_moved_names.is_empty() {
+        pre.push_str(&title_pre);
+    } else {
+        pre.push_str(&filter_hippo_items(&title_pre, &static_moved_names));
+    }
     pre.push_str(&member_pre);
     let mut hyper_post = String::new();
     for (name, _) in &hyperlinks {
@@ -6958,16 +7442,28 @@ restoreRepresentation=\"true\"",
         ));
     }
     let mut post = hyper_post;
-    if created_any && let Some((elements, layout)) = &opened {
+    let eff_opened = active_elements_layout.as_ref().or(opened.as_ref());
+    if created_any && let Some((elements, layout)) = eff_opened {
         let (p, q) = created_layouts(cfg, &described_id, &elchs, elements, layout);
         pre.push_str(&p);
         post.push_str(&q);
-        let (p, q) = created_body_layout(cfg, &described_id, &elchs, elements, layout)?;
+        let (p, q, body_pics) = created_body_layout(
+            ex,
+            &form,
+            cfg,
+            &described_id,
+            &elchs,
+            elements,
+            layout,
+            &pre,
+            pictures,
+        )?;
         pre.push_str(&p);
         post.push_str(&q);
+        bar_picmnf.push_str(&body_pics);
     }
     if created_any {
-        let layout = opened.as_ref().map_or("", |(_, l)| l.as_str());
+        let layout = eff_opened.map_or("", |(_, l)| l.as_str());
         let (p, q, pics) = super::created::created_bar_layout(
             ex,
             &form,
@@ -6980,7 +7476,10 @@ restoreRepresentation=\"true\"",
         )?;
         pre.push_str(&p);
         post.push_str(&q);
-        bar_picmnf = pics;
+        bar_picmnf.push_str(&pics);
+    }
+    if !static_move_pre.is_empty() {
+        pre.push_str(&static_move_pre);
     }
     if !bar_picmnf.is_empty() {
         if user_generated
@@ -7025,7 +7524,7 @@ restoreRepresentation=\"true\"",
         out.push_str("</hippo>");
     } else if !pre.is_empty() || !post.is_empty() {
         out.push_str("<hippo>");
-        if variant_quick {
+        if variant_quick || moved_any {
             out.push_str("<key>");
             out.push_str(&super::dcs::patch_key(&pre, &post));
             out.push_str("</key><pre>");
@@ -7043,6 +7542,7 @@ restoreRepresentation=\"true\"",
         }
         out.push_str("</hippo>");
     }
+    form.form.clear_items_reordered();
     if t.generated != Some(super::generated::GenKind::ReportVariant) {
         el(&mut out, "securityInfo", SECURITY_INFO);
     }
@@ -7084,7 +7584,12 @@ restoreRepresentation=\"true\"",
             source: t.source.to_vec(),
             dd: std::cell::RefCell::new(String::new()),
             methods: {
-                let (ctx, woc) = server_methods(&spec);
+                let (mut ctx, mut woc) = server_methods(&spec);
+                for em in spec.ext_modules() {
+                    let (ectx, ewoc) = module_server_methods(em);
+                    ctx.extend(ectx);
+                    woc.extend(ewoc);
+                }
                 let names = |l: Vec<Method>| l.into_iter().map(|(_, n, _)| n).collect();
                 (names(ctx), names(woc))
             },
@@ -7213,6 +7718,61 @@ fn opening_variant_quick_items(
     Ok(out)
 }
 
+fn replay_elchs_parents<'a>(
+    changes: &[roxmltree::Node<'a, 'a>],
+) -> (
+    std::collections::HashMap<&'a str, &'a str>,
+    std::collections::HashMap<&'a str, Vec<&'a str>>,
+) {
+    let mut parent_of: std::collections::HashMap<&'a str, &'a str> =
+        std::collections::HashMap::new();
+    let mut children_of: std::collections::HashMap<&'a str, Vec<&'a str>> =
+        std::collections::HashMap::new();
+    for c in changes {
+        match c.attribute("type") {
+            Some("0") => {
+                let (Some(id), Some(pid)) = (c.attribute("id"), c.attribute("pid")) else {
+                    continue;
+                };
+                let aid = c.attribute("aid").unwrap_or("0");
+                parent_of.insert(id, pid);
+                let kids = children_of.entry(pid).or_default();
+                if aid != "0"
+                    && let Some(pos) = kids.iter().position(|x| *x == aid)
+                {
+                    kids.insert(pos, id);
+                } else {
+                    kids.push(id);
+                }
+            }
+            Some("2") => {
+                let (Some(id), Some(pid)) = (c.attribute("id"), c.attribute("pid")) else {
+                    continue;
+                };
+                let aid = c.attribute("aid").unwrap_or("0");
+                if let Some(old_pid) = parent_of.insert(id, pid)
+                    && let Some(old_kids) = children_of.get_mut(old_pid)
+                    && let Some(pos) = old_kids.iter().position(|x| *x == id)
+                {
+                    old_kids.remove(pos);
+                }
+                let kids = children_of.entry(pid).or_default();
+                if aid != "0"
+                    && let Some(pos) = kids.iter().position(|x| *x == aid)
+                {
+                    kids.insert(pos, id);
+                } else if aid != "0" {
+                    kids.insert(0, id);
+                } else {
+                    kids.push(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    (parent_of, children_of)
+}
+
 fn created_layouts(
     cfg: &Configuration,
     form_id: &str,
@@ -7220,7 +7780,9 @@ fn created_layouts(
     elements: &str,
     layout: &str,
 ) -> (String, String) {
-    if let Some(pair) = super::hippo::created_user_settings_layout(elchs, elements, layout) {
+    if !elchs.contains("<lf:elemcs type=\"2\"")
+        && let Some(pair) = super::hippo::created_user_settings_layout(elchs, elements, layout)
+    {
         return pair;
     }
     let wrapped = format!(
@@ -7239,12 +7801,14 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         .children()
         .filter(|n| n.is_element())
         .collect();
+    let (final_parent, _) = replay_elchs_parents(&changes);
     for c in changes.iter().filter(|c| c.attribute("type") == Some("0")) {
-        let (Some(id), Some(name), Some(pid)) =
+        let (Some(id), Some(name), Some(orig_pid)) =
             (c.attribute("id"), c.attribute("name"), c.attribute("pid"))
         else {
             continue;
         };
+        let pid = final_parent.get(id).copied().unwrap_or(orig_pid);
         let Some(field) = changes
             .iter()
             .filter(|x| x.attribute("type") == Some("3") && x.attribute("id") == Some(id))
@@ -7255,7 +7819,11 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         };
         let Some(group) = els
             .descendants()
-            .find(|n| n.attribute("id") == Some(pid) && n.attribute("name").is_some())
+            .find(|n| {
+                n.attribute("id") == Some(pid)
+                    && n.attribute("name").is_some()
+                    && !n.ancestors().any(|a| a.tag_name().name() == "predefined")
+            })
             .and_then(|n| n.attribute("name"))
         else {
             continue;
@@ -7263,8 +7831,10 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         let content = format!("{group}#content");
         let parent = if layout.contains(&format!("name=\"{content}\"")) {
             content
-        } else {
+        } else if layout.contains(&format!("name=\"{group}\"")) {
             group.to_string()
+        } else {
+            continue;
         };
         let text = &wrapped[field.range()];
         let text = text.replacen(
@@ -7284,13 +7854,18 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
     (pre, post)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn created_body_layout(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
     cfg: &Configuration,
     form_id: &str,
     elchs: &str,
     elements: &str,
     layout: &str,
-) -> Result<(String, String), QueryError> {
+    pre_so_far: &str,
+    pictures: &std::collections::BTreeMap<String, String>,
+) -> Result<(String, String, String), QueryError> {
     let wrapped = format!(
         "<elchs xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
 xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">{elchs}</elchs>"
@@ -7306,11 +7881,55 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         .children()
         .filter(|n| n.is_element())
         .collect();
-    let mut made: Vec<(&str, &str, &str, roxmltree::Node)> = Vec::new();
+    let (final_parent, final_children) = replay_elchs_parents(&changes);
+    let laid = |name: &str| layout.contains(&format!("name=\"{name}\""));
+    let described = |id: &str| {
+        els.descendants().find(|n| {
+            n.attribute("id") == Some(id)
+                && n.attribute("name").is_some()
+                && !n.ancestors().any(|a| a.tag_name().name() == "predefined")
+        })
+    };
+
+    let final_kind = |id: &str| -> Option<&str> {
+        changes
+            .iter()
+            .filter(|x| x.attribute("type") == Some("3") && x.attribute("id") == Some(id))
+            .filter_map(|x| x.children().find(|f| f.is_element()))
+            .filter_map(|e| e.attribute("kind"))
+            .next_back()
+    };
+
+    let created_group_ids: std::collections::HashSet<&str> = changes
+        .iter()
+        .filter(|c| c.attribute("type") == Some("0"))
+        .filter_map(|c| c.attribute("id"))
+        .filter(|&id| {
+            changes
+                .iter()
+                .filter(|x| x.attribute("type") == Some("3") && x.attribute("id") == Some(id))
+                .find_map(|x| x.children().find(|f| f.is_element()))
+                .is_some_and(|w| {
+                    let k = final_kind(id).or_else(|| w.attribute("kind"));
+                    w.attribute("org") != Some("AutoGenerated")
+                        && w.tag_name().name() == "group"
+                        && matches!(k, Some("UsualGroup" | "Pages" | "Page"))
+                })
+        })
+        .collect();
+
+    let mut ctx_menus: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut ctx_menu_order: Vec<String> = Vec::new();
+    for n in els.descendants() {
+        if matches!(n.tag_name().name(), "contextMenu" | "contextMenuRef")
+            && let (Some(id), Some(name)) = (n.attribute("id"), n.attribute("name"))
+            && ctx_menus.insert(id.to_string(), name.to_string()).is_none()
+        {
+            ctx_menu_order.push(id.to_string());
+        }
+    }
     for c in changes.iter().filter(|c| c.attribute("type") == Some("0")) {
-        let (Some(id), Some(name), Some(pid)) =
-            (c.attribute("id"), c.attribute("name"), c.attribute("pid"))
-        else {
+        let (Some(id), Some(name)) = (c.attribute("id"), c.attribute("name")) else {
             continue;
         };
         let Some(whole) = changes
@@ -7320,17 +7939,112 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         else {
             continue;
         };
-        let body = match whole.tag_name().name() {
-            "group" => whole.attribute("kind") == Some("UsualGroup"),
-            "decoration" => true,
-            _ => false,
-        };
-        if body {
-            made.push((id, pid, name, whole));
+        if whole.attribute("org") == Some("AutoGenerated") {
+            continue;
+        }
+        if matches!(
+            whole.tag_name().name(),
+            "field" | "decoration" | "table" | "addition"
+        ) && let Ok(num) = id.parse::<i32>()
+        {
+            let cm_id = (num + 1).to_string();
+            if ctx_menus
+                .insert(cm_id.clone(), format!("{name}КонтекстноеМеню"))
+                .is_none()
+            {
+                ctx_menu_order.push(cm_id);
+            }
         }
     }
-    fn subtree(wrapped: &str, made: &[(&str, &str, &str, roxmltree::Node)], at: usize) -> String {
-        let (id, _, name, whole) = made[at];
+    let in_ctx_menu = |start_pid: &str| -> bool {
+        let mut cur = start_pid;
+        for _ in 0..32 {
+            if ctx_menus.contains_key(cur) {
+                return true;
+            }
+            let Some(&up) = final_parent.get(cur) else {
+                return false;
+            };
+            cur = up;
+        }
+        false
+    };
+
+    let mut made: Vec<(&str, &str, &str, roxmltree::Node, Option<&str>)> = Vec::new();
+    let mut body_buttons: Vec<(&str, &str, &str)> = Vec::new();
+    let mut ctx_menu_nodes: std::collections::HashMap<&str, (&str, &str, Option<&str>)> =
+        std::collections::HashMap::new();
+    for c in changes.iter().filter(|c| c.attribute("type") == Some("0")) {
+        let (Some(id), Some(name), Some(orig_pid)) =
+            (c.attribute("id"), c.attribute("name"), c.attribute("pid"))
+        else {
+            continue;
+        };
+        let pid = final_parent.get(id).copied().unwrap_or(orig_pid);
+        let Some(whole) = changes
+            .iter()
+            .filter(|x| x.attribute("type") == Some("3") && x.attribute("id") == Some(id))
+            .find_map(|x| x.children().find(|f| f.is_element()))
+        else {
+            continue;
+        };
+        if whole.attribute("org") == Some("AutoGenerated") {
+            continue;
+        }
+        let kind = final_kind(id).or_else(|| whole.attribute("kind"));
+        if in_ctx_menu(pid) {
+            let tag = whole.tag_name().name();
+            if tag == "button" || (tag == "group" && matches!(kind, Some("Popup" | "ButtonGroup")))
+            {
+                ctx_menu_nodes.insert(id, (tag, name, kind));
+            }
+            continue;
+        }
+        match whole.tag_name().name() {
+            "group" if matches!(kind, Some("UsualGroup" | "Pages" | "Page")) => {
+                made.push((id, pid, name, whole, kind));
+            }
+            "decoration" => {
+                made.push((id, pid, name, whole, kind));
+            }
+            "field" if created_group_ids.contains(pid) => {
+                made.push((id, pid, name, whole, kind));
+            }
+            "button" if matches!(kind, Some("UsualButton" | "Hyperlink")) => {
+                body_buttons.push((id, pid, name));
+            }
+            _ => {}
+        }
+    }
+    if made.is_empty() && body_buttons.is_empty() && ctx_menu_nodes.is_empty() {
+        return Ok(Default::default());
+    }
+    let ordered_children = |pid: &str| -> Vec<usize> {
+        let mut out = Vec::new();
+        if let Some(order) = final_children.get(pid) {
+            for cid in order {
+                if let Some(k) = made
+                    .iter()
+                    .position(|(id, p, _, _, _)| id == cid && *p == pid)
+                {
+                    out.push(k);
+                }
+            }
+        }
+        for (k, (_, p, _, _, _)) in made.iter().enumerate() {
+            if *p == pid && !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        out
+    };
+    fn subtree(
+        wrapped: &str,
+        made: &[(&str, &str, &str, roxmltree::Node, Option<&str>)],
+        final_children: &std::collections::HashMap<&str, Vec<&str>>,
+        at: usize,
+    ) -> String {
+        let (id, _, name, whole, kind) = made[at];
         let text = &wrapped[whole.range()];
         let tag = whole.tag_name().name();
         let mut n = String::new();
@@ -7340,17 +8054,66 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
             &format!("<lf:{tag} id=\"{id}\" name=\"{n}\" "),
             1,
         );
+        if let Some(k) = kind
+            && whole.attribute("kind") != Some(k)
+        {
+            out = set_xml_attr_on_root(&out, "kind", k);
+        }
+        if tag == "group" && kind == Some("UsualGroup") && !out.contains("<lf:usualData") {
+            let close = format!("</lf:{tag}>");
+            if let Some(pos) = out.rfind(&close) {
+                out.insert_str(pos, "<lf:usualData/>");
+            } else if out.ends_with("/>") {
+                let end = out.len() - 2;
+                out.replace_range(end.., "><lf:usualData/></lf:group>");
+            }
+        }
         if tag == "decoration" {
             let menu = format!(
                 "<lf:predefined><lf:contextMenuRef id=\"0\" name=\"{n}КонтекстноеМеню\"/></lf:predefined><lf:textData"
             );
             out = out.replacen("<lf:textData", &menu, 1);
+        } else if tag == "field" {
+            let tdp_pad = if out.contains("<lf:tdp") {
+                ""
+            } else {
+                "<lf:tdp/>"
+            };
+            let title_pad =
+                if whole.attribute("titleLocation") == Some("None") && !out.contains("<lf:title") {
+                    "<lf:title> </lf:title>"
+                } else {
+                    ""
+                };
+            for data_tag in ["<lf:inputData", "<lf:textData", "<lf:checkData"] {
+                if out.contains(data_tag) {
+                    let menu = format!(
+                        "{tdp_pad}{title_pad}<lf:predefined><lf:contextMenuRef id=\"0\" name=\"{n}КонтекстноеМеню\"/></lf:predefined>{data_tag}"
+                    );
+                    out = out.replacen(data_tag, &menu, 1);
+                    break;
+                }
+            }
         }
-        let children: String = made
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, pid, _, _))| *pid == id)
-            .map(|(k, _)| subtree(wrapped, made, k))
+        let mut child_idxs = Vec::new();
+        if let Some(order) = final_children.get(id) {
+            for cid in order {
+                if let Some(k) = made
+                    .iter()
+                    .position(|(mid, p, _, _, _)| mid == cid && *p == id)
+                {
+                    child_idxs.push(k);
+                }
+            }
+        }
+        for (k, (_, p, _, _, _)) in made.iter().enumerate() {
+            if *p == id && !child_idxs.contains(&k) {
+                child_idxs.push(k);
+            }
+        }
+        let children: String = child_idxs
+            .into_iter()
+            .map(|k| subtree(wrapped, made, final_children, k))
             .collect();
         if !children.is_empty() {
             let close = format!("</lf:{tag}>");
@@ -7365,26 +8128,17 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         out
     }
     let ids: Vec<&str> = made.iter().map(|m| m.0).collect();
-    let laid = |name: &str| layout.contains(&format!("name=\"{name}\""));
-    let described = |id: &str| {
-        els.descendants().find(|n| {
-            n.attribute("id") == Some(id)
-                && n.attribute("name").is_some()
-                && !n.ancestors().any(|a| a.tag_name().name() == "predefined")
-        })
-    };
     let created_under = |pid: &str| -> String {
-        made.iter()
-            .enumerate()
-            .filter(|(_, (_, p, _, _))| *p == pid)
-            .map(|(k, _)| subtree(&wrapped, &made, k))
+        ordered_children(pid)
+            .into_iter()
+            .map(|k| subtree(&wrapped, &made, &final_children, k))
             .collect()
     };
     let mut out = String::new();
     let mut placed: Vec<String> = Vec::new();
     let mut materialized: Vec<String> = Vec::new();
-    for (_, pid, name, _) in made.iter() {
-        if ids.contains(pid) {
+    for (_, pid, name, _, _) in made.iter() {
+        if ids.contains(pid) || *pid == "0" {
             continue;
         }
         let parent = described(pid).ok_or_else(|| {
@@ -7394,6 +8148,9 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         })?;
         let pname = parent.attribute("name").unwrap_or_default();
         if laid(pname) || laid(&format!("{pname}#content")) {
+            continue;
+        }
+        if parent.attribute("visible") == Some("false") {
             continue;
         }
         let mut outer = parent;
@@ -7413,8 +8170,14 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
             .parent()
             .and_then(|u| u.attribute("name"))
             .map(str::to_string)
-            .unwrap_or_else(|| "$scrl".to_string());
-        let host_layout = if laid(&format!("{host}#content")) {
+            .unwrap_or_else(|| {
+                if laid("$scrl") {
+                    "$scrl".to_string()
+                } else {
+                    String::new()
+                }
+            });
+        let host_layout = if !host.is_empty() && laid(&format!("{host}#content")) {
             format!("{host}#content")
         } else {
             host.clone()
@@ -7470,8 +8233,17 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         placed.push(oname);
         out.push_str(&laid_out);
     }
-    for (k, (_, pid, name, _)) in made.iter().enumerate() {
+    for (k, (_, pid, name, _, _)) in made.iter().enumerate() {
         if ids.contains(pid) {
+            continue;
+        }
+        if *pid == "0" {
+            let parent = if laid("$scrl") { "$scrl" } else { "" };
+            let tree = subtree(&wrapped, &made, &final_children, k);
+            out.push_str(
+                &super::hippo::created_items(&tree, parent, cfg, form_id)
+                    .map_err(QueryError::Unobserved)?,
+            );
             continue;
         }
         let group = described(pid)
@@ -7489,13 +8261,67 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         } else {
             continue;
         };
-        let tree = subtree(&wrapped, &made, k);
+        let tree = subtree(&wrapped, &made, &final_children, k);
         out.push_str(
             &super::hippo::created_items(&tree, &parent, cfg, form_id)
                 .map_err(QueryError::Unobserved)?,
         );
     }
     let mut post = String::new();
+    let mut picmnf = String::new();
+    for (_, pid, bname) in &body_buttons {
+        let parent_name = if *pid == "0" {
+            if laid("$scrl") { "$scrl" } else { "" }
+        } else if let Some((_, _, pname, _, _)) = made.iter().find(|(id, _, _, _, _)| id == pid) {
+            *pname
+        } else if let Some(pn) = described(pid).and_then(|n| n.attribute("name")) {
+            pn
+        } else {
+            continue;
+        };
+        if !parent_name.is_empty()
+            && !out.contains(&format!("name=\"{parent_name}\""))
+            && !laid(parent_name)
+        {
+            continue;
+        }
+        super::created::emit_body_button(
+            ex,
+            form,
+            bname,
+            parent_name,
+            pictures,
+            &mut out,
+            &mut post,
+            &mut picmnf,
+        )?;
+    }
+    if !ctx_menu_nodes.is_empty() {
+        let is_v85 = laid("ФормаВерхняяКоманднаяПанель");
+        for cm_id in &ctx_menu_order {
+            let Some(cm_name) = ctx_menus.get(cm_id) else {
+                continue;
+            };
+            let needle = format!("name=\"{cm_name}\"");
+            if !out.contains(&needle) && !pre_so_far.contains(&needle) && !laid(cm_name) {
+                continue;
+            }
+            emit_ctx_menu_children(
+                ex,
+                form,
+                cm_id,
+                cm_name,
+                false,
+                is_v85,
+                &final_children,
+                &ctx_menu_nodes,
+                pictures,
+                &mut out,
+                &mut post,
+                &mut picmnf,
+            )?;
+        }
+    }
     let style_color = |n: roxmltree::Node, tag: &str| {
         n.children()
             .find(|c| c.is_element() && c.tag_name().name() == tag)
@@ -7508,7 +8334,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
             })
             .unwrap_or_default()
     };
-    for (_, _, name, whole) in &made {
+    for (_, _, name, whole, _) in &made {
         let mut n = String::new();
         super::xml::escape(name, &mut n);
         let head = format!("<hlfl:item name=\"{n}\" create=\"true\">");
@@ -7566,7 +8392,900 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
             _ => {}
         }
     }
-    Ok((out, post))
+    Ok((out, post, picmnf))
+}
+
+fn ctx_menu_pic_tag(
+    ex: &mut Execution,
+    v: &Value,
+    pictures: &std::collections::BTreeMap<String, String>,
+    picmnf: &mut String,
+) -> Option<String> {
+    if !bsl_stdlib::picture_bytes(v).is_none_or(|(data, _)| data.is_some()) {
+        return None;
+    }
+    let raw_attrs = super::created::library_pic_ref(ex, v)?;
+    let wrapped = format!("<p {raw_attrs}/>");
+    let parsed = roxmltree::Document::parse(&wrapped).ok()?;
+    let pname = parsed
+        .root_element()
+        .attribute("ref")?
+        .strip_prefix("v8ui:")?;
+    let mut esc_name = String::new();
+    escape(pname, &mut esc_name);
+    if let Some(variants) = pictures.get(pname) {
+        let attrs = format!("t=\"false\" ref=\"v8ui:{esc_name}\"");
+        let head = format!("<manifest><pic {attrs}/>");
+        if !picmnf.contains(&head) {
+            picmnf.push_str(&format!(
+                "{head}<extended>false</extended>{variants}</manifest>"
+            ));
+        }
+        return Some(format!("<hlfl:pic {attrs}/>"));
+    }
+    if let Some(manifest) = super::hippo::picture_manifest(&format!("std:{pname}"))
+        && let Some((_, rest)) = manifest.split_once("<extended>")
+    {
+        let attrs = format!("ref=\"v8ui:{esc_name}\"");
+        let head = format!("<manifest><pic {attrs}/>");
+        if !picmnf.contains(&head) {
+            picmnf.push_str(&head);
+            picmnf.push_str("<extended>");
+            picmnf.push_str(rest);
+        }
+        return Some(format!("<hlfl:pic {attrs}/>"));
+    }
+    None
+}
+
+fn ctx_menu_has_surviving(
+    container_id: &str,
+    all: &crate::items::ItemsObject,
+    final_children: &std::collections::HashMap<&str, Vec<&str>>,
+    ctx_menu_nodes: &std::collections::HashMap<&str, (&str, &str, Option<&str>)>,
+) -> bool {
+    let Some(kids) = final_children.get(container_id) else {
+        return false;
+    };
+    kids.iter().any(|cid| {
+        let Some(&(tag, name, _)) = ctx_menu_nodes.get(cid) else {
+            return false;
+        };
+        if tag == "button" {
+            return all.by_name(name).is_some_and(|b| {
+                matches!(
+                    b.property("ИмяКоманды"),
+                    Some(Value::String(s)) if !s.to_string_lossy().is_empty()
+                )
+            });
+        }
+        tag == "group" && ctx_menu_has_surviving(cid, all, final_children, ctx_menu_nodes)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ctx_menu_children(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    container_id: &str,
+    target_parent: &str,
+    in_popup: bool,
+    is_v85: bool,
+    final_children: &std::collections::HashMap<&str, Vec<&str>>,
+    ctx_menu_nodes: &std::collections::HashMap<&str, (&str, &str, Option<&str>)>,
+    pictures: &std::collections::BTreeMap<String, String>,
+    pre: &mut String,
+    post: &mut String,
+    picmnf: &mut String,
+) -> Result<(), QueryError> {
+    let Some(kids) = final_children.get(container_id) else {
+        return Ok(());
+    };
+    let Some(all) = form
+        .form
+        .items()
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<crate::items::ItemsObject>())
+    else {
+        return Ok(());
+    };
+    let commands_val = form.form.property("Команды");
+    let commands = commands_val
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>());
+    let mut parent_esc = String::new();
+    escape(target_parent, &mut parent_esc);
+    let enum_name = |v: &Value, ty: &str| {
+        bsl_stdlib::api::system_enum_names(v).and_then(|(t, n)| (t == ty).then_some(n))
+    };
+
+    for cid in kids {
+        let Some(&(tag, name, kind)) = ctx_menu_nodes.get(cid) else {
+            continue;
+        };
+        let Some(item) = all.by_name(name) else {
+            continue;
+        };
+        if tag == "group" {
+            if !ctx_menu_has_surviving(cid, all, final_children, ctx_menu_nodes) {
+                continue;
+            }
+            let mut gn = String::new();
+            escape(name, &mut gn);
+            if kind == Some("ButtonGroup") {
+                pre.push_str(&format!(
+                    "<hlfl:item name=\"{gn}#beginSep\" create=\"true\"><hlfl:parent>{parent_esc}</hlfl:parent>\
+<hlfl:elem xsi:type=\"hlfl:MenuSeparator\" auto=\"false\"><hlfl:e formItem=\"{gn}\"/></hlfl:elem></hlfl:item>"
+                ));
+                emit_ctx_menu_children(
+                    ex,
+                    form,
+                    cid,
+                    target_parent,
+                    in_popup,
+                    is_v85,
+                    final_children,
+                    ctx_menu_nodes,
+                    pictures,
+                    pre,
+                    post,
+                    picmnf,
+                )?;
+                pre.push_str(&format!(
+                    "<hlfl:item name=\"{gn}#endSep\" create=\"true\"><hlfl:parent>{parent_esc}</hlfl:parent>\
+<hlfl:elem xsi:type=\"hlfl:MenuSeparator\" auto=\"false\"><hlfl:e formItem=\"{gn}\"/></hlfl:elem></hlfl:item>"
+                ));
+                continue;
+            }
+            let title = match item.property("Заголовок") {
+                Some(Value::String(s)) if !s.to_string_lossy().is_empty() => s.to_string_lossy(),
+                _ => name.to_string(),
+            };
+            let title = title.replace("\r\n", " ").replace(['\n', '\r'], " ");
+            let pic = item
+                .property("Картинка")
+                .and_then(|v| ctx_menu_pic_tag(ex, &v, pictures, picmnf))
+                .unwrap_or_default();
+            let repres_attr = match item
+                .property("Отображение")
+                .and_then(|v| enum_name(&v, "ButtonRepresentation"))
+            {
+                Some("Picture") if !pic.is_empty() => " repres=\"Picture\"",
+                Some("PictureAndText") if !pic.is_empty() => " repres=\"TextPicture\"",
+                _ => "",
+            };
+            let mut e_attrs = String::new();
+            if matches!(item.property("Видимость"), Some(Value::Bool(false))) {
+                e_attrs.push_str(" visible=\"false\"");
+            }
+            if matches!(item.property("Доступность"), Some(Value::Bool(false))) {
+                e_attrs.push_str(" enabled=\"false\"");
+            }
+            pre.push_str(&format!(
+                "<hlfl:item name=\"{gn}\" create=\"true\"><hlfl:parent>{parent_esc}</hlfl:parent>\
+<hlfl:elem xsi:type=\"hlfl:Submenu\"{repres_attr}>{pic}<hlfl:e formItem=\"{gn}\"{e_attrs}><hlfl:title>"
+            ));
+            escape(&title, pre);
+            pre.push_str("</hlfl:title><hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>");
+            emit_ctx_menu_children(
+                ex,
+                form,
+                cid,
+                name,
+                true,
+                is_v85,
+                final_children,
+                ctx_menu_nodes,
+                pictures,
+                pre,
+                post,
+                picmnf,
+            )?;
+            continue;
+        }
+        if tag == "button" {
+            let command = match item.property("ИмяКоманды") {
+                Some(Value::String(s)) if !s.to_string_lossy().is_empty() => s.to_string_lossy(),
+                _ => continue,
+            };
+            let Some(cmd) = commands.and_then(|cs| cs.command(&command)) else {
+                return Err(QueryError::Unobserved(format!(
+                    "the layout of the context-menu button {name} the code added (its command)"
+                )));
+            };
+            let btn_title = match item.property("Заголовок") {
+                Some(Value::String(s)) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            let cmd_title = match cmd.prop("Заголовок") {
+                Some(Value::String(s)) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            let raw_title = if !btn_title.is_empty() {
+                btn_title
+            } else if !cmd_title.is_empty() {
+                cmd_title
+            } else {
+                command.clone()
+            };
+            let title = raw_title.replace("\r\n", " ").replace(['\n', '\r'], " ");
+            let pic = item
+                .property("Картинка")
+                .and_then(|v| ctx_menu_pic_tag(ex, &v, pictures, picmnf))
+                .or_else(|| {
+                    cmd.prop("Картинка")
+                        .and_then(|v| ctx_menu_pic_tag(ex, &v, pictures, picmnf))
+                })
+                .unwrap_or_default();
+            let has_pic = !pic.is_empty();
+            let btn_repres = item
+                .property("Отображение")
+                .and_then(|v| enum_name(&v, "ButtonRepresentation"));
+            let cmd_repres = cmd
+                .prop("Отображение")
+                .and_then(|v| enum_name(&v, "ButtonRepresentation"));
+            let eff_repres = match btn_repres {
+                Some(r) if r != "Auto" => Some(r),
+                _ => cmd_repres.filter(|r| *r != "Auto"),
+            };
+            let repres_attr = match eff_repres {
+                Some("Text") => " repres=\"Text\"",
+                Some("Picture") => {
+                    if has_pic {
+                        " repres=\"Picture\""
+                    } else {
+                        " repres=\"Text\""
+                    }
+                }
+                Some("PictureAndText") => "",
+                _ => {
+                    if in_popup {
+                        ""
+                    } else {
+                        " repres=\"Text\""
+                    }
+                }
+            };
+            let location = item
+                .property("ПоложениеВКоманднойПанели")
+                .and_then(|v| enum_name(&v, "ButtonLocationInCommandBar"))
+                .unwrap_or("Auto");
+            let loc_attrs = match location {
+                "InAdditionalSubmenu" => {
+                    " important=\"false\" locationInCommandBar=\"InAdditionalSubmenu\"".to_string()
+                }
+                "Auto" => {
+                    if !is_v85 {
+                        " locationInCommandBar=\"InCommandBarAndInAdditionalSubmenu\"".to_string()
+                    } else if !in_popup {
+                        " locationInCommandBar=\"InCommandBar\"".to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+                "InCommandBarAndInAdditionalSubmenu" => {
+                    if is_v85 {
+                        " locationInCommandBar=\"InCommandBar\"".to_string()
+                    } else {
+                        " locationInCommandBar=\"InCommandBarAndInAdditionalSubmenu\"".to_string()
+                    }
+                }
+                l => format!(" locationInCommandBar=\"{l}\""),
+            };
+            let hyper_attr = if matches!(
+                item.property("Вид")
+                    .and_then(|v| enum_name(&v, "FormButtonType")),
+                Some("Hyperlink" | "CommandBarHyperlink")
+            ) {
+                " hyper=\"true\""
+            } else {
+                ""
+            };
+            let mut e_attrs = String::new();
+            if matches!(item.property("Видимость"), Some(Value::Bool(false))) {
+                e_attrs.push_str(" visible=\"false\"");
+            }
+            if matches!(item.property("Доступность"), Some(Value::Bool(false))) {
+                e_attrs.push_str(" enabled=\"false\"");
+            }
+            let mut bn = String::new();
+            escape(name, &mut bn);
+            pre.push_str(&format!(
+                "<hlfl:item name=\"{bn}\" create=\"true\"><hlfl:parent>{parent_esc}</hlfl:parent>\
+<hlfl:elem xsi:type=\"hlfl:Command\"{repres_attr}{loc_attrs}{hyper_attr}>{pic}\
+<hlfl:e formItem=\"{bn}\"{e_attrs}><hlfl:title>"
+            ));
+            escape(&title, pre);
+            pre.push_str("</hlfl:title><hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>");
+
+            let tip_repres = item
+                .property("ОтображениеПодсказки")
+                .and_then(|v| enum_name(&v, "TooltipRepresentation"));
+            if matches!(tip_repres, None | Some("Auto" | "Balloon")) {
+                let btn_tip = match item.property("Подсказка") {
+                    Some(Value::String(s)) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                let cmd_tip = match cmd.prop("Подсказка") {
+                    Some(Value::String(s)) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                let tip = if !btn_tip.is_empty() {
+                    btn_tip
+                } else {
+                    cmd_tip
+                };
+                if !tip.is_empty() {
+                    post.push_str(&format!(
+                        "<hlfl:item name=\"{bn}\"><hlfl:elem xsi:type=\"hlfl:Command\"><hlfl:tooltip>"
+                    ));
+                    escape(&tip, post);
+                    post.push_str("</hlfl:tooltip></hlfl:elem></hlfl:item>");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn filter_hippo_items(xml: &str, skip: &[String]) -> String {
+    if xml.is_empty() || skip.is_empty() {
+        return xml.to_string();
+    }
+    let wrapped = format!(
+        "<p xmlns:hlfl=\"http://v8.1c.ru/8.3/managed-application/logform/hippo\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{xml}</p>"
+    );
+    let Ok(doc) = roxmltree::Document::parse(&wrapped) else {
+        return xml.to_string();
+    };
+    let mut out = String::with_capacity(xml.len());
+    for n in doc.root_element().children().filter(|n| n.is_element()) {
+        if n.attribute("name")
+            .is_some_and(|nm| skip.iter().any(|s| s == nm))
+        {
+            continue;
+        }
+        out.push_str(&wrapped[n.range()]);
+    }
+    out
+}
+
+struct StaticMovesResult {
+    elements: String,
+    layout: String,
+    diff_pre: String,
+    moved_names: Vec<String>,
+}
+
+fn static_moves_layout(
+    cfg: &Configuration,
+    form_id: &str,
+    elchs: &str,
+    elements: &str,
+    old_layout: &str,
+    pictures: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<StaticMovesResult>, QueryError> {
+    let wrapped = format!(
+        "<elchs xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">{elchs}</elchs>"
+    );
+    let Ok(doc) = roxmltree::Document::parse(&wrapped) else {
+        return Ok(None);
+    };
+    let changes: Vec<_> = doc
+        .root_element()
+        .children()
+        .filter(|n| n.is_element())
+        .collect();
+    let created_ids: std::collections::HashSet<&str> = changes
+        .iter()
+        .filter(|c| c.attribute("type") == Some("0"))
+        .filter_map(|c| c.attribute("id"))
+        .collect();
+
+    let static_moves: Vec<(&str, &str, &str)> = changes
+        .iter()
+        .filter(|c| c.attribute("type") == Some("2"))
+        .filter_map(|c| Some((c.attribute("id")?, c.attribute("pid")?, c.attribute("aid")?)))
+        .filter(|(id, pid, _)| {
+            !created_ids.contains(id) && (*pid == "0" || !created_ids.contains(pid))
+        })
+        .collect();
+    if static_moves.is_empty() {
+        return Ok(None);
+    }
+
+    let mut kind_updates: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut title_updates: std::collections::HashMap<&str, String> =
+        std::collections::HashMap::new();
+    for c in changes.iter().filter(|c| c.attribute("type") == Some("3")) {
+        let Some(id) = c.attribute("id") else {
+            continue;
+        };
+        if !static_moves.iter().any(|(mid, _, _)| *mid == id) {
+            continue;
+        }
+        if let Some(body) = c.children().find(|n| n.is_element()) {
+            if let Some(k) = body.attribute("kind") {
+                kind_updates.insert(id, k);
+            }
+            if let Some(t) = body
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "title")
+                .and_then(|n| n.text())
+            {
+                title_updates.insert(id, t.to_string());
+            }
+        }
+    }
+
+    let mut cur_elements = elements.trim_start_matches('\u{feff}').to_string();
+    let mut moved_names: Vec<String> = Vec::new();
+    for &(id, pid, aid) in &static_moves {
+        if let Some((next_xml, name)) = apply_static_move_to_elements(
+            &cur_elements,
+            id,
+            pid,
+            aid,
+            kind_updates.get(id).copied(),
+            title_updates.get(id).map(String::as_str),
+        ) {
+            cur_elements = next_xml;
+            if !moved_names.contains(&name) {
+                moved_names.push(name);
+            }
+        }
+    }
+    if moved_names.is_empty() {
+        return Ok(None);
+    }
+
+    let role_form = common_of_role(cfg, form_id);
+    let eff_id = role_form.as_deref().unwrap_or(form_id);
+    let mut hidden = super::elements::user_hidden(cfg, eff_id);
+    hidden.extend(super::elements::bar_hidden(cfg, eff_id));
+    let titles = super::elements::field_titles(cfg, eff_id);
+    let form = super::hippo::Form {
+        titles: &titles,
+        hidden: &hidden,
+        cfg,
+        id: eff_id,
+        pictures,
+    };
+    let new_layout =
+        super::hippo::layouter(&cur_elements, &form).map_err(QueryError::Unobserved)?;
+    let diff_pre = hippo_diff(old_layout, &new_layout);
+    Ok(Some(StaticMovesResult {
+        elements: cur_elements,
+        layout: new_layout,
+        diff_pre,
+        moved_names,
+    }))
+}
+
+fn apply_static_move_to_elements(
+    xml: &str,
+    id: &str,
+    pid: &str,
+    aid: &str,
+    new_kind: Option<&str>,
+    new_title: Option<&str>,
+) -> Option<(String, String)> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let find_item = |target_id: &str| {
+        doc.descendants().find(|n| {
+            n.is_element()
+                && n.attribute("id") == Some(target_id)
+                && n.attribute("name").is_some()
+                && !matches!(
+                    n.tag_name().name(),
+                    "contextMenu" | "contextMenuRef" | "extendedTooltip" | "predefined"
+                )
+        })
+    };
+    let node = find_item(id)?;
+    let name = node.attribute("name")?.to_string();
+    let parent = if pid == "0" {
+        doc.descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "form")?
+    } else {
+        find_item(pid)?
+    };
+    if parent == node || parent.ancestors().any(|a| a == node) {
+        return None;
+    }
+
+    let mut snippet = xml[node.range()].to_string();
+    if let Some(k) = new_kind {
+        snippet = set_xml_attr_on_root(&snippet, "kind", k);
+    }
+    if let Some(t) = new_title {
+        snippet = set_lf_title(&snippet, t);
+    }
+
+    let node_range = node.range();
+    let insert_spec: (usize, usize, String) = if aid != "0" {
+        let before_child = parent
+            .children()
+            .find(|c| c.is_element() && c.attribute("id") == Some(aid))
+            .or_else(|| {
+                parent.children().find(|c| {
+                    c.is_element()
+                        && c.attribute("name").is_some()
+                        && c.tag_name().name() != "predefined"
+                        && c.tag_name().name() != "autoCommandBar"
+                })
+            });
+        if let Some(bc) = before_child {
+            (bc.range().start, bc.range().start, snippet)
+        } else {
+            insert_at_parent_end(xml, parent, &snippet)?
+        }
+    } else {
+        insert_at_parent_end(xml, parent, &snippet)?
+    };
+
+    let (ins_start, ins_end, ins_text) = insert_spec;
+    let mut out = xml.to_string();
+    if ins_start >= node_range.end {
+        out.replace_range(ins_start..ins_end, &ins_text);
+        out.replace_range(node_range, "");
+    } else if ins_end <= node_range.start {
+        out.replace_range(node_range, "");
+        out.replace_range(ins_start..ins_end, &ins_text);
+    } else {
+        return None;
+    }
+    Some((out, name))
+}
+
+fn insert_at_parent_end(
+    xml: &str,
+    parent: roxmltree::Node<'_, '_>,
+    snippet: &str,
+) -> Option<(usize, usize, String)> {
+    let pr = parent.range();
+    let ptext = &xml[pr.clone()];
+    if ptext.ends_with("/>") {
+        let tag_raw = ptext[1..].split([' ', '>', '/']).next()?;
+        let at = pr.end - 2;
+        Some((at, pr.end, format!(">{snippet}</{tag_raw}>")))
+    } else {
+        let close_start = ptext.rfind("</")?;
+        let at = pr.start + close_start;
+        Some((at, at, snippet.to_string()))
+    }
+}
+
+fn set_xml_attr_on_root(snippet: &str, attr: &str, value: &str) -> String {
+    let Some(gt) = snippet.find('>') else {
+        return snippet.to_string();
+    };
+    let head = &snippet[..gt];
+    let pat = format!(" {attr}=\"");
+    if let Some(a) = head.find(&pat)
+        && let Some(end_rel) = head[a + pat.len()..].find('"')
+    {
+        let mut out = snippet.to_string();
+        out.replace_range(a + pat.len()..a + pat.len() + end_rel, value);
+        return out;
+    }
+    let insert_at = if head.ends_with('/') { gt - 1 } else { gt };
+    let mut out = snippet.to_string();
+    out.insert_str(insert_at, &format!(" {attr}=\"{value}\""));
+    out
+}
+
+fn set_lf_title(snippet: &str, title: &str) -> String {
+    let mut esc = String::new();
+    super::xml::escape(title, &mut esc);
+    if let Some(a) = snippet.find("<lf:title>")
+        && let Some(b) = snippet[a..].find("</lf:title>")
+    {
+        let mut out = snippet.to_string();
+        out.replace_range(a + "<lf:title>".len()..a + b, &esc);
+        return out;
+    }
+    if let Some(a) = snippet.find("<title>")
+        && let Some(b) = snippet[a..].find("</title>")
+    {
+        let mut out = snippet.to_string();
+        out.replace_range(a + "<title>".len()..a + b, &esc);
+        return out;
+    }
+    snippet.to_string()
+}
+
+struct HippoNode {
+    name: String,
+    parent: Option<String>,
+    xsi_type: String,
+    elem_xml: String,
+}
+
+fn parse_hippo_pre_nodes(layout_xml: &str) -> Vec<HippoNode> {
+    let trimmed = layout_xml.trim_start_matches('\u{feff}');
+    let Ok(doc) = roxmltree::Document::parse(trimmed) else {
+        return Vec::new();
+    };
+    let Some(container) = doc
+        .descendants()
+        .find(|n| n.is_element() && matches!(n.tag_name().name(), "pre" | "hippo"))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in container
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "item")
+    {
+        let Some(name) = item.attribute("name") else {
+            continue;
+        };
+        let parent = item
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "parent")
+            .map(|p| p.text().unwrap_or_default().to_string());
+        let elem = item
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "elem");
+        let xsi_type = elem
+            .and_then(|e| {
+                e.attributes()
+                    .find(|a| a.name() == "type")
+                    .map(|a| a.value().to_string())
+            })
+            .unwrap_or_default();
+        let elem_xml = elem
+            .map(|e| trimmed[e.range()].to_string())
+            .unwrap_or_default();
+        out.push(HippoNode {
+            name: name.to_string(),
+            parent,
+            xsi_type,
+            elem_xml,
+        });
+    }
+    out
+}
+
+pub(crate) fn hippo_diff(old_layout: &str, new_layout: &str) -> String {
+    let old_nodes = parse_hippo_pre_nodes(old_layout);
+    let new_nodes = parse_hippo_pre_nodes(new_layout);
+    if old_nodes.is_empty() || new_nodes.is_empty() {
+        return String::new();
+    }
+
+    let build_index = |nodes: &[HippoNode]| -> Vec<Option<usize>> {
+        let mut counts: std::collections::HashMap<Option<String>, usize> =
+            std::collections::HashMap::new();
+        let mut out = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            if n.parent.is_some() {
+                let c = counts.entry(n.parent.clone()).or_insert(0);
+                out.push(Some(*c));
+                *c += 1;
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    };
+    let old_child_idx = build_index(&old_nodes);
+    let new_child_idx = build_index(&new_nodes);
+
+    #[derive(Default)]
+    struct Entry {
+        name: String,
+        old_node: Option<usize>,
+        new_node: Option<usize>,
+        old_index: Option<usize>,
+        new_index: Option<usize>,
+        create: bool,
+        remove: bool,
+        removed_with_parent: bool,
+        parent_changed: bool,
+        new_parent_name: Option<String>,
+        has_index: bool,
+        elem_changed: bool,
+    }
+
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut by_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for (idx, n) in new_nodes.iter().enumerate() {
+        let e_idx = entries.len();
+        by_name.insert(n.name.clone(), e_idx);
+        entries.push(Entry {
+            name: n.name.clone(),
+            new_node: Some(idx),
+            new_index: new_child_idx[idx],
+            create: true,
+            ..Entry::default()
+        });
+    }
+
+    for (idx, n) in old_nodes.iter().enumerate() {
+        if let Some(&e_idx) = by_name.get(&n.name) {
+            let e = &mut entries[e_idx];
+            e.old_node = Some(idx);
+            e.old_index = old_child_idx[idx];
+            let new_type = e
+                .new_node
+                .map(|ni| new_nodes[ni].xsi_type.as_str())
+                .unwrap_or_default();
+            if new_type != n.xsi_type {
+                e.remove = true;
+            } else {
+                e.create = false;
+            }
+        } else {
+            let e_idx = entries.len();
+            by_name.insert(n.name.clone(), e_idx);
+            entries.push(Entry {
+                name: n.name.clone(),
+                old_node: Some(idx),
+                old_index: old_child_idx[idx],
+                remove: true,
+                ..Entry::default()
+            });
+        }
+    }
+
+    let len = entries.len();
+    for i in 0..len {
+        let old_p_name = entries[i]
+            .old_node
+            .and_then(|oi| old_nodes[oi].parent.clone());
+        let old_p_idx = old_p_name.as_deref().and_then(|p| by_name.get(p).copied());
+        if entries[i].remove {
+            let parent_removed = old_p_idx.is_some_and(|pi| entries[pi].remove);
+            entries[i].removed_with_parent = parent_removed;
+            if !entries[i].create {
+                if entries[i].old_index.is_none() {
+                    entries[i].removed_with_parent = true;
+                }
+                continue;
+            }
+        }
+        if let (Some(oi), Some(ni)) = (entries[i].old_node, entries[i].new_node)
+            && !entries[i].create
+            && old_nodes[oi].elem_xml != new_nodes[ni].elem_xml
+        {
+            entries[i].elem_changed = true;
+        }
+        let new_p_name = entries[i]
+            .new_node
+            .and_then(|ni| new_nodes[ni].parent.clone());
+        let new_p_idx = new_p_name.as_deref().and_then(|p| by_name.get(p).copied());
+        let parent_rebuilt = new_p_idx.is_some_and(|pi| entries[pi].remove || entries[pi].create);
+        if old_p_name != new_p_name || parent_rebuilt {
+            entries[i].parent_changed = true;
+            entries[i].new_parent_name = new_p_name;
+        }
+    }
+
+    let mut parent_kids: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        if let Some(ni) = e.new_node
+            && let Some(p) = &new_nodes[ni].parent
+        {
+            parent_kids.entry(p.clone()).or_default().push(i);
+        }
+    }
+    for kids in parent_kids.values() {
+        let mut staying: Vec<usize> = kids
+            .iter()
+            .copied()
+            .filter(|&i| !entries[i].parent_changed)
+            .collect();
+        staying.sort_by_key(|&i| entries[i].old_index.unwrap_or(usize::MAX));
+        let incoming: Vec<usize> = kids
+            .iter()
+            .copied()
+            .filter(|&i| entries[i].parent_changed)
+            .collect();
+        let mut sim = staying;
+        sim.extend(incoming);
+        for target_pos in 0..sim.len() {
+            if entries[sim[target_pos]].new_index != Some(target_pos)
+                && let Some(k) = sim
+                    .iter()
+                    .position(|&idx| entries[idx].new_index == Some(target_pos))
+            {
+                let x = sim.remove(k);
+                sim.insert(target_pos, x);
+                entries[x].has_index = true;
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for e in &entries {
+        let emit = e.create
+            || (e.remove && !e.removed_with_parent)
+            || e.parent_changed
+            || e.has_index
+            || e.elem_changed;
+        if !emit {
+            continue;
+        }
+        let mut n = String::new();
+        super::xml::escape(&e.name, &mut n);
+        if e.remove && !e.create {
+            out.push_str(&format!("<hlfl:item name=\"{n}\" remove=\"true\"/>"));
+            continue;
+        }
+        out.push_str(&format!("<hlfl:item name=\"{n}\""));
+        if e.create {
+            out.push_str(" create=\"true\"");
+        }
+        if e.remove {
+            out.push_str(" remove=\"true\"");
+        }
+        if e.has_index
+            && let Some(idx) = e.new_index
+        {
+            out.push_str(&format!(" index=\"{idx}\""));
+        }
+        let has_parent = e.parent_changed;
+        let elem_str = if e.create {
+            e.new_node
+                .map(|ni| new_nodes[ni].elem_xml.clone())
+                .unwrap_or_default()
+        } else if e.elem_changed
+            && let (Some(oi), Some(ni)) = (e.old_node, e.new_node)
+        {
+            minimal_hippo_elem_diff(&old_nodes[oi], &new_nodes[ni])
+        } else {
+            String::new()
+        };
+        if !has_parent && elem_str.is_empty() {
+            out.push_str("/>");
+            continue;
+        }
+        out.push('>');
+        if has_parent {
+            match e.new_parent_name.as_deref() {
+                None => out.push_str("<hlfl:parent xsi:nil=\"true\"/>"),
+                Some("") => out.push_str("<hlfl:parent/>"),
+                Some(p) => {
+                    out.push_str("<hlfl:parent>");
+                    super::xml::escape(p, &mut out);
+                    out.push_str("</hlfl:parent>");
+                }
+            }
+        }
+        out.push_str(&elem_str);
+        out.push_str("</hlfl:item>");
+    }
+    out
+}
+
+fn minimal_hippo_elem_diff(old: &HippoNode, new: &HippoNode) -> String {
+    fn extract_title(xml: &str) -> Option<(usize, usize, &str)> {
+        let a = xml.find("<hlfl:title>")?;
+        let b = xml[a..].find("</hlfl:title>")?;
+        Some((
+            a,
+            a + b + "</hlfl:title>".len(),
+            &xml[a + "<hlfl:title>".len()..a + b],
+        ))
+    }
+    if let (Some((oa, ob, _)), Some((na, nb, new_t))) =
+        (extract_title(&old.elem_xml), extract_title(&new.elem_xml))
+        && old.elem_xml[..oa] == new.elem_xml[..na]
+        && old.elem_xml[ob..] == new.elem_xml[nb..]
+    {
+        return format!(
+            "<hlfl:elem xsi:type=\"{}\"><hlfl:e><hlfl:title>{new_t}</hlfl:title></hlfl:e></hlfl:elem>",
+            new.xsi_type
+        );
+    }
+    new.elem_xml.clone()
 }
 
 fn key_parameter_type(name: &str, ty: Option<&form_model::TypeDesc>) -> Result<String, QueryError> {
@@ -7994,6 +9713,8 @@ fn opening_cba(cfg: &Configuration, params: &[(String, Param)]) -> Option<&'stat
 #[derive(Default)]
 struct FocusXml {
     default_item: bool,
+    default_button: bool,
+    button_importance: Option<String>,
     read_only: bool,
     enabled_false: bool,
     visible_false: bool,
@@ -8025,6 +9746,8 @@ fn focus_xml_map(text: &str) -> std::collections::HashMap<i32, FocusXml> {
             let val = c.text().map(str::trim).unwrap_or("");
             match c.tag_name().name() {
                 "DefaultItem" => meta.default_item = val == "true",
+                "DefaultButton" => meta.default_button = val == "true",
+                "ButtonImportance" => meta.button_importance = Some(val.to_string()),
                 "ReadOnly" => meta.read_only = val == "true",
                 "Enabled" => meta.enabled_false = val == "false",
                 "Visible" => meta.visible_false = val == "false",
@@ -8051,6 +9774,7 @@ fn finalize_current_element(
     user_hidden: &std::collections::BTreeSet<String>,
     unviewable_items: &std::collections::HashSet<String>,
     autonumbered_obj: bool,
+    v85: bool,
 ) -> (Option<i32>, bool) {
     use form_model::ItemKind as K;
 
@@ -8101,14 +9825,53 @@ fn finalize_current_element(
         xml.get(&it.id).is_some_and(|m| m.collapsed)
     };
     let is_default_button = |it: &form_model::Item| -> bool {
-        matches!(
-            set.and_then(|a| a.by_name(&it.name))
-                .and_then(|i| i.property("КнопкаПоУмолчанию")),
-            Some(Value::Bool(true))
-        )
+        if let Some(Value::Bool(v)) = set
+            .and_then(|a| a.by_name(&it.name))
+            .and_then(|i| i.property("КнопкаПоУмолчанию"))
+        {
+            return v;
+        }
+        xml.get(&it.id).is_some_and(|m| m.default_button)
     };
-    let is_default_item =
-        |it: &form_model::Item| -> bool { xml.get(&it.id).is_some_and(|m| m.default_item) };
+    let is_default_item = |it: &form_model::Item| -> bool {
+        if let Some(Value::Bool(v)) = set
+            .and_then(|a| a.by_name(&it.name))
+            .and_then(|i| i.property("АктивизироватьПоУмолчанию"))
+        {
+            return v;
+        }
+        xml.get(&it.id).is_some_and(|m| m.default_item)
+    };
+    let button_importance_main = |it: &form_model::Item| -> bool {
+        if let Some(v) = set
+            .and_then(|a| a.by_name(&it.name))
+            .and_then(|i| i.property("Важность"))
+            && let Some((ty, name)) = bsl_stdlib::api::system_enum_names(&v)
+            && ty == "ButtonImportance"
+        {
+            return name == "Main";
+        }
+        xml.get(&it.id).and_then(|m| m.button_importance.as_deref()) == Some("Main")
+    };
+    let button_skipped = |it: &form_model::Item| -> bool {
+        if let Some(Value::Bool(v)) = set
+            .and_then(|a| a.by_name(&it.name))
+            .and_then(|i| i.property("ПропускатьПриВводе"))
+        {
+            return v;
+        }
+        match xml.get(&it.id).and_then(|m| m.skip_on_input.as_deref()) {
+            Some("true") => true,
+            Some("false") => false,
+            _ => {
+                if v85 {
+                    !button_importance_main(it)
+                } else {
+                    !is_default_button(it)
+                }
+            }
+        }
+    };
 
     let is_activatable = |it: &form_model::Item, allow_decor: bool| -> bool {
         if !is_visible(it) {
@@ -8267,10 +10030,9 @@ fn finalize_current_element(
         group_open: &dyn Fn(&form_model::Item) -> bool,
         active_page_name: &dyn Fn(&form_model::Item) -> Option<String>,
         is_default_item: &dyn Fn(&form_model::Item) -> bool,
-        is_default_button: &dyn Fn(&form_model::Item) -> bool,
         field_skipped: &dyn Fn(&form_model::Item) -> bool,
         explicit_skip: &dyn Fn(&form_model::Item) -> bool,
-        fallback_button: &mut Option<i32>,
+        button_skipped: &dyn Fn(&form_model::Item) -> bool,
     ) -> Option<i32> {
         for it in items {
             if !is_visible(it) {
@@ -8306,14 +10068,11 @@ fn finalize_current_element(
                     continue;
                 }
                 K::Button => {
-                    if is_activatable(it, false) && !explicit_skip(it) {
-                        if pass == 0 {
-                            if is_default_item(it) || is_default_button(it) {
-                                return Some(it.id);
-                            }
-                        } else if fallback_button.is_none() {
-                            *fallback_button = Some(it.id);
-                        }
+                    if is_activatable(it, false)
+                        && !button_skipped(it)
+                        && (pass == 1 || is_default_item(it))
+                    {
+                        return Some(it.id);
                     }
                     continue;
                 }
@@ -8329,10 +10088,9 @@ fn finalize_current_element(
                         group_open,
                         active_page_name,
                         is_default_item,
-                        is_default_button,
                         field_skipped,
                         explicit_skip,
-                        fallback_button,
+                        button_skipped,
                     ) {
                         return Some(id);
                     }
@@ -8356,10 +10114,9 @@ fn finalize_current_element(
                                 group_open,
                                 active_page_name,
                                 is_default_item,
-                                is_default_button,
                                 field_skipped,
                                 explicit_skip,
-                                fallback_button,
+                                button_skipped,
                             )
                         {
                             return Some(id);
@@ -8378,10 +10135,9 @@ fn finalize_current_element(
                         group_open,
                         active_page_name,
                         is_default_item,
-                        is_default_button,
                         field_skipped,
                         explicit_skip,
-                        fallback_button,
+                        button_skipped,
                     ) {
                         return Some(id);
                     }
@@ -8392,7 +10148,6 @@ fn finalize_current_element(
         None
     }
 
-    let mut unused_btn = None;
     if let Some(id) = walk_focus(
         items,
         0,
@@ -8401,15 +10156,13 @@ fn finalize_current_element(
         &group_open,
         &active_page_name,
         &is_default_item,
-        &is_default_button,
         &field_skipped,
         &explicit_skip,
-        &mut unused_btn,
+        &button_skipped,
     ) {
         return (Some(id), true);
     }
 
-    let mut fallback_btn = None;
     let id = walk_focus(
         items,
         1,
@@ -8418,12 +10171,10 @@ fn finalize_current_element(
         &group_open,
         &active_page_name,
         &is_default_item,
-        &is_default_button,
         &field_skipped,
         &explicit_skip,
-        &mut fallback_btn,
-    )
-    .or(fallback_btn);
+        &button_skipped,
+    );
     (id, false)
 }
 
@@ -8548,12 +10299,58 @@ fn list_presentation(o: &MdObject) -> String {
 
 type Method = (bool, String, Vec<(bool, bool)>);
 
-fn server_methods(spec: &FormSpec) -> (Vec<Method>, Vec<Method>) {
+fn write_methods(out: &mut String, ctx: &[Method], woc: &[Method]) {
+    let methods_empty = ctx.is_empty() && woc.is_empty();
+    out.push_str(if methods_empty {
+        "<methods/>"
+    } else {
+        "<methods>"
+    });
+    for (tag, list) in [("srvMtd", ctx), ("srvWOCMtd", woc)] {
+        if list.is_empty() {
+            continue;
+        }
+        open(out, tag, &[], false);
+        for (func, name, params) in list.iter() {
+            let p = params.len().to_string();
+            let mut a = vec![
+                ("xmlns", "http://v8.1c.ru/8.2/managed-application/modules"),
+                ("name", name.as_str()),
+            ];
+            if !params.is_empty() {
+                a.push(("params", p.as_str()));
+            }
+            let marked: String = params
+                .iter()
+                .enumerate()
+                .filter(|(_, (def, by_val))| *def || *by_val)
+                .map(|(i, (def, by_val))| {
+                    format!(
+                        "<param pos=\"{i}\"{}{}/>",
+                        if *def { " def=\"true\"" } else { "" },
+                        if *by_val { " dir=\"In\"" } else { "" }
+                    )
+                })
+                .collect();
+            let tag = if *func { "func" } else { "proc" };
+            if marked.is_empty() {
+                leaf(out, tag, &a, "");
+            } else {
+                open(out, tag, &a, false);
+                out.push_str(&marked);
+                end(out, tag);
+            }
+        }
+        end(out, tag);
+    }
+    if !methods_empty {
+        out.push_str("</methods>");
+    }
+}
+
+fn module_server_methods(m: &bsl_compiler::CompiledModule) -> (Vec<Method>, Vec<Method>) {
     let mut ctx = Vec::new();
     let mut woc = Vec::new();
-    let Some(m) = spec.module() else {
-        return (ctx, woc);
-    };
     for c in &m.methods {
         let d = c.directive.map(|d| format!("{d:?}")).unwrap_or_default();
         let entry = (
@@ -8571,6 +10368,13 @@ fn server_methods(spec: &FormSpec) -> (Vec<Method>, Vec<Method>) {
         }
     }
     (ctx, woc)
+}
+
+fn server_methods(spec: &FormSpec) -> (Vec<Method>, Vec<Method>) {
+    let Some(m) = spec.module() else {
+        return (Vec::new(), Vec::new());
+    };
+    module_server_methods(m)
 }
 
 fn dri_attrs<'a>(present: &'a str, o: &MdObject) -> Vec<(&'static str, &'a str)> {

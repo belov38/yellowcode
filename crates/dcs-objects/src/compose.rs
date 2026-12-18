@@ -137,6 +137,7 @@ pub(crate) struct Plan {
     pub pivot: Option<crate::pivot::PivotPlan>,
     pub grid: Option<crate::grid::GridPlan>,
     pub hier: Option<crate::hier::HierPlan>,
+    pub group: Option<crate::group::GroupPlan>,
     pub filters: Vec<FilterPlan>,
 }
 
@@ -303,6 +304,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             pivot: None,
             grid: None,
             hier: None,
+            group: None,
             filters: Vec::new(),
         });
     }
@@ -420,6 +422,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     let mut pivot: Option<crate::pivot::PivotPlan> = None;
     let mut grid: Option<crate::grid::GridPlan> = None;
     let mut hier: Option<crate::hier::HierPlan> = None;
+    let mut group: Option<crate::group::GroupPlan> = None;
     for item in items_of(ex, settings, "Структура")? {
         if !used(ex, &item)? {
             continue;
@@ -466,6 +469,28 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             )?);
             continue;
         }
+        if crate::group::is_grouped_detail(ex, &item)? {
+            if group.is_some()
+                || detail.is_some()
+                || table.is_some()
+                || pivot.is_some()
+                || !charts.is_empty()
+            {
+                return Err(no(
+                    "группировка над детальными записями с другими элементами структуры",
+                ));
+            }
+            group = Some(crate::group::plan(
+                ex,
+                &item,
+                &fields,
+                &totals,
+                &mut resources,
+                &top_selection,
+                &top_order,
+            )?);
+            continue;
+        }
         if is(&item, "DataCompositionTable")
             && crate::pivot::applies(ex, &item, &totals, &top_selection)?
         {
@@ -476,6 +501,28 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
                 ex,
                 &item,
                 settings,
+                &fields,
+                &totals,
+                &mut resources,
+                &top_selection,
+                &top_order,
+            )?);
+            continue;
+        }
+        if crate::group::is_grouped_detail(ex, &item)? {
+            if group.is_some()
+                || detail.is_some()
+                || table.is_some()
+                || pivot.is_some()
+                || !charts.is_empty()
+            {
+                return Err(no(
+                    "группировка над детальными записями с другими элементами структуры",
+                ));
+            }
+            group = Some(crate::group::plan(
+                ex,
+                &item,
                 &fields,
                 &totals,
                 &mut resources,
@@ -729,7 +776,12 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     if detail.is_some() && !filter_items.is_empty() {
         return Err(no("отбор настроек над детальными записями"));
     }
-    if table.is_none() && charts.len() != 1 && pivot.is_none() && !filter_items.is_empty() {
+    if table.is_none()
+        && charts.len() != 1
+        && pivot.is_none()
+        && group.is_none()
+        && !filter_items.is_empty()
+    {
         return Err(no("отбор настроек"));
     }
     let (args, mut params, data_params) = parameters(ex, schema, settings)?;
@@ -762,6 +814,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         && pivot.is_none()
         && grid.is_none()
         && hier.is_none()
+        && group.is_none()
     {
         params.sort_by(|a, b| a.0.cmp(&b.0));
         return Ok(Plan {
@@ -777,6 +830,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             pivot,
             grid,
             hier,
+            group,
             filters,
         });
     }
@@ -813,6 +867,10 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     if let Some(p) = &pivot {
         groups.extend(p.rows.iter().map(|l| l.axis.path.clone()));
         groups.push(p.col.path.clone());
+    }
+    if let Some(gp) = &group {
+        groups.push(gp.group.path.clone());
+        groups.extend(gp.details.iter().map(|c| c.path.clone()));
     }
     let mut used_columns: Vec<String> = groups
         .iter()
@@ -863,6 +921,12 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         }
         p.col.presentation = presentation(&p.col.path);
     }
+    if let Some(gp) = &mut group {
+        gp.group.presentation = presentation(&gp.group.path);
+        for c in &mut gp.details {
+            c.presentation = presentation(&c.path);
+        }
+    }
     let conditions: Vec<(String, String)> = filters
         .iter()
         .map(|f| (f.path.clone(), f.param.clone()))
@@ -890,6 +954,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         pivot,
         grid,
         hier,
+        group,
         filters,
     })
 }
@@ -967,6 +1032,7 @@ fn vc_plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<P
         pivot: None,
         grid: None,
         hier: None,
+        group: None,
         filters: Vec::new(),
     })
 }

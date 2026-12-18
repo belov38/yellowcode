@@ -273,6 +273,7 @@ pub(crate) struct HostData {
     instances: Vec<(u32, bsl_vm::ModuleInstanceRef)>,
     common_instances: Vec<(String, bsl_vm::ModuleInstanceRef)>,
     forms: Vec<(usize, bsl_vm::ModuleInstanceRef)>,
+    form_ext_instances: Vec<(usize, Vec<bsl_vm::ModuleInstanceRef>)>,
     ui_forms: Vec<windows::FormVm>,
     main: bsl_vm::Value,
     code: Rc<Code>,
@@ -407,6 +408,15 @@ fn compile_form(
     module: &str,
     names: &ClientNames,
 ) -> Result<Arc<bsl_compiler::CompiledModule>, (String, Option<u32>)> {
+    compile_form_with_ext(text, module, None, names)
+}
+
+fn compile_form_with_ext(
+    text: &str,
+    module: &str,
+    extension: Option<&str>,
+    names: &ClientNames,
+) -> Result<Arc<bsl_compiler::CompiledModule>, (String, Option<u32>)> {
     let o = CompileOptions {
         module_name: module,
         kind: ModuleKind::Form,
@@ -414,7 +424,7 @@ fn compile_form(
         compat: CompatMode::DontUse,
         catalog: platform_catalog::catalog(),
         app: names,
-        extension: None,
+        extension,
     };
     let src = text.strip_prefix('\u{feff}').unwrap_or(text);
     bsl_compiler::compile(&SourceText::from_module_str(module, src), &o).map_err(|e| {
@@ -428,9 +438,200 @@ fn compile_form(
     })
 }
 
+pub(super) fn compile_ext_forms(
+    run: &FormRun,
+    names: &ClientNames,
+) -> Result<Vec<Arc<bsl_compiler::CompiledModule>>, (String, Option<u32>)> {
+    let mut out = Vec::with_capacity(run.ext_modules().len());
+    for ext in run.ext_modules() {
+        let src = with_server_methods(&ext.text, &run.view().methods);
+        let c = compile_form_with_ext(&src, &ext.module_name, Some(&ext.extension), names)?;
+        out.push(c);
+    }
+    Ok(out)
+}
+
+pub(super) fn instantiate_ext_forms(
+    ex: &mut Execution,
+    k: usize,
+    ext_compiled: &[Arc<bsl_compiler::CompiledModule>],
+    form_obj: Rc<dyn bsl_vm::HostObject>,
+) -> Result<(), Exception> {
+    if ext_compiled.is_empty() {
+        return Ok(());
+    }
+    let mut insts = Vec::with_capacity(ext_compiled.len());
+    for c in ext_compiled {
+        insts.push(ex.instantiate(c, ModuleContext::Form(form_obj.clone()))?);
+    }
+    if let Some(d) = host_data(ex) {
+        if let Some((_, slot)) = d.form_ext_instances.iter_mut().find(|(j, _)| *j == k) {
+            *slot = insts;
+        } else {
+            d.form_ext_instances.push((k, insts));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_form_handler(
+    ex: &mut Execution,
+    k: usize,
+    name: &str,
+) -> Option<bsl_vm::ModuleInstanceRef> {
+    let d = host_data(ex)?;
+    if let Some((_, ext_insts)) = d.form_ext_instances.iter().find(|(j, _)| *j == k) {
+        for inst in ext_insts.iter().rev() {
+            if inst.module().method(name).is_some() {
+                return Some(inst.clone());
+            }
+        }
+    }
+    d.forms
+        .iter()
+        .find(|(j, _)| *j == k)
+        .filter(|(_, inst)| inst.module().method(name).is_some())
+        .map(|(_, inst)| inst.clone())
+}
+
+pub(super) fn call_form_chain(
+    ex: &mut Execution,
+    k: usize,
+    chain: &onec_client::FormEventChain,
+    args: &mut [Arg],
+    cancel_idx: Option<usize>,
+    std_idx: Option<usize>,
+) -> Result<bsl_vm::Value, Exception> {
+    use onec_client::HandlerCallType;
+
+    fn is_stopped(args: &[Arg], cancel_idx: Option<usize>, std_idx: Option<usize>) -> bool {
+        let cancelled = cancel_idx.is_some_and(|i| {
+            matches!(
+                args.get(i),
+                Some(Arg::Place(p)) if matches!(p.temp_value(), Some(bsl_vm::Value::Bool(true)))
+            )
+        });
+        let std_off = std_idx.is_some_and(|i| {
+            matches!(
+                args.get(i),
+                Some(Arg::Place(p)) if matches!(p.temp_value(), Some(bsl_vm::Value::Bool(false)))
+            )
+        });
+        cancelled || std_off
+    }
+
+    fn invoke_one(
+        ex: &mut Execution,
+        k: usize,
+        handler: &str,
+        args: &mut [Arg],
+    ) -> Result<bsl_vm::Value, Exception> {
+        let Some(inst) = resolve_form_handler(ex, k, handler) else {
+            return Ok(bsl_vm::Value::Undefined);
+        };
+        let params = inst
+            .module()
+            .method(handler)
+            .map_or(args.len(), |(_, m)| m.params.len());
+        let (given, _) = args.split_at_mut(params.min(args.len()));
+        running_as(ex, k, |ex| ex.call(&inst, handler, given))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_layer(
+        ex: &mut Execution,
+        k: usize,
+        slots: &[onec_client::EventHandlerSlot],
+        idx: usize,
+        args: &mut [Arg],
+        cancel_idx: Option<usize>,
+        std_idx: Option<usize>,
+        stopped: &mut bool,
+    ) -> Result<bsl_vm::Value, Exception> {
+        let Some(slot) = slots.get(idx) else {
+            return Ok(bsl_vm::Value::Undefined);
+        };
+        if idx == 0 {
+            let mut last = bsl_vm::Value::Undefined;
+            for (name, _) in &slot.handlers {
+                if *stopped {
+                    break;
+                }
+                last = invoke_one(ex, k, name, args)?;
+                if is_stopped(args, cancel_idx, std_idx) {
+                    *stopped = true;
+                    break;
+                }
+            }
+            return Ok(last);
+        }
+        for (name, ct) in &slot.handlers {
+            if *ct != HandlerCallType::Before {
+                continue;
+            }
+            if *stopped {
+                break;
+            }
+            invoke_one(ex, k, name, args)?;
+            if is_stopped(args, cancel_idx, std_idx) {
+                *stopped = true;
+                break;
+            }
+        }
+        let mut last = bsl_vm::Value::Undefined;
+        if !*stopped {
+            let override_h = slot
+                .handlers
+                .iter()
+                .rev()
+                .find(|(_, ct)| *ct == HandlerCallType::Override)
+                .map(|(n, _)| n.as_str());
+            last = match override_h {
+                Some(name) => invoke_one(ex, k, name, args)?,
+                None => exec_layer(ex, k, slots, idx - 1, args, cancel_idx, std_idx, stopped)?,
+            };
+            if is_stopped(args, cancel_idx, std_idx) {
+                *stopped = true;
+            }
+        }
+        for (name, ct) in &slot.handlers {
+            if *ct != HandlerCallType::After {
+                continue;
+            }
+            invoke_one(ex, k, name, args)?;
+        }
+        Ok(last)
+    }
+
+    if chain.slots.is_empty() {
+        return Ok(bsl_vm::Value::Undefined);
+    }
+    let mut stopped = false;
+    exec_layer(
+        ex,
+        k,
+        &chain.slots,
+        chain.slots.len() - 1,
+        args,
+        cancel_idx,
+        std_idx,
+        &mut stopped,
+    )
+}
+
 fn with_server_methods(text: &str, methods: &[onec_client::ServerMethod]) -> String {
     let mut out = text.to_string();
-    for m in methods {
+    let mut seen: Vec<String> = Vec::new();
+    let mut unique: Vec<&onec_client::ServerMethod> = Vec::new();
+    for m in methods.iter().rev() {
+        let key = fold_name(&m.name);
+        if !seen.contains(&key) {
+            seen.push(key);
+            unique.push(m);
+        }
+    }
+    unique.reverse();
+    for m in unique {
         let directive = match m.place {
             onec_client::MethodPlace::Server => "&НаСервере",
             onec_client::MethodPlace::ServerWithoutContext => "&НаСервереБезКонтекста",
@@ -1945,7 +2146,7 @@ fn exec_handler(
         Ok(c) => c,
         Err((text, line)) => return (session, run, refused(text, line), initial),
     };
-    if !matches!(
+    let is_form_entry = !matches!(
         entry,
         Entry::Start
             | Entry::ErrorDisplay(_)
@@ -1953,32 +2154,74 @@ fn exec_handler(
             | Entry::Command(_)
             | Entry::IdleGlobal { .. }
             | Entry::NotifyModule(_)
-    ) {
+    );
+    let ext_compiled = if is_form_entry && !run.ext_modules().is_empty() {
+        match compile_ext_forms(&run, &names) {
+            Ok(v) => v,
+            Err((text, line)) => return (session, run, refused(text, line), initial),
+        }
+    } else {
+        Vec::new()
+    };
+    let find_compiled = |name: &str| -> Option<&Arc<bsl_compiler::CompiledModule>> {
+        ext_compiled
+            .iter()
+            .rev()
+            .find(|c| c.method(name).is_some())
+            .or_else(|| compiled.method(name).map(|_| &compiled))
+    };
+    if is_form_entry {
         state.form_exports.insert(
             run.instance_id().to_string(),
             exports_of_compiled(&compiled),
         );
     }
-    if matches!(entry, Entry::Open { .. }) && compiled.method(handler).is_none() {
-        let done = ClientRun {
-            command: command.to_string(),
-            event: event.clone(),
-            handler: handler.to_string(),
-            events: Vec::new(),
-            pending: Vec::new(),
-            outcome: ClientOutcome::Done,
-            forms: Vec::new(),
+    let open_chain = matches!(entry, Entry::Open { .. })
+        .then(|| {
+            run.form_event_chain(onec_client::FormEvent::OnOpen)
+                .cloned()
+        })
+        .flatten();
+    if matches!(entry, Entry::Open { .. }) {
+        let any_defined = match &open_chain {
+            Some(chain) => chain
+                .handler_names()
+                .into_iter()
+                .any(|h| find_compiled(h).is_some()),
+            None => find_compiled(handler).is_some(),
         };
-        return (session, run, done, initial);
+        if !any_defined {
+            let done = ClientRun {
+                command: command.to_string(),
+                event: event.clone(),
+                handler: handler.to_string(),
+                events: Vec::new(),
+                pending: Vec::new(),
+                outcome: ClientOutcome::Done,
+                forms: Vec::new(),
+            };
+            return (session, run, done, initial);
+        }
     }
     let app_names = ClientNames::application(&run, code.exports.clone(), code.app_vars.clone());
     let (reg, types, ref_types) = registry(&run.ref_type_names());
     let host = Arc::new(host::ClientHost::new(names));
     let rt = Runtime::new(platform_catalog::catalog(), reg, host.clone());
+    let command_chain = match entry {
+        Entry::Handler { command: cmd, .. } => run.command_chain(cmd).cloned(),
+        _ => None,
+    };
     let checked: Vec<&str> = match entry {
-        Entry::Handler { .. }
-        | Entry::Notify(_)
-        | Entry::Open { .. }
+        Entry::Handler { .. } => match &command_chain {
+            Some(c) if !c.is_empty() => c.handler_names(),
+            _ => vec![handler],
+        },
+        Entry::Open { .. } => match &open_chain {
+            Some(c) if !c.is_empty() => c.handler_names(),
+            _ => vec![handler],
+        },
+        Entry::Event(p) if !p.chain.is_empty() => p.chain.handler_names(),
+        Entry::Notify(_)
         | Entry::Event(_)
         | Entry::Item { .. }
         | Entry::BeforeWrite { .. }
@@ -1995,7 +2238,8 @@ fn exec_handler(
         Entry::GlobalSearch(_) => vec![gsearch::ON_SEARCH, gsearch::ON_CHOICE],
     };
     for h in checked {
-        if let Some((text, line)) = check::first_unsupported(&rt, &compiled, host.names(), h) {
+        let target_mod = find_compiled(h).unwrap_or(&compiled);
+        if let Some((text, line)) = check::first_unsupported(&rt, target_mod, host.names(), h) {
             return (session, run, refused(text, line), initial);
         }
     }
@@ -2086,6 +2330,7 @@ fn exec_handler(
             instances,
             common_instances,
             forms: Vec::new(),
+            form_ext_instances: Vec::new(),
             ui_forms: Vec::new(),
             main: bsl_vm::Value::Object(form.clone()),
             code: code.clone(),
@@ -2167,11 +2412,12 @@ fn exec_handler(
                 })
             }
             Entry::Close(all) => ex
-                .instantiate(&compiled, ModuleContext::Form(form))
+                .instantiate(&compiled, ModuleContext::Form(form.clone()))
                 .and_then(|inst| {
                     if let Some(d) = host_data(&mut ex) {
                         d.forms.push((0, inst.clone()));
                     }
+                    instantiate_ext_forms(&mut ex, 0, &ext_compiled, form)?;
                     restore_module_vars(&mut ex, &inst, kept_vars.as_deref(), types)?;
                     let closed = match windows::close_by_user(&mut ex, all) {
                         Ok(c) => c,
@@ -2182,11 +2428,12 @@ fn exec_handler(
                     Ok(bsl_vm::Value::Bool(closed))
                 }),
             Entry::BeforeWrite { .. } => ex
-                .instantiate(&compiled, ModuleContext::Form(form))
+                .instantiate(&compiled, ModuleContext::Form(form.clone()))
                 .and_then(|inst| {
                     if let Some(d) = host_data(&mut ex) {
                         d.forms.push((0, inst.clone()));
                     }
+                    instantiate_ext_forms(&mut ex, 0, &ext_compiled, form)?;
                     restore_module_vars(&mut ex, &inst, kept_vars.as_deref(), types)?;
                     let refused = match windows::before_write(&mut ex) {
                         Ok(c) => c,
@@ -2197,11 +2444,12 @@ fn exec_handler(
                     Ok(bsl_vm::Value::Bool(refused))
                 }),
             Entry::AfterWrite { .. } => ex
-                .instantiate(&compiled, ModuleContext::Form(form))
+                .instantiate(&compiled, ModuleContext::Form(form.clone()))
                 .and_then(|inst| {
                     if let Some(d) = host_data(&mut ex) {
                         d.forms.push((0, inst.clone()));
                     }
+                    instantiate_ext_forms(&mut ex, 0, &ext_compiled, form)?;
                     restore_module_vars(&mut ex, &inst, kept_vars.as_deref(), types)?;
                     match windows::after_write(&mut ex) {
                         Ok(()) => {}
@@ -2306,11 +2554,12 @@ fn exec_handler(
             | Entry::HelpInit
             | Entry::HelpRefresh
             | Entry::IdleForm { .. } => ex
-                .instantiate(&compiled, ModuleContext::Form(form))
+                .instantiate(&compiled, ModuleContext::Form(form.clone()))
                 .and_then(|inst| {
                     if let Some(d) = host_data(&mut ex) {
                         d.forms.push((0, inst.clone()));
                     }
+                    instantiate_ext_forms(&mut ex, 0, &ext_compiled, form)?;
                     restore_module_vars(&mut ex, &inst, kept_vars.as_deref(), types)?;
                     if let Entry::Planner {
                         id, attr, command, ..
@@ -2325,10 +2574,26 @@ fn exec_handler(
                         queue::drain(&mut ex)?;
                         return Ok(v);
                     }
-                    let params = inst
-                        .module()
-                        .method(handler)
-                        .map_or(0, |(_, m)| m.params.len());
+                    let active_chain: Option<onec_client::FormEventChain> = match entry {
+                        Entry::Open { .. } => open_chain.clone(),
+                        Entry::Handler { .. } => command_chain.clone(),
+                        Entry::Event(p) if !p.chain.is_empty() => Some(p.chain.clone()),
+                        _ => None,
+                    };
+                    let params = match &active_chain {
+                        Some(chain) if !chain.is_empty() => chain
+                            .handler_names()
+                            .into_iter()
+                            .filter_map(|h| {
+                                resolve_form_handler(&mut ex, 0, h)
+                                    .and_then(|i| i.module().method(h).map(|(_, m)| m.params.len()))
+                            })
+                            .max()
+                            .unwrap_or(0),
+                        _ => resolve_form_handler(&mut ex, 0, handler)
+                            .and_then(|i| i.module().method(handler).map(|(_, m)| m.params.len()))
+                            .unwrap_or(0),
+                    };
                     let cancel = bsl_vm::Place::temp(bsl_vm::Value::Bool(false));
                     let standard = bsl_vm::Place::temp(bsl_vm::Value::Bool(true));
                     let opening = matches!(entry, Entry::Open { .. });
@@ -2450,7 +2715,34 @@ fn exec_handler(
                     if let Entry::Item { .. } = entry {
                         clear_rows(&mut ex)?;
                     }
-                    let v = ex.call(&inst, handler, &mut args)?;
+                    let v = match &active_chain {
+                        Some(chain) if !chain.is_empty() => {
+                            let cancel_idx = if opening {
+                                Some(0)
+                            } else if let Entry::Event(p) = entry {
+                                match p.event_en {
+                                    Some("BeforeAddRow") => Some(1),
+                                    Some("BeforeEditEnd") => Some(3),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let std_idx = if let Entry::Event(p) = entry {
+                                match p.event_en {
+                                    Some("StartChoice" | "DragCheck" | "Drag") => Some(2),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            call_form_chain(&mut ex, 0, chain, &mut args, cancel_idx, std_idx)?
+                        }
+                        _ => match resolve_form_handler(&mut ex, 0, handler) {
+                            Some(target) => ex.call(&target, handler, &mut args)?,
+                            None => ex.call(&inst, handler, &mut args)?,
+                        },
+                    };
                     if opening {
                         bridge.borrow_mut().run.view_mut().opening = false;
                     }
@@ -3096,7 +3388,9 @@ pub(super) fn run_form(
         run.view_mut().warnings.push(w);
     }
     if let Some(h) = run
-        .handler_of(onec_client::FormEvent::OnOpen)
+        .form_event_chain(onec_client::FormEvent::OnOpen)
+        .and_then(onec_client::FormEventChain::first_handler)
+        .or_else(|| run.handler_of(onec_client::FormEvent::OnOpen))
         .map(str::to_string)
     {
         session = start_before_handler(session, &mut run, &mut dialogs, &opts.idle, &mut state);
@@ -3576,7 +3870,9 @@ fn opened_live(
     let mut shown = true;
     let mut failed = None;
     if let Some(h) = run
-        .handler_of(onec_client::FormEvent::OnOpen)
+        .form_event_chain(onec_client::FormEvent::OnOpen)
+        .and_then(onec_client::FormEventChain::first_handler)
+        .or_else(|| run.handler_of(onec_client::FormEvent::OnOpen))
         .map(str::to_string)
     {
         session = start_before_handler(session, &mut run, dialogs, &opts.idle, state);
@@ -4484,7 +4780,9 @@ pub(crate) fn open_help_live(
     let mut shown = true;
     if failed.is_none()
         && let Some(h) = run
-            .handler_of(onec_client::FormEvent::OnOpen)
+            .form_event_chain(onec_client::FormEvent::OnOpen)
+            .and_then(onec_client::FormEventChain::first_handler)
+            .or_else(|| run.handler_of(onec_client::FormEvent::OnOpen))
             .map(str::to_string)
     {
         run.view_mut().opening = true;
@@ -5700,15 +5998,21 @@ pub(crate) fn command_link_live(
     link: &str,
     opts: &ClientOptions,
     state: &mut ClientState,
-) -> (Session, Vec<ClientEvent>, Result<(), String>) {
+) -> (
+    Session,
+    Vec<ClientEvent>,
+    Option<ClientOutcome>,
+    Result<(), String>,
+) {
     let command = match session.command_by_url(link) {
         Ok(c) => c,
-        Err(e) => return (session, Vec::new(), Err(e.to_string())),
+        Err(e) => return (session, Vec::new(), None, Err(e.to_string())),
     };
     if !command.param.is_empty() {
         return (
             session,
             Vec::new(),
+            None,
             Err(format!(
                 "the command {link} takes a parameter ({}): its run by a link, without a value of it, is not \
                  implemented (not observed)",
@@ -5718,12 +6022,13 @@ pub(crate) fn command_link_live(
     }
     let handler = match session.command_handler(&command.id) {
         Ok(h) => h,
-        Err(e) => return (session, Vec::new(), Err(e.to_string())),
+        Err(e) => return (session, Vec::new(), None, Err(e.to_string())),
     };
     let Some(run) = state.detached.as_ref().map(FormRun::detached_like) else {
         return (
             session,
             Vec::new(),
+            None,
             Err("a command run by its link before the start of the client: not implemented".into()),
         );
     };
@@ -5755,7 +6060,7 @@ pub(crate) fn command_link_live(
         ClientOutcome::Done => Ok(()),
         other => Err(outcome_text(other)),
     };
-    (session, ran.events, result)
+    (session, ran.events, Some(ran.outcome), result)
 }
 
 pub(crate) fn object_command_live(
@@ -8201,7 +8506,9 @@ pub(crate) fn before_write_live(
 ) -> (Session, Live, Result<bool, String>) {
     let handler = live
         .run
-        .handler_of(onec_client::FormEvent::BeforeWrite)
+        .form_event_chain(onec_client::FormEvent::BeforeWrite)
+        .and_then(onec_client::FormEventChain::first_handler)
+        .or_else(|| live.run.handler_of(onec_client::FormEvent::BeforeWrite))
         .map(str::to_string);
     let (Some(h), Some(_)) = (handler, live.run.client_module()) else {
         return (session, live, Ok(false));
@@ -8266,7 +8573,9 @@ pub(crate) fn after_write_live(
 ) -> (Session, Live, Result<(), String>) {
     let handler = live
         .run
-        .handler_of(onec_client::FormEvent::AfterWrite)
+        .form_event_chain(onec_client::FormEvent::AfterWrite)
+        .and_then(onec_client::FormEventChain::first_handler)
+        .or_else(|| live.run.handler_of(onec_client::FormEvent::AfterWrite))
         .map(str::to_string);
     let (Some(h), Some(_)) = (handler, live.run.client_module()) else {
         return (session, live, Ok(()));

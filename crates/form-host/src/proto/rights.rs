@@ -313,6 +313,10 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
                         app.session_md_right(ex, RightTarget::Object(o.id), Right(r))
                     })
                 });
+        } else if matches!(g.kind, GenKind::List | GenKind::Choice)
+            && g.object.kind == MdKind::DocumentJournal
+        {
+            push_journal_list_access(cfg, app, ex, g.object, &mut out.list);
         }
     }
 
@@ -370,6 +374,11 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
                     .find(|n| n.is_element() && n.tag_name().name() == "Edit")
                     .is_none_or(|n| UseForRoles::parse(n).is_use(cfg, &form_roles));
             let source = attr_source(cfg, a);
+            if let Some(AttrSource::DynamicList(i)) = source
+                && cfg.objects[i].kind == MdKind::DocumentJournal
+            {
+                push_journal_list_access(cfg, app, ex, &cfg.objects[i], &mut out.list);
+            }
             if let Some(AttrSource::Object(i)) = source
                 && a.children().any(|n| {
                     n.is_element()
@@ -1013,6 +1022,127 @@ fn attr_type<'a>(attr_node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
         .find(|n| n.is_element() && n.tag_name().name() == "Type")
         .and_then(|n| n.text())
         .map(str::trim)
+}
+
+pub(crate) fn journal_list_denied(
+    docs: &[&MdObject],
+    compat: u32,
+    has_right: &mut dyn FnMut(Option<&MdObject>, &str) -> bool,
+) -> Vec<&'static str> {
+    let mut denied = Vec::new();
+    let any_history = compat >= 80313
+        && docs
+            .iter()
+            .any(|doc| matches!(doc.prop("DataHistory"), Some(Value::Text(t)) if t == "Use"));
+    for c in super::autoitems::LIST_COMMAND_RIGHTS {
+        let allowed = if c.configuration {
+            c.rights.iter().all(|r| has_right(None, r))
+        } else if matches!(c.command, "CreateFolder" | "DeleteRecord" | "MoveItem") {
+            true
+        } else if docs.is_empty() {
+            false
+        } else if c.command == "ChangeHistory" && !any_history {
+            true
+        } else {
+            docs.iter().any(|doc| {
+                let caps_ok = match c.command {
+                    "Post" | "UndoPosting" => {
+                        !matches!(doc.prop("Posting"), Some(Value::Text(t)) if t == "Deny")
+                    }
+                    "ChangeHistory" => {
+                        compat >= 80313
+                            && matches!(doc.prop("DataHistory"), Some(Value::Text(t)) if t == "Use")
+                    }
+                    _ => true,
+                };
+                if !caps_ok {
+                    return false;
+                }
+                let mut has = |right: &str, configuration: bool| -> bool {
+                    if configuration {
+                        has_right(None, right)
+                    } else {
+                        has_right(Some(doc), right)
+                    }
+                };
+                super::autoitems::command_allowed(c, MdKind::Document, &mut has)
+            })
+        };
+        if !allowed {
+            denied.push(c.command);
+        }
+    }
+    denied
+}
+
+fn journal_registered_docs<'c>(cfg: &'c Configuration, journal: &MdObject) -> Vec<&'c MdObject> {
+    let Some(Value::RefList(refs)) = journal.prop("RegisteredDocuments") else {
+        return Vec::new();
+    };
+    let mut docs = Vec::with_capacity(refs.len());
+    for r in refs {
+        let found =
+            r.id.and_then(|id| {
+                cfg.objects
+                    .iter()
+                    .find(|o| o.kind == MdKind::Document && o.id == id)
+            })
+            .or_else(|| {
+                let name = r
+                    .name
+                    .strip_prefix("Document.")
+                    .or_else(|| r.name.strip_prefix("Документ."))
+                    .unwrap_or(&r.name);
+                cfg.objects
+                    .iter()
+                    .find(|o| o.kind == MdKind::Document && o.name == name)
+            });
+        if let Some(doc) = found {
+            docs.push(doc);
+        }
+    }
+    docs
+}
+
+fn push_journal_list_access(
+    cfg: &Configuration,
+    app: &Application,
+    ex: &mut bsl_vm::Execution,
+    journal: &MdObject,
+    out: &mut super::elements::ListRights,
+) {
+    if out
+        .iter()
+        .any(|e| e.kind == MdKind::DocumentJournal && e.name == journal.name)
+    {
+        return;
+    }
+    let v85 = matches!(
+        cfg.props
+            .iter()
+            .find(|p| p.name == "InterfaceCompatibilityMode")
+            .and_then(|p| match &p.value {
+                Value::Text(s) => Some(s.as_str()),
+                _ => None,
+            }),
+        Some("Version8_5" | "Version8_5EnableTaxi")
+    );
+    let docs = journal_registered_docs(cfg, journal);
+    let compat = super::session::compat_code(cfg);
+    let denied = journal_list_denied(&docs, compat, &mut |doc, right| {
+        let target = match doc {
+            Some(d) => RightTarget::Object(d.id),
+            None => RightTarget::Configuration,
+        };
+        MdRight::from_name(right).is_none_or(|r| app.session_md_right(ex, target, Right(r)))
+    });
+    if v85 || !denied.is_empty() {
+        out.push(super::elements::ListAccess {
+            kind: MdKind::DocumentJournal,
+            name: journal.name.clone(),
+            denied,
+        });
+    }
 }
 
 fn object_denied(

@@ -192,7 +192,7 @@ pub(crate) fn window_interface(cfg: &Configuration) -> &'static str {
 }
 
 fn interface_of(mode: &str) -> &'static str {
-    if mode == "Version8_5EnableTaxi" {
+    if matches!(mode, "Version8_5" | "Version8_5EnableTaxi") {
         "Версия8_5"
     } else {
         "Такси"
@@ -1039,8 +1039,24 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
             || t.starts_with("асинх ")
             || t.starts_with("async ");
         if t.starts_with('&') {
-            let d = t.split_whitespace().next().unwrap_or("");
-            pending = Some(want.contains(&d));
+            let d = t
+                .split(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .unwrap_or("");
+            let is_ext_ann = matches!(
+                d,
+                "&перед"
+                    | "&после"
+                    | "&вместо"
+                    | "&изменениеиконтроль"
+                    | "&before"
+                    | "&after"
+                    | "&instead"
+                    | "&changeandvalidate"
+            );
+            if !is_ext_ann {
+                pending = Some(want.contains(&d));
+            }
         }
         if starts {
             keep = pending.take().unwrap_or(false);
@@ -1131,6 +1147,9 @@ fn parse_md_module_id(id: &str) -> Option<(brace::Guid, &str, Option<&str>)> {
 
 pub fn form_module_src(cfg: &Configuration, id: &str) -> Option<Vec<u8>> {
     if let Some(t) = super::sysform::module_src(id) {
+        return Some(t);
+    }
+    if let Some(t) = super::adopted::module_src(cfg, id) {
         return Some(t);
     }
     let (guid, prop, ext) = parse_md_module_id(id)?;

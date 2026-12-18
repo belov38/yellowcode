@@ -15,6 +15,7 @@ pub mod dlist;
 pub mod drilldown;
 pub mod enums;
 pub mod eventlog;
+pub mod extmd;
 pub mod files;
 pub mod formcall;
 pub mod formdescr;
@@ -61,12 +62,13 @@ pub use eventlog::{
 pub use formcall::{
     AttrValue, CallOutcome, CallbackKind, Called, Changed, ChoiceParamLink, ClickedPages,
     ClientEvent, ClientOutcome, ClientRun, Coll, CommandRun, Current, CurrentView,
-    DcsAvailableSettings, EventHandler, EventPlan, FormAction, FormAttr, FormCommand, FormError,
-    FormEvent, FormItem, FormLayout, FormModule, FormRequest, FormRun, FormStep, FormTarget,
-    FormValue, FormView, HandlerPlace, ItemEvent, ItemProp, MethodPlace, Opening, Period, Plan,
-    PropValue, Ran, ReportHint, ServerMethod, SetValue, TableCurrent, TableView, bar_shows_button,
-    command_bar_alone, current_item_valid, first_input, initial_current, read_form_events,
-    user_setting_value, view_mode_command,
+    DcsAvailableSettings, EventHandler, EventHandlerSlot, EventPlan, FormAction, FormAttr,
+    FormCommand, FormError, FormEvent, FormEventChain, FormExtModule, FormItem, FormLayout,
+    FormModule, FormRequest, FormRun, FormStep, FormTarget, FormValue, FormView, HandlerCallType,
+    HandlerPlace, ItemEvent, ItemProp, MethodPlace, Opening, Period, Plan, PropValue, Ran,
+    ReportHint, ServerMethod, SetValue, TableCurrent, TableView, bar_shows_button,
+    command_bar_alone, current_item_valid, first_input, initial_current, read_form_event_chains,
+    read_form_events, user_setting_value, view_mode_command,
 };
 pub use formdescr::{FieldType, FormData, FormField, FormKind, FormTable};
 pub use info::{InfoError, Member, MemberKind, ServerInfo};

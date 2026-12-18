@@ -12,8 +12,15 @@ use mdconf::configinfo::ConfigInfo;
 use mdconf::extension_children::decode_attribute;
 use mdconf::extension_header::{InstalledHeader, ObjectBelonging};
 use mdconf::extension_reader::ExtensionRoot;
-use mdconf::model::{Child, ChildTag, LocalString, MdObject, Prop, SubKind, SubObject, Value};
-use mdconf::{Codec, Configuration, EntryMeta, EntrySource, MdKind};
+use mdconf::model::{
+    Child, ChildTag, LocalString, MdObject, MdRef, Prop, SubKind, SubObject, Value,
+};
+use mdconf::parts::RightTarget;
+use mdconf::templates::Template;
+use mdconf::{
+    Codec, Configuration, ConfigurationExt, EntryBacking, EntryMeta, EntrySource, LoadOptions,
+    LoadProfile, MdKind, StoredBytes,
+};
 use mdschema::{ChildSpec, KindSpec};
 use memory_budget::{BudgetError, Category, Charged, Limits, MemoryBudget, MemoryLimit};
 use onecd::{BlobVal, Value as Cell};
@@ -186,8 +193,8 @@ impl EntrySource for Cas<'_> {
     fn list(&self) -> mdconf::Result<Vec<EntryMeta>> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
     }
-    fn stored(&self, _: &str) -> mdconf::Result<Option<Vec<u8>>> {
-        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+    fn stored(&self, name: &str) -> mdconf::Result<Option<Vec<u8>>> {
+        self.stored_bounded(name, usize::MAX)
     }
     fn stored_len(&self, name: &str) -> mdconf::Result<Option<u64>> {
         match self.row(name) {
@@ -200,6 +207,130 @@ impl EntrySource for Cas<'_> {
             Some(row) => self.folder.stored_bounded(&row, limit),
             None => Ok(None),
         }
+    }
+}
+
+const SUBSYSTEM_CONTENT_PROP: &str = "c6690627-40cf-4741-8719-4e7feb832b84";
+const SUBSYSTEM_INCLUDE_CMI_PROP: &str = "7f676314-716a-4d54-8335-a71a3857b21c";
+
+pub(super) struct ExtConfigSource<'a> {
+    inner: &'a dyn EntrySource,
+    manifest: &'a ConfigInfo,
+    root_stored: Vec<u8>,
+    version_stored: Vec<u8>,
+}
+
+impl<'a> ExtConfigSource<'a> {
+    pub(super) fn new(
+        inner: &'a dyn EntrySource,
+        manifest: &'a ConfigInfo,
+    ) -> Result<Self, ComposeError> {
+        let root_text = format!("{{2,{},}}", manifest.root_id);
+        let root_stored = zraw::deflate(root_text.as_bytes(), zraw::LEVEL_1C)
+            .map_err(|e| ComposeError::refused(format!("synthetic extension root: {e}")))?;
+        let fmt_ver = manifest.format_version.min(216);
+        let version_text = format!("{{{{{fmt_ver},0,{{{},0}}}}}}", manifest.compatibility);
+        let version_stored = zraw::deflate(version_text.as_bytes(), zraw::LEVEL_1C)
+            .map_err(|e| ComposeError::refused(format!("synthetic extension version: {e}")))?;
+        Ok(Self {
+            inner,
+            manifest,
+            root_stored,
+            version_stored,
+        })
+    }
+
+    fn synthetic(&self, name: &str) -> Option<&[u8]> {
+        if name.eq_ignore_ascii_case("root") {
+            Some(&self.root_stored)
+        } else if name.eq_ignore_ascii_case("version") {
+            Some(&self.version_stored)
+        } else {
+            None
+        }
+    }
+}
+
+impl EntrySource for ExtConfigSource<'_> {
+    fn list(&self) -> mdconf::Result<Vec<EntryMeta>> {
+        let zero = v8cont::V8Time(0);
+        let mut out = Vec::with_capacity(self.manifest.entries.len() + 2);
+        out.push(EntryMeta {
+            name: "root".to_string(),
+            ctime: zero,
+            mtime: zero,
+            attrs: 0,
+        });
+        out.push(EntryMeta {
+            name: "version".to_string(),
+            ctime: zero,
+            mtime: zero,
+            attrs: 0,
+        });
+        for e in &self.manifest.entries {
+            if e.name.eq_ignore_ascii_case("root") || e.name.eq_ignore_ascii_case("version") {
+                continue;
+            }
+            out.push(EntryMeta {
+                name: e.name.clone(),
+                ctime: zero,
+                mtime: zero,
+                attrs: 0,
+            });
+        }
+        Ok(out)
+    }
+
+    fn stored(&self, name: &str) -> mdconf::Result<Option<Vec<u8>>> {
+        if let Some(bytes) = self.synthetic(name) {
+            return Ok(Some(bytes.to_vec()));
+        }
+        Ok(self
+            .inner
+            .stored_owned_bounded(name, usize::MAX)?
+            .map(|b| b.as_slice().to_vec()))
+    }
+
+    fn stored_len(&self, name: &str) -> mdconf::Result<Option<u64>> {
+        if let Some(bytes) = self.synthetic(name) {
+            return Ok(Some(bytes.len() as u64));
+        }
+        self.inner.stored_len(name)
+    }
+
+    fn stored_bounded(&self, name: &str, limit: usize) -> mdconf::Result<Option<Vec<u8>>> {
+        if let Some(bytes) = self.synthetic(name) {
+            if bytes.len() > limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "synthetic entry exceeds limit",
+                )
+                .into());
+            }
+            return Ok(Some(bytes.to_vec()));
+        }
+        Ok(self
+            .inner
+            .stored_owned_bounded(name, limit)?
+            .map(|b| b.as_slice().to_vec()))
+    }
+
+    fn stored_owned_bounded(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> mdconf::Result<Option<StoredBytes>> {
+        if let Some(bytes) = self.synthetic(name) {
+            if bytes.len() > limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "synthetic entry exceeds limit",
+                )
+                .into());
+            }
+            return Ok(Some(EntryBacking::Native(bytes.to_vec())));
+        }
+        self.inner.stored_owned_bounded(name, limit)
     }
 }
 
@@ -261,6 +392,7 @@ pub(crate) struct Composed {
     pub(crate) config: Configuration,
     pub(crate) schema: LogicalSchema,
     pub(crate) built: Built,
+    pub(crate) templates: HashMap<brace::Guid, Template>,
 }
 
 pub(crate) struct MeteredComposeInput<'l, 'i> {
@@ -288,6 +420,9 @@ pub(crate) struct ComposedMetered<'a> {
 struct Installed {
     id: brace::Guid,
     order: i64,
+    purpose_code: i64,
+    scope_code: i64,
+    master_node_empty: bool,
     name: String,
     generation: Option<[u8; 20]>,
     active: bool,
@@ -306,10 +441,13 @@ pub(crate) fn compose(
     let installed = installed(&txn, &budget).map_err(ComposeError::into_reason)?;
     let mut additions = Additions::default();
     let mut names = dbnames.clone();
-    if let Some(ext) = installed.iter().find(|e| !e.active) {
-        return Err(format!("{}: the extension is not active", ext.name));
-    }
     for ext in &installed {
+        if !ext.active {
+            if has_ext_dbnames(raw, ext)? {
+                return Err(format!("{}: the extension is not active", ext.name));
+            }
+            continue;
+        }
         let generation = ext
             .generation
             .ok_or_else(|| format!("{}: no applied copy in ConfigCAS", ext.name))?;
@@ -320,6 +458,7 @@ pub(crate) fn compose(
             &source,
             &|manifest| source.prepare(manifest),
             &budget,
+            LoadProfile::Full,
             main,
             &mut additions,
         )
@@ -328,7 +467,7 @@ pub(crate) fn compose(
     }
     let schema = merged_schema(schema, extension)?;
     let mut config = main.clone();
-    additions.apply(&mut config)?;
+    let templates = additions.apply(&mut config)?;
     let built = rules::build(
         &config,
         &mut names,
@@ -354,6 +493,7 @@ pub(crate) fn compose(
         config,
         schema,
         built,
+        templates,
     })
 }
 
@@ -375,17 +515,20 @@ pub(crate) fn compose_metered<'l>(
     } = input;
     let mut guard = TransientGuard::new(lease);
     let installed = installed(txn, budget)?;
-    if let Some(ext) = installed.iter().find(|e| !e.active) {
-        return Err(ComposeError::refused(format!(
-            "{}: the extension is not active",
-            ext.name
-        )));
-    }
     let mut additions = Additions::default();
     let mut names_bytes = model::PER_DBNAMES_BYTE.saturating_mul(names_len);
     guard.grow(names_bytes)?;
     let mut names = dbnames.clone();
     for ext in &installed {
+        if !ext.active {
+            if has_ext_dbnames_metered(txn, budget, ext)? {
+                return Err(ComposeError::refused(format!(
+                    "{}: the extension is not active",
+                    ext.name
+                )));
+            }
+            continue;
+        }
         let generation = ext.generation.ok_or_else(|| {
             ComposeError::refused(format!("{}: no applied copy in ConfigCAS", ext.name))
         })?;
@@ -397,6 +540,7 @@ pub(crate) fn compose_metered<'l>(
             &entries,
             &|manifest| entries.source.prepare(manifest),
             budget,
+            LoadProfile::Query,
             main,
             &mut additions,
         )
@@ -423,7 +567,7 @@ pub(crate) fn compose_metered<'l>(
         .max(model::CONFIG_FIXED);
     guard.grow(cfg_clone_bytes)?;
     let mut config = main.clone();
-    additions
+    let _templates = additions
         .apply(&mut config)
         .map_err(ComposeError::refused)?;
 
@@ -490,7 +634,15 @@ fn installed(txn: &onecd::ReadTxn, budget: &MemoryBudget) -> Result<Vec<Installe
         }
         out.push(installed_row(&table, &row, budget)?);
     }
-    out.sort_by_key(|x| (x.order, x.id));
+    out.sort_by_key(|x| {
+        (
+            x.master_node_empty,
+            x.purpose_code,
+            x.scope_code,
+            x.order,
+            x.id,
+        )
+    });
     Ok(out)
 }
 
@@ -507,16 +659,25 @@ fn installed_row(
         }
         _ => return Err(bad("ID")),
     };
-    let order = match row.get(1) {
-        Some(Cell::Numeric(n)) if n.scale() == 0 => {
-            let abs = n
-                .digits()
-                .iter()
-                .try_fold(0i64, |n, d| n.checked_mul(10)?.checked_add(i64::from(*d)))
-                .ok_or_else(|| bad("order"))?;
-            if n.is_negative() { -abs } else { abs }
+    let int_col = |at: usize, what: &str| -> Result<i64, ComposeError> {
+        match row.get(at) {
+            Some(Cell::Numeric(n)) if n.scale() == 0 => {
+                let abs = n
+                    .digits()
+                    .iter()
+                    .try_fold(0i64, |n, d| n.checked_mul(10)?.checked_add(i64::from(*d)))
+                    .ok_or_else(|| bad(what))?;
+                Ok(if n.is_negative() { -abs } else { abs })
+            }
+            _ => Err(bad(what)),
         }
-        _ => return Err(bad("order")),
+    };
+    let order = int_col(1, "order")?;
+    let purpose_code = int_col(4, "purpose").unwrap_or(2);
+    let scope_code = int_col(5, "scope").unwrap_or(1);
+    let master_node_empty = match row.get(7) {
+        Some(Cell::Binary(bytes)) => bytes.iter().all(|&b| b == 0),
+        _ => true,
     };
     let name = match row.get(2) {
         Some(Cell::VarChar(name)) => name.clone(),
@@ -554,6 +715,9 @@ fn installed_row(
     Ok(Installed {
         id,
         order,
+        purpose_code,
+        scope_code,
+        master_node_empty,
         name,
         generation,
         active,
@@ -562,11 +726,32 @@ fn installed_row(
 
 const ENTRY_LIMIT: usize = 1 << 20;
 
+fn is_full_own_kind(kind: MdKind) -> bool {
+    matches!(
+        kind,
+        MdKind::Catalog
+            | MdKind::Report
+            | MdKind::Subsystem
+            | MdKind::CommonCommand
+            | MdKind::EventSubscription
+            | MdKind::CommonTemplate
+            | MdKind::CommandGroup
+            | MdKind::DataProcessor
+    )
+}
+
+fn header_extends_prop(header: &InstalledHeader<'_>, prop_guid: brace::Guid) -> bool {
+    header
+        .property_states()
+        .any(|st| st.is_ok_and(|s| s.property_id == prop_guid && s.wire_state.raw() == "3"))
+}
+
 fn add_extension_with<'m>(
     source: &dyn EntrySource,
     entries: &dyn ExtEntries,
     prepare: &dyn Fn(&ConfigInfo),
     budget: &MemoryBudget,
+    load_profile: LoadProfile,
     main: &'m Configuration,
     additions: &mut Additions<'m>,
 ) -> Result<(), ComposeError> {
@@ -577,6 +762,11 @@ fn add_extension_with<'m>(
     })
     .map_err(|e| from_err("the root of the extension", e))?
     .ok_or_else(|| ComposeError::refused("the applied copy has no configinfo"))?;
+    let subsys_content_guid = brace::Guid::parse(SUBSYSTEM_CONTENT_PROP);
+    let subsys_cmi_guid = brace::Guid::parse(SUBSYSTEM_INCLUDE_CMI_PROP);
+    let mut borrowed_map: HashMap<brace::Guid, brace::Guid> = HashMap::new();
+    let mut full_own_ids: Vec<(MdKind, brace::Guid, String)> = Vec::new();
+    let mut borrowed_subsystems: Vec<(brace::Guid, brace::Guid, bool, bool)> = Vec::new();
     let mut objects = root
         .objects(source)
         .map_err(|e| from_err("the objects of the extension", e))?;
@@ -594,10 +784,21 @@ fn add_extension_with<'m>(
         })?;
         match header.belonging() {
             ObjectBelonging::Own => match kind {
-                MdKind::Role | MdKind::CommonPicture => {
+                MdKind::CommonPicture => {
                     let object = own_object(entries, main, additions, kind, &header)
                         .map_err(|e| e.prefixed(&path))?;
                     additions.objects.push(object);
+                }
+                MdKind::Role => {
+                    if entries.has_entry(&format!("{}.0", header.id))? {
+                        check_unique_id(main, additions, header.id)
+                            .map_err(|e| e.prefixed(&path))?;
+                        full_own_ids.push((kind, header.id, path));
+                    } else {
+                        let object = own_object(entries, main, additions, kind, &header)
+                            .map_err(|e| e.prefixed(&path))?;
+                        additions.objects.push(object);
+                    }
                 }
                 MdKind::CommonModule => {
                     let mut own = own_object(entries, main, additions, kind, &header)
@@ -616,6 +817,10 @@ fn add_extension_with<'m>(
                         .map_err(|why| ComposeError::refused(format!("{path}: {why}")))?;
                     additions.objects.push(own);
                 }
+                k if is_full_own_kind(k) => {
+                    check_unique_id(main, additions, header.id).map_err(|e| e.prefixed(&path))?;
+                    full_own_ids.push((k, header.id, path));
+                }
                 _ => {
                     return Err(ComposeError::refused(format!(
                         "{path}: an own object of this kind"
@@ -631,6 +836,22 @@ fn add_extension_with<'m>(
                             "{path}: the borrowed object is not in the main configuration"
                         ))
                     })?;
+                borrowed_map.insert(header.id, owner.id);
+                if kind == MdKind::Subsystem {
+                    let extends_content =
+                        subsys_content_guid.is_some_and(|g| header_extends_prop(&header, g));
+                    let extends_cmi =
+                        subsys_cmi_guid.is_some_and(|g| header_extends_prop(&header, g));
+                    if extends_content || extends_cmi {
+                        borrowed_subsystems.push((
+                            owner.id,
+                            header.id,
+                            extends_content,
+                            extends_cmi,
+                        ));
+                    }
+                    continue;
+                }
                 let spec = schema.kind(kind_name).ok_or_else(|| {
                     ComposeError::refused(format!("{path}: a kind without a spec"))
                 })?;
@@ -651,7 +872,159 @@ fn add_extension_with<'m>(
             }
         }
     }
+    drop(objects);
+    if !full_own_ids.is_empty() || !borrowed_subsystems.is_empty() {
+        let ext_src = ExtConfigSource::new(source, root.manifest())?;
+        let opts = LoadOptions {
+            keep_source: false,
+            profile: load_profile,
+            ..LoadOptions::default()
+        };
+        let ext_cfg = Configuration::load(&ext_src, &opts)
+            .map_err(|e| from_err("decoding extension configuration", e))?;
+        let mut by_id: HashMap<brace::Guid, MdObject> =
+            ext_cfg.objects.into_iter().map(|o| (o.id, o)).collect();
+        for (_kind, id, path) in full_own_ids {
+            let Some(mut obj) = by_id.remove(&id) else {
+                return Err(ComposeError::refused(format!(
+                    "{path}: decoded extension lacks the object"
+                )));
+            };
+            remap_object(&mut obj, &borrowed_map);
+            collect_object_templates(&obj, &mut additions.templates);
+            for gt in &obj.generated_types {
+                if let Some(name) = ext_cfg.index.types.get(&gt.type_id) {
+                    additions.types.push((gt.type_id, name.clone()));
+                }
+                if let Some(owner) = ext_cfg.index.type_owners.get(&gt.type_id) {
+                    additions.type_owners.push((gt.type_id, owner.clone()));
+                }
+            }
+            additions.objects.push(obj);
+        }
+        for (main_id, ext_id, extends_content, extends_cmi) in borrowed_subsystems {
+            let Some(ext_sub) = by_id.get(&ext_id) else {
+                continue;
+            };
+            let mut refs = Vec::new();
+            if extends_content && let Some(Value::RefList(items)) = ext_sub.prop("Content") {
+                for r in items {
+                    let mut mapped = r.clone();
+                    if let Some(id) = mapped.id
+                        && let Some(&main_target) = borrowed_map.get(&id)
+                    {
+                        mapped.id = Some(main_target);
+                    }
+                    refs.push(mapped);
+                }
+            }
+            let enable_cmi = extends_cmi
+                && matches!(
+                    ext_sub.prop("IncludeInCommandInterface"),
+                    Some(Value::Bool(true))
+                );
+            if !refs.is_empty() || enable_cmi {
+                additions
+                    .subsystem_content
+                    .push((main_id, refs, enable_cmi));
+            }
+        }
+    }
     Ok(())
+}
+
+fn check_unique_id(
+    main: &Configuration,
+    additions: &Additions<'_>,
+    id: brace::Guid,
+) -> Result<(), ComposeError> {
+    if main.index.objs.contains_key(&id)
+        || main.object(id).is_some()
+        || additions.objects.iter().any(|o| o.id == id)
+    {
+        return Err(ComposeError::refused(
+            "an ID of the extension is in the main configuration",
+        ));
+    }
+    Ok(())
+}
+
+fn remap_props(props: &mut [Prop], map: &HashMap<brace::Guid, brace::Guid>) {
+    for p in props {
+        match &mut p.value {
+            Value::Ref(r) => {
+                if let Some(id) = r.id
+                    && let Some(&main_id) = map.get(&id)
+                {
+                    r.id = Some(main_id);
+                }
+            }
+            Value::RefList(list) => {
+                for r in list {
+                    if let Some(id) = r.id
+                        && let Some(&main_id) = map.get(&id)
+                    {
+                        r.id = Some(main_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn remap_children(children: &mut [Child], map: &HashMap<brace::Guid, brace::Guid>) {
+    for c in children {
+        remap_props(&mut c.props, map);
+        remap_children(&mut c.children, map);
+    }
+}
+
+fn remap_object(obj: &mut MdObject, map: &HashMap<brace::Guid, brace::Guid>) {
+    if map.is_empty() {
+        return;
+    }
+    remap_props(&mut obj.props, map);
+    remap_children(&mut obj.children, map);
+    for sub in &mut obj.subsystems {
+        remap_object(sub, map);
+    }
+    if let Some(rights) = &mut obj.parts.rights {
+        for o in &mut rights.objects {
+            match &mut o.target {
+                RightTarget::Object(id) => {
+                    if let Some(&main_id) = map.get(id) {
+                        *id = main_id;
+                    }
+                }
+                RightTarget::Child { id, .. } => {
+                    if let Some(&main_id) = map.get(id) {
+                        *id = main_id;
+                    }
+                }
+                RightTarget::StandardAttribute { owner, .. } => {
+                    if let Some(&main_id) = map.get(owner) {
+                        *owner = main_id;
+                    }
+                }
+                RightTarget::Configuration => {}
+            }
+        }
+    }
+}
+
+fn collect_object_templates(obj: &MdObject, out: &mut HashMap<brace::Guid, Template>) {
+    if let Some(tpl) = &obj.template {
+        out.insert(obj.id, tpl.clone());
+    }
+    for t in &obj.templates {
+        if let Some(tpl) = &t.template {
+            out.insert(t.id, tpl.clone());
+        }
+    }
+    for sub in &obj.subsystems {
+        collect_object_templates(sub, out);
+    }
 }
 
 fn common_module_props(spec: &mdschema::KindSpec, tree: &brace::Node) -> Result<Vec<Prop>, String> {
@@ -887,24 +1260,144 @@ fn own_children(
 struct Additions<'m> {
     children: Vec<(&'m MdObject, Added)>,
     objects: Vec<MdObject>,
+    subsystem_content: Vec<(brace::Guid, Vec<MdRef>, bool)>,
+    types: Vec<(brace::Guid, String)>,
+    type_owners: Vec<(brace::Guid, mdconf::index::TypeOwner)>,
+    templates: HashMap<brace::Guid, Template>,
+}
+
+fn index_own_children(config: &mut Configuration, owner_name: &str, children: &[Child]) {
+    for c in children {
+        let full = format!("{owner_name}.{:?}.{}", c.tag, c.name);
+        config.index.names.insert(c.id, full.clone());
+        if !c.children.is_empty() {
+            index_own_children(config, &full, &c.children);
+        }
+    }
+}
+
+fn index_own_subsystems(
+    config: &mut Configuration,
+    parent_id: brace::Guid,
+    parent_name: &str,
+    subsystems: &[MdObject],
+) {
+    for s in subsystems {
+        let full = format!("{parent_name}.Subsystem.{}", s.name);
+        config
+            .index
+            .objs
+            .insert(s.id, (s.kind, Some(s.name.clone())));
+        config.index.names.insert(s.id, full.clone());
+        config.index.nested.push((s.id, parent_id));
+        if !s.subsystems.is_empty() {
+            index_own_subsystems(config, s.id, &full, &s.subsystems);
+        }
+    }
+}
+
+fn find_subsystem_mut(objects: &mut [MdObject], target_id: brace::Guid) -> Option<&mut MdObject> {
+    for o in objects {
+        if o.kind == MdKind::Subsystem && o.id == target_id {
+            return Some(o);
+        }
+        if !o.subsystems.is_empty()
+            && let Some(found) = find_subsystem_mut(&mut o.subsystems, target_id)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 impl Additions<'_> {
-    fn apply(self, config: &mut Configuration) -> Result<(), String> {
+    fn apply(self, config: &mut Configuration) -> Result<HashMap<brace::Guid, Template>, String> {
         for (owner, added) in self.children {
             append_children(config, owner, added)?;
         }
+        for (tid, name) in self.types {
+            config.index.types.entry(tid).or_insert(name);
+        }
+        for (tid, owner) in self.type_owners {
+            config.index.type_owners.entry(tid).or_insert(owner);
+        }
         for object in self.objects {
             let (id, kind, name) = (object.id, object.kind, object.name.clone());
+            let full = format!("{}.{name}", kind.as_str());
             config.index.order.push(id);
-            config.index.objs.insert(id, (kind, Some(name.clone())));
-            config
-                .index
-                .names
-                .insert(id, format!("{}.{name}", kind.as_str()));
+            config.index.objs.insert(id, (kind, Some(name)));
+            config.index.names.insert(id, full.clone());
+            index_own_children(config, &full, &object.children);
+            for form in &object.forms {
+                config
+                    .index
+                    .names
+                    .insert(form.id, format!("{full}.Form.{}", form.name));
+                config
+                    .index
+                    .subs
+                    .entry(id)
+                    .or_default()
+                    .push((SubKind::Form, form.id));
+            }
+            for tpl in &object.templates {
+                config
+                    .index
+                    .names
+                    .insert(tpl.id, format!("{full}.Template.{}", tpl.name));
+                config
+                    .index
+                    .subs
+                    .entry(id)
+                    .or_default()
+                    .push((SubKind::Template, tpl.id));
+            }
+            if !object.subsystems.is_empty() {
+                index_own_subsystems(config, id, &full, &object.subsystems);
+            }
             config.objects.push(object);
         }
-        Ok(())
+        for (main_id, refs, enable_cmi) in self.subsystem_content {
+            if let Some(sub) = find_subsystem_mut(&mut config.objects, main_id) {
+                if !refs.is_empty() {
+                    if let Some(prop) = sub.props.iter_mut().find(|p| p.name == "Content") {
+                        if let Value::RefList(existing) = &mut prop.value {
+                            for r in refs {
+                                let dup = existing.iter().any(|e| {
+                                    (e.id.is_some() && e.id == r.id)
+                                        || (!e.name.is_empty() && e.name == r.name)
+                                });
+                                if !dup {
+                                    existing.push(r);
+                                }
+                            }
+                        }
+                    } else {
+                        sub.props.push(Prop {
+                            name: "Content".to_string(),
+                            codec: Codec::MdList,
+                            value: Value::RefList(refs),
+                        });
+                    }
+                }
+                if enable_cmi {
+                    if let Some(prop) = sub
+                        .props
+                        .iter_mut()
+                        .find(|p| p.name == "IncludeInCommandInterface")
+                    {
+                        prop.value = Value::Bool(true);
+                    } else {
+                        sub.props.push(Prop {
+                            name: "IncludeInCommandInterface".to_string(),
+                            codec: Codec::Bool,
+                            value: Value::Bool(true),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(self.templates)
     }
 }
 
@@ -1067,6 +1560,39 @@ fn local_string(node: &brace::Node) -> Option<LocalString> {
     Some(LocalString(items))
 }
 
+fn has_ext_dbnames(raw: &RawIb, ext: &Installed) -> Result<bool, String> {
+    let file = format!("DBNames-Ext-{}", ext.id);
+    let Some(found) = raw
+        .folder_file("PARAMS", &file)
+        .map_err(|e| format!("PARAMS {file}: {e}"))?
+    else {
+        return Ok(false);
+    };
+    let text = inflate_raw(&found.data).map_err(|e| format!("PARAMS {file}: {e}"))?;
+    let own = DbNames::parse(&text).map_err(|e| format!("PARAMS {file}: {e}"))?;
+    Ok(!own.entries().is_empty())
+}
+
+fn has_ext_dbnames_metered(
+    txn: &onecd::ReadTxn,
+    budget: &MemoryBudget,
+    ext: &Installed,
+) -> Result<bool, ComposeError> {
+    let file = format!("DBNames-Ext-{}", ext.id);
+    let prefix = format!("PARAMS {file}");
+    let Some(stored) =
+        folder_file_data_in_budgeted(txn, "PARAMS", &file, budget, zraw::DEFAULT_LIMIT)
+            .map_err(|e| from_err(&prefix, e))?
+    else {
+        return Ok(false);
+    };
+    let text = zraw::inflate_budgeted(&stored, zraw::DEFAULT_LIMIT, budget, Category::Metadata)
+        .map_err(|e| from_err(&prefix, e))?;
+    drop(stored);
+    let own = DbNames::parse_budgeted(&text, budget).map_err(|e| from_err(&prefix, e))?;
+    Ok(!own.entries().is_empty())
+}
+
 fn merge_names(raw: &RawIb, ext: &Installed, names: &mut DbNames) -> Result<(), String> {
     let file = format!("DBNames-Ext-{}", ext.id);
     let Some(found) = raw
@@ -1135,13 +1661,11 @@ fn merged_schema(
 ) -> Result<LogicalSchema, String> {
     let mut merged = main.clone();
     for table in extension.map(|e| e.tables.as_slice()).unwrap_or_default() {
-        let Some(slot) = merged.tables.iter_mut().find(|t| t.name == table.name) else {
-            return Err(format!(
-                "{}: a table of the extension schema the main schema lacks",
-                table.name
-            ));
-        };
-        *slot = table.clone();
+        if let Some(slot) = merged.tables.iter_mut().find(|t| t.name == table.name) {
+            *slot = table.clone();
+        } else {
+            merged.tables.push(table.clone());
+        }
     }
     Ok(merged)
 }

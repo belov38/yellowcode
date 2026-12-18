@@ -664,6 +664,16 @@ fn any_std_cmd(tables: TableView<'_>, g: &str) -> Py<bool> {
         .any(|k| k.rsplit_once('|').is_some_and(|(_, id)| id == g)))
 }
 
+fn literal_composite_id(k: &str, g: &str) -> Option<String> {
+    let id = k.parse::<i64>().ok()?;
+    let guid = brace::Guid::parse(g)?;
+    if id == 0 && guid == brace::Guid::default() {
+        Some("0".to_string())
+    } else {
+        Some(format!("{k}:{g}"))
+    }
+}
+
 pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> {
     let Some(l) = v.as_list() else {
         return Ok(None);
@@ -687,7 +697,7 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
                 return Ok(Some(format!("Form.Command.{c}")));
             }
         }
-        return Ok(None);
+        return Ok(literal_composite_id(&k, &g));
     }
     if let Some(full) = md_name(fc.cfg, &g) {
         if fc.strict_source()
@@ -699,6 +709,9 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
         return md_command(fc, full, &k);
     }
     if k == "0" {
+        if brace::Guid::parse(&g).is_some_and(|id| id == brace::Guid::default()) {
+            return Ok(Some("0".to_string()));
+        }
         if g == CUSTOMIZE_FORM && fc.strict_source() && not_customizable(fc.info.form.head()) {
             return Ok(Some(format!("0:{g}")));
         }
@@ -718,7 +731,7 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
         return Ok(known.or_else(|| literal.then(|| format!("0:{g}"))));
     }
     let Some(it) = item_by_id(fc, &k) else {
-        return Ok(None);
+        return Ok(literal_composite_id(&k, &g));
     };
     let cat = table_cat(fc, it);
     if fc.raised() {
@@ -1257,6 +1270,38 @@ fn ext_path(fc: &mut FormCtx<'_>, prop: &str, src: &Src<'_>) -> Py<Emit> {
         return Err(Raised);
     }
     Ok(s.map_or(Emit::Cannot, |s| leaf(prop, s)))
+}
+
+pub(crate) const AUTO_SHOW_STATE_TYPE: &str = "f26c3706-a6ca-45cb-869a-e6ad38cd5f78";
+
+pub(crate) fn c_auto_show_state(
+    _fc: &mut FormCtx<'_>,
+    _ctx: &str,
+    prop: &str,
+    src: &Src<'_>,
+    _ent: Option<PropRef<'_>>,
+) -> Option<Emit> {
+    let Some(v) = src.bag("21") else {
+        return Some(if src.bag("7").is_some() {
+            leaf(prop, "Auto")
+        } else {
+            Emit::Absent
+        });
+    };
+    let Some([tag, ty, code]) = v.as_list() else {
+        return Some(Emit::Cannot);
+    };
+    if tag.as_str() != Some("#") || ty.text() != Some(AUTO_SHOW_STATE_TYPE) {
+        return Some(Emit::Cannot);
+    }
+    let name = match code.text() {
+        Some("0") => "Auto",
+        Some("1") => "DontShow",
+        Some("2") => "Show",
+        Some("3") => "ShowOnComposition",
+        _ => return Some(Emit::Cannot),
+    };
+    Some(leaf(prop, name))
 }
 
 pub(crate) fn c_custom_settings_folder(

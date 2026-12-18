@@ -3,9 +3,10 @@ use super::cfe::{self, CfeEntry, RowEntry};
 use super::zipped::{ZippedInfo, zipped_info};
 use brace::{Guid, Node};
 use mdconf::EntrySource;
-use mdconf::extension_header::ObjectBelonging;
+use mdconf::extension_header::{InstalledHeader, ObjectBelonging};
 use mdconf::extension_objects::ModuleReadFailure;
 use mdconf::extension_reader::ExtensionRoot;
+use mdconf::{Configuration, ConfigurationExt, LoadOptions, LoadProfile};
 use memory_budget::{Category, Limits, MemoryBudget};
 use onecd::{BlobVal, Value};
 use std::path::Path;
@@ -35,6 +36,43 @@ pub struct ExtensionFacts {
     pub managers: Result<Vec<ManagerSource>, String>,
     pub modules: Result<Vec<ModuleSource>, String>,
     pub data: Result<Arc<[u8]>, String>,
+    pub own_entries: Vec<(String, String, Guid)>,
+    pub adopted_forms: Vec<AdoptedFormSource>,
+    pub has_borrowed_subobjects: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptedFormEvent {
+    pub event_guid: Guid,
+    pub handler: String,
+    pub call_type: u8,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AdoptedFormSource {
+    pub owner_kind: String,
+    pub owner_name: String,
+    pub form_name: String,
+    pub base_form_id: Option<Guid>,
+    pub ext_form_id: Guid,
+    pub form_xml: String,
+    pub source: String,
+    pub events: Vec<AdoptedFormEvent>,
+}
+
+impl std::fmt::Debug for AdoptedFormSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdoptedFormSource")
+            .field("owner_kind", &self.owner_kind)
+            .field("owner_name", &self.owner_name)
+            .field("form_name", &self.form_name)
+            .field("base_form_id", &self.base_form_id)
+            .field("ext_form_id", &self.ext_form_id)
+            .field("form_xml_bytes", &self.form_xml.len())
+            .field("source_bytes", &self.source.len())
+            .field("events", &self.events)
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for ExtensionFacts {
@@ -88,6 +126,7 @@ impl std::fmt::Debug for ManagerSource {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ModuleSource {
+    pub entry_id: Guid,
     pub kind: String,
     pub object: String,
     pub module: String,
@@ -128,6 +167,9 @@ impl Default for ExtensionFacts {
             managers: not_read(),
             modules: not_read(),
             data: not_read(),
+            own_entries: Vec::new(),
+            adopted_forms: Vec::new(),
+            has_borrowed_subobjects: false,
         }
     }
 }
@@ -139,6 +181,18 @@ pub struct ExtensionRow {
     pub purpose_code: i64,
     pub scope_code: i64,
     pub distributed: bool,
+    pub master_node_empty: bool,
+}
+
+impl ExtensionRow {
+    pub fn sort_key(&self) -> (bool, i64, i64, i64) {
+        (
+            self.master_node_empty,
+            self.purpose_code,
+            self.scope_code,
+            self.order,
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -165,55 +219,74 @@ pub struct Intercept {
 
 impl ExtensionLogic {
     pub fn served_refusal(&self) -> Option<String> {
-        let [e] = self.extensions.as_slice() else {
-            return Some(format!("{} extensions", self.extensions.len()));
-        };
-        let name = &e.name;
-        if let Some(why) = &e.unreadable {
-            return Some(format!("{name}: {why}"));
-        }
-        let (row, info, structure) = match (&e.row, &e.info, &e.structure) {
-            (Ok(r), Ok(i), Ok(s)) => (r, i, s),
-            (Err(why), _, _) | (_, Err(why), _) | (_, _, Err(why)) => {
-                return Some(format!("{name}: {why}"));
-            }
-        };
-        if row.purpose_code != 2 || row.scope_code != 1 || row.distributed {
-            return Some(format!(
-                "{name}: purpose {}, scope {}, distributed {}",
-                row.purpose_code, row.scope_code, row.distributed
-            ));
-        }
-        if !info.active
-            || !info.safe_mode
-            || !info.unsafe_action_warnings
-            || !info.main_roles
-            || !info.security_profile.is_empty()
-        {
-            return Some(format!(
-                "{name}: not active, not in the safe mode or with a security profile"
-            ));
-        }
-        if !structure.changed.is_empty() || !e.intercepts.is_empty() || !e.subscriptions.is_empty()
-        {
-            return Some(format!("{name}: it changes, intercepts or subscribes"));
-        }
-        const OWN: [&str; 5] = [
+        const OWN: [&str; 13] = [
             "Role",
             "CommonModule",
             "DataProcessor",
             "WebService",
             "XDTOPackage",
+            "Catalog",
+            "Report",
+            "Subsystem",
+            "CommonCommand",
+            "EventSubscription",
+            "CommonPicture",
+            "CommonTemplate",
+            "CommandGroup",
         ];
-        structure.tops.iter().find_map(|t| {
-            let observed = if t.own {
-                OWN.contains(&t.kind.as_str())
-            } else {
-                t.kind == "Language"
+        const BORROWED: [&str; 12] = [
+            "Language",
+            "CommonModule",
+            "Catalog",
+            "Document",
+            "Enum",
+            "InformationRegister",
+            "AccumulationRegister",
+            "Constant",
+            "ChartOfCharacteristicTypes",
+            "Subsystem",
+            "Report",
+            "DataProcessor",
+        ];
+        for e in &self.extensions {
+            let name = &e.name;
+            if let Some(why) = &e.unreadable {
+                return Some(format!("{name}: {why}"));
+            }
+            let (row, info, structure) = match (&e.row, &e.info, &e.structure) {
+                (Ok(r), Ok(i), Ok(s)) => (r, i, s),
+                (Err(why), _, _) | (_, Err(why), _) | (_, _, Err(why)) => {
+                    return Some(format!("{name}: {why}"));
+                }
             };
-            let whose = if t.own { "own" } else { "borrowed" };
-            (!observed).then(|| format!("{name}: its {whose} {} {}", t.kind, t.name))
-        })
+            if !matches!(row.purpose_code, 0..=2) || row.scope_code != 1 || row.distributed {
+                return Some(format!(
+                    "{name}: purpose {}, scope {}, distributed {}",
+                    row.purpose_code, row.scope_code, row.distributed
+                ));
+            }
+            if !info.security_profile.is_empty() {
+                return Some(format!("{name}: has a security profile"));
+            }
+            if !info.active {
+                continue;
+            }
+            if e.has_borrowed_subobjects {
+                return Some(format!("{name}: has adopted forms or subobjects"));
+            }
+            if let Some(why) = structure.tops.iter().find_map(|t| {
+                let observed = if t.own {
+                    OWN.contains(&t.kind.as_str())
+                } else {
+                    BORROWED.contains(&t.kind.as_str())
+                };
+                let whose = if t.own { "own" } else { "borrowed" };
+                (!observed).then(|| format!("{name}: its {whose} {} {}", t.kind, t.name))
+            }) {
+                return Some(why);
+            }
+        }
+        None
     }
 
     pub fn is_empty(&self) -> bool {
@@ -323,12 +396,17 @@ fn row_columns(row: &[Value]) -> Result<ExtensionRow, String> {
         Some(Value::Bool(b)) => *b,
         _ => return Err("the distributed flag has another type".into()),
     };
+    let master_node_empty = match row.get(7) {
+        Some(Value::Binary(bytes)) => bytes.iter().all(|&b| b == 0),
+        _ => true,
+    };
     Ok(ExtensionRow {
         id,
         order: number(1, "the order")?,
         purpose_code: number(4, "the purpose")?,
         scope_code: number(5, "the scope")?,
         distributed,
+        master_node_empty,
     })
 }
 
@@ -457,6 +535,7 @@ fn collect(
                     &mut modules,
                     &mut module_bytes,
                     ModuleSource {
+                        entry_id: object.reference.entry_id,
                         kind: kind.to_string(),
                         object: name.clone(),
                         module: module.name().to_string(),
@@ -487,11 +566,223 @@ fn collect(
         .iter()
         .map(|e| e.name.to_ascii_lowercase())
         .collect();
+    facts.own_entries = tops
+        .iter()
+        .filter(|t| t.belonging == ObjectBelonging::Own)
+        .map(|t| (t.kind.clone(), t.name.clone(), t.entry))
+        .collect();
     let read = |name: &str| entry(&source, budget, name);
-    facts.structure = structure(&read, budget, root.manifest().root_id, &names, &tops);
+    let mut borrowed_subobjects = Vec::new();
+    facts.structure = structure_with(
+        &read,
+        budget,
+        root.manifest().root_id,
+        &names,
+        &tops,
+        &mut borrowed_subobjects,
+    );
+    let has_adopted_common_form = tops
+        .iter()
+        .any(|t| t.belonging == ObjectBelonging::Adopted && t.kind == "CommonForm");
+    if !borrowed_subobjects.is_empty() || has_adopted_common_form {
+        match collect_adopted_forms(
+            &source,
+            &read,
+            budget,
+            root.manifest(),
+            &tops,
+            &borrowed_subobjects,
+        ) {
+            Ok((adopted, unhandled)) => {
+                facts.adopted_forms = adopted;
+                facts.has_borrowed_subobjects = unhandled;
+            }
+            Err(_) => {
+                facts.has_borrowed_subobjects = true;
+            }
+        }
+    }
     facts.managers = managers;
     facts.modules = modules;
     Ok(())
+}
+
+const FORM_PROP_GUID: &str = "32e087ab-1491-49b6-aba7-43571b41ac2b";
+
+fn parse_ext_form_events(form_tree: &Node) -> Vec<AdoptedFormEvent> {
+    let Some(body) = form_tree.get(&[1]).and_then(Node::as_list) else {
+        return Vec::new();
+    };
+    let try_list = |node: &Node| -> Option<Vec<AdoptedFormEvent>> {
+        let items = node.as_list()?;
+        let n: usize = items.first()?.as_atom()?.parse().ok()?;
+        let base_end = 1 + 2 * n;
+        if items.len() < base_end + 2 {
+            return None;
+        }
+        for i in 0..n {
+            items.get(1 + 2 * i)?.as_guid()?;
+            items.get(2 + 2 * i)?.as_str()?;
+        }
+        if items.get(base_end)?.as_atom() != Some("1")
+            || items.get(base_end + 1)?.as_atom() != Some("0")
+        {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut pos = base_end + 2;
+        for _ in 0..n {
+            let ev_guid = items.get(pos)?.as_guid()?;
+            let _zero = items.get(pos + 1)?.as_atom()?;
+            let count: usize = items.get(pos + 2)?.as_atom()?.parse().ok()?;
+            pos += 3;
+            let extra = count.saturating_sub(1);
+            for _ in 0..extra {
+                let handler = items.get(pos)?.as_str()?.to_string();
+                let call_type: u8 = items.get(pos + 1)?.as_atom()?.parse().ok()?;
+                pos += 2;
+                if !handler.is_empty() && call_type <= 2 {
+                    out.push(AdoptedFormEvent {
+                        event_guid: ev_guid,
+                        handler,
+                        call_type,
+                    });
+                }
+            }
+        }
+        Some(out)
+    };
+    if let Some(node) = body.get(19)
+        && let Some(evs) = try_list(node)
+    {
+        return evs;
+    }
+    for idx in 15..=25 {
+        if let Some(node) = body.get(idx)
+            && let Some(evs) = try_list(node)
+        {
+            return evs;
+        }
+    }
+    Vec::new()
+}
+
+fn collect_adopted_forms(
+    source: &CasSource<'_>,
+    read: &ReadEntry<'_>,
+    budget: &MemoryBudget,
+    manifest: &mdconf::configinfo::ConfigInfo,
+    tops: &[Top],
+    borrowed_subobjects: &[Guid],
+) -> Result<(Vec<AdoptedFormSource>, bool), String> {
+    let form_prop = Guid::parse(FORM_PROP_GUID).ok_or("bad FORM_PROP_GUID")?;
+    let schema = mdschema::schema().map_err(|e| format!("schema: {e}"))?;
+    let form_hdr_path = schema
+        .kind("Form")
+        .and_then(|k| k.header.as_deref())
+        .ok_or("Form kind has no header path")?;
+    let common_form_hdr_path = schema.kind("CommonForm").and_then(|k| k.header.as_deref());
+    let ext_src =
+        super::compose::ExtConfigSource::new(source, manifest).map_err(|e| format!("{e:?}"))?;
+    let opts = LoadOptions {
+        keep_source: true,
+        profile: LoadProfile::Full,
+        ..LoadOptions::default()
+    };
+    let ext_cfg =
+        Configuration::load(&ext_src, &opts).map_err(|e| format!("extension config: {e}"))?;
+    let mut adopted = Vec::new();
+    let mut handled: std::collections::HashSet<Guid> = std::collections::HashSet::new();
+    for top in tops {
+        if top.belonging != ObjectBelonging::Adopted {
+            continue;
+        }
+        let Some(ext_obj) = ext_cfg.objects.iter().find(|o| o.id == top.entry) else {
+            continue;
+        };
+        if ext_obj.kind == mdschema::MdKind::CommonForm {
+            if let Some(hdr_path) = common_form_hdr_path
+                && let Ok(hdr_tree) = tree(read, budget, &ext_obj.id.to_string())
+                && let Some(hdr_node) = hdr_tree.get(hdr_path)
+                && let Ok(hdr) = InstalledHeader::from_node(hdr_node)
+                && hdr.belonging() == ObjectBelonging::Adopted
+            {
+                let extended = hdr.property_states().any(|st| {
+                    st.is_ok_and(|s| s.property_id == form_prop && s.wire_state.raw() == "3")
+                });
+                if extended
+                    && let Some((form_xml, _, _)) = mdconf::forms::form_xml(&ext_cfg, ext_obj.id)
+                {
+                    let form_src = ext_obj
+                        .modules
+                        .iter()
+                        .find(|m| m.kind == mdconf::model::ModuleKind::FormModule)
+                        .map(|m| m.text().into_owned())
+                        .unwrap_or_default();
+                    let events = tree(read, budget, &format!("{}.0", ext_obj.id))
+                        .map(|t| parse_ext_form_events(&t))
+                        .unwrap_or_default();
+                    let base_form_id = hdr.extended_object.filter(|&g| g != Guid::NIL);
+                    adopted.push(AdoptedFormSource {
+                        owner_kind: top.kind.clone(),
+                        owner_name: top.name.clone(),
+                        form_name: ext_obj.name.clone(),
+                        base_form_id,
+                        ext_form_id: ext_obj.id,
+                        form_xml,
+                        source: form_src,
+                        events,
+                    });
+                }
+            }
+            continue;
+        }
+        for sub in &ext_obj.forms {
+            let Ok(hdr_tree) = tree(read, budget, &sub.id.to_string()) else {
+                continue;
+            };
+            let Some(hdr_node) = hdr_tree.get(form_hdr_path) else {
+                continue;
+            };
+            let Ok(hdr) = InstalledHeader::from_node(hdr_node) else {
+                continue;
+            };
+            if hdr.belonging() != ObjectBelonging::Adopted {
+                continue;
+            }
+            handled.insert(sub.id);
+            let extended = hdr.property_states().any(|st| {
+                st.is_ok_and(|s| s.property_id == form_prop && s.wire_state.raw() == "3")
+            });
+            if !extended {
+                continue;
+            }
+            let Some((form_xml, _, _)) = mdconf::forms::form_xml(&ext_cfg, sub.id) else {
+                continue;
+            };
+            let form_src = sub
+                .module
+                .as_ref()
+                .map(|m| m.text().into_owned())
+                .unwrap_or_default();
+            let events = tree(read, budget, &format!("{}.0", sub.id))
+                .map(|t| parse_ext_form_events(&t))
+                .unwrap_or_default();
+            let base_form_id = hdr.extended_object.filter(|&g| g != Guid::NIL);
+            adopted.push(AdoptedFormSource {
+                owner_kind: top.kind.clone(),
+                owner_name: top.name.clone(),
+                form_name: sub.name.clone(),
+                base_form_id,
+                ext_form_id: sub.id,
+                form_xml,
+                source: form_src,
+                events,
+            });
+        }
+    }
+    let unhandled = borrowed_subobjects.iter().any(|id| !handled.contains(id));
+    Ok((adopted, unhandled))
 }
 
 fn data(
@@ -746,12 +1037,13 @@ fn has_intercept(text: &str) -> bool {
     false
 }
 
-fn structure(
+fn structure_with(
     read: &ReadEntry<'_>,
     budget: &MemoryBudget,
     root_id: Guid,
     names: &[String],
     tops: &[Top],
+    borrowed_subobjects: &mut Vec<Guid>,
 ) -> Result<ExtensionStructure, String> {
     use std::collections::{BTreeSet, HashMap, HashSet};
     if names.len() > MAX_ENTRIES {
@@ -786,6 +1078,7 @@ fn structure(
                 .map(|(id, _)| *id),
         );
     }
+    let top_entries: HashSet<Guid> = tops.iter().map(|t| t.entry).collect();
     let mut changed = Vec::new();
     for top in tops {
         match top.belonging {
@@ -806,13 +1099,16 @@ fn structure(
             let mut next: Vec<Guid> = named
                 .iter()
                 .copied()
-                .filter(|g| files.contains_key(g) && !seen.contains(g))
+                .filter(|g| files.contains_key(g) && !seen.contains(g) && !top_entries.contains(g))
                 .collect();
             next.sort_unstable();
             for g in next {
                 seen.insert(g);
                 family.push(g);
             }
+        }
+        if family.len() > 1 {
+            borrowed_subobjects.extend(family.iter().skip(1).copied());
         }
         let own_descendant = family.iter().any(|id| {
             files.get(id).is_some_and(|(headers, _)| {

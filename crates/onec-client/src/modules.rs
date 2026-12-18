@@ -511,6 +511,16 @@ pub fn parse_form_module_ids(body: &[u8]) -> Result<FormModuleIds, ModulesError>
     })??
 }
 
+pub fn parse_all_form_module_ids(body: &[u8]) -> Result<Vec<FormModuleIds>, ModulesError> {
+    let mut unrecognized = Vec::new();
+    answer::read(FORM, body, NS_WS, &[], &mut unrecognized, |r| {
+        Ok(r.children_of(NS_WS, &["moduleIds"])
+            .into_iter()
+            .map(module_ids)
+            .collect::<Result<Vec<_>, _>>())
+    })?
+}
+
 fn module_ids(n: Node) -> Result<FormModuleIds, ModulesError> {
     const TAG: &str = "moduleIds";
     no_attributes(n, FORM, TAG)?;

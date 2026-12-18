@@ -5,7 +5,19 @@ use dcs_objects::UserFieldExpr;
 use md_model::{Configuration, MdKind};
 
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+const NS_CORE: &str = "http://v8.1c.ru/8.1/data/core";
+const NS_XS: &str = "http://www.w3.org/2001/XMLSchema";
+const NS_ENT: &str = "http://v8.1c.ru/8.1/data/enterprise";
+const NS_UI: &str = "http://v8.1c.ru/8.1/data/ui";
+const NS_DCSCOR: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
+const NS_DCSSCH: &str = "http://v8.1c.ru/8.1/data-composition-system/schema";
 const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum XmlNsMode {
+    Ccd,
+    ChildFields,
+}
 
 fn refuse(what: impl Into<String>) -> QueryError {
     QueryError::Unobserved(format!("the class report: {}", what.into()))
@@ -13,10 +25,14 @@ fn refuse(what: impl Into<String>) -> QueryError {
 
 fn prefix(ns: Option<&str>) -> Result<&'static str, QueryError> {
     Ok(match ns {
-        Some("http://v8.1c.ru/8.1/data/core") => "v8:",
-        Some("http://www.w3.org/2001/XMLSchema") => "xs:",
+        Some(NS_CORE) => "v8:",
+        Some(NS_XS) => "xs:",
         Some(XSI) => "xsi:",
-        Some("http://v8.1c.ru/8.1/data-composition-system/schema") | None => "",
+        Some(CURRENT_CONFIG) => "cfg:",
+        Some(NS_ENT) => "ent:",
+        Some(NS_UI) => "v8ui:",
+        Some(NS_DCSCOR) => "dcscor:",
+        Some(NS_DCSSCH) | None => "",
         Some(other) => return Err(refuse(format!("the namespace {other}"))),
     })
 }
@@ -30,6 +46,33 @@ fn escape(text: &str, out: &mut String) {
             '"' => out.push_str("&quot;"),
             c => out.push(c),
         }
+    }
+}
+
+fn rewrite_qname(
+    node: roxmltree::Node,
+    raw: &str,
+    mode: XmlNsMode,
+) -> (String, Option<(&'static str, &'static str)>) {
+    let trimmed = raw.trim();
+    let Some((p, local)) = trimmed.split_once(':') else {
+        return (trimmed.to_string(), None);
+    };
+    let ns = node.lookup_namespace_uri(Some(p));
+    match (ns, mode) {
+        (Some(CURRENT_CONFIG), XmlNsMode::Ccd) => (format!("cfg:{local}"), None),
+        (Some(CURRENT_CONFIG), XmlNsMode::ChildFields) => {
+            (format!("d4p1:{local}"), Some(("d4p1", CURRENT_CONFIG)))
+        }
+        (Some(NS_CORE), XmlNsMode::Ccd) => (format!("v8:{local}"), None),
+        (Some(NS_CORE), XmlNsMode::ChildFields) => (format!("v8:{local}"), Some(("v8", NS_CORE))),
+        (Some(NS_ENT), XmlNsMode::Ccd) => (format!("ent:{local}"), None),
+        (Some(NS_ENT), XmlNsMode::ChildFields) => (format!("d4p1:{local}"), Some(("d4p1", NS_ENT))),
+        (Some(NS_UI), XmlNsMode::Ccd) => (format!("v8ui:{local}"), None),
+        (Some(NS_UI), XmlNsMode::ChildFields) => (format!("d4p1:{local}"), Some(("d4p1", NS_UI))),
+        (Some(NS_XS), _) => (format!("xs:{local}"), None),
+        (Some(NS_DCSCOR), _) => (format!("dcscor:{local}"), Some(("dcscor", NS_DCSCOR))),
+        _ => (trimmed.to_string(), None),
     }
 }
 
@@ -47,15 +90,31 @@ fn content(node: roxmltree::Node, out: &mut String) -> Result<(), QueryError> {
 
 fn element(node: roxmltree::Node, name: &str, out: &mut String) -> Result<(), QueryError> {
     let tag = format!("{}{name}", prefix(node.tag_name().namespace())?);
+    let has_kids = node.children().any(|c| c.is_element());
+    let text = node.text().unwrap_or("");
     out.push('<');
     out.push_str(&tag);
     for a in node.attributes() {
+        if a.namespace() == Some(XSI) && a.name() == "type" {
+            let (qname, extra_ns) = rewrite_qname(node, a.value(), XmlNsMode::Ccd);
+            if let Some((ep, euri)) = extra_ns {
+                out.push_str(&format!(" xmlns:{ep}=\"{euri}\""));
+            }
+            out.push_str(" xsi:type=\"");
+            escape(&qname, out);
+            out.push('"');
+            continue;
+        }
         out.push(' ');
         out.push_str(prefix(a.namespace())?);
         out.push_str(a.name());
         out.push_str("=\"");
         escape(a.value(), out);
         out.push('"');
+    }
+    if !has_kids && text.is_empty() {
+        out.push_str("/>");
+        return Ok(());
     }
     out.push('>');
     content(node, out)?;
@@ -65,32 +124,1375 @@ fn element(node: roxmltree::Node, name: &str, out: &mut String) -> Result<(), Qu
     Ok(())
 }
 
-fn title_text(node: roxmltree::Node) -> Option<String> {
+pub(super) fn name_to_synonym(name: &str) -> String {
+    name.split('.')
+        .map(|seg| {
+            let mut out = String::new();
+            let mut prev_lower = false;
+            for c in seg.chars() {
+                if c.is_uppercase() && prev_lower {
+                    out.push(' ');
+                }
+                prev_lower = c.is_lowercase();
+                out.push(c);
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+pub(super) fn title_text(node: roxmltree::Node) -> Option<String> {
     if node.attribute((XSI, "type")) == Some("xs:string") {
-        return Some(node.text().unwrap_or("").to_string());
+        let t = node.text().unwrap_or("");
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    let has_items = node
+        .children()
+        .any(|c| c.is_element() && c.tag_name().name() == "item");
+    if !has_items {
+        let t = node.text().unwrap_or("");
+        return (!t.is_empty()).then(|| t.to_string());
     }
     node.children()
         .filter(|c| c.is_element() && c.tag_name().name() == "item")
         .find(|i| {
-            i.children()
-                .any(|l| l.tag_name().name() == "lang" && l.text() == Some("ru"))
+            i.children().any(|l| {
+                l.tag_name().name() == "lang"
+                    && l.text()
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("ru"))
+            })
         })
         .and_then(|i| {
             i.children()
                 .find(|c| c.tag_name().name() == "content")
                 .map(|c| c.text().unwrap_or("").to_string())
         })
+        .filter(|t| !t.is_empty())
 }
 
-fn single_type<'a>(ty: roxmltree::Node<'a, 'a>) -> Option<&'a str> {
-    let mut types = ty
-        .children()
-        .filter(|c| c.is_element() && c.tag_name().name() == "Type");
-    let first = types.next()?;
-    if types.next().is_some() {
-        return None;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChoiceParamLink {
+    pub(super) parameter: String,
+    pub(super) field: String,
+    pub(super) mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChoiceParamVal {
+    pub(super) parameter: String,
+    pub(super) value_xml: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InputParams {
+    pub(super) mask: String,
+    pub(super) input_format: String,
+    pub(super) choice_form: String,
+    pub(super) choice_form_uuid: Option<String>,
+    pub(super) choice_parameter: Vec<ChoiceParamLink>,
+    pub(super) choice_parameter_value: Vec<ChoiceParamVal>,
+    pub(super) type_link: String,
+    pub(super) type_link_item: i32,
+    pub(super) quick_choice_is_auto: bool,
+    pub(super) quick_choice: bool,
+    pub(super) choice_folders_and_items_is_auto: bool,
+    pub(super) choice_folders_and_items: String,
+}
+
+impl Default for InputParams {
+    fn default() -> Self {
+        Self {
+            mask: String::new(),
+            input_format: String::new(),
+            choice_form: String::new(),
+            choice_form_uuid: None,
+            choice_parameter: Vec::new(),
+            choice_parameter_value: Vec::new(),
+            type_link: String::new(),
+            type_link_item: 0,
+            quick_choice_is_auto: true,
+            quick_choice: false,
+            choice_folders_and_items_is_auto: true,
+            choice_folders_and_items: String::from("FoldersAndItems"),
+        }
     }
-    first.text()
+}
+
+impl InputParams {
+    pub(super) fn is_empty(&self) -> bool {
+        self.mask.is_empty()
+            && self.input_format.is_empty()
+            && self.choice_form.is_empty()
+            && self.choice_parameter.is_empty()
+            && self.choice_parameter_value.is_empty()
+            && self.type_link.is_empty()
+            && self.type_link_item == 0
+            && self.quick_choice_is_auto
+            && !self.quick_choice
+            && self.choice_folders_and_items_is_auto
+            && self.choice_folders_and_items == "FoldersAndItems"
+    }
+
+    pub(super) fn write_xml(&self, out: &mut String) {
+        if self.is_empty() {
+            return;
+        }
+        out.push_str("<inputParameters>");
+        if !self.mask.is_empty() {
+            out.push_str("<mask>");
+            escape(&self.mask, out);
+            out.push_str("</mask>");
+        }
+        if !self.input_format.is_empty() {
+            out.push_str("<inputFormat>");
+            escape(&self.input_format, out);
+            out.push_str("</inputFormat>");
+        }
+        if !self.choice_form.is_empty() {
+            out.push_str("<choiceForm>");
+            escape(&self.choice_form, out);
+            out.push_str("</choiceForm>");
+        }
+        if let Some(uuid) = &self.choice_form_uuid {
+            out.push_str("<choiceFormUUID>");
+            escape(uuid, out);
+            out.push_str("</choiceFormUUID>");
+        }
+        for l in &self.choice_parameter {
+            out.push_str("<choiceParameter><parameter>");
+            escape(&l.parameter, out);
+            out.push_str("</parameter><field>");
+            escape(&l.field, out);
+            out.push_str("</field><mode>");
+            escape(&l.mode, out);
+            out.push_str("</mode></choiceParameter>");
+        }
+        for v in &self.choice_parameter_value {
+            out.push_str("<choiceParameterValue><parameter>");
+            escape(&v.parameter, out);
+            out.push_str("</parameter>");
+            out.push_str(&v.value_xml);
+            out.push_str("</choiceParameterValue>");
+        }
+        if !self.type_link.is_empty() {
+            out.push_str("<typeLink xsi:type=\"xs:string\">");
+            escape(&self.type_link, out);
+            out.push_str("</typeLink>");
+        }
+        if self.type_link_item != 0 {
+            out.push_str(&format!(
+                "<typeLinkItem>{}</typeLinkItem>",
+                self.type_link_item
+            ));
+        }
+        if !self.quick_choice_is_auto {
+            out.push_str(&format!("<quickChoice>{}</quickChoice>", self.quick_choice));
+        }
+        if !self.choice_folders_and_items_is_auto {
+            out.push_str("<choiceFoldersAndItems>");
+            escape(&self.choice_folders_and_items, out);
+            out.push_str("</choiceFoldersAndItems>");
+        }
+        out.push_str("</inputParameters>");
+    }
+}
+
+fn md_kind_of_dcs_prefix(kind_str: &str) -> Option<(MdKind, &'static str)> {
+    match bsl_prim::fold_name(kind_str).as_str() {
+        "справочник" | "catalog" => Some((MdKind::Catalog, "CatalogRef")),
+        "документ" | "document" => Some((MdKind::Document, "DocumentRef")),
+        "перечисление" | "enum" => Some((MdKind::Enum, "EnumRef")),
+        "планвидовхарактеристик" | "chartofcharacteristictypes" => Some((
+            MdKind::ChartOfCharacteristicTypes,
+            "ChartOfCharacteristicTypesRef",
+        )),
+        "плансчетов" | "chartofaccounts" => {
+            Some((MdKind::ChartOfAccounts, "ChartOfAccountsRef"))
+        }
+        "планвидоврасчета" | "chartofcalculationtypes" => Some((
+            MdKind::ChartOfCalculationTypes,
+            "ChartOfCalculationTypesRef",
+        )),
+        "бизнеспроцесс" | "businessprocess" => {
+            Some((MdKind::BusinessProcess, "BusinessProcessRef"))
+        }
+        "задача" | "task" => Some((MdKind::Task, "TaskRef")),
+        "планобмена" | "exchangeplan" => Some((MdKind::ExchangePlan, "ExchangePlanRef")),
+        _ => None,
+    }
+}
+
+fn md_kind_for_form_owner(kind_str: &str) -> Option<MdKind> {
+    if let Some((k, _)) = md_kind_of_dcs_prefix(kind_str) {
+        return Some(k);
+    }
+    match bsl_prim::fold_name(kind_str).as_str() {
+        "регистрсведений" | "informationregister" => {
+            Some(MdKind::InformationRegister)
+        }
+        "регистрнакопления" | "accumulationregister" => {
+            Some(MdKind::AccumulationRegister)
+        }
+        "регистрбухгалтерии" | "accountingregister" => {
+            Some(MdKind::AccountingRegister)
+        }
+        "регистррасчета" | "calculationregister" => Some(MdKind::CalculationRegister),
+        "журналдокументов" | "documentjournal" => Some(MdKind::DocumentJournal),
+        "отчет" | "report" => Some(MdKind::Report),
+        "обработка" | "dataprocessor" => Some(MdKind::DataProcessor),
+        "константа" | "constant" => Some(MdKind::Constant),
+        _ => None,
+    }
+}
+
+fn resolve_choice_form_uuid(cfg: Option<&Configuration>, form_name: &str) -> Option<String> {
+    let cfg = cfg?;
+    let parts: Vec<&str> = form_name.trim().split('.').collect();
+    match parts.as_slice() {
+        [kind, name]
+            if matches!(
+                bsl_prim::fold_name(kind).as_str(),
+                "общаяформа" | "commonform"
+            ) =>
+        {
+            let target = bsl_prim::fold_name(name);
+            cfg.objects
+                .iter()
+                .find(|o| o.kind == MdKind::CommonForm && bsl_prim::fold_name(&o.name) == target)
+                .map(|o| o.id.to_string())
+        }
+        [kind, obj, form_kw, form]
+            if matches!(bsl_prim::fold_name(form_kw).as_str(), "форма" | "form") =>
+        {
+            let md_kind = md_kind_for_form_owner(kind)?;
+            let obj_key = bsl_prim::fold_name(obj);
+            let form_key = bsl_prim::fold_name(form);
+            let o = cfg
+                .objects
+                .iter()
+                .find(|o| o.kind == md_kind && bsl_prim::fold_name(&o.name) == obj_key)?;
+            o.forms
+                .iter()
+                .find(|f| bsl_prim::fold_name(&f.name) == form_key)
+                .map(|f| f.id.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn resolve_system_enum_dtv(
+    enum_type: &str,
+    enum_val: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let ty = bsl_prim::fold_name(enum_type);
+    let val = bsl_prim::fold_name(enum_val);
+    match ty.as_str() {
+        "использованиегруппиэлементов" | "foldersanditemsuse" => {
+            let v = match val.as_str() {
+                "элементы" | "items" => "Items",
+                "группы" | "folders" => "Folders",
+                "группыиэлементы" | "foldersanditems" => "FoldersAndItems",
+                _ => return None,
+            };
+            Some((NS_ENT, "FoldersAndItemsUse", v))
+        }
+        "режимизменениясвязанногозначения" | "linkedvaluechangemode" =>
+        {
+            let v = match val.as_str() {
+                "очищать" | "clear" => "Clear",
+                "неизменять" | "dontchange" => "DontChange",
+                _ => return None,
+            };
+            Some((NS_ENT, "LinkedValueChangeMode", v))
+        }
+        "виддвижениянакопления" | "accumulationrecordtype" => {
+            let v = match val.as_str() {
+                "приход" | "receipt" => "Receipt",
+                "расход" | "expense" => "Expense",
+                _ => return None,
+            };
+            Some((NS_ENT, "AccumulationRecordType", v))
+        }
+        "видсчета" | "accounttype" => {
+            let v = match val.as_str() {
+                "активный" | "active" => "Active",
+                "пассивный" | "passive" => "Passive",
+                "активнопассивный" | "activepassive" => "ActivePassive",
+                _ => return None,
+            };
+            Some((NS_ENT, "AccountType", v))
+        }
+        "направлениесортировки" | "sortdirection" => {
+            let v = match val.as_str() {
+                "возр" | "asc" => "Asc",
+                "убыв" | "desc" => "Desc",
+                _ => return None,
+            };
+            Some((NS_CORE, "SortDirection", v))
+        }
+        "видстандартногопериода" | "standardperiodvariant" => {
+            let v = match val.as_str() {
+                "произвольныйпериод" | "custom" => "Custom",
+                "сегодня" | "today" => "Today",
+                "этанеделя" | "thisweek" => "ThisWeek",
+                "этадекада" | "thistendays" => "ThisTenDays",
+                "этотмесяц" | "thismonth" => "ThisMonth",
+                "этотквартал" | "thisquarter" => "ThisQuarter",
+                "этополугодие" | "thishalfyear" => "ThisHalfYear",
+                "этотгод" | "thisyear" => "ThisYear",
+                "вчера" | "yesterday" => "Yesterday",
+                "прошлаянеделя" | "lastweek" => "LastWeek",
+                "прошлыймесяц" | "lastmonth" => "LastMonth",
+                "прошлыйквартал" | "lastquarter" => "LastQuarter",
+                "прошлыйгод" | "lastyear" => "LastYear",
+                _ => return None,
+            };
+            Some((NS_CORE, "StandardPeriodVariant", v))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ParamVal {
+    Undefined,
+    Typed {
+        ns_uri: &'static str,
+        type_local: String,
+        body: String,
+        is_xml_body: bool,
+    },
+    RawXml {
+        xsi_type_raw: Option<String>,
+        xsi_type_ns: Option<String>,
+        inner_xml: String,
+        is_empty: bool,
+    },
+}
+
+impl ParamVal {
+    fn write_as(&self, tag: &str, mode: XmlNsMode, out: &mut String) {
+        match self {
+            ParamVal::Undefined => {
+                out.push('<');
+                out.push_str(tag);
+                out.push_str(" xsi:nil=\"true\"/>");
+            }
+            ParamVal::Typed {
+                ns_uri,
+                type_local,
+                body,
+                is_xml_body,
+            } => {
+                let (pfx, extra_decl) = match (*ns_uri, mode) {
+                    (NS_XS, _) => ("xs", None),
+                    (NS_CORE, XmlNsMode::Ccd) => ("v8", None),
+                    (NS_CORE, XmlNsMode::ChildFields) => ("v8", Some(("v8", NS_CORE))),
+                    (CURRENT_CONFIG, XmlNsMode::Ccd) => ("cfg", None),
+                    (CURRENT_CONFIG, XmlNsMode::ChildFields) => {
+                        ("d4p1", Some(("d4p1", CURRENT_CONFIG)))
+                    }
+                    (NS_ENT, XmlNsMode::Ccd) => ("ent", None),
+                    (NS_ENT, XmlNsMode::ChildFields) => ("d4p1", Some(("d4p1", NS_ENT))),
+                    (NS_UI, XmlNsMode::Ccd) => ("v8ui", None),
+                    (NS_UI, XmlNsMode::ChildFields) => ("d4p1", Some(("d4p1", NS_UI))),
+                    (NS_DCSCOR, _) => ("dcscor", Some(("dcscor", NS_DCSCOR))),
+                    _ => ("xs", None),
+                };
+                out.push('<');
+                out.push_str(tag);
+                if let Some((ep, euri)) = extra_decl {
+                    out.push_str(&format!(" xmlns:{ep}=\"{euri}\""));
+                }
+                out.push_str(" xsi:type=\"");
+                out.push_str(pfx);
+                out.push(':');
+                escape(type_local, out);
+                if body.is_empty() {
+                    out.push_str("\"/>");
+                } else {
+                    out.push_str("\">");
+                    if *is_xml_body {
+                        out.push_str(body);
+                    } else {
+                        escape(body, out);
+                    }
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+            }
+            ParamVal::RawXml {
+                xsi_type_raw,
+                xsi_type_ns,
+                inner_xml,
+                is_empty,
+            } => {
+                out.push('<');
+                out.push_str(tag);
+                if let Some(ty) = xsi_type_raw {
+                    let (rewritten, extra_decl) =
+                        match (xsi_type_ns.as_deref(), ty.split_once(':'), mode) {
+                            (Some(CURRENT_CONFIG), Some((_, l)), XmlNsMode::Ccd) => {
+                                (format!("cfg:{l}"), None)
+                            }
+                            (Some(CURRENT_CONFIG), Some((_, l)), XmlNsMode::ChildFields) => {
+                                (format!("d4p1:{l}"), Some(("d4p1", CURRENT_CONFIG)))
+                            }
+                            (Some(NS_CORE), Some((_, l)), XmlNsMode::Ccd) => {
+                                (format!("v8:{l}"), None)
+                            }
+                            (Some(NS_CORE), Some((_, l)), XmlNsMode::ChildFields) => {
+                                (format!("v8:{l}"), Some(("v8", NS_CORE)))
+                            }
+                            (Some(NS_ENT), Some((_, l)), XmlNsMode::Ccd) => {
+                                (format!("ent:{l}"), None)
+                            }
+                            (Some(NS_ENT), Some((_, l)), XmlNsMode::ChildFields) => {
+                                (format!("d4p1:{l}"), Some(("d4p1", NS_ENT)))
+                            }
+                            (Some(NS_UI), Some((_, l)), XmlNsMode::Ccd) => {
+                                (format!("v8ui:{l}"), None)
+                            }
+                            (Some(NS_UI), Some((_, l)), XmlNsMode::ChildFields) => {
+                                (format!("d4p1:{l}"), Some(("d4p1", NS_UI)))
+                            }
+                            (Some(NS_XS), Some((_, l)), _) => (format!("xs:{l}"), None),
+                            (Some(NS_DCSCOR), Some((_, l)), _) => {
+                                (format!("dcscor:{l}"), Some(("dcscor", NS_DCSCOR)))
+                            }
+                            _ => (ty.clone(), None),
+                        };
+                    if let Some((ep, euri)) = extra_decl {
+                        out.push_str(&format!(" xmlns:{ep}=\"{euri}\""));
+                    }
+                    out.push_str(" xsi:type=\"");
+                    escape(&rewritten, out);
+                    out.push('"');
+                }
+                if *is_empty {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                    out.push_str(inner_xml);
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+            }
+        }
+    }
+}
+
+fn resolve_design_time_value(
+    raw: &str,
+    cfg: Option<&Configuration>,
+    app: Option<&Application>,
+) -> ParamVal {
+    let text = raw.trim();
+    if text.is_empty() {
+        return ParamVal::Undefined;
+    }
+    let parts: Vec<&str> = text.split('.').collect();
+    if let [ty, val] = parts.as_slice()
+        && let Some((ns_uri, type_local, en_val)) = resolve_system_enum_dtv(ty, val)
+    {
+        return ParamVal::Typed {
+            ns_uri,
+            type_local: type_local.to_string(),
+            body: en_val.to_string(),
+            is_xml_body: false,
+        };
+    }
+    if let [kind_s, obj_s, item_s] = parts.as_slice()
+        && let Some((md_kind, ref_prefix)) = md_kind_of_dcs_prefix(kind_s)
+    {
+        let obj_fold = bsl_prim::fold_name(obj_s);
+        let md_obj = cfg.and_then(|c| {
+            c.objects
+                .iter()
+                .find(|o| o.kind == md_kind && bsl_prim::fold_name(&o.name) == obj_fold)
+        });
+        let canon_obj = md_obj.map(|o| o.name.as_str()).unwrap_or(obj_s);
+        let item_fold = bsl_prim::fold_name(item_s);
+        if item_fold == "пустаяссылка" || item_fold == "emptyref" {
+            let body = if md_kind == MdKind::Enum {
+                String::new()
+            } else {
+                String::from("00000000-0000-0000-0000-000000000000")
+            };
+            return ParamVal::Typed {
+                ns_uri: CURRENT_CONFIG,
+                type_local: format!("{ref_prefix}.{canon_obj}"),
+                body,
+                is_xml_body: false,
+            };
+        }
+        if md_kind == MdKind::Enum {
+            let canon_val = md_obj
+                .and_then(|o| {
+                    o.children.iter().find(|c| {
+                        c.tag == md_model::ChildTag::EnumValue
+                            && bsl_prim::fold_name(&c.name) == item_fold
+                    })
+                })
+                .map(|c| c.name.as_str())
+                .unwrap_or(item_s);
+            return ParamVal::Typed {
+                ns_uri: CURRENT_CONFIG,
+                type_local: format!("EnumRef.{canon_obj}"),
+                body: canon_val.to_string(),
+                is_xml_body: false,
+            };
+        }
+        if let Some(app) = app
+            && let Some(o) = md_obj
+            && matches!(
+                md_kind,
+                MdKind::Catalog
+                    | MdKind::ChartOfCharacteristicTypes
+                    | MdKind::ChartOfAccounts
+                    | MdKind::ChartOfCalculationTypes
+            )
+            && let Some(obj_id) = app
+                .model()
+                .objects
+                .iter()
+                .find_map(|m| (m.md == o.id).then_some(m.id))
+            && let Some((uuid_bytes, _)) = app
+                .predefined_item_names(obj_id)
+                .into_iter()
+                .find(|(_, n)| bsl_prim::fold_name(n) == item_fold)
+        {
+            let g = brace::Guid::from_bytes(uuid_bytes);
+            return ParamVal::Typed {
+                ns_uri: CURRENT_CONFIG,
+                type_local: format!("{ref_prefix}.{canon_obj}"),
+                body: g.to_string(),
+                is_xml_body: false,
+            };
+        }
+    }
+    if let [kind_s, obj_s, rp_kw, point_s] = parts.as_slice()
+        && matches!(
+            bsl_prim::fold_name(kind_s).as_str(),
+            "бизнеспроцесс" | "businessprocess"
+        )
+        && matches!(
+            bsl_prim::fold_name(rp_kw).as_str(),
+            "точкамаршрута" | "routepoint"
+        )
+    {
+        let obj_fold = bsl_prim::fold_name(obj_s);
+        let canon_obj = cfg
+            .and_then(|c| {
+                c.objects.iter().find(|o| {
+                    o.kind == MdKind::BusinessProcess && bsl_prim::fold_name(&o.name) == obj_fold
+                })
+            })
+            .map(|o| o.name.as_str())
+            .unwrap_or(obj_s);
+        return ParamVal::Typed {
+            ns_uri: CURRENT_CONFIG,
+            type_local: format!("BusinessProcessRoutePointRef.{canon_obj}"),
+            body: point_s.to_string(),
+            is_xml_body: false,
+        };
+    }
+    ParamVal::Typed {
+        ns_uri: NS_DCSCOR,
+        type_local: String::from("DesignTimeValue"),
+        body: text.to_string(),
+        is_xml_body: false,
+    }
+}
+
+fn parse_xml_param_val(
+    node: roxmltree::Node,
+    cfg: Option<&Configuration>,
+    app: Option<&Application>,
+) -> Result<ParamVal, QueryError> {
+    if node.attribute((XSI, "nil")) == Some("true") {
+        return Ok(ParamVal::Undefined);
+    }
+    if let Some(ty) = node.attribute((XSI, "type"))
+        && ty.rsplit(':').next() == Some("DesignTimeValue")
+    {
+        return Ok(resolve_design_time_value(
+            node.text().unwrap_or(""),
+            cfg,
+            app,
+        ));
+    }
+    let xsi_type_raw = node.attribute((XSI, "type")).map(str::to_string);
+    let xsi_type_ns = xsi_type_raw
+        .as_deref()
+        .and_then(|t| t.split_once(':'))
+        .and_then(|(p, _)| node.lookup_namespace_uri(Some(p)))
+        .map(str::to_string);
+    let has_kids = node.children().any(|c| c.is_element());
+    let text = node.text().unwrap_or("");
+    let is_empty = !has_kids && text.is_empty();
+    let mut inner_xml = String::new();
+    if !is_empty {
+        content(node, &mut inner_xml)?;
+    }
+    Ok(ParamVal::RawXml {
+        xsi_type_raw,
+        xsi_type_ns,
+        inner_xml,
+        is_empty,
+    })
+}
+
+pub(super) fn parse_input_params(
+    node: roxmltree::Node,
+    cfg: Option<&Configuration>,
+    app: Option<&Application>,
+    mode: XmlNsMode,
+) -> Result<InputParams, QueryError> {
+    let mut out = InputParams::default();
+    let mut seen_mask = false;
+    let mut seen_edit_format = false;
+    let mut seen_choice_form = false;
+    let mut seen_quick_choice = false;
+    let mut seen_folders_and_items = false;
+    let mut seen_type_link = false;
+
+    for item in node
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "item")
+    {
+        let kid = |name: &str| {
+            item.children()
+                .find(|c| c.is_element() && c.tag_name().name() == name)
+        };
+        if let Some(u) = kid("use")
+            && u.text()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("false"))
+        {
+            continue;
+        }
+        let Some(param_name) = kid("parameter").and_then(|p| p.text()).map(str::trim) else {
+            continue;
+        };
+        let Some(val) = kid("value") else {
+            continue;
+        };
+        match bsl_prim::fold_name(param_name).as_str() {
+            "mask" | "маска" => {
+                let s = if val.attribute((XSI, "nil")) == Some("true") {
+                    String::new()
+                } else {
+                    val.text().unwrap_or("").to_string()
+                };
+                if !seen_mask {
+                    out.mask = s;
+                    seen_mask = true;
+                } else if out.mask != s {
+                    out.mask.clear();
+                }
+            }
+            "editformat" | "форматредактирования" => {
+                let s = if val.attribute((XSI, "nil")) == Some("true") {
+                    String::new()
+                } else {
+                    title_text(val).unwrap_or_default()
+                };
+                if !seen_edit_format {
+                    out.input_format = s;
+                    seen_edit_format = true;
+                } else if out.input_format != s {
+                    out.input_format.clear();
+                }
+            }
+            "choiceform" | "формавыбора" => {
+                let form_name = if val.attribute((XSI, "nil")) == Some("true") {
+                    String::new()
+                } else {
+                    val.text().unwrap_or("").trim().to_string()
+                };
+                if let Some(uuid) = resolve_choice_form_uuid(cfg, &form_name) {
+                    if !seen_choice_form {
+                        out.choice_form = form_name;
+                        out.choice_form_uuid = Some(uuid);
+                        seen_choice_form = true;
+                    } else if out.choice_form != form_name
+                        || out.choice_form_uuid.as_deref() != Some(uuid.as_str())
+                    {
+                        out.choice_form.clear();
+                        out.choice_form_uuid = None;
+                    }
+                }
+            }
+            "choiceparameterlinks" | "связипараметроввыбора" => {
+                let is_links = val
+                    .attribute((XSI, "type"))
+                    .is_some_and(|t| t.rsplit(':').next() == Some("ChoiceParameterLinks"))
+                    || val
+                        .children()
+                        .any(|c| c.is_element() && c.tag_name().name() == "item");
+                if !is_links {
+                    continue;
+                }
+                for link_item in val
+                    .children()
+                    .filter(|c| c.is_element() && c.tag_name().name() == "item")
+                {
+                    let lk = |n: &str| {
+                        link_item
+                            .children()
+                            .find(|c| c.is_element() && c.tag_name().name() == n)
+                    };
+                    let parameter = lk("choiceParameter")
+                        .and_then(|c| c.text())
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    let field = lk("value")
+                        .and_then(|c| c.text())
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    let mode_s = match lk("mode") {
+                        None => String::from("Clear"),
+                        Some(m) => {
+                            let resolved = parse_xml_param_val(m, cfg, app)?;
+                            let raw = match &resolved {
+                                ParamVal::Typed { body, .. } => body.as_str(),
+                                ParamVal::RawXml { inner_xml, .. } => inner_xml.as_str(),
+                                ParamVal::Undefined => "Clear",
+                            };
+                            match bsl_prim::fold_name(raw.trim()).as_str() {
+                                "dontchange" | "неизменять" => String::from("DontChange"),
+                                _ => String::from("Clear"),
+                            }
+                        }
+                    };
+                    if !out.choice_parameter.iter().any(|x| {
+                        bsl_prim::fold_name(&x.parameter) == bsl_prim::fold_name(&parameter)
+                            && bsl_prim::fold_name(&x.field) == bsl_prim::fold_name(&field)
+                    }) {
+                        out.choice_parameter.push(ChoiceParamLink {
+                            parameter,
+                            field,
+                            mode: mode_s,
+                        });
+                    }
+                }
+            }
+            "choiceparameters" | "параметрывыбора" => {
+                let is_cp = val
+                    .attribute((XSI, "type"))
+                    .is_some_and(|t| t.rsplit(':').next() == Some("ChoiceParameters"))
+                    || val
+                        .children()
+                        .any(|c| c.is_element() && c.tag_name().name() == "item");
+                if !is_cp {
+                    continue;
+                }
+                for cp_item in val
+                    .children()
+                    .filter(|c| c.is_element() && c.tag_name().name() == "item")
+                {
+                    let parameter = cp_item
+                        .children()
+                        .find(|c| c.is_element() && c.tag_name().name() == "choiceParameter")
+                        .and_then(|c| c.text())
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    let vals: Vec<_> = cp_item
+                        .children()
+                        .filter(|c| c.is_element() && c.tag_name().name() == "value")
+                        .collect();
+                    let mut value_xml = String::new();
+                    if vals.is_empty() {
+                        value_xml.push_str("<value xsi:nil=\"true\"/>");
+                    } else if vals.len() == 1 {
+                        let pv = parse_xml_param_val(vals[0], cfg, app)?;
+                        pv.write_as("value", mode, &mut value_xml);
+                    } else {
+                        let mut pvs = Vec::with_capacity(vals.len());
+                        for vn in vals {
+                            pvs.push(parse_xml_param_val(vn, cfg, app)?);
+                        }
+                        write_value_list_value("value", None, None, &pvs, mode, &mut value_xml)?;
+                    }
+                    out.choice_parameter_value.push(ChoiceParamVal {
+                        parameter,
+                        value_xml,
+                    });
+                }
+            }
+            "typelink" | "связьпотипу" => {
+                let is_tl = val
+                    .attribute((XSI, "type"))
+                    .is_some_and(|t| t.rsplit(':').next() == Some("TypeLink"))
+                    || val.children().any(|c| {
+                        c.is_element() && matches!(c.tag_name().name(), "field" | "linkItem")
+                    });
+                if !is_tl {
+                    continue;
+                }
+                let field = val
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "field")
+                    .and_then(|c| c.text())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let link_item = val
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "linkItem")
+                    .and_then(|c| c.text())
+                    .and_then(|t| t.trim().parse::<i32>().ok())
+                    .unwrap_or(0);
+                if !seen_type_link {
+                    out.type_link = field;
+                    out.type_link_item = link_item;
+                    seen_type_link = true;
+                } else if out.type_link != field || out.type_link_item != link_item {
+                    out.type_link.clear();
+                    out.type_link_item = 0;
+                }
+            }
+            "quickchoice" | "быстрыйвыбор" => {
+                let b = val.text().is_some_and(|t| {
+                    let s = t.trim();
+                    s.eq_ignore_ascii_case("true") || s == "1"
+                });
+                if !seen_quick_choice {
+                    out.quick_choice_is_auto = false;
+                    out.quick_choice = b;
+                    seen_quick_choice = true;
+                } else if out.quick_choice != b {
+                    out.quick_choice_is_auto = true;
+                    out.quick_choice = false;
+                }
+            }
+            "choicefoldersanditems" | "выборгруппиэлементов" => {
+                let resolved = parse_xml_param_val(val, cfg, app)?;
+                let canon = match &resolved {
+                    ParamVal::Typed {
+                        ns_uri,
+                        type_local,
+                        body,
+                        ..
+                    } if *ns_uri == NS_ENT && type_local == "FoldersAndItemsUse" => {
+                        Some(body.as_str())
+                    }
+                    ParamVal::RawXml {
+                        xsi_type_raw,
+                        inner_xml,
+                        ..
+                    } if xsi_type_raw
+                        .as_deref()
+                        .is_some_and(|t| t.rsplit(':').next() == Some("FoldersAndItemsUse")) =>
+                    {
+                        match bsl_prim::fold_name(inner_xml.trim()).as_str() {
+                            "items" | "элементы" => Some("Items"),
+                            "folders" | "группы" => Some("Folders"),
+                            "foldersanditems" | "группыиэлементы" => {
+                                Some("FoldersAndItems")
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(e) = canon {
+                    if !seen_folders_and_items {
+                        out.choice_folders_and_items_is_auto = false;
+                        out.choice_folders_and_items = e.to_string();
+                        seen_folders_and_items = true;
+                    } else if out.choice_folders_and_items != e {
+                        out.choice_folders_and_items_is_auto = true;
+                        out.choice_folders_and_items = String::from("FoldersAndItems");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn write_value_type(
+    ty: Option<roxmltree::Node>,
+    tag: &str,
+    mode: XmlNsMode,
+    out: &mut String,
+) -> Result<(), QueryError> {
+    let Some(ty) = ty else {
+        out.push('<');
+        out.push_str(tag);
+        out.push_str("/>");
+        return Ok(());
+    };
+    let types: Vec<_> = ty
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "Type")
+        .collect();
+    let type_sets: Vec<_> = ty
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "TypeSet")
+        .collect();
+    let type_ids: Vec<_> = ty
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "TypeId")
+        .collect();
+    if types.is_empty() && type_sets.is_empty() && type_ids.is_empty() {
+        out.push('<');
+        out.push_str(tag);
+        out.push_str("/>");
+        return Ok(());
+    }
+    let child_pfx = match mode {
+        XmlNsMode::Ccd => "v8:",
+        XmlNsMode::ChildFields => "",
+    };
+    let core_ns_attr = match mode {
+        XmlNsMode::Ccd => "",
+        XmlNsMode::ChildFields => " xmlns=\"http://v8.1c.ru/8.1/data/core\"",
+    };
+    out.push('<');
+    out.push_str(tag);
+    out.push('>');
+
+    let mut has_num = false;
+    let mut has_str = false;
+    let mut has_date = false;
+    let mut has_bin = false;
+
+    for t in &types {
+        let raw = t.text().unwrap_or("").trim();
+        let (qname, extra_ns) = rewrite_qname(*t, raw, mode);
+        let local = qname.split_once(':').map(|(_, l)| l).unwrap_or(&qname);
+        match local {
+            "decimal" => has_num = true,
+            "string" => has_str = true,
+            "dateTime" => has_date = true,
+            "base64Binary" => has_bin = true,
+            _ => {}
+        }
+        out.push('<');
+        out.push_str(child_pfx);
+        out.push_str("Type");
+        out.push_str(core_ns_attr);
+        if let Some((ep, euri)) = extra_ns {
+            out.push_str(&format!(" xmlns:{ep}=\"{euri}\""));
+        }
+        out.push('>');
+        escape(&qname, out);
+        out.push_str("</");
+        out.push_str(child_pfx);
+        out.push_str("Type>");
+    }
+    for ts in &type_sets {
+        let raw = ts.text().unwrap_or("").trim();
+        let (qname, extra_ns) = rewrite_qname(*ts, raw, mode);
+        out.push('<');
+        out.push_str(child_pfx);
+        out.push_str("TypeSet");
+        out.push_str(core_ns_attr);
+        if let Some((ep, euri)) = extra_ns {
+            out.push_str(&format!(" xmlns:{ep}=\"{euri}\""));
+        }
+        out.push('>');
+        escape(&qname, out);
+        out.push_str("</");
+        out.push_str(child_pfx);
+        out.push_str("TypeSet>");
+    }
+    for tid in &type_ids {
+        let raw = tid.text().unwrap_or("").trim();
+        out.push('<');
+        out.push_str(child_pfx);
+        out.push_str("TypeId");
+        out.push_str(core_ns_attr);
+        out.push('>');
+        escape(raw, out);
+        out.push_str("</");
+        out.push_str(child_pfx);
+        out.push_str("TypeId>");
+    }
+    let write_qual = |name: &str, out: &mut String| -> Result<(), QueryError> {
+        let Some(q) = ty
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == name)
+        else {
+            return Ok(());
+        };
+        out.push('<');
+        out.push_str(child_pfx);
+        out.push_str(name);
+        out.push_str(core_ns_attr);
+        out.push('>');
+        for sub in q.children().filter(|c| c.is_element()) {
+            let sn = sub.tag_name().name();
+            out.push('<');
+            out.push_str(child_pfx);
+            out.push_str(sn);
+            out.push('>');
+            escape(sub.text().unwrap_or(""), out);
+            out.push_str("</");
+            out.push_str(child_pfx);
+            out.push_str(sn);
+            out.push('>');
+        }
+        out.push_str("</");
+        out.push_str(child_pfx);
+        out.push_str(name);
+        out.push('>');
+        Ok(())
+    };
+    if has_num {
+        write_qual("NumberQualifiers", out)?;
+    }
+    if has_str {
+        write_qual("StringQualifiers", out)?;
+    }
+    if has_date {
+        write_qual("DateQualifiers", out)?;
+    }
+    if has_bin {
+        write_qual("BinaryDataQualifiers", out)?;
+    }
+    out.push_str("</");
+    out.push_str(tag);
+    out.push('>');
+    Ok(())
+}
+
+pub(super) fn build_available_values_inner(
+    parent: roxmltree::Node,
+    value_type: Option<roxmltree::Node>,
+    cfg: Option<&Configuration>,
+    app: Option<&Application>,
+    mode: XmlNsMode,
+) -> Result<Option<String>, QueryError> {
+    let avs: Vec<_> = parent
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "availableValue")
+        .collect();
+    if avs.is_empty() {
+        return Ok(None);
+    }
+    let mut inner = String::new();
+    match mode {
+        XmlNsMode::Ccd => {
+            write_value_type(value_type, "v8:valueType", XmlNsMode::Ccd, &mut inner)?;
+            inner.push_str(&format!(
+                "<v8:lastId xsi:type=\"xs:decimal\">{}</v8:lastId>",
+                avs.len() - 1
+            ));
+            for (idx, av) in avs.iter().enumerate() {
+                inner.push_str("<v8:item>");
+                if let Some(vn) = av
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "value")
+                {
+                    let pv = parse_xml_param_val(vn, cfg, app)?;
+                    pv.write_as("v8:value", XmlNsMode::Ccd, &mut inner);
+                } else {
+                    inner.push_str("<v8:value xsi:nil=\"true\"/>");
+                }
+                if let Some(pres) = av
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "presentation")
+                    .and_then(title_text)
+                {
+                    inner.push_str("<v8:presentation>");
+                    escape(&pres, &mut inner);
+                    inner.push_str("</v8:presentation>");
+                }
+                inner.push_str(&format!(
+                    "<v8:id xsi:type=\"xs:decimal\">{idx}</v8:id></v8:item>"
+                ));
+            }
+        }
+        XmlNsMode::ChildFields => {
+            write_value_type(
+                value_type,
+                "valueType xmlns=\"http://v8.1c.ru/8.1/data/core\"",
+                XmlNsMode::ChildFields,
+                &mut inner,
+            )?;
+            let bad_close = "</valueType xmlns=\"http://v8.1c.ru/8.1/data/core\">";
+            if inner.ends_with(bad_close) {
+                let keep = inner.len() - bad_close.len();
+                inner.truncate(keep);
+                inner.push_str("</valueType>");
+            }
+            inner.push_str(&format!(
+                "<lastId xmlns=\"{NS_CORE}\" xsi:type=\"xs:decimal\">{}</lastId>",
+                avs.len() - 1
+            ));
+            for (idx, av) in avs.iter().enumerate() {
+                inner.push_str(&format!("<item xmlns=\"{NS_CORE}\">"));
+                if let Some(vn) = av
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "value")
+                {
+                    let pv = parse_xml_param_val(vn, cfg, app)?;
+                    pv.write_as("value", XmlNsMode::ChildFields, &mut inner);
+                } else {
+                    inner.push_str("<value xsi:nil=\"true\"/>");
+                }
+                if let Some(pres) = av
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "presentation")
+                    .and_then(title_text)
+                {
+                    inner.push_str("<presentation>");
+                    escape(&pres, &mut inner);
+                    inner.push_str("</presentation>");
+                }
+                inner.push_str(&format!("<id xsi:type=\"xs:decimal\">{idx}</id></item>"));
+            }
+        }
+    }
+    Ok(Some(inner))
+}
+
+fn write_value_list_value(
+    tag: &str,
+    value_type: Option<roxmltree::Node>,
+    available_values_inner: Option<&str>,
+    items: &[ParamVal],
+    mode: XmlNsMode,
+    out: &mut String,
+) -> Result<(), QueryError> {
+    match mode {
+        XmlNsMode::Ccd => {
+            out.push('<');
+            out.push_str(tag);
+            out.push_str(" xsi:type=\"v8:ValueListType\">");
+            write_value_type(value_type, "v8:valueType", XmlNsMode::Ccd, out)?;
+            if let Some(av_inner) = available_values_inner {
+                out.push_str("<v8:availableValues>");
+                out.push_str(av_inner);
+                out.push_str("</v8:availableValues>");
+            }
+            let last_id = items.len() as isize - 1;
+            out.push_str(&format!(
+                "<v8:lastId xsi:type=\"xs:decimal\">{last_id}</v8:lastId>"
+            ));
+            for (idx, item) in items.iter().enumerate() {
+                out.push_str("<v8:item>");
+                item.write_as("v8:value", XmlNsMode::Ccd, out);
+                out.push_str(&format!(
+                    "<v8:id xsi:type=\"xs:decimal\">{idx}</v8:id></v8:item>"
+                ));
+            }
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+        XmlNsMode::ChildFields => {
+            out.push('<');
+            out.push_str(tag);
+            out.push_str(&format!(
+                " xmlns:v8=\"{NS_CORE}\" xsi:type=\"v8:ValueListType\">"
+            ));
+            write_value_type(value_type, "v8:valueType", XmlNsMode::Ccd, out)?;
+            if let Some(av_inner) = available_values_inner {
+                out.push_str("<v8:availableValues>");
+                out.push_str(av_inner);
+                out.push_str("</v8:availableValues>");
+            }
+            let last_id = items.len() as isize - 1;
+            out.push_str(&format!(
+                "<v8:lastId xsi:type=\"xs:decimal\">{last_id}</v8:lastId>"
+            ));
+            for (idx, item) in items.iter().enumerate() {
+                out.push_str("<v8:item>");
+                item.write_as("v8:value", XmlNsMode::ChildFields, out);
+                out.push_str(&format!(
+                    "<v8:id xsi:type=\"xs:decimal\">{idx}</v8:id></v8:item>"
+                ));
+            }
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+    }
+    Ok(())
+}
+
+fn default_value_for_type_domain(
+    cfg: Option<&Configuration>,
+    ty: Option<roxmltree::Node>,
+) -> ParamVal {
+    let Some(ty) = ty else {
+        return ParamVal::Undefined;
+    };
+    let mut concrete: Vec<(&'static str, String)> = Vec::new();
+
+    for t in ty
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "Type")
+    {
+        let raw = t.text().unwrap_or("").trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let (qname, _) = rewrite_qname(t, raw, XmlNsMode::Ccd);
+        let (pfx, local) = qname.split_once(':').unwrap_or(("", &qname));
+        if local == "Undefined" {
+            continue;
+        }
+        let ns_uri = match pfx {
+            "xs" => NS_XS,
+            "v8" => NS_CORE,
+            "cfg" => CURRENT_CONFIG,
+            "ent" => NS_ENT,
+            "v8ui" => NS_UI,
+            _ => NS_XS,
+        };
+        concrete.push((ns_uri, local.to_string()));
+    }
+    for ts in ty
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "TypeSet")
+    {
+        let raw = ts.text().unwrap_or("").trim();
+        let (qname, _) = rewrite_qname(ts, raw, XmlNsMode::Ccd);
+        let local = qname.split_once(':').map(|(_, l)| l).unwrap_or(&qname);
+        let set_kind = match local {
+            "CatalogRef" => Some((MdKind::Catalog, "CatalogRef")),
+            "DocumentRef" => Some((MdKind::Document, "DocumentRef")),
+            "EnumRef" => Some((MdKind::Enum, "EnumRef")),
+            "ChartOfCharacteristicTypesRef" => Some((
+                MdKind::ChartOfCharacteristicTypes,
+                "ChartOfCharacteristicTypesRef",
+            )),
+            "ChartOfAccountsRef" => Some((MdKind::ChartOfAccounts, "ChartOfAccountsRef")),
+            "ChartOfCalculationTypesRef" => Some((
+                MdKind::ChartOfCalculationTypes,
+                "ChartOfCalculationTypesRef",
+            )),
+            "BusinessProcessRef" => Some((MdKind::BusinessProcess, "BusinessProcessRef")),
+            "TaskRef" => Some((MdKind::Task, "TaskRef")),
+            "ExchangePlanRef" => Some((MdKind::ExchangePlan, "ExchangePlanRef")),
+            _ => None,
+        };
+        if let Some((md_kind, ref_pfx)) = set_kind {
+            if let Some(cfg) = cfg {
+                for o in cfg.objects.iter().filter(|o| o.kind == md_kind) {
+                    concrete.push((CURRENT_CONFIG, format!("{ref_pfx}.{}", o.name)));
+                    if concrete.len() > 1 {
+                        return ParamVal::Undefined;
+                    }
+                }
+            } else {
+                return ParamVal::Undefined;
+            }
+        } else {
+            return ParamVal::Undefined;
+        }
+    }
+    if concrete.len() != 1 {
+        return ParamVal::Undefined;
+    }
+    let (ns_uri, local) = concrete.remove(0);
+    match (ns_uri, local.as_str()) {
+        (NS_XS, "string") => {
+            let body = if let Some(sq) = ty
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "StringQualifiers")
+            {
+                let len = sq
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "Length")
+                    .and_then(|c| c.text())
+                    .and_then(|t| t.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let fixed = sq
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "AllowedLength")
+                    .and_then(|c| c.text())
+                    .is_some_and(|t| t.trim() == "Fixed");
+                if fixed && len > 0 {
+                    " ".repeat(len)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            ParamVal::Typed {
+                ns_uri: NS_XS,
+                type_local: String::from("string"),
+                body,
+                is_xml_body: false,
+            }
+        }
+        (NS_XS, "decimal") => ParamVal::Typed {
+            ns_uri: NS_XS,
+            type_local: String::from("decimal"),
+            body: String::from("0"),
+            is_xml_body: false,
+        },
+        (NS_XS, "boolean") => ParamVal::Typed {
+            ns_uri: NS_XS,
+            type_local: String::from("boolean"),
+            body: String::from("false"),
+            is_xml_body: false,
+        },
+        (NS_XS, "dateTime") => ParamVal::Typed {
+            ns_uri: NS_XS,
+            type_local: String::from("dateTime"),
+            body: String::from("0001-01-01T00:00:00"),
+            is_xml_body: false,
+        },
+        (NS_XS, "base64Binary") => ParamVal::Typed {
+            ns_uri: NS_XS,
+            type_local: String::from("base64Binary"),
+            body: String::new(),
+            is_xml_body: false,
+        },
+        (NS_CORE, "UUID") => ParamVal::Typed {
+            ns_uri: NS_CORE,
+            type_local: String::from("UUID"),
+            body: String::from("00000000-0000-0000-0000-000000000000"),
+            is_xml_body: false,
+        },
+        (NS_CORE, "StandardPeriod") => ParamVal::Typed {
+            ns_uri: NS_CORE,
+            type_local: String::from("StandardPeriod"),
+            body: String::from(
+                "<v8:variant xsi:type=\"v8:StandardPeriodVariant\">Custom</v8:variant>\
+                 <v8:startDate>0001-01-01T00:00:00</v8:startDate>\
+                 <v8:endDate>0001-01-01T00:00:00</v8:endDate>",
+            ),
+            is_xml_body: true,
+        },
+        (NS_CORE, "StandardBeginningDate") => ParamVal::Typed {
+            ns_uri: NS_CORE,
+            type_local: String::from("StandardBeginningDate"),
+            body: String::from(
+                "<v8:variant xsi:type=\"v8:StandardBeginningDateVariant\">Custom</v8:variant>\
+                 <v8:date>0001-01-01T00:00:00</v8:date>",
+            ),
+            is_xml_body: true,
+        },
+        (CURRENT_CONFIG, l) if l.starts_with("EnumRef.") => ParamVal::Typed {
+            ns_uri: CURRENT_CONFIG,
+            type_local: local,
+            body: String::new(),
+            is_xml_body: false,
+        },
+        (CURRENT_CONFIG, l) if l.contains("Ref.") => ParamVal::Typed {
+            ns_uri: CURRENT_CONFIG,
+            type_local: local,
+            body: String::from("00000000-0000-0000-0000-000000000000"),
+            is_xml_body: false,
+        },
+        _ => ParamVal::Undefined,
+    }
 }
 
 pub(crate) fn ccd_with(
@@ -99,38 +1501,48 @@ pub(crate) fn ccd_with(
     selection: bool,
     user_fields: &[UserFieldExpr],
 ) -> Result<String, QueryError> {
-    let cfg = &app.model().config;
-    let o = cfg
-        .objects
-        .iter()
-        .find(|o| o.kind == MdKind::Report && o.name == report)
-        .ok_or_else(|| refuse(format!("no report {report}")))?;
-    let Some(id) = o
-        .props
-        .iter()
-        .find(|p| p.name == "MainDataCompositionSchema")
-        .and_then(|p| match &p.value {
-            md_model::Value::Ref(r) => r.id,
-            _ => None,
-        })
-    else {
-        return Ok(EMPTY.to_string());
+    let ext_active = super::extmd::active_ext();
+    let cfg = ext_active
+        .as_deref()
+        .map(|e| e.overlay_cfg.as_ref())
+        .unwrap_or(&app.model().config);
+    let xml = if let Some(ext) = ext_active.as_deref().filter(|e| e.name == report) {
+        let Some(x) = ext.main_dcs_xml.clone() else {
+            return Ok(EMPTY.to_string());
+        };
+        x
+    } else {
+        let o = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::Report && o.name == report)
+            .ok_or_else(|| refuse(format!("no report {report}")))?;
+        let Some(id) = o
+            .props
+            .iter()
+            .find(|p| p.name == "MainDataCompositionSchema")
+            .and_then(|p| match &p.value {
+                md_model::Value::Ref(r) => r.id,
+                _ => None,
+            })
+        else {
+            return Ok(EMPTY.to_string());
+        };
+        let body = app
+            .options()
+            .templates
+            .as_ref()
+            .ok_or_else(|| refuse("the bodies of the templates"))?
+            .read(id, false)
+            .map_err(refuse)?
+            .ok_or_else(|| refuse("the body of the main schema"))?;
+        body.files
+            .iter()
+            .find(|(n, _)| n == "Template.xml")
+            .map(|(_, b)| b.clone())
+            .ok_or_else(|| refuse("the main schema without Template.xml"))?
     };
-    let body = app
-        .options()
-        .templates
-        .as_ref()
-        .ok_or_else(|| refuse("the bodies of the templates"))?
-        .read(id, false)
-        .map_err(refuse)?
-        .ok_or_else(|| refuse("the body of the main schema"))?;
-    let xml = body
-        .files
-        .iter()
-        .find(|(n, _)| n == "Template.xml")
-        .map(|(_, b)| b.clone())
-        .ok_or_else(|| refuse("the main schema without Template.xml"))?;
-    let mut out = params(&xml)?;
+    let mut out = params_with(Some(cfg), Some(app), &xml)?;
     const TAIL: &str = "</item></item></ccd>";
     const EMPTY_TAIL: &str = "<item/></item></ccd>";
     let mut extra = String::new();
@@ -159,6 +1571,9 @@ pub(crate) fn ccd_with(
 }
 
 pub(crate) fn schema_xml(app: &Application, report: &str) -> Result<Option<Vec<u8>>, QueryError> {
+    if let Some(ext) = super::extmd::active_ext().filter(|e| e.name == report) {
+        return Ok(ext.main_dcs_xml.clone());
+    }
     let cfg = &app.model().config;
     let o = cfg
         .objects
@@ -248,9 +1663,9 @@ pub(crate) fn parameter_info(xml: &[u8], name: &str) -> Result<Option<ParameterI
         p.children()
             .find(|c| c.is_element() && c.tag_name().name() == n)
     };
-    let Some(title) = child("title").and_then(title_text) else {
-        return Ok(None);
-    };
+    let title = child("title")
+        .and_then(title_text)
+        .unwrap_or_else(|| name_to_synonym(name));
     Ok(Some(ParameterInfo {
         title,
         always: child("use").and_then(|u| u.text()) == Some("Always"),
@@ -261,7 +1676,11 @@ pub(crate) fn parameter_info(xml: &[u8], name: &str) -> Result<Option<ParameterI
 const EMPTY: &str =
     "<ccd xsi:type=\"DCSAvailableSettingsInfoCache\"><item><setupObject/><item/></item></ccd>";
 
-pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
+pub(crate) fn params_with(
+    cfg: Option<&Configuration>,
+    app: Option<&Application>,
+    xml: &[u8],
+) -> Result<String, QueryError> {
     let text = std::str::from_utf8(xml).map_err(|_| refuse("the schema is not UTF-8"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let doc = roxmltree::Document::parse(text).map_err(|e| refuse(format!("the schema: {e}")))?;
@@ -291,6 +1710,9 @@ pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
                         | "value"
                         | "useRestriction"
                         | "expression"
+                        | "availableValue"
+                        | "valueListAllowed"
+                        | "inputParameters"
                         | "denyIncompleteValues"
                         | "use"
                         | "availableAsField"
@@ -300,103 +1722,114 @@ pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
             }
             let name = child("name")
                 .and_then(|n| n.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| refuse("a parameter without a name"))?;
             let title = child("title")
                 .and_then(title_text)
-                .ok_or_else(|| refuse(format!("the parameter {name} without a Russian title")))?;
-            let ty = child("valueType")
-                .ok_or_else(|| refuse(format!("the parameter {name} without valueType")))?;
-            let value = child("value")
-                .ok_or_else(|| refuse(format!("the parameter {name} without value")))?;
+                .unwrap_or_else(|| name_to_synonym(name));
+            let ty = child("valueType");
+
             out.push_str("<parameter><dataPathInt>");
             escape(name, &mut out);
             out.push_str("</dataPathInt><dataPathRus/><title>");
             escape(&title, &mut out);
             out.push_str("</title>");
-            let applied = single_type(ty).and_then(|t| {
-                let (p, local) = t.split_once(':')?;
-                (ty.descendants()
-                    .find(|c| c.tag_name().name() == "Type")?
-                    .lookup_namespace_uri(Some(p))
-                    == Some(CURRENT_CONFIG))
-                .then(|| format!("cfg:{local}"))
-            });
-            match &applied {
-                Some(t) if ty.children().filter(|c| c.is_element()).count() == 1 => {
-                    out.push_str("<valueType><v8:Type>");
-                    escape(t, &mut out);
-                    out.push_str("</v8:Type></valueType>");
-                }
-                Some(_) => {
-                    return Err(refuse(format!(
-                        "the parameter {name} of a type of the configuration with qualifiers"
-                    )));
-                }
-                None => element(ty, "valueType", &mut out)?,
+
+            write_value_type(ty, "valueType", XmlNsMode::Ccd, &mut out)?;
+
+            let avail_inner = build_available_values_inner(p, ty, cfg, app, XmlNsMode::Ccd)?;
+            if let Some(av) = &avail_inner {
+                out.push_str("<availableValue>");
+                out.push_str(av);
+                out.push_str("</availableValue>");
             }
-            if value.attribute((XSI, "nil")) == Some("true") {
-                if single_type(ty) == Some("xs:dateTime") {
-                    out.push_str(
-                        "<defaultValue xsi:type=\"xs:dateTime\">0001-01-01T00:00:00</defaultValue>",
-                    );
-                } else if applied
-                    .as_deref()
-                    .is_some_and(|t| t.starts_with("cfg:DocumentRef."))
-                {
-                    out.push_str("<defaultValue xsi:nil=\"true\"/>");
-                } else if let Some(t) = applied.as_deref().filter(|t| t.contains("Ref.")) {
-                    out.push_str("<defaultValue xsi:type=\"");
-                    escape(t, &mut out);
-                    out.push_str("\">00000000-0000-0000-0000-000000000000</defaultValue>");
-                } else {
-                    return Err(refuse(format!(
-                        "the parameter {name} with a nil value of an unobserved type"
-                    )));
+
+            let value_list_allowed = child("valueListAllowed")
+                .and_then(|u| u.text())
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("true"));
+            let raw_values: Vec<_> = p
+                .children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "value")
+                .collect();
+            let saw_value = !raw_values.is_empty();
+            enum Folded {
+                Single(ParamVal),
+                List(Vec<ParamVal>),
+            }
+            let mut folded = Folded::Single(ParamVal::Undefined);
+            for vn in raw_values {
+                let pv = parse_xml_param_val(vn, cfg, app)?;
+                folded = match folded {
+                    Folded::Single(ParamVal::Undefined) => Folded::Single(pv),
+                    Folded::Single(prev) => Folded::List(vec![prev, pv]),
+                    Folded::List(mut items) => {
+                        items.push(pv);
+                        Folded::List(items)
+                    }
+                };
+            }
+            if value_list_allowed {
+                folded = match folded {
+                    Folded::Single(_) if !saw_value => Folded::List(Vec::new()),
+                    Folded::Single(v) => Folded::List(vec![v]),
+                    Folded::List(items) => Folded::List(items),
+                };
+            } else if matches!(folded, Folded::Single(ParamVal::Undefined)) {
+                folded = Folded::Single(default_value_for_type_domain(cfg, ty));
+            }
+            match folded {
+                Folded::List(items) => {
+                    let (vl_ty, vl_av) = if value_list_allowed {
+                        (ty, avail_inner.as_deref())
+                    } else {
+                        (None, None)
+                    };
+                    write_value_list_value(
+                        "defaultValue",
+                        vl_ty,
+                        vl_av,
+                        &items,
+                        XmlNsMode::Ccd,
+                        &mut out,
+                    )?;
                 }
-            } else if value
-                .attribute((XSI, "type"))
-                .is_some_and(|t| t.ends_with(":DesignTimeValue"))
+                Folded::Single(v) => {
+                    v.write_as("defaultValue", XmlNsMode::Ccd, &mut out);
+                }
+            }
+
+            if value_list_allowed {
+                out.push_str("<valueListAllowed>true</valueListAllowed>");
+            }
+
+            if child("useRestriction")
+                .and_then(|u| u.text())
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("true"))
             {
-                let t = applied
-                    .as_deref()
-                    .filter(|t| t.starts_with("cfg:EnumRef."))
-                    .ok_or_else(|| {
-                        refuse(format!(
-                            "the parameter {name} with a design time value of another type"
-                        ))
-                    })?;
-                let text = value.text().unwrap_or("");
-                let enum_name = t.trim_start_matches("cfg:EnumRef.");
-                let v = text
-                    .strip_prefix("Перечисление.")
-                    .and_then(|r| r.strip_prefix(enum_name))
-                    .and_then(|r| r.strip_prefix('.'))
-                    .ok_or_else(|| {
-                        refuse(format!(
-                            "the parameter {name} with the design time value {text}"
-                        ))
-                    })?;
-                out.push_str("<defaultValue xsi:type=\"");
-                escape(t, &mut out);
-                out.push_str("\">");
-                escape(v, &mut out);
-                out.push_str("</defaultValue>");
-            } else {
-                element(value, "defaultValue", &mut out)?;
+                out.push_str("<visible>false</visible>");
             }
-            if child("denyIncompleteValues").and_then(|u| u.text()) == Some("true") {
+
+            if let Some(ip_node) = child("inputParameters") {
+                let ip = parse_input_params(ip_node, cfg, app, XmlNsMode::Ccd)?;
+                ip.write_xml(&mut out);
+            }
+
+            if child("denyIncompleteValues")
+                .and_then(|u| u.text())
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("true"))
+            {
                 out.push_str("<denyIncompleteValues>true</denyIncompleteValues>");
             }
-            match child("use").and_then(|u| u.text()) {
-                None => {}
+
+            match child("use").and_then(|u| u.text()).map(str::trim) {
+                None | Some("Auto") | Some("") => {}
                 Some("Always") => out.push_str("<use>Always</use>"),
                 Some(other) => {
                     return Err(refuse(format!("the parameter {name} with use {other}")));
                 }
             }
-            if child("useRestriction").and_then(|u| u.text()) == Some("true") {
-                out.push_str("<visible>false</visible>");
-            }
+
             out.push_str("</parameter>");
         }
         out.push_str("</item>");

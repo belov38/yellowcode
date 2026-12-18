@@ -168,6 +168,15 @@ impl HostObject for Output {
                         let details = crate::details::of(&computed.details);
                         crate::hier::write(ex, &doc, h, c, &text, details)?;
                     }
+                    _ if t.plan.group.is_some() => {
+                        let (Some(gp), Some(c)) = (&t.plan.group, &computed.group) else {
+                            return Err(refuse(
+                                OUTPUT,
+                                "Вывести: группировка над детальными записями",
+                            ));
+                        };
+                        crate::group::write(ex, &doc, &t.plan, gp, c)?;
+                    }
                     _ if t.plan.detail.is_some() => {
                         let (Some(d), Some(c)) = (&t.plan.detail, &computed.detail) else {
                             return Err(refuse(OUTPUT, "Вывести: детальные записи"));

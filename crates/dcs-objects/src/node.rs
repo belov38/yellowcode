@@ -17,6 +17,7 @@ pub(crate) struct Node {
     items: RefCell<Vec<Value>>,
     parent: RefCell<Weak<Node>>,
     user: Cell<bool>,
+    iid: Cell<i32>,
     notifications: Cell<u32>,
     tracked_structures: RefCell<Vec<(&'static str, ObjRef)>>,
 }
@@ -226,6 +227,7 @@ fn build(id: &str, parent: Option<&Rc<Node>>) -> Option<ObjRef> {
         items: RefCell::new(Vec::new()),
         parent: RefCell::new(parent.map_or_else(Weak::new, Rc::downgrade)),
         user: Cell::new(false),
+        iid: Cell::new(0),
         notifications: Cell::new(0),
         tracked_structures: RefCell::new(Vec::new()),
     });
@@ -260,6 +262,7 @@ fn build(id: &str, parent: Option<&Rc<Node>>) -> Option<ObjRef> {
                             n.put("Value", v.clone());
                             n.put(INITIAL_VALUE, v);
                         }
+                        n.iid.set(i32::try_from(i + 1).unwrap_or(i32::MAX));
                     }
                     coll.items.borrow_mut().push(Value::Object(item));
                 }
@@ -363,6 +366,23 @@ impl Node {
         }
     }
 
+    fn assign_iid(&self, item: &Node) {
+        let cur = item.iid.get();
+        let list = self.items.borrow();
+        let taken = cur <= 0
+            || list
+                .iter()
+                .any(|v| node_of(v).is_some_and(|n| n.iid.get() == cur));
+        if taken {
+            let max_id = list
+                .iter()
+                .filter_map(|v| node_of(v).map(|n| n.iid.get()))
+                .max()
+                .unwrap_or(0);
+            item.iid.set(max_id.saturating_add(1).max(1));
+        }
+    }
+
     fn add(
         self: &Rc<Self>,
         ex: &mut Execution,
@@ -403,6 +423,9 @@ impl Node {
         };
         let obj =
             build(id, Some(self)).ok_or_else(|| HostError::not_implemented(id, "Добавить"))?;
+        if let Some(n) = obj.as_any().downcast_ref::<Node>() {
+            self.assign_iid(n);
+        }
         let v = Value::Object(obj);
         let mut list = self.items.borrow_mut();
         match at {
@@ -416,14 +439,37 @@ impl Node {
     }
 
     fn find_param(&self, name: &str) -> Option<Value> {
-        let key = bsl_prim::fold_name(name);
         let coll = self.get_prop("Items")?;
         let coll = node_of(&coll)?;
+        if let Some((top, _)) = name.split_once('.') {
+            let top_key = bsl_prim::fold_name(top);
+            let parent = coll.items().into_iter().find(|it| {
+                node_of(it)
+                    .and_then(|n| n.get_prop("Parameter"))
+                    .and_then(|p| crate::field::path_of(&p, crate::field::Kind::Parameter))
+                    .is_some_and(|p| {
+                        bsl_prim::fold_name(&p) == top_key || spec::output_param_matches(&p, top)
+                    })
+            })?;
+            let nested = node_of(&parent)?.child(NESTED_VALUES)?;
+            let full_key = bsl_prim::fold_name(name);
+            return nested.items().into_iter().find(|it| {
+                node_of(it)
+                    .and_then(|n| n.get_prop("Parameter"))
+                    .and_then(|p| crate::field::path_of(&p, crate::field::Kind::Parameter))
+                    .is_some_and(|p| {
+                        bsl_prim::fold_name(&p) == full_key || spec::output_param_matches(&p, name)
+                    })
+            });
+        }
+        let key = bsl_prim::fold_name(name);
         coll.items().into_iter().find(|it| {
             node_of(it)
                 .and_then(|n| n.get_prop("Parameter"))
                 .and_then(|p| crate::field::path_of(&p, crate::field::Kind::Parameter))
-                .is_some_and(|p| bsl_prim::fold_name(&p) == key)
+                .is_some_and(|p| {
+                    bsl_prim::fold_name(&p) == key || spec::output_param_matches(&p, name)
+                })
         })
     }
 
@@ -452,6 +498,7 @@ impl Node {
             items: RefCell::new(Vec::new()),
             parent: RefCell::new(parent.map_or_else(Weak::new, Rc::downgrade)),
             user: Cell::new(false),
+            iid: Cell::new(self.iid.get()),
             notifications: Cell::new(0),
             tracked_structures: RefCell::new(Vec::new()),
         });
@@ -568,8 +615,45 @@ impl HostObject for Node {
         if en == "Parent" && self.spec.element {
             return Ok(self.parent_value());
         }
+        if en == "NestedParameterValues"
+            && matches!(
+                self.spec.key,
+                "DataCompositionSettingsParameterValue"
+                    | "OutputParameterValue"
+                    | "DataCompositionParameterValue"
+            )
+            && let Some(me) = self.me.upgrade()
+            && let Some(nested) = me.nested_values()
+        {
+            return Ok(nested.into_value());
+        }
         if en == "Items" && self.spec.id == AVAILABLE_FIELDS && !self.available_empty() {
             return Err(refuse("ДоступныеПоля: доступные поля по схеме").into());
+        }
+        if en == "FilterAvailableFields" && self.spec.id == "DataCompositionFilter" {
+            let mut cur = self.parent.borrow().upgrade();
+            while let Some(n) = cur {
+                if n.spec.id == "DataCompositionSettings"
+                    && let Some(af) = n.get_prop("FilterAvailableFields")
+                {
+                    return Ok(af);
+                }
+                cur = n.parent.borrow().upgrade();
+            }
+        }
+        if en == "AvailableParameters"
+            && matches!(
+                self.spec.id,
+                "DataCompositionOutputParameterValues"
+                    | "DataCompositionTableOutputParameterValues"
+                    | "DataCompositionTableGroupOutputParameterValues"
+                    | "DataCompositionChartOutputParameterValues"
+                    | "DataCompositionChartGroupOutputParameterValues"
+            )
+        {
+            return Ok(crate::avail::output_available_parameters(
+                self.spec.predefined,
+            ));
         }
         if en == "AvailableParameters" && self.spec.id == "DataCompositionDataParameterValues" {
             let settings = self.parent.borrow().upgrade();
@@ -752,43 +836,13 @@ impl HostObject for Node {
             return Err(HostError::not_implemented(type_name(self.ty), en).into());
         }
         match en {
-            "GetIDByObject" => {
-                let v = arg_value(ex, args.first())?;
-                Ok(node_of(&v)
-                    .filter(|n| n.spec.props.iter().any(|p| p.en == "UserSettingID"))
-                    .and_then(|n| n.get_prop("UserSettingID"))
-                    .map(|id| match id {
-                        Value::String(s) => crate::id::new_id(&s.to_string_lossy()),
-                        _ => crate::id::new_id(""),
-                    })
-                    .unwrap_or(Value::Undefined))
-            }
-            "GetObjectByID" => {
-                let v = arg_value(ex, args.first())?;
-                let Some(text) = crate::id::text_of(&v) else {
-                    return Err(HostError::not_implemented(
-                        type_name(self.ty),
-                        "ПолучитьОбъектПоИдентификатору: не идентификатор",
-                    )
-                    .into());
-                };
-                let found = self
-                    .child("Items")
-                    .map(|c| c.items_rc())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|it| {
-                        matches!(it.get_prop("UserSettingID"), Some(Value::String(s)) if s.to_string_lossy() == text)
-                    });
-                match found {
-                    Some(it) => Ok(it.into_value()),
-                    None => Err(HostError::not_implemented(
-                        type_name(self.ty),
-                        "ПолучитьОбъектПоИдентификатору: нет элемента пользовательских настроек",
-                    )
-                    .into()),
-                }
-            }
+            "GetIDByObject" => me.get_id_by_object(ex, args.first()),
+            "GetObjectByID" => me.get_object_by_id(ex, args.first()),
+            "HasItemSelection" => has_item_selection(ex, args.first()),
+            "HasItemFilter" => has_item_filter(ex, args.first()),
+            "HasItemOrder" => has_item_order(ex, args.first()),
+            "HasItemConditionalAppearance" => has_item_conditional_appearance(ex, args.first()),
+            "HasItemOutputParameters" => has_item_output_parameters(ex, args.first()),
             "SetParameterValue" => {
                 let name = Self::param_name(ex, args.first())?;
                 let value = arg_value(ex, args.get(1))?;
@@ -1191,6 +1245,30 @@ impl Node {
         self.get_prop(en).and_then(|v| rc_of(&v))
     }
 
+    pub(crate) fn set_tracked_structure(
+        self: &Rc<Node>,
+        prop_name: &'static str,
+        structure: Value,
+    ) {
+        let Value::Object(inner) = structure else {
+            self.put(prop_name, structure);
+            return;
+        };
+        let mut tracked = self.tracked_structures.borrow_mut();
+        match tracked.iter_mut().find(|(k, _)| *k == prop_name) {
+            Some(slot) => slot.1 = inner.clone(),
+            None => tracked.push((prop_name, inner.clone())),
+        }
+        drop(tracked);
+        self.put(
+            prop_name,
+            Value::Object(Rc::new(TrackedStructure {
+                inner,
+                owner: Rc::downgrade(self),
+            })),
+        );
+    }
+
     pub(crate) fn assign(&self, en: &'static str, v: Value) {
         self.put(en, v);
     }
@@ -1211,7 +1289,7 @@ impl Node {
         if let Some(c) = self.child(NESTED_VALUES) {
             return Some(c);
         }
-        let o = build("AppearanceValueCollection", Some(self))?;
+        let o = build("OutputParameterValueCollection", Some(self))?;
         let v = Value::Object(o);
         let c = rc_of(&v)?;
         self.put(NESTED_VALUES, v);
@@ -1230,6 +1308,7 @@ impl Node {
         let o = build(key, Some(self))?;
         let v = Value::Object(o);
         let n = rc_of(&v)?;
+        self.assign_iid(&n);
         self.items.borrow_mut().push(v);
         Some(n)
     }
@@ -1421,44 +1500,82 @@ fn user_id(n: &Node) -> Option<String> {
     }
 }
 
+fn is_used(n: &Node) -> bool {
+    !matches!(n.get_prop("Use"), Some(Value::Bool(false)))
+}
+
 pub(crate) fn user_setting_sources(settings: &Node) -> Vec<Rc<Node>> {
     let mut out = Vec::new();
-    let top = |prop: &str, kind: &str, out: &mut Vec<Rc<Node>>| {
-        if let Some(coll) = settings.child(prop).and_then(|c| c.child("Items")) {
-            out.extend(
-                coll.items_rc()
-                    .into_iter()
-                    .filter(|n| n.spec.id == kind && user_id(n).is_some()),
-            );
-        }
-    };
-    let whole = |prop: &str, out: &mut Vec<Rc<Node>>| {
-        if let Some(c) = settings.child(prop).filter(|c| user_id(c).is_some()) {
-            out.push(c);
-        }
-    };
-    top(
-        "DataParameters",
-        "DataCompositionSettingsParameterValue",
-        &mut out,
-    );
-    whole("Selection", &mut out);
-    if let Some(coll) = settings.child("Filter").and_then(|c| c.child("Items")) {
-        filter_sources(&coll, &mut out);
+    if let Some(coll) = settings
+        .child("DataParameters")
+        .and_then(|c| c.child("Items"))
+    {
+        param_sources(&coll, &mut out);
     }
-    whole("Filter", &mut out);
-    whole("Order", &mut out);
-    top(
-        "ConditionalAppearance",
-        "DataCompositionConditionalAppearanceItem",
-        &mut out,
-    );
-    whole("ConditionalAppearance", &mut out);
-    whole("Structure", &mut out);
+    if let Some(c) = settings.child("Selection").filter(|c| user_id(c).is_some()) {
+        out.push(c);
+    }
+    if let Some(filter) = settings.child("Filter") {
+        if let Some(coll) = filter.child("Items") {
+            filter_sources(&coll, &mut out);
+        }
+        if user_id(&filter).is_some() {
+            out.push(filter);
+        }
+    }
+    if let Some(c) = settings.child("Order").filter(|c| user_id(c).is_some()) {
+        out.push(c);
+    }
+    if let Some(ca) = settings.child("ConditionalAppearance") {
+        if let Some(coll) = ca.child("Items") {
+            out.extend(coll.items_rc().into_iter().filter(|n| {
+                n.spec.id == "DataCompositionConditionalAppearanceItem" && user_id(n).is_some()
+            }));
+        }
+        if user_id(&ca).is_some() {
+            out.push(ca);
+        }
+    }
+    if let Some(coll) = settings
+        .child("OutputParameters")
+        .and_then(|c| c.child("Items"))
+    {
+        param_sources(&coll, &mut out);
+    }
     if let Some(structure) = settings.child("Structure") {
-        structure_sources(&structure, &mut out);
+        structure_collection_sources(&structure, &mut out);
     }
     out
+}
+
+pub(crate) fn unique_user_setting_sources(settings: &Node) -> Vec<Rc<Node>> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for s in user_setting_sources(settings) {
+        if let Some(id) = user_id(&s) {
+            let key = bsl_prim::fold_name(&id);
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn param_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
+    for it in coll.items_rc() {
+        if matches!(
+            it.spec.key,
+            "DataCompositionSettingsParameterValue" | "OutputParameterValue"
+        ) && user_id(&it).is_some()
+        {
+            out.push(it.clone());
+        }
+        if let Some(nested) = it.child(NESTED_VALUES) {
+            param_sources(&nested, out);
+        }
+    }
 }
 
 fn filter_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
@@ -1467,6 +1584,7 @@ fn filter_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
             out.push(it.clone());
         }
         if it.spec.id == "DataCompositionFilterItemGroup"
+            && (user_id(&it).is_some() || is_used(&it))
             && let Some(items) = it.child("Items")
         {
             filter_sources(&items, out);
@@ -1474,33 +1592,101 @@ fn filter_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
     }
 }
 
-fn structure_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
+fn structure_collection_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
+    if user_id(coll).is_some() {
+        out.push(coll.clone());
+    }
     for it in coll.items_rc() {
+        let has_id = user_id(&it).is_some();
         if matches!(
             it.spec.id,
-            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionTable"
-        ) && user_id(&it).is_some()
+            "DataCompositionGroup"
+                | "DataCompositionTableGroup"
+                | "DataCompositionChartGroup"
+                | "DataCompositionTable"
+                | "DataCompositionChart"
+        ) && has_id
         {
             out.push(it.clone());
         }
-        if it.spec.id == "DataCompositionTable" {
-            for prop in ["Rows", "Columns"] {
-                if let Some(c) = it.child(prop).filter(|c| user_id(c).is_some()) {
-                    out.push(c);
+        if !has_id && !is_used(&it) {
+            continue;
+        }
+        if let Some(c) = it.child("Selection").filter(|c| user_id(c).is_some()) {
+            out.push(c);
+        }
+        if matches!(
+            it.spec.id,
+            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionChartGroup"
+        ) {
+            if let Some(filter) = it.child("Filter") {
+                if let Some(items) = filter.child("Items") {
+                    filter_sources(&items, out);
+                }
+                if user_id(&filter).is_some() {
+                    out.push(filter);
                 }
             }
-        }
-        for prop in ["Columns", "Rows", "Structure"] {
-            if let Some(c) = it.child(prop) {
-                structure_sources(&c, out);
+            if let Some(c) = it.child("Order").filter(|c| user_id(c).is_some()) {
+                out.push(c);
             }
+        }
+        if let Some(ca) = it.child("ConditionalAppearance") {
+            if let Some(items) = ca.child("Items") {
+                out.extend(items.items_rc().into_iter().filter(|n| {
+                    n.spec.id == "DataCompositionConditionalAppearanceItem" && user_id(n).is_some()
+                }));
+            }
+            if user_id(&ca).is_some() {
+                out.push(ca);
+            }
+        }
+        if let Some(op) = it.child("OutputParameters").and_then(|c| c.child("Items")) {
+            param_sources(&op, out);
+        }
+        match it.spec.id {
+            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionChartGroup" => {
+                if let Some(sub) = it.child("Structure") {
+                    structure_collection_sources(&sub, out);
+                }
+            }
+            "DataCompositionTable" => {
+                for prop in ["Rows", "Columns"] {
+                    if let Some(sub) = it.child(prop) {
+                        structure_collection_sources(&sub, out);
+                    }
+                }
+            }
+            "DataCompositionChart" => {
+                for prop in ["Points", "Series"] {
+                    if let Some(sub) = it.child(prop) {
+                        structure_collection_sources(&sub, out);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
 
 fn with_user_setting_id(n: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
-    if user_id(n).is_some() {
+    let has_id = user_id(n).is_some();
+    if has_id {
         out.push(n.clone());
+    }
+    if !has_id
+        && !is_used(n)
+        && matches!(
+            n.spec.id,
+            "DataCompositionGroup"
+                | "DataCompositionTableGroup"
+                | "DataCompositionChartGroup"
+                | "DataCompositionTable"
+                | "DataCompositionChart"
+                | "DataCompositionFilterItemGroup"
+        )
+    {
+        return;
     }
     let children: Vec<Rc<Node>> = n
         .props
@@ -1516,12 +1702,12 @@ fn with_user_setting_id(n: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
 }
 
 fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node>> {
-    let sources = user_setting_sources(settings);
+    let all_sources = user_setting_sources(settings);
     let mut all = Vec::new();
     with_user_setting_id(settings, &mut all);
     if let Some(other) = all
         .iter()
-        .find(|n| !sources.iter().any(|s| Rc::ptr_eq(s, n)))
+        .find(|n| !all_sources.iter().any(|s| Rc::ptr_eq(s, n)))
     {
         return Err(refuse(&format!(
             "ЗагрузитьНастройки: пользовательская настройка {}",
@@ -1529,6 +1715,7 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
         ))
         .into());
     }
+    let sources = unique_user_setting_sources(settings);
     let user = build("DataCompositionUserSettings", Some(composer))
         .and_then(|o| rc_of_obj(&o))
         .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
@@ -1539,8 +1726,34 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
         .and_then(|t| bsl_stdlib::enums::enum_value(t, "Auto"))
         .unwrap_or(Value::Undefined);
     for s in &sources {
-        let copy = match s.spec.id {
-            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionTable" => {
+        let copy = match s.spec.key {
+            "DataCompositionChart" => {
+                let item = build("DataCompositionChart", Some(&coll))
+                    .and_then(|o| rc_of_obj(&o))
+                    .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                item.put(
+                    "UserSettingID",
+                    s.get_prop("UserSettingID").unwrap_or(Value::Undefined),
+                );
+                if let Some(u) = s.get_prop("Use") {
+                    item.put("Use", u);
+                }
+                item
+            }
+            "DataCompositionTable" => {
+                let item = build("DataCompositionTable", Some(&coll))
+                    .and_then(|o| rc_of_obj(&o))
+                    .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                item.put(
+                    "UserSettingID",
+                    s.get_prop("UserSettingID").unwrap_or(Value::Undefined),
+                );
+                if let Some(u) = s.get_prop("Use") {
+                    item.put("Use", u);
+                }
+                item
+            }
+            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionChartGroup" => {
                 let group = build("DataCompositionGroup", Some(&coll))
                     .and_then(|o| rc_of_obj(&o))
                     .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
@@ -1548,10 +1761,44 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
                     "UserSettingID",
                     s.get_prop("UserSettingID").unwrap_or(Value::Undefined),
                 );
+                if let Some(u) = s.get_prop("Use") {
+                    group.put("Use", u);
+                }
                 group
             }
+            "DataCompositionSettingsParameterValue" | "OutputParameterValue" => {
+                let item = build("DataCompositionSettingsParameterValue", Some(&coll))
+                    .and_then(|o| rc_of_obj(&o))
+                    .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                item.put(
+                    "UserSettingID",
+                    s.get_prop("UserSettingID").unwrap_or(Value::Undefined),
+                );
+                if let Some(u) = s.get_prop("Use") {
+                    item.put("Use", u);
+                }
+                if let Some(p) = s.get_prop("Parameter") {
+                    let param = if s.spec.key == "OutputParameterValue"
+                        && let Some(name) = crate::field::path_of(&p, crate::field::Kind::Parameter)
+                        && let Some(en) = spec::output_param_en(&name)
+                    {
+                        crate::field::new_parameter(en)
+                    } else {
+                        p
+                    };
+                    item.put("Parameter", param);
+                }
+                if let Some(v) = s.get_prop("Value") {
+                    item.put("Value", v);
+                }
+                if let Some(raw) = s.get_prop(crate::xml::VALUE_RAW) {
+                    item.put(crate::xml::VALUE_RAW, raw);
+                }
+                item
+            }
             "DataCompositionSettingStructureItemCollection"
-            | "DataCompositionTableStructureItemCollection" => {
+            | "DataCompositionTableStructureItemCollection"
+            | "DataCompositionChartStructureItemCollection" => {
                 let copy = build("DataCompositionSettingStructureItemCollection", Some(&coll))
                     .and_then(|o| rc_of_obj(&o))
                     .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
@@ -1582,7 +1829,7 @@ fn flat_groups(from: &Rc<Node>, to: &Rc<Node>) -> CallResult<()> {
     for it in from.items_rc() {
         if !matches!(
             it.spec.id,
-            "DataCompositionGroup" | "DataCompositionTableGroup"
+            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionChartGroup"
         ) {
             return Err(refuse(&format!(
                 "ПользовательскиеНастройки: элемент структуры {} в пользовательской настройке структуры",
@@ -1719,42 +1966,48 @@ fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
         .map(|c| c.items_rc())
         .unwrap_or_default();
     for u in &items {
-        let id = user_id(u);
-        let Some(t) = targets.iter().find(|t| id.is_some() && user_id(t) == id) else {
+        let Some(id) = user_id(u) else {
             continue;
         };
-        let value = match t.spec.id {
-            "DataCompositionFilterItem" => "RightValue",
-            "DataCompositionSettingsParameterValue" => "Value",
-            "DataCompositionGroup"
-            | "DataCompositionTableGroup"
-            | "DataCompositionChart"
-            | "DataCompositionTable" => {
-                if let Some(v) = u.get_prop("Use") {
-                    t.put("Use", v);
-                }
-                continue;
-            }
-            _ => {
-                let used = |n: &Node| matches!(n.get_prop("Use"), Some(Value::Bool(true)));
-                if used(u) != used(t) {
-                    return Err(refuse(
-                        "ПолучитьНастройки: Использование пользовательской настройки условного оформления",
-                    )
-                    .into());
-                }
-                continue;
-            }
-        };
-        for en in ["Use", value] {
-            if let Some(v) = u.get_prop(en) {
-                t.put(en, v);
-            }
-        }
-        if t.spec.id == "DataCompositionFilterItem"
-            && let Some(ct) = u.get_prop("ComparisonType")
+        let id_key = bsl_prim::fold_name(&id);
+        for t in targets
+            .iter()
+            .filter(|t| user_id(t).is_some_and(|tid| bsl_prim::fold_name(&tid) == id_key))
         {
-            t.put("ComparisonType", ct);
+            let value = match t.spec.key {
+                "DataCompositionFilterItem" => "RightValue",
+                "DataCompositionSettingsParameterValue" | "OutputParameterValue" => "Value",
+                "DataCompositionGroup"
+                | "DataCompositionTableGroup"
+                | "DataCompositionChartGroup"
+                | "DataCompositionChart"
+                | "DataCompositionTable" => {
+                    if let Some(v) = u.get_prop("Use") {
+                        t.put("Use", v);
+                    }
+                    continue;
+                }
+                _ => {
+                    let used = |n: &Node| matches!(n.get_prop("Use"), Some(Value::Bool(true)));
+                    if used(u) != used(t) {
+                        return Err(refuse(
+                            "ПолучитьНастройки: Использование пользовательской настройки условного оформления",
+                        )
+                        .into());
+                    }
+                    continue;
+                }
+            };
+            for en in ["Use", value] {
+                if let Some(v) = u.get_prop(en) {
+                    t.put(en, v);
+                }
+            }
+            if t.spec.id == "DataCompositionFilterItem"
+                && let Some(ct) = u.get_prop("ComparisonType")
+            {
+                t.put("ComparisonType", ct);
+            }
         }
     }
     Ok(())
@@ -1762,21 +2015,74 @@ fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
 
 impl Node {
     fn user_member(&self, m: MemberId, en: &str, write: bool) -> CallResult<()> {
-        match en {
-            "LeftValue" | "UserSettingPresentation" if !write => {
-                let (ru, en_name) = prop_names(self.ty, m);
-                Err(HostError::text(
-                    &format!(
-                        "Свойство \"{ru}\" не поддерживается элементом коллекции пользовательских настроек компоновки данных."
-                    ),
-                    &format!(
-                        "The data composition user settings collection item does not support the \"{en_name}\" property"
-                    ),
+        let not_for_user = || {
+            let (ru, en_name) = prop_names(self.ty, m);
+            Err(HostError::text(
+                &format!(
+                    "Свойство \"{ru}\" не поддерживается элементом коллекции пользовательских настроек компоновки данных."
+                ),
+                &format!(
+                    "The data composition user settings collection item does not support the \"{en_name}\" property"
+                ),
+            )
+            .into())
+        };
+        if en == "UserSettingPresentation" {
+            return not_for_user();
+        }
+        let forbidden = match self.spec.id {
+            "DataCompositionChart" => matches!(
+                en,
+                "Name"
+                    | "ID"
+                    | "Selection"
+                    | "ConditionalAppearance"
+                    | "OutputParameters"
+                    | "Parent"
+                    | "Points"
+                    | "Series"
+            ),
+            "DataCompositionTable" => matches!(
+                en,
+                "Name"
+                    | "ID"
+                    | "Selection"
+                    | "ConditionalAppearance"
+                    | "OutputParameters"
+                    | "Parent"
+                    | "Rows"
+                    | "Columns"
+            ),
+            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionChartGroup" => {
+                matches!(
+                    en,
+                    "State"
+                        | "Name"
+                        | "ID"
+                        | "Filter"
+                        | "GroupFields"
+                        | "Selection"
+                        | "Order"
+                        | "ConditionalAppearance"
+                        | "OutputParameters"
+                        | "Parent"
+                        | "Structure"
                 )
-                .into())
             }
-            "Use" | "RightValue" | "Value" => Ok(()),
-            "UserSettingID" | "ViewMode" | "ComparisonType" | "Parameter" if !write => Ok(()),
+            "DataCompositionSettingsParameterValue" => {
+                matches!(en, "NestedParameterValues" | "Parent") || (en == "Parameter" && write)
+            }
+            "DataCompositionFilterItem" => {
+                matches!(en, "LeftValue" | "Parent" | "Presentation" | "Application")
+            }
+            _ => false,
+        };
+        if forbidden {
+            return not_for_user();
+        }
+        match en {
+            "Use" | "RightValue" | "Value" | "UserSettingID" | "ViewMode" => Ok(()),
+            "ComparisonType" | "Parameter" if !write => Ok(()),
             _ => Err(HostError::not_implemented(
                 type_name(self.ty),
                 &format!("{en}: элемент пользовательских настроек"),
@@ -1784,4 +2090,533 @@ impl Node {
             .into()),
         }
     }
+
+    fn get_id_by_object(
+        self: &Rc<Self>,
+        ex: &mut Execution,
+        arg: Option<&Arg>,
+    ) -> CallResult<Value> {
+        let v = arg_value(ex, arg)?;
+        if self.spec.id == "DataCompositionUserSettings" {
+            return Ok(node_of(&v)
+                .filter(|n| n.spec.props.iter().any(|p| p.en == "UserSettingID"))
+                .and_then(|n| n.get_prop("UserSettingID"))
+                .map(|id| match id {
+                    Value::String(s) => crate::id::new_id(&s.to_string_lossy()),
+                    _ => crate::id::new_id(""),
+                })
+                .unwrap_or(Value::Undefined));
+        }
+        let target = rc_of(&v).ok_or_else(|| type_mismatch(1))?;
+        let path = match self.spec.id {
+            "DataCompositionSettings" => find_settings_path(self, &target),
+            "DataCompositionFilter" | "DataCompositionSelectedFields" => {
+                if Rc::ptr_eq(self, &target) {
+                    Some(String::new())
+                } else {
+                    self.child("Items")
+                        .and_then(|c| find_tree_iid_path(&c, &target))
+                }
+            }
+            "DataCompositionOrder"
+            | "DataCompositionConditionalAppearance"
+            | "DataCompositionGroupFields" => {
+                if Rc::ptr_eq(self, &target) {
+                    Some(String::new())
+                } else {
+                    self.child("Items").and_then(|c| {
+                        c.items_rc()
+                            .into_iter()
+                            .find(|it| Rc::ptr_eq(it, &target))
+                            .map(|it| it.iid.get().to_string())
+                    })
+                }
+            }
+            "DataCompositionDataParameterValues"
+            | "DataCompositionOutputParameterValues"
+            | "DataCompositionTableOutputParameterValues"
+            | "DataCompositionTableGroupOutputParameterValues"
+            | "DataCompositionChartOutputParameterValues"
+            | "DataCompositionChartGroupOutputParameterValues"
+            | "DataCompositionAppearance"
+            | "DataCompositionEditParameters" => {
+                if Rc::ptr_eq(self, &target) {
+                    Some(String::new())
+                } else {
+                    self.child("Items")
+                        .and_then(|c| find_param_path(&c, &target))
+                }
+            }
+            _ => None,
+        };
+        Ok(path.map_or(Value::Undefined, |p| crate::id::new_id(&p)))
+    }
+
+    fn get_object_by_id(
+        self: &Rc<Self>,
+        ex: &mut Execution,
+        arg: Option<&Arg>,
+    ) -> CallResult<Value> {
+        let v = arg_value(ex, arg)?;
+        if self.spec.id == "DataCompositionUserSettings" {
+            let Some(text) = crate::id::text_of(&v) else {
+                return Err(HostError::not_implemented(
+                    type_name(self.ty),
+                    "ПолучитьОбъектПоИдентификатору: не идентификатор",
+                )
+                .into());
+            };
+            let found = self
+                .child("Items")
+                .map(|c| c.items_rc())
+                .unwrap_or_default()
+                .into_iter()
+                .find(|it| {
+                    matches!(it.get_prop("UserSettingID"), Some(Value::String(s)) if s.to_string_lossy() == text)
+                });
+            return match found {
+                Some(it) => Ok(it.into_value()),
+                None => Err(HostError::not_implemented(
+                    type_name(self.ty),
+                    "ПолучитьОбъектПоИдентификатору: нет элемента пользовательских настроек",
+                )
+                .into()),
+            };
+        }
+        let Some(text) = crate::id::text_of(&v) else {
+            return Err(type_mismatch(1).into());
+        };
+        let mut segs: Vec<&str> = text.split('/').collect();
+        if segs.last() == Some(&"") {
+            segs.pop();
+        }
+        match self.spec.id {
+            "DataCompositionSettings" => {
+                if segs.is_empty() {
+                    return Ok(self.clone().into_value());
+                }
+                resolve_settings_path(self, &segs)
+            }
+            "DataCompositionFilter" | "DataCompositionSelectedFields" => {
+                if segs.is_empty() {
+                    return Ok(self.clone().into_value());
+                }
+                resolve_iid_path(self, &segs, true)
+            }
+            "DataCompositionOrder"
+            | "DataCompositionConditionalAppearance"
+            | "DataCompositionGroupFields" => {
+                if segs.is_empty() {
+                    return Ok(self.clone().into_value());
+                }
+                resolve_iid_path(self, &segs, false)
+            }
+            "DataCompositionDataParameterValues"
+            | "DataCompositionOutputParameterValues"
+            | "DataCompositionTableOutputParameterValues"
+            | "DataCompositionTableGroupOutputParameterValues"
+            | "DataCompositionChartOutputParameterValues"
+            | "DataCompositionChartGroupOutputParameterValues"
+            | "DataCompositionAppearance"
+            | "DataCompositionEditParameters" => {
+                if segs.is_empty() {
+                    return Ok(self.clone().into_value());
+                }
+                let [name] = segs.as_slice() else {
+                    return Err(dcs_path_error().into());
+                };
+                self.find_param(name).ok_or_else(|| dcs_path_error().into())
+            }
+            _ => Err(dcs_path_error().into()),
+        }
+    }
+}
+
+fn dcs_path_error() -> HostError {
+    HostError::text("Ошибка в пути к данным", "Data path error")
+}
+
+fn prepend_seg(seg: &str, rest: String) -> String {
+    if rest.is_empty() {
+        seg.to_string()
+    } else {
+        format!("{seg}/{rest}")
+    }
+}
+
+fn is_structure_collection(id: &str) -> bool {
+    matches!(
+        id,
+        "DataCompositionSettingStructureItemCollection"
+            | "DataCompositionTableStructureItemCollection"
+            | "DataCompositionChartStructureItemCollection"
+    )
+}
+
+fn find_settings_path(cur: &Rc<Node>, target: &Rc<Node>) -> Option<String> {
+    if Rc::ptr_eq(cur, target) {
+        return Some(String::new());
+    }
+    match cur.spec.id {
+        "DataCompositionTable" => {
+            for (prop, prefix) in [("Rows", "row"), ("Columns", "column")] {
+                if let Some(coll) = cur.child(prop)
+                    && let Some(sub) = find_settings_path(&coll, target)
+                {
+                    return Some(prepend_seg(prefix, sub));
+                }
+            }
+            None
+        }
+        "DataCompositionChart" => {
+            for (prop, prefix) in [("Points", "point"), ("Series", "series")] {
+                if let Some(coll) = cur.child(prop)
+                    && let Some(sub) = find_settings_path(&coll, target)
+                {
+                    return Some(prepend_seg(prefix, sub));
+                }
+            }
+            None
+        }
+        _ => {
+            let is_coll = is_structure_collection(cur.spec.id);
+            let children = if is_coll {
+                cur.clone()
+            } else if matches!(
+                cur.spec.id,
+                "DataCompositionSettings"
+                    | "DataCompositionGroup"
+                    | "DataCompositionTableGroup"
+                    | "DataCompositionChartGroup"
+            ) {
+                cur.child("Structure")?
+            } else {
+                return None;
+            };
+            for child in children.items_rc() {
+                if let Some(sub) = find_settings_path(&child, target) {
+                    let seg = child.iid.get().to_string();
+                    let path = prepend_seg(&seg, sub);
+                    return Some(if is_coll {
+                        path
+                    } else {
+                        prepend_seg("item", path)
+                    });
+                }
+            }
+            None
+        }
+    }
+}
+
+fn resolve_settings_path(root: &Rc<Node>, segs: &[&str]) -> CallResult<Value> {
+    let mut cur = root.clone();
+    let last = segs.len().saturating_sub(1);
+    for (i, &seg) in segs.iter().enumerate() {
+        let is_last = i == last;
+        if is_structure_collection(cur.spec.id) {
+            let Ok(id) = seg.parse::<i32>() else {
+                return Err(dcs_path_error().into());
+            };
+            let Some(found) = cur.items_rc().into_iter().find(|it| it.iid.get() == id) else {
+                return Err(dcs_path_error().into());
+            };
+            cur = found;
+            continue;
+        }
+        if matches!(
+            seg,
+            "userSettingID" | "userSettingPresentation" | "viewMode"
+        ) && cur
+            .spec_prop(match seg {
+                "userSettingID" => "UserSettingID",
+                "userSettingPresentation" => "UserSettingPresentation",
+                _ => "ViewMode",
+            })
+            .is_some()
+        {
+            if is_last {
+                return Ok(Value::Undefined);
+            }
+            return Err(dcs_path_error().into());
+        }
+        let next_prop: Option<&str> = match cur.spec.id {
+            "DataCompositionSettings" => match seg {
+                "selection" => Some("Selection"),
+                "filter" => Some("Filter"),
+                "dataParameters" => Some("DataParameters"),
+                "order" => Some("Order"),
+                "conditionalAppearance" => Some("ConditionalAppearance"),
+                "outputParameters" => Some("OutputParameters"),
+                "item" => Some("Structure"),
+                _ => None,
+            },
+            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionChartGroup" => {
+                match seg {
+                    "use" | "name" | "id" => {
+                        return if is_last {
+                            Ok(Value::Undefined)
+                        } else {
+                            Err(dcs_path_error().into())
+                        };
+                    }
+                    "groupItems" => Some("GroupFields"),
+                    "filter" => Some("Filter"),
+                    "order" => Some("Order"),
+                    "selection" => Some("Selection"),
+                    "conditionalAppearance" => Some("ConditionalAppearance"),
+                    "outputParameters" => Some("OutputParameters"),
+                    "item" => Some("Structure"),
+                    _ => None,
+                }
+            }
+            "DataCompositionTable" => match seg {
+                "use" | "name" | "id" => {
+                    return if is_last {
+                        Ok(Value::Undefined)
+                    } else {
+                        Err(dcs_path_error().into())
+                    };
+                }
+                "row" => Some("Rows"),
+                "column" => Some("Columns"),
+                "selection" => Some("Selection"),
+                "conditionalAppearance" => Some("ConditionalAppearance"),
+                "outputParameters" => Some("OutputParameters"),
+                _ => None,
+            },
+            "DataCompositionChart" => match seg {
+                "use" | "name" | "id" => {
+                    return if is_last {
+                        Ok(Value::Undefined)
+                    } else {
+                        Err(dcs_path_error().into())
+                    };
+                }
+                "point" => Some("Points"),
+                "series" => Some("Series"),
+                "selection" => Some("Selection"),
+                "conditionalAppearance" => Some("ConditionalAppearance"),
+                "outputParameters" => Some("OutputParameters"),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(prop) = next_prop else {
+            return Err(dcs_path_error().into());
+        };
+        let Some(child) = cur.child(prop) else {
+            return Err(dcs_path_error().into());
+        };
+        cur = child;
+    }
+    Ok(cur.into_value())
+}
+
+fn find_tree_iid_path(coll: &Rc<Node>, target: &Rc<Node>) -> Option<String> {
+    for it in coll.items_rc() {
+        if Rc::ptr_eq(&it, target) {
+            return Some(it.iid.get().to_string());
+        }
+        if let Some(sub_coll) = it.child("Items")
+            && let Some(sub) = find_tree_iid_path(&sub_coll, target)
+        {
+            return Some(prepend_seg(&it.iid.get().to_string(), sub));
+        }
+    }
+    None
+}
+
+fn resolve_iid_path(root: &Rc<Node>, segs: &[&str], tree: bool) -> CallResult<Value> {
+    if !tree && segs.len() > 1 {
+        return Err(dcs_path_error().into());
+    }
+    let mut cur = root.clone();
+    for seg in segs {
+        let Ok(id) = seg.parse::<i32>() else {
+            return Err(dcs_path_error().into());
+        };
+        let Some(coll) = cur.child("Items") else {
+            return Err(dcs_path_error().into());
+        };
+        let Some(found) = coll.items_rc().into_iter().find(|it| it.iid.get() == id) else {
+            return Err(dcs_path_error().into());
+        };
+        cur = found;
+    }
+    Ok(cur.into_value())
+}
+
+fn find_param_path(coll: &Rc<Node>, target: &Rc<Node>) -> Option<String> {
+    for it in coll.items_rc() {
+        if Rc::ptr_eq(&it, target) {
+            let name = it
+                .get_prop("Parameter")
+                .and_then(|p| crate::field::path_of(&p, crate::field::Kind::Parameter))
+                .unwrap_or_default();
+            return Some(name.to_uppercase());
+        }
+        if let Some(nested) = it.child(NESTED_VALUES)
+            && let Some(sub) = find_param_path(&nested, target)
+        {
+            return Some(sub);
+        }
+    }
+    None
+}
+
+fn has_item_selection(ex: &mut Execution, arg: Option<&Arg>) -> CallResult<Value> {
+    let v = arg_value(ex, arg)?;
+    let target = rc_of(&v).ok_or_else(|| type_mismatch(1))?;
+    let (is_settings_or_table, supported) = match target.spec.id {
+        "DataCompositionSettings" | "DataCompositionTable" => (true, true),
+        "DataCompositionGroup"
+        | "DataCompositionTableGroup"
+        | "DataCompositionChartGroup"
+        | "DataCompositionChart" => (false, true),
+        _ => (false, false),
+    };
+    if !supported {
+        return Ok(Value::Bool(false));
+    }
+    let items = target
+        .child("Selection")
+        .and_then(|s| s.child("Items"))
+        .map(|c| c.items_rc())
+        .unwrap_or_default();
+    let res = match items.as_slice() {
+        [] => !is_settings_or_table,
+        [only] => !(only.spec.id == "DataCompositionAutoSelectedField" && is_used(only)),
+        _ => true,
+    };
+    Ok(Value::Bool(res))
+}
+
+fn has_item_filter(ex: &mut Execution, arg: Option<&Arg>) -> CallResult<Value> {
+    let v = arg_value(ex, arg)?;
+    let target = rc_of(&v).ok_or_else(|| type_mismatch(1))?;
+    if !matches!(
+        target.spec.id,
+        "DataCompositionSettings"
+            | "DataCompositionGroup"
+            | "DataCompositionTableGroup"
+            | "DataCompositionChartGroup"
+    ) {
+        return Ok(Value::Bool(false));
+    }
+    let count = target
+        .child("Filter")
+        .and_then(|f| f.child("Items"))
+        .map(|c| c.items.borrow().len())
+        .unwrap_or(0);
+    Ok(Value::Bool(count != 0))
+}
+
+fn has_item_order(ex: &mut Execution, arg: Option<&Arg>) -> CallResult<Value> {
+    let v = arg_value(ex, arg)?;
+    let target = rc_of(&v).ok_or_else(|| type_mismatch(1))?;
+    let (is_settings, supported) = match target.spec.id {
+        "DataCompositionSettings" => (true, true),
+        "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionChartGroup" => {
+            (false, true)
+        }
+        _ => (false, false),
+    };
+    if !supported {
+        return Ok(Value::Bool(false));
+    }
+    let items = target
+        .child("Order")
+        .and_then(|o| o.child("Items"))
+        .map(|c| c.items_rc())
+        .unwrap_or_default();
+    let res = match items.as_slice() {
+        [] => !is_settings,
+        [only] => !(only.spec.id == "DataCompositionAutoOrderItem" && is_used(only)),
+        _ => true,
+    };
+    Ok(Value::Bool(res))
+}
+
+fn has_item_conditional_appearance(ex: &mut Execution, arg: Option<&Arg>) -> CallResult<Value> {
+    let v = arg_value(ex, arg)?;
+    let target = rc_of(&v).ok_or_else(|| type_mismatch(1))?;
+    if !matches!(
+        target.spec.id,
+        "DataCompositionSettings"
+            | "DataCompositionGroup"
+            | "DataCompositionTableGroup"
+            | "DataCompositionChartGroup"
+            | "DataCompositionTable"
+            | "DataCompositionChart"
+    ) {
+        return Ok(Value::Bool(false));
+    }
+    let count = target
+        .child("ConditionalAppearance")
+        .and_then(|ca| ca.child("Items"))
+        .map(|c| c.items.borrow().len())
+        .unwrap_or(0);
+    Ok(Value::Bool(count != 0))
+}
+
+fn has_item_output_parameters(ex: &mut Execution, arg: Option<&Arg>) -> CallResult<Value> {
+    let v = arg_value(ex, arg)?;
+    let target = rc_of(&v).ok_or_else(|| type_mismatch(1))?;
+    if !matches!(
+        target.spec.id,
+        "DataCompositionSettings"
+            | "DataCompositionGroup"
+            | "DataCompositionTableGroup"
+            | "DataCompositionChartGroup"
+            | "DataCompositionTable"
+            | "DataCompositionChart"
+    ) {
+        return Ok(Value::Bool(false));
+    }
+    let Some(items) = target
+        .child("OutputParameters")
+        .and_then(|op| op.child("Items"))
+    else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(Value::Bool(output_params_non_default(&items)))
+}
+
+fn output_params_non_default(coll: &Rc<Node>) -> bool {
+    let auto = catalog_type("DataCompositionSettingsItemViewMode")
+        .and_then(|t| bsl_stdlib::enums::enum_value(t, "Auto"));
+    for it in coll.items_rc() {
+        if user_id(&it).is_some() {
+            return true;
+        }
+        if matches!(it.get_prop("UserSettingPresentation"), Some(Value::String(s)) if !s.is_empty())
+        {
+            return true;
+        }
+        if let (Some(vm), Some(a)) = (it.get_prop("ViewMode"), auto.as_ref())
+            && !bsl_vm::ops::equal(&vm, a)
+        {
+            return true;
+        }
+        if matches!(it.get_prop("Use"), Some(Value::Bool(true))) {
+            return true;
+        }
+        if let Some(val) = it.get_prop("Value")
+            && !matches!(val, Value::Undefined)
+        {
+            let is_initial = it
+                .get_prop(INITIAL_VALUE)
+                .is_some_and(|init| bsl_vm::ops::equal(&val, &init));
+            if !is_initial {
+                return true;
+            }
+        }
+        if let Some(nested) = it.child(NESTED_VALUES)
+            && output_params_non_default(&nested)
+        {
+            return true;
+        }
+    }
+    false
 }

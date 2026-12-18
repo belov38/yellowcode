@@ -1,4 +1,4 @@
-use crate::node::{Node, SCHEMA_PROP, SOURCE_PROP, rc_of_obj, user_setting_sources};
+use crate::node::{Node, SCHEMA_PROP, SOURCE_PROP, rc_of_obj, unique_user_setting_sources};
 use bsl_vm::{CallResult, Execution, HostError, Value};
 use std::rc::Rc;
 
@@ -87,7 +87,10 @@ pub fn quick_settings(ex: &mut Execution, composer: &Value) -> CallResult<Vec<Qu
         .child(SOURCE_PROP)
         .and_then(|source| source.child(SCHEMA_PROP));
     let mut out = Vec::new();
-    for (index, s) in user_setting_sources(&settings).into_iter().enumerate() {
+    for (index, s) in unique_user_setting_sources(&settings)
+        .into_iter()
+        .enumerate()
+    {
         if enum_name(&s, "ViewMode").is_some_and(|m| m != "QuickAccess") {
             continue;
         }
@@ -112,14 +115,13 @@ pub fn quick_settings(ex: &mut Execution, composer: &Value) -> CallResult<Vec<Qu
                             "пользовательская настройка параметра {name} без параметра схемы"
                         ))
                     })?;
-                if !presentation.is_empty() {
-                    return Err(refuse(&format!(
-                        "представление пользовательской настройки параметра {name}"
-                    )));
-                }
-                let title = match text(&p, "Title") {
-                    t if t.is_empty() => title_of_name(&name),
-                    t => t,
+                let title = if !presentation.is_empty() {
+                    presentation
+                } else {
+                    match text(&p, "Title") {
+                        t if t.is_empty() => title_of_name(&name),
+                        t => t,
+                    }
                 };
                 let always = enum_name(&p, "Use") == Some("Always");
                 let deny_incomplete = matches!(
@@ -165,7 +167,13 @@ pub fn quick_settings(ex: &mut Execution, composer: &Value) -> CallResult<Vec<Qu
                 let comparison = enum_name(&s, "ComparisonType").is_some_and(|c| c != "Equal");
                 (QuickKind::Filter { comparison }, title)
             }
-            "DataCompositionGroup" | "DataCompositionTableGroup" if !presentation.is_empty() => {
+            "DataCompositionGroup"
+            | "DataCompositionTableGroup"
+            | "DataCompositionChartGroup"
+            | "DataCompositionTable"
+            | "DataCompositionChart"
+                if !presentation.is_empty() =>
+            {
                 (QuickKind::Structure, presentation)
             }
             "DataCompositionFilter" if presentation.is_empty() => {

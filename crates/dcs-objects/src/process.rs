@@ -29,6 +29,7 @@ pub(crate) struct Computed {
     pub pivot: Option<crate::pivot::Computed>,
     pub grid: Option<crate::grid::Computed>,
     pub hier: Option<crate::hier::Computed>,
+    pub group: Option<crate::group::Computed>,
     pub scales: Vec<u32>,
 }
 
@@ -127,6 +128,7 @@ impl HostObject for Processor {
                     pivot: None,
                     grid: None,
                     hier: None,
+                    group: None,
                     scales: Vec::new(),
                 }),
             ));
@@ -146,6 +148,7 @@ impl HostObject for Processor {
                     pivot: Some(pivot),
                     grid: None,
                     hier: None,
+                    group: None,
                     scales: Vec::new(),
                 }),
             ));
@@ -165,6 +168,27 @@ impl HostObject for Processor {
                     pivot: None,
                     grid: None,
                     hier: Some(hier),
+                    group: None,
+                    scales: Vec::new(),
+                }),
+            ));
+            return Ok(Value::Undefined);
+        }
+        if let Some(gp) = &t.plan.group {
+            let group = crate::group::compute(ex, &t.plan, gp)?;
+            *self.state.borrow_mut() = Some((
+                template.clone(),
+                Rc::new(Computed {
+                    charts: Vec::new(),
+                    series: Vec::new(),
+                    details,
+                    records: None,
+                    table: None,
+                    detail: None,
+                    pivot: None,
+                    grid: None,
+                    hier: None,
+                    group: Some(group),
                     scales: Vec::new(),
                 }),
             ));
@@ -184,6 +208,7 @@ impl HostObject for Processor {
                     pivot: None,
                     grid: None,
                     hier: None,
+                    group: None,
                     scales: Vec::new(),
                 }),
             ));
@@ -217,6 +242,7 @@ impl HostObject for Processor {
                 pivot: None,
                 grid,
                 hier: None,
+                group: None,
                 scales,
             }),
         ));

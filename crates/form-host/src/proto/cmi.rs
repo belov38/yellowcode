@@ -316,8 +316,23 @@ defGroupCat=\"form\"><cmi:formId>urn:form:md:4:{}</cmi:formId><cmi:listFilter>tr
     Ok(out)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ExtCommandInfo<'a> {
+    pub ext_name: &'a str,
+    pub encoded_ext_name: &'a str,
+    pub security_info: &'a str,
+}
+
 pub fn handler_short_body(cfg: &Configuration, id: &str) -> Result<Option<String>, String> {
-    let Some(full) = handler_body(cfg, id)? else {
+    handler_short_body_with_ext(cfg, id, None)
+}
+
+pub fn handler_short_body_with_ext(
+    cfg: &Configuration,
+    id: &str,
+    ext: Option<ExtCommandInfo<'_>>,
+) -> Result<Option<String>, String> {
+    let Some(full) = handler_body_with_ext(cfg, id, ext)? else {
         return Ok(None);
     };
     let cut = "</cmi:createGroupCommand>";
@@ -682,6 +697,14 @@ defGroupCat=\"panel\"><cmi:formId>urn:form:md:{md}:{uuid}</cmi:formId><cmi:listF
 }
 
 pub fn handler_body(cfg: &Configuration, id: &str) -> Result<Option<String>, String> {
+    handler_body_with_ext(cfg, id, None)
+}
+
+pub fn handler_body_with_ext(
+    cfg: &Configuration,
+    id: &str,
+    ext: Option<ExtCommandInfo<'_>>,
+) -> Result<Option<String>, String> {
     let Some(f) = by_id(cfg, id) else {
         return Ok(None);
     };
@@ -701,20 +724,33 @@ pub fn handler_body(cfg: &Configuration, id: &str) -> Result<Option<String>, Str
     let modifies = f
         .text_prop("ModifiesData")
         .unwrap_or_else(|| "false".into());
+    let base_mid = module_id(&f.raw_id(), PROP_COMMAND_MODULE, Some("3"), &module.source);
+    let (mid, mname, sec_info) = match ext {
+        Some(e) => {
+            let ext_mid = base_mid.replacen("urn:module:md:", "urn:module:extnmd:", 1);
+            (
+                format!("{ext_mid};extension='{}'", e.encoded_ext_name),
+                format!("{} {}.МодульКоманды", e.ext_name, f.name(Lang::Ru)),
+                e.security_info,
+            )
+        }
+        None => (
+            base_mid,
+            format!("{}.МодульКоманды", f.name(Lang::Ru)),
+            SECURITY_INFO,
+        ),
+    };
     let mut out = String::from(PROLOG);
     out.push_str(&format!(
         "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:cmi=\"{NS_CMI}\" xmlns:v8=\"{NS_V8}\" \
 xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"false\" standard=\"false\" \
 defGroupCat=\"{category}\"><cmi:moduleInfo moduleId=\""
     ));
-    escape(
-        &module_id(&f.raw_id(), PROP_COMMAND_MODULE, Some("3"), &module.source),
-        &mut out,
-    );
+    escape(&mid, &mut out);
     out.push_str("\" moduleName=\"");
-    escape(&format!("{}.МодульКоманды", f.name(Lang::Ru)), &mut out);
+    escape(&mname, &mut out);
     out.push_str(&format!(
-        "\"><cmi:securityInfo>{SECURITY_INFO}</cmi:securityInfo></cmi:moduleInfo>\
+        "\"><cmi:securityInfo>{sec_info}</cmi:securityInfo></cmi:moduleInfo>\
 <cmi:name>CommandProcessing</cmi:name><cmi:nameRu>{HANDLER}</cmi:nameRu><cmi:listFilter>false</cmi:listFilter>\
 <cmi:usageMode>"
     ));

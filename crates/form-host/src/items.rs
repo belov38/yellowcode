@@ -32,6 +32,9 @@ pub struct ItemObject {
     parent: RefCell<std::rc::Weak<ItemObject>>,
     root: RefCell<std::rc::Weak<ItemsObject>>,
     autofill_menu: std::cell::Cell<bool>,
+    initial_kind: ItemKind,
+    predefined: bool,
+    deleted: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -43,6 +46,7 @@ pub(crate) struct ListUserIds {
 }
 
 const SUBMENU_IMPORTANCE: MemberId = MemberId(crate::names::OWN_BASE - 1);
+const CTX_AUTOFILL: MemberId = MemberId(crate::names::OWN_BASE - 2);
 const DISPLAY_IMPORTANCE: &str = "ВажностьПриОтображении";
 
 impl ItemObject {
@@ -51,6 +55,12 @@ impl ItemObject {
             && same(name, DISPLAY_IMPORTANCE)
             && self.ext.get().is_some()
             && self.ext.get() == ext_of(&ItemKind::Popup, false)
+    }
+
+    fn ctx_autofill(&self, name: &str) -> bool {
+        self.t == type_idx("ГруппаФормы")
+            && self.initial_kind == ItemKind::ContextMenu
+            && (same(name, "Автозаполнение") || same(name, "Autofill"))
     }
 }
 
@@ -73,9 +83,18 @@ struct ListState {
 #[derive(Debug, Clone)]
 pub(crate) struct Created {
     pub parent: Option<String>,
-    pub in_bar: bool,
-    pub in_pages: bool,
     pub before: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ItemOp {
+    Create(String),
+    Move {
+        item: String,
+        parent: Option<String>,
+        after_before: Option<String>,
+        kind_change: Option<(&'static str, &'static str)>,
+    },
 }
 
 pub struct ItemsObject {
@@ -84,6 +103,8 @@ pub struct ItemsObject {
     reordered: std::cell::Cell<bool>,
     me: std::rc::Weak<ItemsObject>,
     form: RefCell<Option<std::rc::Weak<dyn HostObject>>>,
+    top_children: RefCell<std::rc::Weak<ItemsObject>>,
+    ops: RefCell<Vec<ItemOp>>,
 }
 
 fn type_of(kind: &ItemKind) -> &'static str {
@@ -123,7 +144,9 @@ fn ext_of(kind: &ItemKind, list: bool) -> Option<TypeIdx> {
         }
         ItemKind::UsualGroup => "Extension for a usual group",
         ItemKind::Page => "Extension for a page",
-        ItemKind::CommandBar | ItemKind::AutoCommandBar => "Extension for a command bar",
+        ItemKind::CommandBar | ItemKind::AutoCommandBar | ItemKind::ContextMenu => {
+            "Extension for a command bar"
+        }
         ItemKind::Popup => "Extension for a popup",
         ItemKind::ButtonGroup => "Extension for a button group",
         ItemKind::ColumnGroup => "Extension for a group of columns",
@@ -181,6 +204,8 @@ pub(crate) fn dynamic_list(
             reordered: std::cell::Cell::new(false),
             me: std::rc::Weak::new(),
             form: RefCell::new(None),
+            top_children: RefCell::new(std::rc::Weak::new()),
+            ops: RefCell::new(Vec::new()),
         }),
         created: None,
         list: Some(ListState {
@@ -200,6 +225,9 @@ pub(crate) fn dynamic_list(
         parent: RefCell::new(std::rc::Weak::new()),
         root: RefCell::new(std::rc::Weak::new()),
         autofill_menu: std::cell::Cell::new(false),
+        initial_kind: ItemKind::Table,
+        predefined: false,
+        deleted: std::cell::Cell::new(false),
     })
 }
 
@@ -513,6 +541,7 @@ fn initial(item: &Item, extra: &crate::described::Extras) -> Vec<(String, Value)
         ItemKind::Popup => Some(("FormGroupType", "Popup")),
         ItemKind::ButtonGroup => Some(("FormGroupType", "ButtonGroup")),
         ItemKind::CommandBar => Some(("FormGroupType", "CommandBar")),
+        ItemKind::ContextMenu => Some(("FormGroupType", "ContextMenu")),
         ItemKind::Pages => Some(("FormGroupType", "Pages")),
         ItemKind::Page => Some(("FormGroupType", "Page")),
         ItemKind::ColumnGroup => Some(("FormGroupType", "ColumnGroup")),
@@ -536,6 +565,12 @@ fn initial(item: &Item, extra: &crate::described::Extras) -> Vec<(String, Value)
     if item.kind == ItemKind::Button {
         out.push(("Пометка".to_string(), Value::Bool(false)));
     }
+    if item.kind == ItemKind::ContextMenu {
+        out.push((
+            "Автозаполнение".to_string(),
+            Value::Bool(item.props.autofill.unwrap_or(true)),
+        ));
+    }
     if item.kind == ItemKind::LabelField {
         out.push((
             "Гиперссылка".to_string(),
@@ -545,16 +580,92 @@ fn initial(item: &Item, extra: &crate::described::Extras) -> Vec<(String, Value)
     out
 }
 
+fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let suf_chars = suffix.chars().count();
+    let total_chars = s.chars().count();
+    if total_chars < suf_chars {
+        return None;
+    }
+    let byte_end = s
+        .char_indices()
+        .nth(total_chars - suf_chars)
+        .map_or(s.len(), |(idx, _)| idx);
+    same(&s[byte_end..], suffix).then_some(&s[..byte_end])
+}
+
+fn make_predefined_context_menu(
+    owner_name: &str,
+    existing: &[Rc<ItemObject>],
+    root: std::rc::Weak<ItemsObject>,
+) -> Rc<ItemObject> {
+    let base = format!("{owner_name}КонтекстноеМеню");
+    let mut name = base.clone();
+    let mut suffix = 1u32;
+    while existing.iter().any(|it| same(&it.name, &name)) {
+        name = format!("{base}{suffix}");
+        suffix += 1;
+    }
+    let mut props = vec![
+        ("Имя".to_string(), Value::from(name.as_str())),
+        ("Видимость".to_string(), Value::Bool(true)),
+        ("Доступность".to_string(), Value::Bool(true)),
+        ("ТолькоПросмотр".to_string(), Value::Bool(false)),
+        ("РазрешитьИзменениеСостава".to_string(), Value::Bool(true)),
+        ("Автозаполнение".to_string(), Value::Bool(true)),
+        ("Заголовок".to_string(), Value::from("")),
+        ("Подсказка".to_string(), Value::from("")),
+    ];
+    if let Some(v) = bsl_stdlib::api::system_enum_value("FormGroupType", "ContextMenu") {
+        props.push(("Вид".to_string(), v));
+    }
+    Rc::new(ItemObject {
+        t: type_idx("ГруппаФормы"),
+        ext: std::cell::Cell::new(ext_of(&ItemKind::ContextMenu, false)),
+        own: &[],
+        name,
+        props: RefCell::new(props),
+        children: Rc::new(ItemsObject {
+            t: type_idx("ЭлементыФормы"),
+            items: RefCell::new(Vec::new()),
+            reordered: std::cell::Cell::new(false),
+            me: std::rc::Weak::new(),
+            form: RefCell::new(None),
+            top_children: RefCell::new(std::rc::Weak::new()),
+            ops: RefCell::new(Vec::new()),
+        }),
+        created: None,
+        list: None,
+        choices: Vec::new(),
+        described_choices: RefCell::new(None),
+        log: RefCell::new(Vec::new()),
+        actions: RefCell::new(Vec::new()),
+        colors: (false, false),
+        described_link: false,
+        described: Vec::new(),
+        picture_ref: None,
+        parent: RefCell::new(std::rc::Weak::new()),
+        root: RefCell::new(root),
+        autofill_menu: std::cell::Cell::new(false),
+        initial_kind: ItemKind::ContextMenu,
+        predefined: true,
+        deleted: std::cell::Cell::new(false),
+    })
+}
+
 fn make(
     item: &Item,
+    predefined: bool,
     lists: &dyn Fn(&str) -> bool,
     extras: &std::collections::HashMap<String, crate::described::Extras>,
     all: &mut Vec<Rc<ItemObject>>,
 ) -> Rc<ItemObject> {
     let start = all.len();
     let mut direct = Vec::new();
-    for c in item.children.iter().chain(item.parts.iter()) {
-        direct.push(make(c, lists, extras, all));
+    for c in item.children.iter() {
+        direct.push(make(c, false, lists, extras, all));
+    }
+    for c in item.parts.iter() {
+        direct.push(make(c, true, lists, extras, all));
     }
     let list = item
         .props
@@ -577,40 +688,53 @@ fn make(
     {
         props.push(("КоманднаяПанель".to_string(), bar));
     }
+    let ext_tip = part(ItemKind::ExtendedTooltip);
+    let cm_autofill_unobserved = |k: &ItemKind| {
+        !(matches!(
+            k,
+            ItemKind::InputField
+                | ItemKind::LabelField
+                | ItemKind::CheckBoxField
+                | ItemKind::RadioButtonField
+                | ItemKind::PictureField
+                | ItemKind::SpreadSheetDocumentField
+                | ItemKind::LabelDecoration
+                | ItemKind::PictureDecoration
+                | ItemKind::SearchStringAddition
+                | ItemKind::SearchControlAddition
+                | ItemKind::ViewStatusAddition
+        ) || matches!(k, ItemKind::Stub(t) if t == "HTMLDocumentField"))
+    };
     if matches!(
         type_of(&item.kind),
         "ПолеФормы" | "ТаблицаФормы" | "ДекорацияФормы" | "ДополнениеФормы"
     ) && item.kind != ItemKind::ExtendedTooltip
-        && let Some(menu) = part(ItemKind::ContextMenu)
     {
-        props.push(("КонтекстноеМеню".to_string(), menu));
-        let filled = item
-            .children
-            .iter()
-            .chain(item.parts.iter())
-            .zip(direct.iter())
-            .find(|(c, _)| c.kind == ItemKind::ContextMenu);
-        if let Some((c, o)) = filled
-            && c.props.autofill != Some(false)
-            && !(matches!(
-                item.kind,
-                ItemKind::InputField
-                    | ItemKind::LabelField
-                    | ItemKind::CheckBoxField
-                    | ItemKind::RadioButtonField
-                    | ItemKind::PictureField
-                    | ItemKind::SpreadSheetDocumentField
-                    | ItemKind::LabelDecoration
-                    | ItemKind::PictureDecoration
-                    | ItemKind::SearchStringAddition
-                    | ItemKind::SearchControlAddition
-                    | ItemKind::ViewStatusAddition
-            ) || matches!(&item.kind, ItemKind::Stub(t) if t == "HTMLDocumentField"))
-        {
-            o.autofill_menu.set(true);
+        if let Some(menu) = part(ItemKind::ContextMenu) {
+            props.push(("КонтекстноеМеню".to_string(), menu));
+            let filled = item
+                .children
+                .iter()
+                .chain(item.parts.iter())
+                .zip(direct.iter())
+                .find(|(c, _)| c.kind == ItemKind::ContextMenu);
+            if let Some((c, o)) = filled
+                && c.props.autofill != Some(false)
+                && cm_autofill_unobserved(&item.kind)
+            {
+                o.autofill_menu.set(true);
+            }
+        } else {
+            let cm = make_predefined_context_menu(&item.name, all, std::rc::Weak::new());
+            if cm_autofill_unobserved(&item.kind) {
+                cm.autofill_menu.set(true);
+            }
+            props.push(("КонтекстноеМеню".to_string(), Value::Object(cm.clone())));
+            direct.push(cm.clone());
+            all.push(cm);
         }
     }
-    if let Some(tip) = part(ItemKind::ExtendedTooltip) {
+    if let Some(tip) = ext_tip {
         props.push(("РасширеннаяПодсказка".to_string(), tip));
     }
     let it = Rc::new(ItemObject {
@@ -625,6 +749,8 @@ fn make(
             reordered: std::cell::Cell::new(false),
             me: std::rc::Weak::new(),
             form: RefCell::new(None),
+            top_children: RefCell::new(std::rc::Weak::new()),
+            ops: RefCell::new(Vec::new()),
         }),
         created: None,
         list: None,
@@ -639,6 +765,9 @@ fn make(
         parent: RefCell::new(std::rc::Weak::new()),
         root: RefCell::new(std::rc::Weak::new()),
         autofill_menu: std::cell::Cell::new(false),
+        initial_kind: item.kind.clone(),
+        predefined,
+        deleted: std::cell::Cell::new(false),
     });
     for c in &direct {
         *c.parent.borrow_mut() = Rc::downgrade(&it);
@@ -654,8 +783,11 @@ pub(crate) fn all_items(
     extras: &std::collections::HashMap<String, crate::described::Extras>,
 ) -> Rc<ItemsObject> {
     let mut all = Vec::new();
-    for i in bar.into_iter().chain(top.iter()) {
-        make(i, lists, extras, &mut all);
+    if let Some(b) = bar {
+        make(b, true, lists, extras, &mut all);
+    }
+    for i in top {
+        make(i, false, lists, extras, &mut all);
     }
     Rc::new_cyclic(|me| {
         for it in &all {
@@ -667,13 +799,27 @@ pub(crate) fn all_items(
             reordered: std::cell::Cell::new(false),
             me: me.clone(),
             form: RefCell::new(None),
+            top_children: RefCell::new(std::rc::Weak::new()),
+            ops: RefCell::new(Vec::new()),
         }
     })
 }
 
 impl ItemsObject {
     fn find(&self, name: &str) -> Option<usize> {
-        self.items.borrow().iter().position(|i| same(&i.name, name))
+        let items = self.items.borrow();
+        if let Some(pos) = items.iter().position(|i| same(&i.name, name)) {
+            return Some(pos);
+        }
+        let alt = if let Some(stem) = strip_suffix_ci(name, "ContextMenu") {
+            format!("{stem}КонтекстноеМеню")
+        } else {
+            let stem = strip_suffix_ci(name, "КонтекстноеМеню")?;
+            format!("{stem}ContextMenu")
+        };
+        items.iter().position(|i| {
+            i.predefined && i.initial_kind == ItemKind::ContextMenu && same(&i.name, &alt)
+        })
     }
 
     fn at(&self, i: usize) -> Option<Rc<ItemObject>> {
@@ -729,37 +875,54 @@ impl ItemsObject {
                 .downcast_ref::<crate::form::ServerFormObject>()
                 .is_some()
         });
-        let group = match &parent {
+        let parent_obj: Option<Rc<ItemObject>> = match &parent {
             Value::Undefined => None,
             _ if form_parent => None,
-            Value::Object(o) => Some(
-                o.as_any()
+            Value::Object(o) => {
+                let p = o
+                    .as_any()
                     .downcast_ref::<ItemObject>()
-                    .ok_or_else(bad_parent)?
-                    .name
-                    .clone(),
-            ),
+                    .ok_or_else(bad_parent)?;
+                if p.deleted.get() {
+                    return Err(HostError::text(
+                        "Элемент был удален из формы",
+                        "Item was deleted from the form",
+                    )
+                    .into());
+                }
+                let live = self.by_name(&p.name).ok_or_else(|| {
+                    HostError::text(
+                        "Элемент был удален из формы",
+                        "Item was deleted from the form",
+                    )
+                })?;
+                Some(live)
+            }
             _ => return Err(bad_parent().into()),
         };
-        let in_bar = match &parent {
-            Value::Object(o) => o.as_any().downcast_ref::<ItemObject>().is_some_and(|p| {
-                p.ext.get().is_some()
-                    && [ItemKind::CommandBar, ItemKind::Popup, ItemKind::ButtonGroup]
-                        .iter()
-                        .any(|k| p.ext.get() == ext_of(k, false))
-            }),
+        let group = parent_obj.as_ref().map(|p| p.name.clone());
+        let parent_class = container_class(parent_obj.as_deref());
+        let allowed_child = match parent_class {
+            1 => true,
+            2 => matches!(type_name, "КнопкаФормы" | "ГруппаФормы"),
+            3 => matches!(type_name, "ПолеФормы" | "ГруппаФормы"),
+            4 => type_name == "ГруппаФормы",
             _ => false,
         };
-        let in_pages = match &parent {
-            Value::Object(o) => o.as_any().downcast_ref::<ItemObject>().is_some_and(|p| {
-                p.ext.get().is_some() && p.ext.get() == ext_of(&ItemKind::Pages, false)
-            }),
-            _ => false,
-        };
+        if !allowed_child {
+            return Err(HostError::text(
+                "Недопустимое значение параметра",
+                "Invalid parameter value",
+            )
+            .into());
+        }
         let kind = match kind {
-            ItemKind::UsualGroup if in_pages => ItemKind::Page,
-            ItemKind::UsualGroup if in_bar => ItemKind::Popup,
-            ItemKind::UsualGroup => ItemKind::CommandBar,
+            ItemKind::UsualGroup => match parent_class {
+                4 => ItemKind::Page,
+                3 => ItemKind::ColumnGroup,
+                2 => ItemKind::Popup,
+                _ => ItemKind::CommandBar,
+            },
             k => k,
         };
         let mut props = vec![
@@ -775,6 +938,7 @@ impl ItemsObject {
                 ("Отображение", "ButtonRepresentation", "Auto"),
             ],
             ItemKind::CommandBar => &[("Вид", "FormGroupType", "CommandBar")],
+            ItemKind::ColumnGroup => &[("Вид", "FormGroupType", "ColumnGroup")],
             ItemKind::Page => &[("Вид", "FormGroupType", "Page")],
             ItemKind::LabelDecoration => &[("Вид", "FormDecorationType", "Label")],
             ItemKind::Button => &[
@@ -808,6 +972,14 @@ impl ItemsObject {
             props.push(("Пометка".to_string(), Value::Bool(false)));
             props.push(("ТолькоВоВсехДействиях".to_string(), Value::Undefined));
         }
+        let cm = if matches!(type_name, "ПолеФормы" | "ТаблицаФормы" | "ДекорацияФормы")
+        {
+            let cm = make_predefined_context_menu(&name, &self.items.borrow(), self.me.clone());
+            props.push(("КонтекстноеМеню".to_string(), Value::Object(cm.clone())));
+            Some(cm)
+        } else {
+            None
+        };
         let it = Rc::new(ItemObject {
             t: type_idx(type_name),
             ext: std::cell::Cell::new(ext_of(&kind, false)),
@@ -820,11 +992,11 @@ impl ItemsObject {
                 reordered: std::cell::Cell::new(false),
                 me: std::rc::Weak::new(),
                 form: RefCell::new(None),
+                top_children: RefCell::new(std::rc::Weak::new()),
+                ops: RefCell::new(Vec::new()),
             }),
             created: Some(Created {
                 parent: group.clone(),
-                in_bar,
-                in_pages,
                 before: before.clone(),
             }),
             list: None,
@@ -839,9 +1011,15 @@ impl ItemsObject {
             parent: RefCell::new(std::rc::Weak::new()),
             root: RefCell::new(std::rc::Weak::new()),
             autofill_menu: std::cell::Cell::new(false),
+            initial_kind: kind,
+            predefined: false,
+            deleted: std::cell::Cell::new(false),
         });
         *it.root.borrow_mut() = self.me.clone();
-        if let Some(g) = group.as_deref().and_then(|g| self.by_name(g)) {
+        if let Some(cm) = &cm {
+            *cm.parent.borrow_mut() = Rc::downgrade(&it);
+        }
+        if let Some(g) = parent_obj {
             *it.parent.borrow_mut() = Rc::downgrade(&g);
             let mut children = g.children.items.borrow_mut();
             let at = before
@@ -849,8 +1027,22 @@ impl ItemsObject {
                 .and_then(|b| children.iter().position(|x| x.name == b))
                 .unwrap_or(children.len());
             children.insert(at, it.clone());
+        } else if let Some(top) = self.top_children.borrow().upgrade() {
+            let mut children = top.items.borrow_mut();
+            let at = before
+                .as_deref()
+                .and_then(|b| children.iter().position(|x| x.name == b))
+                .unwrap_or(children.len());
+            children.insert(at, it.clone());
         }
-        self.items.borrow_mut().push(it.clone());
+        {
+            let mut items = self.items.borrow_mut();
+            if let Some(cm) = cm {
+                items.push(cm);
+            }
+            items.push(it.clone());
+        }
+        self.ops.borrow_mut().push(ItemOp::Create(it.name.clone()));
         Ok(Value::Object(it as ObjRef))
     }
 
@@ -866,22 +1058,217 @@ impl ItemsObject {
             )
             .into());
         };
-        let Some(created) = &it.created else {
+        if it.created.is_none() {
             return Err(HostError::not_implemented(
                 "ЭлементыФормы.Удалить",
                 "элемент описания формы",
             )
             .into());
-        };
+        }
         fn take(items: &RefCell<Vec<Rc<ItemObject>>>, name: &str) -> Option<Rc<ItemObject>> {
             let mut items = items.borrow_mut();
-            let at = items.iter().position(|x| x.name == name)?;
+            let at = items.iter().position(|x| same(&x.name, name))?;
             Some(items.remove(at))
         }
-        if let Some(g) = created.parent.as_deref().and_then(|g| self.by_name(g)) {
-            drop(take(&g.children.items, &it.name));
+        fn collect_subtree(node: &ItemObject, out: &mut Vec<String>) {
+            node.deleted.set(true);
+            out.push(node.name.clone());
+            if let Some(Value::Object(cm_obj)) = node.prop("КонтекстноеМеню")
+                && let Some(cm) = cm_obj.as_any().downcast_ref::<ItemObject>()
+            {
+                collect_subtree(cm, out);
+            }
+            for c in node.children.items.borrow().iter() {
+                collect_subtree(c, out);
+            }
         }
-        drop(take(&self.items, &it.name));
+        let mut subtree = Vec::new();
+        collect_subtree(it, &mut subtree);
+        if let Some(p) = it.parent.borrow().upgrade() {
+            drop(take(&p.children.items, &it.name));
+        } else if let Some(top) = self.top_children.borrow().upgrade() {
+            drop(take(&top.items, &it.name));
+        }
+        *it.parent.borrow_mut() = std::rc::Weak::new();
+        self.items
+            .borrow_mut()
+            .retain(|x| !subtree.iter().any(|n| same(&x.name, n)));
+        let mut ops = self.ops.borrow_mut();
+        ops.retain(|op| match op {
+            ItemOp::Create(n) => !subtree.iter().any(|d| same(n, d)),
+            ItemOp::Move { item, .. } => !subtree.iter().any(|d| same(item, d)),
+        });
+        for op in ops.iter_mut() {
+            if let ItemOp::Move {
+                parent,
+                after_before,
+                ..
+            } = op
+            {
+                if parent
+                    .as_deref()
+                    .is_some_and(|p| subtree.iter().any(|d| same(p, d)))
+                {
+                    *parent = None;
+                }
+                if after_before
+                    .as_deref()
+                    .is_some_and(|a| subtree.iter().any(|d| same(a, d)))
+                {
+                    *after_before = None;
+                }
+            }
+        }
+        Ok(Value::Undefined)
+    }
+
+    fn move_item(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+        let v_elem = args::value(ex, args, 0)?;
+        let Some(elem_raw) = v_elem
+            .as_object()
+            .and_then(|o| o.as_any().downcast_ref::<ItemObject>())
+        else {
+            return Err(HostError::text(
+                "Неверный тип параметра (1)",
+                "Invalid parameter type (1)",
+            )
+            .into());
+        };
+        let Some(elem) = self.by_name(&elem_raw.name) else {
+            return Err(HostError::text(
+                "Недопустимое значение параметра (параметр номер '1')",
+                "Invalid parameter value (parameter number '1')",
+            )
+            .into());
+        };
+
+        let v_parent = args::value(ex, args, 1)?;
+        let target: Option<Rc<ItemObject>> = if v_parent.as_object().is_some_and(|o| {
+            o.as_any()
+                .downcast_ref::<crate::form::ServerFormObject>()
+                .is_some()
+        }) {
+            None
+        } else if let Some(p_raw) = v_parent
+            .as_object()
+            .and_then(|o| o.as_any().downcast_ref::<ItemObject>())
+        {
+            let Some(p) = self.by_name(&p_raw.name) else {
+                return Err(HostError::text(
+                    "Недопустимое значение параметра (параметр номер '2')",
+                    "Invalid parameter value (parameter number '2')",
+                )
+                .into());
+            };
+            if !p.is_container() {
+                return Err(HostError::text(
+                    "Недопустимое значение параметра (параметр номер '2')",
+                    "Invalid parameter value (parameter number '2')",
+                )
+                .into());
+            }
+            Some(p)
+        } else {
+            return Err(HostError::text(
+                "Неверный тип параметра (2)",
+                "Invalid parameter type (2)",
+            )
+            .into());
+        };
+
+        let v_before = args::value(ex, args, 2)?;
+        let before: Option<Rc<ItemObject>> = match &v_before {
+            Value::Undefined => None,
+            Value::Object(o) => {
+                let Some(b_raw) = o.as_any().downcast_ref::<ItemObject>() else {
+                    return Err(HostError::text(
+                        "Неверный тип параметра (4)",
+                        "Invalid parameter type (4)",
+                    )
+                    .into());
+                };
+                self.by_name(&b_raw.name)
+            }
+            _ => {
+                return Err(HostError::text(
+                    "Неверный тип параметра (4)",
+                    "Invalid parameter type (4)",
+                )
+                .into());
+            }
+        };
+
+        if !can_move(target.as_deref(), &elem) {
+            return Ok(Value::Undefined);
+        }
+
+        let old_parent = elem.parent.borrow().upgrade();
+        let same_parent = match (&old_parent, &target) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+
+        if matches!(
+            elem.prop("АктивизироватьПоУмолчанию"),
+            Some(Value::Bool(true))
+        ) && enclosing_scope(old_parent.as_deref()) != enclosing_scope(target.as_deref())
+        {
+            elem.note("АктивизироватьПоУмолчанию", &Value::Bool(false));
+            elem.put("АктивизироватьПоУмолчанию", Value::Bool(false));
+        }
+
+        if let Some(old_p) = &old_parent {
+            let mut items = old_p.children.items.borrow_mut();
+            if let Some(pos) = items.iter().position(|x| Rc::ptr_eq(x, &elem)) {
+                items.remove(pos);
+            }
+        } else if let Some(top) = self.top_children.borrow().upgrade() {
+            let mut items = top.items.borrow_mut();
+            if let Some(pos) = items.iter().position(|x| Rc::ptr_eq(x, &elem)) {
+                items.remove(pos);
+            }
+        }
+        *elem.parent.borrow_mut() = std::rc::Weak::new();
+
+        let old_class = container_class(old_parent.as_deref());
+        let target_class = container_class(target.as_deref());
+        let kind_change = if !same_parent {
+            adapt_moved_kind(&elem, old_class, target_class)
+        } else {
+            None
+        };
+
+        let insert_into = |items: &RefCell<Vec<Rc<ItemObject>>>| -> Option<String> {
+            let mut list = items.borrow_mut();
+            match &before {
+                None => {
+                    list.push(elem.clone());
+                    None
+                }
+                Some(b) => {
+                    let idx = list.iter().position(|x| Rc::ptr_eq(x, b)).unwrap_or(0);
+                    list.insert(idx, elem.clone());
+                    list.get(idx + 1).map(|next| next.name.clone())
+                }
+            }
+        };
+        let after_before = if let Some(t) = &target {
+            *elem.parent.borrow_mut() = Rc::downgrade(t);
+            insert_into(&t.children.items)
+        } else if let Some(top) = self.top_children.borrow().upgrade() {
+            insert_into(&top.items)
+        } else {
+            None
+        };
+
+        self.ops.borrow_mut().push(ItemOp::Move {
+            item: elem.name.clone(),
+            parent: target.as_ref().map(|t| t.name.clone()),
+            after_before,
+            kind_change,
+        });
+        self.reordered.set(true);
         Ok(Value::Undefined)
     }
 }
@@ -955,8 +1342,7 @@ impl HostObject for ItemsObject {
                 self.add_before(ex, &mut args[..n], before)
             }
             "Переместить" if self.t == type_idx("ВсеЭлементыФормы") => {
-                self.reordered.set(true);
-                Ok(Value::Undefined)
+                self.move_item(ex, args)
             }
             "Получить" => {
                 let i = match args::value(ex, args, 0)? {
@@ -1014,14 +1400,33 @@ impl ItemsObject {
         self.reordered.get()
     }
 
+    pub(crate) fn clear_reordered(&self) {
+        self.reordered.set(false);
+    }
+
+    pub(crate) fn item_ops(&self) -> Vec<ItemOp> {
+        self.ops.borrow().clone()
+    }
+
+    pub(crate) fn has_moves(&self) -> bool {
+        self.ops
+            .borrow()
+            .iter()
+            .any(|op| matches!(op, ItemOp::Move { .. }))
+    }
+
     pub(crate) fn top(&self, names: &[&str]) -> Rc<ItemsObject> {
-        Rc::new(ItemsObject {
+        let top = Rc::new(ItemsObject {
             t: type_idx("ЭлементыФормы"),
             items: RefCell::new(names.iter().filter_map(|n| self.by_name(n)).collect()),
             reordered: std::cell::Cell::new(false),
             me: std::rc::Weak::new(),
             form: RefCell::new(None),
-        })
+            top_children: RefCell::new(std::rc::Weak::new()),
+            ops: RefCell::new(Vec::new()),
+        });
+        *self.top_children.borrow_mut() = Rc::downgrade(&top);
+        top
     }
 
     pub(crate) fn by_name(&self, name: &str) -> Option<Rc<ItemObject>> {
@@ -1166,6 +1571,65 @@ impl ItemObject {
         self.t == type_idx(name)
     }
 
+    pub(crate) fn parent_name(&self) -> Option<String> {
+        self.parent.borrow().upgrade().map(|p| p.name.clone())
+    }
+
+    pub(crate) fn is_container(&self) -> bool {
+        self.is_type("ГруппаФормы")
+            || self.is_type("ТаблицаФормы")
+            || (self.is_type("ДополнениеФормы")
+                && self.initial_kind == ItemKind::SearchControlAddition)
+    }
+
+    pub(crate) fn current_kind(&self) -> ItemKind {
+        if self.is_type("ГруппаФормы")
+            && let Some(v) = self.prop("Вид")
+            && let Some(("FormGroupType", k)) = bsl_stdlib::api::system_enum_names(&v)
+        {
+            return match k {
+                "UsualGroup" => ItemKind::UsualGroup,
+                "Popup" => ItemKind::Popup,
+                "ButtonGroup" => ItemKind::ButtonGroup,
+                "CommandBar" => ItemKind::CommandBar,
+                "Pages" => ItemKind::Pages,
+                "Page" => ItemKind::Page,
+                "ColumnGroup" => ItemKind::ColumnGroup,
+                _ => self.initial_kind.clone(),
+            };
+        }
+        if self.is_type("ПолеФормы")
+            && let Some(v) = self.prop("Вид")
+            && let Some(("FormFieldType", k)) = bsl_stdlib::api::system_enum_names(&v)
+        {
+            return match k {
+                "InputField" => ItemKind::InputField,
+                "LabelField" => ItemKind::LabelField,
+                "CheckBoxField" => ItemKind::CheckBoxField,
+                "PictureField" => ItemKind::PictureField,
+                "RadioButtonField" => ItemKind::RadioButtonField,
+                "SpreadSheetDocumentField" => ItemKind::SpreadSheetDocumentField,
+                _ => self.initial_kind.clone(),
+            };
+        }
+        if self.is_type("ДекорацияФормы")
+            && let Some(v) = self.prop("Вид")
+            && let Some(("FormDecorationType", k)) = bsl_stdlib::api::system_enum_names(&v)
+        {
+            return match k {
+                "Label" => ItemKind::LabelDecoration,
+                "Picture" => ItemKind::PictureDecoration,
+                _ => self.initial_kind.clone(),
+            };
+        }
+        self.initial_kind.clone()
+    }
+
+    fn live_parent_class(&self) -> u8 {
+        let parent = self.parent.borrow().upgrade();
+        container_class(parent.as_deref())
+    }
+
     pub(crate) fn choice_list_as_described(&self) -> bool {
         let Some(described) = self.described_choices.borrow().clone() else {
             return false;
@@ -1211,10 +1675,13 @@ impl HostObject for ItemObject {
         if found.is_none() && self.submenu_importance(name) {
             return Some(SUBMENU_IMPORTANCE);
         }
+        if found.is_none() && self.ctx_autofill(name) {
+            return Some(CTX_AUTOFILL);
+        }
         found
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
-        if m == SUBMENU_IMPORTANCE {
+        if m == SUBMENU_IMPORTANCE || m == CTX_AUTOFILL {
             return Some(MemberKind::Property {
                 readable: true,
                 writable: true,
@@ -1232,10 +1699,20 @@ impl HostObject for ItemObject {
         crate::names::ext_member(ext, name?).and_then(|(_, kind)| kind)
     }
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if self.deleted.get() {
+            return Err(HostError::text(
+                "Элемент был удален из формы",
+                "Item was deleted from the form",
+            )
+            .into());
+        }
         if m == SUBMENU_IMPORTANCE {
             return self.prop(DISPLAY_IMPORTANCE).ok_or_else(|| {
                 HostError::not_implemented("ГруппаФормы", DISPLAY_IMPORTANCE).into()
             });
+        }
+        if m == CTX_AUTOFILL {
+            return Ok(self.prop("Автозаполнение").unwrap_or(Value::Bool(true)));
         }
         if let Some(&own) = crate::names::own_index(m).and_then(|i| self.own.get(i)) {
             if self.prop(own).is_none() {
@@ -1251,6 +1728,26 @@ impl HostObject for ItemObject {
         }
         let (t, k, name) = self.member(m);
         let name = name.unwrap_or("");
+        if name == "КонтекстноеМеню" && self.initial_kind == ItemKind::ExtendedTooltip
+        {
+            return Err(HostError::text(
+                "Декорация является расширенной подсказкой",
+                "Decoration is an extended tooltip",
+            )
+            .into());
+        }
+        if name == "РасширеннаяПодсказка"
+            && matches!(
+                self.initial_kind,
+                ItemKind::ContextMenu | ItemKind::AutoCommandBar
+            )
+        {
+            return Err(HostError::text(
+                "Свойство не поддерживается для данного вида элемента",
+                "Property is not supported for this item kind",
+            )
+            .into());
+        }
         if name == "ПодчиненныеЭлементы" {
             if self.autofill_menu.get() {
                 return Err(HostError::not_implemented(
@@ -1363,9 +1860,24 @@ impl HostObject for ItemObject {
         self.prop(name).ok_or_else(|| refuse(t, k).into())
     }
     fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        if self.deleted.get() {
+            return Err(HostError::text(
+                "Элемент был удален из формы",
+                "Item was deleted from the form",
+            )
+            .into());
+        }
         if m == SUBMENU_IMPORTANCE {
             self.note(DISPLAY_IMPORTANCE, &v);
             self.put(DISPLAY_IMPORTANCE, v);
+            return Ok(());
+        }
+        if m == CTX_AUTOFILL {
+            if matches!(v, Value::Bool(false)) {
+                self.autofill_menu.set(false);
+            }
+            self.note("Автозаполнение", &v);
+            self.put("Автозаполнение", v);
             return Ok(());
         }
         let (t, k, name) = self.member(m);
@@ -1374,22 +1886,23 @@ impl HostObject for ItemObject {
         };
         if self.t == type_idx("ГруппаФормы")
             && name == "Вид"
-            && let Some(created) = &self.created
+            && self.created.is_some()
             && let Some(("FormGroupType", kind)) = bsl_stdlib::api::system_enum_names(&v)
         {
-            let allowed: &[&str] = if created.in_bar {
-                &["Popup", "ButtonGroup"]
-            } else if created.in_pages {
-                if kind != "Page" {
-                    return Err(HostError::not_implemented(
-                        "ГруппаФормы",
-                        "Вид группы в группе страниц",
-                    )
-                    .into());
+            let allowed: &[&str] = match self.live_parent_class() {
+                2 => &["Popup", "ButtonGroup"],
+                3 => &["ColumnGroup"],
+                4 => {
+                    if kind != "Page" {
+                        return Err(HostError::not_implemented(
+                            "ГруппаФормы",
+                            "Вид группы в группе страниц",
+                        )
+                        .into());
+                    }
+                    &["Page"]
                 }
-                &["Page"]
-            } else {
-                &["UsualGroup", "CommandBar", "Pages"]
+                _ => &["UsualGroup", "CommandBar", "Pages"],
             };
             if !allowed.contains(&kind) {
                 return Err(HostError::key("core85:IDS_PROPERTY_VALUE_MISMATCH").into());
@@ -1539,4 +2052,335 @@ impl HostObject for ItemObject {
             _ => Err(refuse(t, k).into()),
         }
     }
+}
+
+fn container_class(node: Option<&ItemObject>) -> u8 {
+    let mut cur: Option<Rc<ItemObject>> = None;
+    let mut direct = true;
+    loop {
+        let item = match (&cur, node) {
+            (Some(c), _) => c.as_ref(),
+            (None, Some(n)) => n,
+            (None, None) => return 1,
+        };
+        if item.is_type("ТаблицаФормы") {
+            return 3;
+        }
+        if item.is_type("ДополнениеФормы") {
+            return if item.initial_kind == ItemKind::SearchControlAddition {
+                2
+            } else {
+                0
+            };
+        }
+        if item.is_type("ГруппаФормы") {
+            match item.current_kind() {
+                ItemKind::CommandBar
+                | ItemKind::Popup
+                | ItemKind::ButtonGroup
+                | ItemKind::ContextMenu
+                | ItemKind::AutoCommandBar => return 2,
+                ItemKind::ColumnGroup => return 3,
+                ItemKind::Pages => return if direct { 4 } else { 1 },
+                ItemKind::Page | ItemKind::UsualGroup => {
+                    direct = false;
+                    let next = item.parent.borrow().upgrade();
+                    cur = next;
+                    if cur.is_none() {
+                        return 1;
+                    }
+                    continue;
+                }
+                _ => return 0,
+            }
+        }
+        return 0;
+    }
+}
+
+fn enclosing_scope(node: Option<&ItemObject>) -> Option<String> {
+    let mut cur: Option<Rc<ItemObject>> = None;
+    loop {
+        let item = match (&cur, node) {
+            (Some(c), _) => c.as_ref(),
+            (None, Some(n)) => n,
+            (None, None) => return None,
+        };
+        if item.is_type("ТаблицаФормы")
+            || (item.is_type("ГруппаФормы") && item.current_kind() == ItemKind::Page)
+        {
+            return Some(item.name.clone());
+        }
+        let next = item.parent.borrow().upgrade();
+        cur = next;
+        cur.as_ref()?;
+    }
+}
+
+fn enclosing_table_path(node: Option<&ItemObject>) -> Option<String> {
+    let mut cur: Option<Rc<ItemObject>> = None;
+    loop {
+        let item = match (&cur, node) {
+            (Some(c), _) => c.as_ref(),
+            (None, Some(n)) => n,
+            (None, None) => return None,
+        };
+        if item.is_type("ТаблицаФормы") {
+            return match item.prop("ПутьКДанным") {
+                Some(Value::String(s)) => Some(s.to_string_lossy()),
+                _ => Some(String::new()),
+            };
+        }
+        let next = item.parent.borrow().upgrade();
+        cur = next;
+        cur.as_ref()?;
+    }
+}
+
+fn can_move(parent: Option<&ItemObject>, elem: &ItemObject) -> bool {
+    if let Some(p) = parent
+        && std::ptr::eq(p, elem)
+    {
+        return false;
+    }
+    if elem.predefined {
+        return false;
+    }
+    let old_parent = elem.parent.borrow().upgrade();
+    let same_parent = match (&old_parent, parent) {
+        (Some(a), Some(b)) => std::ptr::eq(a.as_ref(), b),
+        (None, None) => true,
+        _ => false,
+    };
+    if same_parent {
+        return true;
+    }
+    if let Some(p) = parent {
+        if !p.is_container() {
+            return false;
+        }
+        let mut up = p.parent.borrow().upgrade();
+        while let Some(a) = up {
+            if std::ptr::eq(a.as_ref(), elem) {
+                return false;
+            }
+            up = a.parent.borrow().upgrade();
+        }
+    }
+    match container_class(parent) {
+        0 => false,
+        1 => true,
+        2 => {
+            if !elem.is_type("ГруппаФормы") {
+                if elem.is_type("КнопкаФормы") {
+                    return true;
+                }
+                if elem.is_type("ДополнениеФормы") {
+                    return elem.current_kind() != ItemKind::ViewStatusAddition
+                        && parent.is_some_and(|p| {
+                            p.is_type("ГруппаФормы")
+                                && matches!(
+                                    p.current_kind(),
+                                    ItemKind::CommandBar | ItemKind::AutoCommandBar
+                                )
+                        });
+                }
+                return false;
+            }
+            match elem.current_kind() {
+                ItemKind::Popup | ItemKind::ButtonGroup => true,
+                ItemKind::CommandBar => !elem
+                    .children
+                    .items
+                    .borrow()
+                    .iter()
+                    .any(|c| c.initial_kind == ItemKind::SearchStringAddition),
+                _ => elem.actions.borrow().is_empty() && elem.children.items.borrow().is_empty(),
+            }
+        }
+        3 => {
+            if !elem.is_type("ГруппаФормы") {
+                if !elem.is_type("ПолеФормы") {
+                    return false;
+                }
+                let dp = match elem.prop("ПутьКДанным") {
+                    Some(Value::String(s)) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                if dp.is_empty() {
+                    return true;
+                }
+                let target_tp = enclosing_table_path(parent).unwrap_or_default();
+                let old_class = container_class(old_parent.as_deref());
+                if old_class == 3 {
+                    return enclosing_table_path(old_parent.as_deref())
+                        .is_some_and(|ot| same(&ot, &target_tp));
+                }
+                return target_tp.is_empty()
+                    || dp
+                        .split_once('.')
+                        .is_some_and(|(head, _)| same(head, &target_tp))
+                    || dp
+                        .to_lowercase()
+                        .starts_with(&format!("{}.", target_tp.to_lowercase()));
+            }
+            if let Some(p) = parent
+                && p.current_kind() == ItemKind::ColumnGroup
+                && p.prop("Группировка").is_some_and(|v| {
+                    matches!(bsl_stdlib::api::system_enum_names(&v), Some((_, "InCell")))
+                })
+            {
+                return false;
+            }
+            if elem.current_kind() != ItemKind::ColumnGroup && !elem.actions.borrow().is_empty() {
+                return false;
+            }
+            elem.children.items.borrow().is_empty()
+                || (elem.current_kind() == ItemKind::ColumnGroup
+                    && enclosing_table_path(old_parent.as_deref()) == enclosing_table_path(parent))
+        }
+        4 => {
+            if !elem.is_type("ГруппаФормы") {
+                return false;
+            }
+            if matches!(elem.current_kind(), ItemKind::Page | ItemKind::UsualGroup) {
+                return true;
+            }
+            elem.actions.borrow().is_empty() && elem.children.items.borrow().is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn adapt_moved_kind(
+    elem: &ItemObject,
+    old_class: u8,
+    target_class: u8,
+) -> Option<(&'static str, &'static str)> {
+    let set_group = |it: &ItemObject, kind_en: &'static str, kind: ItemKind| {
+        if let Some(v) = bsl_stdlib::api::system_enum_value("FormGroupType", kind_en) {
+            it.ext.set(ext_of(&kind, false));
+            it.note("Вид", &v);
+            it.put("Вид", v);
+        }
+    };
+    let set_button = |it: &ItemObject, kind_en: &'static str| {
+        if let Some(v) = bsl_stdlib::api::system_enum_value("FormButtonType", kind_en) {
+            it.note("Вид", &v);
+            it.put("Вид", v);
+        }
+    };
+    let set_field = |it: &ItemObject, kind_en: &'static str, kind: ItemKind| {
+        if let Some(v) = bsl_stdlib::api::system_enum_value("FormFieldType", kind_en) {
+            it.ext.set(ext_of(&kind, false));
+            it.note("Вид", &v);
+            it.put("Вид", v);
+        }
+    };
+    fn convert_col_groups(it: &ItemObject) {
+        if it.is_type("ГруппаФормы") && it.current_kind() == ItemKind::ColumnGroup {
+            if let Some(v) = bsl_stdlib::api::system_enum_value("FormGroupType", "UsualGroup") {
+                it.ext.set(ext_of(&ItemKind::UsualGroup, false));
+                it.note("Вид", &v);
+                it.put("Вид", v);
+            }
+            for c in it.children.items.borrow().iter() {
+                convert_col_groups(c);
+            }
+        }
+    }
+
+    match target_class {
+        1 => {
+            if elem.is_type("ГруппаФормы") {
+                match elem.current_kind() {
+                    ItemKind::Popup | ItemKind::ButtonGroup => {
+                        set_group(elem, "CommandBar", ItemKind::CommandBar);
+                        return Some(("lf:group", "CommandBar"));
+                    }
+                    ItemKind::Page => {
+                        set_group(elem, "UsualGroup", ItemKind::UsualGroup);
+                        return Some(("lf:group", "UsualGroup"));
+                    }
+                    ItemKind::ColumnGroup => {
+                        convert_col_groups(elem);
+                        return Some(("lf:group", "UsualGroup"));
+                    }
+                    _ => {}
+                }
+            } else if elem.is_type("КнопкаФормы") {
+                let cur = elem
+                    .prop("Вид")
+                    .and_then(|v| bsl_stdlib::api::system_enum_names(&v).map(|(_, n)| n))
+                    .unwrap_or(if old_class == 2 {
+                        "CommandBarButton"
+                    } else {
+                        "UsualButton"
+                    });
+                match cur {
+                    "CommandBarButton" => {
+                        set_button(elem, "UsualButton");
+                        return Some(("lf:button", "UsualButton"));
+                    }
+                    "CommandBarHyperlink" => {
+                        set_button(elem, "Hyperlink");
+                        return Some(("lf:button", "Hyperlink"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        2 => {
+            if elem.is_type("ГруппаФормы") {
+                if !matches!(elem.current_kind(), ItemKind::Popup | ItemKind::ButtonGroup) {
+                    set_group(elem, "Popup", ItemKind::Popup);
+                    return Some(("lf:group", "Popup"));
+                }
+            } else if elem.is_type("КнопкаФормы") {
+                let cur = elem
+                    .prop("Вид")
+                    .and_then(|v| bsl_stdlib::api::system_enum_names(&v).map(|(_, n)| n))
+                    .unwrap_or(if old_class == 2 {
+                        "CommandBarButton"
+                    } else {
+                        "UsualButton"
+                    });
+                match cur {
+                    "UsualButton" => {
+                        set_button(elem, "CommandBarButton");
+                        return Some(("lf:button", "CommandBarButton"));
+                    }
+                    "Hyperlink" => {
+                        set_button(elem, "CommandBarHyperlink");
+                        return Some(("lf:button", "CommandBarHyperlink"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        3 => {
+            if elem.is_type("ГруппаФормы") && elem.current_kind() != ItemKind::ColumnGroup
+            {
+                set_group(elem, "ColumnGroup", ItemKind::ColumnGroup);
+                return Some(("lf:group", "ColumnGroup"));
+            } else if elem.is_type("ПолеФормы")
+                && !matches!(
+                    elem.current_kind(),
+                    ItemKind::LabelField
+                        | ItemKind::InputField
+                        | ItemKind::CheckBoxField
+                        | ItemKind::PictureField
+                )
+            {
+                set_field(elem, "InputField", ItemKind::InputField);
+                return Some(("lf:field", "InputField"));
+            }
+        }
+        4 if elem.is_type("ГруппаФормы") && elem.current_kind() != ItemKind::Page => {
+            set_group(elem, "Page", ItemKind::Page);
+            return Some(("lf:group", "Page"));
+        }
+        _ => {}
+    }
+    None
 }

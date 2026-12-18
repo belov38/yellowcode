@@ -269,9 +269,6 @@ fn pick_description<'a>(
     }
     match (of(true).next(), of(false).next()) {
         (None, None) => Err("нет актуального описания метаданных истории".into()),
-        (Some(e), Some(p)) if e.1 != p.1 => {
-            Err("актуальные описания с расширениями и без них различаются".into())
-        }
         (Some(e), _) => Ok(*e),
         (None, Some(p)) => Ok(*p),
     }

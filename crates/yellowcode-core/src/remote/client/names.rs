@@ -88,6 +88,7 @@ enum NamesKind {
 
 pub(crate) struct ClientNames {
     form_module: String,
+    ext_form_modules: HashSet<String>,
     kind: NamesKind,
     attrs: HashSet<String>,
     form_props: HashSet<String>,
@@ -98,7 +99,10 @@ pub(crate) struct ClientNames {
     extension: HashSet<String>,
 }
 
-const SPREADSHEET_FORM_MODULE: &str = "mngbase/spreadsheetdocument.lf";
+const SPREADSHEET_FORM_MODULES: [&str; 2] = [
+    "mngbase/spreadsheetdocument.lf",
+    "mngbase/spreadsheetdocument85.lf",
+];
 
 pub(crate) fn form_members(
     extensions: &[&str],
@@ -268,6 +272,11 @@ impl ClientNames {
         }
         ClientNames {
             form_module: run.module_name().unwrap_or(FORM_MODULE).to_string(),
+            ext_form_modules: run
+                .ext_modules()
+                .iter()
+                .map(|m| fold_name(&m.module_name).to_string())
+                .collect(),
             kind: NamesKind::Form,
             attrs,
             form_props,
@@ -286,6 +295,7 @@ impl ClientNames {
     ) -> ClientNames {
         ClientNames {
             form_module: APPLICATION_MODULE.to_string(),
+            ext_form_modules: HashSet::new(),
             kind: NamesKind::Application,
             attrs: HashSet::new(),
             form_props: HashSet::new(),
@@ -303,6 +313,7 @@ impl ClientNames {
     ) -> ClientNames {
         ClientNames {
             form_module: module.to_string(),
+            ext_form_modules: HashSet::new(),
             kind: NamesKind::Command,
             attrs: HashSet::new(),
             form_props: HashSet::new(),
@@ -336,7 +347,11 @@ impl ClientNames {
     }
 
     fn is_form(&self, module: &str) -> bool {
-        self.kind == NamesKind::Form && fold_name(module) == fold_name(&self.form_module)
+        if self.kind != NamesKind::Form {
+            return false;
+        }
+        let folded = fold_name(module);
+        folded == fold_name(&self.form_module) || self.ext_form_modules.contains(&*folded)
     }
 
     fn is_command(&self, module: &str) -> bool {
@@ -394,7 +409,7 @@ impl AppNames for ClientNames {
     fn context_method(&self, module: &str, name: &str) -> bool {
         self.is_form(module)
             && (self.form_methods.contains(&*fold_name(name))
-                || (module == SPREADSHEET_FORM_MODULE
+                || (SPREADSHEET_FORM_MODULES.contains(&module)
                     && fold_name(name) == fold_name("SaveDocument")))
     }
 }

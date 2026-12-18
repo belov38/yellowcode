@@ -726,7 +726,33 @@ impl Builder<'_> {
             if el.is_none() && claimed.contains(path) {
                 continue;
             }
-            let value = generic(entry, el)?;
+            let value = if prop == "AutoShowState" {
+                match el.map(xml::text) {
+                    Some("Auto") => Some(list(vec![
+                        Node::str("#"),
+                        Node::atom(crate::forms::codecs_a::AUTO_SHOW_STATE_TYPE),
+                        Node::int(0),
+                    ])),
+                    Some("DontShow") => Some(list(vec![
+                        Node::str("#"),
+                        Node::atom(crate::forms::codecs_a::AUTO_SHOW_STATE_TYPE),
+                        Node::int(1),
+                    ])),
+                    Some("Show") => Some(list(vec![
+                        Node::str("#"),
+                        Node::atom(crate::forms::codecs_a::AUTO_SHOW_STATE_TYPE),
+                        Node::int(2),
+                    ])),
+                    Some("ShowOnComposition") => Some(list(vec![
+                        Node::str("#"),
+                        Node::atom(crate::forms::codecs_a::AUTO_SHOW_STATE_TYPE),
+                        Node::int(3),
+                    ])),
+                    _ => generic(entry, el)?,
+                }
+            } else {
+                generic(entry, el)?
+            };
             if el.is_some() && value.is_none() {
                 return Err(invalid("Form", format!("unsupported property {prop}")));
             }
@@ -883,10 +909,13 @@ impl Builder<'_> {
         })
     }
     pub fn command_ref(&self, text: &str) -> Result<Node> {
-        if let Some(raw) = text.strip_prefix("0:") {
+        if let Some((head, raw)) = text.split_once(':') {
+            let k = head
+                .parse::<i64>()
+                .map_err(|_| invalid("CommandName", "invalid literal command id"))?;
             let id = brace::Guid::parse(raw)
                 .ok_or_else(|| invalid("CommandName", "invalid literal identity"))?;
-            return Ok(list(vec![Node::int(0), Node::guid(id)]));
+            return Ok(list(vec![Node::int(k), Node::guid(id)]));
         }
 
         if text.is_empty() || text == "0" {

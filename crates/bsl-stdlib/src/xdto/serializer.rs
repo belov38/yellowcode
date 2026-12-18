@@ -519,7 +519,11 @@ impl Serializer {
     fn expected(&self, ex: &mut Execution, a: Option<&Arg>) -> CallResult<Option<QName>> {
         match arg_value(ex, a)? {
             Value::Undefined => Ok(None),
-            Value::Type(t) => Ok(Some(type_qname(ex, t))),
+            Value::Type(t) => Ok(Some(super::value_map::expected_type_qname(
+                ex,
+                self.model(),
+                t,
+            ))),
             _ => Err(type_mismatch(2).into()),
         }
     }
@@ -605,6 +609,9 @@ impl Serializer {
                 ));
             }
             _ => {}
+        }
+        if let Some(name) = super::value_map::enum_xml_string(self.model(), &v) {
+            return Ok(Value::from(name));
         }
         match crate::convert::xml_string(ex, args) {
             Err(bsl_vm::CallError::Host(e))
@@ -868,8 +875,16 @@ impl HostObject for Serializer {
             Some("GetXMLType") => self.get_type(ex, args),
             Some("XMLString") => self.xml_string(ex, args),
             Some("XMLValue") => {
-                if matches!(arg_value(ex, args.first())?, Value::Type(TypeId::UNDEFINED)) {
+                let first = arg_value(ex, args.first())?;
+                if matches!(first, Value::Type(TypeId::UNDEFINED)) {
                     return Err(missing_mapping(ex, TypeId::UNDEFINED).into());
+                }
+                if let Value::Type(ty) = first
+                    && let Value::String(s) = arg_value(ex, args.get(1))?
+                    && let Some(res) =
+                        super::value_map::enum_xml_value(ex, self.model(), ty, &s.to_string_lossy())
+                {
+                    return res.map_err(Into::into);
                 }
                 crate::convert::xml_value(ex, args)
             }

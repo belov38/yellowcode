@@ -1116,6 +1116,676 @@ pub(crate) fn initial_info() -> String {
     answer("<haveParameterFields>false</haveParameterFields>")
 }
 
+pub(crate) fn initial_info_for_list(
+    cfg: &Configuration,
+    app: &appobj::Application,
+    exs: &mut dyn super::host::ExecSource,
+    query_text: Option<&str>,
+    body: &[u8],
+) -> Result<String, QueryError> {
+    let d = parse(body)?;
+    if d.root_element()
+        .children()
+        .any(|c| c.is_element() && c.tag_name().name() == "userFieldInfo")
+    {
+        return Err(unobserved("dcs?cmd=getInitialInfo with userFieldInfo"));
+    }
+    let Some(qtext) = query_text.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(initial_info());
+    };
+    let scanned = scan_query_params(qtext);
+    if scanned.is_empty() {
+        return Ok(initial_info());
+    }
+    let ex = exs
+        .execution(app)
+        .map_err(|e| unobserved(format!("dcs?cmd=getInitialInfo: {e}")))?;
+    initial_info_from_query(cfg, ex, qtext, &scanned)
+}
+
+struct ScannedQueryParam {
+    data_path_int: String,
+    data_path_rus: String,
+    title: String,
+    is_hidden: bool,
+    value_list_allowed: bool,
+    implicit_date: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QTok {
+    Word(String),
+    Param(String),
+    Dot,
+    LParen,
+    RParen,
+    Comma,
+    Other,
+}
+
+fn tokenize_query(text: &str) -> Vec<QTok> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while let Some(&c) = chars.get(i) {
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '-' && chars.get(i + 1) == Some(&'-') {
+            i += 2;
+            while let Some(&ch) = chars.get(i) {
+                i += 1;
+                if ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            while let Some(&ch) = chars.get(i) {
+                i += 1;
+                if ch == '"' {
+                    if chars.get(i) == Some(&'"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out.push(QTok::Other);
+            continue;
+        }
+        if c == '&' {
+            i += 1;
+            let start = i;
+            while let Some(&ch) = chars.get(i) {
+                if ch.is_alphanumeric() || ch == '_' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if i > start {
+                let name: String = chars.get(start..i).unwrap_or_default().iter().collect();
+                out.push(QTok::Param(name));
+            }
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while let Some(&ch) = chars.get(i) {
+                if ch.is_alphanumeric() || ch == '_' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let word: String = chars.get(start..i).unwrap_or_default().iter().collect();
+            out.push(QTok::Word(word));
+            continue;
+        }
+        match c {
+            '.' => out.push(QTok::Dot),
+            '(' => out.push(QTok::LParen),
+            ')' => out.push(QTok::RParen),
+            ',' => out.push(QTok::Comma),
+            _ => out.push(QTok::Other),
+        }
+        i += 1;
+    }
+    out
+}
+
+enum VtKind {
+    SinglePeriod,
+    PeriodRange,
+    Other,
+}
+
+fn vt_kind(name: &str) -> Option<VtKind> {
+    let f = bsl_prim::fold_name(name);
+    match f.as_str() {
+        "остатки" | "balances" | "срезпоследних" | "slicelast" | "срезпервых" | "slicefirst" => {
+            Some(VtKind::SinglePeriod)
+        }
+        "обороты"
+        | "turnovers"
+        | "остаткииобороты"
+        | "balancesandturnovers"
+        | "оборотыдткт"
+        | "turnoversdrcr"
+        | "движенияссубконто"
+        | "recordswithextdimensions" => Some(VtKind::PeriodRange),
+        "границы" | "boundaries" | "задачипоисполнителю" | "tasksbyperformer" => {
+            Some(VtKind::Other)
+        }
+        _ => None,
+    }
+}
+
+fn add_or_merge_param(
+    out: &mut Vec<ScannedQueryParam>,
+    int_name: &str,
+    rus_name: &str,
+    title: &str,
+    is_hidden: bool,
+    value_list_allowed: bool,
+    implicit_date: bool,
+) {
+    let key = bsl_prim::fold_name(int_name);
+    let rus_key = (!rus_name.is_empty()).then(|| bsl_prim::fold_name(rus_name));
+    if let Some(existing) = out.iter_mut().find(|p| {
+        bsl_prim::fold_name(&p.data_path_int) == key
+            || rus_key
+                .as_deref()
+                .is_some_and(|rk| bsl_prim::fold_name(&p.data_path_int) == rk)
+            || (!p.data_path_rus.is_empty() && bsl_prim::fold_name(&p.data_path_rus) == key)
+    }) {
+        existing.is_hidden &= is_hidden;
+        existing.value_list_allowed &= value_list_allowed;
+        return;
+    }
+    out.push(ScannedQueryParam {
+        data_path_int: int_name.to_string(),
+        data_path_rus: rus_name.to_string(),
+        title: title.to_string(),
+        is_hidden,
+        value_list_allowed,
+        implicit_date,
+    });
+}
+
+fn is_in_list_context(toks: &[QTok], idx: usize) -> bool {
+    let is_in_kw = |t: &QTok| matches!(t, QTok::Word(w) if matches!(bsl_prim::fold_name(w).as_str(), "в" | "in"));
+    let is_hier_kw = |t: &QTok| matches!(t, QTok::Word(w) if matches!(bsl_prim::fold_name(w).as_str(), "иерархии" | "hierarchy"));
+    if idx >= 2 && toks.get(idx - 1) == Some(&QTok::LParen) {
+        if toks.get(idx - 2).is_some_and(is_in_kw) {
+            return true;
+        }
+        if idx >= 3
+            && toks.get(idx - 2).is_some_and(is_hier_kw)
+            && toks.get(idx - 3).is_some_and(is_in_kw)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_query_params(text: &str) -> Vec<ScannedQueryParam> {
+    let toks = tokenize_query(text);
+    let mut out = Vec::new();
+    let mut vt_param_positions = Vec::new();
+
+    let mut i = 0usize;
+    while i + 2 < toks.len() {
+        if toks.get(i) == Some(&QTok::Dot)
+            && let Some(QTok::Word(name)) = toks.get(i + 1)
+            && toks.get(i + 2) == Some(&QTok::LParen)
+            && let Some(kind) = vt_kind(name)
+        {
+            let mut depth = 1usize;
+            let mut arg_idx = 0usize;
+            let mut arg_has_tok = false;
+            let mut empty_args = [false; 2];
+            let mut j = i + 3;
+            while j < toks.len() && depth > 0 {
+                match toks.get(j) {
+                    Some(QTok::LParen) => {
+                        depth += 1;
+                        arg_has_tok = true;
+                    }
+                    Some(QTok::RParen) => {
+                        depth -= 1;
+                        if depth == 0
+                            && arg_idx < 2
+                            && !arg_has_tok
+                            && let Some(slot) = empty_args.get_mut(arg_idx)
+                        {
+                            *slot = true;
+                        }
+                    }
+                    Some(QTok::Comma) if depth == 1 => {
+                        if arg_idx < 2
+                            && !arg_has_tok
+                            && let Some(slot) = empty_args.get_mut(arg_idx)
+                        {
+                            *slot = true;
+                        }
+                        arg_idx += 1;
+                        arg_has_tok = false;
+                    }
+                    Some(QTok::Param(pname)) => {
+                        arg_has_tok = true;
+                        vt_param_positions.push(j);
+                        let list_ok = is_in_list_context(&toks, j);
+                        add_or_merge_param(&mut out, pname, "", "", false, list_ok, false);
+                    }
+                    _ => {
+                        arg_has_tok = true;
+                    }
+                }
+                j += 1;
+            }
+            match kind {
+                VtKind::SinglePeriod => {
+                    if empty_args[0] {
+                        add_or_merge_param(
+                            &mut out,
+                            "Period",
+                            "Период",
+                            "Период",
+                            false,
+                            false,
+                            true,
+                        );
+                    }
+                }
+                VtKind::PeriodRange => {
+                    if empty_args[0] {
+                        add_or_merge_param(
+                            &mut out,
+                            "StartDate",
+                            "НачалоПериода",
+                            "Начало периода",
+                            false,
+                            false,
+                            true,
+                        );
+                    }
+                    if empty_args[1] || arg_idx == 0 {
+                        add_or_merge_param(
+                            &mut out,
+                            "EndDate",
+                            "КонецПериода",
+                            "Конец периода",
+                            false,
+                            false,
+                            true,
+                        );
+                    }
+                }
+                VtKind::Other => {}
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+
+    for (idx, tok) in toks.iter().enumerate() {
+        if let QTok::Param(pname) = tok
+            && !vt_param_positions.contains(&idx)
+        {
+            let list_ok = is_in_list_context(&toks, idx);
+            add_or_merge_param(&mut out, pname, "", "", true, list_ok, false);
+        }
+    }
+    out
+}
+
+fn compat_digits(cfg: &Configuration) -> Vec<u32> {
+    let text = cfg
+        .props
+        .iter()
+        .find(|p| p.name == "CompatibilityMode")
+        .and_then(|p| match &p.value {
+            MdValue::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    text.trim_start_matches("Version")
+        .split('_')
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
+fn compat_gt(cfg: &Configuration, target: &[u32]) -> bool {
+    let d = compat_digits(cfg);
+    d.is_empty() || d.as_slice() > target
+}
+
+fn camel_title(name: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if i > 0
+            && c.is_uppercase()
+            && (chars.get(i - 1).is_some_and(|p| p.is_lowercase())
+                || chars.get(i + 1).is_some_and(|n| n.is_lowercase()))
+        {
+            out.push(' ');
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn md_kind_of_ref_prefix(local: &str) -> Option<(MdKind, &str)> {
+    let (prefix, name) = local.split_once('.')?;
+    let kind = match prefix {
+        "CatalogRef" => MdKind::Catalog,
+        "DocumentRef" => MdKind::Document,
+        "EnumRef" => MdKind::Enum,
+        "ChartOfCharacteristicTypesRef" => MdKind::ChartOfCharacteristicTypes,
+        "ChartOfAccountsRef" => MdKind::ChartOfAccounts,
+        "ChartOfCalculationTypesRef" => MdKind::ChartOfCalculationTypes,
+        "ExchangePlanRef" => MdKind::ExchangePlan,
+        "BusinessProcessRef" => MdKind::BusinessProcess,
+        "TaskRef" => MdKind::Task,
+        _ => return None,
+    };
+    Some((kind, name))
+}
+
+struct ParamTypeXml {
+    value_type: String,
+    default_value: String,
+    md_types: Vec<(MdKind, String)>,
+    has_non_md: bool,
+}
+
+fn xml_type_and_default_of_td(
+    cfg: &Configuration,
+    ex: &mut bsl_vm::Execution,
+    vm_ty: &bsl_vm::Value,
+) -> Result<ParamTypeXml, QueryError> {
+    use bsl_stdlib::typedesc::{AllowedLength, AllowedSign, DateParts};
+    let core = " xmlns=\"http://v8.1c.ru/8.1/data/core\"";
+    let Some(td) = bsl_stdlib::typedesc::type_description_of(vm_ty) else {
+        return Ok(ParamTypeXml {
+            value_type: "<valueType/>".to_string(),
+            default_value: "<defaultValue xsi:nil=\"true\"/>".to_string(),
+            md_types: Vec::new(),
+            has_non_md: true,
+        });
+    };
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let mut vt = String::new();
+    let mut md_types: Vec<(MdKind, String)> = Vec::new();
+    let mut has_non_md = false;
+    let mut first_xml_ty: Option<(String, String)> = None;
+    let mut has_string = false;
+    let mut has_decimal = false;
+    let mut has_date = false;
+    for t in td.types() {
+        let x = ex
+            .call_global("XMLТип", &mut [bsl_vm::Arg::Val(bsl_vm::Value::Type(*t))])
+            .map_err(code)?;
+        if matches!(x, bsl_vm::Value::Undefined) {
+            has_non_md = true;
+            continue;
+        }
+        let local = match ex.get_member(&x, "ИмяТипа").map_err(code)? {
+            bsl_vm::Value::String(s) => s.to_string_lossy(),
+            _ => continue,
+        };
+        let uri = match ex.get_member(&x, "URIПространстваИмен").map_err(code)? {
+            bsl_vm::Value::String(s) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        if uri == "http://v8.1c.ru/data" && local == "Null" {
+            continue;
+        }
+        if let Some((kind, obj_name)) = md_kind_of_ref_prefix(&local) {
+            md_types.push((kind, obj_name.to_string()));
+            vt.push_str(&format!("<Type{core} xmlns:d4p1=\"{NS_CFG}\">d4p1:"));
+            escape(&local, &mut vt);
+            vt.push_str("</Type>");
+            if first_xml_ty.is_none() {
+                first_xml_ty = Some((NS_CFG.to_string(), local));
+            }
+            continue;
+        }
+        has_non_md = true;
+        match (uri.as_str(), local.as_str()) {
+            ("http://www.w3.org/2001/XMLSchema", "string") => {
+                has_string = true;
+                vt.push_str(&format!("<Type{core}>xs:string</Type>"));
+                if first_xml_ty.is_none() {
+                    first_xml_ty = Some(("xs".to_string(), "string".to_string()));
+                }
+            }
+            ("http://www.w3.org/2001/XMLSchema", "decimal") => {
+                has_decimal = true;
+                vt.push_str(&format!("<Type{core}>xs:decimal</Type>"));
+                if first_xml_ty.is_none() {
+                    first_xml_ty = Some(("xs".to_string(), "decimal".to_string()));
+                }
+            }
+            ("http://www.w3.org/2001/XMLSchema", "dateTime") => {
+                has_date = true;
+                vt.push_str(&format!("<Type{core}>xs:dateTime</Type>"));
+                if first_xml_ty.is_none() {
+                    first_xml_ty = Some(("xs".to_string(), "dateTime".to_string()));
+                }
+            }
+            ("http://www.w3.org/2001/XMLSchema", "boolean") => {
+                vt.push_str(&format!("<Type{core}>xs:boolean</Type>"));
+                if first_xml_ty.is_none() {
+                    first_xml_ty = Some(("xs".to_string(), "boolean".to_string()));
+                }
+            }
+            (_, "UUID") => {
+                vt.push_str(&format!("<Type{core}>UUID</Type>"));
+                if first_xml_ty.is_none() {
+                    first_xml_ty = Some(("v8".to_string(), "UUID".to_string()));
+                }
+            }
+            _ => {
+                if !local.is_empty() {
+                    vt.push_str(&format!("<Type{core}>"));
+                    escape(&local, &mut vt);
+                    vt.push_str("</Type>");
+                }
+            }
+        }
+    }
+    if has_decimal {
+        let nq = td.number();
+        let sign = match nq.sign {
+            AllowedSign::Nonnegative => "Nonnegative",
+            AllowedSign::Any => "Any",
+        };
+        vt.push_str(&format!(
+            "<NumberQualifiers{core}><Digits>{}</Digits><FractionDigits>{}</FractionDigits><AllowedSign>{sign}</AllowedSign></NumberQualifiers>",
+            nq.digits, nq.fraction
+        ));
+    }
+    if has_string {
+        let sq = td.string();
+        let allowed = match sq.allowed {
+            AllowedLength::Fixed => "Fixed",
+            AllowedLength::Variable => "Variable",
+        };
+        vt.push_str(&format!(
+            "<StringQualifiers{core}><Length>{}</Length><AllowedLength>{allowed}</AllowedLength></StringQualifiers>",
+            sq.length
+        ));
+    }
+    if has_date {
+        let dq = td.date();
+        let fr = match dq.parts {
+            DateParts::Date => "Date",
+            DateParts::Time => "Time",
+            DateParts::DateTime => "DateTime",
+        };
+        vt.push_str(&format!(
+            "<DateQualifiers{core}><DateFractions>{fr}</DateFractions></DateQualifiers>"
+        ));
+    }
+    let value_type_xml = if vt.is_empty() {
+        "<valueType/>".to_string()
+    } else {
+        format!("<valueType>{vt}</valueType>")
+    };
+    let single_type = td.types().len() == 1;
+    let default_value_xml = if single_type {
+        match first_xml_ty.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) {
+            Some(("xs", "string")) => "<defaultValue xsi:type=\"xs:string\"/>".to_string(),
+            Some(("xs", "decimal")) => {
+                "<defaultValue xsi:type=\"xs:decimal\">0</defaultValue>".to_string()
+            }
+            Some(("xs", "boolean")) => {
+                "<defaultValue xsi:type=\"xs:boolean\">false</defaultValue>".to_string()
+            }
+            Some(("xs", "dateTime")) => {
+                "<defaultValue xsi:type=\"xs:dateTime\">0001-01-01T00:00:00</defaultValue>"
+                    .to_string()
+            }
+            Some((ns, local)) if ns == NS_CFG => {
+                if local.starts_with("EnumRef.") {
+                    format!("<defaultValue xmlns:d3p1=\"{NS_CFG}\" xsi:type=\"d3p1:{local}\"/>")
+                } else {
+                    format!(
+                        "<defaultValue xmlns:d3p1=\"{NS_CFG}\" xsi:type=\"d3p1:{local}\">00000000-0000-0000-0000-000000000000</defaultValue>"
+                    )
+                }
+            }
+            _ => "<defaultValue xsi:nil=\"true\"/>".to_string(),
+        }
+    } else {
+        let _ = cfg;
+        "<defaultValue xsi:nil=\"true\"/>".to_string()
+    };
+    Ok(ParamTypeXml {
+        value_type: value_type_xml,
+        default_value: default_value_xml,
+        md_types,
+        has_non_md,
+    })
+}
+
+fn initial_info_from_query(
+    cfg: &Configuration,
+    ex: &mut bsl_vm::Execution,
+    qtext: &str,
+    scanned: &[ScannedQueryParam],
+) -> Result<String, QueryError> {
+    let code_err = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let mut found_types: Vec<(String, bsl_vm::Value)> = Vec::new();
+    if scanned.iter().any(|p| !p.implicit_date) {
+        let q = ex
+            .construct_by_name(
+                "Запрос",
+                &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(qtext))],
+            )
+            .map_err(code_err)?;
+        let found = ex
+            .call_method(&q, "НайтиПараметры", &mut [], true)
+            .map_err(code_err)?;
+        let n = match ex
+            .call_method(&found, "Количество", &mut [], true)
+            .map_err(code_err)?
+        {
+            bsl_vm::Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+            _ => 0,
+        };
+        for i in 0..n {
+            let p = ex
+                .index_get(&found, &bsl_vm::Value::from(i as i64))
+                .map_err(code_err)?;
+            let pname = match ex.get_member(&p, "Имя").map_err(code_err)? {
+                bsl_vm::Value::String(s) => s.to_string_lossy(),
+                _ => continue,
+            };
+            let vm_ty = ex.get_member(&p, "ТипЗначения").map_err(code_err)?;
+            found_types.push((pname, vm_ty));
+        }
+    }
+
+    let check_fop = compat_gt(cfg, &[8, 3, 9]);
+    let allow_list = compat_gt(cfg, &[8, 3, 11]);
+    let mut out = String::new();
+    let mut have_param_fields = false;
+
+    for p in scanned {
+        let pt = if p.implicit_date {
+            ParamTypeXml {
+                value_type: "<valueType><Type xmlns=\"http://v8.1c.ru/8.1/data/core\">xs:dateTime</Type>\
+<DateQualifiers xmlns=\"http://v8.1c.ru/8.1/data/core\"><DateFractions>DateTime</DateFractions></DateQualifiers></valueType>"
+                    .to_string(),
+                default_value: "<defaultValue xsi:type=\"xs:dateTime\">0001-01-01T00:00:00</defaultValue>".to_string(),
+                md_types: Vec::new(),
+                has_non_md: true,
+            }
+        } else {
+            let key = bsl_prim::fold_name(&p.data_path_int);
+            match found_types
+                .iter()
+                .find(|(n, _)| bsl_prim::fold_name(n) == key)
+            {
+                Some((_, vm_ty)) => xml_type_and_default_of_td(cfg, ex, vm_ty)?,
+                None => ParamTypeXml {
+                    value_type: "<valueType/>".to_string(),
+                    default_value: "<defaultValue xsi:nil=\"true\"/>".to_string(),
+                    md_types: Vec::new(),
+                    has_non_md: true,
+                },
+            }
+        };
+
+        let fop_disabled = check_fop
+            && !pt.has_non_md
+            && !pt.md_types.is_empty()
+            && pt.md_types.iter().all(|(kind, name)| {
+                let fos = super::fo::of_object(cfg, *kind, name);
+                !fos.is_empty() && super::fo::all_off(ex, &fos, &bsl_vm::Value::Undefined)
+            });
+
+        let visible = !p.is_hidden && !fop_disabled;
+        let feature_access = !fop_disabled;
+        let available_as_field = !fop_disabled;
+        let value_list_allowed = allow_list && p.value_list_allowed;
+        if available_as_field {
+            have_param_fields = true;
+        }
+
+        let title = if p.title.is_empty() {
+            camel_title(&p.data_path_int)
+        } else {
+            p.title.clone()
+        };
+
+        out.push_str("<parameter><dataPathInt>");
+        escape(&p.data_path_int, &mut out);
+        out.push_str("</dataPathInt>");
+        if p.data_path_rus.is_empty() {
+            out.push_str("<dataPathRus/>");
+        } else {
+            out.push_str("<dataPathRus>");
+            escape(&p.data_path_rus, &mut out);
+            out.push_str("</dataPathRus>");
+        }
+        out.push_str("<title>");
+        escape(&title, &mut out);
+        out.push_str("</title>");
+        out.push_str(&pt.value_type);
+        out.push_str(&pt.default_value);
+        if value_list_allowed {
+            out.push_str("<valueListAllowed>true</valueListAllowed>");
+        }
+        if !visible {
+            out.push_str("<visible>false</visible>");
+        }
+        if !feature_access {
+            out.push_str("<featureAccess>false</featureAccess>");
+        }
+        out.push_str("</parameter>");
+    }
+
+    out.push_str(&format!(
+        "<haveParameterFields>{have_param_fields}</haveParameterFields>"
+    ));
+    Ok(answer(&out))
+}
+
 const DYN_LIST_APPEARANCE_BASE: &[&str] = &[
     "BorderColor",
     "BorderStyle",

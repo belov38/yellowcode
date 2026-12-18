@@ -46,6 +46,7 @@ struct Window {
     under: Vec<usize>,
     opener: Option<usize>,
     locks_home: bool,
+    v85_secondary: bool,
 }
 
 impl Window {
@@ -65,6 +66,7 @@ impl Window {
             under: Vec::new(),
             opener: None,
             locks_home: false,
+            v85_secondary: false,
         }
     }
 }
@@ -80,6 +82,13 @@ enum Platform {
         reference: onec_client::Ref,
         new: bool,
     },
+    OpenExternal {
+        signature: String,
+        operation_type: u32,
+        kind: onec_client::extmd::ExternalFileKind,
+        file_path: String,
+        bytes: Vec<u8>,
+    },
 }
 
 struct Side<'a> {
@@ -92,8 +101,10 @@ struct Side<'a> {
     pending_error: Option<Window>,
     pending_open_events: Vec<(Option<usize>, Vec<onec_client::ClientEvent>)>,
     main_messages: Vec<String>,
+    command_messages: Vec<String>,
     focus: Option<(usize, String)>,
     empty_row: Option<(usize, String)>,
+    table_row_index: std::collections::HashMap<(usize, String), usize>,
     platform: Option<(usize, Platform)>,
     blind: Option<usize>,
     answers: Vec<String>,
@@ -112,6 +123,7 @@ struct Side<'a> {
     cmi_form_ids: std::collections::HashMap<usize, String>,
     record_forms: std::collections::HashMap<usize, onec_client::dlist::RecordKey>,
     today: (i64, u32, u32),
+    stand_root: Option<std::path::PathBuf>,
 }
 
 pub fn replay(r: &Replica, s: &Scenario) -> Vec<J> {
@@ -161,6 +173,7 @@ pub fn replay_over_on(
     let start_settled = side.settle_step(s.settle, &mut start_fail);
     out.push(side.line(0, "start", start_fail, start_settled));
     let stand = Stand::write(s);
+    side.stand_root = stand.root.clone();
     for (k, a) in s.actions.iter().enumerate() {
         let started = std::time::Instant::now();
         side.answers = s.actions.get(k + 1).map(answers_of).unwrap_or_default();
@@ -273,7 +286,11 @@ fn list_standard_command(command: &str) -> Option<&'static str> {
 
 type LockEntry = (Option<usize>, bool, bool, Option<usize>, bool);
 
-fn window_locks(opened: &[LockEntry], owner: impl Fn(usize) -> FormOwner) -> (Vec<usize>, bool) {
+fn window_locks(
+    opened: &[LockEntry],
+    owner: impl Fn(usize) -> FormOwner,
+    v85: bool,
+) -> (Vec<usize>, bool) {
     let mut locked = Vec::new();
     let mut home = false;
     for (i, &(live, modal, lock_owner, opener, locks_home)) in opened.iter().enumerate() {
@@ -298,6 +315,13 @@ fn window_locks(opened: &[LockEntry], owner: impl Fn(usize) -> FormOwner) -> (Ve
                     if let Some(pos) = opened.iter().position(|x| x.0 == Some(form)) {
                         locked.push(pos);
                     } else if let Some(op) = opener {
+                        locked.extend(opened.iter().position(|x| x.0 == Some(op)));
+                    } else if locks_home {
+                        home = true;
+                    }
+                }
+                FormOwner::Scenario if v85 => {
+                    if let Some(op) = opener {
                         locked.extend(opened.iter().position(|x| x.0 == Some(op)));
                     } else if locks_home {
                         home = true;
@@ -334,16 +358,85 @@ fn block_forms(w: &mut J) {
     }
 }
 
-fn question_window(text: &str, title: &str, buttons: &[String]) -> Window {
-    dialog_window("MessageBox", Some(text), title, buttons)
+fn is_message_box(name: &str) -> bool {
+    matches!(name, "MessageBox" | "MessageBox85")
 }
 
-fn platform_message(text: &str) -> Window {
-    platform_message_titled(text, ERROR_CAPTION)
+fn question_window(text: &str, title: &str, buttons: &[String], v85: bool) -> Window {
+    if v85 {
+        message_box_85_window(text, title, buttons)
+    } else {
+        dialog_window("MessageBox", Some(text), title, buttons)
+    }
 }
 
-fn platform_message_titled(text: &str, title: &str) -> Window {
-    let mut w = question_window(text, title, &["OK".to_string()]);
+fn message_box_85_window(text: &str, title: &str, buttons: &[String]) -> Window {
+    let title = if title.is_empty() {
+        ERROR_CAPTION
+    } else {
+        title
+    };
+    let msg = text.replace("\r\n", " ").replace('\n', " ");
+    let mut items = vec![
+        json!({"d": 0, "t": "group", "name": "IconGroup", "title": "Icon group", "kind": "Обычная группа", "visible": true, "enabled": true, "readonly": true, "page": null}),
+        json!({"d": 1, "t": "group", "name": "IconGroupInner", "title": "Icon group inner", "kind": "Обычная группа", "visible": true, "enabled": true, "readonly": true, "page": null}),
+        json!({"d": 2, "t": "decoration", "name": "Icon", "title": "Icon", "kind": "Картинка", "visible": true, "enabled": true, "readonly": true}),
+        json!({"d": 0, "t": "group", "name": "Content", "title": "Content", "kind": "Обычная группа", "visible": true, "enabled": true, "readonly": true, "page": null}),
+        json!({"d": 1, "t": "group", "name": "MessageContentGroup", "title": "Message content group", "kind": "Обычная группа", "visible": true, "enabled": true, "readonly": true, "page": null}),
+        json!({"d": 2, "t": "decoration", "name": "Title", "title": "Title", "kind": "Надпись", "visible": false, "enabled": false, "readonly": true}),
+        json!({"d": 2, "t": "group", "name": "MessageGroup", "title": "Message group", "kind": "Обычная группа", "visible": true, "enabled": true, "readonly": true, "page": null}),
+        json!({"d": 3, "t": "group", "name": "MessagePages", "title": "MessagePages", "kind": "Страницы", "visible": true, "enabled": true, "readonly": false, "page": "MessagePage"}),
+        json!({"d": 4, "t": "group", "name": "MessagePage", "title": "MessagePage", "kind": "Страница", "visible": true, "enabled": true, "readonly": false, "page": null}),
+        json!({"d": 5, "t": "decoration", "name": "Message", "title": msg, "kind": "Надпись", "visible": true, "enabled": true, "readonly": true}),
+        json!({"d": 1, "t": "group", "name": "BottomGroup", "title": "Bottom group", "kind": "Обычная группа", "visible": true, "enabled": true, "readonly": true, "page": null}),
+        json!({"d": 2, "t": "group", "name": "HyperlinkGroup", "title": "HyperlinkGroup", "kind": "Обычная группа", "visible": false, "enabled": true, "readonly": true, "page": null}),
+        json!({"d": 3, "t": "decoration", "name": "Hyperlink", "title": "Hyperlink", "kind": "Надпись", "visible": false, "enabled": false, "readonly": true}),
+        json!({"d": 3, "t": "decoration", "name": "HyperlinkRightSpacer", "title": "HyperlinkRightSpacer", "kind": "Надпись", "visible": false, "enabled": false, "readonly": true}),
+        json!({"d": 2, "t": "group", "name": "Buttons", "title": "Buttons", "kind": "Обычная группа", "visible": true, "enabled": true, "readonly": true, "page": null}),
+    ];
+    for (i, b) in buttons.iter().enumerate() {
+        items.push(json!({
+            "check": false, "d": 3, "enabled": true, "kind": "Обычная кнопка",
+            "name": format!("Button{i}"), "t": "button", "title": b, "visible": true
+        }));
+    }
+    for i in buttons.len()..=9 {
+        items.push(json!({
+            "check": false, "d": 3, "enabled": false, "kind": "Обычная кнопка",
+            "name": format!("Button{i}"), "t": "button", "title": format!("Command{}", i.min(8)),
+            "visible": false
+        }));
+    }
+    let f = json!({"name": "MessageBox85", "title": title, "blocked": false, "current": "Button0", "enabled": true,
+        "modified": false, "readonly": false, "items": items});
+    Window {
+        caption: title.to_string(),
+        main: false,
+        home: false,
+        forms: vec![f],
+        live: None,
+        error: None,
+        modal: false,
+        lock_owner: false,
+        question: true,
+        blocks_all: false,
+        name: "MessageBox85".into(),
+        under: Vec::new(),
+        opener: None,
+        locks_home: false,
+        v85_secondary: false,
+    }
+}
+
+fn platform_message(text: &str, v85: bool) -> Window {
+    platform_message_titled(text, ERROR_CAPTION, v85)
+}
+
+fn platform_message_titled(text: &str, title: &str, v85: bool) -> Window {
+    if v85 {
+        return message_box_85_window(text, title, &["OK".to_string()]);
+    }
+    let mut w = question_window(text, title, &["OK".to_string()], false);
     if let Some(J::Array(items)) = w.forms.first_mut().and_then(|f| f.get_mut("items")) {
         for i in 1..=9 {
             items.push(json!({"check": false, "d": 3, "enabled": false, "kind": "Обычная кнопка",
@@ -354,15 +447,50 @@ fn platform_message_titled(text: &str, title: &str) -> Window {
     w
 }
 
+fn security_warning_window(text: &str) -> Window {
+    let mut w = question_window(
+        text,
+        ERROR_CAPTION,
+        &["Да".to_string(), "Нет".to_string()],
+        false,
+    );
+    if let Some(f) = w.forms.first_mut() {
+        if let Some(obj) = f.as_object_mut() {
+            obj.insert("current".into(), json!("Button1"));
+        }
+        if let Some(J::Array(items)) = f.get_mut("items") {
+            for i in 2..=9 {
+                items.push(json!({"check": false, "d": 3, "enabled": false, "kind": "Обычная кнопка",
+                    "name": format!("Button{i}"), "t": "button", "title": format!("Command{}", i.min(8)),
+                    "visible": false}));
+            }
+        }
+    }
+    w
+}
+
+fn is_file_open_menu(a: &Action) -> bool {
+    let is_open = a.then.as_deref().is_some_and(|t| {
+        t.len() == 2 && t[0] == "Файл" && (t[1] == "Открыть..." || t[1] == "Открыть")
+    });
+    let has_ext = a
+        .files
+        .as_deref()
+        .and_then(|f| f.first())
+        .and_then(|p| onec_client::extmd::ExternalFileKind::from_path(p))
+        .is_some();
+    is_open && has_ext
+}
+
 fn choice_window(title: &str, buttons: &[String]) -> Window {
     dialog_window("ValueListChoice", None, title, buttons)
 }
 
-fn asked_window(kind: &str, text: &str, title: &str, buttons: &[String]) -> Window {
+fn asked_window(kind: &str, text: &str, title: &str, buttons: &[String], v85: bool) -> Window {
     if is_choice(kind) {
         choice_window(title, buttons)
     } else {
-        question_window(text, title, buttons)
+        question_window(text, title, buttons, v85)
     }
 }
 
@@ -415,12 +543,13 @@ fn dialog_window(name: &str, text: Option<&str>, title: &str, buttons: &[String]
         under: Vec::new(),
         opener: None,
         locks_home: false,
+        v85_secondary: false,
     }
 }
 
 impl Window {
     fn modal_dialog(&self) -> bool {
-        self.question && matches!(self.name.as_str(), "MessageBox" | "Period")
+        self.question && (is_message_box(&self.name) || self.name == "Period")
     }
 }
 
@@ -428,7 +557,7 @@ fn no_such_button(w: &Window, answer: Option<&String>) -> Result<(), String> {
     let Some(a) = answer else {
         return Ok(());
     };
-    if w.name != "MessageBox" {
+    if !is_message_box(&w.name) {
         return Ok(());
     }
     let (is_close_all, a) = match a.strip_prefix("close_all:") {
@@ -639,8 +768,10 @@ impl<'a> Side<'a> {
             pending_error: None,
             pending_open_events: Vec::new(),
             main_messages: Vec::new(),
+            command_messages: Vec::new(),
             focus: None,
             empty_row: None,
+            table_row_index: std::collections::HashMap::new(),
             platform: None,
             blind: None,
             answers: Vec::new(),
@@ -659,6 +790,7 @@ impl<'a> Side<'a> {
             cmi_form_ids: std::collections::HashMap::new(),
             record_forms: std::collections::HashMap::new(),
             today,
+            stand_root: None,
         };
         let base = onec_client::Wire::base_location(&wire).map(str::to_string);
         let mut session = onec_client::Session::new(wire);
@@ -892,15 +1024,29 @@ impl<'a> Side<'a> {
                 .unwrap_or(J::Null),
             _ => J::Null,
         };
+        let v85 = self.is_v85();
         let question = opened.first().is_some_and(Window::modal_dialog);
         let under_error = opened.first().is_some_and(|w| w.error.is_some());
         let choosing = self.blind.is_some() || choosing_element(opened.first());
+        let v85_modal_idx = v85
+            .then(|| {
+                opened
+                    .iter()
+                    .position(|w| w.modal_dialog() || w.blocks_all || w.error.is_some())
+            })
+            .flatten();
         if self.section_menu_open || self.form_settings_open {
             for w in &mut windows {
                 block_forms(w);
             }
         }
-        if question || opened.first().is_some_and(|w| w.blocks_all) {
+        if v85 {
+            if let Some(m) = v85_modal_idx {
+                for w in windows.iter_mut().skip(m + 1) {
+                    block_forms(w);
+                }
+            }
+        } else if question || opened.first().is_some_and(|w| w.blocks_all) {
             for w in windows.iter_mut().skip(1) {
                 block_forms(w);
             }
@@ -929,6 +1075,7 @@ impl<'a> Side<'a> {
                 })
                 .collect::<Vec<_>>(),
             |k| self.forms.as_ref().map_or(FormOwner::Other, |f| f.owner(k)),
+            v85,
         );
         for j in locked {
             if let Some(x) = windows.get_mut(j) {
@@ -953,9 +1100,18 @@ impl<'a> Side<'a> {
         } else {
             format!("{short}.{}", self.main.caption)
         };
-        let v85 = self.is_v85();
         let main = Window::plain(&caption, true, false);
         let main_json = self.window_json(&main, &mut messages);
+        if !under_error
+            && !self.command_messages.is_empty()
+            && self
+                .forms
+                .as_mut()
+                .and_then(|f| f.session_mut())
+                .is_some_and(|s| s.has_home_page())
+        {
+            messages.splice(0..0, self.command_messages.iter().cloned());
+        }
         if !under_error
             && !self.main_messages.is_empty()
             && self
@@ -970,6 +1126,7 @@ impl<'a> Side<'a> {
             let mut home = json!({"caption": self.home.caption, "forms": self.home.forms, "home": true, "main": false});
             if question
                 || under_error
+                || v85_modal_idx.is_some()
                 || home_locked
                 || choosing
                 || self.section_menu_open
@@ -982,13 +1139,6 @@ impl<'a> Side<'a> {
             None
         };
         let (active, windows) = if v85 {
-            let active = match self.opened.first() {
-                Some(w) if !is_v85_top_level(w) => windows
-                    .first()
-                    .and_then(|j| j.get("caption").cloned())
-                    .unwrap_or_else(|| J::String(caption.clone())),
-                _ => J::String(caption.clone()),
-            };
             let mut top_level = Vec::new();
             let mut regular = Vec::new();
             for (w, j) in self.opened.iter().zip(windows) {
@@ -1005,6 +1155,12 @@ impl<'a> Side<'a> {
                 ordered.push(home);
             }
             ordered.extend(regular);
+            let active = ordered
+                .iter()
+                .rev()
+                .find(|w| w.get("home") != Some(&J::Bool(true)))
+                .and_then(|w| w.get("caption").cloned())
+                .unwrap_or_else(|| J::String(caption.clone()));
             (active, ordered)
         } else {
             windows.push(main_json);
@@ -1137,10 +1293,95 @@ impl<'a> Side<'a> {
         })
     }
 
+    fn v85_window_order(&self) -> Vec<usize> {
+        let mut top = Vec::new();
+        let mut reg = Vec::new();
+        for (i, w) in self.opened.iter().enumerate() {
+            if is_v85_top_level(w) {
+                top.push(i);
+            } else {
+                reg.push(i);
+            }
+        }
+        reg.reverse();
+        top.extend(reg);
+        top
+    }
+
+    fn modal_blocker_index(&self) -> Option<usize> {
+        self.opened
+            .iter()
+            .position(|w| w.modal_dialog() || w.blocks_all || (self.is_v85() && w.error.is_some()))
+    }
+
+    fn has_v85_modal(&self) -> bool {
+        self.is_v85()
+            && self
+                .opened
+                .iter()
+                .any(|w| w.modal_dialog() || w.modal || w.blocks_all || w.error.is_some())
+    }
+
+    fn push_opened(&mut self, mut w: Window) {
+        if self.is_v85()
+            && w.error.is_none()
+            && !w.modal
+            && !w.blocks_all
+            && !w.modal_dialog()
+            && !choosing_element(Some(&w))
+        {
+            if w.lock_owner {
+                let owner = w.live.and_then(|k| self.forms.as_ref().map(|f| f.owner(k)));
+                let owner_is_secondary = match owner {
+                    Some(FormOwner::Form(o)) | Some(FormOwner::Item { form: o, .. }) => self
+                        .opened
+                        .iter()
+                        .find(|x| x.under.first().copied().or(x.live) == Some(o))
+                        .is_some_and(|x| x.v85_secondary),
+                    _ => false,
+                };
+                if owner_is_secondary {
+                    w.v85_secondary = true;
+                } else if matches!(owner, Some(FormOwner::Scenario))
+                    && w.opener.is_none()
+                    && !w.locks_home
+                {
+                    if let Some(target) = self
+                        .opened
+                        .iter()
+                        .find(|x| !is_v85_top_level(x))
+                        .and_then(|x| x.under.first().copied().or(x.live))
+                    {
+                        w.opener = Some(target);
+                    } else if !self.home.forms.is_empty()
+                        || self
+                            .forms
+                            .as_ref()
+                            .and_then(|f| f.session())
+                            .is_some_and(onec_client::Session::has_home_page)
+                    {
+                        w.locks_home = true;
+                    }
+                }
+            } else if self.has_v85_modal() {
+                w.v85_secondary = true;
+            }
+        }
+        self.opened.insert(0, w);
+    }
+
     fn window_of(&self, a: &Action) -> Result<usize, String> {
-        match a.form.as_deref() {
-            Some(f) => self.opened.iter().position(|w| w.name == f),
-            None => (!self.opened.is_empty()).then_some(0),
+        if self.is_v85() {
+            let order = self.v85_window_order();
+            match a.form.as_deref() {
+                Some(f) => order.into_iter().find(|&i| self.opened[i].name == f),
+                None => order.into_iter().next(),
+            }
+        } else {
+            match a.form.as_deref() {
+                Some(f) => self.opened.iter().position(|w| w.name == f),
+                None => (!self.opened.is_empty()).then_some(0),
+            }
         }
         .ok_or_else(|| format!("no window of the form {:?}", a.form))
     }
@@ -1157,6 +1398,10 @@ impl<'a> Side<'a> {
     }
 
     fn window_locked(&self, at: usize) -> bool {
+        let v85 = self.is_v85();
+        if v85 && self.modal_blocker_index().is_some_and(|m| at > m) {
+            return true;
+        }
         let (locked, _) = window_locks(
             &self
                 .opened
@@ -1164,8 +1409,37 @@ impl<'a> Side<'a> {
                 .map(|w| (w.live, w.modal, w.lock_owner, w.opener, w.locks_home))
                 .collect::<Vec<_>>(),
             |k| self.forms.as_ref().map_or(FormOwner::Other, |f| f.owner(k)),
+            v85,
         );
         locked.contains(&at)
+    }
+
+    fn blind_failure_at(&mut self, at: usize) -> String {
+        let title = if at < self.opened.len() {
+            let w = self.opened.remove(at);
+            let mut msgs = Vec::new();
+            let j = self.window_json(&w, &mut msgs);
+            self.opened.insert(at, w);
+            j.get("caption")
+                .and_then(J::as_str)
+                .unwrap_or_default()
+                .to_string()
+        } else {
+            String::new()
+        };
+        if title.is_empty() {
+            BLIND.to_string()
+        } else {
+            format!("{BLIND} ({title})")
+        }
+    }
+
+    fn locked_err(&mut self, at: usize) -> String {
+        if self.is_v85() {
+            self.blind_failure_at(at)
+        } else {
+            "the form is blocked by a modal window".into()
+        }
     }
 
     fn under_error(&self) -> bool {
@@ -1345,17 +1619,18 @@ impl<'a> Side<'a> {
                     if immediate.is_empty() {
                         self.get_file_shown = kind == "ПолучитьФайл";
                     }
+                    let v85 = self.is_v85();
                     let win = if matches!(
                         kind.as_str(),
                         "НачатьУстановкуРасширенияРаботыСФайлами"
                             | "НачатьУстановкуРасширенияРаботыСКриптографией"
                     ) {
-                        platform_message(text)
+                        platform_message(text, v85)
                     } else if matches!(kind.as_str(), "ПоказатьПредупреждение" | "Предупреждение")
                     {
-                        platform_message_titled(text, title)
+                        platform_message_titled(text, title, v85)
                     } else {
-                        asked_window(kind, text, title, buttons)
+                        asked_window(kind, text, title, buttons, v85)
                     };
                     if immediate.is_empty()
                         || (!saw_callback_after_dialog && kind == "ПоказатьПредупреждение")
@@ -1536,7 +1811,7 @@ impl<'a> Side<'a> {
                         if let Some(k) = w.live {
                             self.cmi_form_ids.insert(k, cf.form_id);
                         }
-                        self.opened.insert(0, w);
+                        self.push_opened(w);
                         if let Some(e) = self.pending_error.take() {
                             self.opened.insert(0, e);
                         }
@@ -1570,7 +1845,7 @@ impl<'a> Side<'a> {
                 } else {
                     self.open_target(target, &params)?
                 };
-                self.opened.insert(0, w);
+                self.push_opened(w);
                 if let Some(e) = self.pending_error.take() {
                     self.opened.insert(0, e);
                 }
@@ -1581,6 +1856,9 @@ impl<'a> Side<'a> {
                     return Err("the form is blocked by a modal window".into());
                 }
                 let at = self.window_of(a)?;
+                if self.window_locked(at) {
+                    return Err(self.locked_err(at));
+                }
                 let k = self.opened[at]
                     .live
                     .ok_or("the window has no form of the configuration")?;
@@ -1650,20 +1928,18 @@ impl<'a> Side<'a> {
                     return Err("the form is blocked by a modal window".into());
                 }
                 let link = a.link.as_deref().ok_or("command without link")?;
-                let forms = self
-                    .forms
-                    .as_mut()
-                    .ok_or("the session of the client did not start")?;
-                forms.set_answers(std::mem::take(&mut self.answers));
-                let r = forms.command_link(link);
-                forms.set_answers(Vec::new());
-                let cmd_events = forms.take_command_events();
-                self.adopt_windows()?;
-                self.show_asked_events(None, &cmd_events);
-                r
+                self.run_command_link(link)
             }
             "section" => self.section(a),
             "close" => {
+                if self.is_v85() {
+                    let at = self.window_of(a)?;
+                    if self.window_locked(at) {
+                        return Err(self.blind_failure_at(at));
+                    }
+                    let answers = std::mem::take(&mut self.answers);
+                    return self.user_close(at, answers, false).map(|_| ());
+                }
                 if self.under_question() {
                     return Err("the form is blocked by a modal window".into());
                 }
@@ -1726,6 +2002,65 @@ impl<'a> Side<'a> {
                             .into(),
                     );
                 }
+                if self.is_v85() {
+                    let max = a.max.unwrap_or(8) as usize;
+                    let mut skip = 0usize;
+                    for _ in 0..max {
+                        let order = self.v85_window_order();
+                        let Some(&at) = order.get(skip) else {
+                            break;
+                        };
+                        if self.opened[at].question {
+                            no_such_button(&self.opened[at], answers_of(a).first())?;
+                            self.answer_platform(answers_of(a).first())?;
+                            self.later_questions.clear();
+                            self.get_file_shown = false;
+                            self.opened.remove(at);
+                            if let Some(k) = self.closing.take()
+                                && let Some(pos) =
+                                    self.opened.iter().position(|w| w.live == Some(k))
+                            {
+                                self.close_window(pos);
+                            }
+                            continue;
+                        }
+                        if self.opened[at].error.is_some() {
+                            self.close_window(at);
+                            continue;
+                        }
+                        if self.window_locked(at) {
+                            return Err(self.blind_failure_at(at));
+                        }
+                        let held = match (
+                            self.opened.get(at).and_then(|w| w.live),
+                            self.forms.as_ref(),
+                        ) {
+                            (Some(k), Some(f)) => f.text_left(k),
+                            _ => false,
+                        };
+                        if held {
+                            skip += 1;
+                        } else {
+                            self.later_questions.clear();
+                            self.get_file_shown = false;
+                            self.user_close(at, answers_of(a), true)?;
+                            if let Some(k) = self.closing.take() {
+                                self.later_questions.clear();
+                                self.opened.retain(|w| !w.question);
+                                if let Some(pos) =
+                                    self.opened.iter().position(|w| w.live == Some(k))
+                                {
+                                    self.close_window(pos);
+                                }
+                            }
+                        }
+                    }
+                    return if self.opened.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(format!("windows left after {max}"))
+                    };
+                }
                 if let Some(w) = self.opened.first().filter(|w| w.question) {
                     no_such_button(w, answers_of(a).first())?;
                 }
@@ -1733,6 +2068,7 @@ impl<'a> Side<'a> {
                     self.answer_platform(answers_of(a).first())?;
                 }
                 self.later_questions.clear();
+                self.command_messages.clear();
                 self.get_file_shown = false;
                 let max = a.max.unwrap_or(8) as usize;
                 let mut at = 0;
@@ -1813,6 +2149,9 @@ impl<'a> Side<'a> {
             "start_choice" if self.under_error() => self.start_choice_under_error(a),
             "start_choice" => self.start_choice(a),
             "create_value" => self.create_value(a),
+            "open_external" => self.open_external_action(a),
+            "ui_click" if is_file_open_menu(a) => self.open_external_action(a),
+            "sheet_text" => self.sheet_text_action(a),
             other => Err(format!(
                 "the action {other} is not implemented in the replica"
             )),
@@ -2043,12 +2382,14 @@ impl<'a> Side<'a> {
         let reference = match field("Ref") {
             Some(onec_client::Value::Ref(r)) if !r.is_empty() => r,
             _ => {
+                let v85 = self.is_v85();
                 self.opened.insert(
                     0,
                     question_window(
                         "Для копирования необходимо выполнить запись данных",
                         ERROR_CAPTION,
                         &["Записать и скопировать".to_string(), "Отмена".to_string()],
+                        v85,
                     ),
                 );
                 self.platform = Some((k, Platform::CopyNew));
@@ -2100,9 +2441,13 @@ impl<'a> Side<'a> {
                 .ok_or("the creation on the basis from a form without a dynamic list")?;
             if forms.list_current_is_group(k, &table) {
                 forms.based_on_group(&command)?;
+                let v85 = self.is_v85();
                 self.opened.insert(
                     0,
-                    platform_message("Команда не может быть выполнена для указанного объекта!"),
+                    platform_message(
+                        "Команда не может быть выполнена для указанного объекта!",
+                        v85,
+                    ),
                 );
                 return Ok(());
             }
@@ -2206,6 +2551,154 @@ impl<'a> Side<'a> {
                 reference,
                 new,
             } => forms.set_list_mark(k, &table, &reference, new),
+            Platform::OpenExternal {
+                signature,
+                operation_type,
+                kind,
+                file_path,
+                bytes,
+            } => {
+                forms
+                    .allow_opersec(&signature, operation_type)
+                    .map_err(|e| e.to_string())?;
+                match forms
+                    .upload_external(kind, &file_path, &bytes)
+                    .map_err(|e| e.to_string())?
+                {
+                    onec_client::extmd::ExternalUpload::Connected { form_key, .. } => {
+                        let w = self.open_target(onec_client::FormTarget::Form(form_key), &[])?;
+                        self.opened.insert(0, w);
+                        if let Some(e) = self.pending_error.take() {
+                            self.opened.insert(0, e);
+                        }
+                        Ok(())
+                    }
+                    onec_client::extmd::ExternalUpload::SecurityWarning { message, .. } => Err(
+                        format!("security warning repeated after opersec/insert: {message}"),
+                    ),
+                }
+            }
+        }
+    }
+
+    fn sheet_text_action(&mut self, a: &Action) -> Result<(), String> {
+        let item_name = a.item.as_deref().unwrap_or("");
+        let at = self.window_of(a)?;
+        let k = self.opened[at]
+            .live
+            .ok_or("sheet_text: the window has no form")?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("sheet_text: the session of the client did not start")?;
+        let view = forms.view(k).ok_or("sheet_text: the form is closed")?;
+        let attr_name = view
+            .item_states
+            .iter()
+            .find(|it| it.name == item_name)
+            .and_then(|it| it.data_path.as_deref())
+            .unwrap_or(item_name);
+        let attr_pos = view.attributes.iter().position(|at| {
+            at.attribute
+                .field
+                .display_name()
+                .eq_ignore_ascii_case(attr_name)
+        });
+        let docs = forms.sheet_documents(k);
+        let doc = attr_pos
+            .and_then(|pos| docs.iter().find(|d| d.position == pos))
+            .or_else(|| docs.last());
+        let Some(doc) = doc else {
+            return Err(format!(
+                "info:{}",
+                serde_json::to_string(&Vec::<String>::new()).unwrap_or_else(|_| "[]".into())
+            ));
+        };
+        let sheet = &doc.sheet;
+        let max_row = sheet
+            .cells
+            .iter()
+            .map(|c| c.row + 1)
+            .max()
+            .unwrap_or(sheet.height)
+            .min(60);
+        let max_col = sheet
+            .cells
+            .iter()
+            .map(|c| c.column + 1)
+            .max()
+            .unwrap_or(sheet.width)
+            .min(12);
+        let mut grid = vec![vec![String::new(); max_col as usize]; max_row as usize];
+        for cell in &sheet.cells {
+            if cell.row < max_row && cell.column < max_col {
+                grid[cell.row as usize][cell.column as usize] = cell.text.trim().to_string();
+            }
+        }
+        let mut lines = Vec::with_capacity(max_row as usize);
+        for mut row in grid {
+            while row.last().is_some_and(|s| s.is_empty()) {
+                row.pop();
+            }
+            lines.push(row.join(" | "));
+        }
+        Err(format!(
+            "info:{}",
+            serde_json::to_string(&lines).unwrap_or_else(|_| "[]".into())
+        ))
+    }
+
+    fn open_external_action(&mut self, a: &Action) -> Result<(), String> {
+        let rel = a
+            .files
+            .as_ref()
+            .and_then(|v| v.first())
+            .ok_or("open_external: no file given in action.files")?;
+        let kind = onec_client::extmd::ExternalFileKind::from_path(rel)
+            .ok_or_else(|| format!("open_external: unsupported file extension {rel}"))?;
+        let root = self
+            .stand_root
+            .as_ref()
+            .ok_or("open_external: scenario has no stand directory")?;
+        let full_path = root.join(rel);
+        let bytes = std::fs::read(&full_path)
+            .map_err(|e| format!("open_external: cannot read {}: {e}", full_path.display()))?;
+        let file_path = full_path.to_string_lossy().into_owned();
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        match forms
+            .upload_external(kind, &file_path, &bytes)
+            .map_err(|e| e.to_string())?
+        {
+            onec_client::extmd::ExternalUpload::Connected { form_key, .. } => {
+                let w = self.open_target(onec_client::FormTarget::Form(form_key), &[])?;
+                self.opened.insert(0, w);
+                if let Some(e) = self.pending_error.take() {
+                    self.opened.insert(0, e);
+                }
+                Ok(())
+            }
+            onec_client::extmd::ExternalUpload::SecurityWarning {
+                signature,
+                operation_type,
+                message,
+                ..
+            } => {
+                self.platform = Some((
+                    0,
+                    Platform::OpenExternal {
+                        signature,
+                        operation_type,
+                        kind,
+                        file_path,
+                        bytes,
+                    },
+                ));
+                self.opened.insert(0, security_warning_window(&message));
+                Ok(())
+            }
         }
     }
 
@@ -2243,7 +2736,7 @@ impl<'a> Side<'a> {
         }
         let at = self.window_of(a)?;
         if self.window_locked(at) {
-            return Err("the form is blocked by a modal window".into());
+            return Err(self.locked_err(at));
         }
         let item = a.item.as_deref().ok_or("start_choice without item")?;
         let k = self.opened[at]
@@ -2277,6 +2770,9 @@ impl<'a> Side<'a> {
             return Err("the form is blocked by a modal window".into());
         }
         let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err(self.locked_err(at));
+        }
         let item = a.item.as_deref().ok_or("create_value without item")?;
         let k = self.opened[at]
             .live
@@ -2298,7 +2794,7 @@ impl<'a> Side<'a> {
             .ok_or("the session of the client did not start")?;
         let o = forms.create_value(k, item, &text)?;
         let w = self.live_window(o.index);
-        self.opened.insert(0, w);
+        self.push_opened(w);
         Ok(())
     }
 
@@ -2333,7 +2829,7 @@ impl<'a> Side<'a> {
         if self.under_question() {
             return Err("the form is blocked by a modal window".into());
         }
-        if self.under_error() {
+        if !self.is_v85() && self.under_error() {
             return self.available_item(a).map(|_| ());
         }
         if self.is_usual_button(a) {
@@ -2341,7 +2837,7 @@ impl<'a> Side<'a> {
         }
         let at = self.window_of(a)?;
         if self.window_locked(at) {
-            return Err("the form is blocked by a modal window".into());
+            return Err(self.locked_err(at));
         }
         let item = a.item.as_deref().ok_or("click without item")?;
         let (k, name) = {
@@ -2411,12 +2907,14 @@ impl<'a> Side<'a> {
                 return Err(format!("the item {item} is not available"));
             }
             let shown = object_of_title(title);
+            let v85 = self.is_v85();
             self.opened.insert(
                 0,
                 question_window(
                     &format!("Удалить \"{shown}\"?"),
                     ERROR_CAPTION,
                     &["Да".to_string(), "Нет".to_string()],
+                    v85,
                 ),
             );
             self.platform = Some((k, Platform::Delete));
@@ -2426,9 +2924,10 @@ impl<'a> Side<'a> {
             && let Some(table) = forms.main_list_table(k)
         {
             if matches!(cmd, "Change" | "Copy") && forms.list_current_is_group(k, &table) {
+                let v85 = self.is_v85();
                 self.opened.insert(
                     0,
-                    platform_message("Действие недоступно для строки группировки списка!"),
+                    platform_message("Действие недоступно для строки группировки списка!", v85),
                 );
                 return Ok(());
             }
@@ -2475,12 +2974,14 @@ impl<'a> Side<'a> {
                     } else {
                         format!("Удалить \"{}\"?", forms.list_current_text(k, &table)?)
                     };
+                    let v85 = self.is_v85();
                     self.opened.insert(
                         0,
                         question_window(
                             &text,
                             ERROR_CAPTION,
                             &["Да".to_string(), "Нет".to_string()],
+                            v85,
                         ),
                     );
                     self.platform = Some((k, Platform::Delete));
@@ -2498,8 +2999,30 @@ impl<'a> Side<'a> {
             .as_ref()
             .and_then(|s| s.desc.find(item))
             .and_then(|i| i.props.command_name.clone())
+            .or_else(|| {
+                let cid = view
+                    .item_states
+                    .iter()
+                    .find(|i| i.name == item)
+                    .and_then(|i| i.command.as_deref())?;
+                view.command_ids
+                    .iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(cid))
+                    .map(|(_, cname)| format!("Form.Command.{cname}"))
+            })
             .or_else(|| observe::auto_command(item))
-            .or_else(|| added_form_command(&self.r.app.model().config, &name, item));
+            .or_else(|| added_form_command(&self.r.app.model().config, &name, item))
+            .or_else(|| {
+                let cid = view
+                    .item_states
+                    .iter()
+                    .find(|i| i.name == item)
+                    .and_then(|i| i.command.as_deref())?;
+                view.commands
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .map(|c| format!("Form.Command.{}", c.name))
+            });
         if command.is_none()
             && let Some(table_name) = view
                 .item_states
@@ -2856,9 +3379,15 @@ impl<'a> Side<'a> {
                 } else {
                     format!("Пометить \"{shown}\" на удаление?")
                 };
+                let v85 = self.is_v85();
                 self.opened.insert(
                     0,
-                    question_window(&text, ERROR_CAPTION, &["Да".to_string(), "Нет".to_string()]),
+                    question_window(
+                        &text,
+                        ERROR_CAPTION,
+                        &["Да".to_string(), "Нет".to_string()],
+                        v85,
+                    ),
                 );
                 self.platform = Some((k, Platform::Mark(!marked)));
                 Ok(())
@@ -2874,12 +3403,14 @@ impl<'a> Side<'a> {
                 if !forms.view(k).is_some_and(|v| v.modified) {
                     return forms.reread(k);
                 }
+                let v85 = self.is_v85();
                 self.opened.insert(
                     0,
                     question_window(
                         "Данные изменены. Перечитать данные?",
                         ERROR_CAPTION,
                         &["Да".to_string(), "Нет".to_string()],
+                        v85,
                     ),
                 );
                 self.platform = Some((k, Platform::Reread));
@@ -3063,7 +3594,8 @@ impl<'a> Side<'a> {
     }
 
     fn section(&mut self, a: &Action) -> Result<(), String> {
-        if self.under_error() || self.under_question() {
+        let v85 = self.is_v85();
+        if !v85 && (self.under_error() || self.under_question()) {
             return Err("the form is blocked by a modal window".into());
         }
         let title = a.command.as_deref().ok_or("section without command")?;
@@ -3118,8 +3650,27 @@ impl<'a> Side<'a> {
                 .ok_or("the session of the client did not start")?;
             self.func_menu = forms.section_func_menu(&id)?;
             self.active_section = Some(id);
-            self.section_menu_open = true;
+            self.section_menu_open = !v85;
             return Ok(());
+        }
+        if v85 && menu_only {
+            let home_tab = self
+                .home
+                .forms
+                .first()
+                .and_then(|f| f["title"].as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    self.forms
+                        .as_ref()
+                        .and_then(|f| f.session())
+                        .is_some_and(onec_client::Session::has_home_page)
+                        .then(|| observe::home_tab_title_85(&self.r.app.model().config))
+                        .flatten()
+                });
+            if home_tab.as_deref() == Some(title) {
+                return Ok(());
+            }
         }
         let same = |c: &&onec_client::navcmd::FuncCommand| c.text == title;
         let in_menu = if menu_only {
@@ -3152,7 +3703,7 @@ impl<'a> Side<'a> {
                 if let Some(k) = w.live {
                     self.cmi_form_ids.insert(k, cf.form_id);
                 }
-                self.opened.insert(0, w);
+                self.push_opened(w);
                 if let Some(e) = self.pending_error.take() {
                     self.opened.insert(0, e);
                 }
@@ -3160,18 +3711,8 @@ impl<'a> Side<'a> {
             }
             Err(e) => {
                 if let Some(url) = cmd_url {
-                    let forms = self
-                        .forms
-                        .as_mut()
-                        .ok_or("the session of the client did not start")?;
-                    forms.set_answers(std::mem::take(&mut self.answers));
-                    let r = forms.command_link(&url);
-                    forms.set_answers(Vec::new());
-                    let cmd_events = forms.take_command_events();
                     self.section_menu_open = false;
-                    self.adopt_windows()?;
-                    self.show_asked_events(None, &cmd_events);
-                    r
+                    self.run_command_link(&url)
                 } else {
                     Err(e)
                 }
@@ -3179,11 +3720,55 @@ impl<'a> Side<'a> {
         }
     }
 
+    fn run_command_link(&mut self, link: &str) -> Result<(), String> {
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        forms.set_answers(std::mem::take(&mut self.answers));
+        let r = forms.command_link(link);
+        forms.set_answers(Vec::new());
+        let cmd_events = forms.take_command_events();
+        let cmd_outcome = forms.take_command_outcome();
+        for e in &cmd_events {
+            if let onec_client::ClientEvent::Output { kind, text } = e
+                && kind == "Сообщить"
+            {
+                self.command_messages.push(text.clone());
+            }
+        }
+        self.adopt_windows()?;
+        self.show_asked_events(None, &cmd_events);
+        if r.is_err()
+            && let Some(onec_client::ClientOutcome::Failed {
+                text,
+                module,
+                line,
+                cause,
+            }) = cmd_outcome
+        {
+            let placed = text
+                .split_once(": ")
+                .filter(|(code, _)| !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()))
+                .map_or(text.as_str(), |(_, rest)| rest);
+            self.log_client_error(placed, &module, line);
+            let w = self.error_window(&raised_text(placed, &module, line), cause.as_deref());
+            let mut w = self.error_displayed(w)?;
+            w.blocks_all = true;
+            self.opened.insert(0, w);
+            return Ok(());
+        }
+        r
+    }
+
     fn table_mark(&mut self, a: &Action) -> Result<(), String> {
         if self.blocked() {
             return Err("the form is blocked by a modal window".into());
         }
         let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err(self.locked_err(at));
+        }
         let table = a.item.as_deref().ok_or("table_mark without item")?;
         let k = self.opened[at]
             .live
@@ -3198,9 +3783,15 @@ impl<'a> Side<'a> {
         } else {
             format!("Пометить \"{shown}\" на удаление?")
         };
+        let v85 = self.is_v85();
         self.opened.insert(
             0,
-            question_window(&text, ERROR_CAPTION, &["Да".to_string(), "Нет".to_string()]),
+            question_window(
+                &text,
+                ERROR_CAPTION,
+                &["Да".to_string(), "Нет".to_string()],
+                v85,
+            ),
         );
         self.platform = Some((
             k,
@@ -3219,7 +3810,7 @@ impl<'a> Side<'a> {
         }
         let at = self.window_of(a)?;
         if self.window_locked(at) {
-            return Err("the window is locked by an open child form".into());
+            return Err(self.locked_err(at));
         }
         let table = a.item.as_deref().ok_or("table_rows without item")?;
         let k = self.opened[at]
@@ -3255,10 +3846,18 @@ impl<'a> Side<'a> {
                 .unwrap_or(J::Null);
             rows.push(row_val);
         }
-        if !rows.is_empty()
-            && let Some(forms) = self.forms.as_mut()
-        {
-            let _ = forms.row(k, table, RowAction::Activate(0));
+        if !rows.is_empty() {
+            let v85 = self.is_v85();
+            if let Some(forms) = self.forms.as_mut() {
+                let target = if v85 && forms.list_parent(k, table).is_some() && rows.len() > 9 {
+                    1
+                } else {
+                    0
+                };
+                if forms.row(k, table, RowAction::Activate(target)).is_ok() {
+                    self.table_row_index.insert((k, table.to_string()), target);
+                }
+            }
         }
         let json = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
         Err(format!("info:{json}"))
@@ -3270,7 +3869,7 @@ impl<'a> Side<'a> {
         }
         let at = self.window_of(a)?;
         if self.window_locked(at) {
-            return Err("the window is locked by an open child form".into());
+            return Err(self.locked_err(at));
         }
         let target = a.item.as_deref().ok_or("list_menus without item")?;
         let k = self.opened[at]
@@ -3368,7 +3967,7 @@ impl<'a> Side<'a> {
         }
         let at = self.window_of(a)?;
         if self.window_locked(at) {
-            return Err("the form is blocked by a modal window".into());
+            return Err(self.locked_err(at));
         }
         let item = a.item.as_deref().ok_or("a change without item")?;
         let k = self.opened[at]
@@ -3387,7 +3986,7 @@ impl<'a> Side<'a> {
         }
         let at = self.window_of(a)?;
         if self.window_locked(at) {
-            return Err("the form is blocked by a modal window".into());
+            return Err(self.locked_err(at));
         }
         let item = a.item.as_deref().ok_or("a select without item")?;
         let k = self.opened[at]
@@ -3535,13 +4134,12 @@ impl<'a> Side<'a> {
         }
         let at = self.window_of(a)?;
         if self.window_locked(at) {
-            return Err("the form is blocked by a modal window".into());
+            return Err(self.locked_err(at));
         }
         let table = a.item.as_deref().ok_or("an action on a row without item")?;
         let action = match a.kind.as_str() {
-            "row" => match (a.index, &a.row) {
-                (Some(n), _) => RowAction::Activate(n as usize),
-                (None, Some(cells)) => RowAction::Find(
+            "row" => match (&a.row, a.last, a.up, a.index) {
+                (Some(cells), _, _, _) => RowAction::Find(
                     cells
                         .iter()
                         .map(|(title, v)| {
@@ -3553,7 +4151,25 @@ impl<'a> Side<'a> {
                         })
                         .collect(),
                 ),
-                (None, None) => return Err("row without index".into()),
+                (None, Some(true), up, index) => {
+                    let count = self.opened[at]
+                        .live
+                        .and_then(|k| self.forms.as_ref().and_then(|f| f.table_rows(k, table)))
+                        .unwrap_or(0);
+                    let base = count.saturating_sub(1);
+                    let after_up = base.saturating_sub(up.unwrap_or(0) as usize);
+                    RowAction::Activate(after_up.saturating_add(index.unwrap_or(0) as usize))
+                }
+                (None, _, Some(up), index) => {
+                    let cur = self.opened[at]
+                        .live
+                        .and_then(|k| self.table_row_index.get(&(k, table.to_string())).copied())
+                        .unwrap_or(0);
+                    let after_up = cur.saturating_sub(up as usize);
+                    RowAction::Activate(after_up.saturating_add(index.unwrap_or(0) as usize))
+                }
+                (None, _, None, Some(n)) => RowAction::Activate(n as usize),
+                (None, _, None, None) => return Err("row without index".into()),
             },
             "table_change" => RowAction::StartEdit,
             "table_choose" => RowAction::Choose,
@@ -3638,7 +4254,7 @@ impl<'a> Side<'a> {
             {
                 forms.set_owner(new, FormOwner::Form(k));
             }
-            self.opened.insert(0, w);
+            self.push_opened(w);
             if let Some(e) = self.pending_error.take() {
                 self.opened.insert(0, e);
             }
@@ -3708,7 +4324,23 @@ impl<'a> Side<'a> {
             }
         }
         let choose = action == RowAction::Choose;
+        let activated = match action {
+            RowAction::Activate(n) => Some(n),
+            _ => None,
+        };
         let r = forms.row(k, table, action).map_err(why);
+        if let Some(n) = activated {
+            if r.is_ok() {
+                self.table_row_index.insert((k, table.to_string()), n);
+            } else if let Some(count) = self.forms.as_ref().and_then(|f| f.table_rows(k, table))
+                && count > 0
+            {
+                self.table_row_index
+                    .insert((k, table.to_string()), n.min(count - 1));
+            }
+        } else if choose {
+            self.table_row_index.remove(&(k, table.to_string()));
+        }
         if choose {
             self.adopt_windows_opened_by(Some(k))?;
         }
@@ -3753,6 +4385,9 @@ impl<'a> Side<'a> {
             return Err("the form is blocked by a modal window".into());
         }
         let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err(self.locked_err(at));
+        }
         let table = a.item.as_deref().ok_or("table_delete without item")?;
         let k = self.opened[at]
             .live
@@ -3775,6 +4410,9 @@ impl<'a> Side<'a> {
             return Err("the form is blocked by a modal window".into());
         }
         let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err(self.locked_err(at));
+        }
         let item = a.item.as_deref().ok_or("activate_item without item")?;
         let k = self.opened[at]
             .live
@@ -3972,7 +4610,7 @@ impl<'a> Side<'a> {
                     w.locks_home = true;
                 }
             }
-            self.opened.insert(0, w);
+            self.push_opened(w);
             self.show_asked(o.index, 0);
         }
         Ok(())
@@ -4024,6 +4662,7 @@ impl<'a> Side<'a> {
             under: Vec::new(),
             opener: None,
             locks_home: false,
+            v85_secondary: false,
         }
     }
 
@@ -4107,6 +4746,7 @@ impl<'a> Side<'a> {
             under: Vec::new(),
             opener: None,
             locks_home: false,
+            v85_secondary: false,
         }
     }
     fn is_v85(&self) -> bool {
@@ -4119,7 +4759,12 @@ impl<'a> Side<'a> {
 }
 
 fn is_v85_top_level(w: &Window) -> bool {
-    w.error.is_some() || w.modal || w.blocks_all || w.modal_dialog() || choosing_element(Some(w))
+    w.error.is_some()
+        || w.modal
+        || w.blocks_all
+        || w.modal_dialog()
+        || choosing_element(Some(w))
+        || w.v85_secondary
 }
 fn compat_num(cfg: &md_model::Configuration) -> u32 {
     let m = cfg

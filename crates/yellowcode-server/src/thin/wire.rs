@@ -274,7 +274,7 @@ clsid=\"580392e6-ba49-4280-ac67-fcd6f2180121\" reason=\"409\"><descr xmlns=\"htt
     r
 }
 
-fn brace_base64(text: &str) -> String {
+pub(crate) fn brace_base64(text: &str) -> String {
     let mut bytes = "\u{feff}".as_bytes().to_vec();
     bytes.extend_from_slice(text.as_bytes());
     let b = base64(&bytes);

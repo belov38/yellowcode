@@ -10,7 +10,10 @@ use crate::formdescr::{
 };
 use crate::info::MemberKind;
 use crate::metadata::MdType;
-use crate::modules::{self, FormMethod, ModuleDef, ModuleId, ModulesError, parse_form_module_ids};
+use crate::modules::{
+    self, FormMethod, FormModuleIds, ModuleDef, ModuleId, ModulesError, parse_all_form_module_ids,
+    parse_form_module_ids,
+};
 use crate::object::{Cell, ObjectError, ObjectTable, cell, form_key, implied_type, uo_children};
 use crate::report::{self, FormAttribute, OpenedForm};
 use crate::session::{RandomSource, Session, SessionError};
@@ -35,7 +38,9 @@ mod state;
 mod user_settings;
 pub use coll::{Coll, FragmentAsk};
 pub use event::EventPlan;
-pub use handlers::{EventHandler, HandlerPlace, ReportHint};
+pub use handlers::{
+    EventHandler, EventHandlerSlot, FormEventChain, HandlerCallType, HandlerPlace, ReportHint,
+};
 pub use items::{
     ChoiceParamLink, ClickedPages, Current, CurrentView, FormItem, ItemEvent, ItemProp, ListRow,
     PropValue, RowCell, TableCurrent, TableView, bar_shows_button, command_bar_alone,
@@ -118,6 +123,7 @@ impl CommandRun {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormCommand {
+    pub id: String,
     pub name: String,
     pub handlers: Vec<String>,
     pub run: CommandRun,
@@ -241,6 +247,7 @@ pub struct FormView {
     pub attributes: Vec<FormAttr>,
     pub methods: Vec<ServerMethod>,
     pub commands: Vec<FormCommand>,
+    pub command_ids: Vec<(String, String)>,
     pub opening_messages: Vec<UserMessage>,
     pub calls: Vec<Called>,
     pub clients: Vec<ClientRun>,
@@ -252,11 +259,19 @@ pub struct FormView {
     pub current: Option<CurrentView>,
     pub item_states: Vec<FormItem>,
     pub module: Option<FormModule>,
+    pub has_ext_modules: bool,
     pub handlers: Vec<EventHandler>,
     pub documents: Vec<crate::session::ReportSheet>,
     pub layout: Option<FormLayout>,
     pub searches: Vec<(i64, String)>,
     pub searching: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormExtModule {
+    pub extension: String,
+    pub module_name: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,11 +308,12 @@ fn ws_children<'a, 'i>(n: Node<'a, 'i>, local: &'a str) -> impl Iterator<Item = 
     })
 }
 
-pub fn read_commands(body: &[u8]) -> Result<Vec<(String, Vec<String>)>, FormError> {
+fn read_commands_with_ids(body: &[u8]) -> Result<Vec<(String, String, Vec<String>)>, FormError> {
     let text = xml::value_text(body);
     let doc = Document::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
     let mut out = Vec::new();
     for c in ws_children(doc.root_element(), "command") {
+        let id = attr(c, "id").unwrap_or_default();
         let name = attr(c, "name").ok_or_else(|| shape(QUERY, "a command without its name"))?;
         let handlers = c
             .descendants()
@@ -306,9 +322,37 @@ pub fn read_commands(body: &[u8]) -> Result<Vec<(String, Vec<String>)>, FormErro
                     && h.tag_name().namespace() == Some(NS_LF)
                     && h.tag_name().name() == "handler"
             })
-            .filter_map(|h| attr(h, "handlerName"))
+            .filter_map(|h| attr(h, "handlerName").filter(|s| !s.is_empty()))
             .collect();
-        out.push((name, handlers));
+        out.push((id, name, handlers));
+    }
+    Ok(out)
+}
+
+pub fn read_commands(body: &[u8]) -> Result<Vec<(String, Vec<String>)>, FormError> {
+    Ok(read_commands_with_ids(body)?
+        .into_iter()
+        .map(|(_, name, handlers)| (name, handlers))
+        .collect())
+}
+
+pub fn read_command_ids(body: &[u8]) -> Vec<(String, String)> {
+    let text = xml::value_text(body);
+    let Ok(doc) = Document::parse(&text) else {
+        return Vec::new();
+    };
+    ws_children(doc.root_element(), "command")
+        .filter_map(|c| Some((attr(c, "id")?, attr(c, "name")?)))
+        .collect()
+}
+
+pub fn read_command_chains(body: &[u8]) -> Result<Vec<(String, FormEventChain)>, FormError> {
+    let text = xml::value_text(body);
+    let doc = Document::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
+    let mut out = Vec::new();
+    for c in ws_children(doc.root_element(), "command") {
+        let name = attr(c, "name").ok_or_else(|| shape(QUERY, "a command without its name"))?;
+        out.push((name, handlers::read_slots(c)));
     }
     Ok(out)
 }
@@ -352,8 +396,33 @@ pub fn read_methods(body: &[u8]) -> Result<(Vec<ServerMethod>, Option<ModuleId>)
     Ok((methods, Some(ids.context)))
 }
 
+pub fn read_all_methods(body: &[u8]) -> Result<(Vec<ServerMethod>, Vec<FormModuleIds>), FormError> {
+    let all = parse_all_form_module_ids(body).map_err(|e| shape(QUERY, e.to_string()))?;
+    let method = |m: &FormMethod, place| ServerMethod {
+        name: m.name.clone(),
+        function: m.kind == MemberKind::Func,
+        params: m.params,
+        required: m.required(),
+        place,
+    };
+    let mut methods = Vec::new();
+    for ids in &all {
+        methods.extend(
+            ids.server_methods
+                .iter()
+                .map(|m| method(m, MethodPlace::Server)),
+        );
+        methods.extend(
+            ids.server_methods_without_context
+                .iter()
+                .map(|m| method(m, MethodPlace::ServerWithoutContext)),
+        );
+    }
+    Ok((methods, all))
+}
+
 fn find_method<'a>(methods: &'a [ServerMethod], name: &str) -> Option<&'a ServerMethod> {
-    methods.iter().find(|m| same_name(&m.name, name))
+    methods.iter().rfind(|m| same_name(&m.name, name))
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -436,6 +505,7 @@ fn command_run_with(
     handlers: &[String],
     methods: &[ServerMethod],
     client: Option<&str>,
+    ext_clients: &[String],
     commons: Option<&mut calls::Commons>,
 ) -> CommandRun {
     let [handler] = handlers else {
@@ -461,7 +531,13 @@ fn command_run_with(
         calls,
         reason: reason.to_string(),
     };
-    let Some(code) = client.map(code::Code::of) else {
+    let found_code = ext_clients
+        .iter()
+        .rev()
+        .map(|s| code::Code::of(s))
+        .find(|c| body_of(&c.text, handler).is_some())
+        .or_else(|| client.map(code::Code::of));
+    let Some(code) = found_code else {
         return client_only(
             Vec::new(),
             "the handler runs on the client and the client module was not read",
@@ -507,20 +583,28 @@ pub fn commands_of(
     methods: &[ServerMethod],
     client: Option<&str>,
 ) -> Result<Vec<FormCommand>, FormError> {
-    commands_with(query, methods, client, None)
+    commands_with(query, methods, client, &[], None)
 }
 
 fn commands_with(
     query: &[u8],
     methods: &[ServerMethod],
     client: Option<&str>,
+    ext_clients: &[String],
     mut commons: Option<&mut calls::Commons>,
 ) -> Result<Vec<FormCommand>, FormError> {
-    Ok(read_commands(query)?
+    Ok(read_commands_with_ids(query)?
         .into_iter()
-        .map(|(name, handlers)| {
-            let run = command_run_with(&handlers, methods, client, commons.as_deref_mut());
+        .map(|(id, name, handlers)| {
+            let run = command_run_with(
+                &handlers,
+                methods,
+                client,
+                ext_clients,
+                commons.as_deref_mut(),
+            );
             FormCommand {
+                id,
                 name,
                 handlers,
                 run,
@@ -2282,10 +2366,32 @@ pub fn read_form_events(body: &[u8]) -> Result<Vec<(FormEvent, String)>, FormErr
         let handler = e
             .descendants()
             .filter(|n| n.is_element() && n.tag_name().name() == "handler")
-            .find(|n| n.attribute("callType").is_none_or(|c| c == "Before"))
+            .find(|n| {
+                n.attribute("callType").is_none_or(|c| c == "Before")
+                    && n.attribute("handlerName").is_some_and(|h| !h.is_empty())
+            })
             .and_then(|n| n.attribute("handlerName"));
         if let Some(h) = handler {
             out.push((ev, h.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+pub fn read_form_event_chains(body: &[u8]) -> Result<Vec<(FormEvent, FormEventChain)>, FormError> {
+    const A: &str = "logForm/elements";
+    let text = xml::value_text(body);
+    let doc = Document::parse(&text).map_err(|e| shape(A, e.to_string()))?;
+    let mut out = Vec::new();
+    for e in doc.root_element().children().filter(|n| {
+        n.is_element() && n.tag_name().namespace() == Some(NS_LF) && n.tag_name().name() == "event"
+    }) {
+        let Some(ev) = e.attribute("id").and_then(FormEvent::of_id) else {
+            continue;
+        };
+        let chain = handlers::read_slots(e);
+        if !chain.is_empty() {
+            out.push((ev, chain));
         }
     }
     Ok(out)
@@ -2321,6 +2427,8 @@ pub struct FormRun {
     types: Vec<MdType>,
     has_module: bool,
     client_text: Option<String>,
+    ext_modules: Vec<FormExtModule>,
+    command_chains: Vec<(String, FormEventChain)>,
     whole_module: bool,
     common_texts: calls::CommonTexts,
     module_name: Option<String>,
@@ -2338,6 +2446,8 @@ pub struct FormRun {
     tree_tables: Vec<String>,
     defs: Vec<u8>,
     events: Option<Vec<(FormEvent, String)>>,
+    event_chains: Option<Vec<(FormEvent, FormEventChain)>>,
+    all_event_chains: Option<Vec<(Option<String>, String, FormEventChain)>>,
     sheet_answers: Vec<Vec<u8>>,
     user_types: Option<Vec<Vec<String>>>,
     states: Vec<String>,
@@ -2385,6 +2495,8 @@ impl FormRun {
             types: Vec::new(),
             has_module: false,
             client_text: None,
+            ext_modules: Vec::new(),
+            command_chains: Vec::new(),
             whole_module: false,
             common_texts: Default::default(),
             module_name: None,
@@ -2402,6 +2514,8 @@ impl FormRun {
             tree_tables: Vec::new(),
             defs: defs.to_vec(),
             events: None,
+            event_chains: None,
+            all_event_chains: None,
             sheet_answers: Vec::new(),
             user_types: None,
             states: Vec::new(),
@@ -2546,6 +2660,40 @@ impl FormRun {
         self.client_text.as_deref()
     }
 
+    pub fn ext_modules(&self) -> &[FormExtModule] {
+        &self.ext_modules
+    }
+
+    pub fn command_chain(&self, name: &str) -> Option<&FormEventChain> {
+        self.command_chains
+            .iter()
+            .find(|(n, _)| same_name(n, name))
+            .map(|(_, c)| c)
+    }
+
+    pub fn form_event_chain(&self, e: FormEvent) -> Option<&FormEventChain> {
+        self.event_chains
+            .as_ref()?
+            .iter()
+            .find(|(x, _)| *x == e)
+            .map(|(_, c)| c)
+    }
+
+    pub fn item_event_chain(&self, item: Option<&str>, event_id: &str) -> Option<&FormEventChain> {
+        self.all_event_chains
+            .as_ref()?
+            .iter()
+            .find(|(i, id, _)| {
+                id.eq_ignore_ascii_case(event_id)
+                    && match (i.as_deref(), item) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => same_name(a, b),
+                        _ => false,
+                    }
+            })
+            .map(|(_, _, c)| c)
+    }
+
     pub fn module_name(&self) -> Option<&str> {
         self.module_name.as_deref()
     }
@@ -2577,10 +2725,12 @@ impl FormRun {
         for columns in self.d.collections.values().chain(self.d.trees.values()) {
             fields.extend(columns.iter().map(|f| f.display_name().to_string()));
         }
+        let ext_texts: Vec<String> = self.ext_modules.iter().map(|m| m.text.clone()).collect();
         let mut commons = calls::Commons::new(&self.modules, &mut self.common_texts, fetch);
         let mut cx = handlers::HandlerContext {
             methods: &self.view.methods,
             client: self.client_text.as_deref(),
+            ext_clients: &ext_texts,
             whole: self.whole_module,
             commons: Some(&mut commons),
             fields,
@@ -2963,7 +3113,7 @@ impl FormRun {
             && let CommandRun::Client {
                 handler: Some(h), ..
             } = &c.run
-            && c.handlers.len() == 1
+            && !c.handlers.is_empty()
         {
             return Ok(Plan::Client {
                 command: c.name.clone(),
@@ -3443,12 +3593,26 @@ impl<R: RandomSource> Session<R> {
         let sysver = self.version.clone();
         let h = self.headers("application/xml", false, false);
         let iweb = self.iweb();
+        let eff_conf = if run.form.id.starts_with("urn:form:ext:") {
+            run.form.confver.as_deref().unwrap_or(&conf)
+        } else {
+            &conf
+        };
+        let alt_q = if run.form.id.starts_with("urn:form:ext:") {
+            run.form
+                .alt_id
+                .as_deref()
+                .map(|a| format!("&altFormId={}", crate::object::form_id_query(a)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let resp = self.step(
             "logForm/elements",
             "GET",
             &format!(
-                "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={conf}&rolesId={roles}\
-&iweb={iweb}",
+                "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={eff_conf}&rolesId={roles}\
+&iweb={iweb}{alt_q}",
                 crate::object::form_id_query(&run.form.id)
             ),
             &h,
@@ -3457,6 +3621,8 @@ impl<R: RandomSource> Session<R> {
         )?;
         let body = Self::decoded(&resp)?;
         run.events = Some(read_form_events(&body)?);
+        run.event_chains = Some(read_form_event_chains(&body)?);
+        run.all_event_chains = Some(handlers::read_event_chains(&body)?);
         run.read_handlers(&body, &mut |id| self.client_module_text(id));
         if !run.items_loaded() {
             let _ = run.items_from(&body);
@@ -3571,8 +3737,9 @@ impl<R: RandomSource> Session<R> {
             }
         }
         let st = state_of(answer, QUERY, &opened.properties, &d, &types)?;
-        let (methods, client_id) = read_methods(answer)?;
-        let ids = parse_form_module_ids(answer).ok();
+        let (methods, all_ids) = read_all_methods(answer)?;
+        let ids = all_ids.first().cloned();
+        let client_id = ids.as_ref().map(|i| i.context.clone());
         let module_name = ids.as_ref().map(|i| i.module_name.clone());
         let module = ids.as_ref().map(|i| FormModule {
             name: i.module_name.clone(),
@@ -3581,11 +3748,13 @@ impl<R: RandomSource> Session<R> {
         });
         let mut warnings: Vec<String> = added_warning.into_iter().collect();
         let names = read_commands(answer)?;
+        let command_chains = read_command_chains(answer)?;
         let modifying = read_modifying(answer)?;
-        let needs_client = names.iter().any(|(_, h)| match h.as_slice() {
-            [one] => find_method(&methods, one).is_none(),
-            _ => false,
-        });
+        let needs_client = all_ids.len() > 1
+            || names.iter().any(|(_, h)| match h.as_slice() {
+                [one] => find_method(&methods, one).is_none(),
+                _ => false,
+            });
         let client = match (&client_id, needs_client || always_client) {
             (Some(id), true) => match self.module_source(id) {
                 Ok(s) => Some(s.text),
@@ -3614,6 +3783,44 @@ impl<R: RandomSource> Session<R> {
             },
             (ctx, _) => ctx.clone(),
         };
+        let mut ext_modules = Vec::new();
+        if needs_client || always_client {
+            for ext_id in all_ids.iter().skip(1) {
+                let ext_ctx = match self.module_source(&ext_id.context) {
+                    Ok(s) => xml::plain_text(&s.text),
+                    Err(e) => {
+                        warnings.push(format!(
+                            "the extension client module {} was not read: {e}",
+                            ext_id.module_name
+                        ));
+                        continue;
+                    }
+                };
+                let ext_text = match ext_id.without_context.as_ref().filter(|_| with_wo) {
+                    Some(wo_id) => match self.module_source(wo_id) {
+                        Ok(s) => merge_parts(&ext_ctx, &xml::plain_text(&s.text)),
+                        Err(e) => {
+                            warnings.push(format!(
+                                "the extension out-of-context module {} was not read: {e}",
+                                ext_id.module_name
+                            ));
+                            ext_ctx
+                        }
+                    },
+                    None => ext_ctx,
+                };
+                let extension = ext_id
+                    .module_name
+                    .split_once(' ')
+                    .map(|(ext, _)| ext.to_string())
+                    .unwrap_or_else(|| ext_id.context.extension().unwrap_or_default().to_string());
+                ext_modules.push(FormExtModule {
+                    extension,
+                    module_name: ext_id.module_name.clone(),
+                    text: ext_text,
+                });
+            }
+        }
         let modules = match modules::parse_defs(defs) {
             Ok(m) => m,
             Err(e) => {
@@ -3623,12 +3830,18 @@ impl<R: RandomSource> Session<R> {
                 Vec::new()
             }
         };
+        let ext_texts: Vec<String> = ext_modules.iter().map(|m| m.text.clone()).collect();
         let mut common_texts = calls::CommonTexts::default();
         let commands = {
             let mut fetch = |id: &ModuleId| self.client_module_text(id);
             let mut commons = calls::Commons::new(&modules, &mut common_texts, &mut fetch);
-            let commands =
-                commands_with(answer, &methods, full_text.as_deref(), Some(&mut commons))?;
+            let commands = commands_with(
+                answer,
+                &methods,
+                full_text.as_deref(),
+                &ext_texts,
+                Some(&mut commons),
+            )?;
             warnings.append(&mut commons.warnings);
             commands
         };
@@ -3644,8 +3857,10 @@ impl<R: RandomSource> Session<R> {
             attributes: st.attrs.clone(),
             methods,
             commands,
+            command_ids: read_command_ids(answer),
             warnings,
             module,
+            has_ext_modules: !ext_modules.is_empty(),
             variant_key: Document::parse(&xml::value_text(answer))
                 .ok()
                 .and_then(|d| items::form_variant_key(d.root_element())),
@@ -3682,6 +3897,8 @@ impl<R: RandomSource> Session<R> {
             types,
             has_module: client_id.is_some(),
             client_text: full_text,
+            ext_modules,
+            command_chains,
             whole_module,
             common_texts,
             module_name,
@@ -3699,6 +3916,8 @@ impl<R: RandomSource> Session<R> {
             tree_tables: Vec::new(),
             defs: defs.to_vec(),
             events: None,
+            event_chains: None,
+            all_event_chains: None,
             sheet_answers: Vec::new(),
             user_types: crate::dcs::user_setting_types(answer),
             states: Vec::new(),

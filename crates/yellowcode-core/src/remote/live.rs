@@ -73,6 +73,7 @@ const TABLE_CLEAR_MARKS: &str = "daf40cdf-c477-48c5-9627-57d5450e1f3d";
 const TABLE_FIND: &str = "c0519548-2a9a-44de-a25e-faf01e089d4d";
 const TABLE_OUTPUT_LIST: &str = "49602716-fea6-497f-8047-726404038857";
 const DLIST_OUTPUT_LIST: &str = "825c1c15-ef8f-47ab-b002-e6b84b3e5b10";
+const DLIST_SET_DATE_INTERVAL: &str = "daa306cd-a78a-4e74-a14c-739daba624cb";
 
 #[derive(Default)]
 pub struct IdleRun {
@@ -118,6 +119,7 @@ pub struct LiveForms {
     search_history: Vec<(String, String, String)>,
     view_modes: Vec<(usize, String, onec_client::dlist::ListViewMode)>,
     command_events: Vec<onec_client::ClientEvent>,
+    command_outcome: Option<onec_client::ClientOutcome>,
 }
 
 pub type CopyTarget = (String, Vec<(String, onec_client::Value)>);
@@ -162,6 +164,7 @@ impl LiveForms {
             search_history: Vec::new(),
             view_modes: Vec::new(),
             command_events: Vec::new(),
+            command_outcome: None,
         }
     }
 
@@ -475,6 +478,35 @@ impl LiveForms {
         self.session
             .take()
             .ok_or_else(|| SessionError::Protocol("the session of the client is lost".into()))
+    }
+
+    pub fn sheet_documents(&mut self, k: usize) -> Vec<onec_client::session::ReportSheet> {
+        let Some(Some(live)) = self.forms.get_mut(k) else {
+            return Vec::new();
+        };
+        if let Some(session) = self.session.as_mut() {
+            session.form_documents(&mut live.run, onec_client::spreadsheet::DEFAULT_LIMITS);
+        }
+        live.run.view().documents.clone()
+    }
+
+    pub fn upload_external(
+        &mut self,
+        kind: onec_client::extmd::ExternalFileKind,
+        local_path: &str,
+        bytes: &[u8],
+    ) -> Result<onec_client::extmd::ExternalUpload, SessionError> {
+        let mut session = self.take()?;
+        let r = session.upload_external(kind, local_path, bytes);
+        self.session = Some(session);
+        r
+    }
+
+    pub fn allow_opersec(&mut self, sign: &str, oper: u32) -> Result<(), SessionError> {
+        let mut session = self.take()?;
+        let r = session.allow_opersec(sign, oper);
+        self.session = Some(session);
+        r
     }
 
     pub fn open(&mut self, target: &FormTarget) -> Result<Opened, SessionError> {
@@ -1191,17 +1223,22 @@ impl LiveForms {
                 return Err(e.to_string());
             }
         };
-        let (session, events, r) = command_link_live(session, link, &opts, &mut state);
+        let (session, events, outcome, r) = command_link_live(session, link, &opts, &mut state);
         self.session = Some(session);
         state.keep_opened = false;
         self.adopt(&mut state, &opts, None);
         self.state = state;
         self.command_events = events;
+        self.command_outcome = outcome;
         r
     }
 
     pub fn take_command_events(&mut self) -> Vec<onec_client::ClientEvent> {
         std::mem::take(&mut self.command_events)
+    }
+
+    pub fn take_command_outcome(&mut self) -> Option<onec_client::ClientOutcome> {
+        self.command_outcome.take()
     }
 
     pub fn load_cmi(&mut self) -> Result<Vec<onec_client::metadata::MdSection>, String> {
@@ -1562,9 +1599,17 @@ impl LiveForms {
         else {
             return Ok(None);
         };
+        let is_v85 = self
+            .session()
+            .is_some_and(onec_client::Session::is_interface_85);
         if let Some((_, key)) = PLATFORM_FORMS.iter().find(|(c, _)| *c == command) {
+            let target = if *key == "sysForm:PeriodList" && is_v85 {
+                "sysForm:PeriodList85"
+            } else {
+                *key
+            };
             return Ok(Some(PlatformTarget {
-                target: (*key).to_string(),
+                target: target.to_string(),
                 params: Vec::new(),
                 raw: Vec::new(),
                 modal: true,
@@ -1583,6 +1628,11 @@ impl LiveForms {
             let target = match uuid {
                 TABLE_FIND => Some("sysForm:UniversalListFindExtForm"),
                 TABLE_OUTPUT_LIST | DLIST_OUTPUT_LIST => Some("sysForm:UniversalListOutput"),
+                DLIST_SET_DATE_INTERVAL => Some(if is_v85 {
+                    "sysForm:PeriodList85"
+                } else {
+                    "sysForm:PeriodList"
+                }),
                 _ => None,
             };
             if let Some(target) = target {
@@ -3037,10 +3087,14 @@ impl LiveForms {
     }
 
     pub fn view(&self, k: usize) -> Option<FormView> {
+        let is_v85 = self
+            .session
+            .as_ref()
+            .is_some_and(onec_client::Session::is_interface_85);
         self.forms.get(k)?.as_ref().map(|l| {
             let mut v = l.run.snapshot_with(&l.pending);
             v.modified = l.modified;
-            if l.modified {
+            if l.modified && !is_v85 {
                 v.title = v.title.map(|t| format!("{t} *"));
             }
             for (f, table, title) in &self.search_history {

@@ -35,7 +35,8 @@ impl<'a> PhaseContext<'a> {
     }
 
     pub(crate) const fn enabled(self) -> bool {
-        self.memory.is_some()
+        let _ = self;
+        true
     }
 
     fn fields(
@@ -107,44 +108,43 @@ impl<'a> PhaseContext<'a> {
     }
 
     pub(crate) fn validate_trusted(self, stmt: &StmtS, ctx: &BindCtx<'_>) -> Result<(), ExecError> {
-        let Some(memory) = self.memory else {
-            return Ok(());
-        };
         let schema = ctx.schema;
         let mut inner_to_outer = std::collections::HashMap::new();
-        fn collect_inner(
-            rel: &crate::ir::Rel,
-            map: &mut std::collections::HashMap<crate::ir::SrcId, crate::ir::SrcId>,
-        ) {
-            match rel {
-                crate::ir::Rel::RegisterVt(v)
-                | crate::ir::Rel::Slice(v)
-                | crate::ir::Rel::RunningBalance(v) => {
-                    map.insert(v.inner, v.src);
-                }
-                crate::ir::Rel::Subquery { input, .. }
-                | crate::ir::Rel::Filter { input, .. }
-                | crate::ir::Rel::Aggregate { input, .. }
-                | crate::ir::Rel::Project { input, .. }
-                | crate::ir::Rel::Distinct(input)
-                | crate::ir::Rel::Sort { input, .. }
-                | crate::ir::Rel::Top { input, .. }
-                | crate::ir::Rel::Hierarchy { input, .. } => collect_inner(input, map),
-                crate::ir::Rel::Join { l, r, .. } => {
-                    collect_inner(l, map);
-                    collect_inner(r, map);
-                }
-                crate::ir::Rel::Union { parts, .. } => {
-                    for p in parts {
-                        collect_inner(p, map);
+        let collect_inner =
+            |root: &crate::ir::Rel,
+             map: &mut std::collections::HashMap<crate::ir::SrcId, crate::ir::SrcId>| {
+                let mut stack = vec![root];
+                while let Some(rel) = stack.pop() {
+                    match rel {
+                        crate::ir::Rel::RegisterVt(v)
+                        | crate::ir::Rel::Slice(v)
+                        | crate::ir::Rel::RunningBalance(v) => {
+                            map.insert(v.inner, v.src);
+                        }
+                        crate::ir::Rel::Subquery { input, .. }
+                        | crate::ir::Rel::Filter { input, .. }
+                        | crate::ir::Rel::Aggregate { input, .. }
+                        | crate::ir::Rel::Project { input, .. }
+                        | crate::ir::Rel::Distinct(input)
+                        | crate::ir::Rel::Sort { input, .. }
+                        | crate::ir::Rel::Top { input, .. }
+                        | crate::ir::Rel::Hierarchy { input, .. } => stack.push(input),
+                        crate::ir::Rel::Join { l, r, .. } => {
+                            stack.push(r);
+                            stack.push(l);
+                        }
+                        crate::ir::Rel::Union { parts, .. } => {
+                            for p in parts.iter().rev() {
+                                stack.push(p);
+                            }
+                        }
+                        crate::ir::Rel::Empty
+                        | crate::ir::Rel::Scan { .. }
+                        | crate::ir::Rel::TempScan { .. }
+                        | crate::ir::Rel::ParamScan { .. } => {}
                     }
                 }
-                crate::ir::Rel::Empty
-                | crate::ir::Rel::Scan { .. }
-                | crate::ir::Rel::TempScan { .. }
-                | crate::ir::Rel::ParamScan { .. } => {}
-            }
-        }
+            };
         collect_inner(&stmt.root, &mut inner_to_outer);
         for rows in stmt.nested.iter().filter_map(|n| n.rows.as_ref()) {
             collect_inner(&rows.scan, &mut inner_to_outer);
@@ -178,10 +178,22 @@ impl<'a> PhaseContext<'a> {
             if !has_ext {
                 continue;
             }
-            let mut roles = BudgetedVec::new(&memory.budget, Category::Execution)
-                .map_err(crate::lower::accounting_balance_payload::memory_error)?;
-            let mut resources = BudgetedVec::new(&memory.budget, Category::Execution)
-                .map_err(crate::lower::accounting_balance_payload::memory_error)?;
+            let mut managed_roles = self
+                .memory
+                .map(|memory| {
+                    BudgetedVec::new(&memory.budget, Category::Execution)
+                        .map_err(crate::lower::accounting_balance_payload::memory_error)
+                })
+                .transpose()?;
+            let mut managed_resources = self
+                .memory
+                .map(|memory| {
+                    BudgetedVec::new(&memory.budget, Category::Execution)
+                        .map_err(crate::lower::accounting_balance_payload::memory_error)
+                })
+                .transpose()?;
+            let mut plain_roles = Vec::new();
+            let mut plain_resources = Vec::new();
             let mut result = Ok(());
             for src in std::iter::once(source.id).chain(inner_id) {
                 self.fields(stmt, table, Some(src), |field| {
@@ -189,27 +201,42 @@ impl<'a> PhaseContext<'a> {
                         return;
                     }
                     if let Some(field) = schema.field(table, field) {
-                        if let FieldRole::Std(role) = field.role
-                            && !roles.contains(&role)
-                        {
-                            result = roles
-                                .try_push(role)
-                                .map_err(crate::lower::accounting_balance_payload::memory_error);
+                        if let FieldRole::Std(role) = field.role {
+                            if let Some(roles) = managed_roles.as_mut() {
+                                if !roles.contains(&role) {
+                                    result = roles.try_push(role).map_err(
+                                        crate::lower::accounting_balance_payload::memory_error,
+                                    );
+                                }
+                            } else if !plain_roles.contains(&role) {
+                                plain_roles.push(role);
+                            }
                         }
                         if result.is_ok()
                             && let Some(md) = field.md
-                            && !resources.contains(&md)
                         {
-                            result = resources
-                                .try_push(md)
-                                .map_err(crate::lower::accounting_balance_payload::memory_error);
+                            if let Some(resources) = managed_resources.as_mut() {
+                                if !resources.contains(&md) {
+                                    result = resources.try_push(md).map_err(
+                                        crate::lower::accounting_balance_payload::memory_error,
+                                    );
+                                }
+                            } else if !plain_resources.contains(&md) {
+                                plain_resources.push(md);
+                            }
                         }
                     }
                 });
             }
             result?;
+            let roles: &[crate::StdRole] = managed_roles
+                .as_ref()
+                .map_or(plain_roles.as_slice(), |v| v.as_slice());
+            let resources: &[brace::Guid] = managed_resources
+                .as_ref()
+                .map_or(plain_resources.as_slice(), |v| v.as_slice());
             let all = source.all_fields;
-            crate::lower::balance_form(ctx.schema, table, all, &roles, &resources, self)?;
+            crate::lower::balance_form(ctx.schema, table, all, roles, resources, self)?;
             let inputs = crate::lower::balance_inputs(ctx.schema, ctx.storage, ctx.map, table)?;
             crate::lower::balance_dims(
                 ctx.schema,
@@ -217,17 +244,17 @@ impl<'a> PhaseContext<'a> {
                 ctx.map,
                 table,
                 &inputs,
-                &resources,
+                resources,
             )?;
-            crate::lower::balance_resources(ctx.schema, ctx.map, table, &inputs, &resources)?;
+            crate::lower::balance_resources(ctx.schema, ctx.map, table, &inputs, resources)?;
             crate::lower::balance_ext1_static_inputs(
                 ctx.schema,
                 ctx.storage,
                 ctx.map,
                 table,
                 &inputs,
-                &roles,
-                &resources,
+                roles,
+                resources,
             )?;
         }
         Ok(())

@@ -1,4 +1,4 @@
-use super::handlers::HandlerPlace;
+use super::handlers::{FormEventChain, HandlerPlace};
 use super::{FormError, FormRun, refused};
 use crate::write::same_name;
 
@@ -8,6 +8,7 @@ pub struct EventPlan {
     pub item: Option<(i64, String)>,
     pub event_en: Option<&'static str>,
     pub handler: String,
+    pub chain: FormEventChain,
     pub page: Option<(i64, String)>,
     pub text: Option<String>,
 }
@@ -51,9 +52,9 @@ impl FormRun {
             .filter(|h| names_event(ev, &h.event_id, h.event_en, h.event))
             .collect();
         let whose = item.map_or_else(|| "the form".to_string(), |i| format!("the item {i}"));
-        let h = match found.as_slice() {
-            [one] => *one,
-            [] => {
+        let h = match found.first().copied() {
+            Some(one) => one,
+            None => {
                 let events: Vec<&str> = handlers.iter().map(|h| h.event_name()).collect();
                 return Err(refused(format!(
                     "--event {target}: {whose} has no handler of the event {ev}; its events with handlers: {}",
@@ -64,27 +65,23 @@ impl FormRun {
                     }
                 )));
             }
-            _ => {
-                return Err(refused(format!(
-                    "--event {target}: the event has {} handlers (an extension): not implemented",
-                    found.len()
-                )));
-            }
         };
-        match &h.place {
-            HandlerPlace::Client => {}
-            HandlerPlace::Server => {
-                return Err(refused(format!(
-                    "--event {target}: its handler {} runs on the server (an event of the server is not run by \
-                     --event; a server method of the form is called by --call)",
-                    h.handler
-                )));
-            }
-            HandlerPlace::Unknown(r) => {
-                return Err(refused(format!(
-                    "--event {target}: its handler {} is not known: {r}",
-                    h.handler
-                )));
+        for entry in &found {
+            match &entry.place {
+                HandlerPlace::Client => {}
+                HandlerPlace::Server => {
+                    return Err(refused(format!(
+                        "--event {target}: its handler {} runs on the server (an event of the server is not run by \
+                         --event; a server method of the form is called by --call)",
+                        entry.handler
+                    )));
+                }
+                HandlerPlace::Unknown(r) => {
+                    return Err(refused(format!(
+                        "--event {target}: its handler {} is not known: {r}",
+                        entry.handler
+                    )));
+                }
             }
         }
         let item_of = match &h.item {
@@ -150,11 +147,30 @@ impl FormRun {
             Some(i) => format!("{i}.{}", h.event_name()),
             None => h.event_name().to_string(),
         };
+        let chain = self
+            .item_event_chain(h.item.as_deref(), &h.event_id)
+            .cloned()
+            .unwrap_or_else(|| FormEventChain {
+                slots: found
+                    .iter()
+                    .map(|entry| {
+                        let ct = match entry.call_type.as_deref() {
+                            Some("After") => super::handlers::HandlerCallType::After,
+                            Some("Override") => super::handlers::HandlerCallType::Override,
+                            _ => super::handlers::HandlerCallType::Before,
+                        };
+                        super::handlers::EventHandlerSlot {
+                            handlers: vec![(entry.handler.clone(), ct)],
+                        }
+                    })
+                    .collect(),
+            });
         Ok(EventPlan {
             target: shown,
             item: item_of,
             event_en: h.event_en,
             handler: h.handler.clone(),
+            chain,
             page,
             text,
         })

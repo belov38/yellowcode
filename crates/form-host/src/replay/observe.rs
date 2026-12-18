@@ -91,6 +91,72 @@ pub(super) fn home_form_ids(cfg: &Configuration) -> Vec<(String, String)> {
     out
 }
 
+pub(super) fn home_tab_title_85(cfg: &Configuration) -> Option<String> {
+    let (_, guid_str) = home_form_ids(cfg).into_iter().next()?;
+    let id = brace::Guid::parse(&guid_str)?;
+    if let Some(xml) = crate::proto::descr::form_xml_text(cfg, id)
+        && let Ok(doc) = roxmltree::Document::parse(&xml)
+    {
+        let root = doc.root_element();
+        let show_title = root
+            .children()
+            .find(|n| n.tag_name().name() == "ShowTitle")
+            .and_then(|n| n.text())
+            .map(str::trim);
+        if show_title == Some("false") {
+            return None;
+        }
+        if let Some(title_node) = root.children().find(|n| n.tag_name().name() == "Title") {
+            let mut first = None;
+            for item in title_node
+                .children()
+                .filter(|n| n.tag_name().name() == "item")
+            {
+                let lang = item
+                    .children()
+                    .find(|n| n.tag_name().name() == "lang")
+                    .and_then(|n| n.text())
+                    .map(str::trim);
+                let content = item
+                    .children()
+                    .find(|n| n.tag_name().name() == "content")
+                    .and_then(|n| n.text())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(text) = content {
+                    if lang == Some("ru") {
+                        return Some(text.to_string());
+                    }
+                    if first.is_none() {
+                        first = Some(text.to_string());
+                    }
+                }
+            }
+            if let Some(text) = first {
+                return Some(text);
+            }
+        }
+    }
+    for o in &cfg.objects {
+        if o.kind == MdKind::CommonForm && o.id == id {
+            return synonym_of(&o.props)
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some(o.name.clone()));
+        }
+        if let Some(f) = o
+            .forms
+            .iter()
+            .find(|f| f.kind == SubKind::Form && f.id == id)
+        {
+            return synonym_of(&o.props)
+                .filter(|s| !s.is_empty())
+                .or_else(|| synonym_of(&f.props).filter(|s| !s.is_empty()))
+                .or_else(|| Some(o.name.clone()));
+        }
+    }
+    None
+}
+
 fn kind_of(it: &FormItem) -> Option<(&'static str, &'static str)> {
     let kind = it.kind.as_deref().unwrap_or("");
     Some(match it.tag.as_str() {
@@ -642,7 +708,12 @@ fn formatted_document_checked(it: &FormItem) -> bool {
 }
 
 fn spreadsheet_window(view: &FormView) -> bool {
-    view.names.iter().any(|n| n == "SpreadsheetDocumentForm")
+    view.names.iter().any(|n| {
+        matches!(
+            n.as_str(),
+            "SpreadsheetDocumentForm" | "SpreadsheetDocumentForm85"
+        )
+    })
 }
 
 fn formatted_document_title(it: &FormItem) -> Option<String> {
@@ -1473,7 +1544,7 @@ fn formatted_field_text(
     if in_table {
         return J::Null;
     }
-    let Some(path) = field_path(item, client, generated) else {
+    let Some(path) = field_path(item, client, generated || view.has_ext_modules) else {
         return json!("");
     };
     let text = view
@@ -1711,7 +1782,7 @@ fn current_data_field_text(
     if in_table {
         return None;
     }
-    let path = field_path(d_item, client, cx.desc.is_none())?;
+    let path = field_path(d_item, client, cx.desc.is_none() || cx.view.has_ext_modules)?;
     let (table_name, rest) = parse_current_data_path(path)?;
 
     if !cx.client && client.kind.as_deref() == Some("LabelField") {
@@ -1803,7 +1874,7 @@ fn field_text(
     if in_table {
         return J::Null;
     }
-    let Some(path) = field_path(item, client, generated) else {
+    let Some(path) = field_path(item, client, generated || view.has_ext_modules) else {
         return json!("");
     };
     match path_value(view, path).and_then(|v| value_text(p, v)) {
@@ -3018,7 +3089,11 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
         return J::Object(row);
     }
     let root = tv.row == Some(onec_client::Value::Undefined);
+    let layout = cx.view.layout.as_ref();
+    let v85_grid = is_v85(cx);
+    let dlist_main_field = layout.and_then(|l| l.dlist_main_field(&table.name));
     let mut row = Map::new();
+    let mut first_visible_col = true;
     for o in below {
         let shown = o["t"] == "field" && o["visible"] == json!(true);
         let Some(title) = o["title"].as_str().filter(|t| shown && !t.is_empty()) else {
@@ -3033,6 +3108,8 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
         if it.kind.as_deref() == Some("PictureField") {
             continue;
         }
+        let is_first_col = first_visible_col;
+        first_visible_col = false;
         let d_item = cx.desc.and_then(|d| d.find(&it.name));
         let Some(path) = field_path(d_item, it, true) else {
             return J::Null;
@@ -3050,9 +3127,7 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
             return J::Null;
         };
         let format = it.format.as_deref().or_else(|| {
-            cx.view
-                .layout
-                .as_ref()
+            layout
                 .and_then(|l| l.column_formats.get(&it.name))
                 .map(String::as_str)
         });
@@ -3062,14 +3137,111 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
         else {
             return J::Null;
         };
-        let text = if cell_hidden(cx, &it.name, path, &tv.cells) {
+        let mut text = if cell_hidden(cx, &it.name, path, &tv.cells) {
             String::new()
         } else {
             text
         };
+        if v85_grid
+            && !root
+            && text.is_empty()
+            && let Some(l) = layout
+            && v85_cell_hover_emdash(
+                cx,
+                l,
+                table,
+                it,
+                cell,
+                field,
+                dlist_main_field,
+                is_first_col,
+            )
+        {
+            text = "\u{2014}".to_string();
+        }
         row.insert(title.to_string(), json!(text));
     }
     J::Object(row)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v85_cell_hover_emdash(
+    cx: &Cx<'_>,
+    layout: &onec_client::FormLayout,
+    table: &FormItem,
+    col: &FormItem,
+    cell: &onec_client::formcall::RowCell,
+    field: &str,
+    main_field: Option<&str>,
+    is_first_col: bool,
+) -> bool {
+    if matches!(col.kind.as_deref(), Some("CheckBoxField" | "PictureField"))
+        || matches!(layout.column_mode(&col.name), Some("CheckBox" | "Picture"))
+    {
+        return false;
+    }
+    if layout.column_explicit_hyperlink(&col.name) {
+        return false;
+    }
+    if layout.column_hyperlink_display_variant(&col.name) == Some("Always") {
+        return false;
+    }
+    let is_single_col = || -> bool {
+        let Some(mf) = main_field else {
+            return is_first_col;
+        };
+        if crate::names::same(&cell.ru, mf)
+            || crate::names::same(&cell.en, mf)
+            || crate::names::same(field, mf)
+        {
+            return true;
+        }
+        if let Some(parent_id) = col.parent
+            && let Some(parent) = cx.items.iter().find(|i| i.id == parent_id)
+            && parent.kind.as_deref() == Some("ColumnGroup")
+            && parent.grouping.as_deref() == Some("InCell")
+        {
+            return cx
+                .items
+                .iter()
+                .filter(|c| c.parent == Some(parent_id) && c.tag == "field")
+                .any(|sib| {
+                    let sib_desc = cx.desc.and_then(|d| d.find(&sib.name));
+                    field_path(sib_desc, sib, true).is_some_and(|p| {
+                        let f = p.rsplit('.').next().unwrap_or(p);
+                        crate::names::same(f, mf)
+                            || cx.view.current.as_ref().is_some_and(|cur| {
+                                cur.tables
+                                    .iter()
+                                    .find(|t| t.table == table.name)
+                                    .is_some_and(|tv| {
+                                        tv.cells.iter().any(|c| {
+                                            (crate::names::same(&c.ru, f)
+                                                || crate::names::same(&c.en, f))
+                                                && (crate::names::same(&c.ru, mf)
+                                                    || crate::names::same(&c.en, mf))
+                                        })
+                                    })
+                            })
+                    })
+                });
+        }
+        false
+    };
+    match layout.column_hyperlink_repr(&col.name) {
+        Some("DontShow") => false,
+        Some("Show") => true,
+        _ => match layout.table_cell_hyperlinks_repr(&table.name) {
+            Some("DontShow") => false,
+            Some("ForAll") => true,
+            Some("AutoForSingle") => is_single_col(),
+            _ => {
+                layout.is_dlist_table(&table.name)
+                    && !layout.table_choice_mode(&table.name)
+                    && is_single_col()
+            }
+        },
+    }
 }
 
 fn list_row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> Option<J> {
@@ -3548,12 +3720,15 @@ fn platform_form(cx: &Cx<'_>) -> bool {
     cx.desc.is_none()
         && !name.is_empty()
         && !name.contains('.')
-        && !matches!(name.as_str(), "MessageBox" | "ErrorWindow")
+        && !matches!(name.as_str(), "MessageBox" | "MessageBox85" | "ErrorWindow")
 }
 
 fn managed_usual_group(cx: &Cx<'_>, it: &FormItem) -> bool {
     it.kind.as_deref() == Some("UsualGroup")
-        && !matches!(russian_name(cx.view).as_str(), "MessageBox" | "ErrorWindow")
+        && !matches!(
+            russian_name(cx.view).as_str(),
+            "MessageBox" | "MessageBox85" | "ErrorWindow"
+        )
 }
 
 fn has_visible_content_child(cx: &Cx<'_>, it: &FormItem) -> bool {
@@ -3572,6 +3747,194 @@ fn has_visible_content_child(cx: &Cx<'_>, it: &FormItem) -> bool {
         })
 }
 
+fn is_v85(cx: &Cx<'_>) -> bool {
+    cx.view.layout.as_ref().is_some_and(|l| l.v85) || super::interface_85(cx.presenter.cfg)
+}
+
+fn group_repr_has_control(cx: &Cx<'_>, it: &FormItem, behavior: Option<&str>) -> bool {
+    if let Some(layout) = cx.view.layout.as_ref().filter(|l| l.has_typed_elems()) {
+        if !layout.shows(&it.name) {
+            return false;
+        }
+        return match layout
+            .sizes
+            .get(&it.name)
+            .and_then(|s| s.group_repr.as_deref())
+        {
+            Some("GroupBox" | "Line") => true,
+            Some("LeftLine" | "MobileMarginLeftLine") => {
+                !matches!(behavior, Some("PopUp")) && !cx.collapsed.contains(&it.name)
+            }
+            _ => false,
+        };
+    }
+    !is_v85(cx)
+        && it.separation.as_deref() == Some("StrongSeparation")
+        && !matches!(behavior, Some("PopUp"))
+}
+
+fn group_repr_extra_rows(layout: &onec_client::FormLayout, it: &FormItem) -> u32 {
+    if it.kind.as_deref() != Some("UsualGroup") {
+        return 0;
+    }
+    match layout
+        .sizes
+        .get(&it.name)
+        .and_then(|s| s.group_repr.as_deref())
+    {
+        Some("GroupBox") => 2,
+        Some("Line") => 1,
+        _ => 0,
+    }
+}
+
+fn pages_tabs_none(layout: &onec_client::FormLayout, it: &FormItem) -> bool {
+    if let Some(sz) = layout.sizes.get(&it.name) {
+        if let Some(tabs) = sz.pages_tabs.as_deref() {
+            return tabs == "None";
+        }
+        if sz.elem_type.as_deref() == Some("Pages") {
+            return false;
+        }
+    }
+    it.separation.as_deref() == Some("None") || it.representation.as_deref() == Some("None")
+}
+
+fn live_pages<'a>(
+    cx: &'a Cx<'a>,
+    layout: &'a onec_client::FormLayout,
+    pages: &'a FormItem,
+) -> impl Iterator<Item = &'a FormItem> + 'a {
+    cx.items.iter().filter(move |c| {
+        c.parent == Some(pages.id)
+            && !c.predefined
+            && c.visible
+            && !user_hidden_created(c)
+            && !off_layout(cx, c)
+            && layout.shows(&c.name)
+    })
+}
+
+fn laid_flag85(
+    cx: &Cx<'_>,
+    layout: &onec_client::FormLayout,
+    it: &FormItem,
+    hip_collapsed: bool,
+    depth: u32,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let own = layout.sizes.get(&it.name);
+    let elem_type = own.and_then(|s| s.elem_type.as_deref());
+    match elem_type {
+        Some("Table" | "TextDoc" | "Calendar" | "Period") => return true,
+        Some("Pages") => {
+            if !pages_tabs_none(layout, it) {
+                return true;
+            }
+            return live_pages(cx, layout, it)
+                .any(|c| laid_flag85(cx, layout, c, hip_collapsed, depth + 1));
+        }
+        Some("TextBox") => return own.is_some_and(|s| s.multi_line),
+        Some(
+            "Moxel" | "HTML" | "FormattedDoc" | "Planner" | "Chart" | "GanttChart" | "Dendrogram"
+            | "Flowchart" | "GeographicalMap" | "PDFDocument" | "Image",
+        ) => return laid_rows_at(cx, layout, it, hip_collapsed, depth) > 1,
+        Some("ProgressBar" | "TrackBar") => {
+            return own.and_then(|s| s.orientation.as_deref()) == Some("Vertical");
+        }
+        Some("Tumbler") => {
+            if is_v85(cx) {
+                return false;
+            }
+            return laid_rows_at(cx, layout, it, hip_collapsed, depth) > 1;
+        }
+        Some("RadioGroup") => {
+            if laid_rows_at(cx, layout, it, hip_collapsed, depth) > 1 {
+                return true;
+            }
+            let items = own.map_or(0, |s| s.radio_items);
+            if items <= 1 {
+                return false;
+            }
+            return own.is_some_and(|s| {
+                s.orientation.as_deref() == Some("Vertical") || s.columns_count == Some(1)
+            });
+        }
+        Some(
+            "Label"
+            | "CheckBox"
+            | "Switcher"
+            | "Button"
+            | "CommandBar"
+            | "ViewStatus"
+            | "TableColumn"
+            | "TableColumnsGroup"
+            | "HippoLayHierarchyPanel"
+            | "HippoLayVerticalScrollPanel",
+        ) => {
+            return false;
+        }
+        Some("LogGroup" | "Page" | "SeparatePanel" | "Panel" | "Form") => {
+            if laid_size(layout, it)
+                .and_then(|s| s.height)
+                .is_some_and(|h| h > 0)
+            {
+                return false;
+            }
+            return shown_children(cx, it)
+                .filter(|c| layout.shows(&c.name))
+                .any(|c| laid_flag85(cx, layout, c, hip_collapsed, depth + 1));
+        }
+        _ => {}
+    }
+    if it.tag == "table" {
+        return true;
+    }
+    match it.kind.as_deref() {
+        Some("TextDocumentField" | "CalendarField" | "PeriodField") => true,
+        Some("Pages") => {
+            if !pages_tabs_none(layout, it) {
+                true
+            } else {
+                live_pages(cx, layout, it)
+                    .any(|c| laid_flag85(cx, layout, c, hip_collapsed, depth + 1))
+            }
+        }
+        Some("InputField") => own.is_some_and(|s| s.multi_line),
+        Some(
+            "SpreadSheetDocumentField"
+            | "SpreadsheetDocumentField"
+            | "HTMLDocumentField"
+            | "FormattedDocumentField"
+            | "PlannerField"
+            | "ChartField"
+            | "GanttChartField"
+            | "DendrogramField"
+            | "GraphicalSchemaField"
+            | "GeographicalSchemaField"
+            | "PictureField"
+            | "Picture",
+        ) => laid_rows_at(cx, layout, it, hip_collapsed, depth) > 1,
+        Some("ProgressBarField" | "TrackBarField") => {
+            own.and_then(|s| s.orientation.as_deref()) == Some("Vertical")
+        }
+        Some("UsualGroup" | "Page") => {
+            if laid_size(layout, it)
+                .and_then(|s| s.height)
+                .is_some_and(|h| h > 0)
+            {
+                return false;
+            }
+            shown_children(cx, it)
+                .filter(|c| layout.shows(&c.name))
+                .any(|c| laid_flag85(cx, layout, c, hip_collapsed, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 fn group_has_element(cx: &Cx<'_>, d: &Item) -> bool {
     if !shown(cx, d) {
         return false;
@@ -3579,12 +3942,24 @@ fn group_has_element(cx: &Cx<'_>, d: &Item) -> bool {
     let titled = d.props.show_title != Some(false) && d.props.title.is_some();
     let (behavior, back) = cx.groups.get(&d.name).cloned().unwrap_or_default();
     let item = cx.items.iter().find(|i| i.name == d.name);
+    let layout = cx.view.layout.as_ref();
+    let v85 = is_v85(cx);
     let live_back = item.is_some_and(|g| g.has_back_color)
-        || cx
-            .view
-            .layout
-            .as_ref()
-            .is_some_and(|l| l.group_back_color.contains(&d.name));
+        || layout.is_some_and(|l| l.group_back_color.contains(&d.name));
+    let scroll_or_card = layout.is_some_and(|l| {
+        (behavior.as_deref() != Some("PopUp") && l.group_scroll_on_compress.contains(&d.name))
+            || l.group_separate_panel.contains(&d.name)
+            || (v85
+                && (l.group_show_as_card.contains(&d.name)
+                    || l.group_collapsible_btn_in_parent.contains(&d.name)))
+    });
+    let repr_control = item.is_some_and(|g| {
+        has_visible_content_child(cx, g)
+            && !in_hidden_group(cx, g)
+            && !in_collapsed(cx, g)
+            && !emptied_group(cx, g)
+            && group_repr_has_control(cx, g, behavior.as_deref())
+    });
     let live_fixed_width = item.is_some_and(|it| {
         it.width.is_some_and(|w| w > 0)
             && it.hor_stretch != Some(true)
@@ -3592,7 +3967,13 @@ fn group_has_element(cx: &Cx<'_>, d: &Item) -> bool {
             && !in_collapsed(cx, it)
             && !emptied_group(cx, it)
     });
-    if titled || matches!(behavior.as_deref(), Some("Collapsible" | "PopUp")) || back || live_back {
+    if titled
+        || matches!(behavior.as_deref(), Some("Collapsible" | "PopUp"))
+        || back
+        || live_back
+        || scroll_or_card
+        || repr_control
+    {
         return true;
     }
     let horizontal = !matches!(d.props.group, None | Some(form_model::GroupKind::Vertical));
@@ -3602,7 +3983,7 @@ fn group_has_element(cx: &Cx<'_>, d: &Item) -> bool {
     if live_fixed_width {
         return true;
     }
-    horizontal && item.is_some_and(|g| child_rows(cx, g).filter(|r| *r >= 2).count() >= 2)
+    !v85 && horizontal && item.is_some_and(|g| child_rows(cx, g).filter(|r| *r >= 2).count() >= 2)
 }
 
 fn shown_children<'a>(cx: &'a Cx<'a>, g: &'a FormItem) -> impl Iterator<Item = &'a FormItem> + 'a {
@@ -3690,14 +4071,84 @@ fn laid_element(cx: &Cx<'_>, g: &FormItem, horizontal: bool) -> Option<bool> {
     } else {
         own.ver_spacing.as_deref()
     };
+    let direct_hsp = |c: &FormItem| {
+        c.tag != "group"
+            && !layout.sizes.contains_key(&format!("{}#title", c.name))
+            && (layout
+                .sizes
+                .get(&format!("{}#richGroup", c.name))
+                .is_some_and(|s| s.hor_stretch_priority)
+                || layout
+                    .sizes
+                    .get(&c.name)
+                    .is_some_and(|s| s.hor_stretch_priority))
+    };
+    if is_v85(cx) {
+        if spacing == Some("None") {
+            return Some(false);
+        }
+        let allow_spl = !matches!(spacing, Some("None" | "Half"));
+        let is_collapsible = |c: &FormItem| {
+            layout
+                .sizes
+                .get(&c.name)
+                .and_then(|s| s.behavior.as_deref())
+                == Some("Collapsible")
+                || c.behavior.as_deref() == Some("Collapsible")
+                || cx.groups.get(&c.name).and_then(|(b, _)| b.as_deref()) == Some("Collapsible")
+        };
+        let is_btn_in_parent = |c: &FormItem| {
+            is_collapsible(c) && layout.group_collapsible_btn_in_parent.contains(&c.name)
+        };
+        for (idx, p) in children.windows(2).enumerate() {
+            if !eff_horizontal && (is_btn_in_parent(p[1]) || (idx == 0 && is_btn_in_parent(p[0]))) {
+                continue;
+            }
+            if allow_spl {
+                let spl = if eff_horizontal {
+                    !(direct_hsp(p[0]) || direct_hsp(p[1]))
+                        && laid_soft_stretch(cx, layout, p[0], true, 0)
+                        && laid_soft_stretch(cx, layout, p[1], true, 0)
+                        && (laid_flag85(cx, layout, p[0], hip_collapsed, 0)
+                            || laid_flag85(cx, layout, p[1], hip_collapsed, 0))
+                } else {
+                    laid_soft_stretch(cx, layout, p[0], false, 0)
+                        && laid_soft_stretch(cx, layout, p[1], false, 0)
+                };
+                if spl {
+                    return Some(true);
+                }
+            }
+            let has_line = if eff_horizontal {
+                is_collapsible(p[0])
+                    || is_collapsible(p[1])
+                    || layout.group_show_as_card.contains(&p[0].name)
+            } else {
+                (is_collapsible(p[0]) && !is_btn_in_parent(p[0]))
+                    || layout.group_show_as_card.contains(&p[0].name)
+            };
+            if has_line {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
     if matches!(spacing, Some("None" | "Half" | "Single")) {
         return Some(false);
     }
-    let tall = |c: &FormItem| {
-        laid_rows_at(cx, layout, c, hip_collapsed, 0) >= 2
-            && laid_soft_stretch(cx, layout, c, eff_horizontal, 0)
+    let can_split = |a: &FormItem, b: &FormItem| {
+        if !laid_soft_stretch(cx, layout, a, eff_horizontal, 0)
+            || !laid_soft_stretch(cx, layout, b, eff_horizontal, 0)
+        {
+            return false;
+        }
+        if eff_horizontal && (direct_hsp(a) || direct_hsp(b)) {
+            return false;
+        }
+        laid_rows_at(cx, layout, a, hip_collapsed, 0) >= 2
+            && laid_rows_at(cx, layout, b, hip_collapsed, 0) >= 2
     };
-    Some(children.windows(2).any(|p| tall(p[0]) && tall(p[1])))
+    Some(children.windows(2).any(|p| can_split(p[0], p[1])))
 }
 
 fn has_hip_descendant(
@@ -3904,7 +4355,7 @@ fn laid_rows_at(
         .and_then(|s| s.height)
         .filter(|&h| h > 0)
     {
-        return apply_rich(h);
+        return apply_rich(h) + group_repr_extra_rows(layout, it);
     }
     if it.tag == "table" {
         return layout
@@ -3916,11 +4367,10 @@ fn laid_rows_at(
     }
     match it.kind.as_deref() {
         Some("Pages") => {
-            if it.representation.as_deref() != Some("None") {
+            if !pages_tabs_none(layout, it) {
                 2
             } else {
-                shown_children(cx, it)
-                    .filter(|c| layout.shows(&c.name))
+                live_pages(cx, layout, it)
                     .map(|c| laid_rows_at(cx, layout, c, hip_collapsed, depth + 1))
                     .max()
                     .unwrap_or(0)
@@ -3932,11 +4382,12 @@ fn laid_rows_at(
                 .map(|c| laid_rows_at(cx, layout, c, hip_collapsed, depth + 1));
             let vertical = matches!(it.grouping.as_deref(), None | Some("Vertical"))
                 || (hip_collapsed && it.grouping.as_deref() == Some("HorizontalIfPossible"));
-            if vertical {
+            let base = if vertical {
                 rows.sum()
             } else {
                 rows.max().unwrap_or(0)
-            }
+            };
+            base + group_repr_extra_rows(layout, it)
         }
         Some("Label") if it.tag == "decoration" => {
             let text = layout
@@ -4076,6 +4527,14 @@ fn laid_soft_stretch(
                     .as_deref()
                     .is_some_and(axis_stretches)
             } else {
+                if is_v85(cx)
+                    && it.tag == "field"
+                    && (size.and_then(|s| s.elem_type.as_deref()) == Some("TextBox")
+                        || it.kind.as_deref() == Some("InputField"))
+                    && !size.is_some_and(|s| s.multi_line)
+                {
+                    return false;
+                }
                 laid_size(layout, it)
                     .and_then(|s| s.stretch)
                     .as_deref()
@@ -4198,23 +4657,29 @@ fn created_group_has_element(cx: &Cx<'_>, it: &FormItem) -> bool {
         return false;
     }
     let titled = it.show_title != Some(false) && (it.title.is_some() || it.created);
-    let live_back = it.has_back_color
-        || cx
-            .view
-            .layout
-            .as_ref()
-            .is_some_and(|l| l.group_back_color.contains(&it.name));
+    let layout = cx.view.layout.as_ref();
+    let v85 = is_v85(cx);
+    let live_back =
+        it.has_back_color || layout.is_some_and(|l| l.group_back_color.contains(&it.name));
+    let scroll_or_card = layout.is_some_and(|l| {
+        (it.behavior.as_deref() != Some("PopUp") && l.group_scroll_on_compress.contains(&it.name))
+            || l.group_separate_panel.contains(&it.name)
+            || (v85
+                && (l.group_show_as_card.contains(&it.name)
+                    || l.group_collapsible_btn_in_parent.contains(&it.name)))
+    });
     if titled
         || matches!(it.behavior.as_deref(), Some("Collapsible" | "PopUp"))
-        || it.separation.as_deref() == Some("StrongSeparation")
+        || group_repr_has_control(cx, it, it.behavior.as_deref())
         || live_back
+        || scroll_or_card
     {
         return true;
     }
     match it.grouping.as_deref() {
         None | Some("Vertical") => laid_element(cx, it, false).unwrap_or(false),
         Some(_) => laid_element(cx, it, true)
-            .unwrap_or_else(|| child_rows(cx, it).filter(|r| *r >= 2).count() >= 2),
+            .unwrap_or_else(|| !v85 && child_rows(cx, it).filter(|r| *r >= 2).count() >= 2),
     }
 }
 
@@ -4382,7 +4847,8 @@ fn walk_live(
             && search_control_of(it, cx.items).is_some_and(|sc| {
                 !table_of(cx, it).is_some_and(|(ti, t)| dynamic_list(cx, Some(ti), t))
                     || layout.is_some_and(|l| l.has_typed_elems() && !l.has_form_item(&sc.name))
-            });
+            })
+            && !layout.is_some_and(|l| l.has_form_item(&it.name));
         let no_window = matches!(
             it.tag.as_str(),
             "searchStringRepresentationRef" | "viewStatusRepresentationRef" | "searchControlRef"
@@ -4478,20 +4944,19 @@ fn walk_live(
             }
             None if item_off_layout => String::new(),
             None if (!it.created || it.created_at_opening)
-                && (it.tag == "button"
-                    || matches!(
+                && ((it.tag == "button" && layout.is_some_and(|l| !l.has_form_item(&it.name)))
+                    || (matches!(
                         it.kind.as_deref(),
                         Some("UsualGroup" | "ButtonGroup" | "ColumnGroup" | "Pages")
-                    ))
-                && layout.is_some_and(|l| !l.shows(&it.name)) =>
+                    ) && layout.is_some_and(|l| !l.shows(&it.name)))) =>
             {
                 String::new()
             }
             None if in_off_layout_table
-                && (it.tag == "button"
+                && ((it.tag == "button" && layout.is_some_and(|l| !l.has_form_item(&it.name)))
                     || (it.tag == "group"
-                        && !matches!(it.kind.as_deref(), Some("ContextMenu"))))
-                && layout.is_some_and(|l| !l.shows(&it.name)) =>
+                        && !matches!(it.kind.as_deref(), Some("ContextMenu"))
+                        && layout.is_some_and(|l| !l.shows(&it.name)))) =>
             {
                 String::new()
             }
@@ -4931,7 +5396,7 @@ pub(super) fn error_window_items_with(title: &str, can_create_report: bool, is_v
 
 pub fn platform_form_compared(f: &J) -> Option<J> {
     let name = f.get("name")?.as_str()?;
-    if name != "MessageBox" && name != "ErrorWindow" {
+    if !matches!(name, "MessageBox" | "MessageBox85" | "ErrorWindow") {
         return None;
     }
     let items = f

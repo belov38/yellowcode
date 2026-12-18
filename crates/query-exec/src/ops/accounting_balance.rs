@@ -54,6 +54,7 @@ fn stored_number<'row>(
 
 pub(super) struct LegacyCursor<'a> {
     accounts: BTreeMap<[u8; 16], (u8, Option<bool>)>,
+    uniform_kind: u8,
     ready: bool,
     fields: Vec<FieldId>,
     chart_fields: Vec<FieldId>,
@@ -174,6 +175,7 @@ impl<'a> LegacyCursor<'a> {
         let accounts_charge = cx.mem.hold_owned(0)?;
         Ok(Self {
             accounts: BTreeMap::new(),
+            uniform_kind: 2,
             ready: false,
             fields,
             chart_fields,
@@ -505,6 +507,13 @@ impl<'a> LegacyCursor<'a> {
         if let Some(mut input) = child.take() {
             input.close(cx);
         }
+        if step.account_cond_kind {
+            let mut kinds = self.accounts.values().map(|&(k, _)| k);
+            self.uniform_kind = match kinds.next() {
+                Some(first) if first <= 1 && kinds.all(|k| k == first) => first,
+                _ => 2,
+            };
+        }
         if self.accounts.is_empty() {
             if let BalanceAreasL::Unseparated(t) = &step.areas
                 && !t.main.is_empty()
@@ -675,9 +684,14 @@ impl<'a> LegacyCursor<'a> {
             let mut out = vec![QValue::Null; width];
             *out.get_mut(raw::DIMS)
                 .ok_or_else(|| fatal("account output offset"))? = account.clone();
+            let emitted_kind = if step.account_cond_kind {
+                self.uniform_kind
+            } else {
+                kind
+            };
             *out.get_mut(raw::DIMS + 1)
                 .ok_or_else(|| fatal("kind output offset"))? =
-                QValue::Number(Number::from(u32::from(kind)));
+                QValue::Number(Number::from(u32::from(emitted_kind)));
             for (index, dim) in step.dims.iter().enumerate() {
                 let field = dim
                     .main

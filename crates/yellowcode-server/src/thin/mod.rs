@@ -3,6 +3,7 @@ mod choice_history;
 mod errors;
 pub(crate) mod evlog;
 mod extensions;
+mod extmd;
 mod favorites;
 pub mod files;
 mod forms;
@@ -138,6 +139,7 @@ struct Seance {
     options: Option<Options>,
     interface_updates: u32,
     messages: Vec<form_host::proto::KeptMessage>,
+    ext_md: Arc<std::sync::RwLock<form_host::proto::extmd::ExtMdRegistry>>,
 }
 
 struct Pending {
@@ -472,8 +474,15 @@ impl ThinServer {
             no_users: true,
         };
         let roles = app.cmi_roles_for_user(&anonymous);
+        extensions::register_adopted_forms(&app.model().config, process.extension_logic(), "ru");
+        let ext_modules = extensions::ExtModules::from_logic(process.extension_logic(), "ru");
         let model = with_access(app, roles.as_deref(), |access| {
-            Model::build_with(&app.model().config, app.store().storage(), access)
+            Model::build_with_extensions(
+                &app.model().config,
+                app.store().storage(),
+                access,
+                &ext_modules,
+            )
         })?;
         let digest = <w::Sha256 as w::Digest>::digest(
             format!("yellowcode thin user {}", model.config_id).as_bytes(),
@@ -721,7 +730,10 @@ impl ThinServer {
             },
             ("POST", "/e1cib/login") => self.login(req),
             ("POST", "/e1cib/cn") if cmd == Some("register") && live.is_some() => empty(200),
-            ("GET", p) if p.strip_prefix("/e1cib/types/") == Some(model::ANY_REF) => {
+            ("GET", p)
+                if p.strip_prefix("/e1cib/types/")
+                    .is_some_and(|id| id.eq_ignore_ascii_case(model::ANY_REF)) =>
+            {
                 match &self.model.any_ref_xml {
                     Ok(t) => cached(xml(t.clone()), "public"),
                     Err(r) => refused(&format!("набор типов cfg:AnyRef (types/<clsid>): {r}")),
@@ -766,6 +778,27 @@ impl ThinServer {
                     Some(Err(r)) => {
                         refused(&format!("типы значений характеристик (types/<clsid>): {r}"))
                     }
+                    None => refused(&format!("{method} {p}")),
+                }
+            }
+            ("GET", p)
+                if p.strip_prefix("/e1cib/types/").is_some_and(|id| {
+                    self.model
+                        .defined_types
+                        .iter()
+                        .any(|(c, _)| c.eq_ignore_ascii_case(id))
+                }) =>
+            {
+                let id = p.trim_start_matches("/e1cib/types/");
+                match self
+                    .model
+                    .defined_types
+                    .iter()
+                    .find(|(c, _)| c.eq_ignore_ascii_case(id))
+                    .map(|(_, r)| r)
+                {
+                    Some(Ok(t)) => cached(xml(t.clone()), "public"),
+                    Some(Err(r)) => refused(&format!("определяемый тип (types/<clsid>): {r}")),
                     None => refused(&format!("{method} {p}")),
                 }
             }
@@ -868,7 +901,35 @@ impl ThinServer {
                 None => cached(xml(self.model.defs_xml.clone()), "public"),
                 Some(id) => self.exports(id),
             },
-            ("GET", "/e1cib/modules/src") => self.source(query(req, "id").unwrap_or_default()),
+            ("GET", "/e1cib/modules/src") => {
+                let id = query(req, "id").unwrap_or_default();
+                if let Some(src) = self.ext_module_src(live, id) {
+                    cached(
+                        answer(200, Some("text/plain; charset=utf-8"), src),
+                        "private",
+                    )
+                } else {
+                    self.source(id)
+                }
+            }
+            ("POST", "/e1cib/extmd/report") => match live {
+                Some(l) => self.upload_external(req, l, form_host::proto::extmd::ExtMdKind::Report),
+                None => refused("загрузка внешнего отчета вне сеанса (/e1cib/extmd/report)"),
+            },
+            ("POST", "/e1cib/extmd/processing") => match live {
+                Some(l) => {
+                    self.upload_external(req, l, form_host::proto::extmd::ExtMdKind::DataProcessor)
+                }
+                None => refused("загрузка внешней обработки вне сеанса (/e1cib/extmd/processing)"),
+            },
+            ("POST", "/e1cib/opersec/insert") => match live {
+                Some(l) => self.handle_opersec(req, l, true),
+                None => refused("разрешение безопасности вне сеанса (/e1cib/opersec/insert)"),
+            },
+            ("POST", "/e1cib/opersec/check") => match live {
+                Some(l) => self.handle_opersec(req, l, false),
+                None => refused("проверка безопасности вне сеанса (/e1cib/opersec/check)"),
+            },
             ("POST", "/e1cib/modules/call") => match live {
                 Some(l) => self.call(req, l),
                 None => refused("серверный вызов вне сеанса"),
@@ -1378,6 +1439,9 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
                 options: None,
                 interface_updates: 0,
                 messages: Vec::new(),
+                ext_md: Arc::new(std::sync::RwLock::new(
+                    form_host::proto::extmd::ExtMdRegistry::new(),
+                )),
             },
         );
         let mut r = xml(body);
@@ -1619,15 +1683,27 @@ clientId=\"\" admin=\"true\"/>"
         let desktop = &m.desktop;
         let templates = self.message_templates();
         let ext = extensions::start_info(&self.process.application().options().extensions, "ru");
-        let has_ext = if ext.is_some() { "true" } else { "false" };
-        let ext_name = ext
-            .as_ref()
-            .map(|e| format!("<app:extName>{}</app:extName>", esc(&e.name)))
-            .unwrap_or_default();
-        let ext_version = ext
-            .as_ref()
-            .map(|e| format!("<app:extensionVersion>{}</app:extensionVersion>", e.version))
-            .unwrap_or_default();
+        let has_ext = if ext.has_ext { "true" } else { "false" };
+        let ext_name: String = ext
+            .ext_names
+            .iter()
+            .map(|n| format!("<app:extName>{}</app:extName>", esc(n)))
+            .collect();
+        let disabled_ext_name: String = ext
+            .disabled_ext_names
+            .iter()
+            .map(|n| format!("<app:disabledExtName>{}</app:disabledExtName>", esc(n)))
+            .collect();
+        let ext_issue: String = ext
+            .ext_issues
+            .iter()
+            .map(|n| format!("<app:extIssue>{}</app:extIssue>", esc(n)))
+            .collect();
+        let ext_version: String = ext
+            .ext_versions
+            .iter()
+            .map(|v| format!("<app:extensionVersion>{v}</app:extensionVersion>"))
+            .collect();
         let body = format!(
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
@@ -1642,8 +1718,8 @@ allowAllFunctionsMode=\"{all_functions}\" allowSaveUserData=\"{save_user_data}\"
 allowFullTextSearch=\"true\" {interface} searchFormPresent=\"false\" allowMWMNormal=\"true\" \
 allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreenWorkplace=\"true\" allowMWMKiosk=\"true\">\
 <app:navStartPoint fragment=\"{id}\" subTheme=\"0:{id}\"/>{desktop}\
-{styles}<app:fullConfName>{}</app:fullConfName>{ext_name}<app:extensionLicensingText/>\
-<app:configLicenseInfo>{}</app:configLicenseInfo><app:compress>{}</app:compress>{panels}{choice_history}\
+{styles}<app:fullConfName>{}</app:fullConfName>{ext_name}{disabled_ext_name}<app:extensionLicensingText/>\
+<app:configLicenseInfo>{}</app:configLicenseInfo>{ext_issue}<app:compress>{}</app:compress>{panels}{choice_history}\
 {}{}<app:externalResourceMode/><app:deploymentType>2</app:deploymentType>\
 <app:errorProcessingSettings><app:createReportMode>AskUser</app:createReportMode>\
 <app:createCrashReport>AskUser</app:createCrashReport><app:addUserName>AskUser</app:addUserName>\
@@ -2328,7 +2404,15 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
                         )),
                     };
                 }
-                match form_host::proto::cmi::handler_body(config, of) {
+                let ext_cmd = of
+                    .strip_prefix("0:")
+                    .and_then(|raw| self.model.own_commands.get(&raw.to_lowercase()))
+                    .map(|(n, enc, sec)| form_host::proto::cmi::ExtCommandInfo {
+                        ext_name: n,
+                        encoded_ext_name: enc,
+                        security_info: sec,
+                    });
+                match form_host::proto::cmi::handler_body_with_ext(config, of, ext_cmd) {
                     Ok(Some(t)) => cached(xml(t), "private"),
                     Ok(None) => refused(&format!("обработчик {} (cmi/handlerEx)", self.named(of))),
                     Err(e) => refused(&format!(
@@ -2409,7 +2493,15 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             return cached(xml(t), "private");
         }
         if of.starts_with("0:") {
-            match form_host::proto::cmi::handler_short_body(config, of) {
+            let ext_cmd = of
+                .strip_prefix("0:")
+                .and_then(|raw| self.model.own_commands.get(&raw.to_lowercase()))
+                .map(|(n, enc, sec)| form_host::proto::cmi::ExtCommandInfo {
+                    ext_name: n,
+                    encoded_ext_name: enc,
+                    security_info: sec,
+                });
+            match form_host::proto::cmi::handler_short_body_with_ext(config, of, ext_cmd) {
                 Ok(Some(t)) => return cached(xml(t), "private"),
                 Ok(None) => {}
                 Err(e) => {
@@ -2947,7 +3039,8 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
                     .map(|w| w.picture_variants.clone())
                     .unwrap_or_default();
                 let user = seance.shown.name.clone();
-                match forms::FormsWorker::start(tokens, first, pictures, user) {
+                let ext_md = Arc::clone(&seance.ext_md);
+                match forms::FormsWorker::start(tokens, first, pictures, user, ext_md) {
                     Ok(w) => seance.forms = Some(w),
                     Err(e) => return exception(e.status(), &e.to_string()),
                 }
@@ -3900,6 +3993,136 @@ impl appobj::TemplateSource for BaseTemplates {
     }
 }
 
+struct BaseParams {
+    files: HashMap<String, Result<Vec<u8>, String>>,
+}
+
+impl BaseParams {
+    const MAX_ROWS: usize = 100_000;
+    const MAX_FILE_BYTES: usize = 1024 * 1024;
+
+    fn load(db: &onecd::Database) -> Result<Self, String> {
+        let read = db.read();
+        let params = match read.table("PARAMS") {
+            Ok(t) => t,
+            Err(_) => {
+                return Ok(Self {
+                    files: HashMap::new(),
+                });
+            }
+        };
+        let col = |name: &str| params.descr().field(name).map(|(i, _)| i);
+        let (Some(c_name), Some(c_data)) = (col("FILENAME"), col("BINARYDATA")) else {
+            return Err("PARAMS of another layout".to_owned());
+        };
+        let c_part = col("PARTNO");
+
+        let mut parts_by_file: HashMap<String, Vec<(u64, Vec<u8>)>> = HashMap::new();
+        for (row_idx, item) in params.scan().enumerate() {
+            if row_idx >= Self::MAX_ROWS {
+                return Err("PARAMS exceeds the row limit".to_owned());
+            }
+            let (_, values) = item.map_err(|e| format!("PARAMS scan: {e}"))?;
+            let Some(onecd::Value::Char(raw_name) | onecd::Value::VarChar(raw_name)) =
+                values.get(c_name)
+            else {
+                continue;
+            };
+            let trimmed = raw_name.trim_end();
+            let lower = trimmed.to_lowercase();
+            if !lower.starts_with("ibparams.inf") && !lower.ends_with(".inf") {
+                continue;
+            }
+            let partno = match c_part.and_then(|i| values.get(i)) {
+                Some(onecd::Value::Numeric(n)) => {
+                    if (n.is_negative() && n.digits().iter().any(|&d| d != 0)) || n.scale() != 0 {
+                        return Err(format!("PARAMS/{trimmed}: bad PARTNO"));
+                    }
+                    n.digits()
+                        .iter()
+                        .try_fold(0u64, |acc, &d| {
+                            acc.checked_mul(10)
+                                .and_then(|a| a.checked_add(u64::from(d)))
+                        })
+                        .ok_or_else(|| format!("PARAMS/{trimmed}: PARTNO overflow"))?
+                }
+                None => 0,
+                Some(_) => return Err(format!("PARAMS/{trimmed}: PARTNO is not numeric")),
+            };
+            let data = match values.get(c_data) {
+                Some(onecd::Value::Image(onecd::BlobVal::Ref(r))) => {
+                    if (r.len as usize) > Self::MAX_FILE_BYTES {
+                        return Err(format!("PARAMS/{trimmed}: exceeds byte limit"));
+                    }
+                    params
+                        .blob_bytes(*r)
+                        .map_err(|e| format!("PARAMS/{trimmed}: {e}"))?
+                }
+                Some(onecd::Value::Image(onecd::BlobVal::Data(b)) | onecd::Value::Binary(b)) => {
+                    if b.len() > Self::MAX_FILE_BYTES {
+                        return Err(format!("PARAMS/{trimmed}: exceeds byte limit"));
+                    }
+                    b.clone()
+                }
+                _ => return Err(format!("PARAMS/{trimmed}: BINARYDATA of another layout")),
+            };
+            parts_by_file.entry(lower).or_default().push((partno, data));
+        }
+
+        let mut files = HashMap::with_capacity(parts_by_file.len());
+        for (lower, mut parts) in parts_by_file {
+            parts.sort_by_key(|(p, _)| *p);
+            if parts
+                .windows(2)
+                .any(|w| w.first().map(|p| p.0) == w.get(1).map(|p| p.0))
+            {
+                files.insert(
+                    lower.clone(),
+                    Err(format!("PARAMS/{lower}: repeated PARTNO")),
+                );
+                continue;
+            }
+            let mut raw = Vec::new();
+            let mut too_large = false;
+            for (_, chunk) in parts {
+                if raw.len().saturating_add(chunk.len()) > Self::MAX_FILE_BYTES {
+                    too_large = true;
+                    break;
+                }
+                raw.extend_from_slice(&chunk);
+            }
+            if too_large {
+                files.insert(
+                    lower.clone(),
+                    Err(format!("PARAMS/{lower}: exceeds byte limit")),
+                );
+                continue;
+            }
+            let is_plain_utf8 = (raw.starts_with(&[0xEF, 0xBB, 0xBF]) || raw.starts_with(b"{"))
+                && std::str::from_utf8(&raw).is_ok();
+            let decoded = if is_plain_utf8 {
+                Ok(raw)
+            } else {
+                zraw::inflate(&raw, Self::MAX_FILE_BYTES as u64)
+                    .map_err(|e| format!("PARAMS/{lower}: {e}"))
+            };
+            files.insert(lower, decoded);
+        }
+        Ok(Self { files })
+    }
+}
+
+impl appobj::ParamsSource for BaseParams {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let lower = name.to_lowercase();
+        match self.files.get(&lower) {
+            Some(Ok(bytes)) => Ok(Some(bytes.clone())),
+            Some(Err(err)) => Err(err.clone()),
+            None => Ok(None),
+        }
+    }
+}
+
 pub fn open_process(
     base: &yellowcode_core::service::thin::FileBase,
     alias: &str,
@@ -3994,6 +4217,13 @@ pub fn open_process_at(
                 eprintln!("yellowcode: the parameters of the base are not read: {e}");
                 None
             }),
+            params_source: match BaseParams::load(base.database()) {
+                Ok(p) => Some(Arc::new(p)),
+                Err(e) => {
+                    eprintln!("yellowcode: PARAMS table is not read for params_source: {e}");
+                    None
+                }
+            },
             password_policies: base.password_policy_rows(),
             extensions: {
                 let (logic, refusal, _) = base.extensions();
@@ -4048,9 +4278,11 @@ pub fn open_process_at(
         .filter(|t| t.own && t.kind == "WebService")
         .map(|t| t.name.clone())
         .collect();
+    let ext_logic = base.extensions().0.clone();
     let process = RuntimeProcess::open(open, users, config)
         .map(|mut p| {
             p.refuse_web_services(extension_services);
+            p.set_extension_logic(ext_logic);
             p
         })
         .map(Arc::new)

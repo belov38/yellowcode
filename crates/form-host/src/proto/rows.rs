@@ -20,9 +20,36 @@ const CODE_BOOL: i128 = b'B' as i128;
 const CODE_STR: i128 = b'S' as i128;
 const CODE_NUM: i128 = b'N' as i128;
 const CODE_DATE: i128 = b'D' as i128;
+const CODE_BINARY: i128 = b'R' as i128;
 const CODE_TYPE: i128 = b'T' as i128;
 const CODE_UNDEF: i128 = b'U' as i128;
 const CODE_NULL: i128 = b'L' as i128;
+
+const CLSID_NULL: &str = "af40a278-63bc-478e-91a8-19e0d16b10b5";
+const CLSID_BOOL: &str = "5d4125ad-f6e7-4313-be32-f71d0ab60915";
+const CLSID_NUMBER: &str = "b0be78f2-0ee6-4d31-a3bb-77dd32ba5bec";
+const CLSID_STRING: &str = "9b6abf8b-0173-48e5-b0a0-83b21fcf63c5";
+const CLSID_DATE: &str = "aae38c48-a877-411c-a6d3-fbaa1f83c4bd";
+const CLSID_BINARY: &str = "87126200-3e98-44e0-b931-ccb1d7edc497";
+const CLSID_TYPE: &str = "d47d59f8-73f0-481c-8b5e-f6384c0a4804";
+const CLSID_UUID: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
+const CLSID_VALUE_STORAGE: &str = "e73e1337-53df-4b30-a78c-ee1e8cf30fc0";
+const CLSID_FIXED_ARRAY: &str = "4d10ca00-111a-4d43-9c96-92cd773716de";
+const CLSID_STRUCTURE: &str = "9cd510c8-abfc-11d4-9434-004095e12fc7";
+const CLSID_FIXED_STRUCTURE: &str = "20da8ba7-aab3-445e-ae6b-6b206014abc9";
+const CLSID_MAP: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
+const CLSID_FIXED_MAP: &str = "60bd21eb-d418-446f-85a9-0fa3bf01c890";
+const CLSID_VALUE_LIST: &str = "4772b3b4-f4a3-49c0-a1a5-8cb502b514b3";
+const CLSID_VALUE_TABLE: &str = "acf6192e-81ca-46ef-93a6-5a6968b78663";
+const CLSID_VALUE_TREE: &str = "e603c0f2-92fb-4d47-8f38-a44a381cf235";
+const CLSID_STANDARD_PERIOD: &str = "8089abb5-ff39-4414-8252-c0dcef1c3d6b";
+const CLSID_STANDARD_BEGINNING_DATE: &str = "3e4a7ff2-82a0-40ee-9000-3e83a3191b71";
+const CLSID_OBJECT_VERSION: &str = "87024738-fc2a-4436-ada1-df79d395c424";
+const CLSID_POINT_OF_TIME: &str = "5b2b819e-ebc7-4d0b-9af6-1d5e2c8cdb0c";
+const CLSID_POINT_OF_TIME_ADJ: &str = "aa6f5c9e-2949-463e-a685-84f3e32b31a4";
+const CLSID_BOUND: &str = "6733e851-ebd2-484a-acfc-6009b6d1ec2d";
+const CLSID_ANY_REF: &str = "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63";
+const CLSID_ACCOUNT_TYPE: &str = "872f7198-7083-4e3e-b57e-a2a9802c769e";
 
 const CLSID_ARRAY: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
 
@@ -98,6 +125,57 @@ picmnf!(
     picture_document_written_marked,
     ["v8res://basic/_documentFoldedCloseCheck.zip"]
 );
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CoaPicture {
+    Normal,
+    Predefined,
+    Marked,
+}
+
+impl CoaPicture {
+    fn of_row(row: &[(String, Value)], marked_col: &str) -> Self {
+        let predefined =
+            col(row, "Предопределенный").is_some_and(|v| matches!(v, Value::Bool(true)));
+        if predefined {
+            return Self::Predefined;
+        }
+        let marked = col(row, marked_col).is_some_and(|v| matches!(v, Value::Bool(true)));
+        if marked { Self::Marked } else { Self::Normal }
+    }
+
+    fn stem(self) -> &'static str {
+        match self {
+            Self::Normal => "_T",
+            Self::Predefined => "_TDot",
+            Self::Marked => "_TClose",
+        }
+    }
+
+    fn manifest(self) -> String {
+        let s = self.stem();
+        format!(
+            "<manifest><pic url=\"v8res://accnt/{s}.zip\"/><extended>false</extended>\
+<item name=\"{s}.svg\" scale=\"LowDPI\" iface=\"Version8_5\" width=\"24\" height=\"24\" glyphWidth=\"24\" glyphHeight=\"24\"/>\
+<item name=\"{s}DarkTheme.svg\" scale=\"LowDPI\" iface=\"Version8_5\" theme=\"Dark\" width=\"24\" height=\"24\" glyphWidth=\"24\" glyphHeight=\"24\"/>\
+<item name=\"{s}_85.png\" scale=\"BelowLowDPI\" width=\"14\" height=\"14\" glyphWidth=\"14\" glyphHeight=\"14\"/>\
+<item name=\"{s}_100.png\" scale=\"LowDPI\" width=\"16\" height=\"16\" glyphWidth=\"16\" glyphHeight=\"16\"/>\
+<item name=\"{s}_125.png\" scale=\"AboveLowDPI\" width=\"20\" height=\"20\" glyphWidth=\"20\" glyphHeight=\"20\"/>\
+<item name=\"{s}_150.png\" scale=\"MediumDPI\" width=\"24\" height=\"24\" glyphWidth=\"24\" glyphHeight=\"24\"/>\
+<item name=\"{s}_175.png\" scale=\"AboveMediumDPI\" width=\"28\" height=\"28\" glyphWidth=\"28\" glyphHeight=\"28\"/>\
+<item name=\"{s}_200.png\" scale=\"HighDPI\" width=\"32\" height=\"32\" glyphWidth=\"32\" glyphHeight=\"32\"/>\
+<item name=\"{s}_300.png\" scale=\"ExtraHighDPI\" width=\"48\" height=\"48\" glyphWidth=\"48\" glyphHeight=\"48\"/>\
+<item name=\"{s}_400.png\" scale=\"UnltraHighDPI\" width=\"64\" height=\"64\" glyphWidth=\"64\" glyphHeight=\"64\"/>\
+<item name=\"{s}.png\" scale=\"LowDPI\" iface=\"Version8_2\" width=\"16\" height=\"16\" glyphWidth=\"16\" glyphHeight=\"16\"/>\
+<item name=\"{s}.png\" scale=\"LowDPI\" iface=\"Version8_2_OrdinaryApp\" width=\"16\" height=\"16\" glyphWidth=\"16\" glyphHeight=\"16\"/>\
+<item name=\"{s}_old.png\" scale=\"LowDPI\" iface=\"Version8_0\" width=\"16\" height=\"16\" glyphWidth=\"16\" glyphHeight=\"16\"/>\
+<item name=\"h.png\" scale=\"HighDPI\" iface=\"TaxiMobile\" mask=\"true\" width=\"32\" height=\"32\" glyphWidth=\"32\" glyphHeight=\"32\"/>\
+<item name=\"l.png\" scale=\"LowDPI\" iface=\"TaxiMobile\" mask=\"true\" width=\"16\" height=\"16\" glyphWidth=\"16\" glyphHeight=\"16\"/>\
+<item name=\"m.png\" scale=\"MediumDPI\" iface=\"TaxiMobile\" mask=\"true\" width=\"24\" height=\"24\" glyphWidth=\"24\" glyphHeight=\"24\"/>\
+<item name=\"x.png\" scale=\"ExtraHighDPI\" iface=\"TaxiMobile\" mask=\"true\" width=\"48\" height=\"48\" glyphWidth=\"48\" glyphHeight=\"48\"/></manifest>"
+        )
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DocPicture {
@@ -245,6 +323,8 @@ enum Cell {
     Str,
     Num,
     Date,
+    AccountType,
+    Type,
     TypeDesc,
     Picture,
     DocType {
@@ -270,7 +350,9 @@ enum Cell {
     },
     GroupKey {
         group: String,
-        clsid: String,
+        name0: String,
+        name1: String,
+        cell: Box<Cell>,
     },
     Characteristic {
         multiple: bool,
@@ -296,10 +378,12 @@ struct RowField {
 
 struct Shape {
     user_filter: Vec<FilterNode>,
+    data_params: Vec<(String, Value)>,
     fields: Vec<RowField>,
     tables: Vec<(String, i128)>,
     part_attrs: Vec<(&'static str, String)>,
     period: Option<PeriodBounds>,
+    period_col: Option<String>,
     request_namespaces: Vec<(String, String)>,
     key_column: Option<String>,
     hierarchical: bool,
@@ -325,6 +409,7 @@ struct Shape {
     accum_balance: bool,
     info_subordinate: bool,
     info_pictures: std::cell::RefCell<Vec<bool>>,
+    coa_pictures: std::cell::RefCell<Vec<CoaPicture>>,
     journal_doc_clsids: Vec<String>,
     journal_unpostable_clsids: Vec<String>,
     posted_col: String,
@@ -462,16 +547,29 @@ fn pattern_of_type(
             "xs:dateTime" => match td.date {
                 Some(md_model::DateFractions::DateTime) | None => vec![int(CODE_DATE)],
                 Some(md_model::DateFractions::Date) => vec![int(CODE_DATE), int(CODE_DATE)],
-                Some(md_model::DateFractions::Time) => {
-                    return Err(unobserved("a time field in a list"));
-                }
+                Some(md_model::DateFractions::Time) => vec![int(CODE_DATE), int(b'T' as i128)],
             },
+            "xs:base64Binary" => match td.binary {
+                Some(q) if q.length != 0 => vec![
+                    int(CODE_BINARY),
+                    int(i128::from(q.length)),
+                    int(i128::from(!q.fixed)),
+                ],
+                _ => vec![int(CODE_BINARY)],
+            },
+            "v8:Type" => vec![int(CODE_TYPE)],
+            "v8:Null" => vec![int(CODE_NULL)],
             n if n.starts_with("cfg:") => {
                 let clsid = ref_clsid(cfg, &n[4..])
                     .ok_or_else(|| unobserved(format!("the type {n} of a field of a list")))?;
                 vec![int(CODE_REF), guid(&clsid)?]
             }
             "v8:TypeDescription" => vec![int(CODE_REF), guid(TYPE_DESCRIPTION)?],
+            _ if platform_type_clsid(t.name.namespace_uri(), t.name.local.as_str()).is_some() => {
+                let clsid = platform_type_clsid(t.name.namespace_uri(), t.name.local.as_str())
+                    .unwrap_or_default();
+                vec![int(CODE_REF), guid(clsid)?]
+            }
             n => return Err(unobserved(format!("the type {n} of a field of a list"))),
         };
         out.push(BinNode::List(p));
@@ -482,6 +580,49 @@ fn pattern_of_type(
     Ok(out)
 }
 
+fn platform_type_clsid(uri: &str, local: &str) -> Option<&'static str> {
+    Some(match (uri, local) {
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "UUID") => CLSID_UUID,
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "ValueStorage") => {
+            CLSID_VALUE_STORAGE
+        }
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "Array") => CLSID_ARRAY,
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "FixedArray") => {
+            CLSID_FIXED_ARRAY
+        }
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "Structure") => CLSID_STRUCTURE,
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "FixedStructure") => {
+            CLSID_FIXED_STRUCTURE
+        }
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "Map") => CLSID_MAP,
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "FixedMap") => CLSID_FIXED_MAP,
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "ValueListType") => {
+            CLSID_VALUE_LIST
+        }
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "ValueTable") => {
+            CLSID_VALUE_TABLE
+        }
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "ValueTree") => CLSID_VALUE_TREE,
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "StandardPeriod") => {
+            CLSID_STANDARD_PERIOD
+        }
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "StandardBeginningDate") => {
+            CLSID_STANDARD_BEGINNING_DATE
+        }
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "ObjectVersion") => {
+            CLSID_OBJECT_VERSION
+        }
+        ("http://v8.1c.ru/8.1/data/enterprise", "PointOfTime") => CLSID_POINT_OF_TIME,
+        ("http://v8.1c.ru/8.1/data/enterprise", "PointOfTimeWithPeriodAdjustment") => {
+            CLSID_POINT_OF_TIME_ADJ
+        }
+        ("http://v8.1c.ru/8.1/data/enterprise", "Bound") => CLSID_BOUND,
+        ("http://v8.1c.ru/8.1/data/enterprise", "AnyRef" | "AnyIBRef") => CLSID_ANY_REF,
+        ("http://v8.1c.ru/8.1/data/enterprise/accounts", "AccountType") => CLSID_ACCOUNT_TYPE,
+        _ => return None,
+    })
+}
+
 fn ref_clsid(cfg: &Configuration, type_name: &str) -> Option<String> {
     let (kind, name) = type_name.split_once('.')?;
     let (mk, cat) = match kind {
@@ -489,7 +630,12 @@ fn ref_clsid(cfg: &Configuration, type_name: &str) -> Option<String> {
         "DocumentRef" => (MdKind::Document, "Ref"),
         "EnumRef" => (MdKind::Enum, "Ref"),
         "ChartOfCharacteristicTypesRef" => (MdKind::ChartOfCharacteristicTypes, "Ref"),
+        "ChartOfAccountsRef" => (MdKind::ChartOfAccounts, "Ref"),
+        "ChartOfCalculationTypesRef" => (MdKind::ChartOfCalculationTypes, "Ref"),
         "ExchangePlanRef" => (MdKind::ExchangePlan, "Ref"),
+        "BusinessProcessRef" => (MdKind::BusinessProcess, "Ref"),
+        "BusinessProcessRoutePointRef" => (MdKind::BusinessProcess, "RoutePointRef"),
+        "TaskRef" => (MdKind::Task, "Ref"),
         "Characteristic" => (MdKind::ChartOfCharacteristicTypes, "Characteristic"),
         _ => return None,
     };
@@ -526,7 +672,8 @@ fn composite_cell(cfg: &Configuration, td: &md_model::TypeDescription) -> Result
         for t in &td.types {
             let n = t.name.to_string();
             match n.as_str() {
-                "xs:boolean" | "xs:string" | "xs:decimal" | "xs:dateTime" => {}
+                "xs:boolean" | "xs:string" | "xs:decimal" | "xs:dateTime" | "v8:Type"
+                | "v8:Null" => {}
                 n if n.starts_with("cfg:") => {
                     clsids.push(
                         ref_clsid(cfg, &n[4..])
@@ -551,10 +698,18 @@ fn single_cell(cfg: &Configuration, td: &md_model::TypeDescription) -> Result<Ce
         "xs:string" => Cell::Str,
         "xs:decimal" => Cell::Num,
         "xs:dateTime" => Cell::Date,
+        "v8:Type" => Cell::Type,
         n if n.starts_with("cfg:") => Cell::Ref {
             clsid: ref_clsid(cfg, &n[4..]).ok_or_else(|| unobserved(format!("the type {n}")))?,
         },
         "v8:TypeDescription" => Cell::TypeDesc,
+        _ if td
+            .types
+            .first()
+            .is_some_and(|t| t.name.local == "AccountType") =>
+        {
+            Cell::AccountType
+        }
         n => return Err(unobserved(format!("the type {n} of a field of a list"))),
     })
 }
@@ -578,6 +733,119 @@ fn string_pattern(len: u32) -> Vec<BinNode> {
         int(i128::from(len)),
         int(1),
     ])]
+}
+
+fn doc_num_source<'a>(cfg: &'a Configuration, doc: &'a MdObject) -> &'a MdObject {
+    let md_ref = match doc.prop("Numerator") {
+        Some(MdValue::Ref(r)) => Some(r),
+        Some(MdValue::RefList(l)) => l.first(),
+        _ => None,
+    };
+    if let Some(r) = md_ref {
+        let name = r.name.strip_prefix("DocumentNumerator.").unwrap_or(&r.name);
+        if let Some(n) = cfg.objects.iter().find(|o| {
+            o.kind == MdKind::DocumentNumerator
+                && (r.id.is_some_and(|u| u == o.id)
+                    || (!name.is_empty() && o.name.eq_ignore_ascii_case(name)))
+        }) {
+            return n;
+        }
+    }
+    doc
+}
+
+fn doc_num_spec(cfg: &Configuration, doc: &MdObject) -> (u32, bool, bool) {
+    let src = doc_num_source(cfg, doc);
+    let len = text_prop(src, "NumberLength")
+        .and_then(|t| t.parse::<u32>().ok())
+        .unwrap_or(9);
+    let is_number = text_prop(src, "NumberType") == Some("Number");
+    let varying = len == 0 || text_prop(src, "NumberAllowedLength") != Some("Fixed");
+    (len, is_number, varying)
+}
+
+fn doc_number_field(cfg: &Configuration, doc: &MdObject) -> Option<(Vec<BinNode>, Cell)> {
+    let (len, is_number, varying) = doc_num_spec(cfg, doc);
+    if len == 0 {
+        return None;
+    }
+    if is_number {
+        Some((
+            vec![BinNode::List(vec![
+                int(CODE_NUM),
+                int(i128::from(len)),
+                int(0),
+                int(1),
+            ])],
+            Cell::Num,
+        ))
+    } else {
+        Some((
+            vec![BinNode::List(vec![
+                int(CODE_STR),
+                int(i128::from(len)),
+                int(i128::from(varying)),
+            ])],
+            Cell::Str,
+        ))
+    }
+}
+
+fn journal_number_field(cfg: &Configuration, docs: &[&MdObject]) -> Option<(Vec<BinNode>, Cell)> {
+    if docs.is_empty() {
+        return None;
+    }
+    let mut has_str = false;
+    let mut has_num = false;
+    let mut has_zero = false;
+    let mut str_varying = false;
+    let mut max_str = 0u32;
+    let mut max_num = 0u32;
+    for d in docs {
+        let (len, is_number, varying) = doc_num_spec(cfg, d);
+        if len == 0 {
+            has_zero = true;
+        } else if is_number {
+            has_num = true;
+            max_num = max_num.max(len);
+        } else {
+            has_str = true;
+            max_str = max_str.max(len);
+            if varying {
+                str_varying = true;
+            }
+        }
+    }
+    if !has_str && !has_num {
+        return None;
+    }
+    let mut pattern = Vec::new();
+    if has_str {
+        pattern.push(BinNode::List(vec![
+            int(CODE_STR),
+            int(i128::from(max_str)),
+            int(i128::from(str_varying || max_str == 0)),
+        ]));
+    }
+    if has_zero {
+        pattern.push(BinNode::List(vec![int(CODE_NULL)]));
+    }
+    if has_num {
+        pattern.push(BinNode::List(vec![
+            int(CODE_NUM),
+            int(i128::from(max_num)),
+            int(0),
+            int(1),
+        ]));
+    }
+    let cell = if has_str && !has_num && !has_zero {
+        Cell::Str
+    } else if has_num && !has_str && !has_zero {
+        Cell::Num
+    } else {
+        Cell::Composite { clsids: Vec::new() }
+    };
+    Some((pattern, cell))
 }
 
 fn simple(code: i128) -> Vec<BinNode> {
@@ -613,6 +881,21 @@ fn ref_pattern(clsid: &str) -> Result<Vec<BinNode>, QueryError> {
 
 fn own_field(cfg: &Configuration, t: &MainTable, f: &ListField) -> Result<RowField, QueryError> {
     let o = t.object;
+    if o.kind == MdKind::ChartOfAccounts
+        && o.children
+            .iter()
+            .any(|c| c.tag == ChildTag::AccountingFlag && c.name == f.ru)
+    {
+        return Ok(RowField {
+            id: f.id,
+            en: f.ru.clone(),
+            ru: f.ru.clone(),
+            pattern: simple(CODE_BOOL),
+            service: false,
+            column: Some(f.ru.clone()),
+            cell: Cell::Bool,
+        });
+    }
     let owned_td;
     let td = if let Some((_, ty)) = t
         .computed
@@ -850,6 +1133,7 @@ fn shape(
         )
     };
     let (part_attrs, key_column, catalog, from_end, pictures, normalize, main_field, order);
+    let mut period_col_name: Option<String> = None;
     let mut open_end = false;
     let mut extra_select: Vec<(String, String)> = Vec::new();
     let mut journal_doc_clsids: Vec<String> = Vec::new();
@@ -984,8 +1268,9 @@ fn shape(
             };
             char_fields(&mut fields);
             rest(&mut fields, skip)?;
-            main_field = if !t.order.is_empty() && num_prop(o, "DescriptionLength") > 0 {
-                t.order.to_string()
+            let first_order = t.order;
+            main_field = if !first_order.is_empty() && num_prop(o, "DescriptionLength") > 0 {
+                first_order.to_string()
             } else {
                 String::new()
             };
@@ -1003,10 +1288,10 @@ fn shape(
             from_end = false;
             pictures = pictures_catalog_items();
             normalize = false;
-            order = if t.order.is_empty() {
+            order = if first_order.is_empty() {
                 "Т.Ссылка".to_string()
             } else {
-                format!("Т.{}, Т.Ссылка", t.order)
+                format!("Т.{first_order}, Т.Ссылка")
             };
         }
         MdKind::Catalog => {
@@ -1098,7 +1383,8 @@ fn shape(
                     "PredefinedDataName",
                 ],
             )?;
-            main_field = t.order.to_string();
+            let first_order = t.order;
+            main_field = first_order.to_string();
             let mut a = vec![("key", "Ссылка".to_string())];
             if !items_hierarchy {
                 a.push(("folder", "ЭтоГруппа".to_string()));
@@ -1122,16 +1408,173 @@ fn shape(
             normalize = false;
             let folders_on_top = !matches!(o.prop("FoldersOnTop"), Some(MdValue::Bool(false)));
             order = if with_parent && !items_hierarchy && folders_on_top {
-                if t.order.is_empty() {
+                if first_order.is_empty() {
                     "Т.ЭтоГруппа УБЫВ, Т.Ссылка УБЫВ".to_string()
                 } else {
-                    format!("Т.ЭтоГруппа УБЫВ, Т.{}, Т.Ссылка", t.order)
+                    format!("Т.ЭтоГруппа УБЫВ, Т.{first_order}, Т.Ссылка")
                 }
-            } else if t.order.is_empty() {
+            } else if first_order.is_empty() {
                 "Т.Ссылка".to_string()
             } else {
-                format!("Т.{}, Т.Ссылка", t.order)
+                format!("Т.{first_order}, Т.Ссылка")
             };
+        }
+        MdKind::ChartOfAccounts => {
+            let len_or = |prop: &str, default: u32| {
+                text_prop(o, prop)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(default)
+            };
+            let code_len = len_or("CodeLength", 9);
+            let descr_len = len_or("DescriptionLength", 25);
+            let order_len = num_prop(o, "OrderLength");
+            let as_desc = matches!(
+                o.prop("DefaultPresentation"),
+                Some(MdValue::Text(v)) if v == "AsDescription"
+            );
+            fields.push(service(
+                "Ref",
+                "Ссылка",
+                ref_pattern(&key_clsid)?,
+                Some("Ссылка"),
+                Cell::Ref {
+                    clsid: key_clsid.clone(),
+                },
+            ));
+            fields.push(service(
+                "DeletionMark",
+                "ПометкаУдаления",
+                simple(CODE_BOOL),
+                Some("ПометкаУдаления"),
+                Cell::Bool,
+            ));
+            if with_parent {
+                fields.push(service(
+                    "Parent",
+                    "Родитель",
+                    ref_pattern(&key_clsid)?,
+                    Some("Родитель"),
+                    Cell::Ref {
+                        clsid: key_clsid.clone(),
+                    },
+                ));
+            }
+            if picture {
+                extra_select.push((
+                    "Т.Предопределенный".to_string(),
+                    "Предопределенный".to_string(),
+                ));
+            }
+            if let Some(f) = is_used("Code") {
+                fields.push(shown("Code", "Код", f, string_pattern(code_len), Cell::Str));
+            }
+            if let Some(f) = is_used("Description") {
+                fields.push(shown(
+                    "Description",
+                    "Наименование",
+                    f,
+                    string_pattern(descr_len),
+                    Cell::Str,
+                ));
+            }
+            if let Some(f) = is_used("OffBalance") {
+                fields.push(shown(
+                    "OffBalance",
+                    "Забалансовый",
+                    f,
+                    simple(CODE_BOOL),
+                    Cell::Bool,
+                ));
+            }
+            if let Some(f) = is_used("Order") {
+                fields.push(shown(
+                    "Order",
+                    "Порядок",
+                    f,
+                    string_pattern(order_len),
+                    Cell::Str,
+                ));
+            }
+            if !with_parent && let Some(f) = is_used("Parent") {
+                fields.push(shown(
+                    "Parent",
+                    "Родитель",
+                    f,
+                    ref_pattern(&key_clsid)?,
+                    Cell::Ref {
+                        clsid: key_clsid.clone(),
+                    },
+                ));
+            }
+            if let Some(f) = is_used("Predefined") {
+                fields.push(shown(
+                    "Predefined",
+                    "Предопределенный",
+                    f,
+                    simple(CODE_BOOL),
+                    Cell::Bool,
+                ));
+            }
+            if let Some(f) = is_used("PredefinedDataName") {
+                fields.push(shown(
+                    "PredefinedDataName",
+                    "ИмяПредопределенныхДанных",
+                    f,
+                    string_pattern(256),
+                    Cell::Str,
+                ));
+            }
+            if let Some(f) = is_used("Type") {
+                fields.push(shown(
+                    "Type",
+                    "Вид",
+                    f,
+                    ref_pattern(CLSID_ACCOUNT_TYPE)?,
+                    Cell::AccountType,
+                ));
+            }
+            rest(
+                &mut fields,
+                &[
+                    "Code",
+                    "Description",
+                    "DeletionMark",
+                    "OffBalance",
+                    "Order",
+                    "Parent",
+                    "Predefined",
+                    "PredefinedDataName",
+                    "Type",
+                ],
+            )?;
+            main_field = if as_desc && descr_len > 0 {
+                "Наименование".to_string()
+            } else {
+                String::new()
+            };
+            let mut a = vec![("key", "Ссылка".to_string())];
+            if with_parent {
+                a.push(("parent", "Родитель".to_string()));
+            }
+            if picture {
+                a.push(("image", "StandardRowPicture".to_string()));
+            }
+            a.push(("marked", "ПометкаУдаления".to_string()));
+            part_attrs = a;
+            key_column = Some("Ссылка".to_string());
+            catalog = false;
+            from_end = false;
+            pictures = "";
+            normalize = false;
+            let mut ord_cols: Vec<String> = Vec::new();
+            for col_name in t.order_fields {
+                let part = format!("Т.{col_name}");
+                if !ord_cols.contains(&part) {
+                    ord_cols.push(part);
+                }
+            }
+            ord_cols.push("Т.Ссылка".to_string());
+            order = ord_cols.join(", ");
         }
         MdKind::Document => {
             let key_r = own.and_then(|m| m.key.as_ref());
@@ -1245,13 +1688,12 @@ fn shape(
                 };
                 fields.push(pf);
             }
+            let num_spec = doc_number_field(cfg, o);
             let num_used = is_role_used("Number", num_r);
             if let Some(f) = num_used
                 && num_r.is_none_or(|r| r.attr.is_some())
+                && let Some((pattern, cell)) = num_spec.as_ref()
             {
-                if text_prop(o, "NumberType") != Some("String") {
-                    return Err(unobserved("a numeric number in a list"));
-                }
                 let (en, ru, col) = num_r.map_or(("Number", "Номер", "Номер"), |r| {
                     (r.en.as_str(), r.ru.as_str(), r.col.as_str())
                 });
@@ -1259,14 +1701,14 @@ fn shape(
                     id: f.id,
                     en: en.into(),
                     ru: ru.into(),
-                    pattern: string_pattern(num_prop(o, "NumberLength")),
+                    pattern: pattern.clone(),
                     service: false,
                     column: Some(col.to_string()),
-                    cell: Cell::Str,
+                    cell: cell.clone(),
                 });
             }
             rest(&mut fields, &["Date", "Number", "DeletionMark", "Posted"])?;
-            main_field = if num_prop(o, "NumberLength") > 0 {
+            main_field = if num_spec.is_some() {
                 if num_used.is_some() {
                     num_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
                         if own.is_some() {
@@ -1309,6 +1751,7 @@ fn shape(
                 a.push(("marked", v));
             }
             part_attrs = a;
+            period_col_name = Some(period_col.to_string());
             key_column = Some(key_col.to_string());
             catalog = false;
             from_end = true;
@@ -1493,21 +1936,12 @@ fn shape(
                     ));
                 }
             }
-            let max_num_len = docs
-                .iter()
-                .map(|d| num_prop(d, "NumberLength"))
-                .max()
-                .unwrap_or(0);
+            let journal_num = journal_number_field(cfg, &docs);
             let num_used = is_role_used("Number", num_r);
             if let Some(f) = num_used
                 && num_r.is_none_or(|r| r.attr.is_some())
+                && let Some((pattern, cell)) = journal_num.as_ref()
             {
-                if docs
-                    .iter()
-                    .any(|d| text_prop(d, "NumberType") != Some("String"))
-                {
-                    return Err(unobserved("a numeric number in a document journal"));
-                }
                 let (en, ru, col) = num_r.map_or(("Number", "Номер", "Номер"), |r| {
                     (r.en.as_str(), r.ru.as_str(), r.col.as_str())
                 });
@@ -1515,10 +1949,10 @@ fn shape(
                     id: f.id,
                     en: en.into(),
                     ru: ru.into(),
-                    pattern: string_pattern(max_num_len),
+                    pattern: pattern.clone(),
                     service: false,
                     column: Some(col.to_string()),
-                    cell: Cell::Str,
+                    cell: cell.clone(),
                 });
             }
             let type_used =
@@ -1555,24 +1989,12 @@ fn shape(
                     }
                 });
             }
-            main_field = if max_num_len > 0 {
-                if num_used.is_some() {
-                    num_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
-                        if own.is_some() {
-                            String::new()
-                        } else {
-                            "Номер".to_string()
-                        }
-                    })
-                } else {
-                    String::new()
-                }
-            } else if is_role_used("Date", period_r).is_some() {
-                period_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
+            main_field = if journal_num.is_some() && num_used.is_some() {
+                num_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
                     if own.is_some() {
                         String::new()
                     } else {
-                        "Дата".to_string()
+                        "Номер".to_string()
                     }
                 })
             } else {
@@ -1602,6 +2024,7 @@ fn shape(
                 a.push(("marked", v));
             }
             part_attrs = a;
+            period_col_name = Some(period_col.to_string());
             key_column = Some(key_col.to_string());
             catalog = false;
             from_end = true;
@@ -1852,6 +2275,9 @@ fn shape(
                 a.push(("registrator", v));
             }
             part_attrs = a;
+            if !nonperiodic {
+                period_col_name = Some(period_col.to_string());
+            }
             key_column = None;
             catalog = false;
             pictures = pictures_info_register();
@@ -2084,6 +2510,7 @@ fn shape(
                 a.push(("registrator", v));
             }
             part_attrs = a;
+            period_col_name = Some(period_col.to_string());
             key_column = None;
             catalog = false;
             from_end = true;
@@ -2218,6 +2645,7 @@ fn shape(
     let kind_word = match o.kind {
         MdKind::Catalog => "Справочник",
         MdKind::ChartOfCharacteristicTypes => "ПланВидовХарактеристик",
+        MdKind::ChartOfAccounts => "ПланСчетов",
         MdKind::Document => "Документ",
         MdKind::DocumentJournal => "ЖурналДокументов",
         MdKind::FilterCriterion => "КритерийОтбора",
@@ -2226,10 +2654,12 @@ fn shape(
     };
     Ok(Shape {
         user_filter: Vec::new(),
+        data_params: Vec::new(),
         tables: Vec::new(),
         fields,
         part_attrs,
         period: None,
+        period_col: period_col_name,
         request_namespaces: Vec::new(),
         key_column,
         hierarchical: t.hierarchical,
@@ -2268,6 +2698,7 @@ fn shape(
         accum_balance,
         info_subordinate,
         info_pictures: Default::default(),
+        coa_pictures: Default::default(),
         journal_doc_clsids,
         journal_unpostable_clsids,
         posted_col,
@@ -2313,7 +2744,7 @@ fn period_bounds(
     p: &(String, String, String),
 ) -> Result<Option<PeriodBounds>, QueryError> {
     let (variant, start, end) = p;
-    let date = |t: &str| -> Option<BslDate> {
+    let date = |t: &str, end_of_day: bool| -> Option<BslDate> {
         let (d, tm) = t.split_once('T')?;
         let mut dp = d.split('-').map(|x| x.parse::<u32>().ok());
         let mut tp = tm.split(':').map(|x| x.parse::<u32>().ok());
@@ -2325,10 +2756,15 @@ fn period_bounds(
             tp.next()??,
             tp.next()??,
         )?;
-        (date.ticks() != 0).then_some(date)
+        if date.ticks() == 0 {
+            return None;
+        }
+        let parts = date.parts();
+        let (h, m, s) = if end_of_day { (23, 59, 59) } else { (0, 0, 0) };
+        BslDate::from_parts(parts.year, parts.month, parts.day, h, m, s)
     };
     let bounds = if variant.is_empty() || variant == "Custom" {
-        (date(start), date(end))
+        (date(start, false), date(end, true))
     } else {
         let types = ex.runtime().types();
         let enum_type = types
@@ -2683,6 +3119,7 @@ fn ref_type_ru(t: &MainTable) -> Option<String> {
         MdKind::Document => "ДокументСсылка",
         MdKind::Catalog => "СправочникСсылка",
         MdKind::ChartOfCharacteristicTypes => "ПланВидовХарактеристикСсылка",
+        MdKind::ChartOfAccounts => "ПланСчетовСсылка",
         _ => return None,
     };
     Some(format!("{prefix}.{}", t.object.name))
@@ -2814,8 +3251,12 @@ fn build_search_pushdown(
                 }
                 Some(Cell::Ref { clsid }) => {
                     let Some(target) = cfg.objects.iter().find(|o| {
-                        matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes)
-                            && generated(o, "Ref").as_deref() == Some(clsid.as_str())
+                        matches!(
+                            o.kind,
+                            MdKind::Catalog
+                                | MdKind::ChartOfCharacteristicTypes
+                                | MdKind::ChartOfAccounts
+                        ) && generated(o, "Ref").as_deref() == Some(clsid.as_str())
                     }) else {
                         return Ok(None);
                     };
@@ -2824,6 +3265,7 @@ fn build_search_pushdown(
                         MdKind::ChartOfCharacteristicTypes => {
                             ("ПланВидовХарактеристик", "ПланВидовХарактеристикСсылка")
                         }
+                        MdKind::ChartOfAccounts => ("ПланСчетов", "ПланСчетовСсылка"),
                         _ => return Ok(None),
                     };
                     const MAX_REF_SCAN: usize = 1000;
@@ -2907,6 +3349,28 @@ fn build_search_pushdown(
     }
 }
 
+fn unique_query_param(existing: &[(String, Value)], base: &str) -> String {
+    let collides = |cand: &str| {
+        let cf = bsl_prim::fold_name(cand);
+        existing.iter().any(|(n, _)| bsl_prim::fold_name(n) == cf)
+    };
+    if !collides(base) {
+        return base.to_string();
+    }
+    let first = format!("_yc_{base}");
+    if !collides(&first) {
+        return first;
+    }
+    let mut k = 1usize;
+    loop {
+        let cand = format!("_yc_{base}_{k}");
+        if !collides(&cand) {
+            return cand;
+        }
+        k += 1;
+    }
+}
+
 fn build_list_where(
     ex: &mut Execution,
     s: &Shape,
@@ -2916,7 +3380,7 @@ fn build_list_where(
     extra_params: &[(String, Value)],
 ) -> Result<(String, Vec<(String, Value)>), QueryError> {
     let mut conds: Vec<String> = Vec::new();
-    let mut params: Vec<(String, Value)> = Vec::new();
+    let mut params: Vec<(String, Value)> = s.data_params.clone();
     for (i, (field, ty, val)) in open_filter.iter().enumerate() {
         let col = t
             .fields
@@ -2930,7 +3394,7 @@ fn build_list_where(
                     .map(|(_, ru)| *ru)
             })
             .ok_or_else(|| unobserved(format!("the filter field {field} of {}", t.object.name)))?;
-        let pname = format!("Ф{i}");
+        let pname = unique_query_param(&params, &format!("Ф{i}"));
         let v = super::query::param_value(ex, ty, val)?;
         conds.push(format!("Т.{col} = &{pname}"));
         params.push((pname, v));
@@ -2940,22 +3404,21 @@ fn build_list_where(
     conds.extend(extra_conds.iter().cloned());
     params.extend(extra_params.iter().cloned());
     if let Some((start, end)) = s.period {
-        let col = s
-            .part_attrs
-            .iter()
-            .find(|(a, _)| *a == "period")
-            .map(|(_, c)| c.clone())
-            .ok_or_else(|| {
-                unobserved(format!(
-                    "the period of the list of {} without its column",
-                    t.object.name
-                ))
-            })?;
-        for (bound, op, pname) in [(start, ">=", "НачалоПериода"), (end, "<=", "КонецПериода")]
-        {
-            if let Some(d) = bound {
-                conds.push(format!("Т.{col} {op} &{pname}"));
-                params.push((pname.to_string(), Value::Date(d)));
+        let col = s.period_col.as_deref().or_else(|| {
+            s.part_attrs
+                .iter()
+                .find(|(a, _)| *a == "period")
+                .map(|(_, c)| c.as_str())
+        });
+        if let Some(col) = col {
+            for (bound, op, base_name) in
+                [(start, ">=", "НачалоПериода"), (end, "<=", "КонецПериода")]
+            {
+                if let Some(d) = bound {
+                    let pname = unique_query_param(&params, base_name);
+                    conds.push(format!("Т.{col} {op} &{pname}"));
+                    params.push((pname, Value::Date(d)));
+                }
             }
         }
     }
@@ -3046,11 +3509,12 @@ fn lookup_anchor_key(
 ) -> Result<Option<(Value, Value)>, QueryError> {
     let key_col = s.key_column.as_deref().unwrap_or("Ссылка");
     let ref_val = super::call::xml_value(ex, ref_ty, key_uuid)?;
+    let key_param = unique_query_param(&s.data_params, "Ключ");
     let mut conds = Vec::with_capacity(extra_conds.len() + 1);
-    conds.push(format!("Т.{key_col} = &Ключ"));
+    conds.push(format!("Т.{key_col} = &{key_param}"));
     conds.extend(extra_conds.iter().cloned());
     let mut params = Vec::with_capacity(extra_params.len() + 1);
-    params.push(("Ключ".to_string(), ref_val));
+    params.push((key_param, ref_val));
     params.extend(extra_params.iter().cloned());
     let (where_clause, all_params) = build_list_where(ex, s, t, open_filter, &conds, &params)?;
     let allowed = if s.own_allowed {
@@ -3315,6 +3779,35 @@ fn date_ticks(v: &Value) -> i128 {
     }
 }
 
+fn account_type_index(ex: &mut Execution, v: &Value) -> Result<i128, QueryError> {
+    if let Value::Number(n) = v {
+        return Ok(match n.to_string().as_str() {
+            "0" => 0,
+            "1" => 1,
+            _ => 2,
+        });
+    }
+    if matches!(v, Value::Undefined | Value::Null) {
+        return Ok(2);
+    }
+    let text = xml_text(ex, v).or_else(|_| {
+        ex.call_global("Строка", &mut [Arg::Val(v.clone())])
+            .map(|x| match x {
+                Value::String(s) => s.to_string_lossy(),
+                _ => String::new(),
+            })
+            .map_err(|e| QueryError::Code(super::exc_text(&e)))
+    })?;
+    match text.trim() {
+        "Active" | "Активный" => Ok(0),
+        "Passive" | "Пассивный" => Ok(1),
+        "ActivePassive" | "АктивноПассивный" | "Активно-пассивный" => {
+            Ok(2)
+        }
+        other => Err(unobserved(format!("AccountType value {other} in a list"))),
+    }
+}
+
 fn value_clsid(
     ex: &mut Execution,
     cfg: &Configuration,
@@ -3331,6 +3824,47 @@ fn value_clsid(
     }
     .filter(|c| clsids.contains(c))
     .ok_or_else(|| unobserved("a value of a type the field does not take in a list"))
+}
+
+fn type_value_clsid(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    v: &Value,
+) -> Result<String, QueryError> {
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let x = ex
+        .call_global("XMLТип", &mut [Arg::Val(v.clone())])
+        .map_err(code)?;
+    let (local, uri) = match (
+        ex.get_member(&x, "ИмяТипа").map_err(code)?,
+        ex.get_member(&x, "URIПространстваИмен").map_err(code)?,
+    ) {
+        (Value::String(n), Value::String(u)) => (n.to_string_lossy(), u.to_string_lossy()),
+        _ => return Err(unobserved("a Type cell value without an XML type")),
+    };
+    if let Some(clsid) = match (uri.as_str(), local.as_str()) {
+        ("http://www.w3.org/2001/XMLSchema", "boolean") => Some(CLSID_BOOL),
+        ("http://www.w3.org/2001/XMLSchema", "decimal") => Some(CLSID_NUMBER),
+        ("http://www.w3.org/2001/XMLSchema", "string") => Some(CLSID_STRING),
+        ("http://www.w3.org/2001/XMLSchema", "dateTime") => Some(CLSID_DATE),
+        ("http://www.w3.org/2001/XMLSchema", "base64Binary") => Some(CLSID_BINARY),
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "Null") => Some(CLSID_NULL),
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "Type") => Some(CLSID_TYPE),
+        ("http://v8.1c.ru/data" | "http://v8.1c.ru/8.1/data/core", "TypeDescription") => {
+            Some(TYPE_DESCRIPTION)
+        }
+        (ns, name) => platform_type_clsid(ns, name),
+    } {
+        return Ok(clsid.to_string());
+    }
+    if (uri.is_empty() || uri == "http://v8.1c.ru/8.1/data/enterprise/current-config")
+        && let Some(clsid) = ref_clsid(cfg, &local)
+    {
+        return Ok(clsid);
+    }
+    Err(unobserved(format!(
+        "a Type cell value {{{uri}}}{local} in a list"
+    )))
 }
 
 fn plain_cell(
@@ -3354,6 +3888,19 @@ fn plain_cell(
         }
         Cell::Num => vec![int(CODE_NUM), number_atom(v)],
         Cell::Date => vec![int(CODE_DATE), int(date_ticks(v))],
+        Cell::AccountType => {
+            let idx = account_type_index(ex, v)?;
+            vec![int(CODE_REF), guid(CLSID_ACCOUNT_TYPE)?, int(idx)]
+        }
+        Cell::Type => match v {
+            Value::Null => vec![int(CODE_NULL)],
+            Value::Undefined => vec![int(CODE_UNDEF)],
+            Value::Type(_) => {
+                let clsid = type_value_clsid(ex, cfg, v)?;
+                vec![int(CODE_TYPE), guid(&clsid)?]
+            }
+            _ => return Err(unobserved("a non-Type value in a Type cell of a list")),
+        },
         Cell::TypeDesc => {
             let mut p = vec![text("Pattern")];
             p.extend(type_patterns(ex, cfg, v)?);
@@ -3384,13 +3931,13 @@ fn plain_cell(
         }
         Cell::Composite { clsids } => {
             return match v {
-                Value::Undefined | Value::Null => {
-                    Ok(RowNode::Node(BinNode::List(vec![int(CODE_UNDEF)])))
-                }
+                Value::Null => Ok(RowNode::Node(BinNode::List(vec![int(CODE_NULL)]))),
+                Value::Undefined => Ok(RowNode::Node(BinNode::List(vec![int(CODE_UNDEF)]))),
                 Value::Bool(_) => plain_cell(ex, cfg, s, &Cell::Bool, v),
                 Value::String(_) => plain_cell(ex, cfg, s, &Cell::Str, v),
                 Value::Number(_) => plain_cell(ex, cfg, s, &Cell::Num, v),
                 Value::Date(_) => plain_cell(ex, cfg, s, &Cell::Date, v),
+                Value::Type(_) => plain_cell(ex, cfg, s, &Cell::Type, v),
                 _ => {
                     let clsid = value_clsid(ex, cfg, clsids, v)?;
                     plain_cell(ex, cfg, s, &Cell::Ref { clsid }, v)
@@ -3707,16 +4254,27 @@ fn row_cells(
                 let is_doc = s.key_column.is_some()
                     && (s.source.starts_with("Документ.")
                         || s.source.starts_with("ЖурналДокументов."));
-                if marked && !is_doc && !s.catalog {
+                let is_coa = s.source.starts_with("ПланСчетов.");
+                if marked && !is_doc && !s.catalog && !is_coa {
                     return Err(unobserved("the picture of a row marked for deletion"));
                 }
                 let n = match s.key_column.as_deref() {
+                    _ if is_coa => {
+                        let kind = CoaPicture::of_row(row, &s.marked_col);
+                        s.coa_pictures
+                            .borrow()
+                            .iter()
+                            .position(|k| *k == kind)
+                            .map_or(0, |i| i as i128)
+                            + s.doc_picture_base
+                    }
                     _ if s.catalog && s.hierarchical => {
                         let kind = picture_kind(s, row)?;
                         pictures
                             .iter()
                             .position(|k| *k == kind)
                             .map_or(0, |i| i as i128)
+                            + s.doc_picture_base
                     }
                     _ if s.catalog && !pictures.is_empty() => {
                         let kind = if marked {
@@ -3728,8 +4286,9 @@ fn row_cells(
                             .iter()
                             .position(|k| *k == kind)
                             .map_or(0, |i| i as i128)
+                            + s.doc_picture_base
                     }
-                    _ if s.catalog => 0,
+                    _ if s.catalog => s.doc_picture_base,
                     _ if s.info_subordinate => {
                         let inactive = matches!(col(row, &s.active_col), Some(Value::Bool(false)));
                         s.info_pictures
@@ -3737,16 +4296,19 @@ fn row_cells(
                             .iter()
                             .position(|k| *k == inactive)
                             .map_or(0, |i| i as i128)
+                            + s.doc_picture_base
                     }
                     _ if s.source.starts_with("РегистрНакопления.") => {
                         match AccumPicture::of(row, s.accum_balance, &s.active_col, &s.expense_col)
                         {
-                            Some(kind) => s
-                                .accum_pictures
-                                .borrow()
-                                .iter()
-                                .position(|k| *k == kind)
-                                .map_or(0, |i| i as i128),
+                            Some(kind) => {
+                                s.accum_pictures
+                                    .borrow()
+                                    .iter()
+                                    .position(|k| *k == kind)
+                                    .map_or(0, |i| i as i128)
+                                    + s.doc_picture_base
+                            }
                             None => -1,
                         }
                     }
@@ -3852,24 +4414,21 @@ fn row_cells(
                     RowNode::List(k),
                 ])
             }
-            Cell::GroupKey { group, clsid } => {
+            Cell::GroupKey {
+                group,
+                name0,
+                name1,
+                cell,
+            } => {
                 let v = col(row, group).cloned().unwrap_or(Value::Undefined);
                 RowNode::List(vec![
                     RowNode::Node(int(1)),
                     RowNode::Node(guid(CLSID_GROUP_KEY)?),
                     RowNode::List(vec![
                         RowNode::Node(int(0)),
-                        plain_cell(
-                            ex,
-                            cfg,
-                            s,
-                            &Cell::Ref {
-                                clsid: clsid.clone(),
-                            },
-                            &v,
-                        )?,
-                        RowNode::Node(text(group)),
-                        RowNode::Node(text(group)),
+                        plain_cell(ex, cfg, s, cell, &v)?,
+                        RowNode::Node(text(name0)),
+                        RowNode::Node(text(name1)),
                         RowNode::Node(BinNode::List(vec![int(CODE_UNDEF)])),
                         RowNode::Node(int(0)),
                     ]),
@@ -4235,9 +4794,10 @@ fn write_part(
     }
     if !(s.manual && !s.hierarchical && rows.is_empty())
         && !(s.catalog && !s.hierarchical && tag == "forward" && rows.is_empty())
+        && !(s.source.starts_with("ПланСчетов.") && tag == "forward" && rows.is_empty())
         && !(s.with_parent && tag == "forward" && rows.is_empty())
         && !(s.period.is_some() && tag == "forward" && rows.is_empty())
-        && !(s.group_parent.is_some() && tag == "backward" && rows.is_empty())
+        && !(s.group_parent.is_some() && rows.is_empty())
     {
         leaf(
             out,
@@ -4365,6 +4925,22 @@ fn write_portion_rows(
         }
     }
     *s.accum_pictures.borrow_mut() = accum_pictures;
+    let mut coa_pictures = Vec::new();
+    if s.picture && s.source.starts_with("ПланСчетов.") {
+        for r in p
+            .forward
+            .iter()
+            .chain(p.chain.iter().map(|(_, r, _)| r))
+            .chain(p.backward.iter().rev())
+            .chain(p.opened.iter().flat_map(|o| o.rows.iter()))
+        {
+            let k = CoaPicture::of_row(&r.cells, &s.marked_col);
+            if !coa_pictures.contains(&k) {
+                coa_pictures.push(k);
+            }
+        }
+    }
+    *s.coa_pictures.borrow_mut() = coa_pictures;
     let mut fa: Vec<(&'static str, String)> = Vec::new();
     if p.fif {
         fa.push(("fif", "true".into()));
@@ -4498,8 +5074,10 @@ fn write_tail(
     p: &Portion,
     pictures: &[PictureKind],
 ) -> Result<(), QueryError> {
-    let none =
-        (s.manual || s.catalog) && !s.hierarchical && p.forward.is_empty() && p.backward.is_empty();
+    let is_coa = s.source.starts_with("ПланСчетов.");
+    let none = ((s.manual || s.catalog) && !s.hierarchical || is_coa)
+        && p.forward.is_empty()
+        && p.backward.is_empty();
     if s.picture && !none {
         if s.catalog && !s.hierarchical && !pictures.is_empty() {
             out.push_str("<picmnf>");
@@ -4567,6 +5145,12 @@ fn write_tail(
                 );
             }
             out.push_str("</picmnf>");
+        } else if !s.coa_pictures.borrow().is_empty() {
+            out.push_str("<picmnf>");
+            for k in s.coa_pictures.borrow().iter() {
+                out.push_str(&k.manifest());
+            }
+            out.push_str("</picmnf>");
         } else if !s.doc_pictures.borrow().is_empty() {
             out.push_str("<picmnf>");
             for k in s.doc_pictures.borrow().iter() {
@@ -4604,7 +5188,7 @@ fn write_tail(
             refs.push((id.clone(), pr));
         }
     }
-    if s.catalog
+    if (s.catalog || is_coa)
         && p.level == "0"
         && let Some(parent) = p.parent.as_deref().filter(|x| *x != EMPTY_UUID)
         && !refs.iter().any(|(i, _)| i.eq_ignore_ascii_case(parent))
@@ -4642,7 +5226,7 @@ fn write_tail(
         vec![(t.key_type.clone(), refs)]
     };
     let manual_owner = s.manual && s.part_attrs.iter().any(|(k, _)| *k == "owner");
-    if (s.catalog || reg_or_journal || document) && (!s.manual || manual_owner) {
+    if (s.catalog || is_coa || reg_or_journal || document) && (!s.manual || manual_owner) {
         for r in p
             .backward
             .iter()
@@ -4660,7 +5244,8 @@ fn write_tail(
                 let Some(c) = f.column.as_deref() else {
                     continue;
                 };
-                if s.catalog && (Some(c) == s.key_column.as_deref() || c == "Родитель") {
+                if (s.catalog || is_coa) && (Some(c) == s.key_column.as_deref() || c == "Родитель")
+                {
                     continue;
                 }
                 let Some(v) = col(&r.cells, c) else {
@@ -4828,6 +5413,7 @@ pub(crate) fn output_rows(
         flat,
     )?;
     s.user_filter = l.user_filter.borrow().clone();
+    apply_own_query_params_from_stash(cfg, ex, l, &t, &mut s)?;
     s.tables = ref_tables(app);
     let all = read_all(ex, app, cfg, &s, &t, &l.open_filter)?;
     enum OutputCol<'a> {
@@ -5002,6 +5588,7 @@ pub(crate) fn write_dsfd(
         flat,
     )?;
     s.user_filter = l.user_filter.borrow().clone();
+    apply_own_query_params_from_stash(cfg, ex, l, &t, &mut s)?;
     with_user_order(cfg, &t, l, &mut s);
     s.tables = ref_tables(app);
     if l.group_field.is_none()
@@ -5066,7 +5653,11 @@ pub(crate) fn write_dsfd(
             ),
             ("level", p.level),
         ];
+        if t.object.kind == MdKind::ChartOfAccounts {
+            a.push(("hierarhy", "true"));
+        }
         if s.catalog
+            || t.object.kind == MdKind::ChartOfAccounts
             || (t.object.kind == MdKind::InformationRegister
                 && text_prop(t.object, "InformationRegisterPeriodicity")
                     .is_some_and(|p| p == "Nonperiodical"))
@@ -5105,109 +5696,95 @@ fn write_dsfd_main_grouped(
     all: &[Row],
     group: &str,
 ) -> Result<Option<String>, QueryError> {
-    if !s.source.starts_with("Документ.") {
-        return Err(unobserved(format!(
-            "a grouped dynamic list of {} (a list of documents observed)",
-            s.from
-        )));
-    }
-    let gf = s
-        .fields
-        .iter()
-        .find(|f| f.column.as_deref() == Some(group) && !f.service)
-        .ok_or_else(|| {
-            unobserved(format!(
-                "a dynamic list grouped by {group} it does not show"
-            ))
-        })?;
-    let Cell::Ref { clsid } = &gf.cell else {
-        return Err(unobserved(format!(
-            "a dynamic list grouped by {group} not of a reference type"
-        )));
+    let mut s_owned = Shape {
+        user_filter: s.user_filter.clone(),
+        data_params: s.data_params.clone(),
+        fields: s.fields.clone(),
+        tables: s.tables.clone(),
+        part_attrs: s.part_attrs.clone(),
+        period: s.period,
+        period_col: s.period_col.clone(),
+        request_namespaces: s.request_namespaces.clone(),
+        key_column: s.key_column.clone(),
+        hierarchical: s.hierarchical,
+        with_parent: s.with_parent,
+        catalog: s.catalog,
+        select: s.select.clone(),
+        from: s.from.clone(),
+        source: s.source.clone(),
+        order: s.order.clone(),
+        from_end: s.from_end,
+        open_end: s.open_end,
+        pictures: s.pictures,
+        normalize_keys: s.normalize_keys,
+        picture: s.picture,
+        main_field: s.main_field.clone(),
+        manual: s.manual,
+        own_columns: s.own_columns.clone(),
+        appearance: s.appearance.clone(),
+        cas: std::cell::RefCell::new(Vec::new()),
+        doc_pictures: std::cell::RefCell::new(Vec::new()),
+        doc_picture_base: 0,
+        info_subordinate: s.info_subordinate,
+        info_pictures: std::cell::RefCell::new(Vec::new()),
+        coa_pictures: std::cell::RefCell::new(Vec::new()),
+        accum_balance: s.accum_balance,
+        accum_pictures: std::cell::RefCell::new(Vec::new()),
+        journal_doc_clsids: s.journal_doc_clsids.clone(),
+        journal_unpostable_clsids: s.journal_unpostable_clsids.clone(),
+        posted_col: s.posted_col.clone(),
+        marked_col: s.marked_col.clone(),
+        active_col: s.active_col.clone(),
+        expense_col: s.expense_col.clone(),
+        own_allowed: s.own_allowed,
+        predefined_picture: s.predefined_picture,
+        group_parent: None,
+        unpostable: s.unpostable,
+        on_get: None,
+        char_appearance: s.char_appearance,
+        chars: s.chars.clone(),
+        char_values: std::cell::RefCell::new(HashMap::new()),
+        char_read: std::cell::RefCell::new(std::collections::HashSet::new()),
+        char_cas: std::cell::RefCell::new(Vec::new()),
     };
-    let mut groups: Vec<(String, String, Value)> = Vec::new();
-    for r in all {
-        let v = col(&r.cells, group).cloned().unwrap_or(Value::Undefined);
-        let id = group_id(ex, cfg, clsid, &v)?;
-        if groups.iter().any(|(i, _, _)| *i == id) {
-            continue;
-        }
-        let pr = match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
-            Ok(Value::String(x)) => x.to_string_lossy(),
-            _ => String::new(),
-        };
-        groups.push((id, pr, v));
+    let t = list_table(ex, cfg, l)?;
+    let meta = resolve_group_field(cfg, &t, &mut s_owned, group)?;
+    let desc = group_desc(cfg, l, group, &meta.name0, &meta.name1);
+    let (mut groups, _) = extract_groups(ex, cfg, &meta, all, desc)?;
+    if s.from_end {
+        groups.reverse();
     }
-    groups.sort_by_key(|(id, pr, _)| (id != EMPTY_UUID, bsl_prim::fold_name(pr).replace('ё', "е")));
-    groups.reverse();
-    if groups.len() > FIRST_PORTION {
-        return Err(unobserved(
-            "a grouped dynamic list with more groups than its first portion",
-        ));
-    }
-    let mut next_id = l.used.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-    let mut alloc = || {
-        let id = next_id;
-        next_id += 1;
-        id
-    };
-    let mut fields = vec![
-        RowField {
-            id: alloc(),
-            en: "RowGroup".into(),
-            ru: "ГруппировкаСтроки".into(),
-            pattern: ref_pattern(CLSID_ROW_GROUP)?,
-            service: false,
-            column: None,
-            cell: Cell::Str,
-        },
-        RowField {
-            id: alloc(),
-            en: "ParentRowGrouping".into(),
-            ru: "РодительскаяГруппировкаСтроки".into(),
-            pattern: Vec::new(),
-            service: false,
-            column: None,
-            cell: Cell::Str,
-        },
-        RowField {
-            id: gf.id,
-            en: gf.en.clone(),
-            ru: gf.ru.clone(),
-            pattern: gf.pattern.clone(),
-            service: false,
-            column: Some(group.to_string()),
-            cell: gf.cell.clone(),
-        },
-    ];
-    if l.picture {
-        fields.push(RowField {
-            id: alloc(),
-            en: "StandardRowPicture".into(),
-            ru: "СтандартнаяКартинкаСтроки".into(),
-            pattern: simple(CODE_NUM),
-            service: true,
-            column: None,
-            cell: Cell::Picture,
-        });
-    }
+    let more = groups.len() > FIRST_PORTION;
+    let shown: Vec<&GroupEntry> = groups.iter().take(FIRST_PORTION).collect();
+    let mut id_alloc = IdAlloc::new(&l.used);
+    let fields = build_group_fields(&meta, &mut id_alloc, l.picture)?;
     let dd = descr_data_of(&fields);
     let id = l.table.to_string();
     open(out, "dsfd", &[("id", &id)], false);
-    open(
-        out,
-        "answer",
-        &[
-            (
-                "xmlns:dl",
-                "http://v8.1c.ru/8.2/managed-application/dynamic-list",
-            ),
-            ("level", "-1"),
-            ("usedGroupLevels", "1"),
-        ],
-        false,
-    );
-    let mut fa: Vec<(&str, &str)> = vec![("fif", "true"), ("lil", "true")];
+    let mut ans_attrs: Vec<(&str, &str)> = vec![
+        (
+            "xmlns:dl",
+            "http://v8.1c.ru/8.2/managed-application/dynamic-list",
+        ),
+        ("level", "-1"),
+    ];
+    if !s.from_end {
+        ans_attrs.push(("notFound", "true"));
+    }
+    ans_attrs.push(("usedGroupLevels", "1"));
+    open(out, "answer", &ans_attrs, false);
+    let (fif, lil) = if s.from_end {
+        (!more, true)
+    } else {
+        (true, !more)
+    };
+    let mut fa: Vec<(&str, &str)> = Vec::new();
+    if fif {
+        fa.push(("fif", "true"));
+    }
+    if lil {
+        fa.push(("lil", "true"));
+    }
     fa.push(("key", "RowGroup"));
     fa.push(("parent", "ParentRowGrouping"));
     if l.picture {
@@ -5217,75 +5794,25 @@ fn write_dsfd_main_grouped(
     leaf(out, "dataName", &[], "DynamicListRow");
     leaf(out, "dataDescrData", &[], &base64_lines(&dd));
     leaf(out, "dataDescrDigest", &[], &descr_digest(&dd));
-    if !groups.is_empty() {
-        let mut rows_list = vec![
-            RowNode::Node(int(1)),
-            RowNode::Node(int(groups.len() as i128)),
-        ];
-        let key_guid = guid(CLSID_GROUP_KEY)?;
-        let undef = || BinNode::List(vec![int(CODE_UNDEF)]);
-        for (_, _, v) in &groups {
-            let mut cells = vec![
-                RowNode::List(vec![
-                    RowNode::Node(int(1)),
-                    RowNode::Node(key_guid.clone()),
-                    RowNode::List(vec![
-                        RowNode::Node(int(0)),
-                        plain_cell(ex, cfg, s, &gf.cell, v)?,
-                        RowNode::Node(text(group)),
-                        RowNode::Node(text(group)),
-                        RowNode::Node(undef()),
-                        RowNode::Node(int(0)),
-                    ]),
-                ]),
-                RowNode::Node(BinNode::List(vec![int(0), undef()])),
-                RowNode::List(vec![
-                    RowNode::Node(int(0)),
-                    plain_cell(ex, cfg, s, &gf.cell, v)?,
-                ]),
-            ];
-            if l.picture {
-                cells.push(RowNode::Node(BinNode::List(vec![
-                    int(0),
-                    BinNode::List(vec![int(CODE_NUM), int(0)]),
-                ])));
-            }
-            rows_list.push(RowNode::List(cells));
-        }
-        leaf(
-            out,
-            "rowsData",
-            &[],
-            &base64_lines(&encode_rows(&RowNode::List(rows_list))?),
-        );
+    if !shown.is_empty() {
+        let data = group_rows_data_any(ex, cfg, &s_owned, &meta, &shown, l.picture.then_some(0))?;
+        leaf(out, "rowsData", &[], &data);
     }
     end(out, "forward");
     leaf(out, "backward", &[("intentionallyEmpty", "true")], "");
-    if l.picture && !groups.is_empty() {
+    if l.picture && !shown.is_empty() {
         out.push_str(pictures_grouped());
     }
-    if !groups.is_empty() {
-        let mut list: Vec<(String, String)> = groups
-            .iter()
-            .map(|(id, pr, _)| (id.clone(), pr.clone()))
-            .collect();
-        list.sort();
-        let items = [(clsid.clone(), list)];
-        out.push_str("<refs>");
-        for (ty, list) in &items {
-            open(out, "item", &[("typeId", ty)], false);
-            for (id, pr) in list {
-                out.push_str("<ref id=\"");
-                escape(id, out);
-                out.push_str("\" valid=\"true\">");
-                escape_text(pr, out);
-                out.push_str("</ref>");
-            }
-            out.push_str("</item>");
-        }
-        out.push_str("</refs>");
-    }
-    leaf(out, "normalizeKeys", &[], "false");
+    let mut ref_items: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    collect_group_refs(&shown, &mut ref_items);
+    write_sorted_refs(out, ref_items);
+    let norm = group_normalize_keys(&s_owned, &meta);
+    leaf(
+        out,
+        "normalizeKeys",
+        &[],
+        if norm { "true" } else { "false" },
+    );
     out.push_str("</answer></dsfd>");
     Ok(None)
 }
@@ -5373,7 +5900,11 @@ fn first_portion(
         ),
         ("level", p.level),
     ];
+    if t.object.kind == MdKind::ChartOfAccounts {
+        a.push(("hierarhy", "true"));
+    }
     if s.catalog
+        || t.object.kind == MdKind::ChartOfAccounts
         || t.object.kind == MdKind::FilterCriterion
         || (t.object.kind == MdKind::InformationRegister
             && text_prop(t.object, "InformationRegisterPeriodicity")
@@ -5409,7 +5940,7 @@ pub(crate) fn record_key_type(t: &MainTable) -> String {
 const LEVELS: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
 
 fn rows_around<'r>(s: &Shape, all: &'r [Row], key: &str) -> Result<Portion<'r>, QueryError> {
-    if !s.catalog {
+    if !s.catalog && !s.source.starts_with("ПланСчетов.") {
         return Err(unobserved(
             "the current row of a choice form of a list that is not of a catalog",
         ));
@@ -5544,6 +6075,14 @@ pub(crate) struct ListSearch {
     pub(crate) value: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupRowXml {
+    pub(crate) ty: Option<String>,
+    pub(crate) value: String,
+    pub(crate) name: String,
+    pub(crate) parent: Option<Box<GroupRowXml>>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ListAsk {
     pub(crate) period: Option<(String, String, String)>,
@@ -5556,22 +6095,39 @@ pub(crate) struct ListAsk {
     pub(crate) level: i32,
     pub(crate) source: Option<i32>,
     pub(crate) parent: Option<String>,
-    pub(crate) group_parent: Option<(String, String, String)>,
-    pub(crate) group_sl: Option<(String, String, String)>,
-    pub(crate) group_c: Option<(String, String, String)>,
-    pub(crate) group_on: Option<(String, String, String)>,
-    pub(crate) group_current: Option<(String, String, String)>,
+    pub(crate) group_parent_xml: Option<GroupRowXml>,
+    pub(crate) group_c_xml: Option<GroupRowXml>,
+    pub(crate) group_cp_xml: Option<GroupRowXml>,
+    pub(crate) group_tp_xml: Option<GroupRowXml>,
+    pub(crate) group_fv_xml: Option<GroupRowXml>,
+    pub(crate) group_lv_xml: Option<GroupRowXml>,
+    pub(crate) group_sl_xml: Vec<GroupRowXml>,
+    pub(crate) group_on_xml: Vec<GroupRowXml>,
+    pub(crate) group_current_xml: Option<GroupRowXml>,
+    pub(crate) group_after_xml: Option<GroupRowXml>,
     pub(crate) check_on: Vec<String>,
     pub(crate) check_c: Option<(String, String)>,
     pub(crate) check_sl: Option<(String, String)>,
     pub(crate) check_cp: bool,
     pub(crate) check_cp_value: Option<String>,
+    pub(crate) check_tp: Option<(String, String)>,
+    pub(crate) check_fv: Option<(String, String)>,
+    pub(crate) check_lv: Option<(String, String)>,
+    pub(crate) auto_parent: bool,
+    pub(crate) include_current: bool,
     pub(crate) auto_level: bool,
     pub(crate) autopos: bool,
     pub(crate) need_descr: bool,
     pub(crate) after: Option<String>,
     pub(crate) has_digest: bool,
+    pub(crate) digest: Option<String>,
     pub(crate) settings_changed: bool,
+    pub(crate) has_user_settings: bool,
+    pub(crate) empty_user_settings: bool,
+    pub(crate) fixed_filter: Option<Vec<FilterNode>>,
+    pub(crate) fixed_data_params: Option<Vec<super::dlist::XmlDataParam>>,
+    pub(crate) settings_data_params: Option<Vec<super::dlist::XmlDataParam>>,
+    pub(crate) user_data_params: Vec<super::dlist::XmlDataParam>,
     pub(crate) user_settings: Vec<UserPart>,
     pub(crate) user_settings_xml: Option<String>,
     pub(crate) current: Option<(String, String)>,
@@ -5606,6 +6162,7 @@ pub(crate) enum FilterNode {
         kind: String,
         items: Vec<FilterNode>,
     },
+    Fixed(Vec<FilterNode>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5867,6 +6424,31 @@ fn filled_condition(
     })
 }
 
+fn filter_param_value(ex: &mut Execution, ty: &str, text: &str) -> Result<Value, QueryError> {
+    if ty == "v8:Type" {
+        let local = text
+            .rsplit_once('}')
+            .map(|(_, l)| l)
+            .or_else(|| text.rsplit_once(':').map(|(_, l)| l))
+            .unwrap_or(text);
+        let bsl_name = if let Some(rest) = local.strip_prefix("DocumentRef.") {
+            format!("ДокументСсылка.{rest}")
+        } else if let Some(rest) = local.strip_prefix("CatalogRef.") {
+            format!("СправочникСсылка.{rest}")
+        } else if let Some(rest) = local.strip_prefix("EnumRef.") {
+            format!("ПеречислениеСсылка.{rest}")
+        } else if let Some(rest) = local.strip_prefix("ChartOfCharacteristicTypesRef.") {
+            format!("ПланВидовХарактеристикСсылка.{rest}")
+        } else {
+            local.to_string()
+        };
+        return ex
+            .call_global("Тип", &mut [Arg::Val(Value::from(bsl_name.as_str()))])
+            .map_err(|e| QueryError::Code(super::exc_text(&e)));
+    }
+    super::query::param_value(ex, ty, text)
+}
+
 fn filter_condition(
     ex: &mut Execution,
     t: &MainTable,
@@ -5874,6 +6456,18 @@ fn filter_condition(
     params: &mut Vec<(String, Value)>,
 ) -> Result<Option<String>, QueryError> {
     match n {
+        FilterNode::Fixed(items) => {
+            let mut parts = Vec::new();
+            for i in items {
+                if let Some(c) = filter_condition(ex, t, i, params)? {
+                    parts.push(c);
+                }
+            }
+            if parts.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(parts.join(" И ")))
+        }
         FilterNode::Group { kind, items } => {
             let mut parts = Vec::new();
             for i in items {
@@ -5903,7 +6497,7 @@ fn filter_condition(
             };
             let one = |ex: &mut Execution| -> Result<Value, QueryError> {
                 match right {
-                    FilterValue::One(ty, text) => super::query::param_value(ex, ty, text),
+                    FilterValue::One(ty, text) => filter_param_value(ex, ty, text),
                     FilterValue::None if matches!(comparison.as_str(), "Equal" | "NotEqual") => {
                         Ok(Value::Undefined)
                     }
@@ -5917,12 +6511,10 @@ fn filter_condition(
                 match right {
                     FilterValue::List(items) => {
                         for (ty, text) in items {
-                            vals.push(super::query::param_value(ex, ty, text)?);
+                            vals.push(filter_param_value(ex, ty, text)?);
                         }
                     }
-                    FilterValue::One(ty, text) => {
-                        vals.push(super::query::param_value(ex, ty, text)?)
-                    }
+                    FilterValue::One(ty, text) => vals.push(filter_param_value(ex, ty, text)?),
                     _ => {
                         return Err(unobserved(format!(
                             "the right value of the comparison {comparison} of a filter of a list"
@@ -6429,30 +7021,143 @@ pub(crate) fn stored_user_order(file: &[u8]) -> Option<Vec<(String, String)>> {
     Some(order)
 }
 
-fn read_group_parent(r: &roxmltree::Node) -> Option<(String, String, String)> {
-    read_group_row(r, "parent")
-}
-
-fn read_group_row(r: &roxmltree::Node, tag: &str) -> Option<(String, String, String)> {
+fn parse_group_row_node(p: roxmltree::Node) -> Option<GroupRowXml> {
     const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
-    let p = r.children().find(|c| c.tag_name().name() == tag)?;
     if !p
         .attribute((XSI, "type"))?
         .ends_with(":DynamicalListGroupRow")
     {
         return None;
     }
-    let kid = |n: &str| p.children().find(|c| c.tag_name().name() == n);
-    let value = kid("GroupValue")?;
-    let name = kid("GroupName")?.text()?.trim().to_string();
-    if kid("Parent")?.attribute((XSI, "nil")) != Some("true") {
-        return None;
-    }
-    Some((
-        value.attribute((XSI, "type"))?.to_string(),
-        value.text()?.trim().to_string(),
+    let kid = |n: &str| {
+        p.children()
+            .find(|c| c.is_element() && c.tag_name().name() == n)
+    };
+    let val_node = kid("GroupValue")?;
+    let name = kid("GroupName")?.text().unwrap_or("").trim().to_string();
+    let parent_node = kid("Parent")?;
+    let parent = if parent_node.attribute((XSI, "nil")) == Some("true") {
+        None
+    } else {
+        Some(Box::new(parse_group_row_node(parent_node)?))
+    };
+    let (ty, value) = if val_node.attribute((XSI, "nil")) == Some("true") {
+        (None, String::new())
+    } else {
+        let ty = val_node.attribute((XSI, "type"))?.to_string();
+        let raw = val_node.text().unwrap_or("");
+        let v = if ty == "xs:string" {
+            raw.to_string()
+        } else {
+            raw.trim().to_string()
+        };
+        (Some(ty), v)
+    };
+    Some(GroupRowXml {
+        ty,
+        value,
         name,
-    ))
+        parent,
+    })
+}
+
+fn read_group_row_xml(r: &roxmltree::Node, tag: &str) -> Option<GroupRowXml> {
+    r.children()
+        .filter(|c| c.is_element() && c.tag_name().name() == tag)
+        .find_map(parse_group_row_node)
+}
+
+fn read_group_rows_xml(r: &roxmltree::Node, tag: &str) -> Vec<GroupRowXml> {
+    r.children()
+        .filter(|c| c.is_element() && c.tag_name().name() == tag)
+        .filter_map(parse_group_row_node)
+        .collect()
+}
+
+fn read_fixed_filter(list: roxmltree::Node) -> Option<Vec<FilterNode>> {
+    let composer = list
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "SettingsComposer")?;
+    let mut result: Option<Vec<FilterNode>> = None;
+    for child in composer.children().filter(|c| c.is_element()) {
+        match child.tag_name().name() {
+            "fixedSettings" => {
+                let nodes = child
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "filter")
+                    .map(filter_nodes)
+                    .unwrap_or_default();
+                result = Some(nodes);
+            }
+            "emptyFixedSettings" if child.text().is_some_and(|t| t.trim() == "true") => {
+                result = Some(Vec::new());
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+#[allow(clippy::type_complexity)]
+fn read_composer_data_params(
+    list: roxmltree::Node,
+) -> (
+    Option<Vec<super::dlist::XmlDataParam>>,
+    Option<Vec<super::dlist::XmlDataParam>>,
+    Vec<super::dlist::XmlDataParam>,
+) {
+    let Some(composer) = list
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "SettingsComposer")
+    else {
+        return (None, None, Vec::new());
+    };
+    let mut fixed = None;
+    let mut settings = None;
+    let mut user = Vec::new();
+    for child in composer.children().filter(|c| c.is_element()) {
+        match child.tag_name().name() {
+            "fixedSettings" => {
+                let items = child
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "dataParameters")
+                    .map(super::dlist::parse_xml_data_params)
+                    .unwrap_or_default();
+                fixed = Some(items);
+            }
+            "emptyFixedSettings" if child.text().is_some_and(|t| t.trim() == "true") => {
+                fixed = Some(Vec::new());
+            }
+            "settings" => {
+                let items = child
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "dataParameters")
+                    .map(super::dlist::parse_xml_data_params)
+                    .unwrap_or_default();
+                settings = Some(items);
+            }
+            "userSettings" => {
+                for it in child
+                    .children()
+                    .filter(|c| c.is_element() && c.tag_name().name() == "item")
+                {
+                    let ty = it
+                        .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+                        .unwrap_or("");
+                    let local = ty.rsplit(':').next().unwrap_or(ty);
+                    if matches!(local, "DataParameterValue" | "SettingsParameterValue")
+                        && let Some(p) = super::dlist::parse_xml_data_param_item(it)
+                    {
+                        user.push(p);
+                    } else if local == "DataParameters" {
+                        user.extend(super::dlist::parse_xml_data_params(it));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (fixed, settings, user)
 }
 
 fn read_search(node: roxmltree::Node) -> Result<ListSearch, QueryError> {
@@ -6526,11 +7231,30 @@ pub(crate) fn read_ask(body: &[u8]) -> Result<ListAsk, QueryError> {
     };
     let list = r.children().find(|c| c.tag_name().name() == "list");
     let state = list.and_then(|c| c.attribute("ChangeState")).unwrap_or("0");
+    let composer = list.and_then(|l| {
+        l.children()
+            .find(|c| c.is_element() && c.tag_name().name() == "SettingsComposer")
+    });
+    let has_user_settings = composer.is_some_and(|sc| {
+        sc.children()
+            .any(|c| c.is_element() && c.tag_name().name() == "userSettings")
+    });
+    let empty_user_settings = composer.is_some_and(|sc| {
+        sc.children().any(|c| {
+            c.is_element()
+                && c.tag_name().name() == "emptyUserSettings"
+                && c.text().is_some_and(|t| t.trim() == "true")
+        })
+    });
+    let fixed_filter = list.and_then(read_fixed_filter);
+    let (fixed_data_params, settings_data_params, user_data_params) = list
+        .map(read_composer_data_params)
+        .unwrap_or((None, None, Vec::new()));
     let user_settings = match list {
-        Some(l) if state != "0" => read_user_settings(l),
+        Some(l) if has_user_settings => read_user_settings(l),
         _ => Vec::new(),
     };
-    let user_settings_xml = list.filter(|_| state != "0").and_then(|l| {
+    let user_settings_xml = list.filter(|_| has_user_settings).and_then(|l| {
         l.descendants()
             .find(|n| n.is_element() && n.tag_name().name() == "userSettings")
             .map(|n| n.document().input_text()[n.range()].to_string())
@@ -6577,11 +7301,16 @@ pub(crate) fn read_ask(body: &[u8]) -> Result<ListAsk, QueryError> {
             .unwrap_or(-1),
         source: r.attribute("source").and_then(|v| v.parse().ok()),
         parent: typed("parent").map(|(_, v)| v),
-        group_parent: read_group_parent(&r),
-        group_sl: read_group_row(&r, "checkSL"),
-        group_c: read_group_row(&r, "checkC"),
-        group_on: read_group_row(&r, "checkON"),
-        group_current: read_group_row(&r, "current").filter(|_| b("autoParent")),
+        group_parent_xml: read_group_row_xml(&r, "parent"),
+        group_c_xml: read_group_row_xml(&r, "checkC"),
+        group_cp_xml: read_group_row_xml(&r, "checkCP"),
+        group_tp_xml: read_group_row_xml(&r, "checkTP"),
+        group_fv_xml: read_group_row_xml(&r, "checkFV"),
+        group_lv_xml: read_group_row_xml(&r, "checkLV"),
+        group_sl_xml: read_group_rows_xml(&r, "checkSL"),
+        group_on_xml: read_group_rows_xml(&r, "checkON"),
+        group_current_xml: read_group_row_xml(&r, "current").filter(|_| b("autoParent")),
+        group_after_xml: read_group_row_xml(&r, "current").filter(|_| !b("autoParent")),
         check_on: {
             let mut v: Vec<String> = Vec::new();
             for c in r.children().filter(|c| c.tag_name().name() == "checkON") {
@@ -6602,6 +7331,11 @@ pub(crate) fn read_ask(body: &[u8]) -> Result<ListAsk, QueryError> {
         check_sl: typed("checkSL"),
         check_cp: typed("checkCP").is_some(),
         check_cp_value: typed("checkCP").map(|(_, v)| v),
+        check_tp: typed("checkTP"),
+        check_fv: typed("checkFV"),
+        check_lv: typed("checkLV"),
+        auto_parent: b("autoParent"),
+        include_current: b("includeCurrent"),
         auto_level: b("autoLevel"),
         autopos: b("autopos"),
         need_descr: b("needDataDescr"),
@@ -6609,9 +7343,16 @@ pub(crate) fn read_ask(body: &[u8]) -> Result<ListAsk, QueryError> {
             .filter(|_| !b("autoParent"))
             .map(|(_, v)| v),
         has_digest: r.attribute("dataDescrDigest").is_some(),
+        digest: r.attribute("dataDescrDigest").map(str::to_string),
         settings_changed: state
             .parse::<u32>()
             .map_or(state != "0", |bits| bits & 1 != 0),
+        has_user_settings,
+        empty_user_settings,
+        fixed_filter,
+        fixed_data_params,
+        settings_data_params,
+        user_data_params,
         user_settings,
         user_settings_xml,
         current: typed("current").filter(|_| b("autoParent")),
@@ -6881,9 +7622,18 @@ fn matches_search(
     }
 }
 
+fn is_default_order(order: &[(String, String)], auto_order: &[&str]) -> bool {
+    order.is_empty()
+        || (order.len() == auto_order.len()
+            && order
+                .iter()
+                .zip(auto_order.iter())
+                .all(|((f, d), a)| f == a && d == "Asc"))
+}
+
 fn default_user_settings(
     parts: &[UserPart],
-    auto_order: &str,
+    auto_order: &[&str],
     appearance: usize,
 ) -> Result<(), QueryError> {
     const ORDER: [&str; 5] = [
@@ -6906,9 +7656,7 @@ fn default_user_settings(
     for p in parts {
         let default = match p.kind.as_str() {
             "FilterItemComparison" => !p.used,
-            "Order" => {
-                p.order.is_empty() || p.order == [(auto_order.to_string(), "Asc".to_string())]
-            }
+            "Order" => is_default_order(&p.order, auto_order),
             "ConditionalAppearance" => p.items == appearance,
             "Filter" => true,
             _ => p.items == 0,
@@ -6950,18 +7698,23 @@ fn apply_user_settings(
             }
         })
         .collect();
-    default_user_settings(&rest, t.order, appearance)?;
+    default_user_settings(&rest, t.order_fields, appearance)?;
     *l.user_parts.borrow_mut() = Some(parts.to_vec());
     *l.variant_xml.borrow_mut() = None;
-    *l.user_filter.borrow_mut() = parts
+    let mut next_filter = parts
         .iter()
         .find(|p| p.kind == "Filter")
         .map(|p| p.filter.clone())
         .unwrap_or_default();
-    *l.user_settings_xml.borrow_mut() = xml
-        .filter(|_| !l.user_filter.borrow().is_empty())
-        .map(str::to_string);
-    if order.is_empty() || order == [(t.order.to_string(), "Asc".to_string())] {
+    let has_user_filter = !next_filter.is_empty();
+    for existing in l.user_filter.borrow().iter() {
+        if matches!(existing, FilterNode::Fixed(_)) {
+            next_filter.push(existing.clone());
+        }
+    }
+    *l.user_filter.borrow_mut() = next_filter;
+    *l.user_settings_xml.borrow_mut() = xml.filter(|_| has_user_filter).map(str::to_string);
+    if is_default_order(&order, t.order_fields) {
         l.user_order.borrow_mut().clear();
         return Ok(());
     }
@@ -6980,6 +7733,254 @@ fn apply_user_settings(
         chosen.push((field, desc));
     }
     *l.user_order.borrow_mut() = chosen;
+    Ok(())
+}
+
+fn apply_composer_changes(
+    l: &ListRef,
+    t: &super::dlist::MainTable,
+    ask: &ListAsk,
+) -> Result<(), QueryError> {
+    if ask.empty_user_settings {
+        l.user_filter
+            .borrow_mut()
+            .retain(|n| matches!(n, FilterNode::Fixed(_)));
+        l.user_order.borrow_mut().clear();
+        *l.user_parts.borrow_mut() = None;
+        *l.user_settings_xml.borrow_mut() = None;
+        *l.variant_xml.borrow_mut() = None;
+    } else if ask.has_user_settings {
+        apply_user_settings(
+            l,
+            t,
+            &ask.user_settings,
+            ask.user_settings_xml.as_deref(),
+            l.appearance.len(),
+        )?;
+    }
+    if let Some(fixed) = &ask.fixed_filter {
+        let mut uf = l.user_filter.borrow_mut();
+        uf.retain(|n| !matches!(n, FilterNode::Fixed(_)));
+        if !fixed.is_empty() {
+            uf.push(FilterNode::Fixed(fixed.clone()));
+        }
+    }
+    Ok(())
+}
+
+std::thread_local! {
+    static USER_DATA_PARAMS: std::cell::RefCell<
+        std::collections::HashMap<(String, i32), Vec<super::dlist::XmlDataParam>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static SETTINGS_PARAMS_OVERRIDDEN: std::cell::RefCell<
+        std::collections::HashSet<(String, i32)>,
+    > = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn clear_user_data_params(fid: &str, table: i32) {
+    let key = (fid.to_lowercase(), table);
+    USER_DATA_PARAMS.with(|m| {
+        m.borrow_mut().remove(&key);
+    });
+    SETTINGS_PARAMS_OVERRIDDEN.with(|s| {
+        s.borrow_mut().remove(&key);
+    });
+}
+
+fn patch_list_data_params_slot(
+    ex: &mut Execution,
+    list: &Value,
+    slot: super::dlist::DataParamSlot,
+    incoming: &[super::dlist::XmlDataParam],
+) -> Result<(), QueryError> {
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let params = match slot {
+        super::dlist::DataParamSlot::Fixed => ex.get_member(list, "Параметры").map_err(code)?,
+        super::dlist::DataParamSlot::Settings => {
+            let composer = ex.get_member(list, "КомпоновщикНастроек").map_err(code)?;
+            let settings = ex.get_member(&composer, "Настройки").map_err(code)?;
+            ex.get_member(&settings, "ПараметрыДанных").map_err(code)?
+        }
+    };
+    let items = ex.get_member(&params, "Элементы").map_err(code)?;
+    ex.call_method(&items, "Очистить", &mut [], false)
+        .map_err(code)?;
+    for p in incoming {
+        if p.name.is_empty() {
+            continue;
+        }
+        let lp = super::dlist::xml_data_param_to_list_param(ex, p)?;
+        let it = ex
+            .call_method(&items, "Добавить", &mut [], true)
+            .map_err(code)?;
+        ex.set_member(&it, "Параметр", dcs_objects::new_parameter(&lp.name))
+            .map_err(code)?;
+        ex.set_member(&it, "Значение", lp.value).map_err(code)?;
+        ex.set_member(&it, "Использование", Value::Bool(lp.used))
+            .map_err(code)?;
+        if let Some(uid) = &lp.user_setting_id {
+            let _ = ex.set_member(
+                &it,
+                "ИдентификаторПользовательскойНастройки",
+                Value::from(uid.as_str()),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn form_xml_data_params(cfg: &Configuration, l: &ListRef) -> Vec<super::dlist::XmlDataParam> {
+    super::descr::form_xml_text(cfg, l.form)
+        .map(|text| super::dlist::list_attr(&text, &l.attr).data_params)
+        .unwrap_or_default()
+}
+
+fn stash_form_own_params(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    l: &ListRef,
+    form: &crate::open::ServerForm,
+) -> Result<(), QueryError> {
+    let (runtime_settings, fixed) = match form.form.attribute(&l.attr) {
+        Some(v) => (
+            super::dlist::read_list_data_params(ex, &v, super::dlist::DataParamSlot::Settings)?,
+            super::dlist::read_list_data_params(ex, &v, super::dlist::DataParamSlot::Fixed)?,
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    let form_settings = form_xml_data_params(cfg, l);
+    super::dlist::stash_open_list_params(
+        l.form,
+        &l.attr,
+        super::dlist::StashedOwnParams {
+            form_settings,
+            runtime_settings,
+            fixed,
+        },
+    );
+    Ok(())
+}
+
+fn apply_resolved_own_params(s: &mut Shape, resolved: super::dlist::ResolvedOwnParams) {
+    s.data_params = resolved.query_params;
+    if resolved.vt_period.is_some() || resolved.vt_beg.is_some() || resolved.vt_end.is_some() {
+        s.from = super::dlist::inject_vt_params(
+            &s.from,
+            resolved.vt_period.as_deref(),
+            resolved.vt_beg.as_deref(),
+            resolved.vt_end.as_deref(),
+        );
+    }
+}
+
+fn apply_own_query_params_from_stash(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    l: &ListRef,
+    t: &MainTable,
+    s: &mut Shape,
+) -> Result<(), QueryError> {
+    let Some(own) = &t.own else {
+        return Ok(());
+    };
+    let stashed = super::dlist::get_open_list_params(l.form, &l.attr).unwrap_or_else(|| {
+        super::dlist::StashedOwnParams {
+            form_settings: form_xml_data_params(cfg, l),
+            runtime_settings: Vec::new(),
+            fixed: Vec::new(),
+        }
+    });
+    let resolved = super::dlist::merge_own_query_params(
+        ex,
+        own,
+        &stashed.form_settings,
+        &stashed.runtime_settings,
+        &[],
+        &stashed.fixed,
+    )?;
+    apply_resolved_own_params(s, resolved);
+    Ok(())
+}
+
+fn apply_own_query_params_from_form(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    l: &ListRef,
+    form: &crate::open::ServerForm,
+    ask: Option<&ListAsk>,
+    t: &MainTable,
+    s: &mut Shape,
+) -> Result<(), QueryError> {
+    let Some(own) = &t.own else {
+        return Ok(());
+    };
+    let list_val = form.form.attribute(&l.attr);
+    let key = ask.map(|a| (a.fid.to_lowercase(), l.table));
+    if let Some(a) = ask {
+        if let Some(fps) = &a.fixed_data_params
+            && let Some(lv) = &list_val
+        {
+            patch_list_data_params_slot(ex, lv, super::dlist::DataParamSlot::Fixed, fps)?;
+        }
+        if let Some(sps) = &a.settings_data_params {
+            if let Some(lv) = &list_val {
+                patch_list_data_params_slot(ex, lv, super::dlist::DataParamSlot::Settings, sps)?;
+            }
+            if let Some(k) = &key {
+                SETTINGS_PARAMS_OVERRIDDEN.with(|set| {
+                    set.borrow_mut().insert(k.clone());
+                });
+            }
+        }
+        if let Some(k) = &key {
+            if a.empty_user_settings {
+                USER_DATA_PARAMS.with(|m| {
+                    m.borrow_mut().remove(k);
+                });
+            } else if a.has_user_settings {
+                USER_DATA_PARAMS.with(|m| {
+                    m.borrow_mut().insert(k.clone(), a.user_data_params.clone());
+                });
+            }
+        }
+    }
+    let (runtime_settings, fixed) = match &list_val {
+        Some(v) => (
+            super::dlist::read_list_data_params(ex, v, super::dlist::DataParamSlot::Settings)?,
+            super::dlist::read_list_data_params(ex, v, super::dlist::DataParamSlot::Fixed)?,
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    let settings_overridden = key
+        .as_ref()
+        .is_some_and(|k| SETTINGS_PARAMS_OVERRIDDEN.with(|set| set.borrow().contains(k)));
+    let form_settings = if settings_overridden {
+        Vec::new()
+    } else {
+        form_xml_data_params(cfg, l)
+    };
+    let user_params = key
+        .as_ref()
+        .and_then(|k| USER_DATA_PARAMS.with(|m| m.borrow().get(k).cloned()))
+        .unwrap_or_default();
+    super::dlist::stash_open_list_params(
+        l.form,
+        &l.attr,
+        super::dlist::StashedOwnParams {
+            form_settings: form_settings.clone(),
+            runtime_settings: runtime_settings.clone(),
+            fixed: fixed.clone(),
+        },
+    );
+    let resolved = super::dlist::merge_own_query_params(
+        ex,
+        own,
+        &form_settings,
+        &runtime_settings,
+        &user_params,
+        &fixed,
+    )?;
+    apply_resolved_own_params(s, resolved);
     Ok(())
 }
 
@@ -7011,7 +8012,10 @@ fn with_user_order(cfg: &Configuration, t: &super::dlist::MainTable, l: &ListRef
         return;
     }
     let clause = user_order_clause(cfg, t, &user, &s.order);
-    s.order = if s.with_parent {
+    let has_folders = s.with_parent
+        && t.object.kind != MdKind::ChartOfAccounts
+        && text_prop(t.object, "HierarchyType") != Some("HierarchyOfItems");
+    s.order = if has_folders {
         format!("Т.ЭтоГруппа УБЫВ, {clause}")
     } else {
         clause
@@ -7176,238 +8180,545 @@ pub(crate) fn unchanged_user_settings(
     }
     let t = super::dlist::main_table(cfg, &l.main)?;
     let parts = read_user_settings(value);
-    default_user_settings(&parts, t.order, l.appearance.len())?;
+    default_user_settings(&parts, t.order_fields, l.appearance.len())?;
     *l.user_parts.borrow_mut() = Some(parts);
     Ok(())
 }
 
-fn dlist_group_rows(
-    app: &Application,
-    ex: &mut Execution,
-    l: &ListRef,
-    ask: &ListAsk,
-    group: &str,
-) -> Result<String, QueryError> {
-    if ask.settings_changed {
-        let cfg: &Configuration = &app.model().config;
-        let t = list_table(ex, cfg, l)?;
-        apply_user_settings(
-            l,
-            &t,
-            &ask.user_settings,
-            ask.user_settings_xml.as_deref(),
-            l.appearance.len(),
-        )?;
-        if ask.refresh
-            && !ask.forward
-            && !ask.backward
-            && ask.show_tree
-            && ask.level == -1
-            && ask.search.is_none()
-            && ask.after.is_none()
-            && ask.group_parent.is_none()
-            && ask.check_c.is_none()
-            && ask.check_sl.is_none()
-            && ask.group_c.is_none()
-            && ask.group_sl.is_none()
-            && ask.group_on.is_none()
-        {
-            return dlist_group_positioned(app, ex, l, ask, group, None, None, None, true);
-        }
-    }
-    let plain = ask.search.is_none()
-        && ask.after.is_none()
-        && ask.show_tree
-        && ask.level == -1
-        && ask.group_parent.is_none();
-    if plain
-        && ask.refresh
-        && ask.forward
-        && ask.backward
-        && ask.check_sl.is_none()
-        && let Some((_, key)) = &ask.check_c
-    {
-        return dlist_group_refresh(app, ex, l, ask, group, key);
-    }
-    if plain
-        && ask.refresh
-        && ask.forward
-        && ask.backward
-        && ask.auto_level
-        && ask.check_c.is_none()
-        && ask.check_sl.is_none()
-        && ask.group_current.is_none()
-        && let Some((_, key)) = &ask.current
-    {
-        return dlist_group_current_doc(app, ex, l, ask, group, key);
-    }
-    if plain
-        && ask.refresh
-        && ask.forward
-        && ask.backward
-        && ask.auto_level
-        && let Some(c) = &ask.group_c
-        && ask.group_sl.as_ref().is_none_or(|sl| sl == c)
-    {
-        return dlist_group_positioned(
-            app,
-            ex,
-            l,
-            ask,
-            group,
-            Some(c),
-            ask.group_sl.as_ref(),
-            ask.group_on.as_ref(),
-            true,
-        );
-    }
-    if plain
-        && !ask.refresh
-        && ask.forward
-        && ask.backward
-        && !ask.auto_level
-        && ask.check_c.is_none()
-        && ask.check_sl.is_none()
-        && ask.group_c.is_none()
-        && ask.group_sl.is_none()
-        && let Some(cur) = &ask.group_current
-    {
-        return dlist_group_positioned(app, ex, l, ask, group, Some(cur), None, None, false);
-    }
-    if plain
-        && !ask.refresh
-        && ask.forward
-        && !ask.backward
-        && ask.auto_level
-        && ask.check_c.is_none()
-        && ask.group_c.is_none()
-        && ask.group_sl.is_none()
-        && let Some(on) = &ask.group_on
-    {
-        return dlist_group_positioned(app, ex, l, ask, group, None, None, Some(on), true);
-    }
-    if plain
-        && !ask.refresh
-        && ask.forward
-        && !ask.backward
-        && !ask.auto_level
-        && ask.check_c.is_none()
-        && ask.check_sl.is_none()
-        && ask.group_c.is_none()
-        && ask.group_sl.is_none()
-        && ask.group_on.is_none()
-    {
-        return dlist_group_positioned(app, ex, l, ask, group, None, None, None, true);
-    }
-    if plain
-        && !ask.refresh
-        && ask.forward
-        && !ask.backward
-        && ask.check_c.is_none()
-        && let Some(sl) = &ask.group_sl
-    {
-        return dlist_group_root(app, ex, l, ask, group, sl);
-    }
-    dlist_group_expand(app, ex, l, ask, group)
+struct IdAlloc {
+    known: Vec<(String, String, u32)>,
+    next: u32,
 }
 
-fn grouped_rows<'a>(
-    app: &'a Application,
-    ex: &mut Execution,
-    l: &ListRef,
-    group: &str,
-) -> Result<(MainTable<'a>, Shape, Vec<Row>, String), QueryError> {
-    let cfg: &Configuration = &app.model().config;
-    let t = list_table(ex, cfg, l)?;
-    let mut s = shape(
-        cfg,
-        &t,
-        &l.used,
-        &l.hidden,
-        &l.chars,
-        l.picture,
-        &l.appearance,
-        false,
-    )?;
-    s.user_filter = l.user_filter.borrow().clone();
-    {
-        let user = l.user_order.borrow();
-        if !user.is_empty() {
-            s.order = user_order_clause(cfg, &t, &user, &s.order);
+impl IdAlloc {
+    fn new(used: &[ListField]) -> Self {
+        let mut max_id = 0u32;
+        let mut known = Vec::with_capacity(used.len() + 8);
+        for f in used {
+            max_id = max_id.max(f.id);
+            let en = f.en.map(bsl_prim::fold_name).unwrap_or_default();
+            let ru = bsl_prim::fold_name(&f.ru);
+            known.push((en, ru, f.id));
+        }
+        Self {
+            known,
+            next: max_id + 1,
         }
     }
-    s.tables = ref_tables(app);
-    let all = read_all(ex, app, cfg, &s, &t, &l.open_filter)?;
-    let clsid = match s
+
+    fn get_or_alloc(&mut self, en: &str, ru: &str) -> u32 {
+        let en_f = bsl_prim::fold_name(en);
+        let ru_f = bsl_prim::fold_name(ru);
+        for (ke, kr, id) in &self.known {
+            if (!en_f.is_empty() && (*ke == en_f || *kr == en_f))
+                || (!ru_f.is_empty() && (*ke == ru_f || *kr == ru_f))
+            {
+                return *id;
+            }
+        }
+        let id = self.next;
+        self.next += 1;
+        self.known.push((en_f, ru_f, id));
+        id
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GroupFieldMeta {
+    col: String,
+    name0: String,
+    name1: String,
+    field: RowField,
+    single_ref: Option<(String, bool)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupKeyVal {
+    Null,
+    Undefined,
+    Bool(bool),
+    Num(CanonicalNum),
+    Date(i64),
+    Str(String),
+    Type(String),
+    Ref(String, String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CanonicalNum {
+    neg: bool,
+    int_digits: String,
+    frac_digits: String,
+}
+
+impl CanonicalNum {
+    fn parse(raw: &str) -> Self {
+        let s = raw.trim();
+        let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, s)
+        };
+        let (i, f) = rest.split_once('.').unwrap_or((rest, ""));
+        let int_digits = i.trim_start_matches('0').to_string();
+        let frac_digits = f.trim_end_matches('0').to_string();
+        let is_zero = int_digits.is_empty() && frac_digits.is_empty();
+        Self {
+            neg: neg && !is_zero,
+            int_digits,
+            frac_digits,
+        }
+    }
+}
+
+impl Ord for CanonicalNum {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.neg, other.neg) {
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            _ => {}
+        }
+        let mag = self
+            .int_digits
+            .len()
+            .cmp(&other.int_digits.len())
+            .then_with(|| self.int_digits.cmp(&other.int_digits))
+            .then_with(|| self.frac_digits.cmp(&other.frac_digits));
+        if self.neg { mag.reverse() } else { mag }
+    }
+}
+
+impl PartialOrd for CanonicalNum {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum GroupSortKey {
+    Null,
+    Undefined,
+    Bool(bool),
+    Num(CanonicalNum),
+    Date(i64),
+    Str(String),
+    Type(String),
+    Ref(bool, String, String),
+}
+
+#[derive(Debug, Clone)]
+struct GroupEntry {
+    key: GroupKeyVal,
+    sort: GroupSortKey,
+    val: Value,
+    xml_ty: Option<String>,
+    xml_text: String,
+    ref_entry: Option<(String, String, String)>,
+}
+
+fn format_bsl_date_xml(d: BslDate) -> String {
+    if d.ticks() == 0 {
+        return "0001-01-01T00:00:00".to_string();
+    }
+    let p = d.parts();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        p.year, p.month, p.day, p.hour, p.minute, p.second
+    )
+}
+
+fn parse_iso_date_ticks(raw: &str) -> Option<i64> {
+    let (d, tm) = raw.trim().split_once('T')?;
+    let mut dp = d.split('-').map(|x| x.parse::<u32>().ok());
+    let mut tp = tm.split(':').map(|x| x.parse::<u32>().ok());
+    let y = dp.next()??;
+    let m = dp.next()??;
+    let day = dp.next()??;
+    let h = tp.next()??;
+    let min = tp.next()??;
+    let sec = tp.next()??;
+    if y == 1 && m == 1 && day == 1 && h == 0 && min == 0 && sec == 0 {
+        return Some(0);
+    }
+    BslDate::from_parts(y, m, day, h, min, sec).map(|dt| dt.ticks())
+}
+
+fn resolve_group_field(
+    cfg: &Configuration,
+    t: &MainTable,
+    s: &mut Shape,
+    group: &str,
+) -> Result<GroupFieldMeta, QueryError> {
+    let folded = bsl_prim::fold_name(group);
+    let found = s
         .fields
         .iter()
-        .find(|f| f.column.as_deref() == Some(group) && !f.service)
-        .map(|f| &f.cell)
-    {
-        Some(Cell::Ref { clsid }) => clsid.clone(),
-        _ => {
-            return Err(unobserved(format!(
-                "the rows of a group by {group} not a reference column"
-            )));
+        .find(|f| {
+            !f.service
+                && (f
+                    .column
+                    .as_deref()
+                    .is_some_and(|c| bsl_prim::fold_name(c) == folded)
+                    || bsl_prim::fold_name(&f.ru) == folded
+                    || bsl_prim::fold_name(&f.en) == folded)
+        })
+        .cloned();
+    let gf = match found {
+        Some(f) => f,
+        None => {
+            let col_info = t
+                .fields
+                .iter()
+                .find(|f| {
+                    bsl_prim::fold_name(&f.ru) == folded
+                        || f.en.is_some_and(|e| bsl_prim::fold_name(e) == folded)
+                })
+                .map(|f| (f.en, f.ru.clone()));
+            let (en_opt, ru) = col_info
+                .or_else(|| {
+                    t.standard
+                        .iter()
+                        .find(|(en, ru)| {
+                            bsl_prim::fold_name(en) == folded || bsl_prim::fold_name(ru) == folded
+                        })
+                        .map(|(en, ru)| (Some(*en), (*ru).to_string()))
+                })
+                .ok_or_else(|| {
+                    unobserved(format!(
+                        "a dynamic list grouped by unknown field {group} of {}",
+                        t.object.name
+                    ))
+                })?;
+            if !s
+                .select
+                .iter()
+                .any(|(_, a)| bsl_prim::fold_name(a) == bsl_prim::fold_name(&ru))
+            {
+                s.select.push((format!("Т.{ru}"), ru.clone()));
+            }
+            let lf = ListField {
+                id: 0,
+                en: en_opt,
+                ru: ru.clone(),
+                always: false,
+            };
+            if let Some(en) = en_opt {
+                match en {
+                    "Date" | "Period" => RowField {
+                        id: 0,
+                        en: en.to_string(),
+                        ru: ru.clone(),
+                        pattern: simple(CODE_DATE),
+                        service: false,
+                        column: Some(ru),
+                        cell: Cell::Date,
+                    },
+                    "Number" | "Code" | "Description" => RowField {
+                        id: 0,
+                        en: en.to_string(),
+                        ru: ru.clone(),
+                        pattern: string_pattern(0),
+                        service: false,
+                        column: Some(ru),
+                        cell: Cell::Str,
+                    },
+                    "Posted" | "DeletionMark" | "IsFolder" | "Active" | "Predefined" => RowField {
+                        id: 0,
+                        en: en.to_string(),
+                        ru: ru.clone(),
+                        pattern: simple(CODE_BOOL),
+                        service: false,
+                        column: Some(ru),
+                        cell: Cell::Bool,
+                    },
+                    _ => own_field(cfg, t, &lf)?,
+                }
+            } else {
+                own_field(cfg, t, &lf)?
+            }
         }
     };
-    Ok((t, s, all, clsid))
+    let col = gf.column.clone().unwrap_or_else(|| gf.ru.clone());
+    let single_ref = match &gf.cell {
+        Cell::Ref { clsid } => {
+            let is_enum = cfg
+                .objects
+                .iter()
+                .any(|o| o.kind == MdKind::Enum && generated(o, "Ref").as_deref() == Some(clsid));
+            Some((clsid.clone(), is_enum))
+        }
+        _ => None,
+    };
+    let name0 = gf.en.clone();
+    let name1 = gf.ru.clone();
+    Ok(GroupFieldMeta {
+        col,
+        name0,
+        name1,
+        field: gf,
+        single_ref,
+    })
 }
 
-fn groups_of(
+fn make_group_entry(
     ex: &mut Execution,
     cfg: &Configuration,
-    all: &[Row],
-    group: &str,
-    clsid: &str,
-    desc: bool,
-) -> Result<Vec<(String, String, Value)>, QueryError> {
-    let mut groups: Vec<(String, String, Value)> = Vec::new();
-    for r in all {
-        let v = col(&r.cells, group).cloned().unwrap_or(Value::Undefined);
-        let id = group_id(ex, cfg, clsid, &v)?;
-        if groups.iter().any(|(i, _, _)| *i == id) {
-            continue;
+    meta: &GroupFieldMeta,
+    v: &Value,
+) -> Result<GroupEntry, QueryError> {
+    match v {
+        Value::Null => Ok(GroupEntry {
+            key: GroupKeyVal::Null,
+            sort: GroupSortKey::Null,
+            val: Value::Null,
+            xml_ty: Some("v8:Null".to_string()),
+            xml_text: String::new(),
+            ref_entry: None,
+        }),
+        Value::Undefined => Ok(GroupEntry {
+            key: GroupKeyVal::Undefined,
+            sort: GroupSortKey::Undefined,
+            val: Value::Undefined,
+            xml_ty: None,
+            xml_text: String::new(),
+            ref_entry: None,
+        }),
+        Value::Bool(b) => Ok(GroupEntry {
+            key: GroupKeyVal::Bool(*b),
+            sort: GroupSortKey::Bool(*b),
+            val: Value::Bool(*b),
+            xml_ty: Some("xs:boolean".to_string()),
+            xml_text: if *b { "true" } else { "false" }.to_string(),
+            ref_entry: None,
+        }),
+        Value::Number(n) => {
+            let text = n.to_string();
+            let canon = CanonicalNum::parse(&text);
+            Ok(GroupEntry {
+                key: GroupKeyVal::Num(canon.clone()),
+                sort: GroupSortKey::Num(canon),
+                val: v.clone(),
+                xml_ty: Some("xs:decimal".to_string()),
+                xml_text: text,
+                ref_entry: None,
+            })
         }
-        let pr = match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
-            Ok(Value::String(x)) => x.to_string_lossy(),
-            _ => String::new(),
+        Value::Date(d) => Ok(GroupEntry {
+            key: GroupKeyVal::Date(d.ticks()),
+            sort: GroupSortKey::Date(d.ticks()),
+            val: Value::Date(*d),
+            xml_ty: Some("xs:dateTime".to_string()),
+            xml_text: format_bsl_date_xml(*d),
+            ref_entry: None,
+        }),
+        Value::String(st) => {
+            let raw = st.to_string_lossy();
+            let folded = bsl_prim::fold_name(&raw);
+            let sort_str = folded.replace('ё', "е");
+            Ok(GroupEntry {
+                key: GroupKeyVal::Str(folded),
+                sort: GroupSortKey::Str(sort_str),
+                val: v.clone(),
+                xml_ty: Some("xs:string".to_string()),
+                xml_text: raw,
+                ref_entry: None,
+            })
+        }
+        Value::Type(_) => {
+            let tx = xml_text(ex, v)?;
+            Ok(GroupEntry {
+                key: GroupKeyVal::Type(tx.clone()),
+                sort: GroupSortKey::Type(tx.clone()),
+                val: v.clone(),
+                xml_ty: Some("v8:Type".to_string()),
+                xml_text: tx,
+                ref_entry: None,
+            })
+        }
+        _ => {
+            let (clsid, is_enum) = match &meta.single_ref {
+                Some((c, e)) => (c.clone(), *e),
+                None => match &meta.field.cell {
+                    Cell::AnyRef { clsids } | Cell::Composite { clsids } => {
+                        let c = value_clsid(ex, cfg, clsids, v)?;
+                        let is_enum = cfg.objects.iter().any(|o| {
+                            o.kind == MdKind::Enum && generated(o, "Ref").as_deref() == Some(&c)
+                        });
+                        (c, is_enum)
+                    }
+                    other => {
+                        return Err(unobserved(format!(
+                            "grouping by column {} of cell kind {other:?}",
+                            meta.col
+                        )));
+                    }
+                },
+            };
+            let vty = format!("cfg:{}", ref_type_name(cfg, &clsid)?);
+            if is_enum {
+                let empty = ex
+                    .call_global("ЗначениеЗаполнено", &mut [Arg::Val(v.clone())])
+                    .map(|b| matches!(b, Value::Bool(false)))
+                    .unwrap_or(true);
+                let name = if empty {
+                    String::new()
+                } else {
+                    xml_text(ex, v)?
+                };
+                let pr = if empty {
+                    String::new()
+                } else {
+                    match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
+                        Ok(Value::String(x)) => x.to_string_lossy(),
+                        _ => name.clone(),
+                    }
+                };
+                Ok(GroupEntry {
+                    key: GroupKeyVal::Ref(vty.to_lowercase(), name.to_lowercase()),
+                    sort: GroupSortKey::Ref(
+                        !empty,
+                        bsl_prim::fold_name(&pr).replace('ё', "е"),
+                        name.clone(),
+                    ),
+                    val: v.clone(),
+                    xml_ty: Some(vty),
+                    xml_text: name,
+                    ref_entry: None,
+                })
+            } else {
+                let id = group_id(ex, cfg, &clsid, v)?;
+                let is_non_empty = id != EMPTY_UUID;
+                let pr = if is_non_empty {
+                    match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
+                        Ok(Value::String(x)) => x.to_string_lossy(),
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                Ok(GroupEntry {
+                    key: GroupKeyVal::Ref(vty.to_lowercase(), id.to_lowercase()),
+                    sort: GroupSortKey::Ref(
+                        is_non_empty,
+                        bsl_prim::fold_name(&pr).replace('ё', "е"),
+                        id.clone(),
+                    ),
+                    val: v.clone(),
+                    xml_ty: Some(vty),
+                    xml_text: id.clone(),
+                    ref_entry: is_non_empty.then_some((clsid, id, pr)),
+                })
+            }
+        }
+    }
+}
+
+fn extract_groups(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    meta: &GroupFieldMeta,
+    all: &[Row],
+    desc: bool,
+) -> Result<(Vec<GroupEntry>, Vec<usize>), QueryError> {
+    let mut groups: Vec<GroupEntry> = Vec::new();
+    let mut raw_idx: Vec<usize> = Vec::with_capacity(all.len());
+    for r in all {
+        let v = col(&r.cells, &meta.col)
+            .cloned()
+            .unwrap_or(Value::Undefined);
+        let entry = make_group_entry(ex, cfg, meta, &v)?;
+        let pos = match groups.iter().position(|g| g.key == entry.key) {
+            Some(p) => p,
+            None => {
+                groups.push(entry);
+                groups.len() - 1
+            }
         };
-        groups.push((id, pr, v));
+        raw_idx.push(pos);
     }
-    groups.sort_by_key(|(id, pr, _)| (id != EMPTY_UUID, bsl_prim::fold_name(pr).replace('ё', "е")));
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_by(|&a, &b| groups[a].sort.cmp(&groups[b].sort));
     if desc {
-        groups.reverse();
+        order.reverse();
     }
-    Ok(groups)
+    let mut remap = vec![0usize; groups.len()];
+    let mut sorted = Vec::with_capacity(groups.len());
+    for (new_pos, &old_pos) in order.iter().enumerate() {
+        remap[old_pos] = new_pos;
+        sorted.push(groups[old_pos].clone());
+    }
+    let row_group_idx: Vec<usize> = raw_idx.into_iter().map(|old| remap[old]).collect();
+    Ok((sorted, row_group_idx))
 }
 
-fn group_desc(l: &ListRef, group: &str) -> bool {
-    l.user_order
-        .borrow()
-        .first()
-        .is_some_and(|(f, desc)| *desc && f == group)
+fn match_group_xml(g: &GroupRowXml, meta: &GroupFieldMeta, groups: &[GroupEntry]) -> Option<usize> {
+    if g.parent.is_some() {
+        return None;
+    }
+    let gf = bsl_prim::fold_name(&g.name);
+    if gf != bsl_prim::fold_name(&meta.name0)
+        && gf != bsl_prim::fold_name(&meta.name1)
+        && gf != bsl_prim::fold_name(&meta.col)
+    {
+        return None;
+    }
+    let wanted = match g.ty.as_deref() {
+        None => GroupKeyVal::Undefined,
+        Some("v8:Null") => GroupKeyVal::Null,
+        Some("xs:boolean") => GroupKeyVal::Bool(g.value == "true"),
+        Some("xs:decimal") => GroupKeyVal::Num(CanonicalNum::parse(&g.value)),
+        Some("xs:dateTime") => GroupKeyVal::Date(parse_iso_date_ticks(&g.value)?),
+        Some("xs:string") => GroupKeyVal::Str(bsl_prim::fold_name(&g.value)),
+        Some("v8:Type") => GroupKeyVal::Type(g.value.clone()),
+        Some(ty) => GroupKeyVal::Ref(ty.to_lowercase(), g.value.to_lowercase()),
+    };
+    groups.iter().position(|e| e.key == wanted)
 }
 
-fn group_fields(
-    s: &Shape,
-    group: &str,
-    row_group: u32,
-    parent: u32,
-    picture: Option<u32>,
+fn group_desc(cfg: &Configuration, l: &ListRef, group: &str, name0: &str, name1: &str) -> bool {
+    let matches_field = |f: &str| {
+        let ff = bsl_prim::fold_name(f);
+        ff == bsl_prim::fold_name(group)
+            || ff == bsl_prim::fold_name(name0)
+            || ff == bsl_prim::fold_name(name1)
+    };
+    let user = l.user_order.borrow();
+    if !user.is_empty() {
+        return user
+            .iter()
+            .find(|(f, _)| matches_field(f))
+            .is_some_and(|(_, desc)| *desc);
+    }
+    drop(user);
+    if let Some(form_text) = super::descr::form_xml_text(cfg, l.form) {
+        let attr = super::dlist::list_attr(&form_text, &l.attr);
+        return attr
+            .order_items
+            .iter()
+            .find(|(ty, f, _)| ty == "OrderItemField" && matches_field(f))
+            .is_some_and(|(_, _, dir)| dir == "Desc");
+    }
+    false
+}
+
+fn build_group_fields(
+    meta: &GroupFieldMeta,
+    id_alloc: &mut IdAlloc,
+    picture: bool,
 ) -> Result<Vec<RowField>, QueryError> {
-    let gf = s
-        .fields
-        .iter()
-        .find(|f| f.column.as_deref() == Some(group) && !f.service)
-        .ok_or_else(|| {
-            unobserved(format!(
-                "a dynamic list grouped by {group} it does not show"
-            ))
-        })?;
+    let rg_id = id_alloc.get_or_alloc("RowGroup", "ГруппировкаСтроки");
+    let prg_id = id_alloc.get_or_alloc("ParentRowGrouping", "РодительскаяГруппировкаСтроки");
+    let gf_id = if meta.field.id != 0 {
+        meta.field.id
+    } else {
+        id_alloc.get_or_alloc(&meta.field.en, &meta.field.ru)
+    };
     let mut fields = vec![
         RowField {
-            id: row_group,
+            id: rg_id,
             en: "RowGroup".into(),
             ru: "ГруппировкаСтроки".into(),
             pattern: ref_pattern(CLSID_ROW_GROUP)?,
@@ -7416,7 +8727,7 @@ fn group_fields(
             cell: Cell::Str,
         },
         RowField {
-            id: parent,
+            id: prg_id,
             en: "ParentRowGrouping".into(),
             ru: "РодительскаяГруппировкаСтроки".into(),
             pattern: Vec::new(),
@@ -7425,18 +8736,19 @@ fn group_fields(
             cell: Cell::Str,
         },
         RowField {
-            id: gf.id,
-            en: gf.en.clone(),
-            ru: gf.ru.clone(),
-            pattern: gf.pattern.clone(),
+            id: gf_id,
+            en: meta.field.en.clone(),
+            ru: meta.field.ru.clone(),
+            pattern: meta.field.pattern.clone(),
             service: false,
-            column: Some(group.to_string()),
-            cell: gf.cell.clone(),
+            column: Some(meta.col.clone()),
+            cell: meta.field.cell.clone(),
         },
     ];
-    if let Some(id) = picture {
+    if picture {
+        let pic_id = id_alloc.get_or_alloc("StandardRowPicture", "СтандартнаяКартинкаСтроки");
         fields.push(RowField {
-            id,
+            id: pic_id,
             en: "StandardRowPicture".into(),
             ru: "СтандартнаяКартинкаСтроки".into(),
             pattern: simple(CODE_NUM),
@@ -7448,42 +8760,37 @@ fn group_fields(
     Ok(fields)
 }
 
-fn group_rows_data(
+fn group_rows_data_any(
     ex: &mut Execution,
     cfg: &Configuration,
     s: &Shape,
-    group: &str,
-    clsid: &str,
-    groups: &[&(String, String, Value)],
+    meta: &GroupFieldMeta,
+    groups: &[&GroupEntry],
     picture: Option<i128>,
 ) -> Result<String, QueryError> {
-    let cell = Cell::Ref {
-        clsid: clsid.to_string(),
-    };
     let mut rows_list = vec![
         RowNode::Node(int(1)),
         RowNode::Node(int(groups.len() as i128)),
     ];
+    let key_guid = guid(CLSID_GROUP_KEY)?;
     let undef = || BinNode::List(vec![int(CODE_UNDEF)]);
-    for (_, _, v) in groups {
+    for g in groups {
+        let val_node = plain_cell(ex, cfg, s, &meta.field.cell, &g.val)?;
         let mut cells = vec![
             RowNode::List(vec![
                 RowNode::Node(int(1)),
-                RowNode::Node(guid(CLSID_GROUP_KEY)?),
+                RowNode::Node(key_guid.clone()),
                 RowNode::List(vec![
                     RowNode::Node(int(0)),
-                    plain_cell(ex, cfg, s, &cell, v)?,
-                    RowNode::Node(text(group)),
-                    RowNode::Node(text(group)),
+                    plain_cell(ex, cfg, s, &meta.field.cell, &g.val)?,
+                    RowNode::Node(text(&meta.name0)),
+                    RowNode::Node(text(&meta.name1)),
                     RowNode::Node(undef()),
                     RowNode::Node(int(0)),
                 ]),
             ]),
             RowNode::Node(BinNode::List(vec![int(0), undef()])),
-            RowNode::List(vec![
-                RowNode::Node(int(0)),
-                plain_cell(ex, cfg, s, &cell, v)?,
-            ]),
+            RowNode::List(vec![RowNode::Node(int(0)), val_node]),
         ];
         if let Some(n) = picture {
             cells.push(RowNode::Node(BinNode::List(vec![
@@ -7494,6 +8801,1006 @@ fn group_rows_data(
         rows_list.push(RowNode::List(cells));
     }
     Ok(base64_lines(&encode_rows(&RowNode::List(rows_list))?))
+}
+
+fn group_value_xml_content(g: &GroupEntry, meta: &GroupFieldMeta) -> String {
+    let mut gp = String::new();
+    match &g.xml_ty {
+        None => gp.push_str("<dl:GroupValue xsi:nil=\"true\"/>"),
+        Some(ty) if g.xml_text.is_empty() => {
+            gp.push_str("<dl:GroupValue xsi:type=\"");
+            escape(ty, &mut gp);
+            gp.push_str("\"/>");
+        }
+        Some(ty) => {
+            gp.push_str("<dl:GroupValue xsi:type=\"");
+            escape(ty, &mut gp);
+            gp.push_str("\">");
+            escape(&g.xml_text, &mut gp);
+            gp.push_str("</dl:GroupValue>");
+        }
+    }
+    gp.push_str("<dl:GroupName>");
+    escape(&meta.name0, &mut gp);
+    gp.push_str("</dl:GroupName>");
+    if meta.name1 != meta.name0 {
+        gp.push_str("<dl:GroupName>");
+        escape(&meta.name1, &mut gp);
+        gp.push_str("</dl:GroupName>");
+    }
+    gp.push_str("<dl:Parent xsi:nil=\"true\"/>");
+    gp
+}
+
+fn collect_group_refs(groups: &[&GroupEntry], items: &mut Vec<(String, Vec<(String, String)>)>) {
+    for g in groups {
+        let Some((clsid, id, pr)) = &g.ref_entry else {
+            continue;
+        };
+        match items.iter_mut().find(|(k, _)| k == clsid) {
+            Some((_, list)) => list.push((id.clone(), pr.clone())),
+            None => items.push((clsid.clone(), vec![(id.clone(), pr.clone())])),
+        }
+    }
+}
+
+fn pattern_has_string(pattern: &[BinNode]) -> bool {
+    pattern.iter().any(|n| {
+        matches!(
+            n,
+            BinNode::List(items)
+                if matches!(
+                    items.first(),
+                    Some(BinNode::Atom(a))
+                        if matches!(a.value(), brace::binary::AtomValue::Int(v) if *v == CODE_STR)
+                )
+        )
+    })
+}
+
+fn group_normalize_keys(s: &Shape, meta: &GroupFieldMeta) -> bool {
+    s.normalize_keys
+        || matches!(meta.field.cell, Cell::Str)
+        || pattern_has_string(&meta.field.pattern)
+}
+
+fn prepare_leaf_shape(s: &mut Shape, meta: &GroupFieldMeta, id_alloc: &mut IdAlloc) {
+    if !s
+        .fields
+        .iter()
+        .any(|f| matches!(f.cell, Cell::GroupKey { .. }))
+    {
+        let at = s
+            .fields
+            .iter()
+            .position(|f| !f.service && f.en == f.ru)
+            .unwrap_or(s.fields.len());
+        s.fields.insert(
+            at,
+            RowField {
+                id: 0,
+                en: "ParentRowGrouping".into(),
+                ru: "РодительскаяГруппировкаСтроки".into(),
+                pattern: Vec::new(),
+                service: false,
+                column: None,
+                cell: Cell::GroupKey {
+                    group: meta.col.clone(),
+                    name0: meta.name0.clone(),
+                    name1: meta.name1.clone(),
+                    cell: Box::new(meta.field.cell.clone()),
+                },
+            },
+        );
+    }
+    if !s.part_attrs.iter().any(|(k, _)| *k == "parent") {
+        let key = s
+            .part_attrs
+            .iter()
+            .position(|(k, _)| *k == "key")
+            .map_or(0, |i| i + 1);
+        s.part_attrs
+            .insert(key, ("parent", "ParentRowGrouping".to_string()));
+    }
+    for f in &mut s.fields {
+        f.id = id_alloc.get_or_alloc(&f.en, &f.ru);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupedKey {
+    Group(usize),
+    Row(usize, usize, String, String),
+}
+
+struct SlicedLevel {
+    fwd: Vec<usize>,
+    fwd_fif: bool,
+    fwd_lil: bool,
+    bwd: Vec<usize>,
+    bwd_asked: bool,
+    bwd_fif: bool,
+    bwd_lil: bool,
+}
+
+fn slice_level(
+    len: usize,
+    pos: Option<usize>,
+    dir_back: bool,
+    incl: bool,
+    bwd: bool,
+    limit: usize,
+    raw_page: usize,
+) -> SlicedLevel {
+    let fwd: Vec<usize> = match (pos, dir_back) {
+        (Some(at), false) => {
+            let start = if incl { at } else { at.saturating_add(1) };
+            (start.min(len)..len).take(limit).collect()
+        }
+        (Some(at), true) => {
+            let end = if incl { at.saturating_add(1) } else { at }.min(len);
+            let start = end.saturating_sub(limit);
+            (start..end).rev().collect()
+        }
+        (None, false) => (0..len).take(limit).collect(),
+        (None, true) => {
+            let start = len.saturating_sub(limit);
+            (start..len).rev().collect()
+        }
+    };
+    let (mut fwd_fif, mut fwd_lil) = if !dir_back {
+        (pos.is_none(), fwd.len() < raw_page)
+    } else {
+        (fwd.len() < raw_page, pos.is_none())
+    };
+    let bwd_asked = bwd && pos.is_some();
+    let (bwd_rows, bwd_fif, bwd_lil) = if let Some(at) = pos.filter(|_| bwd) {
+        let d_bwd = !dir_back;
+        let rows: Vec<usize> = if !d_bwd {
+            let start = at.saturating_add(1).min(len);
+            (start..len).take(limit).collect()
+        } else {
+            let end = at.min(len);
+            let start = end.saturating_sub(limit);
+            (start..end).rev().collect()
+        };
+        let (bf, bl) = if !d_bwd {
+            (false, rows.len() < raw_page)
+        } else {
+            (rows.len() < raw_page, false)
+        };
+        if rows.is_empty() && incl {
+            if !dir_back {
+                fwd_fif = true;
+            } else {
+                fwd_lil = true;
+            }
+        }
+        (rows, bf, bl)
+    } else {
+        (Vec::new(), false, false)
+    };
+    SlicedLevel {
+        fwd,
+        fwd_fif,
+        fwd_lil,
+        bwd: bwd_rows,
+        bwd_asked,
+        bwd_fif,
+        bwd_lil,
+    }
+}
+
+fn open_grouped_response(out: &mut String, s: &Shape, level: &str, dir_forward: bool) {
+    let mut a: Vec<(&str, &str)> = vec![
+        ("xmlns", "http://v8.1c.ru/8.2/mngsrv/ws"),
+        (
+            "xmlns:cfg",
+            "http://v8.1c.ru/8.1/data/enterprise/current-config",
+        ),
+        (
+            "xmlns:dcscor",
+            "http://v8.1c.ru/8.1/data-composition-system/core",
+        ),
+        (
+            "xmlns:dcsset",
+            "http://v8.1c.ru/8.1/data-composition-system/settings",
+        ),
+        (
+            "xmlns:dl",
+            "http://v8.1c.ru/8.2/managed-application/dynamic-list",
+        ),
+        ("xmlns:ent", "http://v8.1c.ru/8.1/data/enterprise"),
+        ("xmlns:uo", "http://v8.1c.ru/8.2/uobjects"),
+        ("xmlns:v8", "http://v8.1c.ru/8.1/data/core"),
+        ("xmlns:xs", "http://www.w3.org/2001/XMLSchema"),
+        ("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance"),
+    ];
+    let extra: Vec<(String, String)> = s
+        .request_namespaces
+        .iter()
+        .filter(|(p, _)| {
+            !a.iter()
+                .any(|(n, _)| n.strip_prefix("xmlns:") == Some(p.as_str()))
+        })
+        .map(|(p, u)| (format!("xmlns:{p}"), u.clone()))
+        .collect();
+    for (n, u) in &extra {
+        a.push((n.as_str(), u.as_str()));
+    }
+    a.sort_by(|x, y| x.0.cmp(y.0));
+    a.push(("level", level));
+    if dir_forward {
+        a.push(("notFound", "true"));
+    }
+    a.push(("usedGroupLevels", "1"));
+    open(out, "response", &a, false);
+}
+
+fn dlist_group_rows(
+    app: &Application,
+    ex: &mut Execution,
+    l: &ListRef,
+    ask: &ListAsk,
+    form: &crate::open::ServerForm,
+    group: &str,
+) -> Result<String, QueryError> {
+    if ask.group_parent_xml.is_some() && ask.level < 0 {
+        return Err(unobserved("dlist of the rows of a group with level -1"));
+    }
+    let cfg: &Configuration = &app.model().config;
+    let t = list_table(ex, cfg, l)?;
+    if ask.settings_changed
+        || ask.has_user_settings
+        || ask.empty_user_settings
+        || ask.fixed_filter.is_some()
+    {
+        apply_composer_changes(l, &t, ask)?;
+    }
+    let mut s = shape(
+        cfg,
+        &t,
+        &l.used,
+        &l.hidden,
+        &l.chars,
+        l.picture,
+        &l.appearance,
+        false,
+    )?;
+    s.user_filter = l.user_filter.borrow().clone();
+    apply_own_query_params_from_form(cfg, ex, l, form, Some(ask), &t, &mut s)?;
+    with_user_order(cfg, &t, l, &mut s);
+    s.tables = ref_tables(app);
+    if let Some(p) = &ask.period {
+        s.period = period_bounds(ex, p)?;
+    }
+    s.request_namespaces = ask.namespaces.clone();
+    let meta = resolve_group_field(cfg, &t, &mut s, group)?;
+    let all = read_all(ex, app, cfg, &s, &t, &l.open_filter)?;
+    let desc = group_desc(cfg, l, group, &meta.name0, &meta.name1);
+    let (groups, row_group_idx) = extract_groups(ex, cfg, &meta, &all, desc)?;
+
+    let resolve_row = |ty: &str, key: &str| -> Option<GroupedKey> {
+        if ty.ends_with(":DynamicalListGroupRow") || key.is_empty() {
+            return None;
+        }
+        all.iter()
+            .position(|r| r.key.as_deref() == Some(key))
+            .map(|ri| GroupedKey::Row(ri, row_group_idx[ri], ty.to_string(), key.to_string()))
+    };
+
+    let has_checks = !ask.checks.is_empty()
+        || ask.check_cp
+        || !ask.check_on.is_empty()
+        || !ask.group_on_xml.is_empty()
+        || ask.group_c_xml.is_some()
+        || ask.group_cp_xml.is_some()
+        || ask.group_tp_xml.is_some()
+        || ask.group_fv_xml.is_some()
+        || ask.group_lv_xml.is_some()
+        || !ask.group_sl_xml.is_empty()
+        || ask.check_tp.is_some()
+        || ask.check_fv.is_some()
+        || ask.check_lv.is_some()
+        || ask.compare_bookmarks;
+
+    let mut cur: Option<GroupedKey> = None;
+    let mut req_parent: Option<usize> = None;
+    let mut ancestors: Vec<usize> = Vec::new();
+    let mut opened_groups: Vec<usize> = Vec::new();
+    let mut echo_sl: Vec<GroupedKey> = Vec::new();
+    let mut echo_c: Option<GroupedKey> = None;
+    let mut echo_cp: Option<usize> = None;
+    let mut echo_tp: Option<usize> = None;
+    let mut echo_fv: Option<GroupedKey> = None;
+    let mut echo_lv: Option<GroupedKey> = None;
+
+    let (dir_back, req_bwd, req_incl);
+    if !has_checks {
+        cur = ask
+            .group_current_xml
+            .as_ref()
+            .or(ask.group_after_xml.as_ref())
+            .and_then(|g| match_group_xml(g, &meta, &groups))
+            .map(GroupedKey::Group)
+            .or_else(|| {
+                ask.current
+                    .as_ref()
+                    .and_then(|(ty, k)| resolve_row(ty, k))
+                    .or_else(|| ask.after.as_deref().and_then(|k| resolve_row("", k)))
+            });
+        req_parent = ask
+            .group_parent_xml
+            .as_ref()
+            .and_then(|g| match_group_xml(g, &meta, &groups));
+        if req_parent.is_none()
+            && let Some(GroupedKey::Row(_, gi, _, _)) = &cur
+        {
+            req_parent = Some(*gi);
+        }
+        let has_pos = cur.is_some();
+        dir_back = !ask.forward;
+        req_incl = has_pos && ask.include_current;
+        req_bwd = has_pos && ask.backward;
+    } else {
+        let requested_c = ask.group_c_xml.is_some()
+            || ask.check_c.is_some()
+            || ask.group_current_xml.is_some()
+            || ask.current.is_some();
+        echo_c = ask
+            .group_c_xml
+            .as_ref()
+            .or(ask.group_current_xml.as_ref())
+            .and_then(|g| match_group_xml(g, &meta, &groups))
+            .map(GroupedKey::Group)
+            .or_else(|| {
+                ask.check_c
+                    .as_ref()
+                    .or(ask.current.as_ref())
+                    .and_then(|(ty, k)| resolve_row(ty, k))
+            });
+        echo_cp = ask
+            .group_cp_xml
+            .as_ref()
+            .or(ask.group_parent_xml.as_ref())
+            .and_then(|g| match_group_xml(g, &meta, &groups));
+        echo_tp = ask
+            .group_tp_xml
+            .as_ref()
+            .and_then(|g| match_group_xml(g, &meta, &groups));
+        echo_fv = ask
+            .group_fv_xml
+            .as_ref()
+            .and_then(|g| match_group_xml(g, &meta, &groups))
+            .map(GroupedKey::Group)
+            .or_else(|| ask.check_fv.as_ref().and_then(|(ty, k)| resolve_row(ty, k)));
+        echo_lv = ask
+            .group_lv_xml
+            .as_ref()
+            .and_then(|g| match_group_xml(g, &meta, &groups))
+            .map(GroupedKey::Group)
+            .or_else(|| ask.check_lv.as_ref().and_then(|(ty, k)| resolve_row(ty, k)));
+
+        let mut g_sl_iter = ask.group_sl_xml.iter();
+        for (tag, ty, val) in &ask.checks {
+            if tag != "checkSL" {
+                continue;
+            }
+            if ty.ends_with(":DynamicalListGroupRow") {
+                if let Some(g) = g_sl_iter.next()
+                    && let Some(gi) = match_group_xml(g, &meta, &groups)
+                {
+                    let k = GroupedKey::Group(gi);
+                    if !echo_sl.contains(&k) {
+                        echo_sl.push(k);
+                    }
+                }
+            } else if let Some(k) = resolve_row(ty, val)
+                && !echo_sl.contains(&k)
+            {
+                echo_sl.push(k);
+            }
+        }
+        if ask.compare_bookmarks {
+            echo_sl.sort_by_key(|k| match k {
+                GroupedKey::Group(gi) => (0u8, *gi, 0usize),
+                GroupedKey::Row(ri, gi, _, _) => (1u8, *gi, *ri),
+            });
+        }
+
+        if let Some(k) = &echo_c {
+            cur = Some(k.clone());
+        } else if let Some(gi) = echo_cp {
+            req_parent = Some(gi);
+        } else if let Some(k) = &echo_fv {
+            cur = Some(k.clone());
+        } else if let Some(k) = &echo_lv {
+            cur = Some(k.clone());
+        } else if let Some(k) = echo_sl.first() {
+            cur = Some(k.clone());
+        } else if let Some(gi) = echo_tp {
+            req_parent = Some(gi);
+        }
+
+        if req_parent.is_none()
+            && let Some(GroupedKey::Row(_, gi, _, _)) = &cur
+        {
+            req_parent = Some(*gi);
+        }
+
+        if cur.is_some() {
+            dir_back = !ask.forward;
+            req_bwd = true;
+            req_incl = true;
+        } else {
+            req_bwd = false;
+            req_incl = false;
+            dir_back = if requested_c {
+                !ask.autopos
+            } else {
+                !ask.forward
+            };
+        }
+
+        if ask.auto_parent
+            && let Some(gi) = req_parent
+        {
+            ancestors.push(gi);
+        }
+        for g in &ask.group_on_xml {
+            if let Some(gi) = match_group_xml(g, &meta, &groups)
+                && Some(gi) != req_parent
+                && !opened_groups.contains(&gi)
+            {
+                opened_groups.push(gi);
+            }
+        }
+    }
+
+    let limit = portion_limit(ask.page);
+    let rows_of_group = |gi: usize| -> Vec<&Row> {
+        all.iter()
+            .enumerate()
+            .filter(|(ri, _)| row_group_idx[*ri] == gi)
+            .map(|(_, r)| r)
+            .collect()
+    };
+
+    let mut main_group_slice: Option<SlicedLevel> = None;
+    let mut main_leaf_rows: Vec<&Row> = Vec::new();
+    let mut main_leaf_slice: Option<SlicedLevel> = None;
+    if let Some(gi) = req_parent {
+        main_leaf_rows = rows_of_group(gi);
+        let pos = match &cur {
+            Some(GroupedKey::Row(ri, rgi, _, _)) if *rgi == gi => {
+                let target_ptr = &all[*ri] as *const Row;
+                main_leaf_rows
+                    .iter()
+                    .position(|r| std::ptr::eq(*r, target_ptr))
+            }
+            _ => None,
+        };
+        main_leaf_slice = Some(slice_level(
+            main_leaf_rows.len(),
+            pos,
+            dir_back,
+            req_incl,
+            req_bwd,
+            limit,
+            ask.page,
+        ));
+    } else {
+        let pos = match &cur {
+            Some(GroupedKey::Group(gi)) => Some(*gi),
+            _ => None,
+        };
+        main_group_slice = Some(slice_level(
+            groups.len(),
+            pos,
+            dir_back,
+            req_incl,
+            req_bwd,
+            limit,
+            ask.page,
+        ));
+    }
+
+    let ancestor_slices: Vec<(usize, SlicedLevel)> = ancestors
+        .iter()
+        .map(|&gi| {
+            (
+                gi,
+                slice_level(groups.len(), Some(gi), false, true, false, limit, ask.page),
+            )
+        })
+        .collect();
+
+    let opened_data: Vec<(usize, Vec<&Row>, SlicedLevel)> = opened_groups
+        .iter()
+        .map(|&gi| {
+            let rows = rows_of_group(gi);
+            let sl = slice_level(rows.len(), None, false, false, false, limit, ask.page);
+            (gi, rows, sl)
+        })
+        .collect();
+
+    let mut id_alloc = IdAlloc::new(&l.used);
+    let mut group_fields_opt: Option<Vec<RowField>> = None;
+    let mut leaf_prepared = false;
+    if req_parent.is_some() {
+        prepare_leaf_shape(&mut s, &meta, &mut id_alloc);
+        leaf_prepared = true;
+        if !ancestor_slices.is_empty() {
+            group_fields_opt = Some(build_group_fields(&meta, &mut id_alloc, l.picture)?);
+        }
+    } else {
+        group_fields_opt = Some(build_group_fields(&meta, &mut id_alloc, l.picture)?);
+        if !opened_data.is_empty() {
+            prepare_leaf_shape(&mut s, &meta, &mut id_alloc);
+            leaf_prepared = true;
+        }
+    }
+
+    let has_main_group_rows = main_group_slice
+        .as_ref()
+        .is_some_and(|sl| !sl.fwd.is_empty() || !sl.bwd.is_empty());
+    let has_anc_group_rows = ancestor_slices.iter().any(|(_, sl)| !sl.fwd.is_empty());
+    let mut all_leaf_rows_in_order: Vec<&Row> = Vec::new();
+    if let Some(sl) = &main_leaf_slice {
+        all_leaf_rows_in_order.extend(sl.fwd.iter().map(|&i| main_leaf_rows[i]));
+        all_leaf_rows_in_order.extend(sl.bwd.iter().map(|&i| main_leaf_rows[i]));
+    }
+    for (_, rows, sl) in &opened_data {
+        all_leaf_rows_in_order.extend(sl.fwd.iter().map(|&i| rows[i]));
+    }
+
+    let mut picmnf_parts: Vec<String> = Vec::new();
+    let mut group_pic_idx: Option<i128> = None;
+    let mut cat_pictures: Vec<PictureKind> = Vec::new();
+    let strip_picmnf = |xml: &str| -> String {
+        xml.trim_start_matches("<picmnf>")
+            .trim_end_matches("</picmnf>")
+            .to_string()
+    };
+
+    if l.picture {
+        let mut reg_group_pic = |picmnf_parts: &mut Vec<String>| -> i128 {
+            if let Some(idx) = group_pic_idx {
+                return idx;
+            }
+            let idx = picmnf_parts.len() as i128;
+            picmnf_parts.push(strip_picmnf(pictures_grouped()));
+            group_pic_idx = Some(idx);
+            idx
+        };
+        let is_doc = s.key_column.is_some()
+            && (s.source.starts_with("Документ.") || s.source.starts_with("ЖурналДокументов."));
+        let reg_leaf_pics = |s: &Shape,
+                             ex: &mut Execution,
+                             picmnf_parts: &mut Vec<String>,
+                             cat_pictures: &mut Vec<PictureKind>|
+         -> Result<(), QueryError> {
+            if all_leaf_rows_in_order.is_empty() {
+                return Ok(());
+            }
+            if is_doc {
+                let kinds = doc_pictures_of(ex, cfg, s, &all_leaf_rows_in_order)?;
+                *s.doc_pictures.borrow_mut() = kinds.clone();
+                for k in &kinds {
+                    picmnf_parts.push(strip_picmnf(k.manifest()));
+                }
+            } else if s.catalog {
+                let manifests: Vec<&str> = s
+                    .pictures
+                    .split("</manifest>")
+                    .filter(|m| m.contains("<manifest>"))
+                    .collect();
+                for r in &all_leaf_rows_in_order {
+                    let k = if s.hierarchical {
+                        picture_kind(s, &r.cells)?
+                    } else if col(&r.cells, &s.marked_col)
+                        .is_some_and(|v| matches!(v, Value::Bool(true)))
+                    {
+                        PictureKind::MarkedItem
+                    } else {
+                        PictureKind::Item
+                    };
+                    if !cat_pictures.contains(&k) {
+                        cat_pictures.push(k);
+                        if s.hierarchical {
+                            let m = match k {
+                                PictureKind::Folder => manifests.first().copied(),
+                                PictureKind::Item => manifests.get(1).copied(),
+                                PictureKind::MarkedItem => picture_catalog_item_marked()
+                                    .strip_suffix("</manifest></picmnf>"),
+                                PictureKind::MarkedFolder => picture_catalog_folder_marked()
+                                    .strip_suffix("</manifest></picmnf>"),
+                                PictureKind::PredefinedItem => picture_catalog_item_predefined()
+                                    .strip_suffix("</manifest></picmnf>"),
+                            };
+                            if let Some(m) = m {
+                                picmnf_parts.push(format!(
+                                    "{}</manifest>",
+                                    m.trim_start_matches("<picmnf>")
+                                ));
+                            }
+                        } else {
+                            let m = match k {
+                                PictureKind::MarkedItem => picture_catalog_item_marked(),
+                                _ => pictures_catalog_items(),
+                            };
+                            picmnf_parts.push(strip_picmnf(m));
+                        }
+                    }
+                }
+            } else if s.info_subordinate {
+                let mut info_pics = Vec::new();
+                for r in &all_leaf_rows_in_order {
+                    let inactive = matches!(col(&r.cells, &s.active_col), Some(Value::Bool(false)));
+                    if !info_pics.contains(&inactive) {
+                        info_pics.push(inactive);
+                        picmnf_parts.push(strip_picmnf(if inactive {
+                            picture_info_register_inactive()
+                        } else {
+                            pictures_info_register()
+                        }));
+                    }
+                }
+                *s.info_pictures.borrow_mut() = info_pics;
+            } else if s.source.starts_with("РегистрНакопления.") {
+                let mut accum_pics = Vec::new();
+                for r in &all_leaf_rows_in_order {
+                    if let Some(k) =
+                        AccumPicture::of(&r.cells, s.accum_balance, &s.active_col, &s.expense_col)
+                        && !accum_pics.contains(&k)
+                    {
+                        accum_pics.push(k);
+                        picmnf_parts.push(strip_picmnf(k.manifest()));
+                    }
+                }
+                *s.accum_pictures.borrow_mut() = accum_pics;
+            } else {
+                picmnf_parts.push(strip_picmnf(s.pictures));
+            }
+            Ok(())
+        };
+
+        if req_parent.is_some() {
+            s.doc_picture_base = 0;
+            reg_leaf_pics(&s, ex, &mut picmnf_parts, &mut cat_pictures)?;
+            if has_anc_group_rows {
+                reg_group_pic(&mut picmnf_parts);
+            }
+        } else {
+            if has_main_group_rows {
+                reg_group_pic(&mut picmnf_parts);
+            }
+            s.doc_picture_base = picmnf_parts.len() as i128;
+            reg_leaf_pics(&s, ex, &mut picmnf_parts, &mut cat_pictures)?;
+        }
+    }
+
+    if leaf_prepared && !s.appearance.is_empty() && !all_leaf_rows_in_order.is_empty() {
+        let columns: Vec<&str> = s
+            .fields
+            .iter()
+            .filter_map(|f| match &f.cell {
+                Cell::Appearance { column } => Some(column.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut cas = Vec::new();
+        for r in &all_leaf_rows_in_order {
+            for c in &columns {
+                if let Some(k) = cell_appearance(ex, &s, &r.cells, c)?
+                    && !cas.contains(&k)
+                {
+                    cas.push(k);
+                }
+            }
+        }
+        *s.cas.borrow_mut() = cas;
+    }
+
+    let response_level: i32 = if req_parent.is_some() { 0 } else { -1 };
+    let level_str = if req_parent.is_some() { "0" } else { "-1" };
+    let mut emitted_levels: Vec<i32> = Vec::new();
+    let should_emit_descr = |lv: i32, dd: &[u8], emitted: &mut Vec<i32>, record: bool| -> bool {
+        if emitted.contains(&lv) {
+            return false;
+        }
+        if record {
+            emitted.push(lv);
+        }
+        ask.need_descr
+            || !ask.has_digest
+            || ask.digest.as_deref() != Some(descr_digest(dd).as_str())
+    };
+
+    let mut out = String::from(super::xml::PROLOG);
+    open_grouped_response(&mut out, &s, level_str, !dir_back);
+
+    let mut shown_group_refs: Vec<&GroupEntry> = Vec::new();
+
+    if let (Some(gi), Some(sl)) = (req_parent, &main_leaf_slice) {
+        let leaf_dd = descr_data(&s);
+        let emit_descr = should_emit_descr(response_level + 1, &leaf_dd, &mut emitted_levels, true);
+        s.group_parent = Some(group_value_xml_content(&groups[gi], &meta));
+        let fwd_rows: Vec<&Row> = sl.fwd.iter().map(|&i| main_leaf_rows[i]).collect();
+        let mut fa: Vec<(&'static str, String)> = Vec::new();
+        if sl.fwd_fif {
+            fa.push(("fif", "true".to_string()));
+        }
+        if sl.fwd_lil {
+            fa.push(("lil", "true".to_string()));
+        }
+        write_part(
+            &mut out,
+            ex,
+            cfg,
+            &s,
+            &t,
+            "forward",
+            fa,
+            emit_descr,
+            &fwd_rows,
+            None,
+            &cat_pictures,
+        )?;
+    } else if let Some(sl) = &main_group_slice {
+        let gfields = group_fields_opt.as_deref().unwrap_or(&[]);
+        let dd = descr_data_of(gfields);
+        let emit_descr = should_emit_descr(response_level + 1, &dd, &mut emitted_levels, true);
+        let mut fa: Vec<(&str, &str)> = Vec::new();
+        if sl.fwd_fif {
+            fa.push(("fif", "true"));
+        }
+        if sl.fwd_lil {
+            fa.push(("lil", "true"));
+        }
+        if emit_descr {
+            fa.extend([("key", "RowGroup"), ("parent", "ParentRowGrouping")]);
+            if l.picture {
+                fa.push(("image", "StandardRowPicture"));
+            }
+        }
+        open(&mut out, "forward", &fa, false);
+        if emit_descr {
+            leaf(&mut out, "dataName", &[], "DynamicListRow");
+            leaf(&mut out, "dataDescrData", &[], &base64_lines(&dd));
+            leaf(&mut out, "dataDescrDigest", &[], &descr_digest(&dd));
+        }
+        let shown: Vec<&GroupEntry> = sl.fwd.iter().map(|&i| &groups[i]).collect();
+        if !shown.is_empty() {
+            let data = group_rows_data_any(ex, cfg, &s, &meta, &shown, group_pic_idx)?;
+            leaf(&mut out, "rowsData", &[], &data);
+            shown_group_refs.extend(shown);
+        }
+        end(&mut out, "forward");
+    }
+
+    for (_, sl) in &ancestor_slices {
+        let gfields = group_fields_opt.as_deref().unwrap_or(&[]);
+        let dd = descr_data_of(gfields);
+        let emit_descr = should_emit_descr(0, &dd, &mut emitted_levels, true);
+        let mut fa: Vec<(&str, &str)> = Vec::new();
+        if sl.fwd_fif {
+            fa.push(("fif", "true"));
+        }
+        if sl.fwd_lil {
+            fa.push(("lil", "true"));
+        }
+        if emit_descr {
+            fa.extend([("key", "RowGroup"), ("parent", "ParentRowGrouping")]);
+            if l.picture {
+                fa.push(("image", "StandardRowPicture"));
+            }
+        }
+        open(&mut out, "forward", &fa, false);
+        if emit_descr {
+            leaf(&mut out, "dataName", &[], "DynamicListRow");
+            leaf(&mut out, "dataDescrData", &[], &base64_lines(&dd));
+            leaf(&mut out, "dataDescrDigest", &[], &descr_digest(&dd));
+        }
+        let shown: Vec<&GroupEntry> = sl.fwd.iter().map(|&i| &groups[i]).collect();
+        if !shown.is_empty() {
+            let data = group_rows_data_any(ex, cfg, &s, &meta, &shown, group_pic_idx)?;
+            leaf(&mut out, "rowsData", &[], &data);
+            shown_group_refs.extend(shown);
+        }
+        end(&mut out, "forward");
+    }
+
+    if let (Some(gi), Some(sl)) = (req_parent, &main_leaf_slice) {
+        s.group_parent = Some(group_value_xml_content(&groups[gi], &meta));
+        if !sl.bwd_asked {
+            open(
+                &mut out,
+                "backward",
+                &[("intentionallyEmpty", "true")],
+                false,
+            );
+            out.push_str("<rowsParent xsi:type=\"dl:DynamicalListGroupRow\">");
+            out.push_str(&group_value_xml_content(&groups[gi], &meta));
+            out.push_str("</rowsParent>");
+            end(&mut out, "backward");
+        } else {
+            let bwd_rows: Vec<&Row> = sl.bwd.iter().map(|&i| main_leaf_rows[i]).collect();
+            let mut ba: Vec<(&'static str, String)> = Vec::new();
+            if sl.bwd_fif {
+                ba.push(("fif", "true".to_string()));
+            }
+            if sl.bwd_lil {
+                ba.push(("lil", "true".to_string()));
+            }
+            write_part(
+                &mut out,
+                ex,
+                cfg,
+                &s,
+                &t,
+                "backward",
+                ba,
+                false,
+                &bwd_rows,
+                None,
+                &cat_pictures,
+            )?;
+        }
+    } else if let Some(sl) = &main_group_slice {
+        if !sl.bwd_asked {
+            leaf(&mut out, "backward", &[("intentionallyEmpty", "true")], "");
+        } else {
+            let mut ba: Vec<(&str, &str)> = Vec::new();
+            if sl.bwd_fif {
+                ba.push(("fif", "true"));
+            }
+            if sl.bwd_lil {
+                ba.push(("lil", "true"));
+            }
+            let shown: Vec<&GroupEntry> = sl.bwd.iter().map(|&i| &groups[i]).collect();
+            if shown.is_empty() {
+                leaf(&mut out, "backward", &ba, "");
+            } else {
+                open(&mut out, "backward", &ba, false);
+                let data = group_rows_data_any(ex, cfg, &s, &meta, &shown, group_pic_idx)?;
+                leaf(&mut out, "rowsData", &[], &data);
+                end(&mut out, "backward");
+                shown_group_refs.extend(shown);
+            }
+        }
+    }
+
+    if !opened_data.is_empty() {
+        let leaf_dd = descr_data(&s);
+        let emit_descr = should_emit_descr(1, &leaf_dd, &mut emitted_levels, false);
+        open(&mut out, "opened", &[("level", "0")], false);
+        for (gi, rows, sl) in &opened_data {
+            s.group_parent = Some(group_value_xml_content(&groups[*gi], &meta));
+            let part_rows: Vec<&Row> = sl.fwd.iter().map(|&i| rows[i]).collect();
+            let mut oa: Vec<(&'static str, String)> = Vec::new();
+            if sl.fwd_fif {
+                oa.push(("fif", "true".to_string()));
+            }
+            if sl.fwd_lil {
+                oa.push(("lil", "true".to_string()));
+            }
+            write_part(
+                &mut out,
+                ex,
+                cfg,
+                &s,
+                &t,
+                "opened",
+                oa,
+                emit_descr,
+                &part_rows,
+                None,
+                &cat_pictures,
+            )?;
+        }
+        end(&mut out, "opened");
+    }
+
+    if !picmnf_parts.is_empty() {
+        out.push_str("<picmnf>");
+        for p in &picmnf_parts {
+            out.push_str(p);
+        }
+        out.push_str("</picmnf>");
+    }
+
+    let mut ref_items: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    if req_parent.is_some() && !has_checks && s.source.starts_with("Документ.") && !s.manual
+    {
+        let mut keys = Vec::new();
+        for r in &all_leaf_rows_in_order {
+            if let (Some(id), Some(k)) = (
+                &r.key,
+                s.key_column.as_deref().and_then(|c| col(&r.cells, c)),
+            ) {
+                let k = k.clone();
+                let pr = match ex.call_global("Строка", &mut [Arg::Val(k)]) {
+                    Ok(Value::String(x)) => x.to_string_lossy(),
+                    _ => String::new(),
+                };
+                keys.push((id.clone(), pr));
+            }
+        }
+        ref_items.push((t.key_type.clone(), keys));
+    } else {
+        column_refs(ex, cfg, &s, &all_leaf_rows_in_order, &mut ref_items)?;
+    }
+    collect_group_refs(&shown_group_refs, &mut ref_items);
+    write_sorted_refs(&mut out, ref_items);
+
+    if s.char_appearance {
+        out.push_str("<cas/>");
+        let cas = s.char_cas.borrow();
+        if cas.is_empty() {
+            out.push_str("<cas><vt/></cas>");
+        }
+        for t in cas.iter() {
+            if t.is_empty() {
+                out.push_str("<cas><vt/></cas>");
+            } else {
+                out.push_str("<cas><vt>");
+                escape_text(t, &mut out);
+                out.push_str("</vt></cas>");
+            }
+        }
+    }
+    if !s.appearance.is_empty() {
+        out.push_str("<cas/>");
+        for k in s.cas.borrow().iter() {
+            out.push_str("<cas><tc>");
+            escape(&s.appearance[*k].color, &mut out);
+            out.push_str("</tc></cas>");
+        }
+    }
+
+    let write_echo = |out: &mut String, tag: &str, k: &GroupedKey| match k {
+        GroupedKey::Group(gi) => {
+            out.push('<');
+            out.push_str(tag);
+            out.push_str(" xsi:type=\"dl:DynamicalListGroupRow\">");
+            out.push_str(&group_value_xml_content(&groups[*gi], &meta));
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+        GroupedKey::Row(_, _, ty, val) => {
+            leaf(out, tag, &[("xsi:type", ty)], val);
+        }
+    };
+    for k in &echo_sl {
+        write_echo(&mut out, "checkSL", k);
+    }
+    if let Some(k) = &echo_c {
+        write_echo(&mut out, "checkC", k);
+    }
+    if let Some(gi) = echo_cp {
+        write_echo(&mut out, "checkCP", &GroupedKey::Group(gi));
+    }
+    if let Some(gi) = echo_tp {
+        write_echo(&mut out, "checkTP", &GroupedKey::Group(gi));
+    }
+    if let Some(k) = &echo_fv {
+        write_echo(&mut out, "checkFV", k);
+    }
+    if let Some(k) = &echo_lv {
+        write_echo(&mut out, "checkLV", k);
+    }
+
+    let norm = group_normalize_keys(&s, &meta);
+    leaf(
+        &mut out,
+        "normalizeKeys",
+        &[],
+        if norm { "true" } else { "false" },
+    );
+    out.push_str("</response>");
+    Ok(out)
 }
 
 fn write_sorted_refs(out: &mut String, mut items: Vec<(String, Vec<(String, String)>)>) {
@@ -7517,59 +9824,6 @@ fn write_sorted_refs(out: &mut String, mut items: Vec<(String, Vec<(String, Stri
         out.push_str("</item>");
     }
     out.push_str("</refs>");
-}
-
-fn with_group_key(s: &mut Shape, group: &str, clsid: String) {
-    let pic = s
-        .fields
-        .iter()
-        .position(|f| matches!(f.cell, Cell::Picture));
-    let id = match pic {
-        Some(i) => {
-            let id = s.fields[i].id;
-            s.fields[i].id += 1;
-            id
-        }
-        None => s.fields.iter().map(|f| f.id).max().unwrap_or(0) + 1,
-    };
-    let at = s
-        .fields
-        .iter()
-        .position(|f| !f.service && f.en == f.ru)
-        .unwrap_or(s.fields.len());
-    s.fields.insert(
-        at,
-        RowField {
-            id,
-            en: "ParentRowGrouping".into(),
-            ru: "РодительскаяГруппировкаСтроки".into(),
-            pattern: Vec::new(),
-            service: false,
-            column: None,
-            cell: Cell::GroupKey {
-                group: group.to_string(),
-                clsid,
-            },
-        },
-    );
-    let key = s
-        .part_attrs
-        .iter()
-        .position(|(k, _)| *k == "key")
-        .map_or(0, |i| i + 1);
-    s.part_attrs
-        .insert(key, ("parent", "ParentRowGrouping".to_string()));
-}
-
-fn group_parent_xml(vty: &str, value: &str, name: &str) -> String {
-    let mut gp = String::from("<dl:GroupValue xsi:type=\"");
-    escape(vty, &mut gp);
-    gp.push_str("\">");
-    escape(value, &mut gp);
-    gp.push_str("</dl:GroupValue><dl:GroupName>");
-    escape(name, &mut gp);
-    gp.push_str("</dl:GroupName><dl:Parent xsi:nil=\"true\"/>");
-    gp
 }
 
 fn doc_pictures_of(
@@ -7598,561 +9852,56 @@ fn column_refs(
 ) -> Result<(), QueryError> {
     for r in rows {
         for f in &s.fields {
-            let Cell::Ref { clsid } = &f.cell else {
-                continue;
-            };
             let Some(c) = f.column.as_deref() else {
                 continue;
+            };
+            let Some(v) = col(&r.cells, c).cloned() else {
+                continue;
+            };
+            let clsid = match &f.cell {
+                Cell::Ref { clsid } => clsid.clone(),
+                Cell::AnyRef { clsids } => {
+                    if matches!(&v, Value::Undefined | Value::Null) {
+                        continue;
+                    }
+                    let filled = ex
+                        .call_global("ЗначениеЗаполнено", &mut [Arg::Val(v.clone())])
+                        .map(|b| matches!(b, Value::Bool(true)))
+                        .unwrap_or(false);
+                    if !filled {
+                        continue;
+                    }
+                    value_clsid(ex, cfg, clsids, &v)?
+                }
+                Cell::Composite { clsids } => {
+                    if appobj::values::refs::as_ref(&v).is_none() {
+                        continue;
+                    }
+                    value_clsid(ex, cfg, clsids, &v)?
+                }
+                _ => continue,
             };
             if cfg
                 .objects
                 .iter()
-                .any(|o| o.kind == MdKind::Enum && generated(o, "Ref").as_deref() == Some(clsid))
+                .any(|o| o.kind == MdKind::Enum && generated(o, "Ref").as_deref() == Some(&clsid))
             {
                 continue;
             }
-            let Some(v) = col(&r.cells, c).cloned() else {
-                continue;
-            };
-            let Some(id) = ref_uuid(ex, cfg, clsid, &v)? else {
+            let Some(id) = ref_uuid(ex, cfg, &clsid, &v)? else {
                 continue;
             };
             let pr = match ex.call_global("Строка", &mut [Arg::Val(v)]) {
                 Ok(Value::String(x)) => x.to_string_lossy(),
                 _ => String::new(),
             };
-            match items.iter_mut().find(|(k, _)| k == clsid) {
+            match items.iter_mut().find(|(k, _)| *k == clsid) {
                 Some((_, list)) => list.push((id, pr)),
-                None => items.push((clsid.clone(), vec![(id, pr)])),
+                None => items.push((clsid, vec![(id, pr)])),
             }
         }
     }
     Ok(())
-}
-
-fn dlist_group_refresh(
-    app: &Application,
-    ex: &mut Execution,
-    l: &ListRef,
-    ask: &ListAsk,
-    group: &str,
-    key: &str,
-) -> Result<String, QueryError> {
-    let cfg: &Configuration = &app.model().config;
-    let (t, mut s, all, clsid) = grouped_rows(app, ex, l, group)?;
-    if !ask.need_descr || !s.source.starts_with("Документ.") {
-        return Err(unobserved(
-            "a refresh of a grouped list other than observed",
-        ));
-    }
-    let row = all
-        .iter()
-        .find(|r| r.key.as_deref() == Some(key))
-        .ok_or_else(|| unobserved("a refresh of a grouped list on a row not in it"))?;
-    let gv = col(&row.cells, group).cloned().unwrap_or(Value::Undefined);
-    let gid = group_id(ex, cfg, &clsid, &gv)?;
-    let groups = groups_of(ex, cfg, &all, group, &clsid, group_desc(l, group))?;
-    let gpos = groups
-        .iter()
-        .position(|(i, _, _)| *i == gid)
-        .ok_or_else(|| unobserved("the group of the current row"))?;
-    let mut in_group: Vec<&Row> = Vec::new();
-    for r in &all {
-        let v = col(&r.cells, group).cloned().unwrap_or(Value::Undefined);
-        if group_id(ex, cfg, &clsid, &v)? == gid {
-            in_group.push(r);
-        }
-    }
-    let at = in_group
-        .iter()
-        .position(|r| r.key.as_deref() == Some(key))
-        .ok_or_else(|| unobserved("the current row in its group"))?;
-    let size = ask
-        .page
-        .checked_add(3)
-        .ok_or_else(|| QueryError::Request(format!("dlist: page {}", ask.page)))?;
-    let forward: Vec<&Row> = in_group[at..].iter().take(size).copied().collect();
-    let back_from = at.saturating_sub(size);
-    let backward: Vec<&Row> = in_group[back_from..at].iter().rev().copied().collect();
-    let groups_after: Vec<&(String, String, Value)> = groups[gpos..].iter().take(size).collect();
-    if at + forward.len() < in_group.len() || gpos + groups_after.len() < groups.len() {
-        return Err(unobserved(
-            "a refresh of a grouped list with a portion not reaching the end",
-        ));
-    }
-    let vty = format!("cfg:{}", ref_type_name(cfg, &clsid)?);
-    with_group_key(&mut s, group, clsid.clone());
-    s.group_parent = Some(group_parent_xml(&vty, &gid, group));
-    let prg = s
-        .fields
-        .iter()
-        .find(|f| f.en == "ParentRowGrouping")
-        .map_or(0, |f| f.id);
-    let pic = s
-        .fields
-        .iter()
-        .find(|f| matches!(f.cell, Cell::Picture))
-        .map(|f| f.id);
-    let row_group = s.fields.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-    let docs: Vec<&Row> = forward.iter().chain(backward.iter()).copied().collect();
-    let kinds = if l.picture {
-        doc_pictures_of(ex, cfg, &s, &docs)?
-    } else {
-        Vec::new()
-    };
-    *s.doc_pictures.borrow_mut() = kinds.clone();
-    let mut out = String::from(super::xml::PROLOG);
-    open_response(&mut out, &s, "0", true);
-    write_part(
-        &mut out,
-        ex,
-        cfg,
-        &s,
-        &t,
-        "forward",
-        if at == 0 {
-            vec![("fif", "true".to_string()), ("lil", "true".to_string())]
-        } else {
-            vec![("lil", "true".to_string())]
-        },
-        true,
-        &forward,
-        None,
-        &[],
-    )?;
-    let mut fa: Vec<(&str, &str)> = vec![
-        ("lil", "true"),
-        ("key", "RowGroup"),
-        ("parent", "ParentRowGrouping"),
-    ];
-    if l.picture {
-        fa.push(("image", "StandardRowPicture"));
-    }
-    open(&mut out, "forward", &fa, false);
-    leaf(&mut out, "dataName", &[], "DynamicListRow");
-    let dd = descr_data_of(&group_fields(&s, group, row_group, prg, pic)?);
-    leaf(&mut out, "dataDescrData", &[], &base64_lines(&dd));
-    leaf(&mut out, "dataDescrDigest", &[], &descr_digest(&dd));
-    let group_picture = l.picture.then_some(kinds.len() as i128);
-    let data = group_rows_data(ex, cfg, &s, group, &clsid, &groups_after, group_picture)?;
-    leaf(&mut out, "rowsData", &[], &data);
-    end(&mut out, "forward");
-    let ba = if back_from == 0 {
-        vec![("fif", "true".to_string())]
-    } else {
-        Vec::new()
-    };
-    write_part(
-        &mut out,
-        ex,
-        cfg,
-        &s,
-        &t,
-        "backward",
-        ba,
-        false,
-        &backward,
-        None,
-        &[],
-    )?;
-    if l.picture {
-        out.push_str("<picmnf>");
-        for k in &kinds {
-            out.push_str(
-                k.manifest()
-                    .trim_start_matches("<picmnf>")
-                    .trim_end_matches("</picmnf>"),
-            );
-        }
-        out.push_str(
-            pictures_grouped()
-                .trim_start_matches("<picmnf>")
-                .trim_end_matches("</picmnf>"),
-        );
-        out.push_str("</picmnf>");
-    }
-    let mut items = Vec::new();
-    column_refs(ex, cfg, &s, &docs, &mut items)?;
-    let shown: Vec<(String, String)> = groups_after
-        .iter()
-        .filter(|(i, _, _)| i != EMPTY_UUID)
-        .map(|(i, p, _)| (i.clone(), p.clone()))
-        .collect();
-    match items.iter_mut().find(|(k, _)| *k == clsid) {
-        Some((_, list)) => list.extend(shown),
-        None => items.push((clsid.clone(), shown)),
-    }
-    write_sorted_refs(&mut out, items);
-    if let Some((ty, v)) = &ask.check_c {
-        leaf(&mut out, "checkC", &[("xsi:type", ty)], v);
-    }
-    leaf(&mut out, "normalizeKeys", &[], "false");
-    out.push_str("</response>");
-    Ok(out)
-}
-
-fn dlist_group_current_doc(
-    app: &Application,
-    ex: &mut Execution,
-    l: &ListRef,
-    ask: &ListAsk,
-    group: &str,
-    key: &str,
-) -> Result<String, QueryError> {
-    let cfg: &Configuration = &app.model().config;
-    let (t, mut s, all, clsid) = grouped_rows(app, ex, l, group)?;
-    if !(ask.need_descr || !ask.has_digest) || !s.source.starts_with("Документ.") {
-        return Err(unobserved(
-            "a grouped list positioned on <current> other than observed",
-        ));
-    }
-    let row = all
-        .iter()
-        .find(|r| r.key.as_deref() == Some(key))
-        .ok_or_else(|| unobserved("a grouped list positioned on a row not in it"))?;
-    let gv = col(&row.cells, group).cloned().unwrap_or(Value::Undefined);
-    let gid = group_id(ex, cfg, &clsid, &gv)?;
-    let mut in_group: Vec<&Row> = Vec::new();
-    for r in &all {
-        let v = col(&r.cells, group).cloned().unwrap_or(Value::Undefined);
-        if group_id(ex, cfg, &clsid, &v)? == gid {
-            in_group.push(r);
-        }
-    }
-    let at = in_group
-        .iter()
-        .position(|r| r.key.as_deref() == Some(key))
-        .ok_or_else(|| unobserved("the current row in its group"))?;
-    let size = ask
-        .page
-        .checked_add(3)
-        .ok_or_else(|| QueryError::Request(format!("dlist: page {}", ask.page)))?;
-    let forward: Vec<&Row> = in_group[at..].iter().take(size).copied().collect();
-    let back_from = at.saturating_sub(size);
-    let backward: Vec<&Row> = in_group[back_from..at].iter().rev().copied().collect();
-    let vty = format!("cfg:{}", ref_type_name(cfg, &clsid)?);
-    with_group_key(&mut s, group, clsid);
-    s.group_parent = Some(group_parent_xml(&vty, &gid, group));
-    let docs: Vec<&Row> = forward.iter().chain(backward.iter()).copied().collect();
-    let kinds = if l.picture {
-        doc_pictures_of(ex, cfg, &s, &docs)?
-    } else {
-        Vec::new()
-    };
-    *s.doc_pictures.borrow_mut() = kinds.clone();
-    let mut out = String::from(super::xml::PROLOG);
-    open_response(&mut out, &s, "0", true);
-    let mut fa: Vec<(&'static str, String)> = Vec::new();
-    if at == 0 {
-        fa.push(("fif", "true".to_string()));
-    }
-    if at + forward.len() >= in_group.len() {
-        fa.push(("lil", "true".to_string()));
-    }
-    write_part(
-        &mut out,
-        ex,
-        cfg,
-        &s,
-        &t,
-        "forward",
-        fa,
-        true,
-        &forward,
-        None,
-        &[],
-    )?;
-    let ba = if back_from == 0 {
-        vec![("fif", "true".to_string())]
-    } else {
-        Vec::new()
-    };
-    write_part(
-        &mut out,
-        ex,
-        cfg,
-        &s,
-        &t,
-        "backward",
-        ba,
-        false,
-        &backward,
-        None,
-        &[],
-    )?;
-    if l.picture && !kinds.is_empty() {
-        out.push_str("<picmnf>");
-        for k in &kinds {
-            out.push_str(
-                k.manifest()
-                    .trim_start_matches("<picmnf>")
-                    .trim_end_matches("</picmnf>"),
-            );
-        }
-        out.push_str("</picmnf>");
-    }
-    let mut items = Vec::new();
-    column_refs(ex, cfg, &s, &docs, &mut items)?;
-    write_sorted_refs(&mut out, items);
-    leaf(&mut out, "normalizeKeys", &[], "false");
-    out.push_str("</response>");
-    Ok(out)
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the rows of a grouped list and the three of its checks"
-)]
-fn dlist_group_positioned(
-    app: &Application,
-    ex: &mut Execution,
-    l: &ListRef,
-    ask: &ListAsk,
-    group: &str,
-    c: Option<&(String, String, String)>,
-    sl: Option<&(String, String, String)>,
-    on: Option<&(String, String, String)>,
-    echo_c: bool,
-) -> Result<String, QueryError> {
-    let cfg: &Configuration = &app.model().config;
-    let named = |g: Option<&(String, String, String)>| g.is_none_or(|g| g.2 == group);
-    if !named(c) || !named(sl) || !named(on) || !(ask.need_descr || !ask.has_digest) {
-        return Err(unobserved(
-            "a refresh of a grouped list with an expanded group other than observed",
-        ));
-    }
-    let (t, mut s, all, clsid) = grouped_rows(app, ex, l, group)?;
-    if !s.source.starts_with("Документ.") {
-        return Err(unobserved(
-            "a refresh of a grouped list with an expanded group other than of documents",
-        ));
-    }
-    let groups = groups_of(ex, cfg, &all, group, &clsid, group_desc(l, group))?;
-    let gpos = match c {
-        Some(c) => groups
-            .iter()
-            .position(|(i, _, _)| *i == c.1)
-            .ok_or_else(|| unobserved("the current group row not in the list"))?,
-        None => 0,
-    };
-    let size = ask
-        .page
-        .checked_add(3)
-        .ok_or_else(|| QueryError::Request(format!("dlist: page {}", ask.page)))?;
-    let groups_after: Vec<&(String, String, Value)> = groups[gpos..].iter().take(size).collect();
-    let back_from = gpos.saturating_sub(size);
-    let groups_before: Vec<&(String, String, Value)> =
-        groups[back_from..gpos].iter().rev().collect();
-    if gpos + groups_after.len() < groups.len() || back_from > 0 {
-        return Err(unobserved(
-            "a refresh of a grouped list with groups beyond a portion",
-        ));
-    }
-    let mut opened: Vec<&Row> = Vec::new();
-    if let Some(on) = on {
-        for r in &all {
-            let v = col(&r.cells, group).cloned().unwrap_or(Value::Undefined);
-            if group_id(ex, cfg, &clsid, &v)? == on.1 {
-                opened.push(r);
-            }
-        }
-    }
-    if on.is_some() && (opened.is_empty() || opened.len() > size) {
-        return Err(unobserved(
-            "an expanded group of a grouped list empty or longer than a portion",
-        ));
-    }
-    let next = l.used.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-    let pic = l.picture.then_some(next + 2);
-    let gfields = group_fields(&s, group, next, next + 1, pic)?;
-    with_group_key(&mut s, group, clsid.clone());
-    for f in &mut s.fields {
-        if f.en == "ParentRowGrouping" {
-            f.id = next + 1;
-        } else if matches!(f.cell, Cell::Picture) {
-            f.id = next + 2;
-        } else if f.id >= next {
-            f.id += 3;
-        }
-    }
-    s.group_parent = Some(match on {
-        Some(on) => group_parent_xml(&on.0, &on.1, group),
-        None => String::new(),
-    });
-    let kinds = if l.picture {
-        doc_pictures_of(ex, cfg, &s, &opened)?
-    } else {
-        Vec::new()
-    };
-    *s.doc_pictures.borrow_mut() = kinds.clone();
-    s.doc_picture_base = i128::from(l.picture);
-    let mut out = String::from(super::xml::PROLOG);
-    open_response(&mut out, &s, "-1", true);
-    let mut fa: Vec<(&str, &str)> = Vec::new();
-    if gpos == 0 {
-        fa.push(("fif", "true"));
-    }
-    fa.extend([
-        ("lil", "true"),
-        ("key", "RowGroup"),
-        ("parent", "ParentRowGrouping"),
-    ]);
-    if l.picture {
-        fa.push(("image", "StandardRowPicture"));
-    }
-    open(&mut out, "forward", &fa, false);
-    leaf(&mut out, "dataName", &[], "DynamicListRow");
-    let dd = descr_data_of(&gfields);
-    leaf(&mut out, "dataDescrData", &[], &base64_lines(&dd));
-    leaf(&mut out, "dataDescrDigest", &[], &descr_digest(&dd));
-    let group_picture = l.picture.then_some(0);
-    let data = group_rows_data(ex, cfg, &s, group, &clsid, &groups_after, group_picture)?;
-    leaf(&mut out, "rowsData", &[], &data);
-    end(&mut out, "forward");
-    if !ask.backward {
-        leaf(&mut out, "backward", &[("intentionallyEmpty", "true")], "");
-    } else if groups_before.is_empty() {
-        leaf(&mut out, "backward", &[("fif", "true")], "");
-    } else {
-        open(&mut out, "backward", &[("fif", "true")], false);
-        let data = group_rows_data(ex, cfg, &s, group, &clsid, &groups_before, group_picture)?;
-        leaf(&mut out, "rowsData", &[], &data);
-        end(&mut out, "backward");
-    }
-    if on.is_some() {
-        open(&mut out, "opened", &[("level", "0")], false);
-        write_part(
-            &mut out,
-            ex,
-            cfg,
-            &s,
-            &t,
-            "opened",
-            vec![("fif", "true".to_string()), ("lil", "true".to_string())],
-            true,
-            &opened,
-            None,
-            &[],
-        )?;
-        end(&mut out, "opened");
-    }
-    if l.picture {
-        out.push_str("<picmnf>");
-        out.push_str(
-            pictures_grouped()
-                .trim_start_matches("<picmnf>")
-                .trim_end_matches("</picmnf>"),
-        );
-        for k in &kinds {
-            out.push_str(
-                k.manifest()
-                    .trim_start_matches("<picmnf>")
-                    .trim_end_matches("</picmnf>"),
-            );
-        }
-        out.push_str("</picmnf>");
-    }
-    let mut items = Vec::new();
-    column_refs(ex, cfg, &s, &opened, &mut items)?;
-    let shown: Vec<(String, String)> = groups_after
-        .iter()
-        .chain(groups_before.iter())
-        .filter(|(i, _, _)| i != EMPTY_UUID)
-        .map(|(i, p, _)| (i.clone(), p.clone()))
-        .collect();
-    match items.iter_mut().find(|(k, _)| *k == clsid) {
-        Some((_, list)) => list.extend(shown),
-        None => items.push((clsid.clone(), shown)),
-    }
-    write_sorted_refs(&mut out, items);
-    for (tag, g) in [("checkSL", sl), ("checkC", c.filter(|_| echo_c))] {
-        let Some(g) = g else {
-            continue;
-        };
-        out.push('<');
-        out.push_str(tag);
-        out.push_str(" xsi:type=\"dl:DynamicalListGroupRow\">");
-        out.push_str(&group_parent_xml(&g.0, &g.1, &g.2));
-        out.push_str("</");
-        out.push_str(tag);
-        out.push('>');
-    }
-    leaf(&mut out, "normalizeKeys", &[], "false");
-    out.push_str("</response>");
-    Ok(out)
-}
-
-fn dlist_group_root(
-    app: &Application,
-    ex: &mut Execution,
-    l: &ListRef,
-    ask: &ListAsk,
-    group: &str,
-    sl: &(String, String, String),
-) -> Result<String, QueryError> {
-    let cfg: &Configuration = &app.model().config;
-    let (vty, value, name) = sl;
-    if name != group || !ask.need_descr {
-        return Err(unobserved(
-            "a selected group row of a grouped list other than observed",
-        ));
-    }
-    let (_t, mut s, all, clsid) = grouped_rows(app, ex, l, group)?;
-    let groups = groups_of(ex, cfg, &all, group, &clsid, group_desc(l, group))?;
-    let size = ask
-        .page
-        .checked_add(3)
-        .ok_or_else(|| QueryError::Request(format!("dlist: page {}", ask.page)))?;
-    if groups.first().map(|(i, _, _)| i.as_str()) != Some(value.as_str()) || groups.len() > size {
-        return Err(unobserved(
-            "a selected group row of a grouped list other than its first group, or more groups than a portion",
-        ));
-    }
-    let next = l.used.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-    let pic = l.picture.then_some(next + 2);
-    let fields = group_fields(&s, group, next, next + 1, pic)?;
-    s.group_parent = Some(String::new());
-    let mut out = String::from(super::xml::PROLOG);
-    open_response(&mut out, &s, "-1", true);
-    let mut fa: Vec<(&str, &str)> = vec![
-        ("fif", "true"),
-        ("lil", "true"),
-        ("key", "RowGroup"),
-        ("parent", "ParentRowGrouping"),
-    ];
-    if l.picture {
-        fa.push(("image", "StandardRowPicture"));
-    }
-    open(&mut out, "forward", &fa, false);
-    leaf(&mut out, "dataName", &[], "DynamicListRow");
-    let dd = descr_data_of(&fields);
-    leaf(&mut out, "dataDescrData", &[], &base64_lines(&dd));
-    leaf(&mut out, "dataDescrDigest", &[], &descr_digest(&dd));
-    let shown: Vec<&(String, String, Value)> = groups.iter().collect();
-    let data = group_rows_data(ex, cfg, &s, group, &clsid, &shown, l.picture.then_some(0))?;
-    leaf(&mut out, "rowsData", &[], &data);
-    end(&mut out, "forward");
-    leaf(&mut out, "backward", &[("fif", "true")], "");
-    if l.picture {
-        out.push_str(pictures_grouped());
-    }
-    write_sorted_refs(
-        &mut out,
-        vec![(
-            clsid,
-            groups
-                .iter()
-                .filter(|(i, _, _)| i != EMPTY_UUID)
-                .map(|(i, p, _)| (i.clone(), p.clone()))
-                .collect(),
-        )],
-    );
-    out.push_str("<checkSL xsi:type=\"dl:DynamicalListGroupRow\">");
-    out.push_str(&group_parent_xml(vty, value, name));
-    out.push_str("</checkSL>");
-    leaf(&mut out, "normalizeKeys", &[], "false");
-    out.push_str("</response>");
-    Ok(out)
 }
 
 fn ref_type_name(cfg: &Configuration, clsid: &str) -> Result<String, QueryError> {
@@ -8166,109 +9915,10 @@ fn ref_type_name(cfg: &Configuration, clsid: &str) -> Result<String, QueryError>
         MdKind::Document => "DocumentRef",
         MdKind::Enum => "EnumRef",
         MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
+        MdKind::ChartOfAccounts => "ChartOfAccountsRef",
         k => return Err(unobserved(format!("a group of a reference of {k:?}"))),
     };
     Ok(format!("{kind}.{}", o.name))
-}
-
-fn dlist_group_expand(
-    app: &Application,
-    ex: &mut Execution,
-    l: &ListRef,
-    ask: &ListAsk,
-    group: &str,
-) -> Result<String, QueryError> {
-    let Some((vty, value, name)) = &ask.group_parent else {
-        return Err(unobserved(
-            "dlist of a grouped dynamic list other than the rows of a group",
-        ));
-    };
-    if name != group
-        || !ask.forward
-        || ask.backward
-        || !ask.show_tree
-        || ask.level != 0
-        || ask.settings_changed
-        || ask.search.is_some()
-        || ask.after.is_some()
-        || ask.current.is_some()
-        || ask.check_c.is_some()
-        || ask.check_sl.is_some()
-    {
-        return Err(unobserved(
-            "dlist of the rows of a group other than its expansion",
-        ));
-    }
-    let cfg: &Configuration = &app.model().config;
-    let t = list_table(ex, cfg, l)?;
-    let mut s = shape(
-        cfg,
-        &t,
-        &l.used,
-        &l.hidden,
-        &l.chars,
-        l.picture,
-        &l.appearance,
-        false,
-    )?;
-    s.user_filter = l.user_filter.borrow().clone();
-    s.tables = ref_tables(app);
-    let all = read_all(ex, app, cfg, &s, &t, &l.open_filter)?;
-    let clsid = match s
-        .fields
-        .iter()
-        .find(|f| f.column.as_deref() == Some(group) && !f.service)
-        .map(|f| &f.cell)
-    {
-        Some(Cell::Ref { clsid }) => clsid.clone(),
-        _ => {
-            return Err(unobserved(format!(
-                "the rows of a group by {group} not a reference column"
-            )));
-        }
-    };
-    let mut rows: Vec<&Row> = Vec::new();
-    for r in &all {
-        let v = col(&r.cells, group).cloned().unwrap_or(Value::Undefined);
-        if group_id(ex, cfg, &clsid, &v)? == *value {
-            rows.push(r);
-        }
-    }
-    let size = ask
-        .page
-        .checked_add(3)
-        .ok_or_else(|| QueryError::Request(format!("dlist: page {}", ask.page)))?;
-    if rows.len() > size {
-        return Err(unobserved("the rows of a group longer than a portion"));
-    }
-    with_group_key(&mut s, group, clsid);
-    s.group_parent = Some(group_parent_xml(vty, value, name));
-    let p = Portion {
-        forward: rows,
-        backward: Vec::new(),
-        backward_asked: false,
-        fif: true,
-        lil: true,
-        backward_fif: false,
-        level: "0",
-        parent: None,
-        chain: Vec::new(),
-        opened: Vec::new(),
-    };
-    let mut out = String::from(super::xml::PROLOG);
-    open_response(&mut out, &s, p.level, true);
-    write_portion(
-        &mut out,
-        ex,
-        cfg,
-        &s,
-        &t,
-        &p,
-        ask.need_descr || !ask.has_digest,
-    )?;
-    leaf(&mut out, "normalizeKeys", &[], "false");
-    out.push_str("</response>");
-    Ok(out)
 }
 
 fn from_end_ask(ask: &ListAsk) -> bool {
@@ -8451,6 +10101,9 @@ pub(crate) fn standard_settings_dsfd(
         ));
     }
     if current.is_none() {
+        let cfg: &Configuration = &app.model().config;
+        clear_user_data_params(fid, l.table);
+        stash_form_own_params(cfg, ex, l, form)?;
         let mut part = String::new();
         write_dsfd(&mut part, app, ex, l, None, false)?;
         let dl = "xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\"";
@@ -8709,7 +10362,7 @@ fn compare_bookmarks_ask(ask: &ListAsk) -> bool {
         && ask.after.is_none()
         && ask.search.is_none()
         && ask.ftext.is_none()
-        && ask.group_sl.is_none()
+        && ask.group_sl_xml.is_empty()
         && !ask.checks.is_empty()
         && ask.checks.iter().all(|(tag, _, _)| tag == "checkSL")
 }
@@ -8842,20 +10495,19 @@ fn dlist_answer_of(
         return dlist_manual(app, ex, m, ask, form, items);
     }
     if let Some(g) = &l.group_field
-        && !(ask.source == Some(0) && !ask.show_tree && ask.group_parent.is_none())
+        && ask.search.is_none()
+        && ask.ftext.is_none()
     {
-        return dlist_group_rows(app, ex, l, ask, g);
+        return dlist_group_rows(app, ex, l, ask, form, g);
     }
     let cfg: &Configuration = &app.model().config;
     let t = list_table(ex, cfg, l)?;
-    if ask.settings_changed {
-        apply_user_settings(
-            l,
-            &t,
-            &ask.user_settings,
-            ask.user_settings_xml.as_deref(),
-            l.appearance.len(),
-        )?;
+    if ask.settings_changed
+        || ask.has_user_settings
+        || ask.empty_user_settings
+        || ask.fixed_filter.is_some()
+    {
+        apply_composer_changes(l, &t, ask)?;
     }
     let flat =
         t.hierarchical && (ask.source == Some(0) || ask.search.is_some() || ask.ftext.is_some());
@@ -8870,6 +10522,7 @@ fn dlist_answer_of(
         flat,
     )?;
     s.user_filter = l.user_filter.borrow().clone();
+    apply_own_query_params_from_form(cfg, ex, l, form, Some(ask), &t, &mut s)?;
     with_user_order(cfg, &t, l, &mut s);
     let type_search = match &ask.search {
         Some(search) if search.ty.as_deref() == Some("v8:Type") => {
@@ -9990,6 +11643,9 @@ fn open_response(out: &mut String, s: &Shape, level: &str, not_found: bool) {
     }
     a.sort_by(|x, y| x.0.cmp(y.0));
     a.push(("level", level));
+    if s.source.starts_with("ПланСчетов.") {
+        a.push(("hierarhy", "true"));
+    }
     if s.catalog || not_found {
         a.push(("notFound", "true"));
     }
@@ -10284,10 +11940,12 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         part_attrs.push(("marked", "ПометкаУдаления".to_string()));
         return Ok(Shape {
             user_filter: Vec::new(),
+            data_params: Vec::new(),
             tables: Vec::new(),
             fields,
             part_attrs,
             period: None,
+            period_col: None,
             request_namespaces: Vec::new(),
             key_column: Some("Ссылка".to_string()),
             hierarchical: false,
@@ -10317,6 +11975,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             accum_balance: false,
             info_subordinate: false,
             info_pictures: Default::default(),
+            coa_pictures: Default::default(),
             journal_doc_clsids: Vec::new(),
             journal_unpostable_clsids: Vec::new(),
             posted_col: "Проведен".to_string(),
@@ -10467,10 +12126,12 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         part_attrs.push(("marked", "ПометкаУдаления".to_string()));
         return Ok(Shape {
             user_filter: Vec::new(),
+            data_params: Vec::new(),
             tables: Vec::new(),
             fields,
             part_attrs,
             period: None,
+            period_col: None,
             request_namespaces: Vec::new(),
             key_column: Some("Ссылка".to_string()),
             hierarchical: false,
@@ -10500,6 +12161,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             accum_balance: false,
             info_subordinate: false,
             info_pictures: Default::default(),
+            coa_pictures: Default::default(),
             journal_doc_clsids: Vec::new(),
             journal_unpostable_clsids: Vec::new(),
             posted_col: "Проведен".to_string(),
@@ -10683,10 +12345,12 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
     part_attrs.push(("marked", "ПометкаУдаления".to_string()));
     Ok(Shape {
         user_filter: Vec::new(),
+        data_params: Vec::new(),
         tables: Vec::new(),
         fields,
         part_attrs,
         period: None,
+        period_col: None,
         request_namespaces: Vec::new(),
         key_column: Some("Ссылка".to_string()),
         hierarchical: true,
@@ -10716,6 +12380,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         accum_balance: false,
         info_subordinate: false,
         info_pictures: Default::default(),
+        coa_pictures: Default::default(),
         journal_doc_clsids: Vec::new(),
         journal_unpostable_clsids: Vec::new(),
         posted_col: "Проведен".to_string(),
@@ -10890,10 +12555,12 @@ fn write_dsfd_manual_grouped(
         .collect();
     let shape = Shape {
         user_filter: Vec::new(),
+        data_params: Vec::new(),
         tables: Vec::new(),
         fields,
         part_attrs: Vec::new(),
         period: None,
+        period_col: None,
         request_namespaces: Vec::new(),
         key_column: None,
         hierarchical: false,
@@ -10919,6 +12586,7 @@ fn write_dsfd_manual_grouped(
         accum_balance: false,
         info_subordinate: false,
         info_pictures: Default::default(),
+        coa_pictures: Default::default(),
         journal_doc_clsids: Vec::new(),
         journal_unpostable_clsids: Vec::new(),
         posted_col: "Проведен".to_string(),

@@ -4,6 +4,7 @@ use std::rc::Rc;
 use bsl_vm::{Arg, CallResult, Execution, HostObject, MemberId, TypeId, Value as VmValue};
 
 const FORM: &str = "sysForm:SpreadsheetDocumentForm";
+const FORM_85: &str = "sysForm:SpreadsheetDocumentForm85";
 
 const TITLE: &str = "Таблица";
 
@@ -68,6 +69,9 @@ impl ShownDoc {
         };
         let mut b = d.bridge.borrow_mut();
         let bb = &mut *b;
+        if bb.session.is_interface_85() {
+            return;
+        }
         let run = match k {
             0 => &mut bb.run,
             _ => match bb.ui.forms.get_mut(k - 1) {
@@ -118,7 +122,13 @@ impl HostObject for ShownDoc {
         if given {
             return Err(super::refused(ex, "ТабличныйДокумент", "Показать (параметры)").into());
         }
-        let form = super::windows::open_form_named(ex, FORM)?;
+        let form_key =
+            if super::host_data(ex).is_some_and(|d| d.bridge.borrow().session.is_interface_85()) {
+                FORM_85
+            } else {
+                FORM
+            };
+        let form = super::windows::open_form_named(ex, form_key)?;
         if !matches!(form, VmValue::Undefined) {
             ex.set_member(&form, "Заголовок", VmValue::from(TITLE))?;
             self.check_buttons(ex, &form);

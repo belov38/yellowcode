@@ -818,6 +818,16 @@ impl ServerFormObject {
             .is_some_and(|i| i.reordered())
     }
 
+    pub(crate) fn clear_items_reordered(&self) {
+        if let Some(i) = self
+            .items
+            .as_object()
+            .and_then(|o| o.as_any().downcast_ref::<crate::items::ItemsObject>())
+        {
+            i.clear_reordered();
+        }
+    }
+
     pub(crate) fn last_added_command(&self) -> Option<String> {
         self.prop("Команды")
             .as_ref()

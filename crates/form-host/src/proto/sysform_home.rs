@@ -167,7 +167,7 @@ pub(crate) fn check(
 ) -> Result<String, QueryError> {
     if super::session::window_interface(cfg) != "Версия8_5" {
         return Err(QueryError::Unobserved(format!(
-            "{HOME_KEY} in an interface other than Version8_5EnableTaxi"
+            "{HOME_KEY} in an interface other than Version8_5 / Version8_5EnableTaxi"
         )));
     }
     if enable_choice != Some(false) {

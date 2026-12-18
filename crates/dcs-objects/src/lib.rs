@@ -17,6 +17,7 @@ mod detail;
 mod details;
 mod field;
 mod grid;
+mod group;
 mod hier;
 mod id;
 mod node;

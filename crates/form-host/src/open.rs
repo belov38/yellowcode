@@ -50,12 +50,156 @@ pub struct FormSpec {
     additional_columns: Vec<(String, String, Vec<String>)>,
     planner_settings: Vec<(String, String)>,
     module: Option<Arc<CompiledModule>>,
+    ext_modules: Vec<Arc<CompiledModule>>,
+    ext_events: Vec<Vec<(String, String, u8)>>,
     object_options: Vec<String>,
     constants: Vec<(String, Vec<String>)>,
     record_checks: Vec<(String, String)>,
     record_fills: Vec<(String, String)>,
     data_settings: Option<Vec<String>>,
     report_props: Vec<(&'static str, String)>,
+    ext_object_module: Option<Arc<CompiledModule>>,
+}
+
+struct ExtAppNames<'a> {
+    base: &'a dyn bsl_compiler::AppNames,
+    is_form: bool,
+    props: std::collections::HashSet<String>,
+    methods: std::collections::HashSet<String>,
+}
+
+impl bsl_compiler::AppNames for ExtAppNames<'_> {
+    fn global_value(
+        &self,
+        name: &str,
+        ctx: bsl_compiler::ExecContext,
+    ) -> Option<bsl_compiler::AppGlobal> {
+        self.base.global_value(name, ctx)
+    }
+
+    fn application_variable(
+        &self,
+        name: &str,
+        ctx: bsl_compiler::ExecContext,
+    ) -> Option<bsl_compiler::ApplicationVariable> {
+        self.base.application_variable(name, ctx)
+    }
+
+    fn global_method(
+        &self,
+        name: &str,
+        ctx: bsl_compiler::ExecContext,
+    ) -> Option<bsl_compiler::AppMethodSig> {
+        self.base.global_method(name, ctx)
+    }
+
+    fn context_value(&self, _module: &str, name: &str) -> Option<bsl_compiler::ContextValue> {
+        let n = fold_name(name);
+        if matches!(n.as_str(), "этотобъект" | "thisobject")
+            || (self.is_form && matches!(n.as_str(), "этаформа" | "thisform"))
+        {
+            return Some(bsl_compiler::ContextValue::ThisObject);
+        }
+        self.props
+            .contains(&n)
+            .then_some(bsl_compiler::ContextValue::Member)
+    }
+
+    fn context_method(&self, _module: &str, name: &str) -> bool {
+        self.methods.contains(&fold_name(name))
+    }
+}
+
+fn collect_catalog_members(
+    type_names: &[&str],
+    props: &mut std::collections::HashSet<String>,
+    methods: &mut std::collections::HashSet<String>,
+) {
+    let cat = platform_catalog::catalog();
+    for tn in type_names {
+        let Some(idx) = cat.find_type(tn) else {
+            continue;
+        };
+        let t = &cat.types()[idx.0 as usize];
+        for p in &t.properties {
+            props.insert(fold_name(&p.name_ru));
+            props.insert(fold_name(&p.name_en));
+        }
+        for m in &t.methods {
+            methods.insert(fold_name(&m.name_ru));
+            methods.insert(fold_name(&m.name_en));
+        }
+    }
+}
+
+fn ext_form_app_names<'a>(
+    base: &'a dyn bsl_compiler::AppNames,
+    desc: &FormDesc,
+) -> ExtAppNames<'a> {
+    let mut props = std::collections::HashSet::new();
+    let mut methods = std::collections::HashSet::new();
+    collect_catalog_members(
+        &[
+            "ФормаКлиентскогоПриложения",
+            "РасширениеФормыКлиентскогоПриложенияДляОтчета",
+        ],
+        &mut props,
+        &mut methods,
+    );
+    for a in &desc.attributes {
+        props.insert(fold_name(&a.name));
+    }
+    ExtAppNames {
+        base,
+        is_form: true,
+        props,
+        methods,
+    }
+}
+
+fn ext_object_app_names<'a>(
+    base: &'a dyn bsl_compiler::AppNames,
+    ext: &crate::proto::extmd::LoadedExtMd,
+) -> ExtAppNames<'a> {
+    let mut props = std::collections::HashSet::new();
+    let mut methods = std::collections::HashSet::new();
+    collect_catalog_members(
+        &[
+            "ВнешнийОтчетОбъект",
+            "ОтчетОбъект",
+            "ВнешняяОбработкаОбъект",
+            "ОбработкаОбъект",
+        ],
+        &mut props,
+        &mut methods,
+    );
+    for p in [
+        "КомпоновщикНастроек",
+        "SettingsComposer",
+        "СхемаКомпоновкиДанных",
+        "DataCompositionSchema",
+        "ИспользуемоеИмяФайла",
+        "UsedFileName",
+    ] {
+        props.insert(fold_name(p));
+    }
+    for m in ["Метаданные", "Metadata", "ПолучитьМакет", "GetTemplate"] {
+        methods.insert(fold_name(m));
+    }
+    for ch in &ext.object.children {
+        if matches!(
+            ch.tag,
+            md_model::ChildTag::Attribute | md_model::ChildTag::TabularSection
+        ) {
+            props.insert(fold_name(&ch.name));
+        }
+    }
+    ExtAppNames {
+        base,
+        is_form: false,
+        props,
+        methods,
+    }
 }
 
 fn additional_columns(text: &str) -> Vec<(String, String, Vec<String>)> {
@@ -226,6 +370,7 @@ pub enum OpenOutcome {
 pub struct ServerForm {
     pub form: Rc<ServerFormObject>,
     instance: Option<ModuleInstanceRef>,
+    ext_instances: Vec<ModuleInstanceRef>,
 }
 
 pub fn form_names(app: &Application) -> Vec<String> {
@@ -278,7 +423,11 @@ impl FormSpec {
     }
 
     pub fn of(app: &Application, name: &str) -> Result<FormSpec, OpenError> {
-        let cfg = &app.model().config;
+        let ext_active = crate::proto::extmd::active_ext();
+        let cfg = ext_active
+            .as_deref()
+            .map(|e| e.overlay_cfg.as_ref())
+            .unwrap_or(&app.model().config);
         let parts: Vec<&str> = name.split('.').collect();
         let no = || OpenError::NoForm(name.to_string());
         let (id, summary, module_name, xml_path) = match parts.as_slice() {
@@ -329,12 +478,14 @@ impl FormSpec {
             }
             _ => return Err(no()),
         };
-        let text: Arc<str> = crate::proto::descr::mdconf_form_xml_cached(cfg, id)
+        let text: Arc<str> = crate::proto::extmd::form_xml(id)
+            .or_else(|| crate::proto::descr::mdconf_form_xml_cached(cfg, id))
             .or_else(|| {
                 let file = cfg.xml_origin.as_ref()?.get(xml_path.as_deref()?)?;
                 let text = std::str::from_utf8(file.bytes()).ok()?;
                 Some(Arc::from(text.trim_start_matches('\u{feff}')))
             })
+            .map(|t| crate::proto::adopted::merge_xml(cfg, id, t))
             .ok_or_else(|| OpenError::NoDescription(name.to_string()))?;
         let cached_desc = crate::proto::descr::form_desc(cfg, id);
         Self::build(
@@ -345,6 +496,7 @@ impl FormSpec {
             cached_desc.as_deref(),
             summary,
             true,
+            Some(id),
         )
     }
 
@@ -353,7 +505,16 @@ impl FormSpec {
         name: &str,
         text: &str,
     ) -> Result<FormSpec, OpenError> {
-        Self::build(app, name, format!("{name}.Форма"), text, None, None, false)
+        Self::build(
+            app,
+            name,
+            format!("{name}.Форма"),
+            text,
+            None,
+            None,
+            false,
+            None,
+        )
     }
 
     pub(crate) fn for_owner(
@@ -370,9 +531,11 @@ impl FormSpec {
             None,
             common.form.as_ref(),
             true,
+            Some(common.id),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         app: &Application,
         name: &str,
@@ -381,6 +544,7 @@ impl FormSpec {
         cached_desc: Option<&FormDesc>,
         summary: Option<&md_model::forms::Form>,
         config_form: bool,
+        form_id: Option<brace::Guid>,
     ) -> Result<FormSpec, OpenError> {
         let mut desc = match cached_desc {
             Some(d) => d.clone(),
@@ -415,15 +579,93 @@ impl FormSpec {
                     .collect()
             })
             .unwrap_or_default();
+        let ext_active = crate::proto::extmd::active_ext();
         let module = match app.modules().module_ref(&module_name) {
             Some(r) => Some(
                 app.modules()
                     .compiled(r)
                     .map_err(|e| OpenError::Compile(format!("{e:?}")))?,
             ),
-            None => None,
+            None => {
+                if let Some(ext) = ext_active.as_deref()
+                    && let Some(form) = ext.forms.iter().find(|f| {
+                        let expected_ru = format!(
+                            "{}.{}.Форма.{}.Форма",
+                            ext.kind.overlay_prefix_ru(),
+                            ext.name,
+                            f.name
+                        );
+                        fold_name(&expected_ru) == fold_name(&module_name)
+                    })
+                    && !form.source.is_empty()
+                {
+                    let raw = String::from_utf8_lossy(&form.source);
+                    let src_text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                    let names = ext_form_app_names(app.names().as_ref(), &desc);
+                    let mut opts =
+                        app.compile_options(&module_name, bsl_compiler::ModuleKind::Form);
+                    opts.app = &names;
+                    let src = bsl_syntax::source::SourceText::from_module_utf8(
+                        &module_name,
+                        src_text.as_bytes(),
+                    );
+                    let compiled = bsl_compiler::compile(&src, &opts)
+                        .map_err(|e| OpenError::Compile(format!("{e:?}")))?;
+                    Some(compiled)
+                } else {
+                    None
+                }
+            }
         };
-        let cfg = &app.model().config;
+        let ext_object_module = if let Some(ext) = ext_active.as_deref()
+            && !ext.object_module.is_empty()
+        {
+            let raw = String::from_utf8_lossy(&ext.object_module);
+            let src_text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            let mod_name = format!("{}.МодульОбъекта", ext.full_name_ru());
+            let names = ext_object_app_names(app.names().as_ref(), ext);
+            let mut opts = app.compile_options(&mod_name, bsl_compiler::ModuleKind::Object);
+            opts.app = &names;
+            let src =
+                bsl_syntax::source::SourceText::from_module_utf8(&mod_name, src_text.as_bytes());
+            let compiled = bsl_compiler::compile(&src, &opts)
+                .map_err(|e| OpenError::Compile(format!("{e:?}")))?;
+            Some(compiled)
+        } else {
+            None
+        };
+        let cfg = ext_active
+            .as_deref()
+            .map(|e| e.overlay_cfg.as_ref())
+            .unwrap_or(&app.model().config);
+        let mut ext_modules = Vec::new();
+        let mut ext_events = Vec::new();
+        if let Some(fid) = form_id
+            && let Some(layers) = crate::proto::adopted::layers(cfg, fid)
+        {
+            let attr_names: Vec<String> = desc.attributes.iter().map(|a| a.name.clone()).collect();
+            for layer in layers.iter() {
+                let compiled = app
+                    .modules()
+                    .compile_extension_form(
+                        &layer.ext_name,
+                        &module_name,
+                        &layer.source,
+                        &attr_names,
+                    )
+                    .map_err(|e| OpenError::Compile(format!("{e:?}")))?;
+                ext_modules.push(compiled);
+                let evs = layer
+                    .events
+                    .iter()
+                    .filter_map(|ev| {
+                        crate::proto::elements::event_name_by_guid(&ev.event_guid.to_string())
+                            .map(|ev_name| (ev_name.to_string(), ev.handler.clone(), ev.call_type))
+                    })
+                    .collect();
+                ext_events.push(evs);
+            }
+        }
         let object_options = match desc.attributes.iter().find(|a| a.main).map(|a| a.ty.kind()) {
             Some(form_model::TypeKind::Other(t)) => match applied(&t) {
                 Some((kind, "Object", object)) => {
@@ -451,6 +693,8 @@ impl FormSpec {
             additional_columns,
             planner_settings,
             module,
+            ext_modules,
+            ext_events,
             object_options,
             constants,
             record_checks,
@@ -462,6 +706,7 @@ impl FormSpec {
                     crate::proto::elements::form_prop(text, tag).map(|v| (*tag, v))
                 })
                 .collect(),
+            ext_object_module,
         })
     }
 
@@ -471,6 +716,10 @@ impl FormSpec {
 
     pub fn module(&self) -> Option<&Arc<CompiledModule>> {
         self.module.as_ref()
+    }
+
+    pub(crate) fn ext_modules(&self) -> &[Arc<CompiledModule>] {
+        &self.ext_modules
     }
 
     pub fn handler(&self, event: &str) -> Option<&str> {
@@ -497,16 +746,23 @@ fn report_parameters(
     ex: &mut Execution,
     name: &str,
 ) -> Result<Vec<(&'static str, Value)>, Exception> {
-    let md = ex.global_property("Метаданные")?;
-    let reports = ex.get_member(&md, "Отчеты")?;
-    let meta = ex.get_member(&reports, name)?;
-    let main_schema = ex.get_member(&meta, "ОсновнаяСхемаКомпоновкиДанных")?;
-    let schema = if matches!(main_schema, Value::Undefined) {
-        ex.construct_by_name("СхемаКомпоновкиДанных", &mut [])?
+    let schema = if let Some(ext) = crate::proto::extmd::active_ext().filter(|e| e.name == name) {
+        match &ext.main_dcs_xml {
+            Some(xml) => dcs_objects::schema_from_xml(ex, xml).map_err(|e| ex.call_error(e))?,
+            None => ex.construct_by_name("СхемаКомпоновкиДанных", &mut [])?,
+        }
     } else {
-        let m = manager(ex, ObjKind::Report, name)?;
-        let object = ex.call_method(&m, "Создать", &mut [], true)?;
-        ex.get_member(&object, "СхемаКомпоновкиДанных")?
+        let md = ex.global_property("Метаданные")?;
+        let reports = ex.get_member(&md, "Отчеты")?;
+        let meta = ex.get_member(&reports, name)?;
+        let main_schema = ex.get_member(&meta, "ОсновнаяСхемаКомпоновкиДанных")?;
+        if matches!(main_schema, Value::Undefined) {
+            ex.construct_by_name("СхемаКомпоновкиДанных", &mut [])?
+        } else {
+            let m = manager(ex, ObjKind::Report, name)?;
+            let object = ex.call_method(&m, "Создать", &mut [], true)?;
+            ex.get_member(&object, "СхемаКомпоновкиДанных")?
+        }
     };
     let source = ex.construct_by_name(
         "ИсточникДоступныхНастроекКомпоновкиДанных",
@@ -568,7 +824,11 @@ fn report_extension(
     report: &str,
     purpose: &str,
 ) -> Result<crate::form::ReportExtension, Exception> {
-    let object = format!("Отчет.{report}");
+    let ext_active = crate::proto::extmd::active_ext().filter(|e| e.name == report);
+    let object = match &ext_active {
+        Some(ext) => ext.full_name_ru(),
+        None => format!("Отчет.{report}"),
+    };
     let suffix = if purpose.is_empty() {
         String::new()
     } else {
@@ -603,28 +863,51 @@ fn report_extension(
             )));
         }
     };
-    let md = ex.global_property("Метаданные")?;
-    let reports = ex.get_member(&md, "Отчеты")?;
-    let meta = ex.get_member(&reports, report)?;
-    let main_schema = ex.get_member(&meta, "ОсновнаяСхемаКомпоновкиДанных")?;
-    let first = if matches!(main_schema, Value::Undefined) {
-        None
+    let first = if let Some(ext) = &ext_active {
+        match &ext.main_dcs_xml {
+            Some(xml) => {
+                let schema = dcs_objects::schema_from_xml(ex, xml).map_err(|e| ex.call_error(e))?;
+                let list = ex.get_member(&schema, "ВариантыНастроек")?;
+                let count = ex.call_method(&list, "Количество", &mut [], true)?;
+                if bsl_vm::ops::equal(&count, &Value::from(0)) {
+                    None
+                } else {
+                    let v =
+                        ex.call_method(&list, "Получить", &mut [Arg::Val(Value::from(0))], true)?;
+                    let name = ex.get_member(&v, "Имя")?;
+                    let presentation = match ex.get_member(&v, "Представление")? {
+                        Value::String(s) => s.to_string_lossy(),
+                        _ => String::new(),
+                    };
+                    Some((name, presentation))
+                }
+            }
+            None => None,
+        }
     } else {
-        let m = manager(ex, ObjKind::Report, report)?;
-        let o = ex.call_method(&m, "Создать", &mut [], true)?;
-        let schema = ex.get_member(&o, "СхемаКомпоновкиДанных")?;
-        let list = ex.get_member(&schema, "ВариантыНастроек")?;
-        let count = ex.call_method(&list, "Количество", &mut [], true)?;
-        if bsl_vm::ops::equal(&count, &Value::from(0)) {
+        let md = ex.global_property("Метаданные")?;
+        let reports = ex.get_member(&md, "Отчеты")?;
+        let meta = ex.get_member(&reports, report)?;
+        let main_schema = ex.get_member(&meta, "ОсновнаяСхемаКомпоновкиДанных")?;
+        if matches!(main_schema, Value::Undefined) {
             None
         } else {
-            let v = ex.call_method(&list, "Получить", &mut [Arg::Val(Value::from(0))], true)?;
-            let name = ex.get_member(&v, "Имя")?;
-            let presentation = match ex.get_member(&v, "Представление")? {
-                Value::String(s) => s.to_string_lossy(),
-                _ => String::new(),
-            };
-            Some((name, presentation))
+            let m = manager(ex, ObjKind::Report, report)?;
+            let o = ex.call_method(&m, "Создать", &mut [], true)?;
+            let schema = ex.get_member(&o, "СхемаКомпоновкиДанных")?;
+            let list = ex.get_member(&schema, "ВариантыНастроек")?;
+            let count = ex.call_method(&list, "Количество", &mut [], true)?;
+            if bsl_vm::ops::equal(&count, &Value::from(0)) {
+                None
+            } else {
+                let v = ex.call_method(&list, "Получить", &mut [Arg::Val(Value::from(0))], true)?;
+                let name = ex.get_member(&v, "Имя")?;
+                let presentation = match ex.get_member(&v, "Представление")? {
+                    Value::String(s) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                Some((name, presentation))
+            }
         }
     };
     let (variant_key, variant_presentation) = match (&saved, first) {
@@ -660,18 +943,25 @@ fn report_extension(
 }
 
 fn report_variants(ex: &mut Execution, report: &str) -> Result<Vec<(String, String)>, Exception> {
-    let md = ex.global_property("Метаданные")?;
-    let reports = ex.get_member(&md, "Отчеты")?;
-    let meta = ex.get_member(&reports, report)?;
-    if matches!(
-        ex.get_member(&meta, "ОсновнаяСхемаКомпоновкиДанных")?,
-        Value::Undefined
-    ) {
-        return Ok(Vec::new());
-    }
-    let m = manager(ex, ObjKind::Report, report)?;
-    let o = ex.call_method(&m, "Создать", &mut [], true)?;
-    let schema = ex.get_member(&o, "СхемаКомпоновкиДанных")?;
+    let schema = if let Some(ext) = crate::proto::extmd::active_ext().filter(|e| e.name == report) {
+        let Some(xml) = &ext.main_dcs_xml else {
+            return Ok(Vec::new());
+        };
+        dcs_objects::schema_from_xml(ex, xml).map_err(|e| ex.call_error(e))?
+    } else {
+        let md = ex.global_property("Метаданные")?;
+        let reports = ex.get_member(&md, "Отчеты")?;
+        let meta = ex.get_member(&reports, report)?;
+        if matches!(
+            ex.get_member(&meta, "ОсновнаяСхемаКомпоновкиДанных")?,
+            Value::Undefined
+        ) {
+            return Ok(Vec::new());
+        }
+        let m = manager(ex, ObjKind::Report, report)?;
+        let o = ex.call_method(&m, "Создать", &mut [], true)?;
+        ex.get_member(&o, "СхемаКомпоновкиДанных")?
+    };
     let list = ex.get_member(&schema, "ВариантыНастроек")?;
     let count = match ex.call_method(&list, "Количество", &mut [], true)? {
         Value::Number(n) => n.to_i64().unwrap_or(0),
@@ -776,7 +1066,10 @@ fn report_after_create(
         (r.variant_key.clone(), r.user_settings_key.clone())
     };
     let attr = form.attribute(main).unwrap_or(Value::Undefined);
-    let full = format!("Отчет.{report}");
+    let full = match crate::proto::extmd::active_ext().filter(|e| e.name == report) {
+        Some(ext) => ext.full_name_ru(),
+        None => format!("Отчет.{report}"),
+    };
     let composer = ex.get_member(&attr, "КомпоновщикНастроек").ok();
 
     let mut loaded = false;
@@ -1238,6 +1531,7 @@ fn initial(
     query: Option<&ListSpec>,
     fill: Option<&Seed>,
     record_fills: &[(String, String)],
+    ext_obj_mod: Option<&Arc<CompiledModule>>,
 ) -> Result<Value, Exception> {
     use form_model::TypeKind as K;
     Ok(match ty.kind() {
@@ -1261,6 +1555,16 @@ fn initial(
         }
         K::Other(t) => match applied(&t) {
             Some((kind, "Object", name)) => {
+                if matches!(kind, ObjKind::Report | ObjKind::DataProcessor)
+                    && let Some(ext) = crate::proto::extmd::active_ext().filter(|e| e.name == name)
+                {
+                    let object = crate::extmd_obj::ExternalReportObject::create(
+                        ex,
+                        ext,
+                        ext_obj_mod.cloned(),
+                    )?;
+                    return data::to_form(ex, &object);
+                }
                 let object = match key {
                     Some(k) if !matches!(k, Value::Undefined) => {
                         ex.call_method(k, "ПолучитьОбъект", &mut [], true)?
@@ -1608,7 +1912,7 @@ pub fn open_on_server(
     for a in &spec.desc.attributes {
         let mut columns: Vec<(String, Value)> = Vec::with_capacity(a.columns.len());
         for c in &a.columns {
-            let d = initial(ex, &c.ty, &[], None, None, None, None, &[]).unwrap_or_default();
+            let d = initial(ex, &c.ty, &[], None, None, None, None, &[], None).unwrap_or_default();
             columns.push((c.name.clone(), d));
         }
         let key = if a.main { params.key.as_ref() } else { None };
@@ -1634,6 +1938,11 @@ pub fn open_on_server(
                 q,
                 fill.as_ref(),
                 if a.main { &spec.record_fills } else { &[] },
+                if a.main {
+                    spec.ext_object_module.as_ref()
+                } else {
+                    None
+                },
             )?
         };
         if !a.columns.is_empty()
@@ -1675,7 +1984,8 @@ pub fn open_on_server(
                     types: types.clone(),
                     ..Default::default()
                 };
-                let d = initial(ex, &ty, &[], None, None, None, None, &[]).unwrap_or_default();
+                let d =
+                    initial(ex, &ty, &[], None, None, None, None, &[], None).unwrap_or_default();
                 c.add_column(col, d);
             }
         }
@@ -1684,7 +1994,9 @@ pub fn open_on_server(
     let mut pfields: Vec<(String, Value)> = Vec::with_capacity(spec.parameters.len());
     for p in &spec.parameters {
         let v = match spec.parameter_types.iter().find(|(n, _)| n == p) {
-            Some((_, ty)) => initial(ex, ty, &[], None, None, None, None, &[]).unwrap_or_default(),
+            Some((_, ty)) => {
+                initial(ex, ty, &[], None, None, None, None, &[], None).unwrap_or_default()
+            }
             None => Value::Undefined,
         };
         pfields.push((p.clone(), v));
@@ -1929,7 +2241,7 @@ pub fn open_on_server(
             })
             .collect(),
     );
-    let Some(module) = &spec.module else {
+    if spec.module.is_none() && spec.ext_modules.is_empty() {
         if let Some(m) = main
             && let Some(report) =
                 m.ty.types
@@ -1947,17 +2259,31 @@ pub fn open_on_server(
         return Ok(OpenOutcome::Opened(ServerForm {
             form,
             instance: None,
+            ext_instances: Vec::new(),
         }));
-    };
-    let inst = ex.instantiate(module, ModuleContext::Form(form.clone()))?;
-    let mut standard = true;
-    if let Some(h) = spec.handler("OnCreateAtServer") {
-        let out = call_handler(ex, &inst, h, vec![Value::Bool(false), Value::Bool(true)])?;
-        if matches!(out.first(), Some(Value::Bool(true))) {
-            return Ok(OpenOutcome::Cancelled);
-        }
-        standard = !matches!(out.get(1), Some(Value::Bool(false)));
     }
+    let inst = match &spec.module {
+        Some(module) => Some(ex.instantiate(module, ModuleContext::Form(form.clone()))?),
+        None => None,
+    };
+    let mut ext_instances = Vec::with_capacity(spec.ext_modules.len());
+    for em in &spec.ext_modules {
+        ext_instances.push(ex.instantiate(em, ModuleContext::Form(form.clone()))?);
+    }
+    let create_out = run_event_onion(
+        ex,
+        inst.as_ref(),
+        &ext_instances,
+        spec.handler("OnCreateAtServer"),
+        &spec.ext_events,
+        "OnCreateAtServer",
+        vec![Value::Bool(false), Value::Bool(true)],
+        true,
+    )?;
+    if matches!(create_out.first(), Some(Value::Bool(true))) {
+        return Ok(OpenOutcome::Cancelled);
+    }
+    let standard = !matches!(create_out.get(1), Some(Value::Bool(false)));
     if standard
         && let Some(m) = main
         && let Some(report) =
@@ -1965,25 +2291,122 @@ pub fn open_on_server(
                 .iter()
                 .find_map(|t| t.strip_prefix("cfg:ReportObject."))
     {
-        report_after_create(ex, spec, &form, Some(&inst), params, &m.name, report)?;
+        report_after_create(ex, spec, &form, inst.as_ref(), params, &m.name, report)?;
     }
     let existing = params
         .key
         .as_ref()
         .is_some_and(|k| !matches!(k, Value::Undefined));
-    load_data_settings(ex, spec, &form, Some(&inst), existing)?;
-    if existing && let Some(h) = spec.handler("OnReadAtServer") {
+    load_data_settings(ex, spec, &form, inst.as_ref(), existing)?;
+    if existing
+        && (spec.handler("OnReadAtServer").is_some()
+            || spec
+                .ext_events
+                .iter()
+                .any(|evs| evs.iter().any(|(e, _, _)| e == "OnReadAtServer")))
+    {
         let current = match &main_object {
             Some(v) => data::from_form(ex, v)?.unwrap_or_default(),
             None => Value::Undefined,
         };
-        call_handler(ex, &inst, h, vec![current])?;
+        let _ = run_event_onion(
+            ex,
+            inst.as_ref(),
+            &ext_instances,
+            spec.handler("OnReadAtServer"),
+            &spec.ext_events,
+            "OnReadAtServer",
+            vec![current],
+            false,
+        )?;
     }
     form.set_created();
     Ok(OpenOutcome::Opened(ServerForm {
         form,
-        instance: Some(inst),
+        instance: inst,
+        ext_instances,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_event_onion(
+    ex: &mut Execution,
+    base_inst: Option<&ModuleInstanceRef>,
+    ext_instances: &[ModuleInstanceRef],
+    base_handler: Option<&str>,
+    ext_events: &[Vec<(String, String, u8)>],
+    event: &str,
+    mut args: Vec<Value>,
+    stop_on_cancel: bool,
+) -> Result<Vec<Value>, Exception> {
+    let apply = |ex: &mut Execution,
+                 inst: &ModuleInstanceRef,
+                 handler: &str,
+                 args: &mut Vec<Value>|
+     -> Result<(), Exception> {
+        let out = call_handler(ex, inst, handler, args.clone())?;
+        for (dst, src) in args.iter_mut().zip(out) {
+            *dst = src;
+        }
+        Ok(())
+    };
+    let cancelled =
+        |args: &[Value]| stop_on_cancel && matches!(args.first(), Some(Value::Bool(true)));
+
+    let override_idx = ext_events.iter().enumerate().rev().find_map(|(i, evs)| {
+        evs.iter()
+            .any(|(e, _, ct)| e == event && *ct == 2)
+            .then_some(i)
+    });
+    let floor = override_idx.map(|i| i + 1).unwrap_or(0);
+
+    for i in (floor..ext_events.len()).rev() {
+        let Some(inst) = ext_instances.get(i) else {
+            continue;
+        };
+        for (_, h, _) in ext_events[i]
+            .iter()
+            .filter(|(e, _, ct)| e == event && *ct == 0)
+        {
+            apply(ex, inst, h, &mut args)?;
+            if cancelled(&args) {
+                return Ok(args);
+            }
+        }
+    }
+
+    if let Some(oi) = override_idx {
+        if let Some(inst) = ext_instances.get(oi)
+            && let Some((_, h, _)) = ext_events[oi]
+                .iter()
+                .rev()
+                .find(|(e, _, ct)| e == event && *ct == 2)
+        {
+            apply(ex, inst, h, &mut args)?;
+            if cancelled(&args) {
+                return Ok(args);
+            }
+        }
+    } else if let (Some(inst), Some(h)) = (base_inst, base_handler) {
+        apply(ex, inst, h, &mut args)?;
+        if cancelled(&args) {
+            return Ok(args);
+        }
+    }
+
+    for (i, evs) in ext_events.iter().enumerate().skip(floor) {
+        let Some(inst) = ext_instances.get(i) else {
+            continue;
+        };
+        for (_, h, _) in evs.iter().filter(|(e, _, ct)| e == event && *ct == 1) {
+            apply(ex, inst, h, &mut args)?;
+            if cancelled(&args) {
+                return Ok(args);
+            }
+        }
+    }
+
+    Ok(args)
 }
 
 fn load_data_settings(
@@ -2073,6 +2496,14 @@ impl ServerForm {
         method: &str,
         args: &mut [Arg],
     ) -> Result<Value, Exception> {
+        for ext_inst in self.ext_instances.iter().rev() {
+            if ext_inst.module().method(method).is_some() {
+                let before = self.form.set_running(Some(ext_inst.clone()));
+                let r = ex.call(ext_inst, method, args);
+                self.form.set_running(before);
+                return r;
+            }
+        }
         match &self.instance {
             Some(inst) => {
                 let before = self.form.set_running(Some(inst.clone()));

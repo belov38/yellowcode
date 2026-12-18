@@ -16,6 +16,7 @@ pub(crate) fn clone_register_step_without_chart(step: &RegisterRowsL) -> Registe
                 resources: a.resources.clone(),
                 date: a.date,
                 period: a.period,
+                account_cond_kind: a.account_cond_kind,
                 chart_layout: a.chart_layout,
                 chart_input: None,
                 ext1: a.ext1.clone(),
