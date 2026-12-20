@@ -12,6 +12,7 @@ use bsl_vm::{
 use super::values::arg_value;
 
 const FILTER: MemberId = MemberId(0);
+const PARAMS: MemberId = MemberId(1);
 
 pub(super) fn register(reg: &mut Registry) {
     if let Some(t) = platform_catalog::catalog().find_type("ПолеКомпоновкиДанных")
@@ -50,6 +51,8 @@ pub(super) fn register(reg: &mut Registry) {
 
 pub(super) fn is_dynamic_list(raw: &str) -> bool {
     raw.contains("<dl:SettingsComposer")
+        || raw
+            .contains("<DynamicList xmlns=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\"")
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +94,8 @@ struct FilterState {
     next_iid: u32,
     changed: bool,
     changes_version: u32,
+    params: Vec<(String, VmValue)>,
+    server_params: bool,
 }
 
 impl FilterState {
@@ -104,6 +109,8 @@ impl FilterState {
             next_iid,
             changed: false,
             changes_version,
+            params: Vec::new(),
+            server_params: false,
         }
     }
     fn bump(&mut self) {
@@ -113,7 +120,11 @@ impl FilterState {
 
     fn to_settings_xml(&self, ref_types: &[(String, TypeId)]) -> Result<String, String> {
         let mut out = String::new();
-        out.push_str("<dcsset:fixedSettings><dcsset:filter>");
+        let filter = !(self.items.is_empty() && !self.params.is_empty());
+        out.push_str("<dcsset:fixedSettings>");
+        if filter {
+            out.push_str("<dcsset:filter>");
+        }
         for item_rc in &self.items {
             let d = item_rc.borrow();
             out.push_str(&format!(
@@ -210,7 +221,51 @@ impl FilterState {
             }
             out.push_str("</dcsset:item>");
         }
-        out.push_str("</dcsset:filter></dcsset:fixedSettings>");
+        if filter {
+            out.push_str("</dcsset:filter>");
+        }
+        if !self.params.is_empty() {
+            out.push_str("<dcsset:dataParameters>");
+            for (name, v) in &self.params {
+                out.push_str(
+                    "<dcscor:item xsi:type=\"dcsset:SettingsParameterValue\"><dcscor:parameter>",
+                );
+                xml_escape(name, &mut out);
+                out.push_str("</dcscor:parameter>");
+                param_value_xml(v, "dcscor:value", &mut out)?;
+                out.push_str("</dcscor:item>");
+            }
+            out.push_str("</dcsset:dataParameters>");
+        }
+        out.push_str("</dcsset:fixedSettings>");
+        Ok(out)
+    }
+
+    fn to_pchs_xml(&self) -> Result<String, String> {
+        if !self.items.is_empty() || self.server_params {
+            return Err(
+                "the data parameters of a dynamic list with a fixed filter or fixed parameters of the server, sent with a call (not observed)"
+                    .to_string(),
+            );
+        }
+        let mut out = String::from(
+            "<DynamicList xmlns=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\" ChangeState=\"1\"><SettingsComposer>\
+<fixedSettings xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\"><dataParameters>",
+        );
+        for (name, v) in &self.params {
+            out.push_str(
+                "<item xmlns=\"http://v8.1c.ru/8.1/data-composition-system/core\" \
+xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:SettingsParameterValue\"><parameter>",
+            );
+            xml_escape(name, &mut out);
+            out.push_str("</parameter>");
+            param_value_xml(v, "value", &mut out)?;
+            out.push_str("</item>");
+        }
+        out.push_str(&format!(
+            "</dataParameters></fixedSettings></SettingsComposer><ChangesVersion>{}</ChangesVersion></DynamicList>",
+            self.changes_version
+        ));
         Ok(out)
     }
 }
@@ -253,6 +308,114 @@ pub(super) fn sync_list_filters(ex: &mut Execution, bridge: &super::Shared) {
             }
         }
     }
+}
+
+fn param_value_xml(v: &VmValue, tag: &str, out: &mut String) -> Result<(), String> {
+    let typed = |out: &mut String, ty: &str, text: &str| {
+        out.push_str(&format!("<{tag} xsi:type=\"{ty}\">"));
+        xml_escape(text, out);
+        out.push_str(&format!("</{tag}>"));
+    };
+    match v {
+        VmValue::Undefined => out.push_str(&format!("<{tag} xsi:nil=\"true\"/>")),
+        VmValue::Bool(b) => typed(out, "xs:boolean", if *b { "true" } else { "false" }),
+        VmValue::String(t) => typed(out, "xs:string", &t.to_string_lossy()),
+        VmValue::Number(n) => typed(out, "xs:decimal", &n.to_string()),
+        VmValue::Date(dt) => {
+            let p = dt.parts();
+            let t = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                p.year, p.month, p.day, p.hour, p.minute, p.second
+            );
+            typed(out, "xs:dateTime", &t);
+        }
+        VmValue::Object(o) => match o
+            .as_any()
+            .downcast_ref::<super::values::ServerValue>()
+            .and_then(|sv| sv.value.as_ref())
+        {
+            Some(onec_client::Value::Ref(r)) => {
+                typed(
+                    out,
+                    &format!("cfg:{}", r.type_name().local()),
+                    &r.uuid().to_string(),
+                );
+            }
+            _ => {
+                return Err(format!(
+                    "a value of a data parameter of a dynamic list: {v:?} is not sent by this client (not implemented)"
+                ));
+            }
+        },
+        other => {
+            return Err(format!(
+                "a value of a data parameter of a dynamic list: {other:?} is not sent by this client (not implemented)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn param_changes(
+    ex: &mut Execution,
+    bridge: &super::Shared,
+    k: usize,
+) -> Result<Vec<onec_client::Assign>, Exception> {
+    let Some(d) = super::host_data(ex) else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<(usize, VmValue)> = d
+        .attr_values
+        .iter()
+        .filter(|((f, _), _, _)| *f == k)
+        .map(|((_, a), _, v)| (*a, v.clone()))
+        .collect();
+    let mut out = Vec::new();
+    for (attr_idx, v) in entries {
+        let VmValue::Object(o) = v else {
+            continue;
+        };
+        let Some(dl) = o.as_any().downcast_ref::<DynamicList>() else {
+            continue;
+        };
+        let Ok(state_rc) = &dl.filter else {
+            continue;
+        };
+        let sent = {
+            let st = state_rc.borrow();
+            if !st.changed || st.params.is_empty() {
+                continue;
+            }
+            match st.to_pchs_xml() {
+                Ok(x) => (x, u64::from(st.changes_version)),
+                Err(t) => {
+                    let what = format!("{}.Параметры: {t}", dl.name);
+                    return Err(super::stop(ex, &what, false));
+                }
+            }
+        };
+        let name = {
+            let mut bb = bridge.borrow_mut();
+            let Some(run) = bb.run_at(k) else {
+                continue;
+            };
+            let Some(name) = run
+                .attributes()
+                .get(attr_idx)
+                .map(|a| a.attribute.field.display_name().to_string())
+            else {
+                continue;
+            };
+            bb.frm_mut(k).set_list_attr_version(attr_idx, sent.1);
+            name
+        };
+        state_rc.borrow_mut().changed = false;
+        out.push(onec_client::Assign {
+            name,
+            input: onec_client::Input::Xml(sent.0),
+        });
+    }
+    Ok(out)
 }
 
 fn xml_escape(s: &str, out: &mut String) {
@@ -379,8 +542,16 @@ fn comparison(attrs: &str, body: &str, fallback_iid: u32) -> Option<FilterItemDa
 
 pub(super) fn list_value(ty: TypeId, name: &str, raw: &str) -> VmValue {
     let ver = initial_changes_version(raw);
-    let filter =
-        fixed_filter(raw).map(|items| Rc::new(RefCell::new(FilterState::from_items(items, ver))));
+    let server_params = raw.find("<dcsset:fixedSettings").is_some_and(|at| {
+        let rest = &raw[at..];
+        let end = rest.find("</dcsset:fixedSettings>").unwrap_or(rest.len());
+        rest[..end].contains("dataParameters")
+    });
+    let filter = fixed_filter(raw).map(|items| {
+        let mut st = FilterState::from_items(items, ver);
+        st.server_params = server_params;
+        Rc::new(RefCell::new(st))
+    });
     VmValue::Object(Rc::new(DynamicList {
         ty,
         name: name.to_string(),
@@ -412,6 +583,7 @@ impl HostObject for DynamicList {
     ) -> Result<Option<MemberId>, Exception> {
         match &*fold_name(name) {
             "отбор" | "filter" => Ok(Some(FILTER)),
+            "параметры" | "parameters" => Ok(Some(PARAMS)),
             _ => Err(super::stop(
                 ex,
                 &format!(
@@ -428,7 +600,23 @@ impl HostObject for DynamicList {
             writable: false,
         })
     }
-    fn get(&self, ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        if m == PARAMS {
+            return match &self.filter {
+                Err(n) => Err(refused(
+                    ex,
+                    &format!(
+                        "{}.Параметры of a list with {n} items of the fixed filter other than a supported comparison: not looked into on this client (not observed)",
+                        self.name
+                    ),
+                )),
+                Ok(state) => Ok(VmValue::Object(Rc::new(Params {
+                    ty: self.ty,
+                    path: format!("{}.Параметры", self.name),
+                    state: state.clone(),
+                }))),
+            };
+        }
         match &self.filter {
             Err(n) => Err(refused(
                 ex,
@@ -459,6 +647,85 @@ impl HostObject for DynamicList {
                 self.name
             ),
         ))
+    }
+}
+
+struct Params {
+    ty: TypeId,
+    path: String,
+    state: Rc<RefCell<FilterState>>,
+}
+
+const SET_PARAM: MemberId = MemberId(0);
+
+impl HostObject for Params {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        match &*fold_name(name) {
+            "установитьзначениепараметра" | "setparametervalue" => {
+                Ok(Some(SET_PARAM))
+            }
+            _ => Err(super::stop(
+                ex,
+                &format!(
+                    "{}.{name}: not looked into on this client (not implemented)",
+                    self.path
+                ),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, _m: MemberId) -> Option<MemberKind> {
+        Some(MemberKind::Method {
+            is_function: false,
+            min_args: 2,
+            max_args: Some(2),
+        })
+    }
+    fn get(&self, ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
+        Err(refused(ex, &format!("{}: not a property", self.path)))
+    }
+    fn set(&self, ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(refused(ex, &format!("{}: not a property", self.path)))
+    }
+    fn call(&self, ex: &mut Execution, _m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        let [name, value] = args else {
+            return Err(refused(
+                ex,
+                &format!("{}.УстановитьЗначениеПараметра: two parameters", self.path),
+            ));
+        };
+        let name = match arg_value(ex, name)? {
+            VmValue::String(s) => s.to_string_lossy(),
+            other => {
+                return Err(refused(
+                    ex,
+                    &format!(
+                        "{}.УстановитьЗначениеПараметра: the name of the parameter {other:?} is not a string",
+                        self.path
+                    ),
+                ));
+            }
+        };
+        let value = arg_value(ex, value)?;
+        let mut st = self.state.borrow_mut();
+        let folded = fold_name(&name);
+        match st.params.iter_mut().find(|(n, _)| fold_name(n) == folded) {
+            Some((_, v)) => *v = value,
+            None => st.params.push((name, value)),
+        }
+        st.bump();
+        st.changes_version = st.changes_version.saturating_add(2);
+        Ok(VmValue::Undefined)
     }
 }
 

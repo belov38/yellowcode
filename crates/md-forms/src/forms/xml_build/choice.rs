@@ -251,9 +251,21 @@ impl Builder<'_> {
             "UserSettingsGroup" => {
                 let id = el
                     .map(|e| {
-                        self.item_ids
-                            .get(xml::text(e))
-                            .ok_or_else(|| invalid(prop, "unknown group item"))
+                        let t = xml::text(e);
+                        match t.split_once(':') {
+                            Some((k, g))
+                                if g == crate::forms::decode::FORMID
+                                    && !k.is_empty()
+                                    && k.bytes().all(|b| b.is_ascii_digit()) =>
+                            {
+                                Ok(k)
+                            }
+                            _ => self
+                                .item_ids
+                                .get(t)
+                                .map(String::as_str)
+                                .ok_or_else(|| invalid(prop, "unknown group item")),
+                        }
                     })
                     .transpose()?;
                 if el.is_some() || item.bag.iter().any(|(k, _)| k == "16") {

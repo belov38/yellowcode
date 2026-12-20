@@ -100,6 +100,14 @@ pub(crate) fn fold(s: &str) -> String {
 pub(crate) struct Resource {
     pub path: String,
     pub title: String,
+    pub agg: crate::aggregate::Agg,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Total {
+    pub path: String,
+    pub arg: String,
+    pub agg: crate::aggregate::Agg,
 }
 
 #[derive(Clone, Debug)]
@@ -145,8 +153,61 @@ pub(crate) struct Plan {
 pub(crate) struct FilterPlan {
     pub path: String,
     pub title: String,
+    pub kind: Value,
     pub param: String,
     pub value: Value,
+}
+
+fn condition_of(kind: &str, src: &str, param: &str) -> CallResult<(String, Option<Escape>)> {
+    let like = |not: bool| {
+        let n = if not { "НЕ " } else { "" };
+        format!("{n}{src} ПОДОБНО &{param} СПЕЦСИМВОЛ \"/\"")
+    };
+    Ok(match kind {
+        "Equal" => (format!("{src} = &{param}"), None),
+        "NotEqual" => (format!("{src} <> &{param}"), None),
+        "Less" => (format!("{src} < &{param}"), None),
+        "LessOrEqual" => (format!("{src} <= &{param}"), None),
+        "Greater" => (format!("{src} > &{param}"), None),
+        "GreaterOrEqual" => (format!("{src} >= &{param}"), None),
+        "InList" => (format!("{src} В (&{param})"), None),
+        "NotInList" => (format!("НЕ {src} В (&{param})"), None),
+        "InHierarchy" | "InListByHierarchy" => (format!("{src} В ИЕРАРХИИ (&{param})"), None),
+        "NotInHierarchy" | "NotInListByHierarchy" => {
+            (format!("НЕ {src} В ИЕРАРХИИ (&{param})"), None)
+        }
+        "Contains" => (like(false), Some(Escape::Contains)),
+        "NotContains" => (like(true), Some(Escape::Contains)),
+        "BeginsWith" => (like(false), Some(Escape::BeginsWith)),
+        "NotBeginsWith" => (like(true), Some(Escape::BeginsWith)),
+        "Like" => (like(false), None),
+        "NotLike" => (like(true), None),
+        other => return Err(no(&format!("вид сравнения отбора настроек {other}"))),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Escape {
+    Contains,
+    BeginsWith,
+}
+
+fn escaped(kind: Escape, v: &Value) -> CallResult<Value> {
+    let Value::String(s) = v else {
+        return Err(no("отбор Содержит или НачинаетсяС не по строке"));
+    };
+    let mut out = String::new();
+    if matches!(kind, Escape::Contains) {
+        out.push('%');
+    }
+    for c in s.to_string_lossy().chars() {
+        if matches!(c, '%' | '_' | '[') {
+            out.push('/');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    Ok(Value::from(out.as_str()))
 }
 
 pub(crate) fn construct_composer(_: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
@@ -318,10 +379,15 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     let query = drop_optional_conditions(ex, schema, settings, &query)?;
     let mut fields = Vec::new();
     for f in items_of(ex, set, "Поля")? {
+        let column = text(ex, &f, "Поле")?;
+        let title = match text(ex, &f, "Заголовок")? {
+            t if t.is_empty() => crate::detail::synonym(ex, &query, &column)?.unwrap_or_default(),
+            t => t,
+        };
         fields.push(SetField {
             path: text(ex, &f, "ПутьКДанным")?,
-            column: text(ex, &f, "Поле")?,
-            title: text(ex, &f, "Заголовок")?,
+            column,
+            title,
             role: match f
                 .as_object()
                 .and_then(crate::node::rc_of_obj)
@@ -332,24 +398,38 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             },
         });
     }
-    if !items_of(ex, schema, "ВычисляемыеПоля")?.is_empty() {
-        return Err(no("вычисляемые поля"));
+    let mut refs = SettingsRefs::default();
+    for c in items_of(ex, schema, "ВычисляемыеПоля")? {
+        let path = text(ex, &c, "ПутьКДанным")?;
+        if refs.mention(ex, settings, &path)? {
+            return Err(no("вычисляемые поля"));
+        }
     }
-    let mut totals: Vec<(String, String)> = Vec::new();
+    let mut totals: Vec<Total> = Vec::new();
     for t in items_of(ex, schema, "ПоляИтога")? {
         let path = text(ex, &t, "ПутьКДанным")?;
         let expr = text(ex, &t, "Выражение")?;
-        let inner = expr
-            .trim()
-            .split_once('(')
-            .filter(|(f, _)| fold(f.trim()) == fold("Сумма"))
-            .and_then(|(_, r)| r.trim().strip_suffix(')'))
-            .map(|s| s.trim().to_string())
-            .ok_or_else(|| no(&format!("ресурс {expr}")))?;
-        totals.push((path, inner));
+        let own_groups = t
+            .as_object()
+            .and_then(crate::node::rc_of_obj)
+            .is_some_and(|n| n.prop_value(crate::xml::TOTAL_GROUPS).is_some());
+        match crate::aggregate::parse(&expr) {
+            Some((agg, _))
+                if agg != crate::aggregate::Agg::Sum
+                    && own_groups
+                    && refs.mention(ex, settings, &path)? =>
+            {
+                return Err(no(&format!("ресурс {expr} для группировок")));
+            }
+            Some((agg, arg)) => totals.push(Total { path, arg, agg }),
+            None if refs.mention(ex, settings, &path)? => {
+                return Err(no(&format!("ресурс {expr}")));
+            }
+            None => {}
+        }
     }
     skipped(settings)?;
-    let mut filter_items: Vec<(String, Value)> = Vec::new();
+    let mut filter_items: Vec<(String, Value, Value)> = Vec::new();
     let mut or_filter: Vec<(String, String)> = Vec::new();
     for f in elements(ex, settings, "Отбор")? {
         if !used(ex, &f)? {
@@ -392,14 +472,13 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         }
         let left = path_of(&get(ex, &f, "ЛевоеЗначение")?, Kind::Field)
             .ok_or_else(|| no("отбор настроек не по полю"))?;
-        if enum_name(&get(ex, &f, "ВидСравнения")?) != Some("Equal") {
-            return Err(no("вид сравнения отбора настроек"));
-        }
+        let kind = get(ex, &f, "ВидСравнения")?;
+        condition_of(enum_name(&kind).unwrap_or_default(), "Т.Поле", "П")?;
         let right = get(ex, &f, "ПравоеЗначение")?;
         if path_of(&right, Kind::Field).is_some() {
             return Err(no("отбор настроек с полем справа"));
         }
-        filter_items.push((left, right));
+        filter_items.push((left, kind, right));
     }
     let top_selection = selected(ex, settings)?;
     let mut resources: Vec<Resource> = Vec::new();
@@ -469,18 +548,32 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             )?);
             continue;
         }
-        if crate::group::is_grouped_detail(ex, &item)? {
-            if group.is_some()
-                || detail.is_some()
-                || table.is_some()
-                || pivot.is_some()
-                || !charts.is_empty()
-            {
-                return Err(no(
-                    "группировка над детальными записями с другими элементами структуры",
-                ));
-            }
+        if group.is_none()
+            && detail.is_none()
+            && table.is_none()
+            && pivot.is_none()
+            && charts.is_empty()
+            && crate::group::is_group_tree(ex, &item)?
+        {
             group = Some(crate::group::plan(
+                ex,
+                &item,
+                &fields,
+                &totals,
+                &mut resources,
+                &top_selection,
+                &top_order,
+            )?);
+            continue;
+        }
+        if group.is_none()
+            && detail.is_none()
+            && table.is_none()
+            && pivot.is_none()
+            && charts.is_empty()
+            && crate::group::is_rows_table(ex, &item)?
+        {
+            group = Some(crate::group::plan_table(
                 ex,
                 &item,
                 &fields,
@@ -501,28 +594,6 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
                 ex,
                 &item,
                 settings,
-                &fields,
-                &totals,
-                &mut resources,
-                &top_selection,
-                &top_order,
-            )?);
-            continue;
-        }
-        if crate::group::is_grouped_detail(ex, &item)? {
-            if group.is_some()
-                || detail.is_some()
-                || table.is_some()
-                || pivot.is_some()
-                || !charts.is_empty()
-            {
-                return Err(no(
-                    "группировка над детальными записями с другими элементами структуры",
-                ));
-            }
-            group = Some(crate::group::plan(
-                ex,
-                &item,
                 &fields,
                 &totals,
                 &mut resources,
@@ -737,6 +808,11 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             palette,
         });
     }
+    if group.is_some()
+        && (detail.is_some() || table.is_some() || pivot.is_some() || !charts.is_empty())
+    {
+        return Err(no("группировка с другими элементами структуры"));
+    }
     if !or_filter.is_empty() && (charts.is_empty() || table.is_some() || detail.is_some()) {
         return Err(no("группа отбора настроек не над диаграммой"));
     }
@@ -784,26 +860,74 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     {
         return Err(no("отбор настроек"));
     }
-    let (args, mut params, data_params) = parameters(ex, schema, settings)?;
+    let (args, mut params, mut data_params) = parameters(ex, schema, settings)?;
+    match data_params_output(ex, settings)? {
+        Some("DontOutput") => data_params.clear(),
+        Some("Output") if data_params.is_empty() => {
+            return Err(no(
+                "параметр вывода ВыводитьПараметрыДанных Выводить без параметров",
+            ));
+        }
+        _ => {}
+    }
     let mut filters = Vec::new();
-    for (k, (path, value)) in filter_items.into_iter().enumerate() {
+    for (k, (path, kind, value)) in filter_items.into_iter().enumerate() {
+        let (head, rest) = match fields.iter().find(|f| fold(&f.path) == fold(&path)) {
+            Some(_) => (path.as_str(), None),
+            None => match path.split_once('.') {
+                Some((h, r)) => (h, Some(r)),
+                None => (path.as_str(), None),
+            },
+        };
         let field = fields
             .iter()
-            .find(|f| fold(&f.path) == fold(&path))
+            .find(|f| fold(&f.path) == fold(head))
             .ok_or_else(|| no(&format!("поле отбора {path} вне набора")))?;
         if fold(&field.column) != fold(&field.path) {
             return Err(no(&format!("поле отбора {path} не колонка запроса")));
         }
+        let title = match rest {
+            None => crate::table::title_of(field),
+            Some(_) => {
+                let schema_node = crate::node::rc_of(schema)
+                    .ok_or_else(|| no("поле отбора через точку: схема не узел"))?;
+                let parts: Vec<&str> = path.split('.').collect();
+                for n in 2..=parts.len() {
+                    let prefix = parts.get(..n).unwrap_or_default().join(".");
+                    let f = crate::avail::find_field(
+                        ex,
+                        &schema_node,
+                        crate::avail::Use::Filter,
+                        &prefix,
+                    )?;
+                    if matches!(f, Value::Undefined)
+                        || matches!(get(ex, &f, "Папка")?, Value::Bool(true))
+                    {
+                        return Err(no(&format!("поле отбора {path} через {prefix}")));
+                    }
+                }
+                path.clone()
+            }
+        };
         let n = args.len() + k + 1;
         let param = if n == 1 {
             "П".to_string()
         } else {
             format!("П{n}")
         };
-        params.push((param.clone(), value.clone()));
+        let (_, escape) = condition_of(enum_name(&kind).unwrap_or_default(), "Т.Поле", &param)?;
+        let arg = match escape {
+            Some(e) => escaped(e, &value)?,
+            None => value.clone(),
+        };
+        params.push((param.clone(), arg));
         filters.push(FilterPlan {
-            path: field.path.clone(),
-            title: crate::table::title_of(field),
+            path: match rest {
+                None => field.path.clone(),
+                Some(r) => format!("{}.{r}", field.path),
+            },
+            title,
+            kind,
             param,
             value,
         });
@@ -869,8 +993,11 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         groups.push(p.col.path.clone());
     }
     if let Some(gp) = &group {
-        groups.push(gp.group.path.clone());
-        groups.extend(gp.details.iter().map(|c| c.path.clone()));
+        for p in gp.paths() {
+            if !groups.iter().any(|x| fold(x) == fold(&p)) {
+                groups.push(p);
+            }
+        }
     }
     let mut used_columns: Vec<String> = groups
         .iter()
@@ -885,6 +1012,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         }
     }
     let refs = reference_columns(ex, &query, &used_columns, &groups, &args, &params)?;
+    let names = column_names(ex, &query);
     let presentation = |g: &str| {
         refs.iter()
             .any(|r| fold(r) == fold(g))
@@ -922,23 +1050,46 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         p.col.presentation = presentation(&p.col.path);
     }
     if let Some(gp) = &mut group {
-        gp.group.presentation = presentation(&gp.group.path);
-        for c in &mut gp.details {
+        for c in gp.columns_mut() {
             c.presentation = presentation(&c.path);
         }
     }
-    let conditions: Vec<(String, String)> = filters
+    let conditions: Vec<(String, &'static str, String)> = filters
         .iter()
-        .map(|f| (f.path.clone(), f.param.clone()))
+        .map(|f| {
+            (
+                f.path.clone(),
+                enum_name(&f.kind).unwrap_or_default(),
+                f.param.clone(),
+            )
+        })
         .collect();
+    let detail_only = detail.is_some()
+        && charts.is_empty()
+        && table.is_none()
+        && pivot.is_none()
+        && grid.is_none()
+        && hier.is_none()
+        && group.is_none();
+    if !detail_only && set_ordered(&query)? && before_8_3_16(ex.env().compat()) {
+        return Err(no(
+            "порядок запроса набора при режиме совместимости до 8.3.16",
+        ));
+    }
+    let shape = SetShape {
+        top: detail_only,
+        grouped: !resources.is_empty(),
+    };
     let query = generate_with(
         &query,
+        names.as_deref(),
         &used_columns,
         &refs,
         &args,
         &conditions,
         &or_filter,
         false,
+        shape,
     )?;
     params.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(Plan {
@@ -956,6 +1107,55 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         hier,
         group,
         filters,
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct SettingsRefs {
+    xml: Option<String>,
+}
+
+impl SettingsRefs {
+    pub(crate) fn mention(
+        &mut self,
+        ex: &mut Execution,
+        settings: &Value,
+        path: &str,
+    ) -> CallResult<bool> {
+        if self.xml.is_none() {
+            self.xml = Some(fold(&settings_xml(ex, settings)?));
+        }
+        let xml = self.xml.as_deref().unwrap_or_default();
+        let p = fold(path.trim());
+        if p.is_empty() {
+            return Ok(false);
+        }
+        Ok([
+            format!(">{p}<"),
+            format!(">{p}."),
+            format!("[{p}]"),
+            format!("[{p}."),
+        ]
+        .iter()
+        .any(|n| xml.contains(n.as_str())))
+    }
+}
+
+fn settings_xml(ex: &mut Execution, settings: &Value) -> CallResult<String> {
+    let writer_ty = catalog_type("XMLWriter").ok_or_else(|| no("запись XML настроек"))?;
+    let writer = ex.construct(writer_ty, &mut [])?;
+    ex.call_method(&writer, "УстановитьСтроку", &mut [], false)?;
+    let xdto = ex.global_property("СериализаторXDTO")?;
+    ex.call_method(
+        &xdto,
+        "ЗаписатьXML",
+        &mut [Arg::Val(writer.clone()), Arg::Val(settings.clone())],
+        false,
+    )?;
+    let v = ex.call_method(&writer, "Закрыть", &mut [], true)?;
+    Ok(match v {
+        Value::String(s) => s.to_string_lossy(),
+        _ => String::new(),
     })
 }
 
@@ -1039,17 +1239,18 @@ fn vc_plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<P
 
 pub(crate) fn resource_of(
     resources: &mut Vec<Resource>,
-    totals: &[(String, String)],
+    totals: &[crate::compose::Total],
     fields: &[SetField],
     path: &str,
 ) -> CallResult<usize> {
     if let Some(i) = resources.iter().position(|r| fold(&r.path) == fold(path)) {
         return Ok(i);
     }
-    let (_, col) = totals
+    let t = totals
         .iter()
-        .find(|(p, _)| fold(p) == fold(path))
+        .find(|t| fold(&t.path) == fold(path))
         .ok_or_else(|| no(&format!("выбрано поле {path}, не ресурс")))?;
+    let col = &t.arg;
     let f = fields
         .iter()
         .find(|f| fold(&f.path) == fold(col))
@@ -1058,6 +1259,7 @@ pub(crate) fn resource_of(
         return Err(no(&format!("ресурс {path} по другому полю")));
     }
     resources.push(Resource {
+        agg: t.agg,
         path: f.path.clone(),
         title: if f.title.is_empty() {
             crate::quick::title_of_name(&f.path)
@@ -1179,12 +1381,16 @@ fn attributes_separately(ex: &mut Execution, settings: &Value) -> CallResult<boo
 
 fn output_type(ex: &mut Execution, owner: &Value, template: bool) -> CallResult<Option<Value>> {
     let mut found = None;
+    no_title(ex, owner, template)?;
     for p in elements(ex, owner, "ПараметрыВывода")? {
         if !used(ex, &p)? {
             continue;
         }
         let name = path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).unwrap_or_default();
         if template && name == "МакетОформления" {
+            continue;
+        }
+        if no_op_output(ex, &p, &name)? {
             continue;
         }
         if template
@@ -1203,6 +1409,61 @@ fn output_type(ex: &mut Execution, owner: &Value, template: bool) -> CallResult<
         found = Some(get(ex, &p, "Значение")?);
     }
     Ok(found)
+}
+
+pub(crate) fn no_op_output(ex: &mut Execution, p: &Value, name: &str) -> CallResult<bool> {
+    Ok(match name {
+        "Заголовок" | "ВыводитьЗаголовок" | "ВыводитьПараметрыДанных" => {
+            true
+        }
+        "РасположениеПолейГруппировки" => {
+            enum_name(&get(ex, p, "Значение")?) == Some("Together")
+        }
+        _ => false,
+    })
+}
+
+fn data_params_output(ex: &mut Execution, settings: &Value) -> CallResult<Option<&'static str>> {
+    for p in elements(ex, settings, "ПараметрыВывода")? {
+        if used(ex, &p)?
+            && path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).as_deref()
+                == Some("ВыводитьПараметрыДанных")
+        {
+            return Ok(enum_name(&get(ex, &p, "Значение")?));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn no_title(ex: &mut Execution, owner: &Value, settings: bool) -> CallResult<()> {
+    let mut mode: Option<&'static str> = None;
+    let mut title = String::new();
+    for p in elements(ex, owner, "ПараметрыВывода")? {
+        if !used(ex, &p)? {
+            continue;
+        }
+        match path_of(&get(ex, &p, "Параметр")?, Kind::Parameter)
+            .unwrap_or_default()
+            .as_str()
+        {
+            "ВыводитьЗаголовок" => mode = enum_name(&get(ex, &p, "Значение")?),
+            "Заголовок" => {
+                let v = get(ex, &p, "Значение")?;
+                title = ex.present(&v)?.to_string_lossy();
+            }
+            _ => {}
+        }
+    }
+    let output = match mode {
+        Some("DontOutput") => false,
+        Some("Output") => true,
+        Some("OutputFilled") if !settings => false,
+        _ => !title.trim().is_empty(),
+    };
+    if output {
+        return Err(no("параметр вывода Заголовок"));
+    }
+    Ok(())
 }
 
 fn nested_enum(ex: &mut Execution, owner: &Value, name: &str) -> CallResult<Option<&'static str>> {
@@ -1384,7 +1645,7 @@ fn parameters(
         titles.push((
             name.clone(),
             if title.is_empty() {
-                name.clone()
+                crate::quick::title_of_name(&name)
             } else {
                 title
             },
@@ -1397,6 +1658,8 @@ fn parameters(
                 if filled_period(ex, &v)? {
                     values.push((name.clone(), v.clone()));
                     by_name.push((name, v));
+                } else if matches!(v, Value::Undefined | Value::Null) {
+                    values.push((name, v));
                 }
             }
             continue;
@@ -1466,25 +1729,32 @@ fn drop_optional_conditions(
     query: &str,
 ) -> CallResult<String> {
     let parsed = parse(query)?;
-    let blocks: Vec<ast::DcsBlock> = parsed
+    let operators: Vec<(bool, Vec<ast::DcsBlock>)> = parsed
         .batch
         .iter()
         .filter_map(|st| match st {
             query_builder::Stmt::Select(q) => Some(q),
             _ => None,
         })
-        .flat_map(|q| q.operators.iter().flat_map(|o| o.dcs.iter().cloned()))
+        .flat_map(|q| {
+            q.operators
+                .iter()
+                .map(|o| (!o.filter.is_empty(), o.dcs.clone()))
+        })
         .collect();
-    if blocks.is_empty() {
+    if operators.iter().all(|(_, b)| b.is_empty()) {
         return Ok(query.to_string());
     }
-    let mut in_settings: Vec<(String, bool)> = Vec::new();
+    let mut in_settings: Vec<(String, bool, bool)> = Vec::new();
     for p in elements(ex, settings, "ПараметрыДанных")? {
         let name = path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).unwrap_or_default();
         let u = used(ex, &p)?;
-        in_settings.push((name, u));
+        let v = get(ex, &p, "Значение")?;
+        let f = filled_period(ex, &v)?;
+        in_settings.push((name, u, f));
     }
-    let not_used = |n: &str| in_settings.iter().any(|(s, u)| fold(s) == fold(n) && !u);
+    let setting = |n: &str| in_settings.iter().find(|(s, _, _)| fold(s) == fold(n));
+    let not_used = |n: &str| setting(n).is_some_and(|(_, u, _)| !u);
     let mut expressions: Vec<(String, String)> = Vec::new();
     for p in items_of(ex, schema, "Параметры")? {
         expressions.push((text(ex, &p, "Имя")?, text(ex, &p, "Выражение")?));
@@ -1505,42 +1775,89 @@ fn drop_optional_conditions(
         }
         out
     };
-    let mut out = query.to_string();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for b in &blocks {
-        let refuse = || no("необязательный блок запроса набора");
-        if !matches!(b.kind, ast::DcsKind::Where(_)) {
-            return Err(refuse());
-        }
-        let (start, end) = (b.span.start as usize, b.span.end as usize);
-        let body = query.get(start..end).ok_or_else(refuse)?;
-        let names = params_in(body);
-        if names.is_empty() {
-            return Err(refuse());
-        }
-        for n in &names {
-            let expr = expressions
-                .iter()
-                .find(|(e, _)| fold(e) == fold(n))
-                .map(|(_, x)| x.clone())
-                .ok_or_else(refuse)?;
+    let in_template = |n: &str| -> Option<bool> {
+        let expr = expressions
+            .iter()
+            .find(|(e, _)| fold(e) == fold(n))
+            .map(|(_, x)| x.trim().to_string())
+            .filter(|x| !x.is_empty());
+        if let Some(expr) = expr {
             let inner = params_in(&expr);
-            if inner.is_empty()
-                || !inner
+            if !inner.is_empty()
+                && inner
                     .iter()
                     .all(|x| not_used(x.split('.').next().unwrap_or(x)))
             {
-                return Err(no(
-                    "условие необязательного блока с используемым параметром",
-                ));
+                return Some(false);
             }
+            return None;
         }
-        spans.push((start, end));
+        match setting(n) {
+            Some((_, true, true)) => Some(true),
+            Some((_, false, _)) => Some(false),
+            _ => None,
+        }
+    };
+    let mut out = query.to_string();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (has_where, blocks) in &operators {
+        let mut has_where = *has_where;
+        for b in blocks {
+            let refuse = || no("необязательный блок запроса набора");
+            let ast::DcsKind::Where(list) = &b.kind else {
+                return Err(refuse());
+            };
+            if list.unresolved_tail.is_some() {
+                return Err(refuse());
+            }
+            let (start, end) = (b.span.start as usize, b.span.end as usize);
+            let mut kept: Vec<String> = Vec::new();
+            for item in &list.items {
+                if item.star.is_some() || item.nested.is_some() || !item.dcs.is_empty() {
+                    return Err(refuse());
+                }
+                let sp = item.expr.span;
+                let body = query
+                    .get(sp.start as usize..sp.end as usize)
+                    .ok_or_else(refuse)?;
+                let names = params_in(body);
+                if names.is_empty() {
+                    return Err(refuse());
+                }
+                let fates: Vec<Option<bool>> = names.iter().map(|n| in_template(n)).collect();
+                if fates.contains(&Some(true)) {
+                    kept.push(body.trim().to_string());
+                } else if fates.iter().all(|f| *f == Some(false)) {
+                } else {
+                    return Err(no(
+                        "условие необязательного блока с используемым параметром",
+                    ));
+                }
+            }
+            let text = if kept.is_empty() {
+                String::new()
+            } else {
+                let joined = kept
+                    .iter()
+                    .map(|c| format!("({c})"))
+                    .collect::<Vec<_>>()
+                    .join(" И ");
+                let t = if has_where {
+                    format!(" И {joined} ")
+                } else {
+                    format!(" ГДЕ {joined} ")
+                };
+                has_where = true;
+                t
+            };
+            edits.push((start, end, text));
+        }
     }
-    spans.sort_unstable();
-    for (start, end) in spans.into_iter().rev() {
-        out.replace_range(start..end, "");
+    edits.sort_by_key(|(s, _, _)| *s);
+    for (start, end, text) in edits.into_iter().rev() {
+        out.replace_range(start..end, &text);
     }
+    parse(&out).map_err(|_| no("необязательное условие запроса набора не на месте ГДЕ"))?;
     Ok(out)
 }
 
@@ -1562,17 +1879,128 @@ fn one_select(schema: &mut query_builder::Schema) -> CallResult<&mut query_build
     Ok(op)
 }
 
-fn alias_of(item: &ast::SelectItem) -> Option<String> {
-    if let Some(a) = &item.alias {
-        return Some(a.name.text.to_string());
+fn main_index(schema: &query_builder::Schema) -> CallResult<usize> {
+    let i = schema
+        .batch
+        .iter()
+        .rposition(|s| matches!(s, query_builder::Stmt::Select(_)))
+        .ok_or_else(|| no("пакет запросов без запроса выборки"))?;
+    let Some(query_builder::Stmt::Select(q)) = schema.batch.get(i) else {
+        return Err(no("пакет запросов без запроса выборки"));
+    };
+    if q.into.is_some() {
+        return Err(no("главный запрос пакета с ПОМЕСТИТЬ"));
     }
-    match &item.kind {
-        ast::ItemKind::Expr(e) => match &e.kind {
-            ast::ExprKind::Path(p) => p.parts.last().map(|i| i.text.to_string()),
-            _ => None,
+    if q.totals.is_some() {
+        return Err(no("ИТОГИ в запросе набора"));
+    }
+    if !q.dcs.is_empty() {
+        return Err(no("блок {…} всего запроса набора"));
+    }
+    Ok(i)
+}
+
+fn before_8_3_16(c: bsl_prim::CompatMode) -> bool {
+    match c {
+        bsl_prim::CompatMode::Version(a, b, c) => (a, b, c) < (8, 3, 16),
+        bsl_prim::CompatMode::DontUse => false,
+    }
+}
+
+fn set_ordered(query: &str) -> CallResult<bool> {
+    let schema = parse(query)?;
+    let i = main_index(&schema)?;
+    Ok(matches!(schema.batch.get(i), Some(query_builder::Stmt::Select(q)) if !q.order.is_empty()))
+}
+
+enum SetOrderItem {
+    Column(usize),
+    Expression,
+}
+
+fn set_order_item(item: &ast::OrderItem, columns: &[Option<String>]) -> SetOrderItem {
+    match &item.expr.kind {
+        ast::ExprKind::Path(p) if p.parts.len() == 1 => {
+            let name = p.parts.first().map(|i| fold(&i.text)).unwrap_or_default();
+            match columns
+                .iter()
+                .position(|c| c.as_deref().is_some_and(|c| fold(c) == name))
+            {
+                Some(i) => SetOrderItem::Column(i),
+                None => SetOrderItem::Expression,
+            }
+        }
+        ast::ExprKind::Lit(ast::Lit::Number(n)) => match n.digits.parse::<usize>() {
+            Ok(k) if k >= 1 && k <= columns.len() => SetOrderItem::Column(k - 1),
+            _ => SetOrderItem::Expression,
         },
-        _ => None,
+        _ => SetOrderItem::Expression,
     }
+}
+
+fn set_order(
+    order: &mut Vec<ast::OrderItem>,
+    columns: &[Option<String>],
+    kept: &[String],
+    grouped: bool,
+) -> CallResult<()> {
+    let mut out = Vec::new();
+    for mut item in std::mem::take(order) {
+        match set_order_item(&item, columns) {
+            SetOrderItem::Expression => {
+                if grouped {
+                    return Err(no("выражение порядка набора при ресурсах"));
+                }
+                out.push(item);
+            }
+            SetOrderItem::Column(i) => {
+                let Some(alias) = columns.get(i).cloned().flatten() else {
+                    return Err(no("порядок набора по колонке без имени"));
+                };
+                if !kept.iter().any(|k| fold(k) == fold(&alias)) {
+                    continue;
+                }
+                if !matches!(&item.expr.kind, ast::ExprKind::Path(_)) {
+                    let mut s = parse(&format!("ВЫБРАТЬ 1 КАК {alias} УПОРЯДОЧИТЬ ПО {alias}"))?;
+                    let by = match s.batch.as_mut_slice() {
+                        [query_builder::Stmt::Select(q)] => q.order.pop(),
+                        _ => None,
+                    };
+                    item.expr = by
+                        .ok_or_else(|| no("порядок набора по номеру колонки"))?
+                        .expr;
+                }
+                out.push(item);
+            }
+        }
+    }
+    *order = out;
+    Ok(())
+}
+
+fn over_balances(s: &query_builder::Source) -> bool {
+    let own = match &s.table {
+        query_builder::Table::Named { path, .. } => path.parts.last().is_some_and(|i| {
+            let last = fold(&i.text);
+            last == fold("Остатки") || last == fold("ОстаткиИОбороты")
+        }),
+        _ => false,
+    };
+    own || s.joins.iter().any(|j| over_balances(&j.right))
+}
+
+fn expr_text(query: &str, e: &ast::Expr) -> String {
+    let at = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+    let raw = query
+        .get(at(e.span.start)..at(e.span.end))
+        .unwrap_or_default();
+    fold(&raw.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn alias_named(name: &str) -> CallResult<ast::Alias> {
+    item_of(&format!("1 КАК {name}"))?
+        .alias
+        .ok_or_else(|| no("имя поля"))
 }
 
 fn item_of(text: &str) -> CallResult<ast::SelectItem> {
@@ -1596,31 +2024,78 @@ fn arg_of(name: &str) -> CallResult<ast::VtArg> {
 
 fn generate(
     query: &str,
+    names: Option<&[String]>,
     used: &[String],
     refs: &[String],
     args: &[(String, String)],
     probe: bool,
 ) -> CallResult<String> {
-    generate_with(query, used, refs, args, &[], &[], probe)
+    let shape = SetShape {
+        top: true,
+        grouped: false,
+    };
+    generate_with(query, names, used, refs, args, &[], &[], probe, shape)
 }
 
+fn column_names(ex: &mut Execution, query: &str) -> Option<Vec<String>> {
+    let q = ex.construct_by_name("Запрос", &mut []).ok()?;
+    let shape = query::dcs_query_shape(ex, &q, query)?.ok()?;
+    let names: Vec<String> = shape.columns.into_iter().map(|(n, _)| n).collect();
+    (!names.is_empty()).then_some(names)
+}
+
+#[derive(Clone, Copy)]
+struct SetShape {
+    top: bool,
+    grouped: bool,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parts of the generated text are independent inputs"
+)]
 fn generate_with(
     query: &str,
+    names: Option<&[String]>,
     used: &[String],
     refs: &[String],
     args: &[(String, String)],
-    conditions: &[(String, String)],
+    conditions: &[(String, &'static str, String)],
     or_conditions: &[(String, String)],
     probe: bool,
+    shape: SetShape,
 ) -> CallResult<String> {
     let mut schema = parse(query)?;
     let script = schema.script;
-    let op = one_select(&mut schema)?;
+    let main = main_index(&schema)?;
+    let Some(query_builder::Stmt::Select(q)) = schema.batch.get_mut(main) else {
+        return Err(no("пакет запросов без запроса выборки"));
+    };
+    let count = q.operators.first().map_or(0, |o| o.fields.len());
+    let columns: Vec<Option<String>> = match names {
+        Some(n) if n.len() == count => n.iter().cloned().map(Some).collect(),
+        _ => q.names.clone(),
+    };
+    let [op] = q.operators.as_mut_slice() else {
+        return Err(no("объединение в запросе набора"));
+    };
     let source_path = |op: &query_builder::Operator, field: &str| -> CallResult<String> {
+        let (field, rest) = match columns
+            .iter()
+            .any(|n| n.as_ref().is_some_and(|a| fold(a) == fold(field)))
+        {
+            true => (field, None),
+            false => match field.split_once('.') {
+                Some((h, r)) => (h, Some(r)),
+                None => (field, None),
+            },
+        };
         let item = op
             .fields
             .iter()
-            .find(|i| alias_of(i).is_some_and(|a| fold(&a) == fold(field)))
+            .zip(&columns)
+            .find(|(_, n)| n.as_ref().is_some_and(|a| fold(a) == fold(field)))
+            .map(|(i, _)| i)
             .ok_or_else(|| no(&format!("поле отбора {field} не в запросе набора")))?;
         let ast::ItemKind::Expr(e) = &item.kind else {
             return Err(no("поле отбора не выражение"));
@@ -1628,15 +2103,13 @@ fn generate_with(
         let ast::ExprKind::Path(p) = &e.kind else {
             return Err(no("поле отбора не путь"));
         };
-        Ok(p.parts
-            .iter()
-            .map(|i| i.text.to_string())
-            .collect::<Vec<_>>()
-            .join("."))
+        let mut parts: Vec<String> = p.parts.iter().map(|i| i.text.to_string()).collect();
+        parts.extend(rest.map(str::to_string));
+        Ok(parts.join("."))
     };
     let mut texts: Vec<String> = Vec::new();
-    for (field, param) in conditions {
-        texts.push(format!("{} = &{param}", source_path(op, field)?));
+    for (field, kind, param) in conditions {
+        texts.push(condition_of(kind, &source_path(op, field)?, param)?.0);
     }
     if !or_conditions.is_empty() {
         let mut parts = Vec::new();
@@ -1658,19 +2131,40 @@ fn generate_with(
         op.filter.push(c);
     }
     if op.distinct
-        || op.top.is_some()
-        || op.group.is_some()
+        || (op.top.is_some() && !shape.top)
         || !op.having.is_empty()
         || !op.dcs.is_empty()
     {
-        return Err(no("запрос набора с группировкой, ПЕРВЫЕ или блоками"));
+        return Err(no("запрос набора с ПЕРВЫЕ, РАЗЛИЧНЫЕ, ИМЕЮЩИЕ или блоками"));
     }
+    let grouping: Option<Vec<(String, ast::Expr)>> = match op.group.take() {
+        None => None,
+        Some(ast::GroupKind::Exprs(list)) => Some(
+            list.into_iter()
+                .map(|e| (expr_text(query, &e), e))
+                .collect(),
+        ),
+        Some(ast::GroupKind::Sets(_)) => {
+            return Err(no("запрос набора с ГРУППИРУЮЩИМ НАБОРАМ"));
+        }
+    };
+    let field_texts: Vec<Option<String>> = op
+        .fields
+        .iter()
+        .map(|i| match &i.kind {
+            ast::ItemKind::Expr(e) => Some(expr_text(query, e)),
+            _ => None,
+        })
+        .collect();
     let mut kept = Vec::new();
-    for item in std::mem::take(&mut op.fields) {
-        let Some(alias) = alias_of(&item) else {
+    for (mut item, name) in std::mem::take(&mut op.fields).into_iter().zip(&columns) {
+        let Some(alias) = name.clone() else {
             return Err(no("поле запроса без имени"));
         };
         if used.iter().any(|u| fold(u) == fold(&alias)) {
+            if item.alias.is_none() {
+                item.alias = Some(alias_named(&alias)?);
+            }
             kept.push((alias, item));
         }
     }
@@ -1678,6 +2172,28 @@ fn generate_with(
         if !kept.iter().any(|(a, _)| fold(a) == fold(u)) {
             return Err(no(&format!("поле {u} не в запросе набора")));
         }
+    }
+    if let Some(list) = grouping {
+        let kept_texts: Vec<String> = kept
+            .iter()
+            .filter_map(|(_, i)| match &i.kind {
+                ast::ItemKind::Expr(e) => Some(expr_text(query, e)),
+                _ => None,
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (t, e) in list {
+            if !field_texts.iter().flatten().any(|f| *f == t) {
+                return Err(no("выражение СГРУППИРОВАТЬ ПО запроса набора не поле"));
+            }
+            if kept_texts.contains(&t) {
+                out.push(e);
+            }
+        }
+        if out.is_empty() {
+            return Err(no("СГРУППИРОВАТЬ ПО запроса набора без используемых полей"));
+        }
+        op.group = Some(ast::GroupKind::Exprs(out));
     }
     let mut fields: Vec<ast::SelectItem> = Vec::new();
     let mut presentations = Vec::new();
@@ -1702,17 +2218,18 @@ fn generate_with(
     if args.is_empty() && (op.sources.len() != 1 || op.sources.iter().any(|s| !s.joins.is_empty()))
     {
         if probe {
-            op.top = Some("1".to_string());
+            if op.sources.iter().any(over_balances) {
+                let mut s = parse("ВЫБРАТЬ 1 ГДЕ ЛОЖЬ")?;
+                let none = one_select(&mut s)?
+                    .filter
+                    .pop()
+                    .ok_or_else(|| no("условие"))?;
+                op.filter.push(none);
+            } else {
+                op.top = Some("1".to_string());
+            }
         }
-        if let Some(query_builder::Stmt::Select(q)) = schema.batch.first_mut() {
-            q.names = q
-                .operators
-                .first()
-                .map(|o| o.fields.iter().map(alias_of).collect())
-                .unwrap_or_default();
-        }
-        let batch = query_builder::to_ast(&schema, query_builder::Conventions::OneC);
-        return Ok(query_builder::pretty(&batch, ScriptVariant::Russian));
+        return finish(schema, main, &columns, shape);
     }
     let [source] = op.sources.as_mut_slice() else {
         return Err(no("не один источник в запросе набора"));
@@ -1763,15 +2280,31 @@ fn generate_with(
             op.top = Some("1".to_string());
         }
     }
-    if let Some(query_builder::Stmt::Select(q)) = schema.batch.first_mut() {
+    let _ = script;
+    finish(schema, main, &columns, shape)
+}
+
+fn finish(
+    mut schema: query_builder::Schema,
+    main: usize,
+    columns: &[Option<String>],
+    shape: SetShape,
+) -> CallResult<String> {
+    if let Some(query_builder::Stmt::Select(q)) = schema.batch.get_mut(main) {
         q.names = q
             .operators
             .first()
-            .map(|o| o.fields.iter().map(alias_of).collect())
+            .map(|o| {
+                o.fields
+                    .iter()
+                    .map(|i| i.alias.as_ref().map(|a| a.name.text.to_string()))
+                    .collect()
+            })
             .unwrap_or_default();
+        let kept: Vec<String> = q.names.iter().flatten().cloned().collect();
+        set_order(&mut q.order, columns, &kept, shape.grouped)?;
     }
     let batch = query_builder::to_ast(&schema, query_builder::Conventions::OneC);
-    let _ = script;
     Ok(query_builder::pretty(&batch, ScriptVariant::Russian))
 }
 
@@ -1783,7 +2316,8 @@ fn reference_columns(
     args: &[(String, String)],
     params: &[(String, Value)],
 ) -> CallResult<Vec<String>> {
-    let text = generate(query, used, &[], args, true)?;
+    let names = column_names(ex, query);
+    let text = generate(query, names.as_deref(), used, &[], args, true)?;
     let q = ex.construct_by_name("Запрос", &mut [Arg::Val(Value::from(text.as_str()))])?;
     for (name, v) in params {
         ex.call_method(

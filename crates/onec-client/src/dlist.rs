@@ -232,12 +232,15 @@ pub struct Portion {
 }
 
 impl Portion {
-    pub fn rows_in_order(&self) -> Box<dyn Iterator<Item = &Row> + '_> {
-        let from_end = !self.not_found
+    pub fn read_from_end(&self) -> bool {
+        !self.not_found
             && self.current.is_none()
-            && self.backward.as_ref().is_none_or(|b| b.rows.is_empty());
+            && self.backward.as_ref().is_none_or(|b| b.rows.is_empty())
+    }
+
+    pub fn rows_in_order(&self) -> Box<dyn Iterator<Item = &Row> + '_> {
         let forward = self.forward.iter().flat_map(|p| p.rows.iter());
-        if from_end {
+        if self.read_from_end() {
             return Box::new(forward.rev());
         }
         Box::new(
@@ -1232,6 +1235,8 @@ pub(crate) struct FormListRows {
     pub(crate) depth: u32,
     pub(crate) first_in_list: bool,
     pub(crate) last_in_list: bool,
+    pub(crate) opened_from_start: bool,
+    pub(crate) order_unread: bool,
     pub(crate) searching: bool,
     pub(crate) tree_mode: bool,
     pub(crate) ref_type: Option<TypeName>,
@@ -1359,6 +1364,8 @@ pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows>
             depth: 0,
             first_in_list,
             last_in_list,
+            opened_from_start: !first.read_from_end(),
+            order_unread: false,
             searching: false,
             tree_mode: false,
             ref_type: ref_type.clone(),
@@ -1399,6 +1406,8 @@ fn list_of_portion(table: i64, first: &Portion) -> Option<FormListRows> {
         depth: 0,
         first_in_list,
         last_in_list,
+        opened_from_start: !first.read_from_end(),
+        order_unread: false,
         searching: false,
         tree_mode: false,
         ref_type: None,
@@ -1418,7 +1427,10 @@ fn list_of_portion(table: i64, first: &Portion) -> Option<FormListRows> {
     })
 }
 
-fn parse_dlist_described(body: &[u8], types: &TypeIndex) -> Result<Portion, AnswerError> {
+pub(crate) fn parse_dlist_described(
+    body: &[u8],
+    types: &TypeIndex,
+) -> Result<Portion, AnswerError> {
     const A: &str = "dlist";
     let text = body_text(body);
     let doc = parse_doc(A, &text)?;
@@ -1528,6 +1540,8 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><mw>0</mw><
 pub enum Position {
     Top,
     FirstRow,
+    LastRow(bool),
+    Ordered(Ref, bool),
     Shown,
     At(Ref),
     GroupedAt(Ref),
@@ -1550,6 +1564,7 @@ pub enum Position {
     CancelFlat(Ref),
     RefreshTop,
     AtRecord(RecordKey),
+    Applied(Ref),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1687,8 +1702,10 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         | Position::RefreshTop
         | Position::Next(..)
         | Position::CancelFlat(_)
-        | Position::AtRecord(_) => false,
+        | Position::AtRecord(_)
+        | Position::Applied(_) => false,
         Position::Search(s) => s.parent.is_some(),
+        Position::LastRow(autopos) | Position::Ordered(_, autopos) => *autopos,
         _ => true,
     };
     if autopos {
@@ -1696,11 +1713,14 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
     }
     let source = match &q.position {
         Position::Shown
+        | Position::LastRow(_)
+        | Position::Ordered(..)
         | Position::FirstRow
         | Position::RefreshTop
         | Position::Search(_)
         | Position::CancelFlat(_)
-        | Position::AtRecord(_) => 0,
+        | Position::AtRecord(_)
+        | Position::Applied(_) => 0,
         Position::Next(_, parent, _) => usize::from(parent.is_some()),
         Position::ViewMode {
             mode: ListViewMode::List,
@@ -1739,6 +1759,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         Position::After(After::Record(_))
         | Position::Shown
         | Position::FirstRow
+        | Position::LastRow(_)
         | Position::RefreshTop => a.push_str(" level=\"-1\""),
         Position::GroupAround(_) => a.push_str(" autoParent=\"true\" level=\"-1\""),
         _ => a.push_str(" autoParent=\"true\" level=\"-1\" autoLevel=\"true\""),
@@ -1754,6 +1775,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             | Position::GroupedAt(_)
             | Position::AtRecord(_)
             | Position::RefreshTop
+            | Position::Ordered(..)
     );
     match (&q.settings, &f.descr.digest) {
         (None, _) if matches!(q.position, Position::GroupAround(_)) => {}
@@ -1804,7 +1826,8 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         Position::At(r)
         | Position::GroupedAt(r)
         | Position::GroupAt(_, r)
-        | Position::CancelFlat(r) => {
+        | Position::CancelFlat(r)
+        | Position::Ordered(r, _) => {
             b.push_str(&ref_xml("checkSL", r));
             b.push_str(&ref_xml("checkC", r));
         }
@@ -1816,6 +1839,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             }
         }
         Position::Root(r) => b.push_str(&ref_xml("checkCP", r)),
+        Position::Applied(r) => b.push_str(&ref_xml("checkC", r)),
         Position::AtRecord(k) => {
             b.push_str(&record_xml("checkSL", k));
             b.push_str(&record_xml("checkC", k));
@@ -1851,6 +1875,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         Position::Current(_) | Position::GroupAround(_) => {}
         Position::Top
         | Position::FirstRow
+        | Position::LastRow(_)
         | Position::RefreshTop
         | Position::Shown
         | Position::Parent(_)
@@ -2520,6 +2545,45 @@ impl<R: RandomSource> Session<R> {
         };
         let portion = self.dlist(&q, &types)?;
         run.replace_list_portion(table, &portion);
+        Ok(())
+    }
+
+    pub fn form_list_last(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+    ) -> Result<(), SessionError> {
+        if run.list_at_end(table) {
+            return Ok(());
+        }
+        if run.list_level(table) > 0
+            || run.list_is_tree(table)
+            || run.list_is_grouped(table)
+            || run.list_dlp_attr(table, "pfni").is_some()
+        {
+            return Err(SessionError::Protocol(format!(
+                "the last row of the list of the table {table} of a hierarchy, of a tree or of a grouped list is not implemented (not observed)"
+            )));
+        }
+        let form = run.list_form(table).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the table {table} shows no dynamic list the form opened with"
+            ))
+        })?;
+        let types = run.list_type_index();
+        let q = DlistQuery {
+            form: &form,
+            forward: false,
+            backward: false,
+            page: 22,
+            position: Position::LastRow(run.list_opened_from_start(table)),
+            settings: None,
+            period: form.period.as_ref(),
+            refresh: false,
+            choice_mode: run.table_choice_mode(table),
+        };
+        let portion = self.dlist(&q, &types)?;
+        run.merge_last_portion(table, &portion);
         Ok(())
     }
 

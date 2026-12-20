@@ -296,6 +296,14 @@ pub(crate) struct Version {
     pub(crate) kind: u8,
 }
 
+fn author_presentation(full_name: &str, name: &str) -> String {
+    if !full_name.trim().is_empty() {
+        full_name.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 fn kind_picture(kind: u8) -> &'static str {
     match kind {
         0 => "CreateListItem",
@@ -329,7 +337,8 @@ fn data_xml(body: &[u8]) -> Result<(String, String), QueryError> {
     Ok((ty.to_string(), rest[head_end + 1..inner_end].to_string()))
 }
 
-const COLUMNS: &str = "НомерВерсии,Дата,ИмяПользователя,Комментарий,ВидИзмененияДанных,Узел";
+const COLUMNS: &str =
+    "НомерВерсии,Дата,ИмяПользователя,ПолноеИмяПользователя,Комментарий,ВидИзмененияДанных,Узел";
 
 fn versions_with_filter(ex: &mut Execution, filter: &Value) -> Result<Vec<Version>, QueryError> {
     let failed = |e: bsl_vm::Exception| {
@@ -367,7 +376,8 @@ fn versions_with_filter(ex: &mut Execution, filter: &Value) -> Result<Vec<Versio
         let mut get = |name: &str| ex.get_member(&row, name);
         let number = get("НомерВерсии").map_err(failed)?;
         let date = get("Дата").map_err(failed)?;
-        let user = get("ИмяПользователя").map_err(failed)?;
+        let user_name = get("ИмяПользователя").map_err(failed)?;
+        let user_full_name = get("ПолноеИмяПользователя").map_err(failed)?;
         let comment = get("Комментарий").map_err(failed)?;
         let kind = get("ВидИзмененияДанных").map_err(failed)?;
         let node = get("Узел").map_err(failed)?;
@@ -399,7 +409,9 @@ fn versions_with_filter(ex: &mut Execution, filter: &Value) -> Result<Vec<Versio
             .parse::<u64>()
             .map_err(|_| QueryError::Unobserved("the number of a version".into()))?;
         let date = xml_text(ex, date)?;
-        let user = xml_text(ex, user)?;
+        let full = xml_text(ex, user_full_name)?;
+        let login = xml_text(ex, user_name)?;
+        let user = author_presentation(&full, &login);
         let comment = xml_text(ex, comment)?;
         out.push(Version {
             number,

@@ -217,6 +217,10 @@ impl Writer {
         self.scalar(&n.to_xml_string())
     }
 
+    pub fn number_exponent(&mut self, n: &Number) -> Result<(), LibError> {
+        self.scalar(&exponent_text(&n.to_xml_string()))
+    }
+
     fn scalar(&mut self, s: &str) -> Result<(), LibError> {
         self.begin_value()?;
         self.push_str(s);
@@ -310,4 +314,25 @@ impl Writer {
     fn uescape(&mut self, u: u16) {
         self.push_str(&format!("\\u{u:04X}"));
     }
+}
+
+pub fn exponent_text(plain: &str) -> String {
+    let (sign, digits) = match plain.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", plain),
+    };
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    let int = int.trim_start_matches('0');
+    let (all, power) = if !int.is_empty() {
+        (format!("{int}{frac}"), (int.len() - 1).to_string())
+    } else {
+        let zeros = frac.len() - frac.trim_start_matches('0').len();
+        if zeros == frac.len() {
+            return plain.to_string();
+        }
+        (frac[zeros..].to_string(), format!("-{}", zeros + 1))
+    };
+    let all = all.trim_end_matches('0');
+    let (first, rest) = all.split_at(1);
+    format!("{sign}{first}.{rest}E{power}")
 }

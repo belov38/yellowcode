@@ -560,20 +560,42 @@ fn choice_params_part(ex: &mut Execution, it: &ItemObject) -> Result<String, Que
     Ok(out)
 }
 
-const INPUT_DATA: [(&str, &str); 13] = [
+const INPUT_DATA: [(&str, &str); 35] = [
     ("Ширина", "width"),
+    ("Высота", "rowsCount"),
     ("РастягиватьПоГоризонтали", "horStretch"),
+    ("РастягиватьПоВертикали", "verStretch"),
     ("АвтоМаксимальнаяШирина", "autoMaxWidth"),
     ("МаксимальнаяШирина", "maxWidth"),
+    ("АвтоМаксимальнаяВысота", "autoMaxHeight"),
+    ("МаксимальнаяВысота", "maxHeight"),
+    ("ПереносСтрок", "wrap"),
+    ("РежимПароля", "psw"),
+    ("МногострочныйРежим", "mlt"),
+    ("РасширенноеРедактирование", "extEdit"),
+    ("ВыделятьОтрицательные", "markNeg"),
     ("КнопкаСпискаВыбора", "choiceListBtn"),
+    ("КнопкаВыпадающегоСписка", "dropListBtn"),
     ("КнопкаВыбора", "choiceBtn"),
+    ("ОтображениеКнопкиВыбора", "choiceBtnRepresentation"),
     ("КнопкаОчистки", "clearBtn"),
     ("КнопкаРегулирования", "spinBtn"),
     ("КнопкаОткрытия", "openBtn"),
+    ("КнопкаСоздания", "createBtn"),
+    ("Маска", "mask"),
+    ("РежимВыбораИзСписка", "listChoice"),
+    ("АвтоВыборНезаполненного", "autoChoice"),
     ("БыстрыйВыбор", "quickChoice"),
     ("ВыборГруппИЭлементов", "choice"),
+    ("Формат", "format"),
+    ("ФорматРедактирования", "inputFormat"),
     ("АвтоОтметкаНезаполненного", "autoMark"),
+    ("ВыбиратьТип", "choiceType"),
     ("РедактированиеТекста", "textEdit"),
+    ("ПодсказкаВвода", "inputHint"),
+    ("ПодсказкаВыпадающегоСписка", "dropListTooltip"),
+    ("ЗаголовокКнопкиВыбора", "choiceButtonTitle"),
+    ("РежимВыбораВремени", "timeChoiceMode"),
 ];
 
 const FIELD_EVENTS: [(&str, &str, bool); 4] = [
@@ -595,6 +617,7 @@ fn attr_value(v: &Value) -> Option<String> {
     match v {
         Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
         Value::Number(n) => n.to_i64().map(|n| n.to_string()),
+        Value::String(s) => Some(s.to_string_lossy()),
         _ => bsl_stdlib::api::system_enum_names(v).map(|(_, n)| n.to_string()),
     }
 }
@@ -888,7 +911,9 @@ fn created_field(
     let inner = format!("{choice}{}{list}", events_part(&events, true));
     out.push_str(&format!("<{data}"));
     for (a, v) in &data_attrs {
-        out.push_str(&format!(" {a}=\"{v}\""));
+        out.push_str(&format!(" {a}=\""));
+        escape(v, out);
+        out.push('"');
     }
     if clear {
         out.push_str(" clearEvents=\"true\"");
@@ -982,7 +1007,10 @@ fn created_field(
                     return Err(refuse(&format!("the property {p}")));
                 };
                 let a_v = attr_value(v).ok_or_else(|| refuse(&format!("the value of {p}")))?;
-                again(out, "<lf:field>", &format!("<{data} {a}=\"{a_v}\"/>"));
+                let mut part = format!("<{data} {a}=\"");
+                escape(&a_v, &mut part);
+                part.push_str("\"/>");
+                again(out, "<lf:field>", &part);
             }
         }
     }

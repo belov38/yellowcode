@@ -11,7 +11,7 @@ use crate::serial::codec::{InternalReader, InternalWriter, ValueCodec};
 use crate::xdto::{XdtoCodec, XdtoCtx, XdtoData};
 use brace::Node;
 use bsl_lib::xdto::QName;
-use bsl_prim::{Str, boost_hash};
+use bsl_prim::{Str, boost_hash, fold_name};
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, ObjRef, SharedValue,
     TypeId, Value,
@@ -289,6 +289,14 @@ fn web_index(name: &str) -> Option<usize> {
 
 fn web_name(index: usize) -> Option<&'static str> {
     web_table().0.get(index.checked_sub(1)?).copied()
+}
+
+fn builtin_style_color(name: &str) -> Option<&'static str> {
+    let folded = fold_name(name);
+    names_of(types().style_colors)
+        .iter()
+        .find(|v| fold_name(&v.name_en) == folded || fold_name(&v.name_ru) == folded)
+        .map(|v| v.name_en.as_str())
 }
 
 fn static_name(t: platform_catalog::TypeIdx, name: &str) -> Option<&'static str> {
@@ -621,22 +629,17 @@ impl XdtoCodec for ColorCodec {
             match ns {
                 NS_WEB => static_name(types().web_colors, local).map(ColorKind::Web),
                 NS_STYLE => {
-                    let builtin = static_name(types().style_colors, local);
-                    let item = style::item_by_name(ex, style::StyleItemKind::Color, local);
-                    let exact = item
-                        .and_then(|k| style::item_name(ex, k))
-                        .is_some_and(|n| n == local);
-                    if item.is_some() && (builtin.is_some() || !exact) {
-                        return Err(
-                            s.fail(HostError::not_implemented("Цвет", "ЧтениеЭлементаСтиля"))
-                        );
-                    }
-                    builtin
-                        .map(|n| ColorKind::Style {
+                    if let Some(item) = style::item_by_name(ex, style::StyleItemKind::Color, local)
+                    {
+                        Some(ColorKind::Item(item))
+                    } else if style::item_by_name(ex, style::StyleItemKind::Font, local).is_some() {
+                        None
+                    } else {
+                        builtin_style_color(local).map(|n| ColorKind::Style {
                             name: Some(n),
                             id: style_color_id(n),
                         })
-                        .or_else(|| item.map(ColorKind::Item))
+                    }
                 }
                 _ => None,
             }

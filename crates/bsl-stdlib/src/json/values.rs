@@ -619,8 +619,7 @@ impl Read<'_> {
     fn date_field(&self, ex: &mut Execution, v: Value) -> CallResult<Value> {
         let text: Vec<u16> = match &v {
             Value::String(s) => s.units().to_vec(),
-            Value::Number(_) | Value::Bool(_) => Vec::new(),
-            _ => return Ok(v),
+            _ => Vec::new(),
         };
         let x = read_date(&text, self.date_format).map_err(le)?;
         Ok(Value::Date(match x.offset {

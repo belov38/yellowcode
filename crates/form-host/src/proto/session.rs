@@ -191,6 +191,14 @@ pub(crate) fn window_interface(cfg: &Configuration) -> &'static str {
     interface_of(text_prop(&cfg.props, "InterfaceCompatibilityMode"))
 }
 
+fn client_interface_variant(cfg: &Configuration) -> &'static str {
+    match text_prop(&cfg.props, "InterfaceCompatibilityMode") {
+        "Version8_5" | "Version8_5EnableTaxi" => "Version8_5",
+        "Version8_2" | "Version8_2EnableTaxi" => "Version8_2",
+        _ => "Taxi",
+    }
+}
+
 fn interface_of(mode: &str) -> &'static str {
     if matches!(mode, "Version8_5" | "Version8_5EnableTaxi") {
         "Версия8_5"
@@ -700,7 +708,7 @@ pub fn start_info_body(cfg: &Configuration, s: &ServerInfo) -> String {
             ("debugServerHTTP", ""),
             ("allowFullTextSearch", "true"),
             ("taxi", "true"),
-            ("clientInterfaceVariant", "Taxi"),
+            ("clientInterfaceVariant", client_interface_variant(cfg)),
             ("clientInterfaceTheme", "Light"),
             ("clientInterfaceThemeFromAuto", "Light"),
             ("clientInterfaceScale", "Normal"),

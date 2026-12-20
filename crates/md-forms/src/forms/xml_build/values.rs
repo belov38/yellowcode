@@ -270,6 +270,13 @@ impl Builder<'_> {
                             list(vec![Node::int(0), Node::atom(key)])
                         })
                     })
+                    .or_else(|| {
+                        let (k, g) = reference.split_once(':')?;
+                        let g = brace::Guid::parse(g)?;
+                        k.parse::<i64>()
+                            .ok()
+                            .map(|k| list(vec![Node::int(k), Node::guid(g)]))
+                    })
                     .ok_or_else(|| invalid("Picture", "unresolved picture reference"))?;
                 super::builder::set(&mut result, &[1], Node::int(1))?;
                 super::builder::set(&mut result, &[2], id)?;
@@ -315,6 +322,9 @@ impl Builder<'_> {
         let value = value.strip_prefix('~').unwrap_or(value);
         if value.is_empty() {
             return Ok(list(vec![Node::int(0)]));
+        }
+        if let Some(path) = literal_path(value) {
+            return Ok(path);
         }
         let parts: Vec<_> = value.split('.').collect();
         if parts.first() == Some(&"Items") {
@@ -446,3 +456,26 @@ fn result_count(out: &mut [Node], n: usize) -> Result<()> {
     Ok(())
 }
 use unicode_normalization::UnicodeNormalization;
+
+fn literal_path(value: &str) -> Option<Node> {
+    let first = value.split(['/', '.']).next()?;
+    if !first.split(':').next()?.bytes().all(|b| b.is_ascii_digit()) || value.contains('.') {
+        return None;
+    }
+    let mut segs = vec![Node::int(0)];
+    for part in value.split('/') {
+        let seg = match part.split_once(':') {
+            Some((k, g)) => list(vec![
+                Node::int(k.parse().ok()?),
+                Node::guid(brace::Guid::parse(g)?),
+            ]),
+            None => list(vec![Node::int(part.parse().ok()?)]),
+        };
+        segs.push(seg);
+    }
+    let n = segs.len().checked_sub(1)?;
+    if let Some(head) = segs.first_mut() {
+        *head = Node::int(i64::try_from(n).ok()?);
+    }
+    Some(list(segs))
+}

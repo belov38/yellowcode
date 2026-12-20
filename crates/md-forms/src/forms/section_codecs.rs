@@ -380,8 +380,14 @@ fn rel_fields(fc: &mut FormCtx<'_>, attr_name: &str, v: &Node) -> Py<Option<Vec<
             Node::list(vec![Node::atom(aid)]),
         ];
         full.extend(segs.iter().cloned());
-        let Some(s) = fc.info.path_py(&Node::list(full))? else {
-            return Ok(None);
+        let full = Node::list(full);
+        let s = match fc.info.path_py(&full)? {
+            Some(s) => s,
+            None if fc.strict_source() => match fc.info.unresolved_text(&full) {
+                Some(s) => s,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
         };
         out.push(s);
     }

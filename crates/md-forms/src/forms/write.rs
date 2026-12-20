@@ -262,6 +262,7 @@ pub(crate) const CUSTOM: &[(&str, &str, &str, Custom)] = {
         ("*", "AdditionSource", "c_addition_source", a::c_addition_source),
         ("SearchControlAddition", "AutoMaxWidth", "c_search_control_width", a::c_search_control_width),
         ("Table", "UserSettingsGroup", "c_user_settings_group", a::c_user_settings_group),
+        ("Form", "SettingsStorage", "c_settings_storage", a::c_settings_storage),
         ("ButtonGroup", "CommandSource", "c_cmd_source", a::c_cmd_source),
         ("CommandBar", "CommandSource", "c_cmd_source", a::c_cmd_source),
         ("Popup", "CommandSource", "c_cmd_source", a::c_cmd_source),
@@ -707,10 +708,14 @@ fn write_item(
         }
     }
     let mut body: Vec<String> = Vec::new();
-    for el in shared
+    let mut order: Vec<&str> = shared
         .order_for(ctx, fc_external_owner(fc.info.owner))
         .iter()
-    {
+        .collect();
+    if fc.strict_source() {
+        order = super::code_order::with_tooltip_color(ctx, super::code_order::reorder(ctx, order));
+    }
+    for el in order {
         if fc.raised() {
             return;
         }
@@ -814,10 +819,14 @@ pub(crate) fn form_to_xml_coded(
     } else {
         HEAD.replacen(DCSSCH, "", 1)
     }];
-    for el in shared
+    let mut order: Vec<&str> = shared
         .order_for("Form", fc_external_owner(fc.info.owner))
         .iter()
-    {
+        .collect();
+    if fc.strict_source() {
+        order = super::code_order::form_order(order);
+    }
+    for el in order {
         if fc.raised() {
             *code = fc.strict_code;
             return None;

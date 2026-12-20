@@ -12,7 +12,7 @@ use md_model::{MdKind, SubKind};
 use platform_catalog::messages::Lang;
 
 use crate::data;
-use crate::form::{FormParts, ServerFormObject};
+use crate::form::{FormFillAttr, FormParts, ServerFormObject};
 use crate::items;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +58,104 @@ pub struct FormSpec {
     record_fills: Vec<(String, String)>,
     data_settings: Option<Vec<String>>,
     report_props: Vec<(&'static str, String)>,
+    variant_appearance: Option<String>,
     ext_object_module: Option<Arc<CompiledModule>>,
+    set_domains: Vec<(String, Option<Domain>)>,
+    fill_attrs: Vec<FormFillAttr>,
+    auto_fill_check: bool,
+}
+
+fn form_fill_attrs(text: &str) -> Vec<FormFillAttr> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    let Some(attrs) = doc
+        .root_element()
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "Attributes")
+    else {
+        return Vec::new();
+    };
+    let title_of = |node: roxmltree::Node, fallback: &str| -> String {
+        let Some(t) = node
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "Title")
+        else {
+            return fallback.to_string();
+        };
+        let mut first: Option<String> = None;
+        for item in t
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "item")
+        {
+            let lang = item
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "lang")
+                .and_then(|c| c.text())
+                .map(str::trim)
+                .unwrap_or_default();
+            let content = item
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "content")
+                .and_then(|c| c.text())
+                .map(str::trim)
+                .unwrap_or_default();
+            if content.is_empty() {
+                continue;
+            }
+            if lang == "ru" {
+                return content.to_string();
+            }
+            if first.is_none() {
+                first = Some(content.to_string());
+            }
+        }
+        first.unwrap_or_else(|| fallback.to_string())
+    };
+    let has_show_error = |node: roxmltree::Node| -> bool {
+        node.children().any(|c| {
+            c.is_element()
+                && c.tag_name().name() == "FillCheck"
+                && c.text().map(str::trim) == Some("ShowError")
+        })
+    };
+    let mut out = Vec::new();
+    for a in attrs
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Attribute")
+    {
+        let Some(name) = a.attribute("name") else {
+            continue;
+        };
+        let is_main = a.children().any(|c| {
+            c.is_element()
+                && c.tag_name().name() == "MainAttribute"
+                && c.text().map(str::trim) == Some("true")
+        });
+        let mut columns = Vec::new();
+        if let Some(cols) = a
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "Columns")
+        {
+            for col in cols
+                .children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "Column")
+            {
+                let Some(cn) = col.attribute("name") else {
+                    continue;
+                };
+                columns.push((cn.to_string(), title_of(col, cn), has_show_error(col)));
+            }
+        }
+        out.push(FormFillAttr {
+            name: name.to_string(),
+            title: title_of(a, name),
+            fill_check: has_show_error(a),
+            is_main,
+            columns,
+        });
+    }
+    out
 }
 
 struct ExtAppNames<'a> {
@@ -371,6 +468,8 @@ pub struct ServerForm {
     pub form: Rc<ServerFormObject>,
     instance: Option<ModuleInstanceRef>,
     ext_instances: Vec<ModuleInstanceRef>,
+    fill_attrs: Vec<FormFillAttr>,
+    auto_fill_check: bool,
 }
 
 pub fn form_names(app: &Application) -> Vec<String> {
@@ -677,6 +776,22 @@ impl FormSpec {
         };
         let record_checks = record_checks(cfg, &desc);
         let record_fills = record_fills(cfg, &desc);
+        let mut set_domains = Vec::new();
+        for a in &desc.attributes {
+            if let Some(d) = type_domain(cfg, &a.ty) {
+                set_domains.push((a.name.clone(), d));
+            }
+            for c in &a.columns {
+                if let Some(d) = type_domain(cfg, &c.ty) {
+                    set_domains.push((format!("{}.{}", a.name, c.name), d));
+                }
+            }
+        }
+        for (n, t) in &parameter_types {
+            if let Some(d) = type_domain(cfg, t) {
+                set_domains.push((format!("?{n}"), d));
+            }
+        }
         Ok(FormSpec {
             name: name.to_string(),
             config_form,
@@ -699,15 +814,41 @@ impl FormSpec {
             constants,
             record_checks,
             record_fills,
-            data_settings: crate::data_settings::fields_of(text),
+            data_settings: crate::data_settings::fields_of(text, cfg),
             report_props: REPORT_PROPS
                 .iter()
                 .filter_map(|(tag, _, _)| {
                     crate::proto::elements::form_prop(text, tag).map(|v| (*tag, v))
                 })
                 .collect(),
+            variant_appearance: crate::proto::elements::form_prop(text, "VariantAppearance")
+                .filter(|a| !a.is_empty()),
             ext_object_module,
+            set_domains,
+            fill_attrs: form_fill_attrs(text),
+            auto_fill_check: crate::proto::elements::form_prop(text, "AutoFillCheck").as_deref()
+                != Some("false"),
         })
+    }
+
+    fn domain(&self, key: &str) -> Option<&Option<Domain>> {
+        self.set_domains
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, d)| d)
+    }
+
+    fn plain_initial(
+        &self,
+        ex: &mut Execution,
+        key: &str,
+        own: &TypeDesc,
+    ) -> Result<Value, Exception> {
+        match self.domain(key) {
+            Some(Some(d)) => domain_initial(ex, d),
+            Some(None) => Ok(Value::Undefined),
+            None => initial(ex, own, &[], None, None, None, None, &[], None),
+        }
     }
 
     pub(crate) fn data_settings(&self) -> Option<&[String]> {
@@ -821,9 +962,10 @@ fn system_enum_value(ex: &mut Execution, ty: &str, name: &str) -> Result<Value, 
 fn report_extension(
     ex: &mut Execution,
     spec: &FormSpec,
+    main: &str,
     report: &str,
     purpose: &str,
-) -> Result<crate::form::ReportExtension, Exception> {
+) -> Result<(crate::form::ReportExtension, bool), Exception> {
     let ext_active = crate::proto::extmd::active_ext().filter(|e| e.name == report);
     let object = match &ext_active {
         Some(ext) => ext.full_name_ru(),
@@ -910,11 +1052,11 @@ fn report_extension(
             }
         }
     };
-    let (variant_key, variant_presentation) = match (&saved, first) {
-        (Value::Undefined, Some((n, p))) => (n, p),
-        (Value::Undefined, None) => (Value::Undefined, String::new()),
-        (s, Some((n, p))) if bsl_vm::ops::equal(s, &n) => (s.clone(), p),
-        (s, _) => (s.clone(), String::new()),
+    let (variant_key, variant_presentation, mirrored) = match (&saved, first) {
+        (Value::Undefined, Some((n, p))) => (n, p, true),
+        (Value::Undefined, None) => (Value::Undefined, String::new(), false),
+        (s, Some((n, p))) if bsl_vm::ops::equal(s, &n) => (s.clone(), p, true),
+        (s, _) => (s.clone(), String::new(), false),
     };
     let mut values = Vec::with_capacity(REPORT_PROPS.len());
     for (tag, ty, default) in REPORT_PROPS {
@@ -927,19 +1069,24 @@ fn report_extension(
     }
     let mut values = values.into_iter();
     let mut next = || values.next().unwrap_or(Value::Undefined);
-    Ok(crate::form::ReportExtension {
-        variant_key,
-        variant_presentation,
-        user_settings_key: saved_user,
-        user_settings_presentation: String::new(),
-        variant_modified: false,
-        user_settings_modified: false,
-        form_type: next(),
-        view_mode: next(),
-        auto_show: next(),
-        view_application: next(),
-        quick_items: None,
-    })
+    Ok((
+        crate::form::ReportExtension {
+            variant_key,
+            variant_presentation,
+            variant_attr: spec.variant_appearance.clone(),
+            main: main.to_string(),
+            user_settings_key: saved_user,
+            user_settings_presentation: String::new(),
+            variant_modified: false,
+            user_settings_modified: false,
+            form_type: next(),
+            view_mode: next(),
+            auto_show: next(),
+            view_application: next(),
+            quick_items: None,
+        },
+        mirrored,
+    ))
 }
 
 fn report_variants(ex: &mut Execution, report: &str) -> Result<Vec<(String, String)>, Exception> {
@@ -1124,9 +1271,8 @@ fn report_after_create(
             }
             if !matches!(pres, Value::Undefined) {
                 let p = val_str(ex, &pres);
-                if let Some(r) = form.report_state().as_mut() {
-                    r.variant_presentation = p;
-                }
+                form.set_variant_presentation(ex, p)
+                    .map_err(|e| ex.call_error(e))?;
             }
         } else {
             let vk_str = match &vk {
@@ -1163,11 +1309,13 @@ fn report_after_create(
             };
             if let Some(r) = form.report_state().as_mut() {
                 r.variant_key = vk;
-                r.variant_presentation = resolved_pres;
             }
+            form.set_variant_presentation(ex, resolved_pres)
+                .map_err(|e| ex.call_error(e))?;
         }
     }
 
+    let mut no_variant = false;
     let reset = !loaded && given.is_none() && matches!(left, Value::Undefined);
     if loaded {
         fire(
@@ -1175,16 +1323,88 @@ fn report_after_create(
             "OnLoadVariantAtServer",
             vec![loaded_settings.unwrap_or(Value::Undefined)],
         )?;
-    } else {
-        if variants.is_empty() {
-            if REPORT_EVENTS.iter().any(|e| spec.handler(e).is_some()) {
-                return Err(refuse(
-                    ex,
-                    "события варианта у отчета без вариантов (не наблюдалось)",
-                ));
+    } else if variants.is_empty() {
+        let key = match (&given, &left) {
+            (Some(k), _) => Some(k.clone()),
+            (None, Value::Undefined) => None,
+            (None, other) => Some(val_str(ex, other)),
+        };
+        match key {
+            None => no_variant = true,
+            Some(key) => {
+                if let Some(r) = form.report_state().as_mut() {
+                    r.variant_key = Value::from(key.as_str());
+                }
+                let purpose = form.purpose();
+                let object = if purpose.is_empty() {
+                    format!("{full}/КлючТекущегоВарианта")
+                } else {
+                    format!("{full}/{purpose}/КлючТекущегоВарианта")
+                };
+                let system = ex.global_property("ХранилищеСистемныхНастроек")?;
+                ex.call_method(
+                    &system,
+                    "Сохранить",
+                    &mut [
+                        Arg::Val(Value::from(object.as_str())),
+                        Arg::Val(Value::from("")),
+                        Arg::Val(Value::from(key.as_str())),
+                    ],
+                    false,
+                )?;
+                let storage = ex.global_property("ХранилищеВариантовОтчетов")?;
+                let settings = ex.call_method(
+                    &storage,
+                    "Загрузить",
+                    &mut [
+                        Arg::Val(Value::from(full.as_str())),
+                        Arg::Val(Value::from(key.as_str())),
+                    ],
+                    true,
+                )?;
+                let settings = if dcs_objects::is_settings(&settings) {
+                    settings
+                } else {
+                    Value::Undefined
+                };
+                let mut presentation = String::new();
+                if !matches!(settings, Value::Undefined) {
+                    let desc = ex.call_method(
+                        &storage,
+                        "ПолучитьОписание",
+                        &mut [
+                            Arg::Val(Value::from(full.as_str())),
+                            Arg::Val(Value::from(key.as_str())),
+                        ],
+                        true,
+                    )?;
+                    if !matches!(desc, Value::Undefined) {
+                        let p = ex.get_member(&desc, "Представление")?;
+                        presentation = val_str(ex, &p);
+                    }
+                }
+                fire(ex, "BeforeLoadVariantAtServer", vec![settings.clone()])?;
+                if !matches!(settings, Value::Undefined) {
+                    let comp = match &composer {
+                        Some(c) => c.clone(),
+                        None => ex.get_member(&attr, "КомпоновщикНастроек")?,
+                    };
+                    ex.call_method(
+                        &comp,
+                        "ЗагрузитьНастройки",
+                        &mut [Arg::Val(settings.clone())],
+                        false,
+                    )?;
+                }
+                form.set_variant_presentation(ex, presentation)
+                    .map_err(|e| ex.call_error(e))?;
+                if let Some(r) = form.report_state().as_mut() {
+                    r.variant_modified = false;
+                }
+                fire(ex, "OnLoadVariantAtServer", vec![settings])?;
             }
-            return Ok(());
         }
+    } else {
         let key = match (given, &left) {
             (Some(k), _) => k,
             (None, Value::String(s)) => s.to_string_lossy(),
@@ -1224,8 +1444,9 @@ fn report_after_create(
             &mut [Arg::Val(settings.clone())],
             false,
         )?;
+        form.set_variant_presentation(ex, presentation)
+            .map_err(|e| ex.call_error(e))?;
         if let Some(r) = form.report_state().as_mut() {
-            r.variant_presentation = presentation;
             r.variant_modified = false;
         }
         fire(ex, "OnLoadVariantAtServer", vec![settings])?;
@@ -1305,6 +1526,12 @@ fn report_after_create(
             "OnLoadUserSettingsAtServer",
             vec![loaded_us.unwrap_or(Value::Undefined), Value::Bool(false)],
         )?;
+        fire(
+            ex,
+            "OnUpdateUserSettingSetAtServer",
+            vec![Value::Bool(true)],
+        )?;
+    } else if no_variant {
         fire(
             ex,
             "OnUpdateUserSettingSetAtServer",
@@ -1521,6 +1748,119 @@ fn type_description(ex: &mut Execution, ty: &TypeDesc) -> Result<Option<Value>, 
     )?))
 }
 
+fn type_domain(cfg: &md_model::Configuration, ty: &TypeDesc) -> Option<Option<Domain>> {
+    fn set_of<'a>(
+        cfg: &'a md_model::Configuration,
+        name: &str,
+    ) -> Option<Option<&'a md_model::TypeDescription>> {
+        let (kind, object) = if let Some(n) = name.strip_prefix("cfg:DefinedType.") {
+            (MdKind::DefinedType, n)
+        } else {
+            (
+                MdKind::ChartOfCharacteristicTypes,
+                name.strip_prefix("cfg:Characteristic.")?,
+            )
+        };
+        Some(cfg.find(kind, object).and_then(|o| match o.prop("Type") {
+            Some(md_model::Value::Type(t)) => Some(t),
+            _ => None,
+        }))
+    }
+    if !ty.types.iter().any(|t| set_of(cfg, t).is_some()) {
+        return None;
+    }
+    let mut out = TypeDesc {
+        types: Vec::new(),
+        string_len: ty.string_len,
+        number: ty.number,
+        date: ty.date,
+    };
+    let mut many = false;
+    let mut fixed: Option<u32> = None;
+    let mut binary: Option<u32> = None;
+    let mut seen: Vec<String> = Vec::new();
+    let mut stack: Vec<String> = ty.types.iter().rev().cloned().collect();
+    while let Some(t) = stack.pop() {
+        if let Some(inner) = set_of(cfg, &t) {
+            if seen.contains(&t) {
+                continue;
+            }
+            seen.push(t);
+            let Some(inner) = inner else { continue };
+            if let Some(q) = inner.string {
+                out.string_len = Some(q.length);
+                fixed = q.fixed.then_some(q.length);
+            }
+            if let Some(q) = inner.binary {
+                binary = Some(if q.fixed { q.length } else { 0 });
+            }
+            if let Some(q) = inner.number {
+                out.number = Some((q.digits, q.fraction));
+            }
+            if let Some(d) = inner.date {
+                out.date = Some(match d {
+                    md_model::DateFractions::Date => form_model::DateParts::Date,
+                    md_model::DateFractions::Time => form_model::DateParts::Time,
+                    md_model::DateFractions::DateTime => form_model::DateParts::DateTime,
+                });
+            }
+            for r in inner.types.iter().rev() {
+                if r.set {
+                    many = true;
+                } else {
+                    stack.push(r.name.to_string());
+                }
+            }
+            continue;
+        }
+        if t == "v8:Undefined" {
+            continue;
+        }
+        if t.starts_with("cfg:") && !t.contains('.') {
+            many = true;
+            continue;
+        }
+        if !out.types.contains(&t) {
+            out.types.push(t);
+        }
+    }
+    Some((!many && out.types.len() == 1).then(|| {
+        let fill = match out.types[0].as_str() {
+            "xs:string" => fixed.map(Fill::Spaces),
+            "xs:base64Binary" => Some(Fill::Zeros(binary.unwrap_or(0))),
+            _ => None,
+        };
+        Domain { ty: out, fill }
+    }))
+}
+
+struct Domain {
+    ty: TypeDesc,
+    fill: Option<Fill>,
+}
+
+enum Fill {
+    Spaces(u32),
+    Zeros(u32),
+}
+
+fn domain_initial(ex: &mut Execution, d: &Domain) -> Result<Value, Exception> {
+    match d.fill {
+        Some(Fill::Spaces(n)) => Ok(Value::from(" ".repeat(n as usize).as_str())),
+        Some(Fill::Zeros(n)) => {
+            let n = n as usize;
+            let mut b64 = "AAAA".repeat(n / 3);
+            match n % 3 {
+                1 => b64.push_str("AA=="),
+                2 => b64.push_str("AAA="),
+                _ => {}
+            }
+            ex.call_global("Base64Значение", &mut [Arg::Val(Value::from(b64.as_str()))])
+        }
+        None => initial(ex, &d.ty, &[], None, None, None, None, &[], None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn initial(
     ex: &mut Execution,
@@ -1567,7 +1907,14 @@ fn initial(
                 }
                 let object = match key {
                     Some(k) if !matches!(k, Value::Undefined) => {
-                        ex.call_method(k, "ПолучитьОбъект", &mut [], true)?
+                        let obj = ex.call_method(k, "ПолучитьОбъект", &mut [], true)?;
+                        if matches!(obj, Value::Undefined | Value::Null) {
+                            return Err(ex.error(bsl_vm::HostError::text(
+                                "Объект не найден",
+                                "Object not found",
+                            )));
+                        }
+                        obj
                     }
                     _ if let Some(Seed::Copy(source)) = fill.filter(|_| kind.is_reference()) => {
                         let o = ex.call_method(source, "Скопировать", &mut [], true)?;
@@ -1639,6 +1986,9 @@ fn initial(
                     "СоздатьМенеджерЗаписи"
                 };
                 let v = ex.call_method(&m, method, &mut [], true)?;
+                if suffix == "RecordSet" {
+                    return Ok(v);
+                }
                 let record_key = key.filter(|k| !matches!(k, Value::Undefined));
                 let copied = match fill {
                     Some(Seed::Copy(c)) if !matches!(c, Value::Undefined) => Some(c),
@@ -1805,10 +2155,10 @@ fn call_handler(
     handler: &str,
     values: Vec<Value>,
 ) -> Result<Vec<Value>, Exception> {
-    let n = inst
-        .module()
-        .method(handler)
-        .map_or(0, |(_, m)| m.params.len());
+    let Some((_, method)) = inst.module().method(handler) else {
+        return Ok(values);
+    };
+    let n = method.params.len();
     let places: Vec<Place> = values.into_iter().take(n).map(Place::temp).collect();
     let mut args: Vec<Arg> = places.iter().cloned().map(Arg::Place).collect();
     ex.call(inst, handler, &mut args)?;
@@ -1912,7 +2262,9 @@ pub fn open_on_server(
     for a in &spec.desc.attributes {
         let mut columns: Vec<(String, Value)> = Vec::with_capacity(a.columns.len());
         for c in &a.columns {
-            let d = initial(ex, &c.ty, &[], None, None, None, None, &[], None).unwrap_or_default();
+            let d = spec
+                .plain_initial(ex, &format!("{}.{}", a.name, c.name), &c.ty)
+                .unwrap_or_default();
             columns.push((c.name.clone(), d));
         }
         let key = if a.main { params.key.as_ref() } else { None };
@@ -1926,6 +2278,8 @@ pub fn open_on_server(
             constants_set(ex, &used, a.main)?
         } else if a.ty.types.len() == 1 && a.ty.types[0].ends_with(":Planner") {
             planner(ex, spec.planner_settings.iter().find(|(n, _)| *n == a.name))?
+        } else if spec.domain(&a.name).is_some() {
+            spec.plain_initial(ex, &a.name, &a.ty)?
         } else {
             let q = spec.list_queries.iter().find(|q| q.name == a.name);
             let fill = if a.main { fill_data(params) } else { None };
@@ -1958,7 +2312,21 @@ pub fn open_on_server(
             c.set_column_types(types);
         }
         if a.main {
-            if key.is_some_and(|k| !matches!(k, Value::Undefined)) {
+            if let form_model::TypeKind::Other(t) = a.ty.kind()
+                && let Some((kind, "RecordSet", reg_name)) = applied(&t)
+            {
+                let filter_param = params
+                    .params
+                    .iter()
+                    .find(|(n, _)| fold_name(n) == "отбор" || fold_name(n) == "filter")
+                    .map(|(_, v)| v.clone());
+                let flt = match filter_param {
+                    Some(f) if !matches!(f, Value::Undefined) => f,
+                    _ => ex.construct_by_name("Структура", &mut [])?,
+                };
+                apply_record_set_filter(ex, &v, kind, reg_name, &flt)?;
+                ex.call_method(&v, "Прочитать", &mut [], false)?;
+            } else if key.is_some_and(|k| !matches!(k, Value::Undefined)) {
                 read_movements(ex, &v, &shown_registers(&spec.desc.items, &a.name))?;
             }
             main_object = Some(v.clone());
@@ -1994,9 +2362,9 @@ pub fn open_on_server(
     let mut pfields: Vec<(String, Value)> = Vec::with_capacity(spec.parameters.len());
     for p in &spec.parameters {
         let v = match spec.parameter_types.iter().find(|(n, _)| n == p) {
-            Some((_, ty)) => {
-                initial(ex, ty, &[], None, None, None, None, &[], None).unwrap_or_default()
-            }
+            Some((_, ty)) => spec
+                .plain_initial(ex, &format!("?{p}"), ty)
+                .unwrap_or_default(),
             None => Value::Undefined,
         };
         pfields.push((p.clone(), v));
@@ -2008,6 +2376,9 @@ pub fn open_on_server(
         Some(form_model::TypeKind::Other(t)) => {
             if let Some((ObjKind::Report, "Object", name)) = applied(&t) {
                 standard.extend(report_parameters(ex, name)?);
+            } else if matches!(applied(&t), Some((_, "RecordSet", _))) {
+                let filter = ex.construct_by_name("Структура", &mut [])?;
+                standard.push(("Отбор", filter));
             } else if let Some((kind, "Object", name)) = applied(&t) {
                 let mut empty = Value::Undefined;
                 if kind.is_reference() {
@@ -2170,6 +2541,8 @@ pub fn open_on_server(
         all_items.set_form(Rc::downgrade(&o));
     }
     form.set_described_attributes(described_attributes(spec));
+    form.set_fill_attrs(spec.fill_attrs.clone());
+    form.set_form_events(spec.desc.events.clone(), spec.ext_events.clone());
     if let Some(m) = main {
         form.set_write_spec(
             &m.name,
@@ -2184,8 +2557,19 @@ pub fn open_on_server(
             .find_map(|t| t.strip_prefix("cfg:ReportObject."))
     }) {
         let purpose = form.purpose();
-        let ext = report_extension(ex, spec, report, &purpose)?;
+        let (ext, mirrored) = report_extension(
+            ex,
+            spec,
+            main.map_or("", |m| m.name.as_str()),
+            report,
+            &purpose,
+        )?;
+        let presentation = ext.variant_presentation.clone();
         form.set_report_form(ext);
+        if mirrored {
+            form.set_variant_presentation(ex, presentation)
+                .map_err(|e| ex.call_error(e))?;
+        }
     }
     form.set_date_parts(
         spec.desc
@@ -2204,6 +2588,14 @@ pub fn open_on_server(
             .attributes
             .iter()
             .filter(|a| a.ty.date.is_some() && a.ty.types.len() == 1)
+            .map(|a| a.name.clone())
+            .collect(),
+    );
+    form.set_only_numbers(
+        spec.desc
+            .attributes
+            .iter()
+            .filter(|a| a.ty.number.is_some() && a.ty.types.len() == 1)
             .map(|a| a.name.clone())
             .collect(),
     );
@@ -2242,6 +2634,7 @@ pub fn open_on_server(
             .collect(),
     );
     if spec.module.is_none() && spec.ext_modules.is_empty() {
+        load_data_settings(ex, spec, &form, None)?;
         if let Some(m) = main
             && let Some(report) =
                 m.ty.types
@@ -2250,16 +2643,13 @@ pub fn open_on_server(
         {
             report_after_create(ex, spec, &form, None, params, &m.name, report)?;
         }
-        let existing = params
-            .key
-            .as_ref()
-            .is_some_and(|k| !matches!(k, Value::Undefined));
-        load_data_settings(ex, spec, &form, None, existing)?;
         form.set_created();
         return Ok(OpenOutcome::Opened(ServerForm {
             form,
             instance: None,
             ext_instances: Vec::new(),
+            fill_attrs: spec.fill_attrs.clone(),
+            auto_fill_check: spec.auto_fill_check,
         }));
     }
     let inst = match &spec.module {
@@ -2269,6 +2659,37 @@ pub fn open_on_server(
     let mut ext_instances = Vec::with_capacity(spec.ext_modules.len());
     for em in &spec.ext_modules {
         ext_instances.push(ex.instantiate(em, ModuleContext::Form(form.clone()))?);
+    }
+    let _running = RunningGuard::enter(&form, inst.clone(), ext_instances.clone());
+    let is_record_set_main = main.is_some_and(|m| {
+        matches!(m.ty.kind(), form_model::TypeKind::Other(t) if matches!(applied(&t), Some((_, "RecordSet", _))))
+    });
+    let existing = is_record_set_main
+        || params
+            .key
+            .as_ref()
+            .is_some_and(|k| !matches!(k, Value::Undefined));
+    if existing
+        && (spec.handler("OnReadAtServer").is_some()
+            || spec
+                .ext_events
+                .iter()
+                .any(|evs| evs.iter().any(|(e, _, _)| e == "OnReadAtServer")))
+    {
+        let current = match &main_object {
+            Some(v) => data::from_form(ex, v)?.unwrap_or_else(|| v.clone()),
+            None => Value::Undefined,
+        };
+        let _ = run_event_onion(
+            ex,
+            inst.as_ref(),
+            &ext_instances,
+            spec.handler("OnReadAtServer"),
+            &spec.ext_events,
+            "OnReadAtServer",
+            vec![current],
+            false,
+        )?;
     }
     let create_out = run_event_onion(
         ex,
@@ -2284,6 +2705,7 @@ pub fn open_on_server(
         return Ok(OpenOutcome::Cancelled);
     }
     let standard = !matches!(create_out.get(1), Some(Value::Bool(false)));
+    load_data_settings(ex, spec, &form, inst.as_ref())?;
     if standard
         && let Some(m) = main
         && let Some(report) =
@@ -2293,38 +2715,14 @@ pub fn open_on_server(
     {
         report_after_create(ex, spec, &form, inst.as_ref(), params, &m.name, report)?;
     }
-    let existing = params
-        .key
-        .as_ref()
-        .is_some_and(|k| !matches!(k, Value::Undefined));
-    load_data_settings(ex, spec, &form, inst.as_ref(), existing)?;
-    if existing
-        && (spec.handler("OnReadAtServer").is_some()
-            || spec
-                .ext_events
-                .iter()
-                .any(|evs| evs.iter().any(|(e, _, _)| e == "OnReadAtServer")))
-    {
-        let current = match &main_object {
-            Some(v) => data::from_form(ex, v)?.unwrap_or_default(),
-            None => Value::Undefined,
-        };
-        let _ = run_event_onion(
-            ex,
-            inst.as_ref(),
-            &ext_instances,
-            spec.handler("OnReadAtServer"),
-            &spec.ext_events,
-            "OnReadAtServer",
-            vec![current],
-            false,
-        )?;
-    }
     form.set_created();
+    drop(_running);
     Ok(OpenOutcome::Opened(ServerForm {
         form,
         instance: inst,
         ext_instances,
+        fill_attrs: spec.fill_attrs.clone(),
+        auto_fill_check: spec.auto_fill_check,
     }))
 }
 
@@ -2344,7 +2742,13 @@ fn run_event_onion(
                  handler: &str,
                  args: &mut Vec<Value>|
      -> Result<(), Exception> {
-        let out = call_handler(ex, inst, handler, args.clone())?;
+        let owner = ext_instances
+            .iter()
+            .rev()
+            .chain(base_inst)
+            .find(|i| i.module().method(handler).is_some())
+            .unwrap_or(inst);
+        let out = call_handler(ex, owner, handler, args.clone())?;
         for (dst, src) in args.iter_mut().zip(out) {
             *dst = src;
         }
@@ -2353,9 +2757,15 @@ fn run_event_onion(
     let cancelled =
         |args: &[Value]| stop_on_cancel && matches!(args.first(), Some(Value::Bool(true)));
 
+    let found = |h: &str| {
+        ext_instances
+            .iter()
+            .chain(base_inst)
+            .any(|i| i.module().method(h).is_some())
+    };
     let override_idx = ext_events.iter().enumerate().rev().find_map(|(i, evs)| {
         evs.iter()
-            .any(|(e, _, ct)| e == event && *ct == 2)
+            .any(|(e, h, ct)| e == event && *ct == 2 && found(h))
             .then_some(i)
     });
     let floor = override_idx.map(|i| i + 1).unwrap_or(0);
@@ -2380,7 +2790,7 @@ fn run_event_onion(
             && let Some((_, h, _)) = ext_events[oi]
                 .iter()
                 .rev()
-                .find(|(e, _, ct)| e == event && *ct == 2)
+                .find(|(e, h, ct)| e == event && *ct == 2 && found(h))
         {
             apply(ex, inst, h, &mut args)?;
             if cancelled(&args) {
@@ -2409,29 +2819,32 @@ fn run_event_onion(
     Ok(args)
 }
 
+pub(crate) fn attribute_types(spec: &FormSpec, name: &str) -> Vec<String> {
+    spec.desc
+        .attributes
+        .iter()
+        .find(|a| crate::names::same(&a.name, name))
+        .map(|a| a.ty.types.clone())
+        .unwrap_or_default()
+}
+
 fn load_data_settings(
     ex: &mut Execution,
     spec: &FormSpec,
     form: &crate::form::ServerFormObject,
     inst: Option<&ModuleInstanceRef>,
-    existing: bool,
 ) -> Result<(), Exception> {
     let Some(fields) = spec.data_settings() else {
         return Ok(());
     };
-    let Some(settings) = crate::data_settings::stored(ex, &spec.name)? else {
+    let Some(settings) = crate::data_settings::stored(ex, &spec.name, &form.purpose())? else {
         return Ok(());
     };
-    if existing && spec.handler("OnReadAtServer").is_some() {
-        return Err(ex.error(bsl_vm::HostError::not_implemented(
-            "СохранениеДанныхВНастройках",
-            "загрузка данных из настроек в форме объекта с ПриЧтенииНаСервере",
-        )));
-    }
     if let (Some(inst), Some(h)) = (inst, spec.handler("BeforeLoadDataFromSettingsAtServer")) {
         call_handler(ex, inst, h, vec![settings.clone()])?;
     }
-    crate::data_settings::restore(ex, form, fields, &settings)?;
+    let types = |a: &str| attribute_types(spec, a);
+    crate::data_settings::restore(ex, form, &types, fields, &settings)?;
     if let (Some(inst), Some(h)) = (inst, spec.handler("OnLoadDataFromSettingsAtServer")) {
         call_handler(ex, inst, h, vec![settings])?;
     }
@@ -2483,7 +2896,16 @@ impl ServerForm {
         mode: Option<&str>,
         ev: &WriteEvents,
     ) -> Result<WriteOutcome, Exception> {
-        write_form(ex, &self.form, self.instance.clone(), main, mode, ev)
+        write_form_with(
+            ex,
+            &self.form,
+            self.instance.clone(),
+            main,
+            mode,
+            ev,
+            &self.fill_attrs,
+            self.auto_fill_check,
+        )
     }
 
     pub(crate) fn instance(&self) -> Option<ModuleInstanceRef> {
@@ -2498,21 +2920,52 @@ impl ServerForm {
     ) -> Result<Value, Exception> {
         for ext_inst in self.ext_instances.iter().rev() {
             if ext_inst.module().method(method).is_some() {
-                let before = self.form.set_running(Some(ext_inst.clone()));
-                let r = ex.call(ext_inst, method, args);
-                self.form.set_running(before);
-                return r;
+                let _guard = RunningGuard::enter(
+                    &self.form,
+                    self.instance.clone(),
+                    self.ext_instances.clone(),
+                );
+                return ex.call(ext_inst, method, args);
             }
         }
         match &self.instance {
             Some(inst) => {
-                let before = self.form.set_running(Some(inst.clone()));
-                let r = ex.call(inst, method, args);
-                self.form.set_running(before);
-                r
+                let _guard =
+                    RunningGuard::enter(&self.form, Some(inst.clone()), self.ext_instances.clone());
+                ex.call(inst, method, args)
             }
             None => ex.call_global(method, args),
         }
+    }
+}
+
+struct RunningGuard<'a> {
+    form: &'a ServerFormObject,
+    prev_base: Option<ModuleInstanceRef>,
+    prev_ext: Vec<ModuleInstanceRef>,
+}
+
+impl<'a> RunningGuard<'a> {
+    fn enter(
+        form: &'a ServerFormObject,
+        base: Option<ModuleInstanceRef>,
+        ext: Vec<ModuleInstanceRef>,
+    ) -> Self {
+        let prev_base = form.set_running(base);
+        let prev_ext = form.set_running_ext(ext);
+        Self {
+            form,
+            prev_base,
+            prev_ext,
+        }
+    }
+}
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.form.set_running(self.prev_base.take());
+        self.form
+            .set_running_ext(std::mem::take(&mut self.prev_ext));
     }
 }
 
@@ -2555,9 +3008,10 @@ fn record_checks(cfg: &md_model::Configuration, desc: &FormDesc) -> Vec<(String,
         .iter()
         .find(|a| a.main)
         .and_then(|a| {
-            a.ty.types
-                .iter()
-                .find_map(|t| t.strip_prefix("cfg:InformationRegisterRecordManager."))
+            a.ty.types.iter().find_map(|t| {
+                t.strip_prefix("cfg:InformationRegisterRecordManager.")
+                    .or_else(|| t.strip_prefix("cfg:InformationRegisterRecordSet."))
+            })
         })
         .and_then(|r| {
             cfg.objects
@@ -2696,6 +3150,52 @@ pub(crate) fn real_time_posting(ex: &mut Execution, object: &Value) -> Result<bo
     Ok(matches!((&day, &today), (Value::Date(a), Value::Date(b)) if a == b))
 }
 
+pub(crate) fn apply_record_set_filter(
+    ex: &mut Execution,
+    rs: &Value,
+    kind: ObjKind,
+    reg_name: &str,
+    flt: &Value,
+) -> Result<(), Exception> {
+    let mut ok = if kind == ObjKind::InformationRegister {
+        let md = ex.global_property("Метаданные")?;
+        let coll = ex.get_member(&md, "РегистрыСведений")?;
+        let reg = ex.get_member(&coll, reg_name)?;
+        let mode = ex.get_member(&reg, "РежимЗаписи")?;
+        let text = ex.present(&mode)?.to_string_lossy();
+        text == "Независимый" || text == "Independent"
+    } else {
+        false
+    };
+    let rs_filter = ex.get_member(rs, "Отбор")?;
+    if let Value::Object(o) = flt {
+        let n = o.iter_len(ex).unwrap_or(0);
+        for i in 0..n {
+            let kv = o.iter_get(ex, i).map_err(|e| ex.call_error(e))?;
+            let key = match ex.get_member(&kv, "Ключ")? {
+                Value::String(s) => s.to_string_lossy(),
+                _ => continue,
+            };
+            let val = ex.get_member(&kv, "Значение")?;
+            let Ok(item) = ex.get_member(&rs_filter, &key) else {
+                continue;
+            };
+            ex.call_method(&item, "Установить", &mut [Arg::Val(val)], false)?;
+            let folded = fold_name(&key);
+            if folded == "регистратор" || folded == "recorder" {
+                ok = true;
+            }
+        }
+    }
+    if !ok {
+        return Err(ex.error(bsl_vm::HostError::text(
+            "Неправильное условие отбора",
+            "Wrong select condition",
+        )));
+    }
+    Ok(())
+}
+
 fn all_off_object(ex: &mut Execution, form: &ServerFormObject) -> Result<bool, Exception> {
     let options = form.object_options();
     Ok(crate::proto::fo::all_off(ex, &options, &form.fo_params()))
@@ -2709,16 +3209,412 @@ pub(crate) fn write_form(
     mode: Option<&str>,
     ev: &WriteEvents,
 ) -> Result<WriteOutcome, Exception> {
+    let fill_attrs = form.fill_attrs();
+    write_form_with(ex, form, inst, main, mode, ev, &fill_attrs, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_check_form(
+    ex: &mut Execution,
+    form: &ServerFormObject,
+    inst: Option<&ModuleInstanceRef>,
+    ext_insts: &[ModuleInstanceRef],
+    main: Option<&str>,
+    events: &[(String, String)],
+    ext_events: &[Vec<(String, String, u8)>],
+    fill_attrs: &[FormFillAttr],
+) -> Result<bool, Exception> {
+    let main_obj = if let Some(main_name) = main {
+        if let Some(data) = form.attribute(main_name) {
+            if data::applied_name(ex, &data).is_some_and(|n| n.contains("НаборЗаписей."))
+            {
+                Some(data)
+            } else {
+                data::from_form(ex, &data)?
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ev = WriteEvents {
+        events,
+        command: false,
+    };
+    check_form_filling(
+        ex,
+        form,
+        inst,
+        ext_insts,
+        main,
+        main_obj.as_ref(),
+        &ev,
+        ext_events,
+        fill_attrs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_form_filling(
+    ex: &mut Execution,
+    form: &ServerFormObject,
+    inst: Option<&ModuleInstanceRef>,
+    ext_insts: &[ModuleInstanceRef],
+    main: Option<&str>,
+    main_obj: Option<&Value>,
+    ev: &WriteEvents,
+    ext_events: &[Vec<(String, String, u8)>],
+    fill_attrs: &[FormFillAttr],
+) -> Result<bool, Exception> {
+    let mut filled = true;
+    let checked_arr = ex.construct_by_name("Массив", &mut [])?;
+    if fill_attrs.is_empty() {
+        if let (Some(main_name), Some(_)) = (main, main_obj) {
+            ex.call_method(
+                &checked_arr,
+                "Добавить",
+                &mut [Arg::Val(Value::from(main_name))],
+                false,
+            )?;
+        }
+    } else {
+        for a in fill_attrs {
+            if form.attribute(&a.name).is_none() {
+                continue;
+            }
+            if (a.is_main && main_obj.is_some()) || a.fill_check {
+                ex.call_method(
+                    &checked_arr,
+                    "Добавить",
+                    &mut [Arg::Val(Value::from(a.name.as_str()))],
+                    false,
+                )?;
+            } else {
+                for (cn, _, col_fc) in &a.columns {
+                    if *col_fc {
+                        let path = format!("{}.{cn}", a.name);
+                        ex.call_method(
+                            &checked_arr,
+                            "Добавить",
+                            &mut [Arg::Val(Value::from(path.as_str()))],
+                            false,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    let has_ext_handler = ext_events.iter().any(|evs| {
+        evs.iter()
+            .any(|(e, _, _)| e == "FillCheckProcessingAtServer")
+    });
+    let base_handler = ev.handler("FillCheckProcessingAtServer");
+    let checked_arr = if base_handler.is_some() || has_ext_handler {
+        let out = run_event_onion(
+            ex,
+            inst,
+            ext_insts,
+            base_handler,
+            ext_events,
+            "FillCheckProcessingAtServer",
+            vec![Value::Bool(false), checked_arr.clone()],
+            false,
+        )?;
+        if matches!(out.first(), Some(Value::Bool(true))) {
+            filled = false;
+        }
+        out.get(1).cloned().unwrap_or(checked_arr)
+    } else {
+        checked_arr
+    };
+    let mut set: Vec<String> = Vec::new();
+    let count = match ex.call_method(&checked_arr, "Количество", &mut [], true) {
+        Ok(Value::Number(n)) => n.trunc_to_i64_saturating(),
+        _ => 0,
+    };
+    for i in 0..count {
+        if let Value::String(s) = ex.call_method(
+            &checked_arr,
+            "Получить",
+            &mut [Arg::Val(Value::from(i))],
+            true,
+        )? {
+            set.push(fold_name(&s.to_string_lossy()));
+        }
+    }
+    let in_set = |name: &str| {
+        let f = fold_name(name);
+        set.iter().any(|s| s == &f)
+    };
+    let main_in_set = |name: &str| {
+        if in_set(name) {
+            return true;
+        }
+        match fold_name(name).as_str() {
+            "объект" => in_set("Object"),
+            "object" => in_set("Объект"),
+            "отчет" => in_set("Report"),
+            "report" => in_set("Отчет"),
+            "обработка" => in_set("DataProcessor"),
+            "dataprocessor" => in_set("Обработка"),
+            "запись" => in_set("Record"),
+            "record" => in_set("Запись"),
+            "набор" => in_set("RecordSet"),
+            "recordset" => in_set("Набор"),
+            _ => false,
+        }
+    };
+    let check_main = |ex: &mut Execution, object: &Value| -> Result<Option<bool>, Exception> {
+        if let Some(ok) = record_manager_filled(ex, object, &form.record_checks())? {
+            return Ok(Some(ok));
+        }
+        if let Some(ok) = record_set_filled(ex, object, &form.record_checks())? {
+            return Ok(Some(ok));
+        }
+        let has_iface = data::applied_name(ex, object).is_some()
+            || object.type_id() == crate::names::type_id("НаборКонстант");
+        if !has_iface {
+            return Ok(None);
+        }
+        Ok(Some(matches!(
+            ex.call_method(object, "ПроверитьЗаполнение", &mut [], true)?,
+            Value::Bool(true)
+        )))
+    };
+    let report_form_field =
+        |ex: &mut Execution, field_path: &str, title: &str| -> Result<(), Exception> {
+            let text = match ex.lang() {
+                Lang::En => format!("\"{title}\" is a required field."),
+                Lang::Ru => format!("Поле \"{title}\" не заполнено."),
+            };
+            let m = ex.construct_by_name("СообщениеПользователю", &mut [])?;
+            ex.set_member(&m, "Текст", Value::from(text.as_str()))?;
+            ex.set_member(&m, "Поле", Value::from(field_path))?;
+            ex.call_method(&m, "Сообщить", &mut [], false)?;
+            Ok(())
+        };
+    let added: Vec<(String, String)> = form
+        .attribute_changes()
+        .added
+        .iter()
+        .map(|a| {
+            let title = if a.title.is_empty() {
+                a.name.clone()
+            } else {
+                a.title.clone()
+            };
+            (a.name.clone(), title)
+        })
+        .collect();
+    if fill_attrs.is_empty() {
+        if let (Some(main_name), Some(object)) = (main, main_obj)
+            && main_in_set(main_name)
+        {
+            match check_main(ex, object)? {
+                Some(false) => filled = false,
+                Some(true) => {}
+                None => {
+                    let val = form.attribute(main_name).unwrap_or_default();
+                    if !matches!(
+                        ex.call_global("ЗначениеЗаполнено", &mut [Arg::Val(val)])?,
+                        Value::Bool(true)
+                    ) {
+                        report_form_field(ex, main_name, main_name)?;
+                        filled = false;
+                    }
+                }
+            }
+        }
+        for (name, title) in &added {
+            if in_set(name) {
+                let val = form.attribute(name).unwrap_or_default();
+                if !matches!(
+                    ex.call_global("ЗначениеЗаполнено", &mut [Arg::Val(val)])?,
+                    Value::Bool(true)
+                ) {
+                    report_form_field(ex, name, title)?;
+                    filled = false;
+                }
+            }
+        }
+        return Ok(filled);
+    }
+    for a in fill_attrs {
+        if form.attribute(&a.name).is_none() {
+            continue;
+        }
+        if a.is_main {
+            if main_in_set(&a.name) {
+                if let Some(object) = main_obj
+                    && let Some(ok) = check_main(ex, object)?
+                {
+                    if !ok {
+                        filled = false;
+                    }
+                    continue;
+                }
+                let val = form.attribute(&a.name).unwrap_or_default();
+                if !matches!(
+                    ex.call_global("ЗначениеЗаполнено", &mut [Arg::Val(val)])?,
+                    Value::Bool(true)
+                ) {
+                    report_form_field(ex, &a.name, &a.title)?;
+                    filled = false;
+                }
+            }
+            continue;
+        }
+        if in_set(&a.name) {
+            let val = form.attribute(&a.name).unwrap_or_default();
+            if !matches!(
+                ex.call_global("ЗначениеЗаполнено", &mut [Arg::Val(val)])?,
+                Value::Bool(true)
+            ) {
+                report_form_field(ex, &a.name, &a.title)?;
+                filled = false;
+            }
+        }
+        if !a.columns.is_empty()
+            && let Some(Value::Object(o)) = form.attribute(&a.name)
+            && let Some(coll) = o.as_any().downcast_ref::<data::FormColl>()
+        {
+            let active_cols: Vec<(&str, &str)> = a
+                .columns
+                .iter()
+                .filter(|(cn, _, _)| in_set(&format!("{}.{cn}", a.name)))
+                .map(|(cn, ct, _)| (cn.as_str(), ct.as_str()))
+                .collect();
+            if !active_cols.is_empty() {
+                for (row_idx, row) in coll.rows().iter().enumerate() {
+                    for &(cn, ctitle) in &active_cols {
+                        let v = row.value(cn).unwrap_or_default();
+                        if !matches!(
+                            ex.call_global("ЗначениеЗаполнено", &mut [Arg::Val(v)])?,
+                            Value::Bool(true)
+                        ) {
+                            let cell_path = format!("{}[{row_idx}].{cn}", a.name);
+                            report_form_field(ex, &cell_path, ctitle)?;
+                            filled = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (name, title) in &added {
+        if in_set(name) {
+            let val = form.attribute(name).unwrap_or_default();
+            if !matches!(
+                ex.call_global("ЗначениеЗаполнено", &mut [Arg::Val(val)])?,
+                Value::Bool(true)
+            ) {
+                report_form_field(ex, name, title)?;
+                filled = false;
+            }
+        }
+    }
+    Ok(filled)
+}
+
+fn record_set_filled(
+    ex: &mut Execution,
+    object: &Value,
+    checks: &[(String, String)],
+) -> Result<Option<bool>, Exception> {
+    let Some(name) = data::applied_name(ex, object) else {
+        return Ok(None);
+    };
+    if !name.starts_with("РегистрСведенийНаборЗаписей.") {
+        return Ok(None);
+    }
+    let count = match ex.call_method(object, "Количество", &mut [], true)? {
+        Value::Number(n) => n.trunc_to_i64_saturating(),
+        _ => 0,
+    };
+    let mut ok = true;
+    for i in 0..count {
+        let rec = ex.index_get(object, &Value::from(i))?;
+        for (field, shown) in checks {
+            let v = ex.get_member(&rec, field)?;
+            if matches!(
+                ex.call_global("ЗначениеЗаполнено", &mut [Arg::Val(v)])?,
+                Value::Bool(true)
+            ) {
+                continue;
+            }
+            ok = false;
+            let text = appobj::errors::render(
+                appobj::errors::keys::RECORD_VALUE_NOT_FILLED,
+                &[shown.as_str(), &(i + 1).to_string()],
+                ex.lang(),
+            );
+            let m = ex.construct_by_name("СообщениеПользователю", &mut [])?;
+            ex.set_member(&m, "Текст", Value::from(text.as_str()))?;
+            ex.set_member(&m, "Поле", Value::from(format!("[{i}].{field}").as_str()))?;
+            ex.call_method(&m, "Сообщить", &mut [], false)?;
+        }
+    }
+    Ok(Some(ok))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_form_with(
+    ex: &mut Execution,
+    form: &ServerFormObject,
+    inst: Option<ModuleInstanceRef>,
+    main: &str,
+    mode: Option<&str>,
+    ev: &WriteEvents,
+    fill_attrs: &[FormFillAttr],
+    auto_fill_check: bool,
+) -> Result<WriteOutcome, Exception> {
     let data = form.attribute(main).unwrap_or_default();
-    let object = data::from_form(ex, &data)?.unwrap_or_default();
+    let is_record_set = data::applied_name(ex, &data).is_some_and(|n| n.contains("НаборЗаписей."));
+    let new_record = data::has_source_key(&data)
+        && matches!(
+            ex.get_member(&data, "ИсходныйКлючЗаписи"),
+            Ok(Value::String(s)) if s.is_empty()
+        );
+    let object = if is_record_set {
+        data.clone()
+    } else {
+        let obj = data::from_form(ex, &data)?.unwrap_or_default();
+        if new_record
+            && let Some(reg) = data::applied_name(ex, &obj).and_then(|n| {
+                n.strip_prefix("РегистрСведенийМенеджерЗаписи.")
+                    .map(str::to_string)
+            })
+            && let Ok(regs) = ex.global_property("РегистрыСведений")
+            && let Ok(mgr) = ex.get_member(&regs, &reg)
+            && let Ok(fresh) = ex.call_method(&mgr, "СоздатьМенеджерЗаписи", &mut [], true)
+        {
+            if let Value::Object(o) = &data
+                && let Ok(Some(names)) = o.property_names(ex, 0)
+            {
+                for n in names {
+                    let s = n.to_string_lossy();
+                    if s != "ИсходныйКлючЗаписи"
+                        && let Ok(v) = ex.get_member(&data, &s)
+                    {
+                        let _ = ex.set_member(&fresh, &s, v);
+                    }
+                }
+            }
+            fresh
+        } else {
+            obj
+        }
+    };
     if mode == Some("Posting") {
         appobj::objects::fresh_movements(&object);
     }
     if mode.is_some() {
         timed_now(ex, &object)?;
     }
-    let mut checked = mode.is_none_or(|m| m == "Posting")
-        || (mode == Some("Write") && posting_denied(ex, &object)?);
+    let mut checked = auto_fill_check
+        && (mode.is_none_or(|m| m == "Posting")
+            || (mode == Some("Write") && posting_denied(ex, &object)?));
     if checked && all_off_object(ex, form)? {
         if !ev.command {
             return Err(ex.error(bsl_vm::HostError::not_implemented(
@@ -2734,27 +3630,19 @@ pub(crate) fn write_form(
         }
         checked = false;
     }
-    let mut filled = true;
-    if checked && let (Some(inst), Some(h)) = (&inst, ev.handler("FillCheckProcessingAtServer")) {
-        let checked = ex.construct_by_name("Массив", &mut [])?;
-        let out = call_handler(ex, inst, h, vec![Value::Bool(false), checked])?;
-        if matches!(out.first(), Some(Value::Bool(true))) {
-            filled = false;
-        }
-    }
-    if checked {
-        let ok = match record_manager_filled(ex, &object, &form.record_checks())? {
-            Some(ok) => ok,
-            None => matches!(
-                ex.call_method(&object, "ПроверитьЗаполнение", &mut [], true)?,
-                Value::Bool(true)
-            ),
-        };
-        if !ok {
-            filled = false;
-        }
-    }
-    if !filled {
+    if checked
+        && !check_form_filling(
+            ex,
+            form,
+            inst.as_ref(),
+            &[],
+            Some(main),
+            Some(&object),
+            ev,
+            &[],
+            fill_attrs,
+        )?
+    {
         return Ok(WriteOutcome::NotFilled);
     }
     let params = ex.construct_by_name("Структура", &mut [])?;
@@ -2821,36 +3709,56 @@ pub(crate) fn write_form(
             return Ok(WriteOutcome::Cancelled);
         }
     }
-    let new_record = data::has_source_key(&data)
-        && matches!(
-            ex.get_member(&data, "ИсходныйКлючЗаписи"),
-            Ok(Value::String(s)) if s.is_empty()
-        );
-    match doc_mode {
-        Some((m, Some(p))) => {
-            ex.call_method(&object, "Записать", &mut [Arg::Val(m), Arg::Val(p)], false)?
+    let in_tx = ex.call_global("НачатьТранзакцию", &mut []).is_ok();
+    let tx_outcome = (|| -> Result<bool, Exception> {
+        match doc_mode {
+            Some((m, Some(p))) => {
+                ex.call_method(&object, "Записать", &mut [Arg::Val(m), Arg::Val(p)], false)?
+            }
+            Some((m, _)) => ex.call_method(&object, "Записать", &mut [Arg::Val(m)], false)?,
+            None if new_record => ex.call_method(
+                &object,
+                "Записать",
+                &mut [Arg::Val(Value::Bool(false))],
+                false,
+            )?,
+            None => ex.call_method(&object, "Записать", &mut [], false)?,
+        };
+        if let (Some(inst), Some(h)) = (&inst, ev.handler("OnWriteAtServer")) {
+            let out = call_handler(
+                ex,
+                inst,
+                h,
+                vec![Value::Bool(false), object.clone(), params.clone()],
+            )?;
+            if matches!(out.first(), Some(Value::Bool(true))) {
+                return Ok(false);
+            }
         }
-        Some((m, _)) => ex.call_method(&object, "Записать", &mut [Arg::Val(m)], false)?,
-        None if new_record => ex.call_method(
-            &object,
-            "Записать",
-            &mut [Arg::Val(Value::Bool(false))],
-            false,
-        )?,
-        None => ex.call_method(&object, "Записать", &mut [], false)?,
-    };
-    if let (Some(inst), Some(h)) = (&inst, ev.handler("OnWriteAtServer")) {
-        let out = call_handler(
-            ex,
-            inst,
-            h,
-            vec![Value::Bool(false), object.clone(), params.clone()],
-        )?;
-        if matches!(out.first(), Some(Value::Bool(true))) {
+        Ok(true)
+    })();
+    match tx_outcome {
+        Ok(true) => {
+            if in_tx {
+                ex.call_global("ЗафиксироватьТранзакцию", &mut [])?;
+            }
+        }
+        Ok(false) => {
+            if in_tx {
+                let _ = ex.call_global("ОтменитьТранзакцию", &mut []);
+            }
             return Ok(WriteOutcome::Cancelled);
         }
+        Err(e) => {
+            if in_tx {
+                let _ = ex.call_global("ОтменитьТранзакцию", &mut []);
+            }
+            return Err(e);
+        }
     }
-    data::fill_form(ex, &object, &data)?;
+    if !is_record_set {
+        data::fill_form(ex, &object, &data)?;
+    }
     if let (Some(inst), Some(h)) = (&inst, ev.handler("AfterWriteAtServer")) {
         call_handler(ex, inst, h, vec![object.clone(), params])?;
     }

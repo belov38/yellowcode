@@ -459,6 +459,11 @@ impl Infobase {
         let mut read_only = Vec::new();
         let kept_schema = MaybeCharged::Legacy(Arc::clone(&schema));
         let main_schema = Arc::clone(&schema);
+        let mut extension_rows = false;
+        let mut extension_rows_checked = false;
+        let mut extension_model_refusal = None;
+        let mut extension_templates = std::collections::HashMap::new();
+        let mut composed = false;
         let mut composable = false;
         let (map, config) = if opts.mode == OpenMode::Raw {
             write_refusal = Some("raw mode".to_string());
@@ -472,7 +477,7 @@ impl Infobase {
                 opts.restore_modules.clone(),
             )? {
                 None => (StorageMap::from_schema(schema)?, None),
-                Some(cfg) => {
+                Some(mut cfg) => {
                     let warn = opts.schema_check == SchemaCheck::Warn;
                     let base = present_service_tables(&seed().schema, &dbnames);
                     let built = rules::build(
@@ -485,42 +490,156 @@ impl Infobase {
                     )?;
                     let actual = Arc::clone(&schema);
                     let mut diff = check_schema(&built, &actual);
-                    let mut left_out = Vec::new();
-                    let mut map = if diff.is_empty() {
-                        StorageMap::new(schema, &built)?
-                    } else if warn {
-                        let (map, notes) = StorageMap::new_lenient(schema, &built)?;
-                        left_out.clone_from(&notes);
-                        diff.extend(notes);
-                        map
-                    } else {
+                    if !diff.is_empty() && !warn {
                         return Err(Error::SchemaMismatch(diff));
-                    };
-                    map.set_scheduled_jobs(rules::scheduled_job_links(&cfg, &dbnames));
-                    let pinned_open = opts.warn_write.is_some();
-                    if let Some(request) = &opts.warn_write {
-                        (pinned, closed) = pin::check_pin(
-                            &request.pin,
-                            &built,
-                            &actual,
-                            &left_out,
-                            &map,
-                            raw.db(),
-                        )?;
                     }
-                    read_only = read_only_objects(&built, &actual, &map);
                     composable = diff.is_empty() && built.skipped.is_empty();
-                    if !diff.is_empty() {
-                        if !pinned_open {
-                            write_refusal
-                                .get_or_insert_with(|| "schema differs from the rules".to_string());
+                    let mut rebuilt_map: Option<StorageMap> = None;
+                    let mut main_built = Some(built);
+                    if composable {
+                        if let Some(t) = actual.table("ExtensionsInfo") {
+                            let phys = ibschema::columns::phys_table_name(t, None);
+                            if !raw.has_table(&phys) {
+                                return Err(Error::Inconsistent(format!(
+                                    "ExtensionsInfo is in DBSCHEMA but the 1CD has no table {phys}"
+                                )));
+                            }
+                            extension_rows = raw.has_rows(&phys)?;
+                            if !extension_rows {
+                                extension_logic = crate::extensions::ExtensionLogic::default();
+                            }
+                        } else {
+                            extension_logic = crate::extensions::ExtensionLogic::default();
                         }
-                        warnings.push(Warning::SchemaMismatch(diff));
+                        extension_rows_checked = true;
+                        if extension_storage || extension_rows {
+                            match crate::extensions::prepare_compose(
+                                &raw,
+                                &cfg,
+                                extension_schema.as_ref(),
+                                &dbnames,
+                                opts.load_profile,
+                            ) {
+                                Ok(prepared) if !prepared.storage_changed() => {
+                                    match prepared.apply_unchanged(&mut cfg) {
+                                        Ok(templates) => {
+                                            composed = true;
+                                            extension_templates = templates;
+                                        }
+                                        Err(why) => {
+                                            extension_model_refusal = Some(why);
+                                        }
+                                    }
+                                }
+                                Ok(prepared) => {
+                                    main_built = None;
+                                    match prepared.finish_rebuilt(
+                                        &mut cfg,
+                                        &main_schema,
+                                        extension_schema.as_ref(),
+                                        &dbnames,
+                                        &base,
+                                    ) {
+                                        Ok(rebuilt) => {
+                                            let merged_arc = Arc::new(rebuilt.schema);
+                                            match StorageMap::new(
+                                                Arc::clone(&merged_arc),
+                                                &rebuilt.built,
+                                            ) {
+                                                Ok(mut map) => {
+                                                    map.set_scheduled_jobs(
+                                                        rules::scheduled_job_links(&cfg, &dbnames),
+                                                    );
+                                                    read_only = read_only_objects(
+                                                        &rebuilt.built,
+                                                        &merged_arc,
+                                                        &map,
+                                                    );
+                                                    if let Some(request) = &opts.warn_write {
+                                                        (pinned, closed) = pin::check_pin(
+                                                            &request.pin,
+                                                            &rebuilt.built,
+                                                            &merged_arc,
+                                                            &[],
+                                                            &map,
+                                                            raw.db(),
+                                                        )?;
+                                                    }
+                                                    composed = true;
+                                                    extension_templates = rebuilt.templates;
+                                                    rebuilt_map = Some(map);
+                                                }
+                                                Err(e) => {
+                                                    rebuilt.rollback.undo(&mut cfg);
+                                                    extension_model_refusal = Some(format!(
+                                                        "the storage map of the model with the extensions: {e}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Err(why) => {
+                                            extension_model_refusal = Some(why);
+                                        }
+                                    }
+                                }
+                                Err(why) => {
+                                    extension_model_refusal = Some(why);
+                                }
+                            }
+                        }
                     }
-                    if !built.skipped.is_empty() {
-                        write_refusal.get_or_insert_with(|| "kinds without rules".to_string());
-                        warnings.push(Warning::UnsupportedObjects(built.skipped.clone()));
-                    }
+                    let map = match rebuilt_map {
+                        Some(map) => map,
+                        None => {
+                            let built = match main_built {
+                                Some(b) => b,
+                                None => rules::build(
+                                    &cfg,
+                                    &mut dbnames.clone(),
+                                    &base,
+                                    &RulesOptions {
+                                        skip_unsupported: warn,
+                                    },
+                                )?,
+                            };
+                            let mut left_out = Vec::new();
+                            let mut map = if diff.is_empty() {
+                                StorageMap::new(schema, &built)?
+                            } else {
+                                let (map, notes) = StorageMap::new_lenient(schema, &built)?;
+                                left_out.clone_from(&notes);
+                                diff.extend(notes);
+                                map
+                            };
+                            map.set_scheduled_jobs(rules::scheduled_job_links(&cfg, &dbnames));
+                            let pinned_open = opts.warn_write.is_some();
+                            if let Some(request) = &opts.warn_write {
+                                (pinned, closed) = pin::check_pin(
+                                    &request.pin,
+                                    &built,
+                                    &actual,
+                                    &left_out,
+                                    &map,
+                                    raw.db(),
+                                )?;
+                            }
+                            read_only = read_only_objects(&built, &actual, &map);
+                            if !diff.is_empty() {
+                                if !pinned_open {
+                                    write_refusal.get_or_insert_with(|| {
+                                        "schema differs from the rules".to_string()
+                                    });
+                                }
+                                warnings.push(Warning::SchemaMismatch(diff));
+                            }
+                            if !built.skipped.is_empty() {
+                                write_refusal
+                                    .get_or_insert_with(|| "kinds without rules".to_string());
+                                warnings.push(Warning::UnsupportedObjects(built.skipped.clone()));
+                            }
+                            map
+                        }
+                    };
                     (map, Some(Arc::new(cfg)))
                 }
             }
@@ -556,54 +675,32 @@ impl Infobase {
                 )));
             }
         }
-        let mut extension_rows = false;
-        if let Some(t) = map
-            .table_by_name("ExtensionsInfo")
-            .and_then(|id| map.tables().get(id.0 as usize))
-        {
-            if !raw.has_table(&t.phys) {
-                return Err(Error::Inconsistent(format!(
-                    "ExtensionsInfo is in DBSCHEMA but the 1CD has no table {}",
-                    t.phys
-                )));
-            }
-            let rows = raw.has_rows(&t.phys)?;
-            extension_rows = rows;
-            if rows && !extension_storage {
-                warnings.push(Warning::Extensions);
-            }
-            if !rows {
+        if !extension_rows_checked {
+            if let Some(t) = map
+                .table_by_name("ExtensionsInfo")
+                .and_then(|id| map.tables().get(id.0 as usize))
+            {
+                if !raw.has_table(&t.phys) {
+                    return Err(Error::Inconsistent(format!(
+                        "ExtensionsInfo is in DBSCHEMA but the 1CD has no table {}",
+                        t.phys
+                    )));
+                }
+                let rows = raw.has_rows(&t.phys)?;
+                extension_rows = rows;
+                if !rows {
+                    extension_logic = crate::extensions::ExtensionLogic::default();
+                }
+            } else {
                 extension_logic = crate::extensions::ExtensionLogic::default();
             }
-        } else {
-            extension_logic = crate::extensions::ExtensionLogic::default();
         }
-        let mut extension_model_refusal = None;
-        let mut extension_templates = std::collections::HashMap::new();
-        let mut composed = false;
-        let (map, config) = match config {
-            Some(cfg) if extension_storage || extension_rows => {
-                match Self::compose_extensions(
-                    &raw,
-                    &cfg,
-                    &main_schema,
-                    extension_schema.as_ref(),
-                    &dbnames,
-                    composable,
-                ) {
-                    Ok((map, model, templates)) => {
-                        composed = true;
-                        extension_templates = templates;
-                        (map, Some(Arc::new(model)))
-                    }
-                    Err(why) => {
-                        extension_model_refusal = Some(why);
-                        (map, Some(cfg))
-                    }
-                }
-            }
-            config => (map, config),
-        };
+        if extension_rows && !extension_storage {
+            warnings.push(Warning::Extensions);
+        }
+        if config.is_some() && !composable && (extension_storage || extension_rows) {
+            extension_model_refusal = Some("the main model differs from the rules".into());
+        }
         if legacy {
             warnings.push(Warning::ReadOnlyFormat("8.2.14 format".into()));
         }
@@ -664,32 +761,6 @@ impl Infobase {
             schema: kept_schema,
             metadata: None,
         })
-    }
-
-    fn compose_extensions(
-        raw: &RawIb,
-        main: &Configuration,
-        schema: &LogicalSchema,
-        extension: Option<&LogicalSchema>,
-        dbnames: &DbNames,
-        composable: bool,
-    ) -> std::result::Result<
-        (
-            StorageMap,
-            Configuration,
-            std::collections::HashMap<brace::Guid, mdconf::templates::Template>,
-        ),
-        String,
-    > {
-        if !composable {
-            return Err("the main model differs from the rules".into());
-        }
-        let base = present_service_tables(&seed().schema, dbnames);
-        let composed = crate::extensions::compose(raw, main, schema, extension, dbnames, &base)?;
-        let mut map = StorageMap::new(Arc::new(composed.schema), &composed.built)
-            .map_err(|e| format!("the storage map of the model with the extensions: {e}"))?;
-        map.set_scheduled_jobs(rules::scheduled_job_links(&composed.config, dbnames));
-        Ok((map, composed.config, composed.templates))
     }
 
     fn open_metered(
@@ -756,21 +827,30 @@ impl Infobase {
             warnings.push(Warning::Extensions);
         }
         let mut extension_rows = false;
+        let mut extension_rows_checked = false;
+        let mut extension_model_refusal = None;
+        let mut effective_schema_len = schema_len;
         let mut composable = false;
 
         let mut write_refusal = None;
         let mut read_only = Vec::new();
-        let plain_map = |grow: &dyn Fn(u64, bool) -> Result<()>| -> Result<StorageMap> {
+        let plain_map = |grow: &dyn Fn(u64, bool) -> Result<()>,
+                         schema: &memory_budget::Charged<Arc<LogicalSchema>>|
+         -> Result<StorageMap> {
             grow(model::PER_MAP_BYTE.saturating_mul(schema_len), true)?;
-            Ok(StorageMap::from_schema(Arc::clone(&schema))?)
+            Ok(StorageMap::from_schema(Arc::clone(schema))?)
         };
-        let (map, config) = if opts.mode == OpenMode::Raw {
+        let (map, config, schema, old_schema) = if opts.mode == OpenMode::Raw {
             write_refusal = Some("raw mode".to_string());
-            (plain_map(&grow)?, None)
+            let map = plain_map(&grow, &schema)?;
+            (map, None, schema, None)
         } else {
             match load_config_metered(&txn, &budget, &lease)? {
-                None => (plain_map(&grow)?, None),
-                Some((cfg, entries)) => {
+                None => {
+                    let map = plain_map(&grow, &schema)?;
+                    (map, None, schema, None)
+                }
+                Some((mut cfg, entries)) => {
                     let (decoded, inflated) = lease.admitted();
                     probe_input("entries", entries);
                     probe_input("decoded_entries", decoded);
@@ -800,33 +880,181 @@ impl Infobase {
                             skip_unsupported: warn,
                         },
                     )?;
-                    drop(base);
                     let mut diff = check_schema(&built, &schema);
-                    probe("open:map");
-                    grow(model::PER_MAP_BYTE.saturating_mul(schema_len), true)?;
-                    let map = if diff.is_empty() {
-                        StorageMap::new(Arc::clone(&schema), &built)?
-                    } else if warn {
-                        let (map, notes) = StorageMap::new_lenient(Arc::clone(&schema), &built)?;
-                        diff.extend(notes);
-                        map
-                    } else {
+                    if !diff.is_empty() && !warn {
                         return Err(Error::SchemaMismatch(diff));
-                    };
-                    read_only = read_only_objects(&built, &schema, &map);
+                    }
                     composable = diff.is_empty() && built.skipped.is_empty();
-                    if !diff.is_empty() {
-                        write_refusal
-                            .get_or_insert_with(|| "schema differs from the rules".to_string());
-                        warnings.push(Warning::SchemaMismatch(diff));
+                    let mut main_built = Some(built);
+                    let mut composed_map: Option<(
+                        StorageMap,
+                        memory_budget::Charged<Arc<LogicalSchema>>,
+                    )> = None;
+                    let mut probed_map = false;
+                    if composable {
+                        if let Some(t) = schema.table("ExtensionsInfo") {
+                            let phys = ibschema::columns::phys_table_name(t, None);
+                            if txn.find_table(&phys)?.is_none() {
+                                return Err(Error::Inconsistent(format!(
+                                    "ExtensionsInfo is in DBSCHEMA but the 1CD has no table {phys}"
+                                )));
+                            }
+                            extension_rows = has_rows_in_budgeted(&txn, &phys, &budget)?;
+                        }
+                        extension_rows_checked = true;
+                        if extension_storage || extension_rows {
+                            match crate::extensions::prepare_compose_metered(
+                                crate::extensions::MeteredComposePrepare {
+                                    txn: &txn,
+                                    budget: &budget,
+                                    lease: &lease,
+                                    main: &cfg,
+                                    extension: extension_schema.as_deref(),
+                                    dbnames: &dbnames,
+                                    names_len,
+                                },
+                            ) {
+                                Ok(prepared) if !prepared.storage_changed() => {
+                                    match prepared.apply_unchanged(&mut cfg) {
+                                        Ok(()) => {}
+                                        Err(crate::extensions::ComposeError::Memory(e)) => {
+                                            return Err(Error::Memory(e));
+                                        }
+                                        Err(crate::extensions::ComposeError::Refused(why)) => {
+                                            extension_model_refusal = Some(why);
+                                        }
+                                    }
+                                }
+                                Ok(prepared) => {
+                                    main_built = None;
+                                    lease.shrink(rules_bytes).map_err(memory)?;
+                                    match prepared.finish_rebuilt(
+                                        &budget,
+                                        &mut cfg,
+                                        &schema,
+                                        extension_schema.as_deref(),
+                                        &dbnames,
+                                        &base,
+                                        names_len,
+                                        schema_len,
+                                        ext_schema_len,
+                                    ) {
+                                        Ok(mut rebuilt) => {
+                                            probe("open:map");
+                                            probed_map = true;
+                                            let new_map_bytes = model::PER_MAP_BYTE
+                                                .saturating_mul(rebuilt.schema_len);
+                                            match rebuilt.guard.grow(new_map_bytes) {
+                                                Err(crate::extensions::ComposeError::Memory(e)) => {
+                                                    rebuilt.rollback.undo(&mut cfg);
+                                                    return Err(Error::Memory(e));
+                                                }
+                                                Err(crate::extensions::ComposeError::Refused(
+                                                    why,
+                                                )) => {
+                                                    rebuilt.rollback.undo(&mut cfg);
+                                                    extension_model_refusal = Some(why);
+                                                }
+                                                Ok(()) => {
+                                                    match StorageMap::new(
+                                                        Arc::clone(&rebuilt.schema),
+                                                        &rebuilt.built,
+                                                    ) {
+                                                        Ok(map) => {
+                                                            read_only = read_only_objects(
+                                                                &rebuilt.built,
+                                                                &rebuilt.schema,
+                                                                &map,
+                                                            );
+                                                            let new_schema_len = rebuilt.schema_len;
+                                                            let new_schema = rebuilt.schema;
+                                                            drop(rebuilt.built);
+                                                            drop(rebuilt.guard);
+                                                            grow(new_map_bytes, true)?;
+                                                            effective_schema_len = new_schema_len;
+                                                            composed_map = Some((map, new_schema));
+                                                        }
+                                                        Err(e) => {
+                                                            drop(rebuilt.built);
+                                                            drop(rebuilt.guard);
+                                                            rebuilt.rollback.undo(&mut cfg);
+                                                            extension_model_refusal = Some(
+                                                                format!(
+                                                                    "the storage map of the model with the extensions: {e}"
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(crate::extensions::ComposeError::Memory(e)) => {
+                                            return Err(Error::Memory(e));
+                                        }
+                                        Err(crate::extensions::ComposeError::Refused(why)) => {
+                                            extension_model_refusal = Some(why);
+                                        }
+                                    }
+                                }
+                                Err(crate::extensions::ComposeError::Memory(e)) => {
+                                    return Err(Error::Memory(e));
+                                }
+                                Err(crate::extensions::ComposeError::Refused(why)) => {
+                                    extension_model_refusal = Some(why);
+                                }
+                            }
+                        }
                     }
-                    if !built.skipped.is_empty() {
-                        write_refusal.get_or_insert_with(|| "kinds without rules".to_string());
-                        warnings.push(Warning::UnsupportedObjects(built.skipped.clone()));
+                    match composed_map {
+                        Some((map, new_schema)) => {
+                            drop(base);
+                            (map, Some(Arc::new(cfg)), new_schema, Some(schema))
+                        }
+                        None => {
+                            let built = match main_built {
+                                Some(b) => b,
+                                None => {
+                                    grow(rules_bytes, false)?;
+                                    rules::build(
+                                        &cfg,
+                                        &mut (*dbnames).clone(),
+                                        &base,
+                                        &RulesOptions {
+                                            skip_unsupported: warn,
+                                        },
+                                    )?
+                                }
+                            };
+                            drop(base);
+                            if !probed_map {
+                                probe("open:map");
+                            }
+                            grow(model::PER_MAP_BYTE.saturating_mul(schema_len), true)?;
+                            let map = if diff.is_empty() {
+                                StorageMap::new(Arc::clone(&schema), &built)?
+                            } else {
+                                let (map, notes) =
+                                    StorageMap::new_lenient(Arc::clone(&schema), &built)?;
+                                diff.extend(notes);
+                                map
+                            };
+                            read_only = read_only_objects(&built, &schema, &map);
+                            if !diff.is_empty() {
+                                write_refusal.get_or_insert_with(|| {
+                                    "schema differs from the rules".to_string()
+                                });
+                                warnings.push(Warning::SchemaMismatch(diff));
+                            }
+                            if !built.skipped.is_empty() {
+                                write_refusal
+                                    .get_or_insert_with(|| "kinds without rules".to_string());
+                                warnings.push(Warning::UnsupportedObjects(built.skipped.clone()));
+                            }
+                            drop(built);
+                            lease.shrink(rules_bytes).map_err(memory)?;
+                            (map, Some(Arc::new(cfg)), schema, None)
+                        }
                     }
-                    drop(built);
-                    lease.shrink(rules_bytes).map_err(memory)?;
-                    (map, Some(Arc::new(cfg)))
                 }
             }
         };
@@ -856,9 +1084,10 @@ impl Infobase {
                 )));
             }
         }
-        if let Some(t) = map
-            .table_by_name("ExtensionsInfo")
-            .and_then(|id| map.tables().get(id.0 as usize))
+        if !extension_rows_checked
+            && let Some(t) = map
+                .table_by_name("ExtensionsInfo")
+                .and_then(|id| map.tables().get(id.0 as usize))
         {
             if txn.find_table(&t.phys)?.is_none() {
                 return Err(Error::Inconsistent(format!(
@@ -867,68 +1096,13 @@ impl Infobase {
                 )));
             }
             extension_rows = has_rows_in_budgeted(&txn, &t.phys, &budget)?;
-            if extension_rows && !extension_storage {
-                warnings.push(Warning::Extensions);
-            }
         }
-        let mut extension_model_refusal = None;
-        let mut effective_schema_len = schema_len;
-        let (map, config, schema, old_schema) = match config {
-            Some(cfg) if extension_storage || extension_rows => {
-                if !composable {
-                    extension_model_refusal = Some("the main model differs from the rules".into());
-                    (map, Some(cfg), schema, None)
-                } else {
-                    let seed =
-                        crate::seed::seed_with_memory(&budget).map_err(|error| match error {
-                            crate::seed::SeedMemoryError::Budget(error) => Error::Memory(error),
-                            error => Error::Seed(error),
-                        })?;
-                    let base = present_service_tables(&seed.schema, &dbnames);
-                    match crate::extensions::compose_metered(
-                        crate::extensions::MeteredComposeInput {
-                            txn: &txn,
-                            budget: &budget,
-                            lease: &lease,
-                            main: &cfg,
-                            schema: &schema,
-                            extension: extension_schema.as_deref(),
-                            dbnames: &dbnames,
-                            base: &base,
-                            names_len,
-                            schema_len,
-                            ext_schema_len,
-                        },
-                    ) {
-                        Ok(composed) => {
-                            drop(cfg);
-                            drop(map);
-                            drop(composed.guard);
-                            let old_map_bytes = model::PER_MAP_BYTE.saturating_mul(schema_len);
-                            let new_map_bytes =
-                                model::PER_MAP_BYTE.saturating_mul(composed.schema_len);
-                            let delta = new_map_bytes.saturating_sub(old_map_bytes);
-                            lease.grow(delta, true).map_err(memory)?;
-                            effective_schema_len = composed.schema_len;
-                            (
-                                composed.map,
-                                Some(Arc::new(composed.config)),
-                                composed.schema,
-                                Some(schema),
-                            )
-                        }
-                        Err(crate::extensions::ComposeError::Memory(e)) => {
-                            return Err(Error::Memory(e));
-                        }
-                        Err(crate::extensions::ComposeError::Refused(why)) => {
-                            extension_model_refusal = Some(why);
-                            (map, Some(cfg), schema, None)
-                        }
-                    }
-                }
-            }
-            config => (map, config, schema, None),
-        };
+        if extension_rows && !extension_storage {
+            warnings.push(Warning::Extensions);
+        }
+        if config.is_some() && !composable && (extension_storage || extension_rows) {
+            extension_model_refusal = Some("the main model differs from the rules".into());
+        }
         if legacy {
             warnings.push(Warning::ReadOnlyFormat("8.2.14 format".into()));
         }

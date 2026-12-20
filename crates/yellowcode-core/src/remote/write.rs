@@ -2,6 +2,7 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use onec_client::auth::printable;
+use onec_client::write::RecordSetAddress;
 use onec_client::{
     Applied, Assign, Cell, Input, ObjectChange, Outcome, RecordAddress, Ref, RowEdit, TableEdit,
     Target, UserMessage, Value, WriteMode, WriteRequest, WriteResult,
@@ -20,6 +21,7 @@ pub enum WriteTarget {
     New(String),
     Existing(Ref),
     Record(RecordAddress),
+    RecordSet(RecordSetAddress),
 }
 
 impl WriteTarget {
@@ -33,6 +35,9 @@ impl WriteTarget {
     }
 
     pub fn parse_existing(arg: &str) -> std::result::Result<WriteTarget, String> {
+        if RecordSetAddress::is_record_set(arg) {
+            return RecordSetAddress::parse(arg).map(WriteTarget::RecordSet);
+        }
         let register = arg
             .split_once('(')
             .and_then(|(name, _)| onec_client::record::register_of(name.trim()));
@@ -393,15 +398,24 @@ pub(super) fn run(
     }
     match (&r.target, r.delete, r.deletion_mark) {
         (WriteTarget::Record(_), _, Some(_)) => {
-            return Err(
-                "a record of a register has no deletion mark: --delete-record deletes it".into(),
-            );
+            return Err("a record of a register has no deletion mark: --delete deletes it".into());
         }
-        (WriteTarget::Existing(_), true, _) => {
+        (WriteTarget::Existing(_), true, Some(_)) => {
             return Err(
-                "--delete-record deletes a record of a register; an object is marked for deletion (--mark-deletion)"
+                "--delete deletes the object at once; --mark-deletion and --unmark-deletion do not go with it"
                     .into(),
             );
+        }
+        (WriteTarget::RecordSet(_), _, Some(_)) => {
+            return Err("a record set has no deletion mark".into());
+        }
+        (WriteTarget::RecordSet(_), true, _) => {
+            return Err(
+                "a record set is not deleted: write it without records (--clear-table)".into(),
+            );
+        }
+        (WriteTarget::New(_), true, _) => {
+            return Err("--delete deletes an existing object or record (--ref)".into());
         }
         _ => {}
     }
@@ -410,6 +424,7 @@ pub(super) fn run(
         WriteTarget::New(name) => Target::New(name.clone()),
         WriteTarget::Existing(r) => Target::Existing(r.clone()),
         WriteTarget::Record(a) => Target::Record(a.clone()),
+        WriteTarget::RecordSet(a) => Target::RecordSet(a.clone()),
     };
     let req = WriteRequest {
         target,
@@ -460,7 +475,8 @@ pub(super) fn run(
             reason: Some(reason),
             text,
         } => Err(format!(
-            "the server did not write the object: {reason}: {}",
+            "the server did not {} the object: {reason}: {}",
+            if r.delete { "delete" } else { "write" },
             printable(&text)
         )
         .into()),
@@ -479,6 +495,7 @@ fn target_text(t: &WriteTarget) -> String {
         WriteTarget::New(name) => format!("new {}", printable(name)),
         WriteTarget::Existing(r) => format!("{}({})", r.type_name(), r.uuid()),
         WriteTarget::Record(a) => printable(&a.text()),
+        WriteTarget::RecordSet(a) => printable(&a.text()),
     }
 }
 
@@ -513,7 +530,9 @@ fn result_lines(t: &WriteTarget, r: &WriteResult) -> Vec<String> {
     if let Some(title) = &r.title {
         l.push(format!("title: {}", printable(title)));
     }
-    l.push(format!("form: {}", printable(&r.form_id)));
+    if !r.form_id.is_empty() {
+        l.push(format!("form: {}", printable(&r.form_id)));
+    }
     if let Some(m) = r.document_mode {
         l.push(format!("mode: {m}"));
     }
@@ -554,6 +573,22 @@ fn result_lines(t: &WriteTarget, r: &WriteResult) -> Vec<String> {
         }
         Outcome::RecordDeleted { record, link } => {
             l.push(format!("deleted: {}", printable(&record.text())));
+            if !link.is_empty() {
+                l.push(format!("link: {}", printable(link)));
+            }
+        }
+        Outcome::RecordSetWritten { set, records } => {
+            l.push(format!("written: {}", printable(&set.text())));
+            if let Some(n) = records {
+                l.push(format!("records: {n}"));
+            }
+        }
+        Outcome::Deleted { reference, link } => {
+            l.push(format!(
+                "deleted: {}({})",
+                reference.type_name(),
+                reference.uuid()
+            ));
             if !link.is_empty() {
                 l.push(format!("link: {}", printable(link)));
             }
@@ -625,6 +660,14 @@ fn result_json(t: &WriteTarget, r: &WriteResult, session: &onec_client::Session)
         } }),
         Outcome::RecordDeleted { record, link } => json!({ "deleted": {
             "record": record.text(),
+            "link": link,
+        } }),
+        Outcome::RecordSetWritten { set, records } => json!({ "written": {
+            "record_set": set.text(),
+            "records": records,
+        } }),
+        Outcome::Deleted { reference, link } => json!({ "deleted": {
+            "ref": [reference.type_name().to_string(), reference.uuid().to_string()],
             "link": link,
         } }),
         Outcome::Refused { reason, text } => {

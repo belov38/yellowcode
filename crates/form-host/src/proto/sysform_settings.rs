@@ -50,6 +50,7 @@ pub(crate) struct Opening<'a> {
     pub(crate) dd: &'a str,
     pub(crate) picmnf: &'a str,
     pub(crate) hippo: &'a str,
+    pub(crate) thin_window: bool,
 }
 
 const SECURITY_INFO: &str = "77u/eyIiLDAsMSwNCnswLCwiIiwiIn0NCn0=";
@@ -88,9 +89,12 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
     ));
     out.push_str(&format!("<cd>{}</cd><dd>{}</dd>", o.cd, o.dd));
     out.push_str("<cacheformid>00000000-0000-0000-0000-000000000000</cacheformid>");
-    out.push_str(&format!(
-        "<wokey>{NAME_RU}/Такси/НастройкиОкнаТонкогоКлиента</wokey>"
-    ));
+    let window = if o.thin_window {
+        "НастройкиОкнаТонкогоКлиента"
+    } else {
+        "НастройкиОкна"
+    };
+    out.push_str(&format!("<wokey>{NAME_RU}/Такси/{window}</wokey>"));
     out.push_str("<ucDsc/>");
     out.push_str(&format!(
         "<picmnf>{}</picmnf><hippo>{}</hippo>",

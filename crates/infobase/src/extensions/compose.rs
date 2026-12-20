@@ -7,7 +7,6 @@ use crate::raw::{RawIb, inflate_raw};
 use ibschema::dbnames::{DbName, DbNames};
 use ibschema::logical::LogicalSchema;
 use ibschema::rules::{self, Built, RulesOptions};
-use ibschema::storage::StorageMap;
 use mdconf::configinfo::ConfigInfo;
 use mdconf::extension_children::decode_attribute;
 use mdconf::extension_header::{InstalledHeader, ObjectBelonging};
@@ -110,7 +109,7 @@ impl<'a> TransientGuard<'a> {
         Self { lease, bytes: 0 }
     }
 
-    fn grow(&mut self, bytes: u64) -> Result<(), ComposeError> {
+    pub(crate) fn grow(&mut self, bytes: u64) -> Result<(), ComposeError> {
         if bytes == 0 {
             return Ok(());
         }
@@ -121,7 +120,7 @@ impl<'a> TransientGuard<'a> {
         Ok(())
     }
 
-    fn shrink(&mut self, bytes: u64) {
+    pub(crate) fn shrink(&mut self, bytes: u64) {
         let take = bytes.min(self.bytes);
         let _ = self.lease.shrink(take);
         self.bytes -= take;
@@ -388,33 +387,43 @@ impl ExtEntries for MeteredCas<'_> {
     }
 }
 
-pub(crate) struct Composed {
-    pub(crate) config: Configuration,
+pub(crate) struct PreparedCompose {
+    additions: Additions,
+    names: Option<DbNames>,
+    storage_changed: bool,
+}
+
+pub(crate) struct RebuiltCompose {
     pub(crate) schema: LogicalSchema,
     pub(crate) built: Built,
     pub(crate) templates: HashMap<brace::Guid, Template>,
+    pub(crate) rollback: Rollback,
 }
 
-pub(crate) struct MeteredComposeInput<'l, 'i> {
+pub(crate) struct MeteredComposePrepare<'l, 'i> {
     pub(crate) txn: &'i onecd::ReadTxn,
     pub(crate) budget: &'i MemoryBudget,
     pub(crate) lease: &'l OpenLease,
     pub(crate) main: &'i Configuration,
-    pub(crate) schema: &'i LogicalSchema,
     pub(crate) extension: Option<&'i LogicalSchema>,
     pub(crate) dbnames: &'i DbNames,
-    pub(crate) base: &'i LogicalSchema,
     pub(crate) names_len: u64,
-    pub(crate) schema_len: u64,
-    pub(crate) ext_schema_len: u64,
 }
 
-pub(crate) struct ComposedMetered<'a> {
-    pub(crate) config: Configuration,
-    pub(crate) map: StorageMap,
+pub(crate) struct PreparedMeteredCompose<'l> {
+    additions: Additions,
+    names: Option<DbNames>,
+    names_bytes: u64,
+    storage_changed: bool,
+    guard: TransientGuard<'l>,
+}
+
+pub(crate) struct RebuiltMeteredCompose<'l> {
     pub(crate) schema: Charged<Arc<LogicalSchema>>,
     pub(crate) schema_len: u64,
-    pub(crate) guard: TransientGuard<'a>,
+    pub(crate) built: Built,
+    pub(crate) rollback: Rollback,
+    pub(crate) guard: TransientGuard<'l>,
 }
 
 struct Installed {
@@ -428,19 +437,18 @@ struct Installed {
     active: bool,
 }
 
-pub(crate) fn compose(
+pub(crate) fn prepare_compose(
     raw: &RawIb,
     main: &Configuration,
-    schema: &LogicalSchema,
     extension: Option<&LogicalSchema>,
     dbnames: &DbNames,
-    base: &LogicalSchema,
-) -> Result<Composed, String> {
+    load_profile: LoadProfile,
+) -> Result<PreparedCompose, String> {
     let budget = MemoryBudget::new(Limits::new(BUDGET));
     let txn = raw.db().read();
     let installed = installed(&txn, &budget).map_err(ComposeError::into_reason)?;
     let mut additions = Additions::default();
-    let mut names = dbnames.clone();
+    let mut names: Option<DbNames> = None;
     for ext in &installed {
         if !ext.active {
             if has_ext_dbnames(raw, ext)? {
@@ -458,67 +466,102 @@ pub(crate) fn compose(
             &source,
             &|manifest| source.prepare(manifest),
             &budget,
-            LoadProfile::Full,
+            load_profile,
             main,
             &mut additions,
         )
         .map_err(|e| e.prefixed(&ext.name).into_reason())?;
-        merge_names(raw, ext, &mut names)?;
+        merge_names_lazy(raw, ext, dbnames, &mut names)?;
     }
-    let schema = merged_schema(schema, extension)?;
-    let mut config = main.clone();
-    let templates = additions.apply(&mut config)?;
-    let built = rules::build(
-        &config,
-        &mut names,
-        base,
-        &RulesOptions {
-            skip_unsupported: false,
-        },
-    )
-    .map_err(|e| format!("the rules of the model with the extensions: {e}"))?;
-    if !built.allocated.is_empty() {
-        return Err(format!(
-            "the rules of the model with the extensions need {} DBNames numbers no DBNames has",
-            built.allocated.len()
-        ));
-    }
-    let diff = crate::config::check_schema(&built, &schema);
-    if let Some(first) = diff.first() {
-        return Err(format!(
-            "the rules of the model with the extensions differ from the merged schema: {first}"
-        ));
-    }
-    Ok(Composed {
-        config,
-        schema,
-        built,
-        templates,
+    let storage_changed =
+        additions.affects_storage() || extension.is_some_and(|e| !e.tables.is_empty());
+    Ok(PreparedCompose {
+        additions,
+        names,
+        storage_changed,
     })
 }
 
-pub(crate) fn compose_metered<'l>(
-    input: MeteredComposeInput<'l, '_>,
-) -> Result<ComposedMetered<'l>, ComposeError> {
-    let MeteredComposeInput {
+impl PreparedCompose {
+    pub(crate) fn storage_changed(&self) -> bool {
+        self.storage_changed
+    }
+
+    pub(crate) fn apply_unchanged(
+        self,
+        main: &mut Configuration,
+    ) -> Result<HashMap<brace::Guid, Template>, String> {
+        let (_rollback, templates) = self.additions.apply_in_place(main)?;
+        Ok(templates)
+    }
+
+    pub(crate) fn finish_rebuilt(
+        self,
+        main: &mut Configuration,
+        schema: &LogicalSchema,
+        extension: Option<&LogicalSchema>,
+        dbnames: &DbNames,
+        base: &LogicalSchema,
+    ) -> Result<RebuiltCompose, String> {
+        let mut names = self.names.unwrap_or_else(|| dbnames.clone());
+        let schema = merged_schema(schema, extension)?;
+        let (rollback, templates) = self.additions.apply_in_place(main)?;
+        let built_res: Result<Built, String> = (|| {
+            let built = rules::build(
+                main,
+                &mut names,
+                base,
+                &RulesOptions {
+                    skip_unsupported: false,
+                },
+            )
+            .map_err(|e| format!("the rules of the model with the extensions: {e}"))?;
+            if !built.allocated.is_empty() {
+                return Err(format!(
+                    "the rules of the model with the extensions need {} DBNames numbers no DBNames has",
+                    built.allocated.len()
+                ));
+            }
+            let diff = crate::config::check_schema(&built, &schema);
+            if let Some(first) = diff.first() {
+                return Err(format!(
+                    "the rules of the model with the extensions differ from the merged schema: {first}"
+                ));
+            }
+            Ok(built)
+        })();
+        match built_res {
+            Ok(built) => Ok(RebuiltCompose {
+                schema,
+                built,
+                templates,
+                rollback,
+            }),
+            Err(why) => {
+                rollback.undo(main);
+                Err(why)
+            }
+        }
+    }
+}
+
+pub(crate) fn prepare_compose_metered<'l>(
+    input: MeteredComposePrepare<'l, '_>,
+) -> Result<PreparedMeteredCompose<'l>, ComposeError> {
+    let MeteredComposePrepare {
         txn,
         budget,
         lease,
         main,
-        schema,
         extension,
         dbnames,
-        base,
         names_len,
-        schema_len,
-        ext_schema_len,
     } = input;
     let mut guard = TransientGuard::new(lease);
     let installed = installed(txn, budget)?;
     let mut additions = Additions::default();
-    let mut names_bytes = model::PER_DBNAMES_BYTE.saturating_mul(names_len);
-    guard.grow(names_bytes)?;
-    let mut names = dbnames.clone();
+    let mut names: Option<DbNames> = None;
+    let mut names_bytes = 0u64;
     for ext in &installed {
         if !ext.active {
             if has_ext_dbnames_metered(txn, budget, ext)? {
@@ -545,70 +588,125 @@ pub(crate) fn compose_metered<'l>(
             &mut additions,
         )
         .map_err(|e| e.prefixed(&ext.name))?;
-        let extra = merge_names_metered(txn, budget, &mut guard, ext, &mut names)?;
+        let extra =
+            merge_names_metered_lazy(txn, budget, &mut guard, ext, dbnames, names_len, &mut names)?;
         names_bytes = names_bytes.saturating_add(extra);
     }
-    let merged_est = schema_len.saturating_add(ext_schema_len);
-    let schema_scratch = model::PER_RULES_BYTE.saturating_mul(merged_est);
-    guard.grow(schema_scratch)?;
-    let merged_raw = merged_schema(schema, extension).map_err(ComposeError::refused)?;
-    let merged_text = merged_raw.to_text();
-    drop(merged_raw);
-    let merged_len = u64::try_from(merged_text.len()).unwrap_or(u64::MAX);
-    let charged_schema = LogicalSchema::from_text_budgeted(&merged_text, budget)
-        .map_err(|e| from_err("the merged schema", e))?
-        .map(Arc::new);
-    drop(merged_text);
-    guard.shrink(schema_scratch);
-
-    let cfg_clone_bytes = lease
-        .bytes()
-        .saturating_sub(lease.retained())
-        .max(model::CONFIG_FIXED);
-    guard.grow(cfg_clone_bytes)?;
-    let mut config = main.clone();
-    let _templates = additions
-        .apply(&mut config)
-        .map_err(ComposeError::refused)?;
-
-    let rules_bytes = model::PER_RULES_BYTE.saturating_mul(merged_len);
-    guard.grow(rules_bytes)?;
-    let built = rules::build(
-        &config,
-        &mut names,
-        base,
-        &RulesOptions {
-            skip_unsupported: false,
-        },
-    )
-    .map_err(|e| from_err("the rules of the model with the extensions", e))?;
-    if !built.allocated.is_empty() {
-        return Err(ComposeError::refused(format!(
-            "the rules of the model with the extensions need {} DBNames numbers no DBNames has",
-            built.allocated.len()
-        )));
-    }
-    let diff = crate::config::check_schema(&built, &charged_schema);
-    if let Some(first) = diff.first() {
-        return Err(ComposeError::refused(format!(
-            "the rules of the model with the extensions differ from the merged schema: {first}"
-        )));
-    }
-    let new_map_bytes = model::PER_MAP_BYTE.saturating_mul(merged_len);
-    guard.grow(new_map_bytes)?;
-    let map = StorageMap::new(Arc::clone(&charged_schema), &built)
-        .map_err(|e| from_err("the storage map of the model with the extensions", e))?;
-    drop(built);
-    drop(names);
-    guard.shrink(rules_bytes.saturating_add(names_bytes));
-
-    Ok(ComposedMetered {
-        config,
-        map,
-        schema: charged_schema,
-        schema_len: merged_len,
+    let storage_changed =
+        additions.affects_storage() || extension.is_some_and(|e| !e.tables.is_empty());
+    Ok(PreparedMeteredCompose {
+        additions,
+        names,
+        names_bytes,
+        storage_changed,
         guard,
     })
+}
+
+impl<'l> PreparedMeteredCompose<'l> {
+    pub(crate) fn storage_changed(&self) -> bool {
+        self.storage_changed
+    }
+
+    pub(crate) fn apply_unchanged(self, main: &mut Configuration) -> Result<(), ComposeError> {
+        let (_rollback, _templates) = self
+            .additions
+            .apply_in_place(main)
+            .map_err(ComposeError::refused)?;
+        drop(self.names);
+        drop(self.guard);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_rebuilt(
+        self,
+        budget: &MemoryBudget,
+        main: &mut Configuration,
+        schema: &LogicalSchema,
+        extension: Option<&LogicalSchema>,
+        dbnames: &DbNames,
+        base: &LogicalSchema,
+        names_len: u64,
+        schema_len: u64,
+        ext_schema_len: u64,
+    ) -> Result<RebuiltMeteredCompose<'l>, ComposeError> {
+        let PreparedMeteredCompose {
+            additions,
+            names,
+            mut names_bytes,
+            mut guard,
+            ..
+        } = self;
+        let mut names = match names {
+            Some(n) => n,
+            None => {
+                let base_bytes = model::PER_DBNAMES_BYTE.saturating_mul(names_len);
+                guard.grow(base_bytes)?;
+                names_bytes = names_bytes.saturating_add(base_bytes);
+                dbnames.clone()
+            }
+        };
+        let merged_est = schema_len.saturating_add(ext_schema_len);
+        let schema_scratch = model::PER_RULES_BYTE.saturating_mul(merged_est);
+        guard.grow(schema_scratch)?;
+        let merged_raw = merged_schema(schema, extension).map_err(ComposeError::refused)?;
+        let merged_text = merged_raw.to_text();
+        drop(merged_raw);
+        let merged_len = u64::try_from(merged_text.len()).unwrap_or(u64::MAX);
+        let charged_schema = LogicalSchema::from_text_budgeted(&merged_text, budget)
+            .map_err(|e| from_err("the merged schema", e))?
+            .map(Arc::new);
+        drop(merged_text);
+        guard.shrink(schema_scratch);
+
+        let (rollback, _templates) = additions
+            .apply_in_place(main)
+            .map_err(ComposeError::refused)?;
+
+        let built_res: Result<Built, ComposeError> = (|| {
+            let rules_bytes = model::PER_RULES_BYTE.saturating_mul(merged_len);
+            guard.grow(rules_bytes)?;
+            let built = rules::build(
+                main,
+                &mut names,
+                base,
+                &RulesOptions {
+                    skip_unsupported: false,
+                },
+            )
+            .map_err(|e| from_err("the rules of the model with the extensions", e))?;
+            if !built.allocated.is_empty() {
+                return Err(ComposeError::refused(format!(
+                    "the rules of the model with the extensions need {} DBNames numbers no DBNames has",
+                    built.allocated.len()
+                )));
+            }
+            let diff = crate::config::check_schema(&built, &charged_schema);
+            if let Some(first) = diff.first() {
+                return Err(ComposeError::refused(format!(
+                    "the rules of the model with the extensions differ from the merged schema: {first}"
+                )));
+            }
+            drop(names);
+            guard.shrink(names_bytes);
+            Ok(built)
+        })();
+
+        match built_res {
+            Ok(built) => Ok(RebuiltMeteredCompose {
+                schema: charged_schema,
+                schema_len: merged_len,
+                built,
+                rollback,
+                guard,
+            }),
+            Err(e) => {
+                rollback.undo(main);
+                Err(e)
+            }
+        }
+    }
 }
 
 fn installed(txn: &onecd::ReadTxn, budget: &MemoryBudget) -> Result<Vec<Installed>, ComposeError> {
@@ -746,14 +844,14 @@ fn header_extends_prop(header: &InstalledHeader<'_>, prop_guid: brace::Guid) -> 
         .any(|st| st.is_ok_and(|s| s.property_id == prop_guid && s.wire_state.raw() == "3"))
 }
 
-fn add_extension_with<'m>(
+fn add_extension_with(
     source: &dyn EntrySource,
     entries: &dyn ExtEntries,
     prepare: &dyn Fn(&ConfigInfo),
     budget: &MemoryBudget,
     load_profile: LoadProfile,
-    main: &'m Configuration,
-    additions: &mut Additions<'m>,
+    main: &Configuration,
+    additions: &mut Additions,
 ) -> Result<(), ComposeError> {
     let schema = mdschema::schema().map_err(|e| from_err("the metadata schema", e))?;
     let root = ExtensionRoot::read_installed(source, budget, |manifest| {
@@ -863,7 +961,11 @@ fn add_extension_with<'m>(
                     .map_err(|e| e.prefixed(&path))?;
                 let added = own_children(entries, main, owner, spec, &tree)
                     .map_err(|e| e.prefixed(&path))?;
-                additions.children.push((owner, added));
+                if !added.is_empty() {
+                    additions
+                        .children
+                        .push((owner.id, owner.name.clone(), added));
+                }
             }
             ObjectBelonging::Unknown => {
                 return Err(ComposeError::refused(format!(
@@ -935,7 +1037,7 @@ fn add_extension_with<'m>(
 
 fn check_unique_id(
     main: &Configuration,
-    additions: &Additions<'_>,
+    additions: &Additions,
     id: brace::Guid,
 ) -> Result<(), ComposeError> {
     if main.index.objs.contains_key(&id)
@@ -1143,6 +1245,12 @@ struct Added {
     sections: Vec<(brace::Guid, Vec<Child>)>,
 }
 
+impl Added {
+    fn is_empty(&self) -> bool {
+        self.attributes.is_empty() && self.templates.is_empty() && self.sections.is_empty()
+    }
+}
+
 fn own_children(
     entries: &dyn ExtEntries,
     main: &Configuration,
@@ -1257,8 +1365,8 @@ fn own_children(
 }
 
 #[derive(Default)]
-struct Additions<'m> {
-    children: Vec<(&'m MdObject, Added)>,
+struct Additions {
+    children: Vec<(brace::Guid, String, Added)>,
     objects: Vec<MdObject>,
     subsystem_content: Vec<(brace::Guid, Vec<MdRef>, bool)>,
     types: Vec<(brace::Guid, String)>,
@@ -1266,12 +1374,178 @@ struct Additions<'m> {
     templates: HashMap<brace::Guid, Template>,
 }
 
-fn index_own_children(config: &mut Configuration, owner_name: &str, children: &[Child]) {
+#[derive(Default)]
+pub(crate) struct Rollback {
+    ops: Vec<UndoOp>,
+}
+
+enum UndoOp {
+    RemoveChildrenRange {
+        object_idx: usize,
+        start: usize,
+        count: usize,
+    },
+    TruncateTsChildren {
+        object_idx: usize,
+        ts_idx: usize,
+        prev_len: usize,
+    },
+    TruncateTemplates {
+        object_idx: usize,
+        prev_len: usize,
+    },
+    RestoreSubs {
+        owner_id: brace::Guid,
+        existed: bool,
+        prev_len: usize,
+    },
+    RestoreName {
+        id: brace::Guid,
+        prev: Option<String>,
+    },
+    RestoreObj {
+        id: brace::Guid,
+        prev: Option<(MdKind, Option<String>)>,
+    },
+    RemoveType(brace::Guid),
+    RemoveTypeOwner(brace::Guid),
+    TruncateOrder(usize),
+    TruncateNested(usize),
+    TruncateObjects(usize),
+    TruncateSubsystemContent {
+        sub_id: brace::Guid,
+        prev_len: usize,
+    },
+    RestoreSubsystemPropValue {
+        sub_id: brace::Guid,
+        prop_idx: usize,
+        prev: Value,
+    },
+    TruncateSubsystemProps {
+        sub_id: brace::Guid,
+        prev_len: usize,
+    },
+}
+
+impl Rollback {
+    pub(crate) fn undo(mut self, config: &mut Configuration) {
+        while let Some(op) = self.ops.pop() {
+            match op {
+                UndoOp::RemoveChildrenRange {
+                    object_idx,
+                    start,
+                    count,
+                } => {
+                    if let Some(obj) = config.objects.get_mut(object_idx) {
+                        obj.children.drain(start..start + count);
+                    }
+                }
+                UndoOp::TruncateTsChildren {
+                    object_idx,
+                    ts_idx,
+                    prev_len,
+                } => {
+                    if let Some(ts) = config
+                        .objects
+                        .get_mut(object_idx)
+                        .and_then(|o| o.children.get_mut(ts_idx))
+                    {
+                        ts.children.truncate(prev_len);
+                    }
+                }
+                UndoOp::TruncateTemplates {
+                    object_idx,
+                    prev_len,
+                } => {
+                    if let Some(obj) = config.objects.get_mut(object_idx) {
+                        obj.templates.truncate(prev_len);
+                    }
+                }
+                UndoOp::RestoreSubs {
+                    owner_id,
+                    existed,
+                    prev_len,
+                } => {
+                    if existed {
+                        if let Some(v) = config.index.subs.get_mut(&owner_id) {
+                            v.truncate(prev_len);
+                        }
+                    } else {
+                        config.index.subs.remove(&owner_id);
+                    }
+                }
+                UndoOp::RestoreName { id, prev } => match prev {
+                    Some(old) => {
+                        config.index.names.insert(id, old);
+                    }
+                    None => {
+                        config.index.names.remove(&id);
+                    }
+                },
+                UndoOp::RestoreObj { id, prev } => match prev {
+                    Some(old) => {
+                        config.index.objs.insert(id, old);
+                    }
+                    None => {
+                        config.index.objs.remove(&id);
+                    }
+                },
+                UndoOp::RemoveType(tid) => {
+                    config.index.types.remove(&tid);
+                }
+                UndoOp::RemoveTypeOwner(tid) => {
+                    config.index.type_owners.remove(&tid);
+                }
+                UndoOp::TruncateOrder(prev_len) => {
+                    config.index.order.truncate(prev_len);
+                }
+                UndoOp::TruncateNested(prev_len) => {
+                    config.index.nested.truncate(prev_len);
+                }
+                UndoOp::TruncateObjects(prev_len) => {
+                    config.objects.truncate(prev_len);
+                }
+                UndoOp::TruncateSubsystemContent { sub_id, prev_len } => {
+                    if let Some(sub) = find_subsystem_mut(&mut config.objects, sub_id)
+                        && let Some(prop) = sub.props.iter_mut().find(|p| p.name == "Content")
+                        && let Value::RefList(existing) = &mut prop.value
+                    {
+                        existing.truncate(prev_len);
+                    }
+                }
+                UndoOp::RestoreSubsystemPropValue {
+                    sub_id,
+                    prop_idx,
+                    prev,
+                } => {
+                    if let Some(sub) = find_subsystem_mut(&mut config.objects, sub_id)
+                        && let Some(prop) = sub.props.get_mut(prop_idx)
+                    {
+                        prop.value = prev;
+                    }
+                }
+                UndoOp::TruncateSubsystemProps { sub_id, prev_len } => {
+                    if let Some(sub) = find_subsystem_mut(&mut config.objects, sub_id) {
+                        sub.props.truncate(prev_len);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn index_own_children(
+    config: &mut Configuration,
+    owner_name: &str,
+    children: &[Child],
+    rollback: &mut Rollback,
+) {
     for c in children {
         let full = format!("{owner_name}.{:?}.{}", c.tag, c.name);
-        config.index.names.insert(c.id, full.clone());
+        let prev = config.index.names.insert(c.id, full.clone());
+        rollback.ops.push(UndoOp::RestoreName { id: c.id, prev });
         if !c.children.is_empty() {
-            index_own_children(config, &full, &c.children);
+            index_own_children(config, &full, &c.children, rollback);
         }
     }
 }
@@ -1281,17 +1555,26 @@ fn index_own_subsystems(
     parent_id: brace::Guid,
     parent_name: &str,
     subsystems: &[MdObject],
+    rollback: &mut Rollback,
 ) {
     for s in subsystems {
         let full = format!("{parent_name}.Subsystem.{}", s.name);
-        config
+        let prev_obj = config
             .index
             .objs
             .insert(s.id, (s.kind, Some(s.name.clone())));
-        config.index.names.insert(s.id, full.clone());
+        rollback.ops.push(UndoOp::RestoreObj {
+            id: s.id,
+            prev: prev_obj,
+        });
+        let prev_name = config.index.names.insert(s.id, full.clone());
+        rollback.ops.push(UndoOp::RestoreName {
+            id: s.id,
+            prev: prev_name,
+        });
         config.index.nested.push((s.id, parent_id));
         if !s.subsystems.is_empty() {
-            index_own_subsystems(config, s.id, &full, &s.subsystems);
+            index_own_subsystems(config, s.id, &full, &s.subsystems, rollback);
         }
     }
 }
@@ -1310,58 +1593,127 @@ fn find_subsystem_mut(objects: &mut [MdObject], target_id: brace::Guid) -> Optio
     None
 }
 
-impl Additions<'_> {
-    fn apply(self, config: &mut Configuration) -> Result<HashMap<brace::Guid, Template>, String> {
-        for (owner, added) in self.children {
-            append_children(config, owner, added)?;
+fn is_non_storage_own_kind(kind: MdKind) -> bool {
+    matches!(
+        kind,
+        MdKind::CommonPicture
+            | MdKind::Role
+            | MdKind::CommonModule
+            | MdKind::Report
+            | MdKind::Subsystem
+            | MdKind::CommonCommand
+            | MdKind::EventSubscription
+            | MdKind::CommonTemplate
+            | MdKind::CommandGroup
+            | MdKind::DataProcessor
+    )
+}
+
+impl Additions {
+    fn affects_storage(&self) -> bool {
+        self.children
+            .iter()
+            .any(|(_, _, a)| !a.attributes.is_empty() || !a.sections.is_empty())
+            || self
+                .objects
+                .iter()
+                .any(|o| !is_non_storage_own_kind(o.kind))
+    }
+
+    fn apply_in_place(
+        self,
+        config: &mut Configuration,
+    ) -> Result<(Rollback, HashMap<brace::Guid, Template>), String> {
+        let mut rollback = Rollback::default();
+        for (owner_id, owner_name, added) in self.children {
+            if let Err(err) = append_children(config, owner_id, &owner_name, added, &mut rollback) {
+                rollback.undo(config);
+                return Err(err);
+            }
         }
         for (tid, name) in self.types {
-            config.index.types.entry(tid).or_insert(name);
+            if let std::collections::hash_map::Entry::Vacant(e) = config.index.types.entry(tid) {
+                e.insert(name);
+                rollback.ops.push(UndoOp::RemoveType(tid));
+            }
         }
         for (tid, owner) in self.type_owners {
-            config.index.type_owners.entry(tid).or_insert(owner);
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                config.index.type_owners.entry(tid)
+            {
+                e.insert(owner);
+                rollback.ops.push(UndoOp::RemoveTypeOwner(tid));
+            }
         }
-        for object in self.objects {
-            let (id, kind, name) = (object.id, object.kind, object.name.clone());
-            let full = format!("{}.{name}", kind.as_str());
-            config.index.order.push(id);
-            config.index.objs.insert(id, (kind, Some(name)));
-            config.index.names.insert(id, full.clone());
-            index_own_children(config, &full, &object.children);
-            for form in &object.forms {
-                config
-                    .index
-                    .names
-                    .insert(form.id, format!("{full}.Form.{}", form.name));
-                config
-                    .index
-                    .subs
-                    .entry(id)
-                    .or_default()
-                    .push((SubKind::Form, form.id));
+        if !self.objects.is_empty() {
+            rollback
+                .ops
+                .push(UndoOp::TruncateObjects(config.objects.len()));
+            rollback
+                .ops
+                .push(UndoOp::TruncateOrder(config.index.order.len()));
+            rollback
+                .ops
+                .push(UndoOp::TruncateNested(config.index.nested.len()));
+            for object in self.objects {
+                let (id, kind, name) = (object.id, object.kind, object.name.clone());
+                let full = format!("{}.{name}", kind.as_str());
+                config.index.order.push(id);
+                let prev_obj = config.index.objs.insert(id, (kind, Some(name)));
+                rollback.ops.push(UndoOp::RestoreObj { id, prev: prev_obj });
+                let prev_name = config.index.names.insert(id, full.clone());
+                rollback.ops.push(UndoOp::RestoreName {
+                    id,
+                    prev: prev_name,
+                });
+                index_own_children(config, &full, &object.children, &mut rollback);
+                if !object.forms.is_empty() || !object.templates.is_empty() {
+                    let existed = config.index.subs.contains_key(&id);
+                    let prev_len = config.index.subs.get(&id).map_or(0, Vec::len);
+                    rollback.ops.push(UndoOp::RestoreSubs {
+                        owner_id: id,
+                        existed,
+                        prev_len,
+                    });
+                }
+                for form in &object.forms {
+                    let prev = config
+                        .index
+                        .names
+                        .insert(form.id, format!("{full}.Form.{}", form.name));
+                    rollback.ops.push(UndoOp::RestoreName { id: form.id, prev });
+                    config
+                        .index
+                        .subs
+                        .entry(id)
+                        .or_default()
+                        .push((SubKind::Form, form.id));
+                }
+                for tpl in &object.templates {
+                    let prev = config
+                        .index
+                        .names
+                        .insert(tpl.id, format!("{full}.Template.{}", tpl.name));
+                    rollback.ops.push(UndoOp::RestoreName { id: tpl.id, prev });
+                    config
+                        .index
+                        .subs
+                        .entry(id)
+                        .or_default()
+                        .push((SubKind::Template, tpl.id));
+                }
+                if !object.subsystems.is_empty() {
+                    index_own_subsystems(config, id, &full, &object.subsystems, &mut rollback);
+                }
+                config.objects.push(object);
             }
-            for tpl in &object.templates {
-                config
-                    .index
-                    .names
-                    .insert(tpl.id, format!("{full}.Template.{}", tpl.name));
-                config
-                    .index
-                    .subs
-                    .entry(id)
-                    .or_default()
-                    .push((SubKind::Template, tpl.id));
-            }
-            if !object.subsystems.is_empty() {
-                index_own_subsystems(config, id, &full, &object.subsystems);
-            }
-            config.objects.push(object);
         }
         for (main_id, refs, enable_cmi) in self.subsystem_content {
             if let Some(sub) = find_subsystem_mut(&mut config.objects, main_id) {
                 if !refs.is_empty() {
                     if let Some(prop) = sub.props.iter_mut().find(|p| p.name == "Content") {
                         if let Value::RefList(existing) = &mut prop.value {
+                            let prev_len = existing.len();
                             for r in refs {
                                 let dup = existing.iter().any(|e| {
                                     (e.id.is_some() && e.id == r.id)
@@ -1371,94 +1723,155 @@ impl Additions<'_> {
                                     existing.push(r);
                                 }
                             }
+                            if existing.len() > prev_len {
+                                rollback.ops.push(UndoOp::TruncateSubsystemContent {
+                                    sub_id: main_id,
+                                    prev_len,
+                                });
+                            }
                         }
                     } else {
+                        let prev_len = sub.props.len();
                         sub.props.push(Prop {
                             name: "Content".to_string(),
                             codec: Codec::MdList,
                             value: Value::RefList(refs),
                         });
+                        rollback.ops.push(UndoOp::TruncateSubsystemProps {
+                            sub_id: main_id,
+                            prev_len,
+                        });
                     }
                 }
                 if enable_cmi {
-                    if let Some(prop) = sub
+                    if let Some((prop_idx, prop)) = sub
                         .props
                         .iter_mut()
-                        .find(|p| p.name == "IncludeInCommandInterface")
+                        .enumerate()
+                        .find(|(_, p)| p.name == "IncludeInCommandInterface")
                     {
-                        prop.value = Value::Bool(true);
+                        let prev = std::mem::replace(&mut prop.value, Value::Bool(true));
+                        rollback.ops.push(UndoOp::RestoreSubsystemPropValue {
+                            sub_id: main_id,
+                            prop_idx,
+                            prev,
+                        });
                     } else {
+                        let prev_len = sub.props.len();
                         sub.props.push(Prop {
                             name: "IncludeInCommandInterface".to_string(),
                             codec: Codec::Bool,
                             value: Value::Bool(true),
                         });
+                        rollback.ops.push(UndoOp::TruncateSubsystemProps {
+                            sub_id: main_id,
+                            prev_len,
+                        });
                     }
                 }
             }
         }
-        Ok(self.templates)
+        Ok((rollback, self.templates))
     }
 }
 
 fn append_children(
     config: &mut Configuration,
-    owner: &MdObject,
+    owner_id: brace::Guid,
+    owner_name: &str,
     added: Added,
+    rollback: &mut Rollback,
 ) -> Result<(), String> {
-    let owner_name = config
+    let full_owner_name = config
         .index
         .names
-        .get(&owner.id)
+        .get(&owner_id)
         .cloned()
-        .ok_or_else(|| format!("{}: not in the index", owner.name))?;
+        .ok_or_else(|| format!("{owner_name}: not in the index"))?;
     let mut names = Vec::new();
-    let object = config
+    let (object_idx, object) = config
         .objects
         .iter_mut()
-        .find(|o| o.id == owner.id)
-        .ok_or_else(|| format!("{}: not in the model", owner.name))?;
-    let attributes = object
-        .children
-        .iter()
-        .rposition(|c| c.tag == ChildTag::Attribute)
-        .map_or(0, |i| i + 1);
-    for (offset, child) in added.attributes.into_iter().enumerate() {
-        names.push((child.id, format!("{owner_name}.Attribute.{}", child.name)));
-        object.children.insert(attributes + offset, child);
+        .enumerate()
+        .find(|(_, o)| o.id == owner_id)
+        .ok_or_else(|| format!("{owner_name}: not in the model"))?;
+    if !added.attributes.is_empty() {
+        let attributes = object
+            .children
+            .iter()
+            .rposition(|c| c.tag == ChildTag::Attribute)
+            .map_or(0, |i| i + 1);
+        let count = added.attributes.len();
+        for child in &added.attributes {
+            names.push((
+                child.id,
+                format!("{full_owner_name}.Attribute.{}", child.name),
+            ));
+        }
+        object
+            .children
+            .splice(attributes..attributes, added.attributes);
+        rollback.ops.push(UndoOp::RemoveChildrenRange {
+            object_idx,
+            start: attributes,
+            count,
+        });
     }
     for (section, own) in added.sections {
-        let Some(ts) = object
+        let Some((ts_idx, ts)) = object
             .children
             .iter_mut()
-            .find(|c| c.tag == ChildTag::TabularSection && c.id == section)
+            .enumerate()
+            .find(|(_, c)| c.tag == ChildTag::TabularSection && c.id == section)
         else {
-            return Err(format!("{}: the tabular section is gone", owner.name));
+            return Err(format!("{owner_name}: the tabular section is gone"));
         };
-        let ts_name = format!("{owner_name}.TabularSection.{}", ts.name);
+        let ts_name = format!("{full_owner_name}.TabularSection.{}", ts.name);
+        let prev_len = ts.children.len();
         for child in own {
             names.push((child.id, format!("{ts_name}.Attribute.{}", child.name)));
             ts.children.push(child);
         }
+        rollback.ops.push(UndoOp::TruncateTsChildren {
+            object_idx,
+            ts_idx,
+            prev_len,
+        });
     }
-    for template in added.templates {
-        names.push((
-            template.id,
-            format!("{owner_name}.Template.{}", template.name),
-        ));
-        config
-            .index
-            .subs
-            .entry(owner.id)
-            .or_default()
-            .push((SubKind::Template, template.id));
-        object.templates.push(template);
+    if !added.templates.is_empty() {
+        let prev_tpl_len = object.templates.len();
+        let subs_existed = config.index.subs.contains_key(&owner_id);
+        let subs_prev_len = config.index.subs.get(&owner_id).map_or(0, Vec::len);
+        for template in added.templates {
+            names.push((
+                template.id,
+                format!("{full_owner_name}.Template.{}", template.name),
+            ));
+            config
+                .index
+                .subs
+                .entry(owner_id)
+                .or_default()
+                .push((SubKind::Template, template.id));
+            object.templates.push(template);
+        }
+        rollback.ops.push(UndoOp::TruncateTemplates {
+            object_idx,
+            prev_len: prev_tpl_len,
+        });
+        rollback.ops.push(UndoOp::RestoreSubs {
+            owner_id,
+            existed: subs_existed,
+            prev_len: subs_prev_len,
+        });
     }
     for (id, name) in names {
-        if config.index.names.insert(id, name).is_some() {
+        let prev = config.index.names.insert(id, name);
+        let dup = prev.is_some();
+        rollback.ops.push(UndoOp::RestoreName { id, prev });
+        if dup {
             return Err(format!(
-                "{}: an ID of the extension is in the main configuration",
-                owner.name
+                "{owner_name}: an ID of the extension is in the main configuration"
             ));
         }
     }
@@ -1468,7 +1881,7 @@ fn append_children(
 fn own_object(
     entries: &dyn ExtEntries,
     main: &Configuration,
-    additions: &Additions<'_>,
+    additions: &Additions,
     kind: MdKind,
     header: &mdconf::extension_header::InstalledHeader<'_>,
 ) -> Result<MdObject, ComposeError> {
@@ -1593,7 +2006,12 @@ fn has_ext_dbnames_metered(
     Ok(!own.entries().is_empty())
 }
 
-fn merge_names(raw: &RawIb, ext: &Installed, names: &mut DbNames) -> Result<(), String> {
+fn merge_names_lazy(
+    raw: &RawIb,
+    ext: &Installed,
+    dbnames: &DbNames,
+    names: &mut Option<DbNames>,
+) -> Result<(), String> {
     let file = format!("DBNames-Ext-{}", ext.id);
     let Some(found) = raw
         .folder_file("PARAMS", &file)
@@ -1603,15 +2021,18 @@ fn merge_names(raw: &RawIb, ext: &Installed, names: &mut DbNames) -> Result<(), 
     };
     let text = inflate_raw(&found.data).map_err(|e| format!("PARAMS {file}: {e}"))?;
     let own = DbNames::parse(&text).map_err(|e| format!("PARAMS {file}: {e}"))?;
-    merge_dbnames(&file, &own, names)
+    let target = names.get_or_insert_with(|| dbnames.clone());
+    merge_dbnames(&file, &own, target)
 }
 
-fn merge_names_metered(
+fn merge_names_metered_lazy(
     txn: &onecd::ReadTxn,
     budget: &MemoryBudget,
     guard: &mut TransientGuard<'_>,
     ext: &Installed,
-    names: &mut DbNames,
+    dbnames: &DbNames,
+    names_len: u64,
+    names: &mut Option<DbNames>,
 ) -> Result<u64, ComposeError> {
     let file = format!("DBNames-Ext-{}", ext.id);
     let prefix = format!("PARAMS {file}");
@@ -1627,10 +2048,20 @@ fn merge_names_metered(
     let text_len = u64::try_from(text.len()).unwrap_or(u64::MAX);
     let own = DbNames::parse_budgeted(&text, budget).map_err(|e| from_err(&prefix, e))?;
     drop(text);
+    let mut grown = 0u64;
+    if names.is_none() {
+        let base_bytes = model::PER_DBNAMES_BYTE.saturating_mul(names_len);
+        guard.grow(base_bytes)?;
+        grown = grown.saturating_add(base_bytes);
+        *names = Some(dbnames.clone());
+    }
     let extra = model::PER_DBNAMES_BYTE.saturating_mul(text_len);
     guard.grow(extra)?;
-    merge_dbnames(&file, &own, names).map_err(ComposeError::refused)?;
-    Ok(extra)
+    grown = grown.saturating_add(extra);
+    if let Some(target) = names.as_mut() {
+        merge_dbnames(&file, &own, target).map_err(ComposeError::refused)?;
+    }
+    Ok(grown)
 }
 
 fn merge_dbnames(file: &str, own: &DbNames, names: &mut DbNames) -> Result<(), String> {

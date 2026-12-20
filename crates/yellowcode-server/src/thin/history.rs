@@ -45,6 +45,7 @@ struct Columns {
     url_hash: usize,
     ecs_activity: Option<usize>,
     field_count: usize,
+    separators: Vec<(usize, FieldValue)>,
 }
 
 impl Columns {
@@ -63,8 +64,45 @@ impl Columns {
             url_hash: at("URLHash")?,
             ecs_activity: at("ECSActivity").ok(),
             field_count: table.fields.len(),
+            separators: Vec::new(),
         })
     }
+
+    fn matches(&self, row: &[FieldValue], want_uuid: Uuid16, want_bytes: &[u8; 16]) -> bool {
+        row_matches_user(row, self.user_id, want_uuid, want_bytes)
+            && self
+                .separators
+                .iter()
+                .all(|(at, v)| row.get(*at).is_some_and(|c| same_separator(c, v)))
+    }
+}
+
+fn same_separator(cell: &FieldValue, want: &FieldValue) -> bool {
+    match (cell, want) {
+        (FieldValue::Number(a), FieldValue::Number(b)) => a.to_string() == b.to_string(),
+        (FieldValue::String(a), FieldValue::String(b)) => a.trim_end() == b.trim_end(),
+        (a, b) => a == b,
+    }
+}
+
+fn separator_unused(table: &TableInfo, at: usize) -> Result<FieldValue, String> {
+    let f = table
+        .fields
+        .get(at)
+        .ok_or_else(|| format!("UsersWorkHistory lacks column {at}"))?;
+    if f.name.starts_with("DataSeparationUse") {
+        return Ok(FieldValue::Bool(false));
+    }
+    let cols: Vec<_> = table
+        .columns
+        .get(f.columns.clone())
+        .unwrap_or_default()
+        .iter()
+        .map(ibschema::fields::empty_value)
+        .collect();
+    let id = u16::try_from(at).map_err(|_| "UsersWorkHistory: column number".to_owned())?;
+    ibschema::fields::decode(table, ibschema::storage::FieldId(id), &cols)
+        .map_err(|e| format!("UsersWorkHistory: the empty value of {}: {e:?}", f.name))
 }
 
 pub(super) fn url_hash(url: &str) -> u32 {
@@ -255,13 +293,27 @@ fn history_table(app: &Application) -> Result<Option<(TableId, TableInfo, Column
         return Ok(None);
     };
     let table = storage.table(id).clone();
-    if !table.separators.is_empty()
-        && app.options().read_only_scope.is_none()
-        && app.options().data_area.is_none()
-    {
-        return Err("история работы пользователя в разделённой ИБ".to_owned());
+    let mut cols = Columns::of(&table)?;
+    let known = [
+        Some(cols.id),
+        Some(cols.user_id),
+        Some(cols.url),
+        Some(cols.date),
+        Some(cols.url_hash),
+        cols.ecs_activity,
+    ];
+    for at in (0..table.fields.len()).filter(|at| {
+        !known.contains(&Some(*at))
+            && !table
+                .fields
+                .get(*at)
+                .is_some_and(ibschema::fields::is_version)
+    }) {
+        cols.separators.push((at, separator_unused(&table, at)?));
     }
-    let cols = Columns::of(&table)?;
+    if !cols.separators.is_empty() && app.options().data_area.is_some() {
+        return Err("история работы пользователя в области данных".to_owned());
+    }
     Ok(Some((id, table, cols)))
 }
 
@@ -325,7 +377,7 @@ pub(super) fn write_items(
     if items.is_empty() || app.options().read_only_scope.is_some() {
         return Ok(());
     }
-    let Some((id, table, cols)) = history_table(app)? else {
+    let Some((id, _, cols)) = history_table(app)? else {
         return Ok(());
     };
     let user_bytes = RefId::from_uuid(user_id).0;
@@ -337,7 +389,7 @@ pub(super) fn write_items(
     let mut existing: Vec<(ibschema::store::RowHandle, Vec<FieldValue>)> = Vec::new();
     for entry in w.scan(id).map_err(|e| format!("{e:?}"))? {
         let (handle, row) = entry.map_err(|e| format!("{e:?}"))?;
-        if row_matches_user(&row, cols.user_id, user_id, &user_bytes) {
+        if cols.matches(&row, user_id, &user_bytes) {
             existing.push((handle, row));
         }
     }
@@ -389,12 +441,9 @@ pub(super) fn write_items(
 
     for (url, dt, ecs) in to_insert {
         let mut row = vec![FieldValue::Null; cols.field_count];
-        for (idx, field) in table.fields.iter().enumerate() {
-            if let Some(slot) = row.get_mut(idx)
-                && !field.nullable
-                && matches!(slot, FieldValue::Null)
-            {
-                *slot = FieldValue::Undefined;
+        for (at, v) in &cols.separators {
+            if let Some(slot) = row.get_mut(*at) {
+                *slot = v.clone();
             }
         }
         if let Some(slot) = row.get_mut(cols.id) {
@@ -440,7 +489,7 @@ pub(super) fn read_items(
     let mut rows: Vec<StoredItem> = Vec::new();
     for entry in txn.scan(id).map_err(|e| format!("{e:?}"))? {
         let (_, row) = entry.map_err(|e| format!("{e:?}"))?;
-        if !row_matches_user(&row, cols.user_id, user_id, &user_bytes) {
+        if !cols.matches(&row, user_id, &user_bytes) {
             continue;
         }
         rows.push(StoredItem {
@@ -491,7 +540,7 @@ pub(super) fn clear_user(app: &Application, user_id: Uuid16) -> Result<(), Strin
     let mut handles = Vec::new();
     for entry in w.scan(id).map_err(|e| format!("{e:?}"))? {
         let (handle, row) = entry.map_err(|e| format!("{e:?}"))?;
-        if row_matches_user(&row, cols.user_id, user_id, &user_bytes) {
+        if cols.matches(&row, user_id, &user_bytes) {
             handles.push(handle);
         }
     }

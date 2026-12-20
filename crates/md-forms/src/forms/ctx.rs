@@ -698,6 +698,77 @@ impl<'a> FormInfo<'a> {
         Ok(r.map(|(t, _)| if self.missing { format!("~{t}") } else { t }))
     }
 
+    pub(crate) fn unresolved_text(&mut self, v: &Node) -> Option<String> {
+        let l = v.as_list()?;
+        let n = usize::try_from(l.first()?.as_i64()?).ok()?;
+        let segs = l.get(1..n.checked_add(1)?)?;
+        let first = segs.first()?.as_list()?;
+        let mut dangling = false;
+        let root_attr = match first {
+            [k] => {
+                let ai = self.attr_by_id.get(k.text()?).copied();
+                dangling |= ai.is_none();
+                ai
+            }
+            [k, g] if g.text() == Some(FORMID) => match self.items_by_id.get(k.text()?).copied() {
+                Some(it) => {
+                    let node = self.item_node(it);
+                    if self.raised {
+                        return None;
+                    }
+                    node.and_then(|nd| nd.attr)
+                }
+                None => {
+                    dangling = true;
+                    None
+                }
+            },
+            _ => return None,
+        };
+        for s in segs.iter().skip(1) {
+            if let Some([k, g]) = s.as_list()
+                && k.text() == Some("0")
+                && let Some(u) = g.text()
+            {
+                let sys = self
+                    .shared
+                    .tables()
+                    .paths
+                    .get("sys")
+                    .and_then(|m| m.get(format!("u|{u}").as_str()))
+                    .is_some();
+                dangling |= md_name(self.cfg, u).is_none() && !sys;
+            }
+        }
+        if !dangling {
+            return None;
+        }
+        if let Some(ai) = root_attr
+            && self.attr_tname(ai).as_deref() == Some("cfg:DynamicList")
+        {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(segs.len());
+        for s in segs {
+            let part = match s.as_list()? {
+                [k] => k.text()?.to_string(),
+                [k, g] => {
+                    let k = k.text()?;
+                    let g = brace::Guid::parse(g.text()?)?;
+                    if g == brace::Guid::default() {
+                        k.to_string()
+                    } else {
+                        format!("{k}:{g}")
+                    }
+                }
+                _ => return None,
+            };
+            k_digits(&part)?;
+            parts.push(part);
+        }
+        Some(parts.join("/"))
+    }
+
     pub(crate) fn data_path(&mut self, v: &Node) -> Option<String> {
         let r = self.path_py(v);
         self.check(r).flatten()
@@ -709,17 +780,19 @@ impl<'a> FormInfo<'a> {
             Some(mt) => md_name(self.cfg, &str_at(mt, 2)?),
             None => None,
         };
-        Ok(full.is_none_or(|f| {
-            matches!(
-                f.split('.').next().unwrap_or_default(),
-                "Enum" | "FilterCriterion"
-            )
-        }))
+        let kind = full.map(|f| f.split('.').next().unwrap_or_default());
+        let criterion = kind == Some("FilterCriterion");
+        if self.shared.compat() == mdschema::forms::FormCompat::V8_3_11 {
+            return Ok(criterion);
+        }
+        Ok(criterion || kind.is_none_or(|k| k == "Enum"))
     }
 
     pub(crate) fn dl_field_missing(&mut self, ai: usize, name: &str) -> Py<bool> {
         let cfg = self.cfg;
         let shared = self.shared;
+        let strict = shared.compat() == mdschema::forms::FormCompat::V8_3_11;
+        let criterion = strict && self.dl_special_missing(ai)?;
         let Some(attr) = self.attrs.get_mut(ai) else {
             return Ok(false);
         };
@@ -744,7 +817,19 @@ impl<'a> FormInfo<'a> {
             if qf.contains(first) || qf.contains(sec.split('.').next().unwrap_or_default()) {
                 return Ok(false);
             }
+            if shared.compat() == mdschema::forms::FormCompat::V8_3_11
+                && super::query::STD_RU.iter().any(|(ru, en)| {
+                    first
+                        .strip_suffix(en)
+                        .is_some_and(|head| !head.is_empty() && qf.contains(&format!("{head}{ru}")))
+                })
+            {
+                return Ok(false);
+            }
             if full.is_some_and(|f| shared.std_fields(f).contains(first)) {
+                return Ok(false);
+            }
+            if strict && full.is_some_and(|f| schema_field(shared, f, criterion, first)) {
                 return Ok(false);
             }
             return Ok(true);
@@ -752,6 +837,9 @@ impl<'a> FormInfo<'a> {
         let Some(full) = full else {
             return Ok(false);
         };
+        if strict && schema_field(shared, full, criterion, first) {
+            return Ok(false);
+        }
         Ok(!shared.main_table_fields(full).contains(first))
     }
 
@@ -1338,4 +1426,15 @@ fn md_of_node(node: &PathNode) -> Option<String> {
         .iter()
         .find_map(|suf| pref.strip_suffix(suf))
         .map(|k| format!("{k}.{rest}"))
+}
+
+fn k_digits(part: &str) -> Option<()> {
+    let k = part.split(':').next()?;
+    let digits = k.strip_prefix('-').unwrap_or(k);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(())
+}
+
+fn schema_field(shared: &Shared, full: &str, criterion: bool, first: &str) -> bool {
+    (shared.std_fields(full).contains("Ref") && matches!(first, "DataVersion" | "ВерсияДанных"))
+        || (criterion && matches!(first, "Ref" | "Ссылка"))
 }

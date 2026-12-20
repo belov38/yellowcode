@@ -1,6 +1,7 @@
 use super::content::{Field, Tab, Val};
 use super::dataid::KeyValue;
 use super::decode::{self, Form, State, Stored};
+use super::sep::SepCtx;
 use super::versions::{HistTables, Version};
 use crate::Application;
 use crate::errors::{self, keys};
@@ -30,6 +31,13 @@ const CHANGES: [&str; 3] = ["Добавление", "Изменение", "Уд�
 
 fn refusal(what: &str) -> HostError {
     HostError::not_implemented(MANAGER, what)
+}
+
+fn old_mode(ru: &str, en: &str) -> HostError {
+    HostError::text(
+        &format!("Метод {ru} не доступен в режиме совместимости 8.3.10 и ниже"),
+        &format!("Method {en} is not available in compatibility mode 8.3.10 and earlier"),
+    )
 }
 
 fn bad_parameter(n: usize, tail: Option<(&str, &str)>) -> HostError {
@@ -370,9 +378,10 @@ impl Manager {
         ) {
             return Err(refusal(&format!("{member}: вид объекта метаданных")).into());
         }
-        let md = self.app.model().obj(obj).md;
+        let sep = SepCtx::capture(&self.app, ex)?;
         let stored = self.read(ex, member, |t, r| {
-            t.has_settings(r, md).map_err(|e| e.to_string())
+            t.has_settings(&self.app, r, obj, &sep)
+                .map_err(|e| e.to_string())?
         })?;
         if stored {
             return Err(refusal(&format!("{member}: настройки истории записаны в базе")).into());
@@ -545,12 +554,11 @@ impl Manager {
         let obj =
             f.md.or(f.data.map(|(o, _)| o))
                 .ok_or_else(|| refusal(member))?;
-        let def = self.app.model().obj(obj);
-        let md = def.md;
         let data = f.data.map(|(_, d)| d);
+        let sep = SepCtx::capture(&self.app, ex)?;
         let mut rows = 0u64;
         let all = self.read(ex, member, |t, r| {
-            t.versions(r, md, data, &mut || {
+            t.versions(&self.app, r, obj, data, &sep, &mut || {
                 rows += 1;
                 Ok(())
             })
@@ -595,29 +603,7 @@ impl Manager {
                 return Err(refusal(&format!("{member}: МаксимальноеКоличество: значение")).into());
             }
         }
-        self.queues_checked(member, !picked.is_empty())?;
         self.table(ex, obj, &cols, &picked, member)
-    }
-
-    fn queues_checked(&self, member: &str, any: bool) -> CallResult<()> {
-        if !any {
-            return Ok(());
-        }
-        let empty = self
-            .app
-            .store()
-            .read()
-            .map_err(|e| e.to_string())
-            .and_then(|r| {
-                HistTables::of(&self.app)?
-                    .queues_empty(&*r)
-                    .map_err(|e| e.to_string())
-            })
-            .map_err(|e| refusal(&format!("{member}: {e}")))?;
-        if !empty {
-            return Err(refusal(&format!("{member}: версии при непустой очереди")).into());
-        }
-        Ok(())
     }
 
     fn order(
@@ -767,6 +753,15 @@ impl Manager {
                 return Err(refusal(&format!("{member}: параметр {}", i + 1)).into());
             }
         }
+        let sep = SepCtx::capture(&self.app, ex)?;
+        if self.app.modules().compat() < bsl_prim::CompatMode::Version(8, 3, 15)
+            && !sep.all_unused_in_session()
+        {
+            return Err(refusal(&format!(
+                "{member}: общий вызов в разделённом сеансе при режиме < 8.3.15"
+            ))
+            .into());
+        }
         if CallTxn::of_call(ex).is_some_and(|t| t.active()) {
             let r = self
                 .app
@@ -776,7 +771,8 @@ impl Manager {
             let tables =
                 HistTables::of(&self.app).map_err(|e| refusal(&format!("{member}: {e}")))?;
             let empty = tables
-                .queues_empty(&*r)
+                .queues_empty(&self.app, &*r, &sep)
+                .map_err(|e| refusal(&format!("{member}: {e}")))?
                 .map_err(|e| refusal(&format!("{member}: {e}")))?;
             if !empty {
                 return Err(
@@ -786,15 +782,16 @@ impl Manager {
             return Ok(Value::Undefined);
         }
         let empty = self.read(ex, member, |t, r| {
-            t.queues_empty(r).map_err(|e| e.to_string())
+            t.queues_empty(&self.app, r, &sep)
+                .map_err(|e| e.to_string())?
         })?;
         if !empty {
-            self.transfer(ex, member)?;
+            self.transfer(ex, &sep, member)?;
         }
         Ok(Value::Undefined)
     }
 
-    fn transfer(&self, ex: &mut Execution, member: &str) -> CallResult<()> {
+    fn transfer(&self, ex: &mut Execution, sep: &SepCtx, member: &str) -> CallResult<()> {
         let fail = |e: String| -> CallError { refusal(&format!("{member}: {e}")).into() };
         let txn = CallTxn::of_call(ex).ok_or_else(|| fail("вне вызова".into()))?;
         txn.check().map_err(|e| e.host())?;
@@ -804,12 +801,16 @@ impl Manager {
         let tables = HistTables::of(&self.app).map_err(fail)?;
         let rows = {
             let r = self.app.store().read().map_err(|e| fail(e.to_string()))?;
-            tables.queued(&*r).map_err(|e| fail(e.to_string()))?.len()
+            tables
+                .queued(&self.app, &*r, sep)
+                .map_err(|e| fail(e.to_string()))?
+                .map_err(fail)?
+                .len()
         };
         ex.charge(u64::try_from(rows).unwrap_or(u64::MAX))?;
         txn.begin();
         let app = &*self.app;
-        match txn.with_write(app, |w| tables.transfer(w)) {
+        match txn.with_write(app, |w| tables.transfer(app, w, sep)) {
             Ok(Ok(_)) => {
                 txn.commit(app).map_err(|e| e.call_error(ex))?;
                 Ok(())
@@ -971,10 +972,10 @@ impl Manager {
         data: [u8; 20],
         member: &str,
     ) -> CallResult<Vec<(Version, Stored)>> {
-        let md = self.app.model().obj(obj).md;
+        let sep = SepCtx::capture(&self.app, ex)?;
         let mut rows = 0u64;
         let mut all = self.read(ex, member, |t, rt| {
-            t.contents(rt, md, data, &mut || {
+            t.contents(&self.app, rt, obj, data, &sep, &mut || {
                 rows += 1;
                 Ok(())
             })
@@ -982,7 +983,6 @@ impl Manager {
         })?;
         ex.charge(rows)?;
         crate::read_budget::reserve(ex, crate::read_budget::slots::<Version>(all.len()))?;
-        self.queues_checked(member, !all.is_empty())?;
         all.sort_by_key(|(v, _)| v.number);
         all.into_iter()
             .map(|(v, content)| {
@@ -1365,6 +1365,9 @@ impl HostObject for Manager {
         let Some((true, ru, en)) = member_name(catalog(), self.ty, m) else {
             return Err(no_field(&m.0.to_string()).into());
         };
+        if self.app.modules().compat() < bsl_prim::CompatMode::Version(8, 3, 11) {
+            return Err(old_mode(ru, en).into());
+        }
         self.admit(ex, ru)?;
         match en {
             "GetSettings" => self.get_settings(ex, args, ru),

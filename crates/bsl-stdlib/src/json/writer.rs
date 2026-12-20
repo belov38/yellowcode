@@ -475,7 +475,17 @@ impl HostObject for JsonWriter {
             }
             "WriteValue" => {
                 let v = arg_value(ex, args.first())?;
-                self.write_value(ex, &v)?;
+                let exponent = args.len() > 1 && {
+                    let flag = arg_value(ex, args.get(1))?;
+                    !matches!(flag, Value::Undefined) && bsl_vm::ops::to_bool(ex, &flag)?
+                };
+                match &v {
+                    Value::Number(n) if exponent => {
+                        self.grow(ex, 64)?;
+                        writer_of(self)?.number_exponent(n).map_err(lib_error)?;
+                    }
+                    _ => self.write_value(ex, &v)?,
+                }
             }
             "WriteRaw" => {
                 let s = arg_str(ex, args.first())?;

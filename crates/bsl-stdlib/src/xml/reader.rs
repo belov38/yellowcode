@@ -38,6 +38,8 @@ pub(crate) struct XmlReaderState {
     decl: Option<(String, Option<String>, Option<bool>)>,
     failed_ahead: Option<XmlError>,
     encoding: String,
+    pending: Option<XmlEvent>,
+    started: bool,
 }
 
 const AHEAD_CHARS: usize = 4096;
@@ -71,6 +73,8 @@ impl XmlReaderState {
             decl: None,
             failed_ahead: None,
             encoding: "UTF-8".into(),
+            pending: None,
+            started: false,
         }
     }
 
@@ -92,6 +96,9 @@ impl XmlReaderState {
 
     fn next_event(&mut self, ex: &mut Execution) -> CallResult<Option<XmlEvent>> {
         ex.charge(1)?;
+        if let Some(e) = self.pending.take() {
+            return Ok(Some(e));
+        }
         match self.next_raw() {
             Ok(e) => Ok(e),
             Err(e) => {
@@ -170,11 +177,26 @@ impl XmlReaderState {
 
     fn read_object(&mut self, ex: &mut Execution) -> CallResult<bool> {
         loop {
-            self.before = self.r.position();
+            if self.pending.is_none() {
+                self.before = self.r.position();
+            }
             let Some(e) = self.next_event(ex)? else {
                 self.cur = None;
                 self.attr = None;
                 return Ok(false);
+            };
+            let e = if !self.started
+                && !self.settings.ignore_decl
+                && !matches!(e, XmlEvent::Declaration { .. })
+            {
+                self.pending = Some(e);
+                XmlEvent::Declaration {
+                    version: "1.0".into(),
+                    encoding: None,
+                    standalone: None,
+                }
+            } else {
+                e
             };
             let st = &self.settings;
             let keep = match &e {
@@ -217,6 +239,7 @@ impl XmlReaderState {
                 }
                 e => e,
             };
+            self.started = true;
             self.cur = Some(e);
             return Ok(true);
         }
@@ -318,15 +341,15 @@ impl XmlReaderState {
         }
     }
 
-    pub(crate) fn retained_bytes<E>(
-        &self,
-        mut charge: impl FnMut(u64) -> Result<(), E>,
+    fn event_bytes<E>(
+        mut total: Option<u64>,
+        event: Option<&XmlEvent>,
+        charge: &mut impl FnMut(u64) -> Result<(), E>,
     ) -> Result<Option<u64>, E> {
         fn add(total: Option<u64>, bytes: usize) -> Option<u64> {
             total?.checked_add(u64::try_from(bytes).ok()?)
         }
-        let mut total = self.r.retained_bytes(&mut charge)?;
-        match &self.cur {
+        match event {
             None => {}
             Some(XmlEvent::Declaration {
                 version, encoding, ..
@@ -379,6 +402,20 @@ impl XmlReaderState {
                 total = add(total, target.capacity());
                 total = add(total, data.capacity());
             }
+        }
+        Ok(total)
+    }
+
+    pub(crate) fn retained_bytes<E>(
+        &self,
+        mut charge: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Option<u64>, E> {
+        fn add(total: Option<u64>, bytes: usize) -> Option<u64> {
+            total?.checked_add(u64::try_from(bytes).ok()?)
+        }
+        let mut total = self.r.retained_bytes(&mut charge)?;
+        for event in [&self.cur, &self.pending] {
+            total = Self::event_bytes(total, event.as_ref(), &mut charge)?;
         }
         for attrs in self
             .open_attrs

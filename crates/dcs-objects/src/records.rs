@@ -211,8 +211,12 @@ pub(crate) fn plan(
     {
         return Err(no("связи наборов данных"));
     }
-    if !items_of(ex, schema, "ПоляИтога")?.is_empty() {
-        return Err(no("ресурсы"));
+    let mut refs = crate::compose::SettingsRefs::default();
+    for t in items_of(ex, schema, "ПоляИтога")? {
+        let path = text(ex, &t, "ПутьКДанным")?;
+        if refs.mention(ex, settings, &path)? {
+            return Err(no("ресурсы"));
+        }
     }
     let mut calcs: Vec<(String, String)> = Vec::new();
     for c in items_of(ex, schema, "ВычисляемыеПоля")? {
@@ -250,10 +254,10 @@ pub(crate) fn plan(
             other => return Err(no(&format!("параметр вывода {other}"))),
         }
     }
-    let title = match (title_output, title.filter(|t| !t.is_empty())) {
+    let title = match (title_output, title.filter(|t| !t.trim().is_empty())) {
         ("DontOutput", _) | (_, None) => None,
-        ("Output", t) => t,
-        _ => return Err(no("заголовок отчета Авто")),
+        ("Output" | "Auto" | "OutputFilled", t) => t,
+        (other, _) => return Err(no(&format!("заголовок отчета {other}"))),
     };
     if params_output != "DontOutput" {
         for p in elements(ex, settings, "ПараметрыДанных")? {

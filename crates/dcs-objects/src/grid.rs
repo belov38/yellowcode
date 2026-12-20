@@ -25,6 +25,7 @@ pub(crate) struct GridCell {
     pub start_of_day: bool,
     pub format: Option<String>,
     pub resource: bool,
+    pub agg: crate::aggregate::Agg,
     pub head: Look,
     pub rec: Look,
 }
@@ -88,7 +89,7 @@ pub(crate) fn plan(
     settings: &Value,
     query: &str,
     fields: &[SetField],
-    totals: &[(String, String)],
+    totals: &[crate::compose::Total],
 ) -> CallResult<GridPlan> {
     skipped(item)?;
     if !items_of(ex, item, "Структура")?.is_empty() {
@@ -151,7 +152,9 @@ pub(crate) fn plan(
         for (field, title) in stack {
             let selected = path_of(&field, Kind::Field).unwrap_or_default();
             let r = resolve(ex, &selected, &title, query, fields, &user_fields)?;
-            let resource = totals.iter().any(|(p, _)| fold(p) == fold(&r.path));
+            let total = totals.iter().find(|t| fold(&t.path) == fold(&r.path));
+            let resource = total.is_some();
+            let agg = total.map_or(crate::aggregate::Agg::Sum, |t| t.agg);
             let mut cell = GridCell {
                 title: r.title,
                 path: r.path,
@@ -159,6 +162,7 @@ pub(crate) fn plan(
                 start_of_day: r.start_of_day,
                 format: r.start_of_day.then(|| "ДЛФ=D".to_string()),
                 resource,
+                agg,
                 head: Look::default(),
                 rec: Look::default(),
             };
@@ -473,7 +477,10 @@ pub(crate) fn compute(
     let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
     let mut rows = Vec::new();
     let mut values = Vec::new();
-    let mut sums: Vec<Option<Value>> = vec![None; cells.len()];
+    let mut sums: Vec<crate::aggregate::Acc> = cells
+        .iter()
+        .map(|c| crate::aggregate::Acc::new(c.agg))
+        .collect();
     while matches!(
         ex.call_method(&sel, "Следующий", &mut [], true)?,
         Value::Bool(true)
@@ -483,13 +490,9 @@ pub(crate) fn compute(
         for (i, c) in cells.iter().enumerate() {
             let raw = ex.get_member(&sel, &c.path)?;
             if c.resource
-                && matches!(raw, Value::Number(_))
                 && let Some(slot) = sums.get_mut(i)
             {
-                *slot = Some(match slot.take() {
-                    None => raw.clone(),
-                    Some(s) => bsl_vm::ops::binary(ex, bsl_vm::BinOp::Add, &s, &raw)?,
-                });
+                slot.add(ex, &raw)?;
             }
             let v = if c.start_of_day {
                 ex.call_global("НачалоДня", &mut [Arg::Val(raw.clone())])?
@@ -518,12 +521,20 @@ pub(crate) fn compute(
     let mut totals = Vec::with_capacity(cells.len());
     for (i, c) in cells.iter().enumerate() {
         totals.push(if c.resource {
-            let v = sums.get(i).cloned().flatten().unwrap_or(Value::Null);
-            let nf = numbers.get(i).cloned().flatten().flatten();
-            Some(if matches!(v, Value::Number(_)) {
-                number_text(ex, &v, nf.as_deref())?
-            } else {
-                String::new()
+            let v = match sums.get(i) {
+                Some(a) => a.value()?,
+                None => Value::Null,
+            };
+            let nf = match c.agg {
+                crate::aggregate::Agg::Count
+                | crate::aggregate::Agg::CountDistinct
+                | crate::aggregate::Agg::Avg => Some(String::new()),
+                _ => numbers.get(i).cloned().flatten().flatten(),
+            };
+            Some(match &v {
+                Value::Number(_) => number_text(ex, &v, nf.as_deref())?,
+                Value::Null => String::new(),
+                _ => ex.present(&v)?.to_string_lossy(),
             })
         } else {
             None

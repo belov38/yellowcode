@@ -326,6 +326,80 @@ fn object_cell(
     Ok(Cell::Raw(whole[start..end].to_string()))
 }
 
+const FRAGMENT_ROWS: usize = 35;
+
+type PartialAsk = (usize, String, Vec<String>, usize);
+
+fn partial_collections(text: &str) -> Result<Vec<PartialAsk>, String> {
+    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
+    let Some(props) = doc
+        .root_element()
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "props")
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    fn walk(n: Node, path: &mut Vec<usize>, out: &mut Vec<PartialAsk>) {
+        for (i, c) in uo_children(n).enumerate() {
+            if c.tag_name().name() != "v" {
+                continue;
+            }
+            path.push(i);
+            if let (Some(ids), Some(count)) = (c.attribute("ids"), c.attribute("count")) {
+                let ids: Vec<String> = ids.split_ascii_whitespace().map(str::to_string).collect();
+                let items: Vec<Node> = uo_children(c)
+                    .filter(|x| x.tag_name().name() == "item")
+                    .collect();
+                if count.parse::<usize>().ok() == Some(ids.len()) && items.len() < ids.len() {
+                    let at = items
+                        .last()
+                        .map_or_else(|| c.range().start + open_tag_len(c), |x| x.range().end);
+                    let path = path
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    out.push((at, path, ids[items.len()..].to_vec(), items.len()));
+                }
+            } else if c.attribute("fields").is_none() {
+                walk(c, path, out);
+            }
+            path.pop();
+        }
+    }
+    walk(props, &mut Vec::new(), &mut out);
+    out.sort_by_key(|(at, ..)| *at);
+    Ok(out)
+}
+
+fn open_tag_len(n: Node) -> usize {
+    let text = &n.document().input_text()[n.range()];
+    text.find('>').map_or(0, |i| i + 1)
+}
+
+fn fragment_items(text: &str, asked: &[String]) -> Result<Vec<(String, String)>, String> {
+    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
+    let coll = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "collection")
+        .ok_or("no uo:collection")?;
+    let mut out = Vec::new();
+    for item in uo_children(coll).filter(|x| x.tag_name().name() == "item") {
+        let id = item.attribute("id").ok_or("uo:item without its id")?;
+        let whole = &text[item.range()];
+        let start = open_tag_len(item);
+        let end = whole.rfind("</").filter(|e| *e >= start).unwrap_or(start);
+        let inner = whole[start..end].to_string();
+        out.push((id.to_string(), inner));
+    }
+    let got: Vec<&str> = out.iter().map(|(id, _)| id.as_str()).collect();
+    if got != asked.iter().map(String::as_str).collect::<Vec<_>>() {
+        return Err(format!("the rows {got:?} for the ids asked {asked:?}"));
+    }
+    Ok(out)
+}
+
 pub(crate) fn uo_children<'a, 'i>(n: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
     n.children()
         .filter(|c| c.is_element() && c.tag_name().namespace() == Some(NS_UO))
@@ -625,6 +699,10 @@ impl<R: RandomSource> Session<R> {
         let types = self.session_types("the types of the values of the object")?;
         let key = form_key(r)?;
         let (fid, answer) = self.open_form(&key, Some(r))?;
+        let answer = match self.completed(&fid, answer) {
+            Ok(a) => a,
+            Err(e) => return self.closing(&fid, Err(e)),
+        };
         let read = self
             .describe_form(&conf, &answer)
             .and_then(|(data, mut unrecognized)| {
@@ -639,6 +717,41 @@ impl<R: RandomSource> Session<R> {
                 Ok(object)
             });
         self.closing(&fid, read)
+    }
+
+    pub(crate) fn completed(
+        &mut self,
+        fid: &str,
+        answer: Vec<u8>,
+    ) -> Result<Vec<u8>, SessionError> {
+        let mut text = xml::value_text(&answer);
+        let asks =
+            partial_collections(&text).map_err(|e| SessionError::from(ObjectError::Shape(e)))?;
+        if asks.is_empty() {
+            return Ok(answer);
+        }
+        for (at, path, ids, first_index) in asks.into_iter().rev() {
+            let mut items = String::new();
+            for (n, chunk) in ids.chunks(FRAGMENT_ROWS).enumerate() {
+                let ask = crate::formcall::FragmentAsk {
+                    key: fid.to_uppercase(),
+                    path: path.clone(),
+                    ids: chunk.to_vec(),
+                };
+                let body = self.fragment(&ask)?;
+                let got = fragment_items(&xml::value_text(&body), chunk).map_err(|e| {
+                    SessionError::from(ObjectError::Shape(format!("getFragment of {path}: {e}")))
+                })?;
+                for (k, (id, inner)) in got.iter().enumerate() {
+                    let index = first_index + n * FRAGMENT_ROWS + k;
+                    items.push_str(&format!(
+                        "<uo:item index=\"{index}\" id=\"{id}\">{inner}</uo:item>"
+                    ));
+                }
+            }
+            text.insert_str(at, &items);
+        }
+        Ok(text.into_bytes())
     }
 
     pub(crate) fn open_form(

@@ -20,6 +20,7 @@ impl bsl_vm::SessionBacking for IndexState {
 impl bsl_vm::SessionBacking for Definition {
     fn session_edges(&self, visit: &mut dyn bsl_vm::SessionEdges) -> bool {
         self.columns
+            .borrow()
             .iter()
             .all(|column| visit.backing(column.clone()))
     }
@@ -49,13 +50,15 @@ fn record(record: &Rc<Definition>, out: &mut dyn SessionExport) -> Result<Arc<Re
         &mut |out| {
             out.reserve(
                 (bsl_vm::session_shared_bytes::<Record>() as usize
-                    + record.columns.len() * std::mem::size_of::<usize>()) as u64,
+                    + record.columns.borrow().len() * std::mem::size_of::<usize>())
+                    as u64,
             )?;
+            let fields = record.columns.borrow();
             let mut columns = Vec::new();
             columns
-                .try_reserve_exact(record.columns.len())
+                .try_reserve_exact(fields.len())
                 .map_err(|_| out.memory_error())?;
-            for column in &record.columns {
+            for column in fields.iter() {
                 columns.push(schema::capture_record(column, out)?);
             }
             Ok(Arc::new(Record {
@@ -123,7 +126,7 @@ impl Record {
                 id: self.id,
                 hash: self.hash,
                 member: Cell::new(self.member),
-                columns,
+                columns: bsl_vm::WatchedCell::new(columns),
             }))
         })
     }
@@ -203,7 +206,7 @@ pub(super) fn capture_object(
         indexes.state.columns.clone(),
     )?;
     for record in indexes.state.entries.borrow().iter().chain(retained) {
-        for column in &record.columns {
+        for column in record.columns.borrow().iter() {
             out.reserve(64)?;
             out.resource(
                 Rc::as_ptr(column) as usize,

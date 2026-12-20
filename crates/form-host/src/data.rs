@@ -1097,6 +1097,10 @@ fn to_form_read(ex: &mut Execution, v: &Value, source: Option<&Value>) -> Result
         let fv = if is_section(ex, &fv) {
             let md = section_columns(ex, v, &n);
             section_to_form(ex, &fv, md)?
+        } else if (is_value_table(&fv) || is_value_tree(&fv))
+            && attribute_is_monotype_table_or_tree(ex, v, &n)
+        {
+            to_form_read(ex, &fv, None)?
         } else {
             fv
         };
@@ -1237,6 +1241,31 @@ fn section_columns(ex: &mut Execution, v: &Value, name: &str) -> Option<Vec<(Str
         }
     }
     Some(columns)
+}
+
+fn attribute_is_monotype_table_or_tree(ex: &mut Execution, v: &Value, name: &str) -> bool {
+    let Ok(md) = ex.call_method(v, "Метаданные", &mut [], true) else {
+        return false;
+    };
+    let Ok(attrs) = ex.get_member(&md, "Реквизиты") else {
+        return false;
+    };
+    let Ok(a) = ex.call_method(&attrs, "Найти", &mut [Arg::Val(Value::from(name))], true)
+    else {
+        return false;
+    };
+    if matches!(a, Value::Undefined) {
+        return false;
+    }
+    let Ok(t) = ex.get_member(&a, "Тип") else {
+        return false;
+    };
+    let Some(td) = bsl_stdlib::type_description_of(&t) else {
+        return false;
+    };
+    let vt = crate::names::type_id("ТаблицаЗначений");
+    let vtr = crate::names::type_id("ДеревоЗначений");
+    matches!(td.types(), [only] if *only == vt || *only == vtr)
 }
 
 fn attribute_empty_value(ex: &mut Execution, v: &Value, name: &str) -> Option<Value> {

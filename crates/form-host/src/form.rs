@@ -88,6 +88,8 @@ pub(crate) struct QuickItemsState {
 pub(crate) struct ReportExtension {
     pub variant_key: Value,
     pub variant_presentation: String,
+    pub variant_attr: Option<String>,
+    pub main: String,
     pub user_settings_key: Value,
     pub user_settings_presentation: String,
     pub variant_modified: bool,
@@ -117,6 +119,7 @@ pub struct ServerFormObject {
     described_appearance: bool,
     dates: RefCell<Vec<(String, form_model::DateParts)>>,
     only_dates: RefCell<Vec<String>>,
+    only_numbers: RefCell<Vec<String>>,
     string_columns: RefCell<Vec<(String, Vec<String>)>>,
     composite_columns: RefCell<Vec<(String, data::TypedColumns)>>,
     changed: RefCell<AttributeChanges>,
@@ -125,6 +128,10 @@ pub struct ServerFormObject {
     report: RefCell<Option<ReportExtension>>,
     write_spec: RefCell<Option<WriteSpec>>,
     running: RefCell<Option<bsl_vm::ModuleInstanceRef>>,
+    running_ext: RefCell<Vec<bsl_vm::ModuleInstanceRef>>,
+    fill_attrs: RefCell<Vec<FormFillAttr>>,
+    form_events: RefCell<Vec<(String, String)>>,
+    form_ext_events: RefCell<Vec<Vec<(String, String, u8)>>>,
     by_code: RefCell<Vec<String>>,
     current: RefCell<Value>,
     current_set: std::cell::Cell<bool>,
@@ -145,6 +152,15 @@ pub(crate) enum AttributeChildren {
     Leaf,
     Columns(Vec<(String, String, bool)>),
     Unseen(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FormFillAttr {
+    pub(crate) name: String,
+    pub(crate) title: String,
+    pub(crate) fill_check: bool,
+    pub(crate) is_main: bool,
+    pub(crate) columns: Vec<(String, String, bool)>,
 }
 
 #[derive(Clone)]
@@ -232,7 +248,13 @@ impl ServerFormObject {
         })
     }
 
-    fn report_set(&self, name: &str, v: Value) -> CallResult<()> {
+    fn report_set(&self, ex: &mut Execution, name: &str, v: Value) -> CallResult<()> {
+        if name == "ПредставлениеТекущегоВарианта"
+            && let Value::String(s) = &v
+            && self.report.borrow().is_some()
+        {
+            return self.set_variant_presentation(ex, s.to_string_lossy());
+        }
         let mut r = self.report.borrow_mut();
         let Some(r) = r.as_mut() else {
             return Err(HostError::not_implemented(FORM, name).into());
@@ -250,9 +272,6 @@ impl ServerFormObject {
             }
             ("КлючТекущихПользовательскихНастроек", Value::String(_) | Value::Undefined) => {
                 r.user_settings_key = v
-            }
-            ("ПредставлениеТекущегоВарианта", _) if text(&v).is_some() => {
-                r.variant_presentation = text(&v).unwrap_or_default()
             }
             ("ПредставлениеТекущихПользовательскихНастроек", _) if text(&v).is_some() => {
                 r.user_settings_presentation = text(&v).unwrap_or_default()
@@ -279,6 +298,28 @@ impl ServerFormObject {
         Ok(())
     }
 
+    pub(crate) fn set_variant_presentation(&self, ex: &mut Execution, p: String) -> CallResult<()> {
+        let (attr, main) = {
+            let mut r = self.report.borrow_mut();
+            let Some(r) = r.as_mut() else {
+                return Ok(());
+            };
+            r.variant_presentation = p.clone();
+            (r.variant_attr.clone(), r.main.clone())
+        };
+        let Some(a) = attr else {
+            return Ok(());
+        };
+        let mut text = p;
+        if let Some(data) = self.attribute(&main)
+            && fixed_settings_in_use(ex, &data)?
+        {
+            text.push_str(" (Установлен дополнительный отбор)");
+        }
+        self.set_attribute(&a, Value::from(text.as_str()));
+        Ok(())
+    }
+
     pub(crate) fn purpose(&self) -> String {
         match self.prop(PURPOSE_KEY) {
             Some(Value::String(s)) => s.to_string_lossy(),
@@ -302,6 +343,10 @@ impl ServerFormObject {
 
     pub(crate) fn set_only_dates(&self, names: Vec<String>) {
         *self.only_dates.borrow_mut() = names;
+    }
+
+    pub(crate) fn set_only_numbers(&self, names: Vec<String>) {
+        *self.only_numbers.borrow_mut() = names;
     }
 
     pub(crate) fn set_string_columns(&self, columns: Vec<(String, Vec<String>)>) {
@@ -372,6 +417,7 @@ impl ServerFormObject {
             attrs: RefCell::new(attrs),
             dates: RefCell::new(Vec::new()),
             only_dates: RefCell::new(Vec::new()),
+            only_numbers: RefCell::new(Vec::new()),
             string_columns: RefCell::new(Vec::new()),
             composite_columns: RefCell::new(Vec::new()),
             changed: RefCell::new(AttributeChanges {
@@ -383,6 +429,10 @@ impl ServerFormObject {
             report: RefCell::new(None),
             write_spec: RefCell::new(None),
             running: RefCell::new(None),
+            running_ext: RefCell::new(Vec::new()),
+            fill_attrs: RefCell::new(Vec::new()),
+            form_events: RefCell::new(Vec::new()),
+            form_ext_events: RefCell::new(Vec::new()),
             by_code: RefCell::new(Vec::new()),
             current: RefCell::new(Value::Undefined),
             current_set: std::cell::Cell::new(false),
@@ -534,6 +584,79 @@ impl ServerFormObject {
         inst: Option<bsl_vm::ModuleInstanceRef>,
     ) -> Option<bsl_vm::ModuleInstanceRef> {
         std::mem::replace(&mut *self.running.borrow_mut(), inst)
+    }
+
+    pub(crate) fn set_running_ext(
+        &self,
+        ext: Vec<bsl_vm::ModuleInstanceRef>,
+    ) -> Vec<bsl_vm::ModuleInstanceRef> {
+        std::mem::replace(&mut *self.running_ext.borrow_mut(), ext)
+    }
+
+    pub(crate) fn set_fill_attrs(&self, attrs: Vec<FormFillAttr>) {
+        *self.fill_attrs.borrow_mut() = attrs;
+    }
+
+    pub(crate) fn fill_attrs(&self) -> Vec<FormFillAttr> {
+        self.fill_attrs.borrow().clone()
+    }
+
+    pub(crate) fn set_form_events(
+        &self,
+        events: Vec<(String, String)>,
+        ext_events: Vec<Vec<(String, String, u8)>>,
+    ) {
+        *self.form_events.borrow_mut() = events;
+        *self.form_ext_events.borrow_mut() = ext_events;
+    }
+
+    fn check_filling_on_server(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        if !args.is_empty() {
+            return Err(
+                HostError::not_implemented(FORM, "ПроверитьЗаполнение (с параметрами)").into(),
+            );
+        }
+        let fill_attrs = self.fill_attrs.borrow().clone();
+        let events = self.form_events.borrow().clone();
+        let ext_events = self.form_ext_events.borrow().clone();
+        let inst = self.running.borrow().clone();
+        let ext_insts = self.running_ext.borrow().clone();
+        let main = self
+            .write_spec
+            .borrow()
+            .as_ref()
+            .map(|s| s.main.clone())
+            .or_else(|| {
+                fill_attrs
+                    .iter()
+                    .find(|a| a.is_main)
+                    .map(|a| a.name.clone())
+            });
+        let has_handler = events
+            .iter()
+            .any(|(e, _)| e == "FillCheckProcessingAtServer")
+            || ext_events.iter().any(|evs| {
+                evs.iter()
+                    .any(|(e, _, _)| e == "FillCheckProcessingAtServer")
+            });
+        if has_handler && inst.is_none() && ext_insts.is_empty() {
+            return Err(HostError::not_implemented(
+                FORM,
+                "ПроверитьЗаполнение (вне серверного метода формы)",
+            )
+            .into());
+        }
+        let ok = crate::open::fill_check_form(
+            ex,
+            self,
+            inst.as_ref(),
+            &ext_insts,
+            main.as_deref(),
+            &events,
+            &ext_events,
+            &fill_attrs,
+        )?;
+        Ok(Value::Bool(ok))
     }
 
     fn write_on_server(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
@@ -1010,9 +1133,9 @@ impl HostObject for ServerFormObject {
             name => self.prop(name).ok_or_else(|| refuse(self.t, m).into()),
         }
     }
-    fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         if let Some(name) = report_extension(m) {
-            return self.report_set(name, v);
+            return self.report_set(ex, name, v);
         }
         if let Some(i) = own_index(m) {
             let mut a = self.attrs.borrow_mut();
@@ -1022,6 +1145,11 @@ impl HostObject for ServerFormObject {
                     if self.only_dates.borrow().iter().any(|n| same(n, name)) =>
                 {
                     Value::Date(bsl_prim::BslDate::EMPTY)
+                }
+                (Some((name, _)), Value::Bool(b))
+                    if self.only_numbers.borrow().iter().any(|n| same(n, name)) =>
+                {
+                    Value::Number(bsl_prim::Number::from_i64(i64::from(b)))
                 }
                 (_, v) => v,
             };
@@ -1138,6 +1266,7 @@ impl HostObject for ServerFormObject {
                     None => Ok(ex.construct_by_name("Структура", &mut [])?),
                 }
             }
+            "ПроверитьЗаполнение" => self.check_filling_on_server(ex, args),
             _ => Err(refuse(self.t, m).into()),
         }
     }
@@ -1231,4 +1360,43 @@ impl HostObject for AttributeInfo {
     fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
         Err(refuse(type_idx("РеквизитФормы"), m).into())
     }
+}
+
+fn fixed_settings_in_use(ex: &mut Execution, data: &Value) -> CallResult<bool> {
+    let Ok(composer) = ex.get_member(data, "КомпоновщикНастроек") else {
+        return Ok(false);
+    };
+    let fixed = ex.get_member(&composer, "ФиксированныеНастройки")?;
+    if matches!(fixed, Value::Undefined) {
+        return Ok(false);
+    }
+    let params = ex.get_member(&fixed, "ПараметрыДанных")?;
+    let params = ex.get_member(&params, "Элементы")?;
+    if items_in_use(ex, &params, "ЗначенияВложенныхПараметров")? {
+        return Ok(true);
+    }
+    let filter = ex.get_member(&fixed, "Отбор")?;
+    let filter = ex.get_member(&filter, "Элементы")?;
+    items_in_use(ex, &filter, "Элементы")
+}
+
+fn items_in_use(ex: &mut Execution, items: &Value, nested: &str) -> CallResult<bool> {
+    let count = ex.call_method(items, "Количество", &mut [], true)?;
+    let n = match count {
+        Value::Number(n) => n.to_i64().unwrap_or(0),
+        _ => 0,
+    };
+    for i in 0..n {
+        let item = ex.call_method(items, "Получить", &mut [Arg::Val(Value::from(i))], true)?;
+        if matches!(ex.get_member(&item, "Использование"), Ok(Value::Bool(true))) {
+            return Ok(true);
+        }
+        if let Ok(sub) = ex.get_member(&item, nested)
+            && !matches!(sub, Value::Undefined)
+            && items_in_use(ex, &sub, nested)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

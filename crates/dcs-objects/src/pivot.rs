@@ -24,6 +24,7 @@ pub(crate) struct PivotRes {
     pub index: usize,
     pub title: String,
     pub agg: Agg,
+    pub fun: crate::aggregate::Agg,
     pub balance_group: String,
 }
 
@@ -47,7 +48,7 @@ pub(crate) struct PivotPlan {
 pub(crate) fn applies(
     ex: &mut Execution,
     item: &Value,
-    totals: &[(String, String)],
+    totals: &[crate::compose::Total],
     top_selection: &[String],
 ) -> CallResult<bool> {
     let rows = used_items(ex, item, "Строки")?;
@@ -57,7 +58,7 @@ pub(crate) fn applies(
     };
     let resources = top_selection
         .iter()
-        .filter(|p| totals.iter().any(|(t, _)| fold(t) == fold(p)))
+        .filter(|p| totals.iter().any(|t| fold(&t.path) == fold(p)))
         .count();
     Ok(nested || resources > 1)
 }
@@ -84,11 +85,15 @@ fn field_title(f: &SetField) -> String {
 
 fn group_output(ex: &mut Execution, g: &Value) -> CallResult<Option<&'static str>> {
     let mut totals = None;
+    crate::compose::no_title(ex, g, false)?;
     for p in elements(ex, g, "ПараметрыВывода")? {
         if !used(ex, &p)? {
             continue;
         }
         let name = path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).unwrap_or_default();
+        if crate::compose::no_op_output(ex, &p, &name)? {
+            continue;
+        }
         let value = enum_name(&get(ex, &p, "Значение")?);
         match (name.as_str(), value) {
             ("РасположениеОбщихИтогов", Some(v)) => totals = Some(v),
@@ -177,15 +182,12 @@ pub(crate) fn plan(
     item: &Value,
     settings: &Value,
     fields: &[SetField],
-    totals: &[(String, String)],
+    totals: &[crate::compose::Total],
     resources: &mut Vec<Resource>,
     top_selection: &[String],
     top_order: &[OrderItem],
 ) -> CallResult<PivotPlan> {
     skipped(item)?;
-    if !top_order.is_empty() {
-        return Err(no("порядок настроек над таблицей ресурсов"));
-    }
     for a in elements(ex, settings, "УсловноеОформление")? {
         if used(ex, &a)? {
             return Err(no("условное оформление таблицы ресурсов"));
@@ -266,6 +268,17 @@ pub(crate) fn plan(
         .map(|l| l.axis.path.clone())
         .chain(std::iter::once(col_level.axis.path.clone()))
         .collect();
+    for o in top_order {
+        match o {
+            OrderItem::Auto => {}
+            OrderItem::Field(p, false) if groups.iter().any(|g| fold(g) == fold(p)) => {}
+            OrderItem::Field(p, _) => {
+                return Err(no(&format!(
+                    "порядок настроек над таблицей ресурсов по полю {p}"
+                )));
+            }
+        }
+    }
     let mut res = Vec::new();
     for path in top_selection {
         if groups.iter().any(|g| fold(g) == fold(path)) {
@@ -294,10 +307,17 @@ pub(crate) fn plan(
                     .map(|(_, g)| g.to_string())
             })
             .unwrap_or_default();
+        let fun = resources
+            .get(i)
+            .map_or(crate::aggregate::Agg::Sum, |r| r.agg);
+        if agg != Agg::Sum && fun != crate::aggregate::Agg::Sum {
+            return Err(no(&format!("ресурс остатка {path} не Сумма")));
+        }
         res.push(PivotRes {
             index: i,
             title: field_title(f),
             agg,
+            fun,
             balance_group,
         });
     }
@@ -341,6 +361,15 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &PivotPlan) -> CallRes
             .get(r.index)
             .map(|r| r.path.clone())
             .unwrap_or_default();
+        if matches!(
+            r.fun,
+            crate::aggregate::Agg::Count
+                | crate::aggregate::Agg::CountDistinct
+                | crate::aggregate::Agg::Avg
+        ) {
+            scales.push(0);
+            continue;
+        }
         scales.push(fraction_digits(ex, &result, &path)?);
     }
     let col_idx = result_column_indices(ex, &result)?;
@@ -460,12 +489,13 @@ fn value(
     ex: &mut Execution,
     c: &Computed,
     agg: Agg,
+    fun: crate::aggregate::Agg,
     k: usize,
     set: &[usize],
 ) -> CallResult<Option<Value>> {
     let mut out: Option<Value> = None;
     match agg {
-        Agg::Sum => {
+        Agg::Sum if fun == crate::aggregate::Agg::Sum => {
             for i in set {
                 if let Some(v) = c.recs.get(*i).and_then(|r| r.vals.get(k))
                     && !matches!(v, Value::Null | Value::Undefined)
@@ -473,6 +503,21 @@ fn value(
                     add(ex, &mut out, v)?;
                 }
             }
+        }
+        Agg::Sum => {
+            let mut acc = crate::aggregate::Acc::new(fun);
+            let mut any = false;
+            for i in set {
+                if let Some(v) = c.recs.get(*i).and_then(|r| r.vals.get(k)) {
+                    acc.add(ex, v)?;
+                    any = true;
+                }
+            }
+            out = match acc.value()? {
+                Value::Null => None,
+                v if any => Some(v),
+                _ => None,
+            };
         }
         Agg::Opening | Agg::Closing => {
             let mut picked: Vec<usize> = Vec::new();
@@ -1029,7 +1074,7 @@ pub(crate) fn write(
                     }
                     continue;
                 }
-                let v = value(ex, c, res.agg, n, &in_col)?;
+                let v = value(ex, c, res.agg, res.fun, n, &in_col)?;
                 let scale = c.scales.get(n).copied().unwrap_or(0);
                 let text = match &v {
                     Some(v) => number_text(ex, v, number(scale).as_deref())?,
@@ -1259,7 +1304,7 @@ pub(crate) fn write(
                             for (n, res) in t.res.iter().enumerate() {
                                 let col = 1 + j * nres + n;
                                 let cid = ids.get(j).and_then(|s| s.get(n)).copied().flatten();
-                                let mut v = value(ex, c, res.agg, n, &in_col)?;
+                                let mut v = value(ex, c, res.agg, res.fun, n, &in_col)?;
                                 if is_period_inner
                                     && matches!(res.agg, Agg::Opening | Agg::Closing)
                                     && let Some(gi) = bg.res_group.get(n).copied().flatten()

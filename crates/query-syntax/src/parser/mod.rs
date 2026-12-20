@@ -130,15 +130,31 @@ impl<'t> Parser<'t> {
                 .get(offset)
                 .is_some_and(|t| matches!(t.kind, TokKind::Word { kws, .. } if kws.contains(kw)))
         };
+        let rbrace_at = |offset: usize| {
+            self.toks
+                .get(offset)
+                .is_some_and(|t| t.kind == TokKind::Punct(Punct::RBrace))
+        };
         if kw_at(idx + 1, Kw::Join) {
             return true;
         }
         if kw_at(idx + 1, Kw::Inner) {
-            return kw_at(idx + 2, Kw::Join);
+            let j = idx + 2 + usize::from(rbrace_at(idx + 2));
+            return kw_at(j, Kw::Join);
         }
         if kw_at(idx + 1, Kw::Left) || kw_at(idx + 1, Kw::Right) || kw_at(idx + 1, Kw::Full) {
-            return kw_at(idx + 2, Kw::Join)
-                || (kw_at(idx + 2, Kw::Outer) && kw_at(idx + 3, Kw::Join));
+            let mut j = idx + 2;
+            let closed = rbrace_at(j);
+            if closed {
+                j += 1;
+            }
+            if kw_at(j, Kw::Outer) {
+                j += 1;
+                if !closed && rbrace_at(j) {
+                    j += 1;
+                }
+            }
+            return kw_at(j, Kw::Join);
         }
         false
     }

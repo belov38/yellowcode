@@ -37,6 +37,7 @@ struct Ctx<'a> {
     out: String,
     again: Vec<(i32, &'static str)>,
     created: Vec<(i32, i32)>,
+    v85: bool,
 }
 
 impl Ctx<'_> {
@@ -117,12 +118,17 @@ impl Ctx<'_> {
     }
 
     fn use_box(&mut self, parent: i32, index: usize, title: &str) {
+        let head = if self.v85 {
+            "kind=\"CheckBoxField\" titleLocation=\"Right\""
+        } else {
+            "kind=\"CheckBoxField\" titleLocation=\"Left\""
+        };
         self.field(
             parent,
             index,
             "Использование",
             ("USE", 10000),
-            "kind=\"CheckBoxField\" titleLocation=\"Left\"",
+            head,
             Some("<v8:Type>xs:boolean</v8:Type>"),
             title,
             "<lf:checkData/>",
@@ -202,6 +208,41 @@ fn user_setting_items(
             }
         }
     }
+    let v85 = super::session::window_interface(cfg) == "Версия8_5";
+    let user_items = quick
+        .iter()
+        .any(|q| matches!(q.kind, dcs_objects::QuickKind::Filter { .. }))
+        .then(|| {
+            ex.get_member(&composer, "ПользовательскиеНастройки")
+                .and_then(|us| ex.get_member(&us, "Элементы"))
+                .ok()
+        })
+        .flatten();
+    for q in &mut quick {
+        if v85 && matches!(q.kind, dcs_objects::QuickKind::FilterAll) && q.title == "Отбор" {
+            q.title = "Фильтр".to_string();
+        }
+        if let dcs_objects::QuickKind::Filter { comparison } = &mut q.kind
+            && let Some(items) = &user_items
+            && let Ok(item) = ex.call_method(
+                items,
+                "Получить",
+                &mut [Arg::Val(Value::from(q.index as i64))],
+                true,
+            )
+            && let Ok(cmp_val) = ex.get_member(&item, "ВидСравнения")
+            && let Some(cmp) = bsl_stdlib::enums::as_enum_value(&cmp_val).map(|e| e.name_en())
+        {
+            *comparison = if v85 {
+                !matches!(
+                    cmp,
+                    "Equal" | "Contains" | "InList" | "InListByHierarchy" | "InHierarchy"
+                )
+            } else {
+                !matches!(cmp, "Equal" | "Contains")
+            };
+        }
+    }
     let mut cx = Ctx {
         attr_id: attr.0,
         attr: attr.1.to_uppercase(),
@@ -210,6 +251,7 @@ fn user_setting_items(
         out: String::new(),
         again: Vec::new(),
         created: Vec::new(),
+        v85,
     };
     let columns: Vec<&[dcs_objects::QuickSetting]> = match quick.len() {
         0 => Vec::new(),
@@ -1125,14 +1167,15 @@ pub(crate) fn save_variant_elchs(
         ))
     })?;
     let mut out = String::new();
-    let title = match desc_pres {
+    let title = match &desc_pres {
         Some(pres) => {
-            main_prop(&mut out, 18, &string(&pres));
-            report_title(o, &variants, key, &pres)
+            main_prop(&mut out, 18, &string(pres));
+            report_title(o, &variants, key, pres)
         }
         None => super::query::extended_object_presentation(o),
     };
     Ok(LoadedVariant {
+        presentation: desc_pres,
         elchs: out,
         title,
         items: None,
@@ -1258,6 +1301,7 @@ pub(crate) fn load_variant_elchs(
     let title = report_title(o, &variants, key, &presentation);
     let new_quick = new.as_ref().map(UserSettingItems::to_state);
     Ok(LoadedVariant {
+        presentation: Some(presentation),
         elchs: out,
         title,
         items: old
@@ -1464,6 +1508,7 @@ pub(crate) fn variant_settings(
 }
 
 pub(crate) struct LoadedVariant {
+    pub presentation: Option<String>,
     pub elchs: String,
     pub title: String,
     pub items: Option<(String, String)>,

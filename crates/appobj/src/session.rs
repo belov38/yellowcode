@@ -93,6 +93,23 @@ pub struct CallOutcome {
     pub rolled_back: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientConnectionSpeed {
+    Normal,
+    Low,
+    Unknown,
+}
+
+impl ClientConnectionSpeed {
+    pub fn of_start_info(value: Option<&str>) -> ClientConnectionSpeed {
+        match value {
+            Some(v) if v.eq_ignore_ascii_case("normal") => ClientConnectionSpeed::Normal,
+            Some(v) if v.eq_ignore_ascii_case("low") => ClientConnectionSpeed::Low,
+            _ => ClientConnectionSpeed::Unknown,
+        }
+    }
+}
+
 pub struct SessionState {
     user: SessionUser,
     number: u32,
@@ -108,6 +125,7 @@ pub struct SessionState {
     pub(crate) presence: Option<crate::exclusive::SessionPresence>,
     pub(crate) edit_locks: Option<crate::object_locks::SessionLocks>,
     pub(crate) addins: Vec<(String, crate::addin::AddIn)>,
+    pub(crate) client_speed: ClientConnectionSpeed,
 }
 
 impl std::fmt::Debug for SessionState {
@@ -136,6 +154,7 @@ impl SessionState {
             presence: None,
             edit_locks: None,
             addins: Vec::new(),
+            client_speed: ClientConnectionSpeed::Normal,
         }
     }
 
@@ -176,6 +195,10 @@ impl SessionState {
 
     pub fn started_at(&self) -> bsl_prim::BslDate {
         self.started_at
+    }
+
+    pub fn set_client_connection_speed(&mut self, speed: ClientConnectionSpeed) {
+        self.client_speed = speed;
     }
 }
 

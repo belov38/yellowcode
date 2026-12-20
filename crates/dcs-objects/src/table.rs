@@ -1,3 +1,4 @@
+use crate::aggregate::Acc;
 use crate::compose::{
     OrderItem, Plan, Resource, Selection, SetField, elements, enum_name, fold, get, is, items_of,
     no, order_items_of, resource_of, selected_kind, skipped, used,
@@ -60,7 +61,7 @@ pub(crate) fn plan(
     item: &Value,
     settings: &Value,
     fields: &[SetField],
-    totals: &[(String, String)],
+    totals: &[crate::compose::Total],
     resources: &mut Vec<Resource>,
     top_selection: &[String],
     top_order: &[OrderItem],
@@ -437,7 +438,16 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &TablePlan) -> CallRes
         .get(t.resource)
         .map(|r| r.path.clone())
         .unwrap_or_default();
-    let scale = fraction_digits(ex, &result, &resource)?;
+    let agg = plan
+        .resources
+        .get(t.resource)
+        .map_or(crate::aggregate::Agg::Sum, |r| r.agg);
+    let scale = match agg {
+        crate::aggregate::Agg::Count
+        | crate::aggregate::Agg::CountDistinct
+        | crate::aggregate::Agg::Avg => 0,
+        _ => fraction_digits(ex, &result, &resource)?,
+    };
     let col_idx = result_column_indices(ex, &result)?;
     let row_val_idx = col_idx.get(&fold(&t.row.path)).cloned();
     let row_pres_idx = t
@@ -490,7 +500,9 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &TablePlan) -> CallRes
             }
         }
         let v = read_sel(ex, &sel, res_idx.as_ref(), &resource)?;
-        if matches!(v, Value::Null | Value::Undefined) {
+        if matches!(v, Value::Null)
+            || (agg == crate::aggregate::Agg::Sum && !matches!(v, Value::Number(_)))
+        {
             continue;
         }
         records.push((keys[0], keys[1], v));
@@ -502,11 +514,14 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &TablePlan) -> CallRes
     let row_at = position_map(&row_order, rows.len());
     let col_at = position_map(&col_order, cols.len());
     let (nr, nc) = (rows.len(), cols.len());
-    let mut cells = vec![vec![None; nc]; nr];
+    let mut cells: Vec<Vec<Option<Acc>>> = vec![vec![None; nc]; nr];
     let mut first: Vec<Vec<usize>> = vec![Vec::new(); nr];
-    let mut row_totals = vec![None; nr];
-    let mut col_totals = vec![None; nc];
-    let mut total = None;
+    let mut row_totals: Vec<Option<Acc>> = vec![None; nr];
+    let mut col_totals: Vec<Option<Acc>> = vec![None; nc];
+    let mut total: Option<Acc> = None;
+    let add = |ex: &mut Execution, slot: &mut Option<Acc>, v: &Value| -> CallResult<()> {
+        slot.get_or_insert_with(|| Acc::new(agg)).add(ex, v)
+    };
     for (r, c, v) in &records {
         let Some(&r) = row_at.get(*r) else {
             continue;
@@ -540,14 +555,23 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &TablePlan) -> CallRes
     let pick = |keys: &[Key], order: &[usize]| -> Vec<Key> {
         order.iter().filter_map(|i| keys.get(*i).cloned()).collect()
     };
+    let done = |v: Vec<Option<Acc>>| -> CallResult<Vec<Option<Value>>> {
+        v.into_iter()
+            .map(|a| a.map(|a| a.value()).transpose())
+            .collect()
+    };
+    let mut done_cells = Vec::with_capacity(cells.len());
+    for row in cells {
+        done_cells.push(done(row)?);
+    }
     Ok(Computed {
         rows: pick(&rows, &row_order),
         cols: pick(&cols, &col_order),
-        cells,
+        cells: done_cells,
         first,
-        row_totals,
-        col_totals,
-        total,
+        row_totals: done(row_totals)?,
+        col_totals: done(col_totals)?,
+        total: total.map(|a| a.value()).transpose()?,
         scale,
     })
 }
@@ -1216,29 +1240,74 @@ pub(crate) fn filter_lines(
     ex: &mut Execution,
     filters: &[crate::compose::FilterPlan],
 ) -> CallResult<Vec<String>> {
-    filters
-        .iter()
-        .map(|f| {
-            Ok(format!(
-                "{} Равно {}",
-                f.title,
-                filter_value_text(ex, &f.value)?
-            ))
-        })
-        .collect()
+    filters.iter().map(|f| filter_text(ex, f)).collect()
+}
+
+fn filter_text(ex: &mut Execution, f: &crate::compose::FilterPlan) -> CallResult<String> {
+    let kind = ex.present(&f.kind)?.to_string_lossy();
+    Ok(format!(
+        "{} {kind} {}",
+        f.title,
+        filter_value_text(ex, &f.value)?
+    ))
 }
 
 fn filter_value_text(ex: &mut Execution, v: &Value) -> CallResult<String> {
-    let quoted = matches!(v, Value::String(_))
-        || ex.runtime().types().app_type(v.type_id()).is_some_and(|i| {
+    let text = match v {
+        Value::Undefined | Value::Null => String::new(),
+        Value::String(_) | Value::Bool(_) => ex.present(v)?.to_string_lossy(),
+        Value::Number(_) | Value::Date(_) => {
+            return Err(no("значение отбора число или дата"));
+        }
+        _ if crate::compose::is(v, "ValueList") => {
+            let mut parts = Vec::new();
+            for item in crate::compose::items(ex, v)? {
+                let own = ex.get_member(&item, "Представление")?;
+                let own = ex.present(&own)?.to_string_lossy();
+                if !own.is_empty() {
+                    parts.push(own);
+                    continue;
+                }
+                let value = ex.get_member(&item, "Значение")?;
+                parts.push(list_item_text(ex, &value)?);
+            }
+            parts.join("; ")
+        }
+        _ if ex.runtime().types().app_type(v.type_id()).is_some_and(|i| {
             i.name_ru
                 .split_once('.')
                 .is_some_and(|(k, _)| k.ends_with("Ссылка"))
-        });
-    if !quoted {
-        return Err(no("значение отбора не ссылка и не строка"));
+        }) =>
+        {
+            ex.present(v)?.to_string_lossy()
+        }
+        _ => {
+            let ty = ex
+                .runtime()
+                .types()
+                .name(v.type_id(), bsl_vm::Lang::Ru)
+                .to_string();
+            return Err(no(&format!("значение отбора типа {ty}")));
+        }
+    };
+    Ok(format!("\"{text}\""))
+}
+
+fn list_item_text(ex: &mut Execution, v: &Value) -> CallResult<String> {
+    match v {
+        Value::Undefined | Value::Null => Ok(String::new()),
+        Value::Number(_) | Value::Date(_) => Err(no("значение списка отбора число или дата")),
+        Value::String(_) | Value::Bool(_) => Ok(ex.present(v)?.to_string_lossy()),
+        _ if ex.runtime().types().app_type(v.type_id()).is_some_and(|i| {
+            i.name_ru
+                .split_once('.')
+                .is_some_and(|(k, _)| k.ends_with("Ссылка"))
+        }) =>
+        {
+            Ok(ex.present(v)?.to_string_lossy())
+        }
+        _ => Err(no("значение списка отбора")),
     }
-    Ok(format!("\"{}\"", ex.present(v)?.to_string_lossy()))
 }
 
 fn filter_block(
@@ -1263,7 +1332,7 @@ fn filter_block(
             raw("verticalAlignment", "Top"),
         ],
     });
-    let text = format!("{} Равно {}", f.title, filter_value_text(ex, &f.value)?);
+    let text = filter_text(ex, f)?;
     let block_id = columns_id(ex)?;
     let gap_id = columns_id(ex)?;
     let table_id = columns_id(ex)?;

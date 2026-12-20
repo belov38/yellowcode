@@ -326,6 +326,10 @@ impl AppHost for ClientHost {
             let t = format!("{name} is not a server method of the form");
             return Err(stop(ex, &t, false));
         };
+        let lists = match method.place {
+            MethodPlace::Server => super::listvalue::param_changes(ex, &bridge, k)?,
+            MethodPlace::ServerWithoutContext => Vec::new(),
+        };
         if method.place == MethodPlace::Server {
             super::form::collection_changes(ex);
             super::form::period_changes(ex);
@@ -345,6 +349,7 @@ impl AppHost for ClientHost {
                 Some((session, run, pending)) => {
                     let mut change = super::pending_change(pending, method.place);
                     change.set.extend(planners);
+                    change.set.extend(lists);
                     let lock = run.view().modified
                         && run.main_reference().is_some_and(|r| !r.is_empty())
                         && !super::form_locked(run);

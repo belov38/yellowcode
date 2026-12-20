@@ -16,7 +16,6 @@ const SPREADSHEET_MOD_CTX: &str = "urn:module:sysform:8fb0046c-4938-4b7b-a095-66
 const SPREADSHEET_MOD_WOC: &str = "urn:module:sysform:8fb0046c-4938-4b7b-a095-66fd51a8c602@property='cc423ad5-7989-4cd4-9c57-40c6bc40a53b';ext='4'";
 const SPREADSHEET_TYPE_GUID: &str = "e603103e-a318-4edc-a014-b1c6cf94d49f";
 const SECURITY_INFO: &str = "77u/eyIiLDAsMSwNCnswLCwiIiwiIn0NCn0=";
-const PICTURES: &str = include_str!("hippo/pictures.txt");
 
 const FORM_XML: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:mxl="http://v8.1c.ru/8.2/data/spreadsheet" version="2.21">
 <AutoCommandBar name="ФормаКоманднаяПанель" id="-1"/>
@@ -29,7 +28,7 @@ const FORM_XML: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8
 </Attributes>
 </Form>"#;
 
-const CLIENT_MODULE_CTX: &str = "\u{feff}&AtClient\r\n\
+pub(super) const CLIENT_MODULE_CTX: &str = "\u{feff}&AtClient\r\n\
 Procedure OnOpen(Cancel)\r\n\
 \tForceClose = False;\r\n\
 EndProcedure\r\n\
@@ -43,7 +42,7 @@ Procedure BeforeClose(Cancel, Exit, MessageText, StandardProcessing)\r\n\
 \tEndIf;\r\n\
 EndProcedure\r\n";
 
-const CLIENT_MODULE_WOC: &str = "\u{feff}\r\n";
+pub(super) const CLIENT_MODULE_WOC: &str = "\u{feff}\r\n";
 
 pub(crate) fn is_spreadsheet_key(key: &str) -> bool {
     key == SPREADSHEET_KEY || key.eq_ignore_ascii_case(SPREADSHEET_FORM_ID)
@@ -76,6 +75,7 @@ pub(crate) fn module_src(id: &str) -> Option<Vec<u8>> {
             .or_else(|| super::sysform_home::module_src(id))
             .or_else(|| super::sysform_report::module_src(id))
             .or_else(|| super::sysform_dcs_dialogs::module_src(id))
+            .or_else(|| super::sysform_spreadsheet85::module_src(id))
     }
 }
 
@@ -117,9 +117,36 @@ pub(crate) fn open_spreadsheet(
     seq: u64,
     tokens: &Tokens,
 ) -> Result<(String, Opened), QueryError> {
-    let fid = uuid_of(format!("fid:{SPREADSHEET_FORM_ID}:{seq}").as_bytes());
-    let spec = FormSpec::from_text(app, "SpreadsheetDocumentForm", FORM_XML)
-        .map_err(|e| QueryError::Unobserved(format!("sysForm:SpreadsheetDocumentForm: {e}")))?;
+    open_spreadsheet_variant(
+        app,
+        ex,
+        seq,
+        tokens,
+        SPREADSHEET_FORM_ID,
+        "SpreadsheetDocumentForm",
+        "mngbase/spreadsheetdocument.lf",
+        SPREADSHEET_MOD_CTX,
+        SPREADSHEET_MOD_WOC,
+        "Такси",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_spreadsheet_variant(
+    app: &Application,
+    ex: &mut Execution,
+    seq: u64,
+    tokens: &Tokens,
+    form_id: &str,
+    form_name: &str,
+    module_name: &str,
+    mod_ctx: &str,
+    mod_woc: &str,
+    iface: &str,
+) -> Result<(String, Opened), QueryError> {
+    let fid = uuid_of(format!("fid:{form_id}:{seq}").as_bytes());
+    let spec = FormSpec::from_text(app, form_name, FORM_XML)
+        .map_err(|e| QueryError::Unobserved(format!("sysForm:{form_name}: {e}")))?;
     let params = OpenParams {
         uuid: Some(fid.clone()),
         ..OpenParams::default()
@@ -139,16 +166,18 @@ xmlns:lfl=\"http://v8.1c.ru/8.2/managed-application/logform/layouter\" \
 xmlns:uo=\"{NS_UO}\" xmlns:v8=\"{NS_V8}\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
 xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
     ));
-    leaf(&mut out, "id", &[], SPREADSHEET_FORM_ID);
+    leaf(&mut out, "id", &[], form_id);
     leaf(&mut out, "fid", &[], &fid);
     leaf(&mut out, "fover", &[], &tokens.fover);
     leaf(&mut out, "assemblyVersion", &[], &tokens.confver);
-    leaf(&mut out, "name", &[], "SpreadsheetDocumentForm");
-    leaf(&mut out, "name", &[], "SpreadsheetDocumentForm");
+    leaf(&mut out, "name", &[], form_name);
+    leaf(&mut out, "name", &[], form_name);
     out.push_str("<objname/><objname/>");
-    out.push_str("<moduleIds><moduleName>mngbase/spreadsheetdocument.lf</moduleName>");
-    leaf(&mut out, "contextModuleId", &[], SPREADSHEET_MOD_CTX);
-    leaf(&mut out, "woContextModuleId", &[], SPREADSHEET_MOD_WOC);
+    out.push_str(&format!(
+        "<moduleIds><moduleName>{module_name}</moduleName>"
+    ));
+    leaf(&mut out, "contextModuleId", &[], mod_ctx);
+    leaf(&mut out, "woContextModuleId", &[], mod_woc);
     leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
     out.push_str(
         "<methods><srvMtd><proc xmlns=\"http://v8.1c.ru/8.2/managed-application/modules\" \
@@ -169,7 +198,9 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
     out.push_str("<cd><m><ccn>documentFormComposer</ccn></m></cd>");
     out.push_str("<dd><m ce=\"1\"/></dd>");
     out.push_str("<cacheformid>00000000-0000-0000-0000-000000000000</cacheformid>");
-    out.push_str("<wokey>SpreadsheetDocumentForm/Такси/НастройкиОкнаТонкогоКлиента</wokey>");
+    out.push_str(&format!(
+        "<wokey>{form_name}/{iface}/НастройкиОкнаТонкогоКлиента</wokey>"
+    ));
     out.push_str("<ucDsc/>");
     leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
     out.push_str("</response>");
@@ -179,7 +210,7 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
         rights: Default::default(),
         opening_ce: None,
         fid,
-        form_id: SPREADSHEET_FORM_ID.into(),
+        form_id: form_id.into(),
         form,
         descr,
         lists: Vec::new(),
@@ -1550,8 +1581,8 @@ const COMMAND_PANEL: &[BarNode] = &[
     }),
 ];
 
-fn write_ext_tooltip(out: &mut String, id: u32, name: &str, auto: bool) {
-    let suffix = if auto {
+pub(super) fn write_ext_tooltip(out: &mut String, id: u32, name: &str, ru_suffix: bool) {
+    let suffix = if ru_suffix {
         "РасширеннаяПодсказка"
     } else {
         "ExtendedTooltip"
@@ -1772,10 +1803,7 @@ showHorScroll=\"true\" selectionMode=\"WhenActive\" edit=\"true\" clearEvents=\"
 }
 
 pub(crate) fn picture_manifest(url: &str) -> Option<&'static str> {
-    PICTURES
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .find_map(|l| l.strip_prefix(url)?.strip_prefix('\t'))
+    super::hippo::picture_manifest(url)
 }
 
 fn write_hippo_node(out: &mut String, parent: &str, node: &BarNode, pics: &mut Vec<&'static str>) {

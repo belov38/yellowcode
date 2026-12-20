@@ -962,24 +962,37 @@ fn number_of_document(inst: &ObjectInstance, layout: &Layout<'_>) -> CallResult<
 }
 
 pub(crate) fn empty_fixed_number(app: &Application, obj: ObjId) -> Option<(usize, String)> {
+    use crate::model::ObjKind;
     let model = app.model();
     let def = model.obj(obj);
-    if !matches!(
-        def.kind,
-        crate::model::ObjKind::Document | crate::model::ObjKind::Task
-    ) || def.behavior.number_type != CodeType::String
-        || def.behavior.number_length == 0
-    {
+    let (std, ty, len, prop) = match def.kind {
+        ObjKind::Document | ObjKind::Task => (
+            StdAttr::Number,
+            def.behavior.number_type,
+            def.behavior.number_length,
+            "NumberAllowedLength",
+        ),
+        ObjKind::Catalog
+        | ObjKind::ChartOfCharacteristicTypes
+        | ObjKind::ChartOfAccounts
+        | ObjKind::ChartOfCalculationTypes
+        | ObjKind::ExchangePlan => (
+            StdAttr::Code,
+            def.behavior.code_type,
+            def.behavior.code_length,
+            "CodeAllowedLength",
+        ),
+        _ => return None,
+    };
+    if ty != CodeType::String || len == 0 {
         return None;
     }
-    let fixed = model.config.object(def.md).is_some_and(
-        |o| matches!(o.prop("NumberAllowedLength"), Some(md_model::Value::Text(t)) if t == "Fixed"),
-    );
-    let i = def
-        .fields
-        .iter()
-        .position(|f| f.std == Some(StdAttr::Number))?;
-    fixed.then(|| (i, " ".repeat(def.behavior.number_length as usize)))
+    let fixed = model
+        .config
+        .object(def.md)
+        .is_some_and(|o| matches!(o.prop(prop), Some(md_model::Value::Text(t)) if t == "Fixed"));
+    let i = def.fields.iter().position(|f| f.std == Some(std))?;
+    fixed.then(|| (i, " ".repeat(len as usize)))
 }
 
 fn fixed_length(layout: &Layout<'_>) -> bool {

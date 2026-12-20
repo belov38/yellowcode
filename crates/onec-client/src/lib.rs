@@ -60,15 +60,17 @@ pub use eventlog::{
     EventLogQuery, Level as EventLevel, TransactionStatus,
 };
 pub use formcall::{
-    AttrValue, CallOutcome, CallbackKind, Called, Changed, ChoiceParamLink, ClickedPages,
-    ClientEvent, ClientOutcome, ClientRun, Coll, CommandRun, Current, CurrentView,
-    DcsAvailableSettings, EventHandler, EventHandlerSlot, EventPlan, FormAction, FormAttr,
-    FormCommand, FormError, FormEvent, FormEventChain, FormExtModule, FormItem, FormLayout,
-    FormModule, FormRequest, FormRun, FormStep, FormTarget, FormValue, FormView, HandlerCallType,
-    HandlerPlace, ItemEvent, ItemProp, MethodPlace, Opening, Period, Plan, PropValue, Ran,
-    ReportHint, ServerMethod, SetValue, TableCurrent, TableView, bar_shows_button,
-    command_bar_alone, current_item_valid, first_input, initial_current, read_form_event_chains,
-    read_form_events, user_setting_value, view_mode_command,
+    AddedItem, AttrValue, AvailableField, CallOutcome, CallbackKind, Called, Changed,
+    ChoiceParamLink, ClickedPages, ClientEvent, ClientOutcome, ClientRun, Coll, CommandRun,
+    Current, CurrentView, DcsAvailableSettings, DrawnRows, EventHandler, EventHandlerSlot,
+    EventPlan, FormAction, FormAttr, FormCommand, FormError, FormEvent, FormEventChain,
+    FormExtModule, FormItem, FormLayout, FormModule, FormRequest, FormRun, FormStep, FormTarget,
+    FormValue, FormView, HandlerCallType, HandlerPlace, ItemEvent, ItemProp,
+    LIST_SETTINGS_COMPOSER, ListSettingsEdit, ListSource, MethodPlace, Opening, Period, Plan,
+    PropValue, Ran, ReportHint, ServerMethod, SetValue, TableCurrent, TableView, bar_shows_button,
+    child_fields_of, command_bar_alone, composer_of, current_item_valid, first_input,
+    initial_current, ordered_user_settings, read_form_event_chains, read_form_events,
+    settings_element, user_setting_value, user_settings_of, view_mode_command,
 };
 pub use formdescr::{FieldType, FormData, FormField, FormKind, FormTable};
 pub use info::{InfoError, Member, MemberKind, ServerInfo};

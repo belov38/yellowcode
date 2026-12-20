@@ -47,7 +47,11 @@ pub use items::{
     current_item_valid, first_input, initial_current, view_mode_command,
 };
 pub use layout::{FormLayout, ItemSize};
-pub use list_settings::{LIST_SETTINGS_FORM, ListComposer, ListSource, composer_of};
+pub use list_settings::{
+    AddedItem, AvailableField, DrawnRows, LIST_SETTINGS_COMPOSER, LIST_SETTINGS_FORM, ListComposer,
+    ListSettingsEdit, ListSource, child_fields_of, composer_of, ordered_user_settings,
+    settings_element, user_settings_of,
+};
 use state::{FormState, Kind, Place};
 pub use user_settings::user_setting_value;
 
@@ -627,6 +631,7 @@ struct Opened {
     read_only: bool,
     properties: Vec<(String, bool)>,
     stored: Vec<String>,
+    saving: Vec<(String, Vec<String>)>,
     active_fields: Vec<(String, String)>,
     dcs_available: Option<DcsAvailableSettings>,
 }
@@ -661,6 +666,21 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
         .filter(|p| p.attribute("storedData").and_then(boolean) == Some(true))
         .filter_map(|p| attr(p, "id"))
         .collect();
+    let saving = ws_children(root, "property")
+        .filter_map(|p| Some((attr(p, "id")?, p)))
+        .flat_map(|(id, p)| {
+            p.children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "savingContent")
+                .map(move |c| {
+                    let steps = c
+                        .children()
+                        .filter(|x| x.is_element() && x.tag_name().name() == "id")
+                        .map(|x| x.text().unwrap_or("").trim().to_string())
+                        .collect();
+                    (id.clone(), steps)
+                })
+        })
+        .collect();
     let active_fields = ws_children(root, "cd")
         .flat_map(|cd| {
             cd.children()
@@ -685,6 +705,7 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
         read_only,
         properties,
         stored,
+        saving,
         active_fields,
         dcs_available,
     })
@@ -1017,6 +1038,34 @@ fn state_of(
 }
 
 type Target<'a> = (usize, Option<(usize, &'a FormField)>, &'a FormField);
+
+fn saves_in_settings(
+    saving: &[(String, Vec<String>)],
+    st: &FormState,
+    d: &Described,
+    path: &str,
+) -> bool {
+    let mut parts = path.splitn(3, '.');
+    let head = parts.next().unwrap_or(path);
+    let Some(attr) = st.attrs.iter().find(|a| named(&a.attribute.field, head)) else {
+        return false;
+    };
+    let id = &attr.attribute.field.id;
+    let step = match parts.next() {
+        None => None,
+        Some(f) => match target_of(&format!("{head}.{f}"), st, d) {
+            Ok((_, _, field)) => Some(field.id.clone()),
+            Err(_) => return false,
+        },
+    };
+    saving.iter().any(|(s, steps)| {
+        s == id
+            && match (&step, steps.first()) {
+                (None, _) | (_, None) => true,
+                (Some(c), Some(first)) => c == first,
+            }
+    })
+}
 
 fn target_of<'a>(name: &str, st: &'a FormState, d: &'a Described) -> Result<Target<'a>, FormError> {
     let data = d.data.as_ref();
@@ -2442,6 +2491,7 @@ pub struct FormRun {
     lists: Vec<crate::dlist::FormListRows>,
     list_versions: Vec<(u32, u64)>,
     list_pending_settings: Vec<(u32, String)>,
+    close_change: Option<ObjectChange>,
     list_roots: Vec<(i64, String)>,
     tree_tables: Vec<String>,
     defs: Vec<u8>,
@@ -2457,6 +2507,10 @@ pub struct FormRun {
 }
 
 impl FormRun {
+    pub fn set_close_change(&mut self, change: ObjectChange) {
+        self.close_change = Some(change);
+    }
+
     pub(crate) fn detached(conf: &str, defs: &[u8]) -> FormRun {
         let d = Described {
             attributes: Vec::new(),
@@ -2487,6 +2541,7 @@ impl FormRun {
                 read_only: false,
                 properties: Vec::new(),
                 stored: Vec::new(),
+                saving: Vec::new(),
                 active_fields: Vec::new(),
                 dcs_available: None,
             },
@@ -2510,6 +2565,7 @@ impl FormRun {
             lists: Vec::new(),
             list_versions: Vec::new(),
             list_pending_settings: Vec::new(),
+            close_change: None,
             list_roots: Vec::new(),
             tree_tables: Vec::new(),
             defs: defs.to_vec(),
@@ -2650,6 +2706,17 @@ impl FormRun {
 
     pub fn stored_data(&self, id: &str) -> bool {
         self.opened.stored.iter().any(|s| s == id)
+    }
+
+    pub fn saved_in_settings(&self, id: &str) -> bool {
+        self.opened
+            .saving
+            .iter()
+            .any(|(s, steps)| s == id && steps.is_empty())
+    }
+
+    pub fn saves_in_settings(&self, path: &str) -> bool {
+        saves_in_settings(&self.opened.saving, &self.st, &self.d, path)
     }
 
     pub fn has_client_module(&self) -> bool {
@@ -3912,6 +3979,7 @@ impl<R: RandomSource> Session<R> {
             lists,
             list_versions,
             list_pending_settings: Vec::new(),
+            close_change: None,
             list_roots,
             tree_tables: Vec::new(),
             defs: defs.to_vec(),
@@ -4038,10 +4106,12 @@ impl<R: RandomSource> Session<R> {
     }
 
     pub fn form_save_setting(&mut self, run: &mut FormRun) -> Result<usize, SessionError> {
+        let change = run.close_change.take().unwrap_or_default();
         let name = run
             .view
             .names
-            .last()
+            .get(1)
+            .or(run.view.names.last())
             .cloned()
             .filter(|n| !n.is_empty())
             .ok_or_else(|| refused("form::saveSetting of a form without its name"))?;
@@ -4063,15 +4133,7 @@ impl<R: RandomSource> Session<R> {
              <m:param xsi:type=\"xs:boolean\">true</m:param>",
             xml::escape_text(&name)
         );
-        self.call_with(
-            run,
-            &ObjectChange::default(),
-            &method,
-            &shown,
-            Some(&raw),
-            None,
-            false,
-        )
+        self.call_with(run, &change, &method, &shown, Some(&raw), None, false)
     }
 
     fn save_setting_before_close(&mut self, run: &mut FormRun) {
@@ -4080,7 +4142,10 @@ impl<R: RandomSource> Session<R> {
         }
         let failed = match self.form_save_setting(run) {
             Ok(at) => match run.view.calls.get(at).map(|c| &c.outcome) {
-                Some(CallOutcome::Done { .. }) => None,
+                Some(CallOutcome::Done { .. }) => {
+                    run.view.settings_data_modified = false;
+                    None
+                }
                 other => Some(format!("{other:?}")),
             },
             Err(e) => Some(e.to_string()),
@@ -4134,8 +4199,23 @@ impl<R: RandomSource> Session<R> {
         command: Option<String>,
         client: bool,
     ) -> Result<usize, SessionError> {
+        self.call_with_pchs(run, change, method, params, raw, command, client, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn call_with_pchs(
+        &mut self,
+        run: &mut FormRun,
+        change: &ObjectChange,
+        method: &ServerMethod,
+        params: &[Value],
+        raw: Option<&str>,
+        command: Option<String>,
+        client: bool,
+        pchs: Option<String>,
+    ) -> Result<usize, SessionError> {
         let mut warnings = Vec::new();
-        let prepared = self.prepare_call(run, change, method, params, raw, &mut warnings);
+        let prepared = self.prepare_call(run, change, method, params, raw, pchs, &mut warnings);
         run.view.warnings.append(&mut warnings);
         let (body, set) = prepared?;
         let mut returned = Vec::new();
@@ -4164,6 +4244,7 @@ impl<R: RandomSource> Session<R> {
         Ok(run.view.calls.len() - 1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_call(
         &mut self,
         run: &mut FormRun,
@@ -4171,12 +4252,17 @@ impl<R: RandomSource> Session<R> {
         method: &ServerMethod,
         params: &[Value],
         raw: Option<&str>,
+        written: Option<String>,
         warnings: &mut Vec<String>,
     ) -> Result<(Vec<u8>, Vec<SetValue>), SessionError> {
         Ok(match method.place {
             MethodPlace::Server => {
-                let (pchs, set) = pchs_of(change, &run.st, &run.d, &run.types)?;
-                if pchs != report::EMPTY_PCHS {
+                let own = written.is_none();
+                let (pchs, set) = match written {
+                    Some(p) => (p, Vec::new()),
+                    None => pchs_of(change, &run.st, &run.d, &run.types)?,
+                };
+                if own && pchs != report::EMPTY_PCHS {
                     run.st
                         .apply_own(&state::request_doc(&pchs), &run.d, &run.types, warnings)?;
                 }

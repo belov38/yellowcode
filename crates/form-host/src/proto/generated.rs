@@ -166,7 +166,9 @@ fn served(o: &MdObject, kind: GenKind) -> bool {
                 | MdKind::ChartOfAccounts
                 | MdKind::InformationRegister
                 | MdKind::AccumulationRegister
+                | MdKind::AccountingRegister
                 | MdKind::Document
+                | MdKind::Task
                 | MdKind::FilterCriterion
         ),
         GenKind::Folder | GenKind::FolderChoice => {
@@ -176,18 +178,52 @@ fn served(o: &MdObject, kind: GenKind) -> bool {
         }
         GenKind::Choice => matches!(
             o.kind,
-            MdKind::Catalog | MdKind::ChartOfCharacteristicTypes | MdKind::ChartOfAccounts
+            MdKind::Catalog
+                | MdKind::ChartOfCharacteristicTypes
+                | MdKind::ChartOfAccounts
+                | MdKind::Task
         ),
-        GenKind::Report => o.kind == MdKind::Report && !names(o, "DefaultForm"),
-        GenKind::ReportSettings => o.kind == MdKind::Report && !names(o, "DefaultSettingsForm"),
-        GenKind::ReportVariant => o.kind == MdKind::Report && !names(o, "DefaultVariantForm"),
-        GenKind::Constants => o.kind == MdKind::Constant && !names(o, "DefaultForm"),
-        GenKind::ConstantMain => o.kind == MdKind::Constant && !names(o, "DefaultForm"),
+        GenKind::Report => {
+            o.kind == MdKind::Report
+                && !names_managed(o, "DefaultForm")
+                && !names_managed(o, "AuxiliaryForm")
+        }
+        GenKind::ReportSettings => {
+            o.kind == MdKind::Report
+                && !names_managed(o, "DefaultSettingsForm")
+                && !names_managed(o, "AuxiliarySettingsForm")
+        }
+        GenKind::ReportVariant => {
+            o.kind == MdKind::Report
+                && !names_managed(o, "DefaultVariantForm")
+                && !names_managed(o, "AuxiliaryVariantForm")
+        }
+        GenKind::Constants => o.kind == MdKind::Constant && !names_managed(o, "DefaultForm"),
+        GenKind::ConstantMain => o.kind == MdKind::Constant && !names_managed(o, "DefaultForm"),
     }
 }
 
-fn names(o: &MdObject, prop: &str) -> bool {
-    matches!(o.prop(prop), Some(Value::Ref(r)) if r.id.is_some() || !r.name.is_empty())
+fn names_managed(o: &MdObject, prop: &str) -> bool {
+    let Some(Value::Ref(r)) = o.prop(prop) else {
+        return false;
+    };
+    if r.id.is_none() && r.name.is_empty() {
+        return false;
+    }
+    if let Some(id) = r.id
+        && let Some(f) = o.forms.iter().find(|f| f.id == id)
+    {
+        return !super::query::is_ordinary_sub_form(f);
+    }
+    if let Some(short) = r.name.rsplit('.').next()
+        && let Some(f) = o
+            .forms
+            .iter()
+            .find(|f| f.kind == md_model::SubKind::Form && f.name == short)
+    {
+        return !super::query::is_ordinary_sub_form(f);
+    }
+    true
 }
 
 pub(crate) fn of_urn<'c>(cfg: &'c Configuration, urn: &str) -> Option<Generated<'c>> {
@@ -259,7 +295,12 @@ pub(crate) fn refusal(cfg: &Configuration, object: &MdObject, kind: GenKind) -> 
     if object.kind == MdKind::Catalog && matches!(kind, GenKind::List | GenKind::Choice) {
         return catalog_list_refusal(cfg, object, kind);
     }
-    if object.kind == MdKind::ChartOfAccounts && matches!(kind, GenKind::List | GenKind::Choice) {
+    if matches!(object.kind, MdKind::ChartOfAccounts | MdKind::Task)
+        && matches!(kind, GenKind::List | GenKind::Choice)
+    {
+        return None;
+    }
+    if object.kind == MdKind::AccountingRegister && kind == GenKind::List {
         return None;
     }
     object_refusal(object, kind)
@@ -270,7 +311,10 @@ pub(crate) fn catalog_common_attrs<'a>(
     object: &MdObject,
     separators: bool,
 ) -> Vec<&'a MdObject> {
-    if !matches!(object.kind, MdKind::Catalog | MdKind::ChartOfAccounts) {
+    if !matches!(
+        object.kind,
+        MdKind::Catalog | MdKind::ChartOfAccounts | MdKind::Task | MdKind::AccountingRegister
+    ) {
         return Vec::new();
     }
     let full = format!("{}.{}", object.kind.as_str(), object.name);
@@ -630,6 +674,337 @@ fn fallback_catalog_fields(cfg: &Configuration, o: &MdObject) -> Vec<Field> {
     out
 }
 
+pub(crate) fn accnt_chart_of_accounts<'a>(
+    cfg: &'a Configuration,
+    reg: &MdObject,
+) -> Option<&'a MdObject> {
+    let Some(Value::Ref(r)) = reg.prop("ChartOfAccounts") else {
+        return None;
+    };
+    if let Some(id) = r.id
+        && let Some(o) = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::ChartOfAccounts && o.id == id)
+    {
+        return Some(o);
+    }
+    let name = r.name.strip_prefix("ChartOfAccounts.").unwrap_or(&r.name);
+    if name.is_empty() {
+        return None;
+    }
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == MdKind::ChartOfAccounts && o.name == name)
+}
+
+pub(crate) fn accnt_max_ext_dims(cfg: &Configuration, reg: &MdObject) -> u32 {
+    accnt_chart_of_accounts(cfg, reg)
+        .and_then(|c| match c.prop("MaxExtDimensionCount") {
+            Some(Value::Text(t)) => t.trim().parse::<u32>().ok(),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn accnt_ext_dim_types_coct<'a>(
+    cfg: &'a Configuration,
+    reg: &MdObject,
+) -> Option<&'a MdObject> {
+    let coa = accnt_chart_of_accounts(cfg, reg)?;
+    let Value::Ref(r) = coa.prop("ExtDimensionTypes")? else {
+        return None;
+    };
+    if let Some(id) = r.id
+        && let Some(o) = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::ChartOfCharacteristicTypes && o.id == id)
+    {
+        return Some(o);
+    }
+    let name = r
+        .name
+        .strip_prefix("ChartOfCharacteristicTypes.")
+        .unwrap_or(&r.name);
+    if name.is_empty() {
+        return None;
+    }
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == MdKind::ChartOfCharacteristicTypes && o.name == name)
+}
+
+fn accnt_reg_fields(cfg: &Configuration, o: &MdObject) -> Vec<Field> {
+    let std = |name: &str, en: &str, boolean: bool| Field {
+        name: name.to_string(),
+        path: en.to_string(),
+        boolean,
+    };
+    let coa = accnt_chart_of_accounts(cfg, o);
+    let max_ext_dim = accnt_max_ext_dims(cfg, o);
+    let corr = matches!(o.prop("Correspondence"), Some(Value::Bool(true)));
+    let has_flag = |c: &md_model::Child| {
+        matches!(
+            c.prop("AccountingFlag"),
+            Some(Value::Ref(r)) if r.id.is_some() || !r.name.is_empty()
+        )
+    };
+    let is_bal = |c: &md_model::Child| matches!(c.prop("Balance"), Some(Value::Bool(true)));
+    let dim_res_bool = |c: &md_model::Child| is_boolean(c) && !has_flag(c);
+    let mut out = vec![
+        std("Период", "Period", false),
+        std("Регистратор", "Recorder", false),
+        std("НомерСтроки", "LineNumber", false),
+    ];
+    for ca in catalog_common_attrs(cfg, o, true) {
+        let td = md_type_desc(ca);
+        if type_has_uuid_or_storage(td) {
+            continue;
+        }
+        out.push(Field {
+            name: ca.name.clone(),
+            path: ca.name.clone(),
+            boolean: type_is_boolean(td),
+        });
+    }
+    if corr {
+        for d in o.dimensions() {
+            if is_bal(d) && !has_uuid_or_storage(d) {
+                out.push(Field {
+                    name: d.name.clone(),
+                    path: d.name.clone(),
+                    boolean: dim_res_bool(d),
+                });
+            }
+        }
+        if coa.is_some() {
+            out.push(std("СчетДт", "AccountDr", false));
+            for k in 1..=max_ext_dim {
+                out.push(Field {
+                    name: format!("СубконтоДт{k}"),
+                    path: format!("ExtDimensionDr{k}"),
+                    boolean: false,
+                });
+            }
+        }
+        for d in o.dimensions() {
+            if !is_bal(d) && !has_uuid_or_storage(d) {
+                out.push(Field {
+                    name: format!("{}Дт", d.name),
+                    path: format!("{}Dr", d.name),
+                    boolean: dim_res_bool(d),
+                });
+            }
+        }
+        for r in o.resources() {
+            if !is_bal(r) && !has_uuid_or_storage(r) {
+                out.push(Field {
+                    name: format!("{}Дт", r.name),
+                    path: format!("{}Dr", r.name),
+                    boolean: dim_res_bool(r),
+                });
+            }
+        }
+        if coa.is_some() {
+            out.push(std("СчетКт", "AccountCr", false));
+            for k in 1..=max_ext_dim {
+                out.push(Field {
+                    name: format!("СубконтоКт{k}"),
+                    path: format!("ExtDimensionCr{k}"),
+                    boolean: false,
+                });
+            }
+        }
+        for d in o.dimensions() {
+            if !is_bal(d) && !has_uuid_or_storage(d) {
+                out.push(Field {
+                    name: format!("{}Кт", d.name),
+                    path: format!("{}Cr", d.name),
+                    boolean: dim_res_bool(d),
+                });
+            }
+        }
+        for r in o.resources() {
+            if !is_bal(r) && !has_uuid_or_storage(r) {
+                out.push(Field {
+                    name: format!("{}Кт", r.name),
+                    path: format!("{}Cr", r.name),
+                    boolean: dim_res_bool(r),
+                });
+            }
+        }
+        for r in o.resources() {
+            if is_bal(r) && !has_uuid_or_storage(r) {
+                out.push(Field {
+                    name: r.name.clone(),
+                    path: r.name.clone(),
+                    boolean: dim_res_bool(r),
+                });
+            }
+        }
+    } else {
+        if coa.is_some() {
+            out.push(std("Счет", "Account", false));
+            for k in 1..=max_ext_dim {
+                out.push(Field {
+                    name: format!("Субконто{k}"),
+                    path: format!("ExtDimension{k}"),
+                    boolean: false,
+                });
+            }
+        }
+        for d in o.dimensions() {
+            if !has_uuid_or_storage(d) {
+                out.push(Field {
+                    name: d.name.clone(),
+                    path: d.name.clone(),
+                    boolean: dim_res_bool(d),
+                });
+            }
+        }
+        for r in o.resources() {
+            if !has_uuid_or_storage(r) {
+                out.push(Field {
+                    name: r.name.clone(),
+                    path: r.name.clone(),
+                    boolean: dim_res_bool(r),
+                });
+            }
+        }
+    }
+    for a in o.attributes() {
+        if !has_uuid_or_storage(a) {
+            out.push(Field {
+                name: a.name.clone(),
+                path: a.name.clone(),
+                boolean: is_boolean(a),
+            });
+        }
+    }
+    for ca in catalog_common_attrs(cfg, o, false) {
+        let td = md_type_desc(ca);
+        if type_has_uuid_or_storage(td) {
+            continue;
+        }
+        out.push(Field {
+            name: ca.name.clone(),
+            path: ca.name.clone(),
+            boolean: type_is_boolean(td),
+        });
+    }
+    out
+}
+
+pub(crate) fn task_business_processes<'a>(
+    cfg: &'a Configuration,
+    task: &MdObject,
+) -> Vec<&'a MdObject> {
+    let full = format!("Task.{}", task.name);
+    cfg.objects
+        .iter()
+        .filter(|bp| {
+            bp.kind == MdKind::BusinessProcess
+                && matches!(
+                    bp.prop("Task"),
+                    Some(Value::Ref(r)) if r.id == Some(task.id) || r.name == full
+                )
+        })
+        .collect()
+}
+
+fn task_fields(cfg: &Configuration, o: &MdObject, kind: GenKind) -> Vec<Field> {
+    let std = |name: &str, en: &str, boolean: bool| Field {
+        name: name.to_string(),
+        path: en.to_string(),
+        boolean,
+    };
+    let len = |prop: &str, default: u32| match o.prop(prop) {
+        Some(Value::Text(t)) => t.trim().parse().unwrap_or(default),
+        _ => default,
+    };
+    let num_len = len("NumberLength", 9);
+    let descr_len = len("DescriptionLength", 25);
+    let has_bp = !task_business_processes(cfg, o).is_empty();
+    let mut out = vec![std("Дата", "Date", false)];
+    if num_len > 0 {
+        out.push(std("Номер", "Number", false));
+    }
+    if descr_len > 0 {
+        out.push(std("Наименование", "Description", false));
+    }
+    if kind != GenKind::Choice {
+        for ca in catalog_common_attrs(cfg, o, true) {
+            let td = md_type_desc(ca);
+            if type_has_uuid_or_storage(td) {
+                continue;
+            }
+            out.push(Field {
+                name: ca.name.clone(),
+                path: ca.name.clone(),
+                boolean: type_is_boolean(td),
+            });
+        }
+    }
+    out.push(std("Выполнена", "Executed", true));
+    if has_bp {
+        out.push(std("БизнесПроцесс", "BusinessProcess", false));
+        out.push(std("ТочкаМаршрута", "RoutePoint", false));
+    }
+    if kind != GenKind::Choice {
+        for a in o.attributes() {
+            if has_uuid_or_storage(a) {
+                continue;
+            }
+            out.push(Field {
+                name: a.name.clone(),
+                path: a.name.clone(),
+                boolean: is_boolean(a),
+            });
+        }
+        for a in o
+            .children
+            .iter()
+            .filter(|c| c.tag == md_model::ChildTag::AddressingAttribute)
+        {
+            if has_uuid_or_storage(a) {
+                continue;
+            }
+            out.push(Field {
+                name: a.name.clone(),
+                path: a.name.clone(),
+                boolean: is_boolean(a),
+            });
+        }
+        for ca in catalog_common_attrs(cfg, o, false) {
+            let td = md_type_desc(ca);
+            if type_has_uuid_or_storage(td) {
+                continue;
+            }
+            out.push(Field {
+                name: ca.name.clone(),
+                path: ca.name.clone(),
+                boolean: type_is_boolean(td),
+            });
+        }
+    }
+    out
+}
+
+fn task_default_col(o: &MdObject) -> &'static str {
+    let len = |prop: &str, default: u32| match o.prop(prop) {
+        Some(Value::Text(t)) => t.trim().parse().unwrap_or(default),
+        _ => default,
+    };
+    if len("NumberLength", 9) > 0 {
+        "Number"
+    } else if len("DescriptionLength", 25) > 0 {
+        "Description"
+    } else {
+        "Date"
+    }
+}
+
 fn primary_coa_fields(cfg: &Configuration, o: &MdObject, kind: GenKind) -> Vec<Field> {
     let std = |name: &str, en: &str, boolean: bool| Field {
         name: name.to_string(),
@@ -777,6 +1152,12 @@ fn fields(cfg: &Configuration, o: &MdObject, kind: GenKind) -> Vec<Field> {
         } else {
             primary
         };
+    }
+    if o.kind == MdKind::AccountingRegister && kind == GenKind::List {
+        return accnt_reg_fields(cfg, o);
+    }
+    if o.kind == MdKind::Task && matches!(kind, GenKind::List | GenKind::Choice) {
+        return task_fields(cfg, o, kind);
     }
     if o.kind == MdKind::ChartOfAccounts && matches!(kind, GenKind::List | GenKind::Choice) {
         let primary = primary_coa_fields(cfg, o, kind);
@@ -1102,9 +1483,12 @@ pub(crate) fn form_xml(cfg: &Configuration, g: &Generated) -> Result<String, Str
                     g.kind == GenKind::List && o.kind == MdKind::ChartOfCharacteristicTypes;
                 let pres_list = matches!(g.kind, GenKind::List | GenKind::Choice)
                     && matches!(o.kind, MdKind::Catalog | MdKind::ChartOfAccounts);
+                let task_list =
+                    matches!(g.kind, GenKind::List | GenKind::Choice) && o.kind == MdKind::Task;
                 let def = if (chart_list && f.path == "ValueType")
+                    || (task_list && f.path == task_default_col(o))
                     || (pres_list && presentation.is_none_or(|p| p == f.name))
-                    || (!chart_list && !pres_list && k == 0)
+                    || (!chart_list && !pres_list && !task_list && k == 0)
                     || all_default
                 {
                     "<DefaultItem>true</DefaultItem>"
@@ -1131,12 +1515,20 @@ pub(crate) fn form_xml(cfg: &Configuration, g: &Generated) -> Result<String, Str
             } else {
                 ""
             };
-            let cmd_bar_loc = if coa && is_version_85(cfg) {
+            let cmd_bar_loc = if matches!(
+                o.kind,
+                MdKind::ChartOfAccounts | MdKind::AccountingRegister | MdKind::Task
+            ) && is_version_85(cfg)
+            {
                 ""
             } else {
                 "<CommandBarLocation>None</CommandBarLocation>"
             };
-            let table_bar_autofill = if coa && is_version_85(cfg) {
+            let table_bar_autofill = if matches!(
+                o.kind,
+                MdKind::ChartOfAccounts | MdKind::AccountingRegister | MdKind::Task
+            ) && is_version_85(cfg)
+            {
                 ""
             } else {
                 "<Autofill>false</Autofill>"
@@ -1176,21 +1568,32 @@ pub(crate) fn form_xml(cfg: &Configuration, g: &Generated) -> Result<String, Str
             } else {
                 LIST_SETTINGS
             };
-            let table_kind = match o.kind {
-                MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
-                MdKind::ChartOfAccounts => "ChartOfAccounts",
-                MdKind::InformationRegister => "InformationRegister",
-                MdKind::AccumulationRegister => "AccumulationRegister",
-                MdKind::Document => "Document",
-                MdKind::FilterCriterion => "FilterCriterion",
-                _ => "Catalog",
+            let (dyn_read, main_table) = if o.kind == MdKind::AccountingRegister {
+                (
+                    "false",
+                    format!(
+                        "AccountingRegister.{}.RecordsWithExtDimensions",
+                        text(&o.name)
+                    ),
+                )
+            } else {
+                let table_kind = match o.kind {
+                    MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
+                    MdKind::ChartOfAccounts => "ChartOfAccounts",
+                    MdKind::InformationRegister => "InformationRegister",
+                    MdKind::AccumulationRegister => "AccumulationRegister",
+                    MdKind::Document => "Document",
+                    MdKind::Task => "Task",
+                    MdKind::FilterCriterion => "FilterCriterion",
+                    _ => "Catalog",
+                };
+                ("true", format!("{table_kind}.{}", text(&o.name)))
             };
             format!(
                 "<Attribute name=\"Список\" id=\"1\"><Type><v8:Type>cfg:DynamicList</v8:Type></Type>\
 <MainAttribute>true</MainAttribute><Settings xsi:type=\"DynamicList\"><ManualQuery>false</ManualQuery>\
-<DynamicDataRead>true</DynamicDataRead><MainTable>{table_kind}.{}</MainTable><ListSettings>{settings}</ListSettings>\
-</Settings></Attribute>",
-                text(&o.name)
+<DynamicDataRead>{dyn_read}</DynamicDataRead><MainTable>{main_table}</MainTable><ListSettings>{settings}</ListSettings>\
+</Settings></Attribute>"
             )
         }
     };

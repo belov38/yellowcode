@@ -1544,6 +1544,12 @@ impl FormSession {
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::elements_spreadsheet(cfg));
                 }
+                if super::sysform_spreadsheet85::is_spreadsheet85_id(id) {
+                    return xml(
+                        200,
+                        super::sysform_spreadsheet85::elements_spreadsheet85(cfg),
+                    );
+                }
                 let (manual, rights) = match exs.execution(app) {
                     Ok(ex) => {
                         if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
@@ -1597,6 +1603,12 @@ impl FormSession {
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::layouter_spreadsheet());
                 }
+                if super::sysform_spreadsheet85::is_spreadsheet85_id(id) {
+                    return xml(
+                        200,
+                        super::sysform_spreadsheet85::layouter_spreadsheet85(cfg),
+                    );
+                }
                 let fop: Vec<(String, String)> = path
                     .split_once('?')
                     .map(|(_, q)| q)
@@ -1637,7 +1649,9 @@ impl FormSession {
                 }
                 let role_form = super::query::common_of_role(cfg, id);
                 let id = role_form.as_deref().unwrap_or(id);
-                if super::sysform::is_spreadsheet_id(id) {
+                if super::sysform::is_spreadsheet_id(id)
+                    || super::sysform_spreadsheet85::is_spreadsheet85_id(id)
+                {
                     return xml(200, super::sysform::describe_spreadsheet());
                 }
                 let rights = match exs.execution(app) {

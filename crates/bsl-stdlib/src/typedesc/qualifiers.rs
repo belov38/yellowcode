@@ -256,3 +256,59 @@ pub(super) fn register(reg: &mut Registry) {
         },
     );
 }
+
+pub(super) fn widen_number(a: NumberQualifiers, b: NumberQualifiers) -> NumberQualifiers {
+    if a.digits == 0 || b.digits == 0 {
+        return NumberQualifiers {
+            digits: 0,
+            fraction: 0,
+            sign: widen_sign(a.sign, b.sign),
+        };
+    }
+    let fraction = a.fraction.max(b.fraction);
+    let int = (a.digits.saturating_sub(a.fraction)).max(b.digits.saturating_sub(b.fraction));
+    let digits = int.saturating_add(fraction).min(64);
+    NumberQualifiers {
+        digits,
+        fraction: fraction.min(64).min(digits),
+        sign: widen_sign(a.sign, b.sign),
+    }
+}
+
+fn widen_sign(a: AllowedSign, b: AllowedSign) -> AllowedSign {
+    if a == AllowedSign::Nonnegative && b == AllowedSign::Nonnegative {
+        AllowedSign::Nonnegative
+    } else {
+        AllowedSign::Any
+    }
+}
+
+pub(super) fn widen_length(
+    a: (u32, AllowedLength),
+    b: (u32, AllowedLength),
+) -> (u32, AllowedLength) {
+    if a.0 == 0 || b.0 == 0 {
+        return (0, AllowedLength::Variable);
+    }
+    let allowed = if a.1 == AllowedLength::Variable || b.1 == AllowedLength::Variable {
+        AllowedLength::Variable
+    } else {
+        AllowedLength::Fixed
+    };
+    (a.0.max(b.0), allowed)
+}
+
+pub(super) fn widen_date(a: DateQualifiers, b: DateQualifiers) -> DateQualifiers {
+    let bits = |p: DateParts| match p {
+        DateParts::Date => 1u8,
+        DateParts::Time => 2,
+        DateParts::DateTime => 3,
+    };
+    DateQualifiers {
+        parts: match bits(a.parts) | bits(b.parts) {
+            1 => DateParts::Date,
+            2 => DateParts::Time,
+            _ => DateParts::DateTime,
+        },
+    }
+}

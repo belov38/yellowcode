@@ -399,6 +399,10 @@ fn id_of(n: Node, name: &str) -> Option<i64> {
 
 impl Dd {
     pub(super) fn read(dd: Node) -> Dd {
+        Dd::read_typed(dd, &[])
+    }
+
+    pub(super) fn read_typed(dd: Node, types: &[crate::metadata::MdType]) -> Dd {
         let mut parts = Vec::new();
         let mut current = Current::default();
         for c in dd.children().filter(|c| c.is_element()) {
@@ -469,7 +473,7 @@ impl Dd {
                     for x in c.children().filter(|x| x.is_element()) {
                         let name = local(&x);
                         let read = match name {
-                            "cr" => match record_key_of(x) {
+                            "cr" => match record_key_of(x, types) {
                                 Some(k) => {
                                     t.record = Some(k);
                                     Some(())
@@ -536,6 +540,22 @@ impl Dd {
                     attrs: Vec::new(),
                     rest: Vec::new(),
                 });
+            }
+        }
+    }
+
+    pub(super) fn preserve_missing_pages(&mut self, prev: &Dd) {
+        for (g, page) in &prev.current.pages {
+            if self.current.pages.iter().any(|(id, _)| id == g) {
+                continue;
+            }
+            self.current.pages.push((*g, page.clone()));
+            if let Some(part) = prev
+                .parts
+                .iter()
+                .find(|p| matches!(p, Part::G(id) if id == g))
+            {
+                self.parts.push(part.clone());
             }
         }
     }
@@ -3042,6 +3062,27 @@ impl FormRun {
         }
     }
 
+    pub fn set_list_attr_version(&mut self, attr_index: usize, changes_version: u64) {
+        let Some(data_path) = self
+            .st
+            .attrs
+            .get(attr_index)
+            .and_then(|a| a.attribute.field.id.parse::<u32>().ok())
+        else {
+            return;
+        };
+        match self
+            .list_versions
+            .iter_mut()
+            .find(|(id, _)| *id == data_path)
+        {
+            Some((_, v)) => *v = changes_version,
+            None => self.list_versions.push((data_path, changes_version)),
+        }
+        self.list_pending_settings
+            .retain(|(id, _)| *id != data_path);
+    }
+
     pub(crate) fn take_list_pending_settings(&mut self, data_path: u32) -> Option<String> {
         let pos = self
             .list_pending_settings
@@ -3123,6 +3164,104 @@ impl FormRun {
             .iter()
             .find(|l| l.table == table)
             .is_none_or(|l| l.last_in_list || l.rows.is_empty())
+    }
+
+    pub fn list_opened_from_start(&self, table: i64) -> bool {
+        self.lists
+            .iter()
+            .find(|l| l.table == table)
+            .is_none_or(|l| l.opened_from_start)
+    }
+
+    pub(crate) fn merge_last_portion(&mut self, table: i64, p: &crate::dlist::Portion) {
+        let Some(list) = self.lists.iter_mut().find(|l| l.table == table) else {
+            return;
+        };
+        apply_portion_descr(list, p);
+        list.refs
+            .extend(p.refs.iter().filter_map(|((_, u), pr)| match pr {
+                crate::refs::Presentation::Valid(t) => Some((*u, t.clone())),
+                _ => None,
+            }));
+        let new: Vec<Vec<crate::dlist::Cell>> =
+            p.rows_in_order().map(|r| r.cells.clone()).collect();
+        let fif = p.forward.iter().any(|part| part.first);
+        let meet = list
+            .key
+            .filter(|_| list.depth == 0 && list.levels.is_empty())
+            .and_then(|k| {
+                let first = new.first()?.get(k)?;
+                list.rows.iter().position(|old| old.get(k) == Some(first))
+            });
+        match meet {
+            Some(at) => {
+                list.rows.truncate(at);
+                list.rows.extend(new);
+                list.first_in_list = list.first_in_list || fif;
+            }
+            None => {
+                list.rows = new;
+                list.first_in_list = fif;
+            }
+        }
+        list.last_in_list = true;
+    }
+
+    pub fn list_order_unread(&self, table: i64) -> bool {
+        self.lists
+            .iter()
+            .find(|l| l.table == table)
+            .is_some_and(|l| l.order_unread)
+    }
+
+    pub(crate) fn set_list_order_unread(&mut self, table: i64) {
+        if let Some(l) = self.lists.iter_mut().find(|l| l.table == table) {
+            l.order_unread = true;
+        }
+    }
+
+    pub(crate) fn set_list_version(&mut self, table: i64, version: u64) {
+        let Some(data_path) = self.list_data_path(table) else {
+            return;
+        };
+        match self
+            .list_versions
+            .iter_mut()
+            .find(|(id, _)| *id == data_path)
+        {
+            Some((_, v)) => *v = version,
+            None => self.list_versions.push((data_path, version)),
+        }
+    }
+
+    fn list_data_path(&self, table: i64) -> Option<u32> {
+        let path = self
+            .items
+            .as_ref()
+            .and_then(|_| self.items().iter().find(|i| i.id == table))
+            .and_then(|i| i.data_path.clone())?;
+        self.st
+            .attrs
+            .iter()
+            .find(|a| crate::write::named(&a.attribute.field, &path))
+            .and_then(|a| a.attribute.field.id.parse().ok())
+    }
+
+    pub fn list_raw_value(&self, table: i64) -> Option<&str> {
+        let path = self
+            .items()
+            .iter()
+            .find(|i| i.id == table)?
+            .data_path
+            .clone()?;
+        self.st
+            .attrs
+            .iter()
+            .find(|a| crate::write::named(&a.attribute.field, &path))
+            .and_then(|a| match &a.value {
+                super::AttrValue::Other(raw) => Some(raw.as_str()),
+                _ => None,
+            })
     }
 
     pub fn list_last_ref(&self, table: i64) -> Option<crate::value::Ref> {
@@ -3838,7 +3977,7 @@ fn replace_list_portion_in(
         }));
 }
 
-fn record_key_of(x: Node) -> Option<crate::dlist::RecordKey> {
+fn record_key_of(x: Node, types: &[crate::metadata::MdType]) -> Option<crate::dlist::RecordKey> {
     let ty = x
         .attributes()
         .find(|a| {
@@ -3848,6 +3987,9 @@ fn record_key_of(x: Node) -> Option<crate::dlist::RecordKey> {
     let name = ty
         .strip_prefix("cfg:")
         .filter(|n| n.contains("RecordKey."))?;
+    let register = name
+        .split_once("RecordKey.")
+        .and_then(|(kind, reg)| types.iter().find(|t| t.name == reg && t.kind.en() == kind));
     let mut parts = Vec::new();
     for c in x.children().filter(|c| c.is_element()) {
         let part = c.tag_name().name();
@@ -3861,7 +4003,16 @@ fn record_key_of(x: Node) -> Option<crate::dlist::RecordKey> {
                 "Period" => {
                     Value::from_lexical(crate::value::Kind::Date, c.text().unwrap_or("")).ok()?
                 }
-                _ => return None,
+                _ => {
+                    let implied = register?
+                        .dims
+                        .iter()
+                        .find(|d| d.name == part)?
+                        .type_name
+                        .as_deref()
+                        .and_then(TypeName::parse)?;
+                    xml::typed_value(c, Some(&implied)).ok()?
+                }
             }
         };
         parts.push(crate::dlist::KeyPart {

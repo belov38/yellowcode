@@ -15,6 +15,7 @@ pub struct Recipe {
     pub start: String,
     pub params: Vec<Value>,
     pub poll: RecipePoll,
+    pub unknown: Option<String>,
 }
 
 #[derive(Clone, Copy)]

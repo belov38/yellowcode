@@ -35,30 +35,194 @@ pub(crate) const COMMON_SETTINGS_USER: &str = "{7B68B6D9-AEFD-4E05-A294-815BA582
 
 const SETTINGS_TYPE: &str = "713f95f7-f3e1-416d-b629-4ef4647e08e7";
 
-pub(crate) fn message_templates(text: &str) -> String {
-    let Ok(root) = brace::parse(text) else {
-        return String::new();
-    };
-    let Some(items) = settings_items(&root) else {
-        return String::new();
-    };
-    let mut by_code: Vec<(i64, [(bool, String); 2])> = Vec::new();
-    let n = items.get(1).and_then(number).unwrap_or(0);
-    for k in 0..usize::try_from(n).unwrap_or(0) {
-        let (Some(code), Some(texts)) = (
-            items.get(2 + 2 * k).and_then(number),
-            items.get(3 + 2 * k).and_then(list),
-        ) else {
-            return String::new();
+type Texts = [(bool, String); 2];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Settings {
+    display: i64,
+    server_url: String,
+    modes: [i64; 8],
+    additional_info: String,
+    server: [i64; 6],
+    templates: Vec<(i64, Texts)>,
+}
+
+const MODES: [(&str, usize); 8] = [
+    ("createReportMode", 3),
+    ("createCrashReport", 4),
+    ("addUserName", 5),
+    ("addSystemInfo", 6),
+    ("addScreenshot", 9),
+    ("addErrorFullDescription", 10),
+    ("addConfigInfo", 11),
+    ("sendCrashReportTo1C", 7),
+];
+
+const SERVER_MODES: [&str; 6] = [
+    "createReportModeOnServer",
+    "createCrashReportOnServer",
+    "sendCrashReportOnServerTo1C",
+    "addUserNameOnServer",
+    "addErrorFullDescriptionOnServer",
+    "addConfigInfoOnServer",
+];
+
+const ALL_ERRORS: i64 = 28;
+const OTHER_ERROR: i64 = 27;
+
+impl Settings {
+    pub(crate) fn parse(text: &str) -> Option<Settings> {
+        let root = brace::parse(text).ok()?;
+        let items = settings_items(&root)?;
+        let version = items.first().and_then(number)?;
+        let num = |i: usize| items.get(i).and_then(number).unwrap_or(0);
+        let text = |i: usize| items.get(i).and_then(string).unwrap_or_default();
+        let mut s = Settings {
+            display: num(1),
+            server_url: text(2),
+            ..Settings::default()
         };
-        let (Some(a), Some(b)) = (
-            texts.get(1).and_then(text_of),
-            texts.get(2).and_then(text_of),
-        ) else {
-            return String::new();
-        };
-        by_code.push((code, [a, b]));
+        for (m, (_, at)) in s.modes.iter_mut().zip(MODES) {
+            if at < 9 || version > 0 {
+                *m = num(at);
+            }
+        }
+        if version > 0 {
+            s.additional_info = text(12);
+        }
+        if version > 1 {
+            for (k, m) in s.server.iter_mut().enumerate() {
+                *m = num(13 + k);
+            }
+        }
+        s.templates = templates_of(items.get(8).and_then(list)?)?;
+        Some(s)
     }
+
+    pub(crate) fn over(mut self, common: &Settings) -> Settings {
+        if self.display == 0 {
+            self.display = common.display;
+        }
+        if self.server_url.is_empty() {
+            self.server_url.clone_from(&common.server_url);
+        }
+        if self.additional_info.is_empty() {
+            self.additional_info.clone_from(&common.additional_info);
+        }
+        for (m, c) in self.modes.iter_mut().zip(common.modes) {
+            if *m == 0 {
+                *m = c;
+            }
+        }
+        for (code, texts) in &common.templates {
+            if !self.templates.iter().any(|(c, _)| c == code) {
+                self.templates.push((*code, texts.clone()));
+            }
+        }
+        self
+    }
+
+    fn with_defaults(mut self) -> Settings {
+        for (k, m) in self.modes.iter_mut().enumerate() {
+            if *m == 0 {
+                *m = if k == 7 { 3 } else { 2 };
+            }
+        }
+        self
+    }
+
+    pub(crate) fn xml(self) -> String {
+        let s = self.with_defaults();
+        let mut out = String::from("<app:errorProcessingSettings>");
+        if let Some(v) = display_name(s.display) {
+            out.push_str(&element("app:descriptionLevel", v));
+        }
+        if !s.server_url.is_empty() {
+            out.push_str(&element("app:serverUrl", &s.server_url));
+        }
+        for ((name, _), m) in MODES.iter().zip(s.modes) {
+            if let Some(v) = mode_name(m) {
+                out.push_str(&element(&format!("app:{name}"), v));
+            }
+        }
+        if !s.additional_info.is_empty() {
+            out.push_str(&element("app:additionalInfo", &s.additional_info));
+        }
+        out.push_str(&templates_xml(&s.templates));
+        for (name, m) in SERVER_MODES.iter().zip(s.server) {
+            if let Some(v) = mode_name(m) {
+                out.push_str(&element(&format!("app:{name}"), v));
+            }
+        }
+        out.push_str("</app:errorProcessingSettings>");
+        out
+    }
+}
+
+pub(crate) fn session_settings(common: Option<Settings>, user: Option<Settings>) -> String {
+    let common = common.unwrap_or_default();
+    user.unwrap_or_default().over(&common).xml()
+}
+
+fn mode_name(m: i64) -> Option<&'static str> {
+    match m {
+        1 => Some("DontSend"),
+        2 => Some("AskUser"),
+        3 => Some("Send"),
+        _ => None,
+    }
+}
+
+fn display_name(m: i64) -> Option<&'static str> {
+    match m {
+        1 => Some("ErrorMessageForUser"),
+        2 => Some("BriefErrorDescription"),
+        3 => Some("DetailErrorDescription"),
+        _ => None,
+    }
+}
+
+fn templates_of(items: &[Node]) -> Option<Vec<(i64, Texts)>> {
+    let version = items.first().and_then(number).unwrap_or(0);
+    let n = usize::try_from(items.get(1).and_then(number).unwrap_or(0)).ok()?;
+    let mut out: Vec<(i64, Texts)> = Vec::new();
+    let put = |out: &mut Vec<(i64, Texts)>, code: i64, texts: Texts| match out
+        .iter_mut()
+        .find(|(c, _)| *c == code)
+    {
+        Some(e) => e.1 = texts,
+        None => out.push((code, texts)),
+    };
+    for k in 0..n {
+        let code = items.get(2 + 2 * k).and_then(number)?;
+        let texts = texts_of(items.get(3 + 2 * k)?)?;
+        if code < 26 || (version < 1 && (code == OTHER_ERROR || code == ALL_ERRORS)) {
+            put(&mut out, code, texts);
+        }
+    }
+    if version > 0 {
+        let mut at = 2 + 2 * n;
+        for code in [ALL_ERRORS, OTHER_ERROR] {
+            if items.get(at).and_then(number).unwrap_or(0) == 1 {
+                put(&mut out, code, texts_of(items.get(at + 1)?)?);
+                at += 2;
+            } else {
+                at += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn texts_of(n: &Node) -> Option<Texts> {
+    let texts = list(n)?;
+    Some([
+        texts.get(1).and_then(text_of)?,
+        texts.get(2).and_then(text_of)?,
+    ])
+}
+
+fn templates_xml(by_code: &[(i64, Texts)]) -> String {
     let mut out = String::new();
     for (name, code) in CATEGORIES {
         let Some((_, [(fa, ta), (fb, tb)])) = by_code.iter().find(|(c, _)| c == code) else {
@@ -87,8 +251,7 @@ fn settings_items(root: &Node) -> Option<&[Node]> {
     if ty != SETTINGS_TYPE {
         return None;
     }
-    let settings = typed.get(2).and_then(list)?;
-    settings.get(8).and_then(list)
+    typed.get(2).and_then(list)
 }
 
 fn text_of(n: &Node) -> Option<(bool, String)> {

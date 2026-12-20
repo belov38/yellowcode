@@ -1217,6 +1217,18 @@ impl RuntimeProcess {
         self.lock().slots.get(&handle).map(|s| s.number)
     }
 
+    pub fn set_client_connection_speed(
+        &self,
+        handle: SessionHandle,
+        speed: appobj::ClientConnectionSpeed,
+    ) -> Result<(), ProcessError> {
+        let mut sessions = self.lock();
+        let slot = sessions.slots.get_mut(&handle).ok_or(ProcessError::Gone)?;
+        let state = slot.state.as_mut().ok_or(ProcessError::Busy)?;
+        state.set_client_connection_speed(speed);
+        Ok(())
+    }
+
     pub fn session_user(&self, handle: SessionHandle) -> Option<SessionUser> {
         self.lock().slots.get(&handle).map(|s| s.user.clone())
     }

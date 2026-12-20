@@ -66,6 +66,7 @@ pub(crate) fn find(run: &FormRun) -> Result<Recipe, String> {
                 run.structure_field(raw, f)
             })
         },
+        true,
     )
 }
 
@@ -75,6 +76,7 @@ fn find_in(
     server: &[ServerMethod],
     commands: &[(&str, &[String])],
     attrs: Attributes,
+    lenient: bool,
 ) -> Result<Recipe, String> {
     let code = Code::parse(module, text, server);
     let mut found: Vec<(String, String, Start)> = Vec::new();
@@ -131,13 +133,19 @@ fn find_in(
                 None => Err(at("omitted".to_string())),
             }
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>();
+    let (params, unknown) = match params {
+        Ok(p) => (p, None),
+        Err(why) if lenient => (Vec::new(), Some(why)),
+        Err(why) => return Err(why),
+    };
     Ok(Recipe {
         command: command.clone(),
         handler: handler.clone(),
         start: start.function.clone(),
         params,
         poll,
+        unknown,
     })
 }
 

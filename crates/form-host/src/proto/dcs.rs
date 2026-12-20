@@ -287,6 +287,7 @@ xsi:type=\"dl:ULSettingsSourceFormCreationParam\"><dl:kind>0</dl:kind><dl:formUU
         dd: &generated.dd,
         picmnf: &generated.picmnf,
         hippo: &generated.hippo(),
+        thin_window: !compat_before(cfg, &[8, 3, 18]),
     });
     let next_id = generated
         .elemcs
@@ -403,6 +404,7 @@ struct PageIds {
     title: String,
     choice: String,
     untitled: bool,
+    usual_written: bool,
 }
 
 impl super::composer_items::Ids for PageIds {
@@ -436,6 +438,9 @@ impl super::composer_items::Ids for PageIds {
     }
     fn item_choice(&self) -> &str {
         &self.choice
+    }
+    fn usual_written(&self) -> bool {
+        self.usual_written
     }
 }
 
@@ -769,7 +774,7 @@ fn generated_items(
     };
     let mut g = generate(cfg, &at, &items, elements).map_err(|_| refuse())?;
     g.cd.insert_str(0, "<m><ccn>settingsComposer</ccn></m>");
-    g.dd.insert_str(0, &format!("<m ce=\"{}\"/>", g.focus));
+    g.dd.insert_str(0, &main_state(cfg, g.focus));
     Ok(g)
 }
 
@@ -893,8 +898,9 @@ pub(crate) fn generate(
         }
         pages.push(nodes);
     }
+    let usual_written = !compat_before(cfg, &[8, 3, 20]);
     let mut a_bases = Vec::new();
-    let mut next = 29;
+    let mut next = greatest_id(elements) + 1;
     for (p, _) in &pages {
         a_bases.push(next);
         next += usize::from(ci::span(p, ci::Phase::A));
@@ -935,6 +941,7 @@ pub(crate) fn generate(
                 untitled: matches!(item.part, Part::Added { .. })
                     && item.title.is_empty()
                     && item.choice.is_empty(),
+                usual_written,
             }
         })
         .collect();
@@ -1022,6 +1029,17 @@ pub(crate) fn generate(
         added_page: (page_holder > 0).then(|| a_bases[page_holder]),
         b_start: b_bases[0],
     })
+}
+
+fn greatest_id(elements: &str) -> usize {
+    elements
+        .match_indices(" id=\"")
+        .filter_map(|(at, m)| {
+            let rest = &elements[at + m.len()..];
+            rest[..rest.find('"')?].parse::<usize>().ok()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn picture_manifests(pre: &str, post: &str) -> Result<String, QueryError> {
@@ -1445,6 +1463,20 @@ fn compat_digits(cfg: &Configuration) -> Vec<u32> {
 fn compat_gt(cfg: &Configuration, target: &[u32]) -> bool {
     let d = compat_digits(cfg);
     d.is_empty() || d.as_slice() > target
+}
+
+fn compat_before(cfg: &Configuration, target: &[u32]) -> bool {
+    let d = compat_digits(cfg);
+    !d.is_empty() && d.as_slice() < target
+}
+
+fn main_state(cfg: &Configuration, ce: usize) -> String {
+    let cba = if compat_before(cfg, &[8, 3, 23]) {
+        " cba=\"false\""
+    } else {
+        ""
+    };
+    format!("<m{cba} ce=\"{ce}\"/>")
 }
 
 fn camel_title(name: &str) -> String {
@@ -2203,6 +2235,7 @@ fn main_items(
             title: c.title.clone(),
             choice: c.choice.clone(),
             untitled: a.left.is_empty(),
+            usual_written: !compat_before(cfg, &[8, 3, 20]),
         };
         let nodes = if page.is_none() && k == 0 {
             with_page.clone()
@@ -2321,10 +2354,12 @@ fn comparison_of(field: &FieldOf<'_>, left: &str) -> Result<Comparison, QueryErr
         (Kind::Ref(_) | Kind::Refs(_) | Kind::RefOrFixedStr(..), Some(choice)) => {
             Ok(Comparison { title, choice })
         }
-        (Kind::Str(_) | Kind::Num { .. } | Kind::Date(_) | Kind::Bool, _) => Ok(Comparison {
-            title,
-            choice: "FoldersAndItems".to_string(),
-        }),
+        (Kind::Str(_) | Kind::FixedStr(_) | Kind::Num { .. } | Kind::Date(_) | Kind::Bool, _) => {
+            Ok(Comparison {
+                title,
+                choice: "FoldersAndItems".to_string(),
+            })
+        }
         _ => Err(unobserved(format!(
             "a filter item of the user settings of the field {left} other than a reference, a string, a number, \
 a date, a boolean"
@@ -2342,6 +2377,7 @@ pub(super) enum FieldUse {
 #[derive(Clone, Debug)]
 pub(super) enum Kind {
     Str(u32),
+    FixedStr(u32),
     Num {
         digits: u32,
         fraction: u32,
@@ -2813,6 +2849,17 @@ fn tabular_section_fields(
                 };
                 (quick_choice(cfg, r, own).unwrap_or(false), Some(folders))
             }
+            Kind::Refs(rs) => {
+                let folders = match c.prop("ChoiceFoldersAndItems") {
+                    Some(MdValue::Text(t)) => t.trim().to_string(),
+                    _ => "Items".to_string(),
+                };
+                let refs: Vec<&str> = rs.iter().map(String::as_str).collect();
+                (
+                    quick_choice_refs(cfg, &refs, own).unwrap_or(false),
+                    Some(folders),
+                )
+            }
             _ => (false, None),
         };
         out.push(Field {
@@ -3020,6 +3067,7 @@ pub(super) fn field_is_leaf(kind: &Kind) -> bool {
     matches!(
         kind,
         Kind::Str(_)
+            | Kind::FixedStr(_)
             | Kind::Num { .. }
             | Kind::Bool
             | Kind::DocType(_)
@@ -3036,7 +3084,7 @@ pub(super) fn compare_kind_of(kind: &Kind, predefined_name: bool) -> u32 {
         Kind::DocType(_) | Kind::Uuid => 51331,
         Kind::Refs(_) | Kind::Ref(_) => 64387,
         Kind::Str(0) => 1_033_280,
-        Kind::Str(_) => 1_035_519,
+        Kind::Str(_) | Kind::FixedStr(_) => 1_035_519,
         Kind::Num { .. } | Kind::Date(_) | Kind::RecordType => 51391,
         Kind::Bool => 49155,
         Kind::Table | Kind::Characteristic(_) | Kind::RefOrFixedStr(..) => 1_048_575,
@@ -3064,6 +3112,10 @@ fn write_kind_value_type(out: &mut String, kind: &Kind, cache: bool) {
         Kind::Str(len) => out.push_str(&format!(
             "<valueType><{v}Type{core}>xs:string</{v}Type><{v}StringQualifiers{core}><{v}Length>{len}</{v}Length>\
 <{v}AllowedLength>Variable</{v}AllowedLength></{v}StringQualifiers></valueType>"
+        )),
+        Kind::FixedStr(len) => out.push_str(&format!(
+            "<valueType><{v}Type{core}>xs:string</{v}Type><{v}StringQualifiers{core}><{v}Length>{len}</{v}Length>\
+<{v}AllowedLength>Fixed</{v}AllowedLength></{v}StringQualifiers></valueType>"
         )),
         Kind::Num { digits, fraction, nonnegative } => out.push_str(&format!(
             "<valueType><{v}Type{core}>xs:decimal</{v}Type><{v}NumberQualifiers{core}><{v}Digits>{digits}</{v}Digits>\
@@ -3426,18 +3478,69 @@ fn bool_of(v: Option<&MdValue>) -> bool {
     }
 }
 
-fn ref_object<'a>(cfg: &'a Configuration, r: &str) -> Option<&'a MdObject> {
+pub(super) fn ref_object<'a>(cfg: &'a Configuration, r: &str) -> Option<&'a MdObject> {
     let (kind, name) = r.split_once('.')?;
     let kind = match kind {
         "CatalogRef" => MdKind::Catalog,
         "EnumRef" => MdKind::Enum,
         "DocumentRef" => MdKind::Document,
         "ChartOfCharacteristicTypesRef" => MdKind::ChartOfCharacteristicTypes,
+        "ExchangePlanRef" => MdKind::ExchangePlan,
+        "ChartOfAccountsRef" => MdKind::ChartOfAccounts,
+        "ChartOfCalculationTypesRef" => MdKind::ChartOfCalculationTypes,
+        "BusinessProcessRef" => MdKind::BusinessProcess,
+        "TaskRef" => MdKind::Task,
         _ => return None,
     };
     cfg.objects
         .iter()
-        .find(|o| o.kind == kind && o.name == name)
+        .find(|o| o.kind == kind && bsl_prim::fold_name(&o.name) == bsl_prim::fold_name(name))
+}
+
+fn ref_choice_mode_quick(cfg: &Configuration, r: &str) -> Option<bool> {
+    let o = ref_object(cfg, r)?;
+    if !matches!(
+        o.kind,
+        MdKind::Catalog
+            | MdKind::Enum
+            | MdKind::ChartOfCharacteristicTypes
+            | MdKind::ExchangePlan
+            | MdKind::ChartOfAccounts
+            | MdKind::ChartOfCalculationTypes
+    ) {
+        return None;
+    }
+    Some(match text_of(o, "ChoiceMode") {
+        Some("FromForm") => false,
+        Some("QuickChoice") => true,
+        _ => bool_of(o.prop("QuickChoice")),
+    })
+}
+
+pub(super) fn quick_choice_refs(
+    cfg: &Configuration,
+    refs: &[&str],
+    own: Option<&str>,
+) -> Result<bool, QueryError> {
+    let mut any_choice_mode_type = false;
+    for r in refs {
+        if let Some(q) = ref_choice_mode_quick(cfg, r) {
+            if !q {
+                return Ok(false);
+            }
+            any_choice_mode_type = true;
+        }
+    }
+    if any_choice_mode_type {
+        return Ok(true);
+    }
+    match own.unwrap_or("Auto") {
+        "Use" => Ok(true),
+        "DontUse" | "Auto" => Ok(false),
+        v => Err(unobserved(format!(
+            "the quick choice {v} of an available field"
+        ))),
+    }
 }
 
 pub(super) fn quick_choice(
@@ -3445,14 +3548,7 @@ pub(super) fn quick_choice(
     r: &str,
     own: Option<&str>,
 ) -> Result<bool, QueryError> {
-    match own.unwrap_or("Auto") {
-        "Use" => Ok(true),
-        "DontUse" => Ok(false),
-        "Auto" => Ok(ref_object(cfg, r).is_some_and(|o| bool_of(o.prop("QuickChoice")))),
-        v => Err(unobserved(format!(
-            "the quick choice {v} of an available field"
-        ))),
-    }
+    quick_choice_refs(cfg, &[r], own)
 }
 
 fn owner_refs(o: &MdObject) -> Result<Vec<String>, QueryError> {
@@ -3507,12 +3603,9 @@ pub(super) fn kind_of(name: &str, t: &TypeDescription) -> Result<Kind, QueryErro
     let ty = one.name.to_string();
     Ok(match ty.as_str() {
         "xs:string" => match t.string {
-            Some(q) if !q.fixed => Kind::Str(q.length),
-            _ => {
-                return Err(unobserved(format!(
-                    "an available field {name} of a fixed string"
-                )));
-            }
+            Some(q) if q.length == 0 || !q.fixed => Kind::Str(q.length),
+            Some(q) => Kind::FixedStr(q.length),
+            None => Kind::Str(0),
         },
         "xs:decimal" => {
             let n = t
@@ -3572,7 +3665,11 @@ pub(super) fn links(
         let steps: Vec<&str> = path.split('.').collect();
         let field = match steps.as_slice() {
             [_, owner, "StandardAttribute", "Ref"] if *owner == o.name => "Ссылка".to_string(),
+            [_, owner, "StandardAttribute", "LineNumber"] if *owner == o.name => {
+                "НомерСтроки".to_string()
+            }
             [_, owner, "Attribute", f] if *owner == o.name => (*f).to_string(),
+            [_, owner, "TabularSection", _, "Attribute", f] if *owner == o.name => (*f).to_string(),
             [_, owner, "Dimension", f] if *owner == o.name => (*f).to_string(),
             _ => {
                 return Err(unobserved(format!(
@@ -3726,6 +3823,14 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
                         };
                         (quick_choice(cfg, r, own)?, Some(folders))
                     }
+                    Kind::Refs(rs) => {
+                        let folders = match c.prop("ChoiceFoldersAndItems") {
+                            Some(MdValue::Text(t)) => t.trim().to_string(),
+                            _ => "Items".to_string(),
+                        };
+                        let refs: Vec<&str> = rs.iter().map(String::as_str).collect();
+                        (quick_choice_refs(cfg, &refs, own)?, Some(folders))
+                    }
                     _ => (false, None),
                 };
                 out.push(Field {
@@ -3871,17 +3976,8 @@ fn register_fields(cfg: &Configuration, o: &MdObject) -> Result<Vec<Field>, Quer
         let (quick, folders) = match &kind {
             Kind::Ref(r) => (quick_choice(cfg, r, own)?, Some(folders())),
             Kind::Refs(rs) => {
-                let mut quick = rs.iter().map(|r| quick_choice(cfg, r, own));
-                let first = quick.next().transpose()?.unwrap_or(false);
-                for q in quick {
-                    if q? != first {
-                        return Err(unobserved(format!(
-                            "an available field {} of references of different quick choices",
-                            c.name
-                        )));
-                    }
-                }
-                (first, Some(folders()))
+                let refs: Vec<&str> = rs.iter().map(String::as_str).collect();
+                (quick_choice_refs(cfg, &refs, own)?, Some(folders()))
             }
             Kind::Characteristic(_) => match own.unwrap_or("Auto") {
                 "Auto" | "DontUse" => (false, Some(folders())),
@@ -4102,6 +4198,13 @@ fn journal_fields(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, Quer
             .map_or_else(|| c.name.clone(), |(_, t)| t.clone());
         let (quick, folders) = match &kind {
             Kind::Ref(r) => (quick_choice(cfg, r, None)?, Some("FoldersAndItems")),
+            Kind::Refs(rs) => {
+                let refs: Vec<&str> = rs.iter().map(String::as_str).collect();
+                (
+                    quick_choice_refs(cfg, &refs, None)?,
+                    Some("FoldersAndItems"),
+                )
+            }
             _ => (false, None),
         };
         let mut f = field(&c.name, None, &title, kind, folders);

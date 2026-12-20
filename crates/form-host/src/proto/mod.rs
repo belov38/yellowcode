@@ -57,6 +57,7 @@ pub(crate) mod sysform_period;
 pub(crate) mod sysform_report;
 pub(crate) mod sysform_scale;
 pub(crate) mod sysform_settings;
+pub(crate) mod sysform_spreadsheet85;
 pub(crate) mod sysform_storage;
 pub(crate) mod sysform_url;
 mod trdata;

@@ -99,8 +99,29 @@ pub(crate) fn get_open_list_params(
 pub(crate) struct CellAppearance {
     pub(crate) fields: Vec<String>,
     pub(crate) left: String,
-    pub(crate) right: String,
+    pub(crate) right: AppearanceRight,
     pub(crate) color: String,
+    pub(crate) hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AppearanceRight {
+    DesignTime(String),
+    Bool(bool),
+    Text(String),
+}
+
+impl CellAppearance {
+    pub(crate) fn cas_inner(&self, out: &mut String) {
+        if !self.color.is_empty() {
+            out.push_str("<tc>");
+            escape(&self.color, out);
+            out.push_str("</tc>");
+        }
+        if self.hidden {
+            out.push_str("<fv>false</fv>");
+        }
+    }
 }
 
 fn cell_appearance<'a, 'i>(p: roxmltree::Node<'a, 'i>) -> Option<Vec<CellAppearance>> {
@@ -176,8 +197,9 @@ fn cell_appearance<'a, 'i>(p: roxmltree::Node<'a, 'i>) -> Option<Vec<CellAppeara
         out.push(CellAppearance {
             fields,
             left,
-            right,
+            right: AppearanceRight::DesignTime(right),
             color: color?,
+            hidden: false,
         });
     }
     Some(out)
@@ -265,6 +287,8 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
                 || t.starts_with("Document.")
                 || t.starts_with("InformationRegister.")
                 || t.starts_with("AccumulationRegister.")
+                || t.starts_with("AccountingRegister.")
+                || t.starts_with("Task.")
         })
     {
         out.manual_query = false;
@@ -840,6 +864,7 @@ pub(crate) struct MainTable<'a> {
     pub(crate) key_type: String,
     pub(crate) hierarchical: bool,
     pub(crate) slice_last: bool,
+    pub(crate) records_with_ext_dims: bool,
     pub(crate) computed: Vec<(String, md_model::TypeDescription)>,
     pub(crate) own_query: Option<String>,
     pub(crate) own: Option<OwnQueryMeta>,
@@ -848,12 +873,370 @@ pub(crate) struct MainTable<'a> {
     pub(crate) cond: Vec<String>,
 }
 
+fn field_matches(f: &ListField, field: &str) -> bool {
+    if f.ru == field || f.en == Some(field) {
+        return true;
+    }
+    if f.en.is_none() {
+        if let Some(base) = field.strip_suffix("Dr")
+            && f.ru.strip_suffix("Дт") == Some(base)
+        {
+            return true;
+        }
+        if let Some(base) = field.strip_suffix("Cr")
+            && f.ru.strip_suffix("Кт") == Some(base)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn accnt_ext_dim_std(kind: u8, idx: u32) -> Option<(&'static str, &'static str)> {
+    macro_rules! pair_table {
+        ($en:literal, $ru:literal, $($n:literal),+ $(,)?) => {
+            &[$( (concat!($en, $n), concat!($ru, $n)) ),+]
+        };
+    }
+    const EXT: &[(&str, &str)] = pair_table!(
+        "ExtDimension",
+        "Субконто",
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50
+    );
+    const EXT_TYPE: &[(&str, &str)] = pair_table!(
+        "ExtDimensionType",
+        "ВидСубконто",
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50
+    );
+    const EXT_DR: &[(&str, &str)] = pair_table!(
+        "ExtDimensionDr",
+        "СубконтоДт",
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50
+    );
+    const EXT_TYPE_DR: &[(&str, &str)] = pair_table!(
+        "ExtDimensionTypeDr",
+        "ВидСубконтоДт",
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50
+    );
+    const EXT_CR: &[(&str, &str)] = pair_table!(
+        "ExtDimensionCr",
+        "СубконтоКт",
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50
+    );
+    const EXT_TYPE_CR: &[(&str, &str)] = pair_table!(
+        "ExtDimensionTypeCr",
+        "ВидСубконтоКт",
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50
+    );
+    let table = match kind {
+        0 => EXT,
+        1 => EXT_TYPE,
+        2 => EXT_DR,
+        3 => EXT_TYPE_DR,
+        4 => EXT_CR,
+        5 => EXT_TYPE_CR,
+        _ => return None,
+    };
+    table.get(idx.checked_sub(1)? as usize).copied()
+}
+
 impl MainTable<'_> {
     pub(crate) fn missing(&self, field: &str) -> bool {
-        !self
-            .fields
-            .iter()
-            .any(|f| f.ru == field || f.en == Some(field))
+        !self.fields.iter().any(|f| field_matches(f, field))
             && !self
                 .standard
                 .iter()
@@ -1035,12 +1418,14 @@ pub(crate) fn main_table<'a>(
             MdKind::ChartOfCharacteristicTypes
         }
         "ChartOfAccounts" | "ПланСчетов" => MdKind::ChartOfAccounts,
+        "Task" | "Задача" => MdKind::Task,
         "Document" | "Документ" => MdKind::Document,
         "DocumentJournal" | "ЖурналДокументов" => MdKind::DocumentJournal,
         "InformationRegister" | "РегистрСведений" => MdKind::InformationRegister,
         "AccumulationRegister" | "РегистрНакопления" => {
             MdKind::AccumulationRegister
         }
+        "AccountingRegister" | "РегистрБухгалтерии" => MdKind::AccountingRegister,
         "FilterCriterion" | "КритерийОтбора" => MdKind::FilterCriterion,
         _ => {
             return Err(unobserved(format!(
@@ -1048,11 +1433,16 @@ pub(crate) fn main_table<'a>(
             )));
         }
     };
-    let (obj, slice_last) = match obj.rsplit_once('.') {
+    let (obj, slice_last, records_with_ext_dims) = match obj.rsplit_once('.') {
         Some((o, "SliceLast" | "СрезПоследних")) if kind == MdKind::InformationRegister => {
-            (o, true)
+            (o, true, false)
         }
-        _ => (obj, false),
+        Some((o, "RecordsWithExtDimensions" | "ДвиженияССубконто"))
+            if kind == MdKind::AccountingRegister =>
+        {
+            (o, false, true)
+        }
+        _ => (obj, false, false),
     };
     let o = cfg
         .objects
@@ -1104,6 +1494,7 @@ pub(crate) fn main_table<'a>(
                 key_type: String::new(),
                 hierarchical: false,
                 slice_last: false,
+                records_with_ext_dims: false,
             }
         }
         MdKind::Catalog | MdKind::ChartOfCharacteristicTypes => {
@@ -1238,6 +1629,7 @@ pub(crate) fn main_table<'a>(
                     .ok_or_else(|| unobserved("the reference type of the main table"))?,
                 hierarchical,
                 slice_last: false,
+                records_with_ext_dims: false,
             }
         }
         MdKind::ChartOfAccounts => {
@@ -1379,6 +1771,121 @@ pub(crate) fn main_table<'a>(
                     .ok_or_else(|| unobserved("the reference type of the main table"))?,
                 hierarchical: true,
                 slice_last: false,
+                records_with_ext_dims: false,
+            }
+        }
+        MdKind::Task => {
+            let len_or = |prop: &str, default: u32| {
+                text_prop(o, prop)
+                    .and_then(|t| t.parse::<u32>().ok())
+                    .unwrap_or(default)
+            };
+            let num_len = len_or("NumberLength", 9);
+            let descr_len = len_or("DescriptionLength", 25);
+            let has_bp = !super::generated::task_business_processes(cfg, o).is_empty();
+            let mut standard = Vec::new();
+            if has_bp {
+                standard.push(("BusinessProcess", "БизнесПроцесс"));
+            }
+            standard.push(("Date", "Дата"));
+            standard.push(("DeletionMark", "ПометкаУдаления"));
+            if descr_len > 0 {
+                standard.push(("Description", "Наименование"));
+            }
+            standard.push(("Executed", "Выполнена"));
+            if num_len > 0 {
+                standard.push(("Number", "Номер"));
+            }
+            standard.push(("Ref", "Ссылка"));
+            if has_bp {
+                standard.push(("RoutePoint", "ТочкаМаршрута"));
+            }
+            standard.sort_by_key(|(en, _)| *en);
+            let place = |en: &str| {
+                standard
+                    .iter()
+                    .position(|(e, _)| *e == en)
+                    .and_then(|p| u32::try_from(p + 1).ok())
+                    .unwrap_or(0)
+            };
+            let mut fields = Vec::new();
+            if has_bp {
+                fields.push(std(
+                    place("BusinessProcess"),
+                    "BusinessProcess",
+                    "БизнесПроцесс",
+                ));
+            }
+            fields.push(std(place("Date"), "Date", "Дата"));
+            fields.push(std(
+                place("DeletionMark"),
+                "DeletionMark",
+                "ПометкаУдаления",
+            ));
+            if descr_len > 0 {
+                fields.push(std(place("Description"), "Description", "Наименование"));
+            }
+            fields.push(std(place("Executed"), "Executed", "Выполнена"));
+            if num_len > 0 {
+                fields.push(std(place("Number"), "Number", "Номер"));
+            }
+            fields.push(std(REF_FIELD, "Ref", "Ссылка"));
+            if has_bp {
+                fields.push(std(place("RoutePoint"), "RoutePoint", "ТочкаМаршрута"));
+            }
+            let first_attribute = u32::try_from(standard.len() + 1).unwrap_or(u32::MAX);
+            let mut names: Vec<(&str, bool)> = o
+                .children
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c.tag,
+                        ChildTag::Attribute
+                            | ChildTag::AddressingAttribute
+                            | ChildTag::TabularSection
+                    )
+                })
+                .map(|c| {
+                    (
+                        c.name.as_str(),
+                        matches!(c.tag, ChildTag::Attribute | ChildTag::AddressingAttribute),
+                    )
+                })
+                .collect();
+            for ca in super::generated::catalog_common_attrs(cfg, o, true)
+                .into_iter()
+                .chain(super::generated::catalog_common_attrs(cfg, o, false))
+            {
+                names.push((ca.name.as_str(), true));
+            }
+            names.sort_by_key(|(n, _)| collation_key(n));
+            for (id, (n, selectable)) in (first_attribute..).zip(names) {
+                if selectable {
+                    fields.push(ListField {
+                        id,
+                        en: None,
+                        ru: n.to_string(),
+                        always: false,
+                    });
+                }
+            }
+            MainTable {
+                computed: Vec::new(),
+                own_query: None,
+                own: None,
+                own_types: Vec::new(),
+                own_virtual: false,
+                cond: Vec::new(),
+                object: o,
+                fields,
+                standard,
+                order: "Дата",
+                order_fields: &["Дата"],
+                key_type: generated(o, "Ref")
+                    .ok_or_else(|| unobserved("the reference type of the main table"))?,
+                hierarchical: false,
+                slice_last: false,
+                records_with_ext_dims: false,
             }
         }
         MdKind::Document => {
@@ -1418,6 +1925,7 @@ pub(crate) fn main_table<'a>(
                     .ok_or_else(|| unobserved("the reference type of the main table"))?,
                 hierarchical: false,
                 slice_last: false,
+                records_with_ext_dims: false,
             }
         }
         MdKind::DocumentJournal => {
@@ -1453,6 +1961,7 @@ pub(crate) fn main_table<'a>(
                 key_type: String::new(),
                 hierarchical: false,
                 slice_last: false,
+                records_with_ext_dims: false,
             }
         }
         MdKind::AccumulationRegister => {
@@ -1500,6 +2009,118 @@ pub(crate) fn main_table<'a>(
                     .ok_or_else(|| unobserved("the record key type of the main table"))?,
                 hierarchical: false,
                 slice_last: false,
+                records_with_ext_dims: false,
+            }
+        }
+        MdKind::AccountingRegister => {
+            let coa = super::generated::accnt_chart_of_accounts(cfg, o);
+            let max_ext = super::generated::accnt_max_ext_dims(cfg, o);
+            let corr = bool_prop(o, "Correspondence");
+            let has_adj = num_prop(o, "PeriodAdjustmentLength") > 0;
+            let mut standard: Vec<(&'static str, &'static str)> = vec![
+                ("Active", "Активность"),
+                ("LineNumber", "НомерСтроки"),
+                ("Period", "Период"),
+                ("PointInTime", "МоментВремени"),
+                ("Recorder", "Регистратор"),
+            ];
+            if has_adj {
+                standard.push(("PeriodAdjustment", "УточнениеПериода"));
+            }
+            if coa.is_some() {
+                if corr {
+                    standard.push(("AccountCr", "СчетКт"));
+                    standard.push(("AccountDr", "СчетДт"));
+                    for k in 1..=max_ext {
+                        if let Some(p) = accnt_ext_dim_std(2, k) {
+                            standard.push(p);
+                        }
+                        if let Some(p) = accnt_ext_dim_std(3, k) {
+                            standard.push(p);
+                        }
+                        if let Some(p) = accnt_ext_dim_std(4, k) {
+                            standard.push(p);
+                        }
+                        if let Some(p) = accnt_ext_dim_std(5, k) {
+                            standard.push(p);
+                        }
+                    }
+                } else {
+                    standard.push(("Account", "Счет"));
+                    for k in 1..=max_ext {
+                        if let Some(p) = accnt_ext_dim_std(0, k) {
+                            standard.push(p);
+                        }
+                        if let Some(p) = accnt_ext_dim_std(1, k) {
+                            standard.push(p);
+                        }
+                    }
+                }
+            }
+            if coa.is_none() || !corr {
+                standard.push(("RecordType", "ВидДвижения"));
+            }
+            standard.sort_by_key(|(en, _)| *en);
+            let mut fields: Vec<ListField> = Vec::new();
+            for (idx, &(en, ru)) in standard.iter().enumerate() {
+                if let Ok(id) = u32::try_from(idx + 1) {
+                    fields.push(std(id, en, ru));
+                }
+            }
+            let first_cfg = u32::try_from(standard.len() + 1).unwrap_or(u32::MAX);
+            let mut cfg_names: Vec<String> = Vec::new();
+            for c in &o.children {
+                match c.tag {
+                    ChildTag::Dimension | ChildTag::Resource => {
+                        let bal = matches!(c.prop("Balance"), Some(MdValue::Bool(true)));
+                        if corr && !bal {
+                            cfg_names.push(format!("{}Дт", c.name));
+                            cfg_names.push(format!("{}Кт", c.name));
+                        } else {
+                            cfg_names.push(c.name.clone());
+                        }
+                    }
+                    ChildTag::Attribute => cfg_names.push(c.name.clone()),
+                    _ => {}
+                }
+            }
+            for ca in super::generated::catalog_common_attrs(cfg, o, true)
+                .into_iter()
+                .chain(super::generated::catalog_common_attrs(cfg, o, false))
+            {
+                cfg_names.push(ca.name.clone());
+            }
+            cfg_names.sort_by_key(|n| collation_key(n));
+            for (id, name) in (first_cfg..).zip(cfg_names) {
+                fields.push(ListField {
+                    id,
+                    en: None,
+                    ru: name,
+                    always: false,
+                });
+            }
+            let order_fields: &'static [&'static str] = if has_adj {
+                &["Период", "УточнениеПериода"]
+            } else {
+                &["Период"]
+            };
+            MainTable {
+                computed: Vec::new(),
+                own_query: None,
+                own: None,
+                own_types: Vec::new(),
+                own_virtual: false,
+                cond: Vec::new(),
+                object: o,
+                fields,
+                standard,
+                order: "Период",
+                order_fields,
+                key_type: generated(o, "RecordKey")
+                    .ok_or_else(|| unobserved("the record key type of the main table"))?,
+                hierarchical: false,
+                slice_last: false,
+                records_with_ext_dims,
             }
         }
         _ => {
@@ -1541,6 +2162,7 @@ pub(crate) fn main_table<'a>(
                         .ok_or_else(|| unobserved("the record key type of the main table"))?,
                     hierarchical: false,
                     slice_last: false,
+                    records_with_ext_dims: false,
                 });
             }
             if !periodic && slice_last {
@@ -1585,6 +2207,7 @@ pub(crate) fn main_table<'a>(
                     .ok_or_else(|| unobserved("the record key type of the main table"))?,
                 hierarchical: false,
                 slice_last,
+                records_with_ext_dims: false,
             }
         }
     })
@@ -1751,16 +2374,14 @@ fn fields_of(
         let f = t
             .fields
             .iter()
-            .find(|f| f.ru == field || f.en == Some(field))
+            .find(|f| field_matches(f, field))
             .ok_or_else(|| unobserved(format!("the field {field} of a dynamic list")))?;
         if shown.contains(&p) {
             visible.push(f.id);
         }
         if !used.iter().any(|u| u.id == f.id) {
             used.push(ListField {
-                always: !in_items
-                    .iter()
-                    .any(|i| *i == f.ru || f.en == Some(i.as_str())),
+                always: !in_items.iter().any(|i| field_matches(f, i)),
                 ..f.clone()
             });
         }
@@ -1797,6 +2418,11 @@ pub(crate) fn table_object<'a>(cfg: &'a Configuration, name: &str) -> Option<&'a
     let kind = appobj::model::ObjKind::from_word(kind)?.md_kind();
     let obj = match obj.rsplit_once('.') {
         Some((o, "SliceLast" | "СрезПоследних")) if kind == MdKind::InformationRegister => {
+            o
+        }
+        Some((o, "RecordsWithExtDimensions" | "ДвиженияССубконто"))
+            if kind == MdKind::AccountingRegister =>
+        {
             o
         }
         _ => obj,
@@ -2246,7 +2872,7 @@ fn additional_data(
                 push(&mut names, Some(en), ru);
             }
         }
-        if t.object.kind == MdKind::FilterCriterion {
+        if t.object.kind == MdKind::FilterCriterion || t.records_with_ext_dims {
             push(&mut names, Some("DataParameters"), "ПараметрыДанных");
         }
         let mut own: Vec<&str> = t
@@ -2804,16 +3430,31 @@ pub(crate) fn write(
     let user_order = loaded
         .filter(|v| !v.order.is_empty())
         .map(|v| order_items(&v.order));
-    out.push_str(&composer(
+    let code_order = match list {
+        Some(list) if !connected && !criterion && loaded.is_none() && !from_pool => {
+            let own = |field: &str| !field.contains('.') && !t.missing(field);
+            code_order_of(ex, list, &own)?
+        }
+        _ => None,
+    };
+    let mut settings = composer(
         &attr,
-        t.order_fields,
+        if code_order.is_some() {
+            &[]
+        } else {
+            t.order_fields
+        },
         fid,
         name,
         connected.then_some(cache.as_str()),
         &fixed,
         user_order.as_deref(),
         loaded.and_then(|v| v.wire.as_deref()),
-    )?);
+    )?;
+    if let Some(o) = &code_order {
+        apply_code_order(&mut settings, &attr, o)?;
+    }
+    out.push_str(&settings);
     out.push_str("<dl:AdditionalData>");
     let rows = if connected {
         row_fields_with_rights(
@@ -3030,19 +3671,23 @@ fn write_manual(
         write_unused_filter_items(&mut fixed, &l.fixed_unused);
         fixed.push_str("</dcsset:filter>");
     }
-    if let Some(f) = &l.filter {
-        fixed.push_str(
-            "<dcsset:filter><dcsset:item xsi:type=\"dcsset:FilterItemComparison\" iID=\"1\">\
-<dcsset:left xsi:type=\"dcscor:Field\">",
-        );
-        escape(&f.path, &mut fixed);
-        fixed.push_str(
-            "</dcsset:left><dcsset:comparisonType>Equal</dcsset:comparisonType><dcsset:right xsi:type=\"xs:string\">",
-        );
-        escape(&f.value, &mut fixed);
-        fixed.push_str(
-            "</dcsset:right><dcsset:viewMode>Inaccessible</dcsset:viewMode></dcsset:item></dcsset:filter>",
-        );
+    if !l.filter.is_empty() {
+        fixed.push_str("<dcsset:filter>");
+        for (k, f) in l.filter.iter().enumerate() {
+            fixed.push_str(&format!(
+                "<dcsset:item xsi:type=\"dcsset:FilterItemComparison\" iID=\"{}\"><dcsset:left xsi:type=\"dcscor:Field\">",
+                k + 1
+            ));
+            escape(&f.path, &mut fixed);
+            fixed.push_str("</dcsset:left>");
+            leaf(&mut fixed, "dcsset:comparisonType", &[], &f.comparison);
+            fixed.push_str(&f.right_xml);
+            if f.view_mode != "QuickAccess" {
+                leaf(&mut fixed, "dcsset:viewMode", &[], &f.view_mode);
+            }
+            fixed.push_str("</dcsset:item>");
+        }
+        fixed.push_str("</dcsset:filter>");
     }
     if !l.fixed.is_empty() {
         fixed.push_str("<dcsset:dataParameters>");
@@ -3071,6 +3716,7 @@ fn write_manual(
         }
         fixed.push_str("</dcsset:dataParameters>");
     }
+    write_code_appearance(&mut fixed, &l.code_appearance);
     fixed.push_str("</dcsset:fixedSettings>");
     if fixed == format!("<dcsset:fixedSettings{UI_NS}></dcsset:fixedSettings>") {
         fixed = format!("<dcsset:fixedSettings{UI_NS}/>");
@@ -3111,72 +3757,7 @@ fn write_manual(
         None,
     )?;
     if let Some(o) = &l.code_order {
-        if numbered
-            .list_settings
-            .iter()
-            .any(|s| s.name == "order" && s.has_items)
-        {
-            return Err(unobserved(
-                "the order the code set to a dynamic list whose description has an order",
-            ));
-        }
-        let end = settings
-            .find("</dcsset:settings>")
-            .unwrap_or(settings.len());
-        let at = settings[..end].find("<dcsset:order>").ok_or_else(|| {
-            unobserved(
-                "the order the code set to a dynamic list whose description has no order part",
-            )
-        })?;
-        let mut items = String::new();
-        for (k, (field, desc)) in o.items.iter().enumerate() {
-            items.push_str(&format!(
-                "<dcsset:item xsi:type=\"dcsset:OrderItemField\" iID=\"{}\">",
-                k + 1
-            ));
-            leaf(&mut items, "dcsset:field", &[], field);
-            leaf(
-                &mut items,
-                "dcsset:orderType",
-                &[],
-                if *desc { "Desc" } else { "Asc" },
-            );
-            leaf(&mut items, "dcsset:viewMode", &[], "Inaccessible");
-            items.push_str("</dcsset:item>");
-        }
-        settings.insert_str(at + "<dcsset:order>".len(), &items);
-        if !o.user_setting_id.is_empty() {
-            let close = "</dcsset:order>";
-            let end = settings
-                .find("</dcsset:settings>")
-                .unwrap_or(settings.len());
-            let order_end = settings[..end].find(close).ok_or_else(|| {
-                unobserved("the order part of the settings of a dynamic list is not closed")
-            })?;
-            let tag = "<dcsset:userSettingID>";
-            let Some(u) = settings[..order_end].rfind(tag) else {
-                return Err(unobserved(
-                    "the order the code named of a dynamic list whose order has no user setting id",
-                ));
-            };
-            let old_end = order_end;
-            let mut id = String::new();
-            escape(&o.user_setting_id, &mut id);
-            settings.replace_range(
-                u + tag.len()..old_end - "</dcsset:userSettingID>".len(),
-                &id,
-            );
-            let user_open = "<dcsset:item xsi:type=\"dcsset:Order\">";
-            if let Some(a) = settings.find(user_open) {
-                let from = a + user_open.len();
-                if let Some(b) = settings[from..].find(tag) {
-                    let v = from + b + tag.len();
-                    if let Some(c) = settings[v..].find("</dcsset:userSettingID>") {
-                        settings.replace_range(v..v + c, &id);
-                    }
-                }
-            }
-        }
+        apply_code_order(&mut settings, &numbered, o)?;
     }
     if !l.extra.is_empty() {
         let mut p = String::from("<dcsset:additionalProperties>");
@@ -4050,8 +4631,10 @@ pub(crate) fn settings_value(
         | MdKind::Document
         | MdKind::InformationRegister
         | MdKind::AccumulationRegister
+        | MdKind::AccountingRegister
         | MdKind::ChartOfCharacteristicTypes
         | MdKind::ChartOfAccounts
+        | MdKind::Task
         | MdKind::FilterCriterion => false,
         MdKind::DocumentJournal => true,
         other => {
@@ -4321,10 +4904,23 @@ fn main_table_object<'a>(cfg: &'a Configuration, main_table: &str) -> Option<&'a
         "DocumentJournal" => MdKind::DocumentJournal,
         "InformationRegister" => MdKind::InformationRegister,
         "AccumulationRegister" => MdKind::AccumulationRegister,
+        "AccountingRegister" => MdKind::AccountingRegister,
         "ChartOfCharacteristicTypes" => MdKind::ChartOfCharacteristicTypes,
         "ChartOfAccounts" => MdKind::ChartOfAccounts,
+        "Task" => MdKind::Task,
         "FilterCriterion" => MdKind::FilterCriterion,
         _ => return None,
+    };
+    let name = match name.rsplit_once('.') {
+        Some((o, "SliceLast" | "СрезПоследних")) if kind == MdKind::InformationRegister => {
+            o
+        }
+        Some((o, "RecordsWithExtDimensions" | "ДвиженияССубконто"))
+            if kind == MdKind::AccountingRegister =>
+        {
+            o
+        }
+        _ => name,
     };
     cfg.objects
         .iter()
@@ -4376,7 +4972,7 @@ pub(crate) struct ManualList<'a> {
     pub(crate) rows_order: Option<(String, bool)>,
     pub(crate) implicit_service: bool,
     pub(crate) mark_selected: bool,
-    pub(crate) filter: Option<ListFilter>,
+    pub(crate) filter: Vec<ListFilter>,
     pub(crate) virtual_table: bool,
     pub(crate) params: Vec<(String, md_model::TypeDescription)>,
     pub(crate) values: Vec<(String, bsl_vm::Value)>,
@@ -4393,6 +4989,9 @@ pub(crate) struct ManualList<'a> {
     pub(crate) settings_unused: Vec<UnusedFilterItem>,
     pub(crate) fixed_unused: Vec<UnusedFilterItem>,
     pub(crate) code_order: Option<CodeOrder>,
+    pub(crate) code_appearance: Vec<CellAppearance>,
+    pub(crate) tree_no_expand: bool,
+    pub(crate) folders_unfiltered: bool,
     pub(crate) order_column: Option<String>,
     pub(crate) connected: bool,
     pub(crate) picture_field: Option<String>,
@@ -4474,16 +5073,22 @@ pub(crate) struct SettingsFilter {
 }
 
 pub(crate) struct CodeOrder {
-    pub(crate) items: Vec<(String, bool)>,
+    pub(crate) items: Vec<CodeOrderItem>,
     pub(crate) user_setting_id: String,
+    pub(crate) folders_first: bool,
+}
+
+pub(crate) struct CodeOrderItem {
+    pub(crate) field: String,
+    pub(crate) desc: bool,
+    pub(crate) used: bool,
+    pub(crate) view_mode: String,
 }
 
 fn code_order_of(
     ex: &mut bsl_vm::Execution,
     list: &bsl_vm::Value,
-    select: &[String],
-    alias: Option<&str>,
-    table: &MainTable,
+    own: &dyn Fn(&str) -> bool,
 ) -> Result<Option<CodeOrder>, QueryError> {
     use bsl_vm::{Arg, Value};
     let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
@@ -4498,12 +5103,6 @@ fn code_order_of(
     };
     if n == 0 {
         return Ok(None);
-    }
-    if !matches!(table.object.prop("HierarchyType"), Some(MdValue::Text(t)) if t == "HierarchyOfItems")
-    {
-        return Err(unobserved(
-            "the order the code set to a dynamic list with a query of its own of a hierarchy of folders",
-        ));
     }
     let enum_name = |v: &Value| {
         v.as_object()
@@ -4539,7 +5138,12 @@ fn code_order_of(
             Ok(Value::String(t)) => t.to_string_lossy(),
             _ => String::new(),
         };
-        if !used || mode != "Inaccessible" || !user_id.is_empty() {
+        let observed = match mode.as_str() {
+            "Inaccessible" => true,
+            "QuickAccess" => used,
+            _ => false,
+        };
+        if !observed || !user_id.is_empty() {
             return Err(unobserved(format!(
                 "an item of the order the code set to a dynamic list: used {used}, view mode {mode}, user setting \
                  {user_id}"
@@ -4548,9 +5152,7 @@ fn code_order_of(
         let field = dcs_objects::field_path(&get("Поле")?).ok_or_else(|| {
             unobserved("an item of the order the code set to a dynamic list without a field")
         })?;
-        let own = column_of(select, alias, &field).as_deref() == Some(field.as_str())
-            && explicit_alias_of(select, alias, &field) != Some(true);
-        if !own {
+        if !own(&field) {
             return Err(unobserved(format!(
                 "the order the code set to a dynamic list by {field}, not a field of its main table selected under its \
                  name"
@@ -4565,7 +5167,12 @@ fn code_order_of(
                 )));
             }
         };
-        out.push((field, desc));
+        out.push(CodeOrderItem {
+            field,
+            desc,
+            used,
+            view_mode: mode,
+        });
     }
     let user_setting_id = match ex
         .get_member(&order, "ИдентификаторПользовательскойНастройки")
@@ -4578,7 +5185,301 @@ fn code_order_of(
     Ok(Some(CodeOrder {
         items: out,
         user_setting_id,
+        folders_first: false,
     }))
+}
+
+fn code_appearance_of(
+    ex: &mut bsl_vm::Execution,
+    list: &bsl_vm::Value,
+) -> Result<Vec<CellAppearance>, QueryError> {
+    use bsl_vm::Value;
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let enum_name = |v: &Value| {
+        v.as_object()
+            .and_then(|o| o.as_any().downcast_ref::<bsl_stdlib::enums::EnumValue>())
+            .map(bsl_stdlib::enums::EnumValue::name_en)
+            .unwrap_or("")
+            .to_string()
+    };
+    let text = |v: &Value| match v {
+        Value::String(s) => Some(s.to_string_lossy()),
+        _ => None,
+    };
+    let refuse = |what: &str| {
+        unobserved(format!(
+            "the conditional appearance the code set to a dynamic list with a query of its own: {what}"
+        ))
+    };
+    let ca = ex.get_member(list, "УсловноеОформление").map_err(code)?;
+    let mut out = Vec::new();
+    for item in collection_items(ex, &ca)? {
+        if !matches!(
+            ex.get_member(&item, "Использование").map_err(code)?,
+            Value::Bool(true)
+        ) {
+            return Err(refuse("an item not used"));
+        }
+        if enum_name(&ex.get_member(&item, "РежимОтображения").map_err(code)?) != "QuickAccess"
+        {
+            return Err(refuse("an item of another view mode"));
+        }
+        for m in ["Представление", "ИдентификаторПользовательскойНастройки"]
+        {
+            if text(&ex.get_member(&item, m).map_err(code)?).is_none_or(|t| !t.is_empty()) {
+                return Err(refuse(&format!("an item with {m}")));
+            }
+        }
+        let mut fields = Vec::new();
+        let selection = ex.get_member(&item, "Поля").map_err(code)?;
+        for f in collection_items(ex, &selection)? {
+            if !matches!(
+                ex.get_member(&f, "Использование").map_err(code)?,
+                Value::Bool(true)
+            ) {
+                return Err(refuse("a field of an item not used"));
+            }
+            let path = dcs_objects::field_path(&ex.get_member(&f, "Поле").map_err(code)?)
+                .ok_or_else(|| refuse("a field of an item that is not a field"))?;
+            fields.push(path);
+        }
+        if !fields.is_empty() {
+            return Err(refuse("an item with its fields"));
+        }
+        let filter = ex.get_member(&item, "Отбор").map_err(code)?;
+        let conditions = collection_items(ex, &filter)?;
+        let [cond] = conditions.as_slice() else {
+            return Err(refuse("an item without one comparison in its filter"));
+        };
+        let comparison = platform_catalog::catalog()
+            .find_type("DataCompositionFilterItem")
+            .or_else(|| {
+                platform_catalog::catalog()
+                    .find_type(&bsl_prim::fold_name("DataCompositionFilterItem"))
+            });
+        if !comparison.is_some_and(|t| cond.type_id() == bsl_vm::TypeId::of_catalog(t)) {
+            return Err(refuse("a group in the filter of an item"));
+        }
+        let mut get = |m: &str| ex.get_member(cond, m).map_err(code);
+        if !matches!(get("Использование")?, Value::Bool(true)) {
+            return Err(refuse("a comparison not used"));
+        }
+        if enum_name(&get("ВидСравнения")?) != "Equal" {
+            return Err(refuse("a comparison other than Равно"));
+        }
+        if enum_name(&get("РежимОтображения")?) != "QuickAccess"
+            || enum_name(&get("Применение")?) != "Items"
+        {
+            return Err(refuse("a comparison of another view mode or application"));
+        }
+        for m in ["Представление", "ИдентификаторПользовательскойНастройки"]
+        {
+            if text(&get(m)?).is_none_or(|t| !t.is_empty()) {
+                return Err(refuse(&format!("a comparison with {m}")));
+            }
+        }
+        let left = dcs_objects::field_path(&get("ЛевоеЗначение")?)
+            .ok_or_else(|| refuse("a comparison whose left value is not a field"))?;
+        let right = match get("ПравоеЗначение")? {
+            Value::Bool(b) => AppearanceRight::Bool(b),
+            Value::String(s) => AppearanceRight::Text(s.to_string_lossy()),
+            _ => {
+                return Err(refuse(
+                    "a comparison with a value neither Boolean nor string",
+                ));
+            }
+        };
+        let mut hidden = false;
+        let appearance = ex.get_member(&item, "Оформление").map_err(code)?;
+        for p in collection_items(ex, &appearance)? {
+            if !matches!(
+                ex.get_member(&p, "Использование").map_err(code)?,
+                Value::Bool(true)
+            ) {
+                continue;
+            }
+            let param = ex.get_member(&p, "Параметр").map_err(code)?;
+            let name = ex.present(&param).map_err(code)?.to_string_lossy();
+            let value = ex.get_member(&p, "Значение").map_err(code)?;
+            match (name.as_str(), &value) {
+                ("Видимость", Value::Bool(false)) if !hidden => hidden = true,
+                _ => return Err(refuse(&format!("the parameter {name} of an appearance"))),
+            }
+        }
+        if !hidden {
+            return Err(refuse("an item without `Видимость` `Ложь`"));
+        }
+        out.push(CellAppearance {
+            fields,
+            left,
+            right,
+            color: String::new(),
+            hidden,
+        });
+    }
+    Ok(out)
+}
+
+fn apply_code_order(
+    settings: &mut String,
+    attr: &ListAttr,
+    o: &CodeOrder,
+) -> Result<(), QueryError> {
+    if attr
+        .list_settings
+        .iter()
+        .any(|s| s.name == "order" && s.has_items)
+    {
+        return Err(unobserved(
+            "the order the code set to a dynamic list whose description has an order",
+        ));
+    }
+    let end = settings
+        .find("</dcsset:settings>")
+        .unwrap_or(settings.len());
+    let at = settings[..end].find("<dcsset:order>").ok_or_else(|| {
+        unobserved("the order the code set to a dynamic list whose description has no order part")
+    })?;
+    let mut items = String::new();
+    let mut copies = String::new();
+    for (k, it) in o.items.iter().enumerate() {
+        let head = format!(
+            "<dcsset:item xsi:type=\"dcsset:OrderItemField\" iID=\"{}\">",
+            k + 1
+        );
+        items.push_str(&head);
+        if !it.used {
+            items.push_str("<dcsset:use>false</dcsset:use>");
+        }
+        let mut body = String::new();
+        leaf(&mut body, "dcsset:field", &[], &it.field);
+        leaf(
+            &mut body,
+            "dcsset:orderType",
+            &[],
+            if it.desc { "Desc" } else { "Asc" },
+        );
+        items.push_str(&body);
+        if it.view_mode != "QuickAccess" {
+            leaf(&mut items, "dcsset:viewMode", &[], &it.view_mode);
+        }
+        items.push_str("</dcsset:item>");
+        if it.view_mode != "Inaccessible" {
+            copies.push_str(&head);
+            copies.push_str(&body);
+            copies.push_str("</dcsset:item>");
+        }
+    }
+    settings.insert_str(at + "<dcsset:order>".len(), &items);
+    let user_open = "<dcsset:item xsi:type=\"dcsset:Order\">";
+    if !copies.is_empty()
+        && let Some(a) = settings.find(user_open)
+    {
+        settings.insert_str(a + user_open.len(), &copies);
+    }
+    if !o.user_setting_id.is_empty() {
+        let close = "</dcsset:order>";
+        let end = settings
+            .find("</dcsset:settings>")
+            .unwrap_or(settings.len());
+        let order_end = settings[..end].find(close).ok_or_else(|| {
+            unobserved("the order part of the settings of a dynamic list is not closed")
+        })?;
+        let tag = "<dcsset:userSettingID>";
+        let Some(u) = settings[..order_end].rfind(tag) else {
+            return Err(unobserved(
+                "the order the code named of a dynamic list whose order has no user setting id",
+            ));
+        };
+        let old_end = order_end;
+        let mut id = String::new();
+        escape(&o.user_setting_id, &mut id);
+        settings.replace_range(
+            u + tag.len()..old_end - "</dcsset:userSettingID>".len(),
+            &id,
+        );
+        let user_open = "<dcsset:item xsi:type=\"dcsset:Order\">";
+        if let Some(a) = settings.find(user_open) {
+            let from = a + user_open.len();
+            if let Some(b) = settings[from..].find(tag) {
+                let v = from + b + tag.len();
+                if let Some(c) = settings[v..].find("</dcsset:userSettingID>") {
+                    settings.replace_range(v..v + c, &id);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_code_appearance(out: &mut String, items: &[CellAppearance]) {
+    if items.is_empty() {
+        return;
+    }
+    out.push_str("<dcsset:conditionalAppearance>");
+    for (k, a) in items.iter().enumerate() {
+        out.push_str(&format!(
+            "<dcsset:item iID=\"{}\"><dcsset:selection/><dcsset:filter>\
+<dcsset:item xsi:type=\"dcsset:FilterItemComparison\" iID=\"1\"><dcsset:left xsi:type=\"dcscor:Field\">",
+            k + 1
+        ));
+        escape(&a.left, out);
+        out.push_str("</dcsset:left><dcsset:comparisonType>Equal</dcsset:comparisonType>");
+        match &a.right {
+            AppearanceRight::Bool(b) => out.push_str(&format!(
+                "<dcsset:right xsi:type=\"xs:boolean\">{b}</dcsset:right>"
+            )),
+            AppearanceRight::Text(s) if s.is_empty() => {
+                out.push_str("<dcsset:right xsi:type=\"xs:string\"/>");
+            }
+            AppearanceRight::Text(s) => {
+                out.push_str("<dcsset:right xsi:type=\"xs:string\">");
+                escape(s, out);
+                out.push_str("</dcsset:right>");
+            }
+            AppearanceRight::DesignTime(s) => {
+                out.push_str("<dcsset:right xsi:type=\"dcscor:DesignTimeValue\">");
+                escape(s, out);
+                out.push_str("</dcsset:right>");
+            }
+        }
+        out.push_str("</dcsset:item></dcsset:filter><dcsset:appearance>");
+        if a.hidden {
+            out.push_str(
+                "<dcscor:item xsi:type=\"dcsset:SettingsParameterValue\"><dcscor:parameter>Видимость</dcscor:parameter>\
+<dcscor:value xsi:type=\"xs:boolean\">false</dcscor:value></dcscor:item>",
+            );
+        }
+        out.push_str("</dcsset:appearance></dcsset:item>");
+    }
+    out.push_str("</dcsset:conditionalAppearance>");
+}
+
+fn collection_items(
+    ex: &mut bsl_vm::Execution,
+    v: &bsl_vm::Value,
+) -> Result<Vec<bsl_vm::Value>, QueryError> {
+    use bsl_vm::{Arg, Value};
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let items = ex.get_member(v, "Элементы").map_err(code)?;
+    let n = match ex
+        .call_method(&items, "Количество", &mut [], true)
+        .map_err(code)?
+    {
+        Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+        _ => 0,
+    };
+    (0..n)
+        .map(|i| {
+            ex.call_method(
+                &items,
+                "Получить",
+                &mut [Arg::Val(Value::from(i as i64))],
+                true,
+            )
+            .map_err(code)
+        })
+        .collect()
 }
 
 pub(crate) struct UnusedFilterItem {
@@ -4725,7 +5626,10 @@ fn write_unused_user_items(out: &mut String, items: &[UnusedFilterItem]) {
 pub(crate) struct ListFilter {
     pub(crate) path: String,
     pub(crate) field: String,
-    pub(crate) value: String,
+    pub(crate) comparison: String,
+    pub(crate) param: String,
+    pub(crate) right_xml: String,
+    pub(crate) view_mode: String,
 }
 
 const FILTER_PARAM: &str = "ЗначениеОтбораСписка";
@@ -5389,107 +6293,125 @@ fn field_of_column(tokens: &[String], alias: Option<&str>, column: &str) -> Opti
     None
 }
 
+type ParamValues = Vec<(String, bsl_vm::Value)>;
+
 fn code_filter(
     ex: &mut bsl_vm::Execution,
     list: &bsl_vm::Value,
     select: &[String],
     alias: Option<&str>,
     tokens: &[String],
-) -> Result<Option<ListFilter>, QueryError> {
-    use bsl_vm::{Arg, Value};
+) -> Result<(Vec<ListFilter>, ParamValues), QueryError> {
+    use bsl_vm::Value;
     let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
     let filter = ex.get_member(list, "Отбор").map_err(code)?;
-    let items = ex.get_member(&filter, "Элементы").map_err(code)?;
-    let n = match ex
-        .call_method(&items, "Количество", &mut [], true)
-        .map_err(code)?
-    {
-        Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
-        _ => 0,
-    };
-    if n == 0 {
-        return Ok(None);
+    let items = collection_items(ex, &filter)?;
+    if items.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
-    if n > 1 {
-        return Err(unobserved(
-            "a filter of more than one item the code set to a dynamic list",
-        ));
-    }
-    let it = ex
-        .call_method(&items, "Получить", &mut [Arg::Val(Value::from(0i64))], true)
-        .map_err(code)?;
     let catalog = platform_catalog::catalog();
     let comparison = catalog
         .find_type("DataCompositionFilterItem")
         .or_else(|| catalog.find_type(&bsl_prim::fold_name("DataCompositionFilterItem")));
-    if !comparison.is_some_and(|t| it.type_id() == bsl_vm::TypeId::of_catalog(t)) {
-        return Err(unobserved(
-            "a group of items in the filter the code set to a dynamic list",
-        ));
-    }
-    let mut get = |m: &str| ex.get_member(&it, m).map_err(code);
     let enum_name = |v: &Value| {
         v.as_object()
             .and_then(|o| o.as_any().downcast_ref::<bsl_stdlib::enums::EnumValue>())
             .map(bsl_stdlib::enums::EnumValue::name_en)
             .unwrap_or("")
+            .to_string()
     };
     let text = |v: &Value| match v {
         Value::String(s) => Some(s.to_string_lossy()),
         _ => None,
     };
-    if !matches!(get("Использование")?, Value::Bool(true)) {
-        return Err(unobserved(
-            "an unused item of the filter the code set to a dynamic list",
-        ));
-    }
-    let what = enum_name(&get("ВидСравнения")?);
-    if what != "Equal" {
-        return Err(unobserved(format!(
-            "the comparison {what} in the filter the code set to a dynamic list"
-        )));
-    }
-    let mode = enum_name(&get("РежимОтображения")?);
-    if mode != "Inaccessible" {
-        return Err(unobserved(format!(
-            "the view mode {mode} of the filter the code set to a dynamic list"
-        )));
-    }
-    let application = enum_name(&get("Применение")?);
-    if application != "Items" {
-        return Err(unobserved(format!(
-            "the application {application} of the filter the code set to a dynamic list"
-        )));
-    }
-    for m in ["Представление", "ИдентификаторПользовательскойНастройки"]
-    {
-        if text(&get(m)?).is_none_or(|t| !t.is_empty()) {
-            return Err(unobserved(format!(
-                "{m} of the filter the code set to a dynamic list"
-            )));
-        }
-    }
-    let path = dcs_objects::field_path(&get("ЛевоеЗначение")?).ok_or_else(|| {
-        unobserved(
-            "the left value of the filter the code set to a dynamic list that is not a field",
-        )
-    })?;
-    let value = text(&get("ПравоеЗначение")?).ok_or_else(|| {
-        unobserved(
-            "the right value of the filter the code set to a dynamic list that is not a string",
-        )
-    })?;
     if tokens.iter().any(|t| same_word(t, "ГДЕ")) {
         return Err(unobserved(
             "the filter the code set to a dynamic list whose query has ГДЕ",
         ));
     }
-    let field = field_of_column(select, alias, &path).ok_or_else(|| {
-        unobserved(format!(
-            "the filter the code set to a dynamic list by {path}, not a field of its main table"
-        ))
-    })?;
-    Ok(Some(ListFilter { path, field, value }))
+    let mut out = Vec::new();
+    let mut values = Vec::new();
+    for it in &items {
+        if !comparison.is_some_and(|t| it.type_id() == bsl_vm::TypeId::of_catalog(t)) {
+            return Err(unobserved(
+                "a group of items in the filter the code set to a dynamic list",
+            ));
+        }
+        let mut get = |m: &str| ex.get_member(it, m).map_err(code);
+        if !matches!(get("Использование")?, Value::Bool(true)) {
+            return Err(unobserved(
+                "an unused item of the filter the code set to a dynamic list among used ones",
+            ));
+        }
+        let what = enum_name(&get("ВидСравнения")?);
+        if what != "Equal" && what != "NotEqual" {
+            return Err(unobserved(format!(
+                "the comparison {what} in the filter the code set to a dynamic list"
+            )));
+        }
+        let view_mode = enum_name(&get("РежимОтображения")?);
+        let application = enum_name(&get("Применение")?);
+        if application != "Items" {
+            return Err(unobserved(format!(
+                "the application {application} of the filter the code set to a dynamic list"
+            )));
+        }
+        for m in ["Представление", "ИдентификаторПользовательскойНастройки"]
+        {
+            if text(&get(m)?).is_none_or(|t| !t.is_empty()) {
+                return Err(unobserved(format!(
+                    "{m} of the filter the code set to a dynamic list"
+                )));
+            }
+        }
+        let path = dcs_objects::field_path(&get("ЛевоеЗначение")?).ok_or_else(|| {
+            unobserved(
+                "the left value of the filter the code set to a dynamic list that is not a field",
+            )
+        })?;
+        let value = get("ПравоеЗначение")?;
+        let simple = matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_));
+        let reference = matches!(&value, Value::Object(_))
+            && ex
+                .call_global("XMLТип", &mut [bsl_vm::Arg::Val(value.clone())])
+                .ok()
+                .and_then(|x| ex.get_member(&x, "ИмяТипа").ok())
+                .and_then(|n| match n {
+                    Value::String(s) => Some(s.to_string_lossy()),
+                    _ => None,
+                })
+                .is_some_and(|n| n.contains("Ref."));
+        if !simple && !reference {
+            return Err(unobserved(
+                "the right value of the filter the code set to a dynamic list of another type",
+            ));
+        }
+        let mut right_xml = String::new();
+        write_param_value_xml(&mut right_xml, ex, &value)?;
+        let right_xml = right_xml
+            .replacen("<dcscor:value", "<dcsset:right", 1)
+            .replace("</dcscor:value>", "</dcsset:right>");
+        let field = field_of_column(select, alias, &path).ok_or_else(|| {
+            unobserved(format!(
+                "the filter the code set to a dynamic list by {path}, not a field of its main table"
+            ))
+        })?;
+        let param = if out.is_empty() {
+            FILTER_PARAM.to_string()
+        } else {
+            format!("{FILTER_PARAM}{}", out.len())
+        };
+        values.push((param.clone(), value));
+        out.push(ListFilter {
+            path,
+            field,
+            comparison: what,
+            param,
+            right_xml,
+            view_mode,
+        });
+    }
+    Ok((out, values))
 }
 
 pub(crate) fn title_of(name: &str) -> String {
@@ -5687,9 +6609,31 @@ fn rows_query_with_added(l: &ManualList) -> (String, usize) {
         Some(a) => format!("{a}.{f}"),
         None => f.to_string(),
     };
-    let filter = l.filter.as_ref().map_or(String::new(), |f| {
-        format!("\nГДЕ {} = &{FILTER_PARAM}", qual(&f.field))
-    });
+    let filter = if l.filter.is_empty() {
+        String::new()
+    } else {
+        let conds: Vec<String> = l
+            .filter
+            .iter()
+            .map(|f| {
+                let op = if f.comparison == "NotEqual" {
+                    "<>"
+                } else {
+                    "="
+                };
+                format!("{} {op} &{}", qual(&f.field), f.param)
+            })
+            .collect();
+        if l.folders_unfiltered {
+            format!(
+                "\nГДЕ ({})\n\tИЛИ {}",
+                conds.join("\n\tИ "),
+                qual("ЭтоГруппа")
+            )
+        } else {
+            format!("\nГДЕ {}", conds.join("\n\tИ "))
+        }
+    };
     let clean = strip_query_comments(&l.query);
     let (mods, rest) = split_select_header(&clean).unwrap_or((SelectModifiers::default(), &clean));
     let sel_kw = mods.outer_prefix();
@@ -5793,12 +6737,28 @@ fn rows_query_with_added(l: &ManualList) -> (String, usize) {
         }
     }
     if let Some(o) = &l.code_order {
-        let mut order_fields: Vec<(&str, bool)> = o
-            .items
-            .iter()
-            .map(|(f, desc)| (f.as_str(), *desc))
-            .collect();
-        order_fields.push(("Ссылка", false));
+        let mut order_fields: Vec<(&str, bool)> = Vec::new();
+        if o.folders_first {
+            order_fields.push(("ЭтоГруппа", true));
+        }
+        for it in o.items.iter().filter(|it| it.used) {
+            order_fields.push((it.field.as_str(), it.desc));
+        }
+        if !o.items.iter().any(|it| it.used) {
+            order_fields.push((l.order.as_str(), false));
+        }
+        let last = order_fields.last().is_some_and(|(_, d)| *d);
+        order_fields.push(("Ссылка", last));
+        let mut seen: Vec<String> = Vec::new();
+        order_fields.retain(|(f, _)| {
+            let key = bsl_prim::fold_name(f);
+            if seen.contains(&key) {
+                false
+            } else {
+                seen.push(key);
+                true
+            }
+        });
         ensure_distinct_order_fields(&order_fields, &mut add, &mut added_fields);
         let head = if add.is_empty() {
             String::new()
@@ -6358,46 +7318,42 @@ pub(crate) fn manual_list<'a>(
         }
         None => Vec::new(),
     };
-    let filter = match list {
+    let (filter, filter_values) = match list {
         Some(list) if fixed_unused.is_empty() => {
             code_filter(ex, list, select, alias.as_deref(), &tokens)?
         }
-        _ => None,
+        _ => (Vec::new(), Vec::new()),
     };
     let code_order = match list.filter(|_| !plain && !aliased) {
-        Some(list) => code_order_of(ex, list, select, alias.as_deref(), &table)?,
+        Some(list) => {
+            let own = |field: &str| {
+                column_of(select, alias.as_deref(), field).as_deref() == Some(field)
+                    && explicit_alias_of(select, alias.as_deref(), field) != Some(true)
+            };
+            code_order_of(ex, list, &own)?
+        }
         None => None,
     };
-    if let Some(list) = list.filter(|_| !plain && !aliased) {
-        let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
-        let ca = ex.get_member(list, "УсловноеОформление").map_err(code)?;
-        let items = ex.get_member(&ca, "Элементы").map_err(code)?;
-        if !matches!(
-            ex.call_method(&items, "Количество", &mut [], true).map_err(code)?,
-            bsl_vm::Value::Number(n) if n.to_string() == "0"
-        ) {
-            return Err(unobserved(
-                "a dynamic list with a query of its own whose conditional appearance the code set",
-            ));
-        }
-    }
-    if filter.is_some() && !fixed.is_empty() {
+    let code_appearance = match list.filter(|_| !plain && !aliased) {
+        Some(list) => code_appearance_of(ex, list)?,
+        None => Vec::new(),
+    };
+    if !filter.is_empty() && !fixed.is_empty() {
         return Err(unobserved(
             "a dynamic list with both a filter and values of parameters set by the code",
         ));
     }
-    if filter.is_some() && params.iter().any(|(n, _)| same_word(n, FILTER_PARAM)) {
+    if let Some(f) = filter
+        .iter()
+        .find(|f| params.iter().any(|(n, _)| same_word(n, &f.param)))
+    {
         return Err(unobserved(format!(
-            "a dynamic list whose query has the parameter {FILTER_PARAM}"
+            "a dynamic list whose query has the parameter {}",
+            f.param
         )));
     }
     let mut values = values;
-    if let Some(f) = &filter {
-        values.push((
-            FILTER_PARAM.to_string(),
-            bsl_vm::Value::from(f.value.as_str()),
-        ));
-    }
+    values.extend(filter_values);
     let std_selected: Vec<(&'static str, &'static str)> = if plain || aliased {
         Vec::new()
     } else {
@@ -6437,15 +7393,11 @@ pub(crate) fn manual_list<'a>(
         table.object.prop("HierarchyType"),
         Some(MdValue::Text(t)) if t == "HierarchyOfItems"
     );
-    if !plain
+    let tree_no_expand = !plain
         && !aliased
         && table_representation(items, name) == Some("Tree")
         && table_text(form_text, name, "InitialTreeView").is_none_or(|v| v == "NoExpand")
-    {
-        return Err(unobserved(
-            "a hierarchical dynamic list with a query of its own shown as a tree not expanded",
-        ));
-    }
+        && table_text(form_text, name, "ShowRoot").is_none_or(|v| v != "false");
     let picture_path = super::rows::row_picture_path(form_text, name);
     let picture = picture_path
         .as_deref()
@@ -6502,6 +7454,9 @@ pub(crate) fn manual_list<'a>(
         settings_unused: Vec::new(),
         fixed_unused,
         code_order,
+        code_appearance,
+        tree_no_expand,
+        folders_unfiltered: false,
         order_column: attr.order_items.first().map(|(_, f, _)| f.clone()),
         owner,
         query_numbers: implicit_service && query_numbering(cfg),
@@ -6920,6 +7875,27 @@ pub(crate) fn manual_list<'a>(
         }
         l.always = always;
     }
+    let hierarchical_view = table_representation(items, name) != Some("List");
+    let folders_on_top = !matches!(
+        l.table.object.prop("FoldersOnTop"),
+        Some(MdValue::Bool(false))
+    );
+    if let Some(o) = &mut l.code_order
+        && hierarchical_view
+        && folders_on_top
+        && !l.items_hierarchy
+    {
+        let folder_used = l.shown.iter().any(|c| c == "ЭтоГруппа")
+            || l.always.iter().any(|c| c == "IsFolder" || c == "ЭтоГруппа");
+        if !folder_used {
+            return Err(unobserved(
+                "the order the code set to a dynamic list with a query of its own of a hierarchy of folders shown \
+                 hierarchically without ЭтоГруппа among its used fields",
+            ));
+        }
+        o.folders_first = true;
+    }
+    l.folders_unfiltered = !plain && hierarchical_view && !l.items_hierarchy;
     if let Some(gf) = raw_group_field {
         let Some(c) = l.names.iter().find(|c| same_word(c, &gf)) else {
             return Err(unobserved(format!(
@@ -7071,6 +8047,8 @@ pub(crate) fn with_own_query(
         MdKind::DocumentJournal => ("ЖурналДокументов", "DocumentJournal"),
         MdKind::InformationRegister => ("РегистрСведений", "InformationRegister"),
         MdKind::AccumulationRegister => ("РегистрНакопления", "AccumulationRegister"),
+        MdKind::AccountingRegister => ("РегистрБухгалтерии", "AccountingRegister"),
+        MdKind::Task => ("Задача", "Task"),
         MdKind::Document => ("Документ", "Document"),
         other => {
             return Err(unobserved(format!(
@@ -7204,6 +8182,14 @@ pub(crate) fn with_own_query(
     };
 
     match t.object.kind {
+        MdKind::Task => {
+            meta.key = Some(resolve_role(Some("Ref"), "Ссылка", true));
+            meta.marked = Some(resolve_role(Some("DeletionMark"), "ПометкаУдаления", true));
+            meta.period = Some(resolve_role(Some("Date"), "Дата", true));
+            if num_prop(t.object, "DescriptionLength") > 0 {
+                meta.main_field = Some(resolve_role(Some("Description"), "Наименование", true));
+            }
+        }
         MdKind::Document => {
             meta.key = Some(resolve_role(Some("Ref"), "Ссылка", true));
             meta.marked = Some(resolve_role(Some("DeletionMark"), "ПометкаУдаления", true));
@@ -7276,6 +8262,30 @@ pub(crate) fn with_own_query(
             let act = resolve_role(Some("Active"), "Активность", false);
             meta.active_col = Some(act.col);
             if matches!(t.object.prop("RegisterType"), Some(MdValue::Text(s)) if s == "Balance") {
+                let rt = resolve_role(Some("RecordType"), "ВидДвижения", false);
+                meta.record_type_col = Some(rt.col);
+            }
+        }
+        MdKind::AccountingRegister => {
+            if !t.records_with_ext_dims {
+                meta.period = Some(resolve_role(Some("Period"), "Период", true));
+                let rec = resolve_role(Some("Recorder"), "Регистратор", true);
+                meta.owner = Some(rec.clone());
+                meta.main_field = Some(rec.clone());
+                meta.registrator = Some(rec);
+            } else {
+                let _ = resolve_role(Some("Recorder"), "Регистратор", true);
+            }
+            let line = resolve_role(Some("LineNumber"), "НомерСтроки", true);
+            meta.line_number_col = Some(line.col);
+            let act = resolve_role(Some("Active"), "Активность", false);
+            meta.active_col = Some(act.col);
+            let corr = bool_prop(t.object, "Correspondence");
+            let has_coa = matches!(
+                t.object.prop("ChartOfAccounts"),
+                Some(MdValue::Ref(r)) if r.id.is_some() || !r.name.is_empty()
+            );
+            if !has_coa || !corr {
                 let rt = resolve_role(Some("RecordType"), "ВидДвижения", false);
                 meta.record_type_col = Some(rt.col);
             }
@@ -7643,6 +8653,7 @@ pub(crate) fn ref_xml_type(o: &MdObject) -> String {
             format!("cfg:ChartOfCharacteristicTypesRef.{}", o.name)
         }
         MdKind::ChartOfAccounts => format!("cfg:ChartOfAccountsRef.{}", o.name),
+        MdKind::Task => format!("cfg:TaskRef.{}", o.name),
         _ => format!("cfg:CatalogRef.{}", o.name),
     }
 }

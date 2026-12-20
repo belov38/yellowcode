@@ -7,7 +7,7 @@ struct Definition {
     id: u64,
     hash: i32,
     member: Cell<bool>,
-    columns: Vec<Rc<ColumnRecord>>,
+    columns: bsl_vm::WatchedCell<Vec<Rc<ColumnRecord>>>,
 }
 struct IndexState {
     columns: Rc<Columns>,
@@ -29,7 +29,7 @@ fn vector<T>(n: usize) -> u64 {
 }
 fn record_bytes(record: &Definition) -> u64 {
     (std::mem::size_of::<Definition>() + 2 * std::mem::size_of::<usize>()) as u64
-        + vector::<Rc<ColumnRecord>>(record.columns.capacity())
+        + vector::<Rc<ColumnRecord>>(record.columns.borrow().capacity())
 }
 fn payload(value: &Value) -> u64 {
     match value {
@@ -99,11 +99,12 @@ impl IndexState {
     fn live(&self, ex: &mut Execution, retained: Option<&Definition>) -> CallResult<u64> {
         let mut live = self.columns.owned_bytes(ex)?;
         if let Some(record) = retained {
-            ex.charge(record.columns.len() as u64 + 1)?;
+            let fields = record.columns.borrow();
+            ex.charge(fields.len() as u64 + 1)?;
             live = live.saturating_add(record_bytes(record)).saturating_add(
                 (std::mem::size_of::<CollectionIndex>() + 2 * std::mem::size_of::<usize>()) as u64,
             );
-            for column in &record.columns {
+            for column in fields.iter() {
                 live = live.saturating_add(column.owned_bytes());
             }
         }
@@ -221,7 +222,7 @@ impl IndexState {
             id,
             hash: creation_number(),
             member: Cell::new(true),
-            columns,
+            columns: bsl_vm::WatchedCell::new(columns),
         });
         let mut entries = vec_with_capacity(ex, (count + 1) as u64)?;
         entries.extend(self.entries.borrow().iter().cloned());
@@ -300,8 +301,7 @@ impl IndexState {
 struct PreparedIndexes {
     state: Rc<IndexState>,
     revision: u64,
-    entries: Vec<Rc<Definition>>,
-    removed: Vec<Rc<Definition>>,
+    stripped: Vec<(Rc<Definition>, Vec<Rc<ColumnRecord>>)>,
     bytes: u64,
 }
 impl PreparedSchemaChange for PreparedIndexes {
@@ -309,10 +309,9 @@ impl PreparedSchemaChange for PreparedIndexes {
         self.state.check(self.revision)
     }
     fn commit(self: Box<Self>) {
-        for record in &self.removed {
-            record.member.set(false)
+        for (record, kept) in self.stripped {
+            *record.columns.borrow_mut() = kept;
         }
-        *self.state.entries.borrow_mut() = self.entries;
         self.state.bytes.set(self.bytes);
         self.state.bump();
     }
@@ -336,36 +335,38 @@ impl SchemaIndexes for IndexState {
         let revision = self.revision.get();
         let n = self.len();
         ex.charge(n as u64 + 1)?;
-        {
-            let entries = self.entries.borrow();
-            for record in entries.iter() {
-                ex.charge((record.columns.len() as u64).saturating_mul(removed.len() as u64 + 1))?;
-            }
-        }
-        let live = live
+        let mut live = live
             .saturating_add(
                 (std::mem::size_of::<PreparedIndexes>() + 2 * std::mem::size_of::<usize>()) as u64,
             )
-            .saturating_add(vector::<Rc<Definition>>(n).saturating_mul(2));
+            .saturating_add(vector::<(Rc<Definition>, Vec<Rc<ColumnRecord>>)>(n));
         ex.reserve(live)?;
-        let mut entries = vec_with_capacity(ex, n as u64)?;
-        let mut invalid = vec_with_capacity(ex, n as u64)?;
+        let mut stripped = vec_with_capacity(ex, n as u64)?;
+        let mut bytes = Indexes::allocation_bytes()
+            .saturating_add(vector::<Rc<Definition>>(self.entries.borrow().capacity()));
         for record in self.entries.borrow().iter() {
-            if record.columns.iter().any(|c| removed.contains(&c.id)) {
-                invalid.push(record.clone())
-            } else {
-                entries.push(record.clone())
+            let fields = record.columns.borrow();
+            ex.charge((fields.len() as u64).saturating_mul(removed.len() as u64 + 1))?;
+            if !fields.iter().any(|c| removed.contains(&c.id)) {
+                bytes = bytes.saturating_add(record_bytes(record));
+                continue;
             }
+            let kept_len = fields.iter().filter(|c| !removed.contains(&c.id)).count();
+            live = live.saturating_add(vector::<Rc<ColumnRecord>>(kept_len));
+            ex.reserve(live)?;
+            let mut kept = vec_with_capacity(ex, kept_len as u64)?;
+            kept.extend(fields.iter().filter(|c| !removed.contains(&c.id)).cloned());
+            bytes = bytes.saturating_add(
+                (std::mem::size_of::<Definition>() + 2 * std::mem::size_of::<usize>()) as u64
+                    + vector::<Rc<ColumnRecord>>(kept.capacity()),
+            );
+            stripped.push((record.clone(), kept));
         }
-        let bytes = Indexes::allocation_bytes()
-            .saturating_add(vector::<Rc<Definition>>(entries.capacity()))
-            .saturating_add(entries.iter().map(|r| record_bytes(r)).sum::<u64>());
         Ok((
             Box::new(PreparedIndexes {
                 state: self,
                 revision,
-                entries,
-                removed: invalid,
+                stripped,
                 bytes,
             }),
             live,
@@ -450,9 +451,12 @@ impl CollectionIndex {
         let Value::Number(n) = key else {
             return Err(type_mismatch(1).into());
         };
-        let i = integral(n, self.record.columns.len())
-            .ok_or_else(|| HostError::key(msg::INDEX_OFFBOUND))?;
-        self.record.columns[i].current_name(ex, live)
+        let column = {
+            let fields = self.record.columns.borrow();
+            let i = integral(n, fields.len()).ok_or_else(|| HostError::key(msg::INDEX_OFFBOUND))?;
+            fields[i].clone()
+        };
+        column.current_name(ex, live)
     }
 }
 impl HostObject for CollectionIndex {
@@ -499,11 +503,18 @@ impl HostObject for CollectionIndex {
     fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         Err(not_implemented(idx("CollectionIndex"), m).into())
     }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, bsl_vm::Exception> {
+        Err(ex.error(HostError::key("bsl:IDS_RTE_NOTOBJECT").with_arg(name)))
+    }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
         self.at(ex, key)
     }
     fn iter_len(&self, _: &mut Execution) -> Option<usize> {
-        Some(self.record.columns.len())
+        Some(self.record.columns.borrow().len())
     }
     fn iter_get(&self, ex: &mut Execution, i: usize) -> CallResult<Value> {
         self.at(ex, &Value::from(i as i64))
@@ -511,7 +522,12 @@ impl HostObject for CollectionIndex {
     fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
         let live = self.state.live(ex, Some(&self.record))?;
         let mut out: Vec<u16> = Vec::new();
-        for (i, column) in self.record.columns.iter().enumerate() {
+        let fields: Vec<Rc<ColumnRecord>> = {
+            let held = self.record.columns.borrow();
+            ex.reserve(live.saturating_add(vector::<Rc<ColumnRecord>>(held.len())))?;
+            held.clone()
+        };
+        for (i, column) in fields.iter().enumerate() {
             if let Value::String(name) = column.current_name(ex, live)? {
                 if i > 0 {
                     out.extend_from_slice(&[44, 32]);
@@ -577,12 +593,68 @@ fn retained_definition(
     a: &mut impl crate::collections::accounting::Charge,
 ) -> crate::collections::accounting::Result<()> {
     if a.rc(value)? {
-        a.vector(&value.columns)?;
-        for column in &value.columns {
+        let fields = a.watched_borrow(&value.columns)?;
+        a.vector(&fields)?;
+        for column in fields.iter() {
             ColumnRecord::retained_rc(column, a)?;
         }
     }
     Ok(())
+}
+
+impl Indexes {
+    pub(super) fn copy_definitions(
+        &self,
+        ex: &mut Execution,
+        source: &Indexes,
+        source_ids: &[u32],
+        live: u64,
+    ) -> CallResult<()> {
+        let entries = source.state.entries.borrow();
+        let n = entries.len();
+        ex.charge(n as u64 + 1)?;
+        let mut live = live.saturating_add(vector::<Rc<Definition>>(n));
+        ex.reserve(live)?;
+        let mut copied = vec_with_capacity(ex, n as u64)?;
+        for entry in entries.iter() {
+            let fields = entry.columns.borrow();
+            ex.charge((fields.len() as u64).saturating_mul(source_ids.len() as u64 + 1))?;
+            live = live
+                .saturating_add(vector::<Rc<ColumnRecord>>(fields.len()))
+                .saturating_add(
+                    (std::mem::size_of::<Definition>() + 2 * std::mem::size_of::<usize>()) as u64,
+                );
+            ex.reserve(live)?;
+            let mut columns = vec_with_capacity(ex, fields.len() as u64)?;
+            for field in fields.iter() {
+                let column = source_ids
+                    .iter()
+                    .position(|id| *id == field.id)
+                    .and_then(|i| u32::try_from(i).ok())
+                    .and_then(|i| self.state.columns.record(i))
+                    .ok_or_else(changed)?;
+                columns.push(column);
+            }
+            let id = self.state.next_id.get();
+            self.state
+                .next_id
+                .set(id.checked_add(1).ok_or_else(|| ex.out_of_memory())?);
+            copied.push(Rc::new(Definition {
+                id,
+                hash: creation_number(),
+                member: Cell::new(true),
+                columns: bsl_vm::WatchedCell::new(columns),
+            }));
+        }
+        drop(entries);
+        let bytes = Self::allocation_bytes()
+            .saturating_add(vector::<Rc<Definition>>(copied.capacity()))
+            .saturating_add(copied.iter().map(|r| record_bytes(r)).sum::<u64>());
+        *self.state.entries.borrow_mut() = copied;
+        self.state.bytes.set(bytes);
+        self.state.bump();
+        Ok(())
+    }
 }
 
 impl Indexes {
@@ -591,8 +663,9 @@ impl Indexes {
         ex.charge(entries.len() as u64 + 1)?;
         let mut bytes = vector::<Vec<u32>>(entries.len());
         for entry in entries.iter() {
-            ex.charge(entry.columns.len() as u64)?;
-            bytes = bytes.saturating_add(vector::<u32>(entry.columns.len()));
+            let fields = entry.columns.borrow().len();
+            ex.charge(fields as u64)?;
+            bytes = bytes.saturating_add(vector::<u32>(fields));
         }
         Ok(bytes)
     }
@@ -607,11 +680,12 @@ impl Indexes {
             .try_reserve_exact(entries.len())
             .map_err(|_| ex.out_of_memory())?;
         for entry in entries.iter() {
-            ex.charge(entry.columns.len() as u64)?;
+            let fields = entry.columns.borrow();
+            ex.charge(fields.len() as u64)?;
             let mut ids = Vec::new();
-            ids.try_reserve_exact(entry.columns.len())
+            ids.try_reserve_exact(fields.len())
                 .map_err(|_| ex.out_of_memory())?;
-            ids.extend(entry.columns.iter().map(|column| column.id));
+            ids.extend(fields.iter().map(|column| column.id));
             definitions.push(ids);
         }
         Ok(definitions)
@@ -654,7 +728,7 @@ impl Indexes {
             id,
             hash: creation_number(),
             member: Cell::new(true),
-            columns,
+            columns: bsl_vm::WatchedCell::new(columns),
         });
         let mut entries = self.state.entries.borrow_mut();
         ex.charge(entries.len() as u64 + 1)?;

@@ -1,12 +1,14 @@
+use crate::data::{FormColl, FormRow, FormStruct, is_form_data};
 use crate::form::ServerFormObject;
 use bsl_stdlib::collections::{map_pairs, map_put, new_map};
 use bsl_vm::{Arg, Exception, Execution, HostError, Value};
 
 const STORAGE: &str = "ХранилищеСистемныхНастроек";
+const FORM_DATA_STORAGE: &str = "ХранилищеНастроекДанныхФорм";
 const CURRENT_DATA: &str = "/ТекущиеДанные";
 const CURRENT_KEY: &str = "/КлючТекущихНастроекДанных";
 
-pub(crate) fn fields_of(text: &str) -> Option<Vec<String>> {
+pub(crate) fn fields_of(text: &str, cfg: &md_model::Configuration) -> Option<Vec<String>> {
     let doc = roxmltree::Document::parse(text).ok()?;
     let root = doc.root_element();
     let auto = root
@@ -17,15 +19,71 @@ pub(crate) fn fields_of(text: &str) -> Option<Vec<String>> {
     if !auto {
         return None;
     }
-    let fields = root
+    let mut out = Vec::new();
+    for a in root
         .children()
         .filter(|n| n.tag_name().name() == "Attributes")
         .flat_map(|a| a.children().filter(|n| n.tag_name().name() == "Attribute"))
-        .flat_map(|a| a.children().filter(|n| n.tag_name().name() == "Save"))
-        .flat_map(|s| s.children().filter(|n| n.tag_name().name() == "Field"))
-        .filter_map(|f| f.text().map(|t| t.trim().to_string()))
-        .collect();
-    Some(fields)
+    {
+        let mut fields: Vec<String> = a
+            .children()
+            .filter(|n| n.tag_name().name() == "Save")
+            .flat_map(|s| s.children().filter(|n| n.tag_name().name() == "Field"))
+            .filter_map(|f| f.text().map(|t| t.trim().to_string()))
+            .collect();
+        let types: Vec<&str> = a
+            .children()
+            .filter(|n| n.tag_name().name() == "Type")
+            .flat_map(|t| t.children().filter(|n| n.tag_name().name() == "Type"))
+            .filter_map(|t| t.text().map(str::trim))
+            .collect();
+        let keys: Option<Vec<String>> = fields.iter().map(|f| step_id(cfg, &types, f)).collect();
+        if let Some(keys) = keys {
+            let mut pairs: Vec<(String, String)> = keys.into_iter().zip(fields).collect();
+            pairs.sort_by(|x, y| x.0.cmp(&y.0));
+            fields = pairs.into_iter().map(|(_, f)| f).collect();
+        }
+        out.extend(fields);
+    }
+    Some(out)
+}
+
+fn step_id(cfg: &md_model::Configuration, types: &[&str], field: &str) -> Option<String> {
+    let Some((_, rest)) = field.split_once('.') else {
+        return Some(String::new());
+    };
+    if rest.contains('.') {
+        return None;
+    }
+    let [t] = types else {
+        return None;
+    };
+    if *t == "v8:StandardPeriod" {
+        let n = match rest {
+            "Variant" | "Вариант" => "0",
+            "StartDate" | "ДатаНачала" => "1",
+            "EndDate" | "ДатаОкончания" => "2",
+            _ => return None,
+        };
+        return Some(n.to_string());
+    }
+    let (head, name) = t.strip_prefix("cfg:")?.split_once('.')?;
+    let kind = match head {
+        "CatalogObject" => md_model::MdKind::Catalog,
+        "ChartOfCharacteristicTypesObject" => md_model::MdKind::ChartOfCharacteristicTypes,
+        "DocumentObject" => md_model::MdKind::Document,
+        "DataProcessorObject" => md_model::MdKind::DataProcessor,
+        "ReportObject" => md_model::MdKind::Report,
+        _ => return None,
+    };
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == name)?;
+    o.children
+        .iter()
+        .find(|c| c.tag == md_model::ChildTag::Attribute && crate::names::same(&c.name, rest))
+        .map(|c| format!("0:{}", c.id))
 }
 
 fn unobserved(ex: &mut Execution, what: &str) -> Exception {
@@ -35,40 +93,203 @@ fn unobserved(ex: &mut Execution, what: &str) -> Exception {
     ))
 }
 
-fn plain<'a>(ex: &mut Execution, fields: &'a [String]) -> Result<Vec<&'a str>, Exception> {
-    let mut out = Vec::with_capacity(fields.len());
-    for f in fields {
-        if f.contains('.') {
+enum Allowed {
+    Any,
+    Types(Value),
+    Same(bsl_vm::TypeId),
+}
+
+struct Field {
+    key: String,
+    parent: Option<Value>,
+    member: String,
+    value: Value,
+    allowed: Allowed,
+}
+
+fn metadata_of(ex: &mut Execution, types: &[String]) -> Result<Option<Value>, Exception> {
+    const KINDS: [(&str, &str); 10] = [
+        ("DataProcessorObject.", "Обработка"),
+        ("ReportObject.", "Отчет"),
+        ("CatalogObject.", "Справочник"),
+        ("DocumentObject.", "Документ"),
+        (
+            "ChartOfCharacteristicTypesObject.",
+            "ПланВидовХарактеристик",
+        ),
+        ("ChartOfAccountsObject.", "ПланСчетов"),
+        ("ChartOfCalculationTypesObject.", "ПланВидовРасчета"),
+        ("ExchangePlanObject.", "ПланОбмена"),
+        ("BusinessProcessObject.", "БизнесПроцесс"),
+        ("TaskObject.", "Задача"),
+    ];
+    let [t] = types else {
+        return Ok(None);
+    };
+    let Some(local) = t.strip_prefix("cfg:") else {
+        return Ok(None);
+    };
+    let Some(full) = KINDS
+        .iter()
+        .find_map(|(p, kind)| local.strip_prefix(p).map(|n| format!("{kind}.{n}")))
+    else {
+        return Ok(None);
+    };
+    let md = ex.global_property("Метаданные")?;
+    let found = ex.call_method(
+        &md,
+        "НайтиПоПолномуИмени",
+        &mut [Arg::Val(Value::from(full.as_str()))],
+        true,
+    )?;
+    Ok((!matches!(found, Value::Undefined)).then_some(found))
+}
+
+fn resolve(
+    ex: &mut Execution,
+    form: &ServerFormObject,
+    types: &dyn Fn(&str) -> Vec<String>,
+    path: &str,
+) -> Result<Option<Field>, Exception> {
+    let mut segs = path.split('.');
+    let first = segs.next().unwrap_or("");
+    let Some(root) = form.attribute(first) else {
+        return Ok(None);
+    };
+    let rest: Vec<&str> = segs.collect();
+    if rest.is_empty() {
+        return Ok(Some(Field {
+            key: first.to_string(),
+            parent: None,
+            member: first.to_string(),
+            value: root,
+            allowed: Allowed::Any,
+        }));
+    }
+    let mut key = first.to_string();
+    let mut cur = root;
+    let mut owner_types = types(first);
+    let mut found = None;
+    for (i, seg) in rest.iter().enumerate() {
+        let Value::Object(o) = &cur else {
+            return Ok(None);
+        };
+        let any = o.as_any();
+        if any.is::<FormColl>() || any.is::<FormRow>() {
             return Err(unobserved(
                 ex,
-                "сохраняемое поле реквизита реквизита формы (Объект.Реквизит)",
+                "сохраняемое поле коллекции данных формы (колонка таблицы)",
             ));
         }
-        out.push(f.as_str());
+        let (name, value, allowed) = if let Some(s) = any.downcast_ref::<FormStruct>() {
+            let Some((name, value)) = s
+                .fields
+                .snapshot()
+                .into_iter()
+                .find(|(n, _)| crate::names::same(n, seg))
+            else {
+                return Ok(None);
+            };
+            let Some(md) = metadata_of(ex, &owner_types)? else {
+                return Err(unobserved(
+                    ex,
+                    "сохраняемое поле данных формы не объекта метаданных",
+                ));
+            };
+            let attrs = ex.get_member(&md, "Реквизиты")?;
+            let attr = ex.call_method(
+                &attrs,
+                "Найти",
+                &mut [Arg::Val(Value::from(name.as_str()))],
+                true,
+            )?;
+            if matches!(attr, Value::Undefined) {
+                return Err(unobserved(
+                    ex,
+                    "сохраняемое поле объекта не из его реквизитов (стандартный реквизит, табличная часть)",
+                ));
+            }
+            let t = ex.get_member(&attr, "Тип")?;
+            (name, value, Allowed::Types(t))
+        } else {
+            let Ok(value) = ex.get_member(&cur, seg) else {
+                return Ok(None);
+            };
+            let lang = ex.script_variant();
+            let name = ex
+                .runtime()
+                .types()
+                .member_name(cur.type_id(), seg, false, lang)
+                .unwrap_or(seg)
+                .to_string();
+            let t = value.type_id();
+            (name, value, Allowed::Same(t))
+        };
+        key.push('.');
+        key.push_str(&name);
+        if i + 1 == rest.len() {
+            found = Some((name, value, allowed));
+        } else {
+            owner_types = Vec::new();
+            cur = value;
+        }
     }
-    Ok(out)
+    let Some((member, value, allowed)) = found else {
+        return Ok(None);
+    };
+    if is_form_data(&value) {
+        return Err(unobserved(
+            ex,
+            "сохраняемое поле реквизита реквизита со значением данных формы",
+        ));
+    }
+    Ok(Some(Field {
+        key,
+        parent: Some(cur),
+        member,
+        value,
+        allowed,
+    }))
 }
 
 pub(crate) fn collect(
     ex: &mut Execution,
     form: &ServerFormObject,
+    types: &dyn Fn(&str) -> Vec<String>,
     fields: &[String],
 ) -> Result<Value, Exception> {
     let map = new_map();
-    for name in plain(ex, fields)? {
-        let Some(v) = form.attribute(name) else {
-            return Err(unobserved(ex, "сохраняемое поле без реквизита формы"));
+    for path in fields {
+        let (key, value) = match resolve(ex, form, types, path)? {
+            Some(f) => (f.key, f.value),
+            None if !path.contains('.') => {
+                return Err(unobserved(ex, "сохраняемое поле без реквизита формы"));
+            }
+            None => (String::new(), Value::Undefined),
         };
-        map_put(ex, &map, Value::from(name), v).map_err(|e| ex.call_error(e))?;
+        map_put(ex, &map, Value::from(key.as_str()), value).map_err(|e| ex.call_error(e))?;
     }
     Ok(map)
 }
 
-pub(crate) fn store(ex: &mut Execution, name: &str, settings: Value) -> Result<(), Exception> {
+fn object_key(name: &str, purpose: &str, suffix: &str) -> String {
+    if purpose.is_empty() {
+        format!("{name}{suffix}")
+    } else {
+        format!("{name}/{purpose}{suffix}")
+    }
+}
+
+pub(crate) fn store(
+    ex: &mut Execution,
+    name: &str,
+    purpose: &str,
+    settings: Value,
+) -> Result<(), Exception> {
     let storage = ex.global_property(STORAGE)?;
     for (suffix, value) in [(CURRENT_KEY, Value::Undefined), (CURRENT_DATA, settings)] {
         let mut args = [
-            Arg::Val(Value::from(format!("{name}{suffix}").as_str())),
+            Arg::Val(Value::from(object_key(name, purpose, suffix).as_str())),
             Arg::Val(Value::from("")),
             Arg::Val(value),
         ];
@@ -77,36 +298,75 @@ pub(crate) fn store(ex: &mut Execution, name: &str, settings: Value) -> Result<(
     Ok(())
 }
 
-pub(crate) fn stored(ex: &mut Execution, name: &str) -> Result<Option<Value>, Exception> {
+pub(crate) fn stored(
+    ex: &mut Execution,
+    name: &str,
+    purpose: &str,
+) -> Result<Option<Value>, Exception> {
     let storage = ex.global_property(STORAGE)?;
+    let mut args = [Arg::Val(Value::from(
+        object_key(name, purpose, CURRENT_KEY).as_str(),
+    ))];
+    let key = ex.call_method(&storage, "Загрузить", &mut args, true)?;
     let mut args = [
-        Arg::Val(Value::from(format!("{name}{CURRENT_DATA}").as_str())),
+        Arg::Val(Value::from(
+            object_key(name, purpose, CURRENT_DATA).as_str(),
+        )),
         Arg::Val(Value::from("")),
     ];
     let v = ex.call_method(&storage, "Загрузить", &mut args, true)?;
-    if matches!(v, Value::Undefined) {
-        return Ok(None);
+    if map_pairs(&v).is_some() {
+        return Ok(Some(v));
     }
-    if map_pairs(&v).is_none() {
-        return Err(unobserved(ex, "сохранённые данные формы не соответствие"));
+    let forms = ex.global_property(FORM_DATA_STORAGE)?;
+    let mut args = [Arg::Val(Value::from(name)), Arg::Val(key)];
+    let v = ex.call_method(&forms, "Загрузить", &mut args, true)?;
+    Ok(map_pairs(&v).is_some().then_some(v))
+}
+
+fn takes(ex: &mut Execution, allowed: &Allowed, v: &Value) -> Result<bool, Exception> {
+    match allowed {
+        Allowed::Any => Ok(true),
+        Allowed::Same(t) => Ok(v.type_id() == *t),
+        Allowed::Types(td) => {
+            let list = ex.call_method(td, "Типы", &mut [], true)?;
+            let n = ex.call_method(&list, "Количество", &mut [], true)?;
+            if matches!(n, Value::Number(ref k) if k.is_zero()) {
+                return Ok(true);
+            }
+            let t = ex.call_global("ТипЗнч", &mut [Arg::Val(v.clone())])?;
+            let r = ex.call_method(td, "СодержитТип", &mut [Arg::Val(t)], true)?;
+            Ok(matches!(r, Value::Bool(true)))
+        }
     }
-    Ok(Some(v))
 }
 
 pub(crate) fn restore(
     ex: &mut Execution,
     form: &ServerFormObject,
+    types: &dyn Fn(&str) -> Vec<String>,
     fields: &[String],
     settings: &Value,
 ) -> Result<(), Exception> {
-    let names = plain(ex, fields)?;
     let pairs = map_pairs(settings).unwrap_or_default();
-    for name in names {
+    for path in fields {
+        let Some(f) = resolve(ex, form, types, path)? else {
+            continue;
+        };
         let found = pairs
             .iter()
-            .find(|(k, _)| matches!(k, Value::String(s) if s.to_string_lossy() == name));
-        if let Some((_, v)) = found {
-            form.set_attribute(name, v.clone());
+            .find(|(k, _)| matches!(k, Value::String(s) if s.to_string_lossy() == f.key));
+        let Some((_, v)) = found else {
+            continue;
+        };
+        if !takes(ex, &f.allowed, v)? {
+            continue;
+        }
+        match &f.parent {
+            None => {
+                form.set_attribute(&f.member, v.clone());
+            }
+            Some(p) => ex.set_member(p, &f.member, v.clone())?,
         }
     }
     Ok(())

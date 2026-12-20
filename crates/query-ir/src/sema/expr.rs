@@ -3,7 +3,7 @@ use super::{Analyzer, R, boolean_of};
 use crate::fold::{self, FoldError, Folded};
 use crate::managed as mem;
 use crate::params::{ParamConst, ParamShape};
-use crate::schema::ValuePath;
+use crate::schema::{TableKind, ValuePath};
 use crate::tir::{TExpr, TKind};
 use crate::types::rules::{self, Arg, ArgError, ArithError};
 use crate::types::{DateQ, NumQ, Other, QType, StrQ};
@@ -159,6 +159,19 @@ fn as_param(e: &ast::Expr) -> Option<&ast::Param> {
         match &e.kind {
             ExprKind::Paren(inner) => e = inner,
             ExprKind::Param(p) => return Some(p),
+            _ => return None,
+        }
+    }
+}
+
+fn leftmost_add_param(mut e: &ast::Expr) -> Option<&ast::Param> {
+    loop {
+        match &e.kind {
+            ExprKind::Paren(inner) => e = inner,
+            ExprKind::Param(p) => return Some(p),
+            ExprKind::Chain { first, rest } if rest.iter().all(|o| o.op == BinOp::Add) => {
+                e = first;
+            }
             _ => return None,
         }
     }
@@ -756,13 +769,45 @@ impl<'scope> Analyzer<'scope> {
         rest: &[ast::ChainOp],
         ctx: ExprCtx,
     ) -> R<mem::ExprValue<'scope>> {
-        let mut acc = self.operand_value(first, ctx, Hint::Arith)?;
+        let static_mode = self.opts.mode == AnalyzeMode::Static;
+        let starts_add = rest.first().is_some_and(|o| o.op == BinOp::Add);
+        let mut acc = self.operand_value(
+            first,
+            ctx,
+            if static_mode && starts_add {
+                Hint::Plain
+            } else {
+                Hint::Arith
+            },
+        )?;
         let mut cur = mem::type_copy(self.memory, &acc.ty)?;
+        let mut plus_first_param = if static_mode && starts_add {
+            leftmost_add_param(first)
+        } else {
+            None
+        };
+        let mut plus_first_ty = if static_mode && starts_add {
+            Some(if plus_first_param.is_some() {
+                self.scalar_type(QType::undefined())
+            } else {
+                mem::type_copy(self.memory, &acc.ty)?
+            })
+        } else {
+            None
+        };
         let mut acc_const = is_const(&acc);
         let mut steps = mem::OwnedSteps::new(self.memory, 0)?;
         let mut sbuf: Option<mem::Utf16Buffer<'scope>> = None;
         for o in rest {
-            let mut rhs = self.operand_value(&o.expr, ctx, Hint::Arith)?;
+            let mut rhs = self.operand_value(
+                &o.expr,
+                ctx,
+                if static_mode && o.op == BinOp::Add {
+                    Hint::Plain
+                } else {
+                    Hint::Arith
+                },
+            )?;
             let rhs_const = is_const(&rhs);
             if self.is_runtime_undefined(&cur) {
                 return Err(self.wrong_param(mem::Argument::Text(op_text(o.op)), e.span.start));
@@ -804,6 +849,28 @@ impl<'scope> Analyzer<'scope> {
                     ));
                 }
             };
+            if static_mode {
+                if o.op == BinOp::Add {
+                    if plus_first_ty.is_none() {
+                        plus_first_param = None;
+                        plus_first_ty = Some(mem::type_copy(self.memory, &cur)?);
+                    }
+                    if let Some(p0) = plus_first_param {
+                        let peer = self.scalar_type(unqualified(mem::copy(self.memory, &rhs.ty)?));
+                        self.record_param_use(&p0.name.text, peer)?;
+                    }
+                    if let Some(pi) = as_param(&o.expr)
+                        && let Some(first_ty) = plus_first_ty.as_ref()
+                    {
+                        let peer =
+                            self.scalar_type(unqualified(mem::copy(self.memory, &**first_ty)?));
+                        self.record_param_use(&pi.name.text, peer)?;
+                    }
+                } else {
+                    plus_first_param = None;
+                    plus_first_ty = None;
+                }
+            }
             let ty = self.scalar_type(if cur.null || rhs.ty.null {
                 res.with_null()
             } else {
@@ -1128,21 +1195,8 @@ impl<'scope> Analyzer<'scope> {
         ctx: ExprCtx,
         span: Span,
     ) -> R<mem::ExprValue<'scope>> {
-        let string_hint = match to {
-            CastType::String { len: Some(l) } if matches!(x.kind, ExprKind::Param(_)) => {
-                Some(QType::str_(StrQ {
-                    len: l.digits.parse::<u32>().unwrap_or(u32::MAX),
-                    fixed: false,
-                }))
-            }
-            _ => None,
-        };
-        let x = self.operand_value(
-            x,
-            ctx,
-            string_hint.as_ref().map_or(Hint::Plain, Hint::Required),
-        )?;
         let mut num = None;
+        let mut primitive_target = true;
         let target = match to {
             CastType::Boolean => QType::boolean(),
             CastType::Date => QType::date(DateQ::DateTime),
@@ -1171,21 +1225,54 @@ impl<'scope> Analyzer<'scope> {
                 })
             }
             CastType::Table(path) => {
+                primitive_target = false;
                 let parts = &path.parts;
                 match self.schema.type_by_name_managed(self.memory, parts)? {
                     Some(t) => t,
                     None => {
-                        return Err(self.quoted_path_error(
-                            MsgId::SELECT_ERROR_TABLENOTFOUND,
-                            path,
-                            kw,
-                        ));
+                        if let Some(id) = self.schema.find_table_managed(self.memory, parts)? {
+                            match self.schema.table(id).kind {
+                                TableKind::Tabular => {
+                                    return Err(self.quoted_path_error(
+                                        MsgId::SELECT_ERROR_LINKTONESTEDTABLE,
+                                        path,
+                                        kw,
+                                    ));
+                                }
+                                TableKind::Object(_) => QType::undefined(),
+                                _ => {
+                                    return Err(self.quoted_path_error(
+                                        MsgId::SELECT_ERROR_TABLENOTFOUND,
+                                        path,
+                                        kw,
+                                    ));
+                                }
+                            }
+                        } else {
+                            return Err(self.quoted_path_error(
+                                MsgId::SELECT_ERROR_TABLENOTFOUND,
+                                path,
+                                kw,
+                            ));
+                        }
                     }
                 }
             }
         };
         let target = self.scalar_type(target);
-        if !rules::cast(&x.ty, &target) || self.is_untyped_column(&x) {
+        let x = self.operand_value(
+            x,
+            ctx,
+            if primitive_target {
+                Hint::Required(&target)
+            } else {
+                Hint::Plain
+            },
+        )?;
+        let empty_nonref_target = !primitive_target && target.atom_count() == 0;
+        if (!empty_nonref_target || x.ty.atom_count() > 0)
+            && (!rules::cast(&x.ty, &target) || self.is_untyped_column(&x))
+        {
             return Err(self.quoted_argument_error(
                 MsgId::SELECT_ERROR_INCOMPATIBLETYPES,
                 mem::Argument::Kw(Kw::Cast),
@@ -1349,6 +1436,20 @@ impl<'scope> Analyzer<'scope> {
             }
         };
         let res = self.scalar_type(mem::type_result(self.memory, recipe)?);
+        if f == Func::IsNull
+            && self.opts.mode == AnalyzeMode::Static
+            && let (Some(a0), Some(a1), Some(x0), Some(x1)) =
+                (list.first(), list.get(1), xs.first(), xs.get(1))
+        {
+            if let Some(p1) = as_param(a1) {
+                let ty = mem::type_copy(self.memory, &x0.ty)?.without_null();
+                self.record_param_use(&p1.name.text, ty)?;
+            }
+            if let Some(p0) = as_param(a0) {
+                let ty = mem::type_copy(self.memory, &x1.ty)?.without_null();
+                self.record_param_use(&p0.name.text, ty)?;
+            }
+        }
         let null = match f {
             Func::GroupedBy | Func::RecordAutoNumber => false,
             Func::IsNull => xs.get(1).is_some_and(|b| b.ty.null),

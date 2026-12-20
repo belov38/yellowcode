@@ -2,6 +2,7 @@ mod content;
 mod dataid;
 mod decode;
 mod manager;
+mod sep;
 mod versions;
 
 pub(crate) use manager::register;
@@ -185,11 +186,15 @@ struct Tables<'a> {
     q_data: usize,
     q_pos: usize,
     q_content: usize,
+    q_seps: Vec<usize>,
     meta: TableId,
+    m: &'a TableInfo,
     m_md: usize,
     m_actual: usize,
     m_content: usize,
+    m_settings: Option<usize>,
     m_ext: Option<usize>,
+    m_seps: Vec<usize>,
 }
 
 fn column(ti: &TableInfo, name: &str) -> Result<usize, String> {
@@ -208,9 +213,6 @@ impl<'a> Tables<'a> {
         };
         let (queue, q) = table(purpose::DATA_HISTORY_QUEUE0)?;
         let (meta, m) = table(purpose::DATA_HISTORY_METADATA)?;
-        if !q.separators.is_empty() || !m.separators.is_empty() {
-            return Err("разделённые таблицы истории".into());
-        }
         let q_md = column(q, "MetadataId")?;
         let m_md = column(m, "MetadataId")?;
         Ok(Tables {
@@ -222,11 +224,15 @@ impl<'a> Tables<'a> {
             q_data: column(q, "DataId")?,
             q_pos: column(q, "Position")?,
             q_content: column(q, "Content")?,
+            q_seps: sep::sep_fields(q),
             meta,
+            m,
             m_md,
             m_actual: column(m, "IsActual")?,
             m_content: column(m, "Content")?,
+            m_settings: m.field_by_name("IsSettings").map(|f| usize::from(f.0)),
             m_ext: m.field_by_name("IsExtensions").map(|f| usize::from(f.0)),
+            m_seps: sep::sep_fields(m),
         })
     }
 }
@@ -246,6 +252,39 @@ fn index_from(ti: &TableInfo, first: usize) -> Result<IndexId, String> {
     Err(format!("нет индекса таблицы {}", ti.logical))
 }
 
+fn index_after_seps(ti: &TableInfo, target: usize) -> Result<(IndexId, Vec<usize>), String> {
+    let match_ix = |ix: &ibschema::storage::IndexInfo| -> Option<Vec<usize>> {
+        if ix.absent {
+            return None;
+        }
+        let mut prefix = Vec::new();
+        for &fid in &ix.fields {
+            let at = usize::from(fid.0);
+            if at == target {
+                return Some(prefix);
+            }
+            if ti.fields.get(at).is_some_and(sep::is_sep_field) {
+                prefix.push(at);
+            } else {
+                return None;
+            }
+        }
+        None
+    };
+    for (at, ix) in ti.indexes.iter().enumerate() {
+        if let Some(prefix) = match_ix(ix) {
+            let id = u16::try_from(at)
+                .map(IndexId::Named)
+                .map_err(|_| "номер индекса".to_string())?;
+            return Ok((id, prefix));
+        }
+    }
+    if let Some(prefix) = ti.key_index.as_ref().and_then(match_ix) {
+        return Ok((IndexId::Id, prefix));
+    }
+    Err(format!("нет индекса таблицы {}", ti.logical))
+}
+
 fn cell_bytes(v: Option<&FieldValue>) -> Option<&[u8]> {
     match v {
         Some(FieldValue::Binary(b) | FieldValue::Storage(b)) => Some(b.as_slice()),
@@ -260,25 +299,12 @@ struct Described {
     changed_by_extension: bool,
 }
 
-fn pick_description<'a>(
-    actual: &[(bool, Option<&'a [u8]>)],
-) -> Result<(bool, Option<&'a [u8]>), String> {
-    let of = |ext: bool| actual.iter().filter(move |(e, _)| *e == ext);
-    if of(true).count() > 1 || of(false).count() > 1 {
-        return Err("два актуальных описания метаданных истории".into());
-    }
-    match (of(true).next(), of(false).next()) {
-        (None, None) => Err("нет актуального описания метаданных истории".into()),
-        (Some(e), _) => Ok(*e),
-        (None, Some(p)) => Ok(*p),
-    }
-}
-
 pub(crate) struct Queue<'a> {
     app: &'a Application,
     def: &'a ObjDef,
     main: &'a TableInfo,
     tables: Tables<'a>,
+    sep: sep::SepCtx,
     md: [u8; 16],
     md_cell: FieldValue,
     stamp: Stamp,
@@ -302,6 +328,7 @@ impl<'a> Queue<'a> {
         txn: &CallTxn,
         obj: ObjId,
         stamp: Stamp,
+        sep: sep::SepCtx,
     ) -> Option<Queue<'a>> {
         if !kept(app, obj) {
             return None;
@@ -342,6 +369,7 @@ impl<'a> Queue<'a> {
                 def,
                 main,
                 tables: Tables::of(app)?,
+                sep,
                 md: RefId::from_uuid(def.md).0,
                 md_cell: FieldValue::Uuid(def.md),
                 stamp,
@@ -369,8 +397,9 @@ impl<'a> Queue<'a> {
             return Ok(None);
         }
         let mut stamp = Stamp::now(ex)?;
+        let sep = sep::SepCtx::capture(app, ex)?;
         let refused = transaction_stamp(app, txn, &mut stamp.txn);
-        let queue = Queue::of(app, txn, obj, stamp);
+        let queue = Queue::of(app, txn, obj, stamp, sep);
         if let (Some(what), Some(q)) = (refused, &queue) {
             q.refuse(what);
         }
@@ -410,19 +439,25 @@ impl<'a> Queue<'a> {
             {
                 continue;
             }
-            let ext = t
-                .m_ext
-                .is_some_and(|at| row.get(at) == Some(&FieldValue::Bool(true)));
-            rows.push((ext, row));
+            rows.push(row);
         }
-        let actual: Vec<(bool, Option<&[u8]>)> = rows
-            .iter()
-            .map(|(ext, row)| (*ext, cell_bytes(row.get(t.m_content))))
-            .collect();
-        let (with_extensions, content) = match pick_description(&actual) {
+        let (with_extensions, picked_idx) = match sep::pick_actual_metadata(
+            self.app,
+            self.def.id,
+            &self.sep,
+            t.m,
+            &t.m_seps,
+            t.m_settings,
+            t.m_ext,
+            &rows,
+            "два актуальных описания метаданных истории",
+        ) {
             Ok(d) => d,
             Err(what) => return Ok(Err(what)),
         };
+        let content = rows
+            .get(picked_idx)
+            .and_then(|row| cell_bytes(row.get(t.m_content)));
         let changed_by_extension = match self.changed_by_extension(with_extensions) {
             Ok(c) => c,
             Err(what) => return Ok(Err(what)),
@@ -538,6 +573,22 @@ impl<'a> Queue<'a> {
         ] {
             if let Some(slot) = row.get_mut(at) {
                 *slot = v;
+            }
+        }
+        for &col in &t.q_seps {
+            let Some(fi) = t.q.fields.get(col) else {
+                self.refuse("поле разделителя очереди истории");
+                return Ok(());
+            };
+            let val = match self.sep.queue_value(self.app, fi) {
+                Ok(v) => v,
+                Err(what) => {
+                    self.refuse(&what);
+                    return Ok(());
+                }
+            };
+            if let Some(slot) = row.get_mut(col) {
+                *slot = val;
             }
         }
         w.insert(t.queue, &row).map(drop)

@@ -765,6 +765,10 @@ impl Pager {
         if !grew && let super::storage::StorageOwner::File(file) = &self.storage {
             return file.as_file()?.sync_data();
         }
+        #[cfg(target_os = "macos")]
+        if let super::storage::StorageOwner::File(file) = &self.storage {
+            return sync_macos_barrier(file.as_file()?);
+        }
         let _ = grew;
         self.storage.sync()
     }
@@ -977,4 +981,64 @@ impl PageRead for Snapshot {
             None => self.pager.read_at(self.epoch, no),
         }
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_barrier_unsupported(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(errno) = rustix::io::Errno::from_io_error(err) {
+            return errno == rustix::io::Errno::NOTSUP
+                || errno == rustix::io::Errno::OPNOTSUPP
+                || errno == rustix::io::Errno::INVAL;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn barrier_fsync_with<F, G>(mut barrier: F, fallback: G) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+    G: FnOnce() -> io::Result<()>,
+{
+    loop {
+        match barrier() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if is_barrier_unsupported(&err) => return fallback(),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sync_macos_barrier(file: &std::fs::File) -> io::Result<()> {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+
+    const F_BARRIERFSYNC: c_int = 85;
+
+    unsafe extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+
+    let fd = file.as_raw_fd();
+    barrier_fsync_with(
+        || {
+            let rc = unsafe { fcntl(fd, F_BARRIERFSYNC) };
+            if rc == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        },
+        || file.sync_all(),
+    )
 }

@@ -8,8 +8,10 @@ use ibschema::store::{Direction, ReadTxn, RowHandle, StoreResult, WriteTxn};
 use ibschema::values::{RefId, Uuid16};
 use std::ops::Bound;
 
-use super::{column, index_from};
+use super::sep::{self, SepCtx};
+use super::{column, index_after_seps, index_from};
 use crate::Application;
+use crate::model::ObjId;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Version {
@@ -29,13 +31,23 @@ type Ids = Vec<([u8; 20], FieldValue)>;
 
 type WithContent = Vec<(Version, Vec<u8>)>;
 
+struct LatestTable<'a> {
+    id: TableId,
+    ti: &'a TableInfo,
+    index: IndexId,
+    prefix: Vec<usize>,
+    md: usize,
+    data: usize,
+    hid: usize,
+    number: usize,
+    content: usize,
+}
+
 pub(crate) struct HistTables<'a> {
     settings: TableId,
+    s: &'a TableInfo,
     s_index: IndexId,
-    latest: TableId,
-    l_index: IndexId,
-    l_data: usize,
-    l_hid: usize,
+    s_prefix: Vec<usize>,
     versions: TableId,
     v_index: IndexId,
     v: &'a TableInfo,
@@ -49,7 +61,9 @@ pub(crate) struct HistTables<'a> {
     v_txn: usize,
     v_content: usize,
     queue: TableId,
-    after: TableId,
+    q: &'a TableInfo,
+    q_seps: Vec<usize>,
+    after: Option<(TableId, &'a TableInfo, Vec<usize>)>,
     w: Transfer<'a>,
 }
 
@@ -59,18 +73,18 @@ struct Transfer<'a> {
     q_data: usize,
     q_pos: usize,
     q_content: usize,
-    l: &'a TableInfo,
-    l_md: usize,
-    l_number: usize,
-    l_content: usize,
     v_hid: usize,
     v_md_number: usize,
     v_node: usize,
     meta: TableId,
+    m: &'a TableInfo,
     m_index: IndexId,
     m_md: usize,
     m_actual: usize,
     m_number: usize,
+    m_settings: Option<usize>,
+    m_ext: Option<usize>,
+    m_seps: Vec<usize>,
 }
 
 pub(crate) type Moved = Vec<(FieldValue, i64)>;
@@ -84,21 +98,21 @@ impl<'a> HistTables<'a> {
                 .ok_or_else(|| format!("нет таблицы {name}"))
         };
         let (settings, s) = table(purpose::DATA_HISTORY_SETTINGS)?;
-        let (latest, l) = table(purpose::DATA_HISTORY_LATEST_VERSIONS)?;
         let (versions, v) = table(purpose::DATA_HISTORY_VERSIONS)?;
         let (queue, q) = table(purpose::DATA_HISTORY_QUEUE0)?;
-        let (after, a) = table(purpose::DATA_HISTORY_AFTER_WRITE_QUEUE)?;
+        let after = if after_write_queue(app.modules().compat()) {
+            let (id, a) = table(purpose::DATA_HISTORY_AFTER_WRITE_QUEUE)?;
+            Some((id, a, sep::sep_fields(a)))
+        } else {
+            None
+        };
         let (meta, m) = table(purpose::DATA_HISTORY_METADATA)?;
-        if [s, l, v, q, a, m].iter().any(|t| !t.separators.is_empty()) {
-            return Err("разделённые таблицы истории".into());
-        }
+        let (s_index, s_prefix) = index_after_seps(s, column(s, "MetadataId")?)?;
         Ok(HistTables {
             settings,
-            s_index: index_from(s, column(s, "MetadataId")?)?,
-            latest,
-            l_index: index_from(l, column(l, "MetadataId")?)?,
-            l_data: column(l, "DataId")?,
-            l_hid: column(l, "HistoryDataId")?,
+            s,
+            s_index,
+            s_prefix,
             versions,
             v_index: index_from(v, column(v, "HistoryDataId")?)?,
             v,
@@ -112,6 +126,8 @@ impl<'a> HistTables<'a> {
             v_txn: column(v, "Transaction")?,
             v_content: column(v, "Content")?,
             queue,
+            q,
+            q_seps: sep::sep_fields(q),
             after,
             w: Transfer {
                 q_index: index_from(q, column(q, "MetadataId")?)?,
@@ -119,41 +135,99 @@ impl<'a> HistTables<'a> {
                 q_data: column(q, "DataId")?,
                 q_pos: column(q, "Position")?,
                 q_content: column(q, "Content")?,
-                l,
-                l_md: column(l, "MetadataId")?,
-                l_number: column(l, "VersionNumber")?,
-                l_content: column(l, "Content")?,
                 v_hid: column(v, "HistoryDataId")?,
                 v_md_number: column(v, "MetadataVersionNumber")?,
                 v_node: column(v, "Node")?,
                 meta,
+                m,
                 m_index: index_from(m, column(m, "MetadataId")?)?,
                 m_md: column(m, "MetadataId")?,
                 m_actual: column(m, "IsActual")?,
                 m_number: column(m, "MetadataVersionNumber")?,
+                m_settings: m.field_by_name("IsSettings").map(|f| usize::from(f.0)),
+                m_ext: m.field_by_name("IsExtensions").map(|f| usize::from(f.0)),
+                m_seps: sep::sep_fields(m),
             },
         })
     }
 
-    pub(crate) fn queued(&self, r: &dyn ReadTxn) -> StoreResult<Vec<(RowHandle, Row)>> {
-        r.range(
+    fn latest_for(&self, app: &'a Application, obj: ObjId) -> Result<LatestTable<'a>, String> {
+        let (id, ti) = sep::latest_versions_table(app, obj)?;
+        let md = column(ti, "MetadataId")?;
+        let (index, prefix) = index_after_seps(ti, md)?;
+        Ok(LatestTable {
+            id,
+            ti,
+            index,
+            prefix,
+            md,
+            data: column(ti, "DataId")?,
+            hid: column(ti, "HistoryDataId")?,
+            number: column(ti, "VersionNumber")?,
+            content: column(ti, "Content")?,
+        })
+    }
+
+    fn queue_filter(
+        app: &Application,
+        ti: &TableInfo,
+        cols: &[usize],
+        sep: &SepCtx,
+    ) -> Result<Vec<(usize, FieldValue)>, String> {
+        if !after_write_queue(app.modules().compat())
+            || cols.is_empty()
+            || sep.all_unused_in_session()
+        {
+            return Ok(Vec::new());
+        }
+        cols.iter()
+            .map(|&col| {
+                let fi = ti
+                    .fields
+                    .get(col)
+                    .ok_or_else(|| "поле разделителя очереди истории".to_string())?;
+                Ok((col, sep.queue_value(app, fi)?))
+            })
+            .collect()
+    }
+
+    pub(crate) fn queued(
+        &self,
+        app: &Application,
+        r: &dyn ReadTxn,
+        sep: &SepCtx,
+    ) -> StoreResult<Result<Vec<(RowHandle, Row)>, String>> {
+        let filter = match Self::queue_filter(app, self.q, &self.q_seps, sep) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
+        let mut out = Vec::new();
+        for item in r.range(
             self.queue,
             self.w.q_index,
             Bound::Unbounded,
             Bound::Unbounded,
             Direction::Forward,
-        )?
-        .collect()
+        )? {
+            let (h, row) = item?;
+            if row_matches(&row, &filter) {
+                out.push((h, row));
+            }
+        }
+        Ok(Ok(out))
     }
 
     fn described_number(
         &self,
+        app: &Application,
         r: &dyn ReadTxn,
+        obj: ObjId,
         md: &FieldValue,
+        sep: &SepCtx,
     ) -> StoreResult<Result<i64, String>> {
         let t = &self.w;
         let key = [md.clone()];
-        let mut found = None;
+        let mut rows = Vec::new();
         for item in r.range(
             t.meta,
             t.m_index,
@@ -165,30 +239,40 @@ impl<'a> HistTables<'a> {
             if row.get(t.m_md) != Some(md) || row.get(t.m_actual) != Some(&FieldValue::Bool(true)) {
                 continue;
             }
-            if found.is_some() {
-                return Ok(Err(
-                    "несколько актуальных описаний метаданных истории".into()
-                ));
-            }
-            found = Some(whole(row.get(t.m_number)));
+            rows.push(row);
         }
-        Ok(match found {
-            Some(Some(n)) => Ok(n),
-            Some(None) => Err("номер описания метаданных истории".into()),
-            None => Err("нет актуального описания метаданных истории".into()),
-        })
+        let picked = match sep::pick_actual_metadata(
+            app,
+            obj,
+            sep,
+            t.m,
+            &t.m_seps,
+            t.m_settings,
+            t.m_ext,
+            &rows,
+            "несколько актуальных описаний метаданных истории",
+        ) {
+            Ok((_, idx)) => idx,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(
+            match rows.get(picked).and_then(|r| whole(r.get(t.m_number))) {
+                Some(n) => Ok(n),
+                None => Err("номер описания метаданных истории".into()),
+            },
+        )
     }
 
     fn latest_of(
-        &self,
+        lt: &LatestTable<'_>,
         r: &dyn ReadTxn,
         md: &FieldValue,
         data: &[u8; 20],
     ) -> StoreResult<Result<Option<(RowHandle, Row)>, String>> {
         let key = [md.clone(), FieldValue::Binary(data.to_vec())];
         let mut rows = r.range(
-            self.latest,
-            self.l_index,
+            lt.id,
+            lt.index,
             Bound::Included(key.as_slice()),
             Bound::Included(key.as_slice()),
             Direction::Forward,
@@ -200,18 +284,52 @@ impl<'a> HistTables<'a> {
         Ok(Ok(first))
     }
 
-    pub(crate) fn transfer(&self, w: &mut dyn WriteTxn) -> StoreResult<Result<Moved, String>> {
+    pub(crate) fn transfer(
+        &self,
+        app: &'a Application,
+        w: &mut dyn WriteTxn,
+        sep: &SepCtx,
+    ) -> StoreResult<Result<Moved, String>> {
         let t = &self.w;
-        if r_any(&*w, self.after)? {
-            return Ok(Err("очередь после записи не пуста".into()));
+        if let Some((after_id, after_ti, after_seps)) = &self.after {
+            let filter = match Self::queue_filter(app, after_ti, after_seps, sep) {
+                Ok(f) => f,
+                Err(e) => return Ok(Err(e)),
+            };
+            if r_any_matching(&*w, *after_id, &filter)? {
+                return Ok(Err("очередь после записи не пуста".into()));
+            }
         }
-        let rows = self.queued(&*w)?;
+        let rows = match self.queued(app, &*w, sep)? {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
         let mut moved = Vec::with_capacity(rows.len());
         for (h, row) in rows {
             let (Some(md), Some(data)) = (row.get(t.q_md).cloned(), bytes20(row.get(t.q_data)))
             else {
                 return Ok(Err("ключ строки очереди".into()));
             };
+            let FieldValue::Uuid(md_uuid) = md else {
+                return Ok(Err("ключ строки очереди".into()));
+            };
+            let Some(obj) = app
+                .model()
+                .objects
+                .iter()
+                .position(|o| o.md == md_uuid)
+                .and_then(|i| u32::try_from(i).ok())
+                .map(ObjId)
+            else {
+                return Ok(Err("объект метаданных строки очереди".into()));
+            };
+            let lt = match self.latest_for(app, obj) {
+                Ok(lt) => lt,
+                Err(e) => return Ok(Err(e)),
+            };
+            if !lt.ti.separators.is_empty() {
+                return Ok(Err("перенос очереди разделённого объекта".into()));
+            }
             if whole(row.get(t.q_pos)) != Some(1) {
                 return Ok(Err("несколько строк очереди одних данных".into()));
             }
@@ -223,11 +341,11 @@ impl<'a> HistTables<'a> {
                 Ok(q) => q,
                 Err(e) => return Ok(Err(e.into())),
             };
-            let described = match self.described_number(&*w, &md)? {
+            let described = match self.described_number(app, &*w, obj, &md, sep)? {
                 Ok(n) => n,
                 Err(e) => return Ok(Err(e)),
             };
-            let latest = match self.latest_of(&*w, &md, &data)? {
+            let latest = match Self::latest_of(&lt, &*w, &md, &data)? {
                 Ok(l) => l,
                 Err(e) => return Ok(Err(e)),
             };
@@ -243,12 +361,11 @@ impl<'a> HistTables<'a> {
                     return Ok(Err("добавление данных, у которых есть версии".into()));
                 }
                 (Some((_, l)), change) => {
-                    let (Some(hid), Some(n)) =
-                        (l.get(self.l_hid).cloned(), whole(l.get(t.l_number)))
+                    let (Some(hid), Some(n)) = (l.get(lt.hid).cloned(), whole(l.get(lt.number)))
                     else {
                         return Ok(Err("последняя версия".into()));
                     };
-                    let before = match l.get(t.l_content) {
+                    let before = match l.get(lt.content) {
                         Some(FieldValue::Binary(b) | FieldValue::Storage(b)) => b.as_slice(),
                         _ => return Ok(Err("содержимое последней версии".into())),
                     };
@@ -302,29 +419,29 @@ impl<'a> HistTables<'a> {
             match latest {
                 Some((lh, mut l)) => {
                     for (at, x) in [
-                        (t.l_number, FieldValue::Number(Numeric::from_i64(number))),
-                        (t.l_content, tail),
+                        (lt.number, FieldValue::Number(Numeric::from_i64(number))),
+                        (lt.content, tail),
                     ] {
                         if let Some(slot) = l.get_mut(at) {
                             *slot = x;
                         }
                     }
-                    w.update(self.latest, lh, &l)?;
+                    w.update(lt.id, lh, &l)?;
                 }
                 None => {
-                    let mut l: Row = vec![FieldValue::Null; t.l.fields.len()];
+                    let mut l: Row = vec![FieldValue::Null; lt.ti.fields.len()];
                     for (at, x) in [
-                        (t.l_md, md.clone()),
-                        (self.l_data, FieldValue::Binary(data.to_vec())),
-                        (self.l_hid, hid.clone()),
-                        (t.l_number, FieldValue::Number(Numeric::from_i64(number))),
-                        (t.l_content, tail),
+                        (lt.md, md.clone()),
+                        (lt.data, FieldValue::Binary(data.to_vec())),
+                        (lt.hid, hid.clone()),
+                        (lt.number, FieldValue::Number(Numeric::from_i64(number))),
+                        (lt.content, tail),
                     ] {
                         if let Some(slot) = l.get_mut(at) {
                             *slot = x;
                         }
                     }
-                    w.insert(self.latest, &l)?;
+                    w.insert(lt.id, &l)?;
                 }
             }
             w.delete(self.queue, h)?;
@@ -333,8 +450,25 @@ impl<'a> HistTables<'a> {
         Ok(Ok(moved))
     }
 
-    pub(crate) fn has_settings(&self, r: &dyn ReadTxn, md: Uuid16) -> StoreResult<bool> {
-        let key = [FieldValue::Uuid(md)];
+    pub(crate) fn has_settings(
+        &self,
+        app: &Application,
+        r: &dyn ReadTxn,
+        obj: ObjId,
+        sep: &SepCtx,
+    ) -> StoreResult<Result<bool, String>> {
+        let md = app.model().obj(obj).md;
+        let mut key = Vec::with_capacity(self.s_prefix.len() + 1);
+        for &col in &self.s_prefix {
+            let Some(fi) = self.s.fields.get(col) else {
+                return Ok(Err("поле разделителя настроек истории".into()));
+            };
+            match sep.settings_value(app, obj, fi) {
+                Ok(v) => key.push(v),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        key.push(FieldValue::Uuid(md));
         let mut rows = r.range(
             self.settings,
             self.s_index,
@@ -342,48 +476,123 @@ impl<'a> HistTables<'a> {
             Bound::Included(key.as_slice()),
             Direction::Forward,
         )?;
-        Ok(rows.next().transpose()?.is_some())
+        Ok(Ok(rows.next().transpose()?.is_some()))
     }
 
-    pub(crate) fn queues_empty(&self, r: &dyn ReadTxn) -> StoreResult<bool> {
-        for t in [self.queue, self.after] {
-            if r.scan(t)?.next().transpose()?.is_some() {
-                return Ok(false);
+    pub(crate) fn queues_empty(
+        &self,
+        app: &Application,
+        r: &dyn ReadTxn,
+        sep: &SepCtx,
+    ) -> StoreResult<Result<bool, String>> {
+        let q_filter = match Self::queue_filter(app, self.q, &self.q_seps, sep) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
+        if r_any_matching(r, self.queue, &q_filter)? {
+            return Ok(Ok(false));
+        }
+        if let Some((after_id, after_ti, after_seps)) = &self.after {
+            let a_filter = match Self::queue_filter(app, after_ti, after_seps, sep) {
+                Ok(f) => f,
+                Err(e) => return Ok(Err(e)),
+            };
+            if r_any_matching(r, *after_id, &a_filter)? {
+                return Ok(Ok(false));
             }
         }
-        Ok(true)
+        Ok(Ok(true))
     }
 
     fn ids(
         &self,
+        app: &'a Application,
         r: &dyn ReadTxn,
-        md: Uuid16,
+        obj: ObjId,
         data: Option<[u8; 20]>,
+        sep: &SepCtx,
         each: &mut dyn FnMut() -> Result<(), String>,
     ) -> StoreResult<Result<Ids, String>> {
-        let mut key = vec![FieldValue::Uuid(md)];
-        if let Some(d) = data {
-            key.push(FieldValue::Binary(d.to_vec()));
-        }
-        let mut found: Ids = Vec::new();
-        for item in r.range(
-            self.latest,
-            self.l_index,
-            Bound::Included(key.as_slice()),
-            Bound::Included(key.as_slice()),
-            Direction::Forward,
-        )? {
-            let (_, row) = item?;
-            if let Err(e) = each() {
-                return Ok(Err(e));
+        let lt = match self.latest_for(app, obj) {
+            Ok(lt) => lt,
+            Err(e) => return Ok(Err(e)),
+        };
+        let md = app.model().obj(obj).md;
+        let md_val = FieldValue::Uuid(md);
+
+        let mut prefix_filters = Vec::with_capacity(lt.prefix.len());
+        let mut all_bound = true;
+        for &col in &lt.prefix {
+            let Some(fi) = lt.ti.fields.get(col) else {
+                return Ok(Err("поле разделителя последних версий истории".into()));
+            };
+            match sep.latest_filter_value(app, obj, fi) {
+                Ok(Some(v)) => prefix_filters.push((col, Some(v))),
+                Ok(None) => {
+                    all_bound = false;
+                    prefix_filters.push((col, None));
+                }
+                Err(e) => return Ok(Err(e)),
             }
-            let Some(data) = bytes20(row.get(self.l_data)) else {
-                return Ok(Err("ключ данных последней версии".into()));
-            };
-            let Some(hid) = row.get(self.l_hid).cloned() else {
-                return Ok(Err("идентификатор истории".into()));
-            };
-            found.push((data, hid));
+        }
+
+        let mut found: Ids = Vec::new();
+        if all_bound {
+            let mut key = Vec::with_capacity(lt.prefix.len() + 2);
+            for (_, v) in &prefix_filters {
+                if let Some(v) = v {
+                    key.push(v.clone());
+                }
+            }
+            key.push(md_val);
+            if let Some(d) = data {
+                key.push(FieldValue::Binary(d.to_vec()));
+            }
+            for item in r.range(
+                lt.id,
+                lt.index,
+                Bound::Included(key.as_slice()),
+                Bound::Included(key.as_slice()),
+                Direction::Forward,
+            )? {
+                let (_, row) = item?;
+                if let Err(e) = each() {
+                    return Ok(Err(e));
+                }
+                let Some(d) = bytes20(row.get(lt.data)) else {
+                    return Ok(Err("ключ данных последней версии".into()));
+                };
+                let Some(hid) = row.get(lt.hid).cloned() else {
+                    return Ok(Err("идентификатор истории".into()));
+                };
+                found.push((d, hid));
+            }
+        } else {
+            let active: Vec<(usize, FieldValue)> = prefix_filters
+                .into_iter()
+                .filter_map(|(col, v)| v.map(|val| (col, val)))
+                .collect();
+            for item in r.scan(lt.id)? {
+                let (_, row) = item?;
+                if let Err(e) = each() {
+                    return Ok(Err(e));
+                }
+                if !row_matches(&row, &active) || row.get(lt.md) != Some(&md_val) {
+                    continue;
+                }
+                let Some(d) = bytes20(row.get(lt.data)) else {
+                    return Ok(Err("ключ данных последней версии".into()));
+                };
+                if let Some(want_d) = data
+                    && d != want_d
+                {
+                    continue;
+                }
+                let Some(hid) = row.get(lt.hid).cloned() else {
+                    return Ok(Err("идентификатор истории".into()));
+                };
+                found.push((d, hid));
+            }
         }
         Ok(Ok(found))
     }
@@ -413,12 +622,14 @@ impl<'a> HistTables<'a> {
 
     pub(crate) fn versions(
         &self,
+        app: &'a Application,
         r: &dyn ReadTxn,
-        md: Uuid16,
+        obj: ObjId,
         data: Option<[u8; 20]>,
+        sep: &SepCtx,
         each: &mut dyn FnMut() -> Result<(), String>,
     ) -> StoreResult<Result<Vec<Version>, String>> {
-        let found = match self.ids(r, md, data, each)? {
+        let found = match self.ids(app, r, obj, data, sep, each)? {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
@@ -437,12 +648,14 @@ impl<'a> HistTables<'a> {
 
     pub(crate) fn contents(
         &self,
+        app: &'a Application,
         r: &dyn ReadTxn,
-        md: Uuid16,
+        obj: ObjId,
         data: [u8; 20],
+        sep: &SepCtx,
         each: &mut dyn FnMut() -> Result<(), String>,
     ) -> StoreResult<Result<WithContent, String>> {
-        let found = match self.ids(r, md, Some(data), each)? {
+        let found = match self.ids(app, r, obj, Some(data), sep, each)? {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
@@ -502,8 +715,28 @@ impl<'a> HistTables<'a> {
     }
 }
 
-fn r_any(r: &dyn ReadTxn, t: TableId) -> StoreResult<bool> {
-    Ok(r.scan(t)?.next().transpose()?.is_some())
+fn after_write_queue(c: bsl_prim::CompatMode) -> bool {
+    c >= bsl_prim::CompatMode::Version(8, 3, 15)
+}
+
+fn row_matches(row: &[FieldValue], filter: &[(usize, FieldValue)]) -> bool {
+    filter
+        .iter()
+        .all(|(col, want)| row.get(*col).is_some_and(|cell| sep::same_cell(cell, want)))
+}
+
+fn r_any_matching(
+    r: &dyn ReadTxn,
+    t: TableId,
+    filter: &[(usize, FieldValue)],
+) -> StoreResult<bool> {
+    for item in r.scan(t)? {
+        let (_, row) = item?;
+        if row_matches(&row, filter) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn whole(v: Option<&FieldValue>) -> Option<i64> {

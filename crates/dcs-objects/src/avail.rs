@@ -55,6 +55,9 @@ fn catalog_member(t: TypeIdx, m: MemberId, method: bool) -> &'static str {
     }
 }
 
+const QUERY_SET: &str = "DataCompositionSchemaDataSetQuery";
+const OBJECT_SET: &str = "DataCompositionSchemaDataSetObject";
+
 fn query_sets(schema: &Node) -> CallResult<Vec<Rc<Node>>> {
     let mut out = Vec::new();
     for set in schema
@@ -62,7 +65,7 @@ fn query_sets(schema: &Node) -> CallResult<Vec<Rc<Node>>> {
         .map(|s| s.items_rc())
         .unwrap_or_default()
     {
-        if set.key() != "DataCompositionSchemaDataSetQuery" {
+        if set.key() != QUERY_SET && set.key() != OBJECT_SET {
             return Err(refuse(&format!(
                 "доступные поля набора данных {}",
                 set.key()
@@ -73,7 +76,17 @@ fn query_sets(schema: &Node) -> CallResult<Vec<Rc<Node>>> {
     Ok(out)
 }
 
+fn is_query(set: &Node) -> bool {
+    set.key() == QUERY_SET
+}
+
 fn shape(ex: &mut Execution, set: &Node) -> CallResult<query::DcsQueryShape> {
+    if !is_query(set) {
+        return Ok(query::DcsQueryShape {
+            columns: Vec::new(),
+            params: Vec::new(),
+        });
+    }
     shape_of(ex, &text(set, "Name"), &text(set, "Query"))
 }
 
@@ -159,12 +172,14 @@ enum Origin {
     Set {
         fields: Vec<Rc<Node>>,
         columns: Vec<(usize, String)>,
+        object: bool,
     },
     Calculated(Rc<Node>),
     Total,
     Typed(Value),
     Parameter(Rc<Node>),
     Folder,
+    DateFolder,
 }
 
 pub(crate) struct AvailField {
@@ -174,6 +189,7 @@ pub(crate) struct AvailField {
     title: String,
     folder: bool,
     resource: bool,
+    named_date_part: bool,
     parent: Value,
     origin: Origin,
     schema: Rc<Node>,
@@ -199,8 +215,9 @@ impl AvailField {
             filter,
             path,
             title,
-            folder: matches!(origin, Origin::Folder),
+            folder: matches!(origin, Origin::Folder | Origin::DateFolder),
             resource: false,
+            named_date_part: false,
             parent: Value::Undefined,
             origin,
             schema: schema.clone(),
@@ -226,12 +243,19 @@ impl AvailField {
         }
         let v = match &self.origin {
             Origin::Folder => return Err(refuse("ТипЗначения папки")),
+            Origin::DateFolder => empty_types(ex),
             Origin::Total => return Err(refuse("ТипЗначения ресурса без поля схемы")),
             Origin::Typed(v) => v.clone(),
             Origin::Parameter(p) => parameter_type(ex, &self.schema, p, FIELDS)?,
-            Origin::Calculated(n) => declared_type(n, FIELDS)?
-                .ok_or_else(|| refuse("ТипЗначения вычисляемого поля без типа в схеме"))?,
-            Origin::Set { fields, columns } => {
+            Origin::Calculated(n) => match declared_type(n, FIELDS)? {
+                Some(t) => t,
+                None => calculated_type(ex, &self.schema, n)?,
+            },
+            Origin::Set {
+                fields,
+                columns,
+                object,
+            } => {
                 let mut declared = None;
                 for f in fields {
                     if let Some(t) = declared_type(f, FIELDS)? {
@@ -241,6 +265,7 @@ impl AvailField {
                 }
                 match declared {
                     Some(t) => t,
+                    None if *object && columns.is_empty() => empty_types(ex),
                     None => {
                         let sets = query_sets(&self.schema)?;
                         let mut found: Option<Value> = None;
@@ -353,6 +378,9 @@ impl HostObject for AvailField {
                     return Err(refuse("параметры редактирования поля схемы"));
                 }
                 Ok(new_part("DataCompositionTypeLink"))
+            }
+            "AvailableValues" if self.filter && self.named_date_part => {
+                Err(refuse(&format!("ДоступныеЗначения поля {}", self.path)))
             }
             "AvailableValues" if self.filter => {
                 let declared = self.declared();
@@ -556,6 +584,7 @@ fn top_field(
     let sets = query_sets(schema)?;
     let mut fields = Vec::new();
     let mut columns = Vec::new();
+    let mut object = false;
     for (i, set) in sets.iter().enumerate() {
         for f in set
             .child("Fields")
@@ -572,7 +601,9 @@ fn top_field(
             match f.key() {
                 "DataCompositionSchemaDataSetField" => {
                     let column = text(&f, "Field");
-                    if !column.is_empty() {
+                    if !is_query(set) {
+                        object = true;
+                    } else if !column.is_empty() {
                         columns.push((i, column));
                     }
                     fields.push(f);
@@ -611,7 +642,15 @@ fn top_field(
                 _ => column_title(ex, &sets, &columns, &path)?,
             },
         };
-        (path, title, Origin::Set { fields, columns })
+        (
+            path,
+            title,
+            Origin::Set {
+                fields,
+                columns,
+                object,
+            },
+        )
     } else if let Some(c) = calculated {
         let path = text(&c, "DataPath");
         let title = match text(&c, "Title") {
@@ -628,7 +667,7 @@ fn top_field(
     } else {
         let mut found = None;
         for (i, set) in sets.iter().enumerate() {
-            if !flag(set, "AutoFillAvailableFields") {
+            if !is_query(set) || !flag(set, "AutoFillAvailableFields") {
                 continue;
             }
             let shape = shape(ex, set)?;
@@ -648,6 +687,7 @@ fn top_field(
             Origin::Set {
                 fields: Vec::new(),
                 columns,
+                object: false,
             },
         )
     };
@@ -706,6 +746,9 @@ fn child_field(
     use_: Use,
     name: &str,
 ) -> CallResult<Option<AvailField>> {
+    if matches!(parent.origin, Origin::DateFolder) {
+        return date_leaf(ex, parent, use_, name);
+    }
     if parent.folder {
         return Err(refuse(&format!("поле {name} папки {}", parent.path)));
     }
@@ -721,13 +764,10 @@ fn child_field(
         .map(|td| td.types().to_vec())
         .unwrap_or_default();
     let [t] = ids.as_slice() else {
-        return Err(refuse(&format!(
-            "поля поля {} составного типа",
-            parent.path
-        )));
+        return composite_child(ex, parent, use_, name, &ids);
     };
     if *t == TypeId::DATE {
-        return Err(refuse(&format!("поля даты {}", parent.path)));
+        return date_folder(parent, use_, name);
     }
     if *t == TypeId::NUMBER && parent.resource {
         return Err(refuse(&format!("проценты ресурса {}", parent.path)));
@@ -764,6 +804,358 @@ fn child_field(
         return Ok(None);
     };
     f.parent = parent.value();
+    Ok(Some(f))
+}
+
+fn calculated_type(ex: &mut Execution, schema: &Rc<Node>, n: &Node) -> CallResult<Value> {
+    let expr = text(n, "Expression");
+    let expr = expr.trim();
+    let is_path = !expr.is_empty()
+        && expr.split('.').all(|p| {
+            let mut c = p.chars();
+            c.next().is_some_and(|f| f.is_alphabetic() || f == '_')
+                && c.all(|ch| ch.is_alphanumeric() || ch == '_')
+        });
+    if !is_path {
+        return Err(refuse(&format!(
+            "ТипЗначения вычисляемого поля без типа в схеме по выражению {expr}"
+        )));
+    }
+    let first = expr.split('.').next().unwrap_or(expr);
+    let in_sets = query_sets(schema)?.iter().any(|set| {
+        set.child("Fields")
+            .map(|c| c.items_rc())
+            .unwrap_or_default()
+            .iter()
+            .any(|f| fold(&text(f, "DataPath")) == fold(first))
+    });
+    let calculated = schema
+        .child("CalculatedFields")
+        .map(|c| c.items_rc())
+        .unwrap_or_default()
+        .iter()
+        .any(|c| fold(&text(c, "DataPath")) == fold(first));
+    if calculated && !in_sets {
+        return Ok(empty_types(ex));
+    }
+    match find_field(ex, schema, Use::Selection, expr)? {
+        Value::Object(o) => match o.as_any().downcast_ref::<AvailField>() {
+            Some(f) if !matches!(f.origin, Origin::Calculated(_)) => f.value_type(ex),
+            _ => Ok(empty_types(ex)),
+        },
+        _ => Err(refuse(&format!(
+            "ТипЗначения вычисляемого поля без типа в схеме по недоступному полю {expr}"
+        ))),
+    }
+}
+
+fn attribute_of(
+    ex: &mut Execution,
+    t: TypeId,
+    name: &str,
+) -> CallResult<Option<(String, String, Value)>> {
+    let md = ex.global_property("Метаданные")?;
+    let o = ex.call_method(&md, "НайтиПоТипу", &mut [Arg::Val(Value::Type(t))], true)?;
+    if matches!(o, Value::Undefined) {
+        return Ok(None);
+    }
+    let Ok(attrs) = ex.get_member(&o, "Реквизиты") else {
+        return Ok(None);
+    };
+    let mut a = ex.call_method(&attrs, "Найти", &mut [Arg::Val(Value::from(name))], true)?;
+    if matches!(a, Value::Undefined) {
+        match ex
+            .get_member(&o, "СтандартныеРеквизиты")
+            .and_then(|std| ex.get_member(&std, name))
+        {
+            Ok(v) => a = v,
+            Err(_) => return Ok(None),
+        }
+    }
+    let own_name = ex.get_member(&a, "Имя")?;
+    let own_name = ex.present(&own_name)?.to_string_lossy();
+    let synonym = ex.get_member(&a, "Синоним")?;
+    let synonym = ex.present(&synonym)?.to_string_lossy();
+    let synonym = if synonym.is_empty() {
+        crate::quick::title_of_name(&own_name)
+    } else {
+        synonym
+    };
+    Ok(Some((own_name, synonym, ex.get_member(&a, "Тип")?)))
+}
+
+fn composite_child(
+    ex: &mut Execution,
+    parent: AvailField,
+    use_: Use,
+    name: &str,
+    ids: &[TypeId],
+) -> CallResult<Option<AvailField>> {
+    if ids.contains(&TypeId::DATE)
+        && DATE_FOLDERS
+            .iter()
+            .any(|(en, ru, _)| fold(name) == fold(en) || fold(name) == fold(ru))
+    {
+        return date_folder(parent, use_, name);
+    }
+    let mut found: Vec<(String, String, Value)> = Vec::new();
+    for t in ids {
+        if let Some(a) = attribute_of(ex, *t, name)? {
+            found.push(a);
+        }
+    }
+    let Some((own_name, _, _)) = found.first().cloned() else {
+        return Ok(None);
+    };
+    let mut synonym: Option<(Vec<u8>, String)> = None;
+    for (_, syn, _) in &found {
+        let text = bsl_prim::Str::from(syn.as_str());
+        let key = ex
+            .env()
+            .collation()
+            .try_sort_key(bsl_prim::Strength::Tertiary, text.units())
+            .map_err(|e| ex.collation_error(e))?;
+        if synonym.as_ref().is_none_or(|(k, _)| key < *k) {
+            synonym = Some((key, syn.clone()));
+        }
+    }
+    let synonym = synonym.map(|(_, s)| s).unwrap_or_default();
+    let mut types: Vec<TypeId> = Vec::new();
+    let mut number = None;
+    let mut string = None;
+    let mut date = None;
+    let mut binary = None;
+    for (_, _, ty) in &found {
+        let Some(td) = bsl_stdlib::type_description_of(ty) else {
+            continue;
+        };
+        types.extend(td.types().iter().copied().filter(|t| *t != TypeId::NULL));
+        let merge = |has: bool, slot: &mut Option<String>, q: String| -> CallResult<()> {
+            if !has {
+                return Ok(());
+            }
+            match slot {
+                Some(old) if *old != q => Err(refuse(&format!(
+                    "квалификаторы поля {}.{name} разных типов",
+                    parent.path
+                ))),
+                _ => {
+                    *slot = Some(q);
+                    Ok(())
+                }
+            }
+        };
+        let has = |id: TypeId| td.types().contains(&id);
+        merge(
+            has(TypeId::NUMBER),
+            &mut number,
+            format!("{:?}", td.number()),
+        )?;
+        merge(
+            has(TypeId::STRING),
+            &mut string,
+            format!("{:?}", td.string()),
+        )?;
+        merge(has(TypeId::DATE), &mut date, format!("{:?}", td.date()))?;
+        merge(true, &mut binary, format!("{:?}", td.binary()))?;
+    }
+    let first = |id: TypeId| {
+        found.iter().find_map(|(_, _, ty)| {
+            bsl_stdlib::type_description_of(ty).filter(|td| td.types().contains(&id))
+        })
+    };
+    let td = bsl_stdlib::TypeDescription::new(
+        &types,
+        first(TypeId::NUMBER).map(|td| td.number()),
+        first(TypeId::STRING).map(|td| td.string()),
+        first(TypeId::DATE).map(|td| td.date()),
+        found
+            .iter()
+            .find_map(|(_, _, ty)| bsl_stdlib::type_description_of(ty))
+            .map(|td| td.binary()),
+        ex.runtime(),
+    );
+    let path = format!("{}.{own_name}", parent.path);
+    let title = format!("{}.{synonym}", parent.title);
+    let schema = parent.schema.clone();
+    let origin = Origin::Typed(bsl_stdlib::new_type_description(td));
+    let Some(mut f) = AvailField::new(use_, path, title, origin, &schema) else {
+        return Ok(None);
+    };
+    f.parent = parent.value();
+    Ok(Some(f))
+}
+
+const DATE_FOLDERS: [(&str, &str, &str); 3] = [
+    ("BeginDates", "ДатыНачала", "Даты начала"),
+    ("EndDates", "ДатыКонца", "Даты конца"),
+    ("DateParts", "ЧастиДат", "Части дат"),
+];
+
+#[derive(Clone, Copy)]
+enum DateLeaf {
+    Date,
+    DateTime,
+    Number,
+}
+
+const DATE_LEAVES: [(&str, &str, &str, DateLeaf); 29] = [
+    ("BegOfDay", "НачалоДня", "Начало дня", DateLeaf::Date),
+    ("BegOfWeek", "НачалоНедели", "Начало недели", DateLeaf::Date),
+    (
+        "BegOfTenDays",
+        "НачалоДекады",
+        "Начало декады",
+        DateLeaf::Date,
+    ),
+    (
+        "BegOfMonth",
+        "НачалоМесяца",
+        "Начало месяца",
+        DateLeaf::Date,
+    ),
+    (
+        "BegOfQuarter",
+        "НачалоКвартала",
+        "Начало квартала",
+        DateLeaf::Date,
+    ),
+    (
+        "BegOfHalfYear",
+        "НачалоПолугодия",
+        "Начало полугодия",
+        DateLeaf::Date,
+    ),
+    ("BegOfYear", "НачалоГода", "Начало года", DateLeaf::Date),
+    (
+        "BegOfMinute",
+        "НачалоМинуты",
+        "Начало минуты",
+        DateLeaf::DateTime,
+    ),
+    ("BegOfHour", "НачалоЧаса", "Начало часа", DateLeaf::DateTime),
+    ("EndOfDay", "КонецДня", "Конец дня", DateLeaf::Date),
+    ("EndOfWeek", "КонецНедели", "Конец недели", DateLeaf::Date),
+    (
+        "EndOfTenDays",
+        "КонецДекады",
+        "Конец декады",
+        DateLeaf::Date,
+    ),
+    ("EndOfMonth", "КонецМесяца", "Конец месяца", DateLeaf::Date),
+    (
+        "EndOfQuarter",
+        "КонецКвартала",
+        "Конец квартала",
+        DateLeaf::Date,
+    ),
+    (
+        "EndOfHalfYear",
+        "КонецПолугодия",
+        "Конец полугодия",
+        DateLeaf::Date,
+    ),
+    ("EndOfYear", "КонецГода", "Конец года", DateLeaf::Date),
+    (
+        "EndOfMinute",
+        "КонецМинуты",
+        "Конец минуты",
+        DateLeaf::DateTime,
+    ),
+    ("EndOfHour", "КонецЧаса", "Конец часа", DateLeaf::DateTime),
+    ("Day", "День", "День", DateLeaf::Number),
+    ("WeekDay", "ДеньНедели", "День недели", DateLeaf::Number),
+    (
+        "WeekDayName",
+        "НазваниеДняНедели",
+        "Название дня недели",
+        DateLeaf::Number,
+    ),
+    ("DayOfYear", "ДеньГода", "День года", DateLeaf::Number),
+    ("WeekOfYear", "НеделяГода", "Неделя года", DateLeaf::Number),
+    ("Month", "Месяц", "Месяц", DateLeaf::Number),
+    (
+        "MonthName",
+        "НазваниеМесяца",
+        "Название месяца",
+        DateLeaf::Number,
+    ),
+    ("Quarter", "Квартал", "Квартал", DateLeaf::Number),
+    ("Year", "Год", "Год", DateLeaf::Number),
+    ("Minute", "Минута", "Минута", DateLeaf::Number),
+    ("Hour", "Час", "Час", DateLeaf::Number),
+];
+
+fn date_folder(parent: AvailField, use_: Use, name: &str) -> CallResult<Option<AvailField>> {
+    let Some((_, ru, title)) = DATE_FOLDERS
+        .iter()
+        .find(|(en, ru, _)| fold(name) == fold(en) || fold(name) == fold(ru))
+    else {
+        return Ok(None);
+    };
+    let path = format!("{}.{ru}", parent.path);
+    let title = format!("{}.{title}", parent.title);
+    let schema = parent.schema.clone();
+    let resource = parent.resource;
+    let Some(mut f) = AvailField::new(use_, path, title, Origin::DateFolder, &schema) else {
+        return Ok(None);
+    };
+    f.resource = resource;
+    f.parent = parent.value();
+    Ok(Some(f))
+}
+
+fn date_leaf(
+    ex: &mut Execution,
+    folder: AvailField,
+    use_: Use,
+    name: &str,
+) -> CallResult<Option<AvailField>> {
+    let Some((en, ru, title, kind)) = DATE_LEAVES
+        .iter()
+        .find(|(en, ru, _, _)| fold(name) == fold(en) || fold(name) == fold(ru))
+    else {
+        return Ok(None);
+    };
+    let ty = match kind {
+        DateLeaf::Date | DateLeaf::DateTime => bsl_stdlib::TypeDescription::new(
+            &[TypeId::DATE],
+            None,
+            None,
+            Some(bsl_stdlib::DateQualifiers {
+                parts: if matches!(kind, DateLeaf::Date) {
+                    bsl_stdlib::DateParts::Date
+                } else {
+                    bsl_stdlib::DateParts::DateTime
+                },
+            }),
+            None,
+            ex.runtime(),
+        ),
+        DateLeaf::Number => bsl_stdlib::TypeDescription::new(
+            &[TypeId::NUMBER],
+            Some(bsl_stdlib::NumberQualifiers {
+                digits: 4,
+                fraction: 0,
+                sign: bsl_stdlib::AllowedSign::Nonnegative,
+            }),
+            None,
+            None,
+            None,
+            ex.runtime(),
+        ),
+    };
+    let path = format!("{}.{ru}", folder.path);
+    let title = format!("{}.{title}", folder.title);
+    let schema = folder.schema.clone();
+    let resource = folder.resource;
+    let origin = Origin::Typed(bsl_stdlib::new_type_description(ty));
+    let Some(mut f) = AvailField::new(use_, path, title, origin, &schema) else {
+        return Ok(None);
+    };
+    f.resource = resource;
+    f.named_date_part = matches!(*en, "WeekDayName" | "MonthName");
+    f.parent = folder.value();
     Ok(Some(f))
 }
 
@@ -1171,13 +1563,10 @@ impl HostObject for AvailParam {
             )),
             "ValueListAllowed" => Ok(Value::Bool(p.is_some_and(|p| flag(p, "ValueListAllowed")))),
             "AvailableValues" => available_values(p, PARAMS),
-            "QuickChoice" => {
-                if let Some(Value::Bool(b)) = self.edit_param("БыстрыйВыбор")? {
-                    return Ok(Value::Bool(b));
-                }
-                let t = self.value_type(ex)?;
-                quick_choice(ex, &t, PARAMS)
-            }
+            "QuickChoice" => Ok(Value::Bool(matches!(
+                self.edit_param("БыстрыйВыбор")?,
+                Some(Value::Bool(true))
+            ))),
             "Mask" => Ok(self.edit_param("Маска")?.unwrap_or_else(|| Value::from(""))),
             "ChoiceForm" => Ok(self
                 .edit_param("ФормаВыбора")?

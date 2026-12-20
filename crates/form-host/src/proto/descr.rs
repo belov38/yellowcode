@@ -45,7 +45,7 @@ pub(crate) const ARRAY: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
 pub(crate) const TYPE_DESCRIPTION: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
 const SECTION_LINE: &str = "-2";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct FieldType {
     pub(crate) ids: Vec<String>,
     pub(crate) length: Option<u32>,
@@ -730,6 +730,82 @@ fn form_type(cfg: &Configuration, t: &form_model::TypeDesc) -> Result<FieldType,
     Ok(out)
 }
 
+enum TableOrTreeKind {
+    Other,
+    Monotype { is_tree: bool },
+    CompositeExcluded,
+}
+
+fn classify_md_table_or_tree(cfg: &Configuration, t: &TypeDescription) -> TableOrTreeKind {
+    let single_q = (t.types.len() == 1).then(|| t.types[0].name.to_string());
+    let effective = if let Some(q) = single_q.as_deref()
+        && q.starts_with("cfg:DefinedType.")
+        && let Some((_, Some(inner))) = md_type_set_target(cfg, q)
+        && !inner.types.is_empty()
+    {
+        inner
+    } else {
+        t
+    };
+    let has_table_or_tree = effective.types.iter().any(|r| {
+        matches!(
+            r.name.to_string().as_str(),
+            "v8:ValueTable" | "v8:ValueTree"
+        )
+    });
+    if !has_table_or_tree {
+        return TableOrTreeKind::Other;
+    }
+    if effective.types.len() == 1 {
+        let is_tree = effective.types[0].name.to_string() == "v8:ValueTree";
+        TableOrTreeKind::Monotype { is_tree }
+    } else {
+        TableOrTreeKind::CompositeExcluded
+    }
+}
+
+fn classify_form_table_or_tree(cfg: &Configuration, types: &[String]) -> TableOrTreeKind {
+    if types.len() == 1
+        && types[0].starts_with("cfg:DefinedType.")
+        && let Some((_, Some(inner))) = md_type_set_target(cfg, &types[0])
+        && !inner.types.is_empty()
+    {
+        return classify_md_table_or_tree(cfg, inner);
+    }
+    let has_table_or_tree = types
+        .iter()
+        .any(|t| matches!(t.as_str(), "v8:ValueTable" | "v8:ValueTree"));
+    if !has_table_or_tree {
+        return TableOrTreeKind::Other;
+    }
+    if types.len() == 1 {
+        TableOrTreeKind::Monotype {
+            is_tree: types[0] == "v8:ValueTree",
+        }
+    } else {
+        TableOrTreeKind::CompositeExcluded
+    }
+}
+
+fn push_empty_collection(d: &mut Descr, path: String, is_tree: bool) -> FieldKind {
+    let item = format!("{path}.item");
+    d.structures.push(Structure {
+        name: item.clone(),
+        fields: Vec::new(),
+    });
+    let c = Collection {
+        name: path.clone(),
+        item,
+        line_no: None,
+    };
+    if is_tree {
+        d.trees.push(c);
+    } else {
+        d.collections.push(c);
+    }
+    FieldKind::Object(path)
+}
+
 fn own_fields(
     cfg: &Configuration,
     o: &MdObject,
@@ -742,12 +818,19 @@ fn own_fields(
         let t = c.type_desc().ok_or_else(|| {
             DescrError::Unobserved(format!("attribute {} without a type", c.name))
         })?;
+        let ty = match classify_md_table_or_tree(cfg, t) {
+            TableOrTreeKind::CompositeExcluded => continue,
+            TableOrTreeKind::Monotype { is_tree } => {
+                push_empty_collection(d, format!("{path}.{}", c.name), is_tree)
+            }
+            TableOrTreeKind::Other => FieldKind::Value(type_of(cfg, t)?),
+        };
         fields.push(Field {
             id: format!("0:{}", c.id),
             name: Some(c.name.clone()),
             name_ru: None,
             read_only: false,
-            ty: FieldKind::Value(type_of(cfg, t)?),
+            ty,
         });
     }
     for ts in o
@@ -1314,6 +1397,282 @@ pub(crate) fn record_manager_of<'a>(cfg: &'a Configuration, qname: &str) -> Opti
         .find(|o| o.kind == MdKind::InformationRegister && o.name == name)
 }
 
+pub(crate) fn record_set_of<'a>(cfg: &'a Configuration, qname: &str) -> Option<&'a MdObject> {
+    let rest = qname.strip_prefix("cfg:")?;
+    let (head, name) = rest.split_once('.')?;
+    let kind = match head {
+        "InformationRegisterRecordSet" => MdKind::InformationRegister,
+        "AccumulationRegisterRecordSet" => MdKind::AccumulationRegister,
+        "AccountingRegisterRecordSet" => MdKind::AccountingRegister,
+        "CalculationRegisterRecordSet" => MdKind::CalculationRegister,
+        _ => return None,
+    };
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == name)
+}
+
+fn record_set_structure(
+    cfg: &Configuration,
+    r: &MdObject,
+    path: &str,
+    d: &mut Descr,
+) -> Result<(), DescrError> {
+    let kind_en = match r.kind {
+        MdKind::InformationRegister => "InformationRegister",
+        MdKind::AccumulationRegister => "AccumulationRegister",
+        MdKind::AccountingRegister => "AccountingRegister",
+        MdKind::CalculationRegister => "CalculationRegister",
+        _ => {
+            return Err(DescrError::Unobserved(format!(
+                "the record set of {}",
+                r.name
+            )));
+        }
+    };
+    let full = format!("{kind_en}.{}", r.name);
+    let subordinate = match r.kind {
+        MdKind::InformationRegister => {
+            text_prop(r, "WriteMode").is_some_and(|m| m == "RecorderSubordinate")
+        }
+        MdKind::AccumulationRegister | MdKind::AccountingRegister | MdKind::CalculationRegister => {
+            true
+        }
+        _ => false,
+    };
+    let recorder_ids = if subordinate {
+        recorders(cfg, &full)
+    } else {
+        Vec::new()
+    };
+    let rec_refs: Vec<&str> = recorder_ids.iter().map(String::as_str).collect();
+    let period_type = || -> Option<FieldType> {
+        match r.kind {
+            MdKind::InformationRegister => match text_prop(r, "InformationRegisterPeriodicity") {
+                None | Some("Nonperiodical") => None,
+                Some("Second" | "RecorderPosition") => Some(FieldType::of(&[DATE])),
+                Some(_) => Some(FieldType {
+                    date: Some(DateFractions::Date),
+                    ..FieldType::of(&[DATE])
+                }),
+            },
+            MdKind::AccumulationRegister | MdKind::AccountingRegister => {
+                Some(FieldType::of(&[DATE]))
+            }
+            MdKind::CalculationRegister => Some(FieldType::of(&[DATE])),
+            _ => None,
+        }
+    };
+
+    let mut items = Vec::new();
+    if subordinate {
+        items.push(std_field(
+            RECORD_SET_LINE,
+            "LineNumber",
+            "НомерСтроки",
+            false,
+            FieldType::number(9, 0, true),
+        ));
+        items.push(std_field(
+            "-3",
+            "Recorder",
+            "Регистратор",
+            false,
+            FieldType::of(&rec_refs),
+        ));
+        items.push(std_field(
+            "-5",
+            "Active",
+            "Активность",
+            false,
+            FieldType::of(&[BOOLEAN]),
+        ));
+    }
+    if let Some(pt) = period_type() {
+        items.push(std_field("-2", "Period", "Период", false, pt));
+    }
+    if r.kind == MdKind::AccumulationRegister && text_prop(r, "RegisterType") == Some("Balance") {
+        items.push(std_field(
+            "-9",
+            "RecordType",
+            "ВидДвижения",
+            false,
+            FieldType::of(&[RECORD_TYPE]),
+        ));
+    }
+    for tag in [ChildTag::Dimension, ChildTag::Resource, ChildTag::Attribute] {
+        for c in r.children.iter().filter(|c| c.tag == tag) {
+            let t = c.type_desc().ok_or_else(|| {
+                DescrError::Unobserved(format!("the field {} of {full} without a type", c.name))
+            })?;
+            items.push(Field {
+                id: format!("0:{}", c.id),
+                name: Some(c.name.clone()),
+                name_ru: None,
+                read_only: false,
+                ty: FieldKind::Value(type_of(cfg, t)?),
+            });
+        }
+    }
+    items.push(std_field(
+        SOURCE_LINE_ID,
+        "SourceLineNumber",
+        "ИсходныйНомерСтроки",
+        true,
+        FieldType::number(0, 0, false),
+    ));
+
+    let filter_path = format!("{path}.Filter");
+    let mut filter_fields: Vec<Field> = Vec::new();
+    let push_filter_field = |d: &mut Descr,
+                             filter_fields: &mut Vec<Field>,
+                             id: String,
+                             name: String,
+                             name_ru: Option<String>,
+                             base_ty: FieldType| {
+        let sub_name = format!("{filter_path}.{name}");
+        let mut val_ids = base_ty.ids.clone();
+        if !val_ids.iter().any(|x| x == VALUE_LIST) {
+            val_ids.push(VALUE_LIST.to_string());
+        }
+        val_ids.sort();
+        let val_ty = FieldType {
+            ids: val_ids,
+            ..base_ty.clone()
+        };
+        d.structures.push(Structure {
+            name: sub_name.clone(),
+            fields: vec![
+                std_field("-2", "Value", "Значение", false, val_ty),
+                std_field(
+                    "-3",
+                    "Use",
+                    "Использование",
+                    false,
+                    FieldType::of(&[BOOLEAN]),
+                ),
+                std_field("-4", "ValueFrom", "ЗначениеС", false, base_ty.clone()),
+                std_field("-5", "ValueTo", "ЗначениеПо", false, base_ty),
+                std_field(
+                    "-6",
+                    "ComparisonType",
+                    "ВидСравнения",
+                    false,
+                    FieldType::of(&[COMPARISON_TYPE]),
+                ),
+            ],
+        });
+        filter_fields.push(Field {
+            id,
+            name: Some(name),
+            name_ru,
+            read_only: false,
+            ty: FieldKind::Object(sub_name),
+        });
+    };
+
+    if subordinate {
+        push_filter_field(
+            d,
+            &mut filter_fields,
+            "-3".into(),
+            "Recorder".into(),
+            Some("Регистратор".into()),
+            FieldType::of(&rec_refs),
+        );
+    } else {
+        if let Some(pt) = period_type() {
+            push_filter_field(
+                d,
+                &mut filter_fields,
+                "-2".into(),
+                "Period".into(),
+                Some("Период".into()),
+                pt,
+            );
+        }
+        for c in r.children.iter().filter(|c| c.tag == ChildTag::Dimension) {
+            if matches!(c.prop("MainFilter"), Some(Value::Bool(false))) {
+                continue;
+            }
+            let t = c.type_desc().ok_or_else(|| {
+                DescrError::Unobserved(format!("the dimension {} of {full} without a type", c.name))
+            })?;
+            push_filter_field(
+                d,
+                &mut filter_fields,
+                format!("0:{}", c.id),
+                c.name.clone(),
+                None,
+                type_of(cfg, t)?,
+            );
+        }
+    }
+
+    let item_field = |id: &str, en: &str, ru: &str, read_only: bool, ty: FieldType| {
+        std_field(&format!("{id}:{FILTER_ITEM}"), en, ru, read_only, ty)
+    };
+    d.structures.push(Structure {
+        name: format!("{filter_path}.item"),
+        fields: vec![
+            item_field(
+                "-3",
+                "Use",
+                "Использование",
+                false,
+                FieldType::of(&[BOOLEAN]),
+            ),
+            item_field("-7", "Name", "Имя", true, FieldType::string(0)),
+            item_field(
+                "-6",
+                "ComparisonType",
+                "ВидСравнения",
+                false,
+                FieldType::of(&[COMPARISON_TYPE]),
+            ),
+            item_field("-2", "Value", "Значение", false, FieldType::default()),
+            item_field("-4", "ValueFrom", "ЗначениеС", false, FieldType::default()),
+            item_field("-5", "ValueTo", "ЗначениеПо", false, FieldType::default()),
+            std_field(
+                SOURCE_RECORD_KEY_ID,
+                "SourceRecordKey",
+                "ИсходныйКлючЗаписи",
+                true,
+                FieldType::of(&[RECORD_KEY]),
+            ),
+        ],
+    });
+    d.structures.push(Structure {
+        name: format!("{path}.item"),
+        fields: items,
+    });
+    d.structures.push(Structure {
+        name: filter_path.clone(),
+        fields: filter_fields,
+    });
+    d.collections.push(Collection {
+        name: filter_path.clone(),
+        item: format!("{filter_path}.item"),
+        line_no: None,
+    });
+    d.structures.push(Structure {
+        name: path.to_string(),
+        fields: vec![Field {
+            id: "-60001".into(),
+            name: Some("Filter".into()),
+            name_ru: Some("Отбор".into()),
+            read_only: true,
+            ty: FieldKind::Object(filter_path),
+        }],
+    });
+    d.collections.push(Collection {
+        name: path.to_string(),
+        item: format!("{path}.item"),
+        line_no: Some(RECORD_SET_LINE),
+    });
+    Ok(())
+}
+
 fn record_structure(
     cfg: &Configuration,
     o: &MdObject,
@@ -1602,7 +1961,22 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                 added_columns(cfg, &text, &a.name, &path, &mut d)?;
                 FieldKind::Object(path)
             }
-            [t] if t == "v8:ValueTable" || t == "v8:ValueTree" => {
+            _ if matches!(
+                classify_form_table_or_tree(cfg, &a.ty.types),
+                TableOrTreeKind::CompositeExcluded
+            ) =>
+            {
+                continue;
+            }
+            _ if matches!(
+                classify_form_table_or_tree(cfg, &a.ty.types),
+                TableOrTreeKind::Monotype { .. }
+            ) =>
+            {
+                let is_tree = matches!(
+                    classify_form_table_or_tree(cfg, &a.ty.types),
+                    TableOrTreeKind::Monotype { is_tree: true }
+                );
                 let item = format!("{path}.item");
                 let own = ids.get(&a.name);
                 let mut fields = Vec::new();
@@ -1610,12 +1984,19 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                     let id = own
                         .and_then(|l| l.iter().find(|(n, _)| *n == c.name))
                         .map_or(k as i64 + 1, |(_, id)| *id);
+                    let col_ty = match classify_form_table_or_tree(cfg, &c.ty.types) {
+                        TableOrTreeKind::CompositeExcluded => continue,
+                        TableOrTreeKind::Monotype { is_tree: col_tree } => {
+                            push_empty_collection(&mut d, format!("{path}.{}", c.name), col_tree)
+                        }
+                        TableOrTreeKind::Other => FieldKind::Value(form_type(cfg, &c.ty)?),
+                    };
                     fields.push(Field {
                         id: id.to_string(),
                         name: Some(c.name.clone()),
                         name_ru: None,
                         read_only: false,
-                        ty: FieldKind::Value(form_type(cfg, &c.ty)?),
+                        ty: col_ty,
                     });
                 }
                 d.structures.push(Structure {
@@ -1627,7 +2008,7 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                     item,
                     line_no: None,
                 };
-                if t == "v8:ValueTree" {
+                if is_tree {
                     d.trees.push(c);
                 } else {
                     d.collections.push(c);
@@ -1637,6 +2018,11 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
             [t] if record_manager_of(cfg, t).is_some() => {
                 let o = record_manager_of(cfg, t).ok_or(DescrError::UnknownForm)?;
                 record_structure(cfg, o, &path, &mut d)?;
+                FieldKind::Object(path)
+            }
+            [t] if record_set_of(cfg, t).is_some() => {
+                let o = record_set_of(cfg, t).ok_or(DescrError::UnknownForm)?;
+                record_set_structure(cfg, o, &path, &mut d)?;
                 FieldKind::Object(path)
             }
             [t] if t == "cfg:ConstantsSet" => {

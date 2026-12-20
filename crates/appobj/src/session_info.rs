@@ -1,6 +1,6 @@
 use crate::Application;
 use crate::exclusive::LiveSessionRecord;
-use crate::session::{AppKind, call_ctx};
+use crate::session::{AppKind, ClientConnectionSpeed, call_ctx};
 use bsl_vm::{
     Arg, CallResult, Execution, HostError, HostObject, MemberId, Registry, TypeId, Value,
 };
@@ -116,22 +116,27 @@ fn run_mode(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
 }
 
 fn client_connection_speed(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
-    let what = match call_ctx(ex).ok_or_else(outside_call)?.sess.app() {
-        AppKind::HttpService => {
-            return bsl_stdlib::api::system_enum_value("ClientConnectionSpeed", "Normal")
-                .ok_or_else(|| {
-                    HostError::not_implemented(
-                        "Глобальный контекст",
-                        "ПолучитьСкоростьКлиентскогоСоединения",
-                    )
-                    .into()
-                });
+    let sess = &call_ctx(ex).ok_or_else(outside_call)?.sess;
+    let value = match sess.app() {
+        AppKind::HttpService => "Normal",
+        AppKind::ThinClient => match sess.client_speed {
+            ClientConnectionSpeed::Normal => "Normal",
+            ClientConnectionSpeed::Low => "Low",
+            ClientConnectionSpeed::Unknown => return Ok(Value::Undefined),
+        },
+        AppKind::BackgroundJob => {
+            return Err(refused_speed(
+                "ПолучитьСкоростьКлиентскогоСоединения (фоновое задание)",
+            ));
         }
-        AppKind::BackgroundJob => "ПолучитьСкоростьКлиентскогоСоединения (фоновое задание)",
-        AppKind::Cli => "ПолучитьСкоростьКлиентскогоСоединения (CLI)",
-        AppKind::ThinClient => "ПолучитьСкоростьКлиентскогоСоединения (тонкий клиент)",
+        AppKind::Cli => return Err(refused_speed("ПолучитьСкоростьКлиентскогоСоединения (CLI)")),
     };
-    Err(HostError::not_implemented("Глобальный контекст", what).into())
+    bsl_stdlib::api::system_enum_value("ClientConnectionSpeed", value)
+        .ok_or_else(|| refused_speed("ПолучитьСкоростьКлиентскогоСоединения"))
+}
+
+fn refused_speed(what: &str) -> bsl_vm::CallError {
+    HostError::not_implemented("Глобальный контекст", what).into()
 }
 
 fn session_started_of(ex: &mut Execution, started: bsl_prim::BslDate) -> CallResult<Value> {

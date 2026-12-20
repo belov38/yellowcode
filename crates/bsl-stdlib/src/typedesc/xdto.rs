@@ -4,7 +4,7 @@ use super::{
 };
 use crate::xdto::{XdtoCodec, XdtoCtx, XdtoData, core, type_from_qname, type_qname};
 use bsl_lib::xdto::QName;
-use bsl_vm::{Exception, Execution, ObjRef, TypeId, TypeIdx, Value};
+use bsl_vm::{Arg, Exception, Execution, ObjRef, TypeId, TypeIdx, Value};
 use std::{mem::size_of, sync::Arc};
 
 struct Description;
@@ -53,62 +53,120 @@ fn write_admission(
 
 const NS_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
 
-const REF_KINDS: [(&str, bool); 10] = [
-    ("CatalogRef", true),
-    ("DocumentRef", true),
-    ("EnumRef", true),
-    ("ChartOfCharacteristicTypesRef", true),
-    ("ExchangePlanRef", true),
-    ("BusinessProcessRef", true),
-    ("BusinessProcessRoutePointRef", true),
-    ("TaskRef", true),
-    ("ChartOfAccountsRef", false),
-    ("ChartOfCalculationTypesRef", false),
+const REF_KINDS: [&str; 10] = [
+    "CatalogRef",
+    "DocumentRef",
+    "EnumRef",
+    "ChartOfCharacteristicTypesRef",
+    "ChartOfAccountsRef",
+    "ChartOfCalculationTypesRef",
+    "ExchangePlanRef",
+    "BusinessProcessRef",
+    "BusinessProcessRoutePointRef",
+    "TaskRef",
 ];
 
-fn observed_unknown_set(clark: &str) -> bool {
-    clark
-        .strip_prefix('{')
-        .and_then(|c| c.split_once('}'))
-        .is_some_and(|(ns, local)| ns == NS_CONFIG && !local.contains('.'))
+enum SetName<'a> {
+    Kinds(&'a [&'static str]),
+    Object(&'static str, &'a str),
 }
 
-fn set_types(ex: &Execution, clark: &str) -> Option<Result<Vec<TypeId>, &'static str>> {
+fn set_name(clark: &str) -> Option<(SetName<'_>, String)> {
     let (ns, local) = clark.strip_prefix('{')?.split_once('}')?;
     if ns != NS_CONFIG {
         return None;
     }
-    let kinds: Vec<(&'static str, bool)> = if local == "AnyRef" {
-        REF_KINDS.to_vec()
-    } else {
-        REF_KINDS
-            .iter()
-            .copied()
-            .filter(|(k, _)| *k == local)
-            .collect()
-    };
-    if kinds.is_empty() {
-        return None;
+    if matches!(local, "AnyRef" | "AnyIBRef") {
+        return Some((SetName::Kinds(&REF_KINDS), format!("{{{NS_CONFIG}}}AnyRef")));
     }
-    let types = ex.runtime().types();
-    let mut found = Vec::new();
-    for n in 0.. {
-        let t = TypeId(100_000 + n);
-        let Some(app) = types.app_type(t) else { break };
-        let Some(name) = app.xdto.as_ref().filter(|x| x.namespace == NS_CONFIG) else {
-            continue;
-        };
-        let Some((prefix, _)) = name.name.split_once('.') else {
-            continue;
-        };
-        if let Some((kind, observed)) = kinds.iter().find(|(k, _)| *k == prefix) {
-            if !observed {
-                return Some(Err(kind));
+    let name = if let Some(kind) = REF_KINDS.iter().position(|k| *k == local) {
+        SetName::Kinds(&REF_KINDS[kind..=kind])
+    } else if let Some(name) = local.strip_prefix("Characteristic.") {
+        SetName::Object("ПланыВидовХарактеристик", name)
+    } else {
+        SetName::Object("ОпределяемыеТипы", local.strip_prefix("DefinedType.")?)
+    };
+    Some((name, clark.to_owned()))
+}
+
+fn unexpanded_platform_set(clark: &str) -> bool {
+    clark
+        .strip_prefix('{')
+        .and_then(|c| c.split_once('}'))
+        .is_some_and(|(ns, local)| {
+            ns == NS_CONFIG
+                && !local.contains('.')
+                && ["Object", "RecordSet", "ValueManager"]
+                    .iter()
+                    .any(|suffix| local.ends_with(suffix))
+        })
+}
+
+struct SetTypes {
+    name: String,
+    types: Vec<TypeId>,
+    pattern: Option<TypeDescription>,
+}
+
+fn set_types(ex: &mut Execution, clark: &str) -> Result<Option<SetTypes>, Exception> {
+    let Some((set, name)) = set_name(clark) else {
+        return Ok(None);
+    };
+    match set {
+        SetName::Kinds(kinds) => {
+            let types = ex.runtime().types();
+            let mut found = Vec::new();
+            for n in 0.. {
+                let t = TypeId(100_000 + n);
+                let Some(app) = types.app_type(t) else { break };
+                let Some(xdto) = app.xdto.as_ref().filter(|x| x.namespace == NS_CONFIG) else {
+                    continue;
+                };
+                let Some((prefix, _)) = xdto.name.split_once('.') else {
+                    continue;
+                };
+                if kinds.contains(&prefix) {
+                    found.push(t);
+                }
             }
-            found.push(t);
+            Ok(Some(SetTypes {
+                name,
+                types: found,
+                pattern: None,
+            }))
+        }
+        SetName::Object(collection, object) => {
+            Ok(object_type(ex, collection, object)?.map(|td| SetTypes {
+                name,
+                types: td.types().to_vec(),
+                pattern: Some(td),
+            }))
         }
     }
-    Some(Ok(found))
+}
+
+fn object_type(
+    ex: &mut Execution,
+    collection: &str,
+    name: &str,
+) -> Result<Option<TypeDescription>, Exception> {
+    if name.is_empty() || !ex.runtime().has_global_prop("Метаданные") {
+        return Ok(None);
+    }
+    let md = ex.global_property("Метаданные")?;
+    let objects = ex.get_member(&md, collection)?;
+    let object = ex.call_method(&objects, "Найти", &mut [Arg::Val(Value::from(name))], true)?;
+    if matches!(object, Value::Undefined) {
+        return Ok(None);
+    }
+    let ty = ex.get_member(&object, "Тип")?;
+    match super::type_description_of(&ty) {
+        Some(td) => Ok(Some(td)),
+        None => Err(ex.error(bsl_vm::HostError::not_implemented(
+            "ОписаниеТипов",
+            &format!("набор типов {collection}.{name}: Тип объекта не описание типов"),
+        ))),
+    }
 }
 
 impl XdtoCodec for Description {
@@ -126,8 +184,8 @@ impl XdtoCodec for Description {
         let mut types = Vec::with_capacity(td.types().len());
         let mut of_sets = Vec::new();
         for set in td.sets() {
-            if let Some(Ok(set_types)) = set_types(ex, set) {
-                of_sets.extend(set_types);
+            if let Some(set) = set_types(ex, set)? {
+                of_sets.extend(set.types);
             }
         }
         ex.charge((td.types().len() as u64).saturating_mul(of_sets.len() as u64 + 1))?;
@@ -219,9 +277,11 @@ impl XdtoCodec for Description {
                 .ok_or_else(|| s.conversion_error(ex, lexical, &core("TypeDescription")))?;
             types.push(ty);
         }
+        let direct = types.len();
         let set_entries = prop(props, "TypeSet").unwrap_or_default();
         ex.charge(set_entries.len() as u64)?;
         let mut sets = Vec::new();
+        let mut patterns = Vec::new();
         for entry in set_entries {
             let XdtoData::Value { lexical, .. } = entry else {
                 return Err(s.mismatch(ex));
@@ -238,41 +298,38 @@ impl XdtoCodec for Description {
                 types.push(ty);
                 continue;
             }
-            match set_types(ex, lexical) {
-                Some(Ok(set)) => {
-                    ex.charge(set.len() as u64)?;
-                    s.account(
-                        ex,
-                        (set.len() as u64).saturating_mul(size_of::<TypeId>() as u64),
-                    )?;
-                    types
-                        .try_reserve(set.len())
-                        .map_err(|_| ex.out_of_memory())?;
-                    types.extend(set);
-                    sets.push(lexical.clone());
+            if let Some(set) = set_types(ex, lexical)? {
+                ex.charge(set.types.len() as u64)?;
+                s.account(
+                    ex,
+                    (set.types.len() as u64).saturating_mul(size_of::<TypeId>() as u64),
+                )?;
+                types
+                    .try_reserve(set.types.len())
+                    .map_err(|_| ex.out_of_memory())?;
+                types.extend(set.types);
+                if !sets.contains(&set.name) {
+                    sets.push(set.name);
                 }
-                Some(Err(kind)) => {
-                    return Err(ex.error(bsl_vm::HostError::not_implemented(
-                        "ОписаниеТипов",
-                        &format!("набор типов {kind} с объектами (нативно снят только пустой)"),
-                    )));
-                }
-                None if !observed_unknown_set(lexical) => {
-                    return Err(ex.error(bsl_vm::HostError::not_implemented(
-                        "ОписаниеТипов",
-                        &format!("набор типов {lexical} (нативно не снят)"),
-                    )));
-                }
-                None => {
-                    let detail = crate::xdto::text_for(
-                        ex,
-                        crate::bind::msg::XDTO_MAPPING_MISSING,
-                        std::slice::from_ref(lexical),
-                    );
-                    let e = crate::xdto::headed(crate::bind::msg::XDTO_TYPE_MAPPING, &detail);
-                    return Err(s.fail(e));
-                }
+                patterns.extend(set.pattern);
+                continue;
             }
+            if unexpanded_platform_set(lexical)
+                || (!lexical.starts_with(&format!("{{{NS_CONFIG}}}"))
+                    && type_from_qname(ex, lexical).is_some())
+            {
+                return Err(ex.error(bsl_vm::HostError::not_implemented(
+                    "ОписаниеТипов",
+                    &format!("набор типов {lexical} (нативно не снят)"),
+                )));
+            }
+            let detail = crate::xdto::text_for(
+                ex,
+                crate::bind::msg::XDTO_MAPPING_MISSING,
+                std::slice::from_ref(lexical),
+            );
+            let e = crate::xdto::headed(crate::bind::msg::XDTO_TYPE_MAPPING, &detail);
+            return Err(s.fail(e));
         }
         let mut number = None;
         let mut string = None;
@@ -284,50 +341,110 @@ impl XdtoCodec for Description {
             ("DateQualifiers", &mut date),
             ("BinaryDataQualifiers", &mut binary),
         ] {
-            if let Some(data) = prop(props, name).and_then(|values| values.first()) {
-                *target = Some(read_qualifier(ex, data, name, s)?);
+            if let Some(values) = prop(props, name) {
+                if values.len() > 1 {
+                    return Err(s.mismatch(ex));
+                }
+                if let Some(data) = values.first() {
+                    *target = Some(read_qualifier(ex, data, name, s)?);
+                }
             }
         }
+        let (number, string, date, binary) = widened(
+            &types[..direct],
+            &patterns,
+            (
+                number.and_then(|q| match q {
+                    Qualifier::Number(q) => Some(q),
+                    _ => None,
+                }),
+                string.and_then(|q| match q {
+                    Qualifier::String(q) => Some(q),
+                    _ => None,
+                }),
+                date.and_then(|q| match q {
+                    Qualifier::Date(q) => Some(q),
+                    _ => None,
+                }),
+                binary.and_then(|q| match q {
+                    Qualifier::Binary(q) => Some(q),
+                    _ => None,
+                }),
+            ),
+        );
         Ok(new_type_description(
-            TypeDescription::new(
-                &types,
-                number.and_then(|q| {
-                    if let Qualifier::Number(q) = q {
-                        Some(q)
-                    } else {
-                        None
-                    }
-                }),
-                string.and_then(|q| {
-                    if let Qualifier::String(q) = q {
-                        Some(q)
-                    } else {
-                        None
-                    }
-                }),
-                date.and_then(|q| {
-                    if let Qualifier::Date(q) = q {
-                        Some(q)
-                    } else {
-                        None
-                    }
-                }),
-                binary.and_then(|q| {
-                    if let Qualifier::Binary(q) = q {
-                        Some(q)
-                    } else {
-                        None
-                    }
-                }),
-                ex.runtime(),
-            )
-            .with_sets(sets),
+            TypeDescription::new(&types, number, string, date, binary, ex.runtime())
+                .with_sets(sets),
         ))
     }
 
     fn xdto_type(&self) -> QName {
         core("TypeDescription")
     }
+}
+
+type Quals = (
+    Option<NumberQualifiers>,
+    Option<StringQualifiers>,
+    Option<DateQualifiers>,
+    Option<BinaryQualifiers>,
+);
+
+fn widened(direct: &[TypeId], patterns: &[TypeDescription], read: Quals) -> Quals {
+    use super::qualifiers::{widen_date, widen_length, widen_number};
+    let binary = TypeId::of_catalog(idx("BinaryData"));
+    fn fold<Q: Copy>(
+        own: Option<Q>,
+        direct: bool,
+        sets: impl Iterator<Item = Q>,
+        widen: impl Fn(Q, Q) -> Q,
+        default: Q,
+    ) -> Option<Q> {
+        let mut acc = direct.then(|| own.unwrap_or(default));
+        for q in sets {
+            acc = Some(acc.map_or(q, |a| widen(a, q)));
+        }
+        acc.or(own)
+    }
+    let of = |t: TypeId| patterns.iter().filter(move |p| p.types().contains(&t));
+    let length = |a: StringQualifiers, b: StringQualifiers| {
+        let (length, allowed) = widen_length((a.length, a.allowed), (b.length, b.allowed));
+        StringQualifiers { length, allowed }
+    };
+    let blength = |a: BinaryQualifiers, b: BinaryQualifiers| {
+        let (length, allowed) = widen_length((a.length, a.allowed), (b.length, b.allowed));
+        BinaryQualifiers { length, allowed }
+    };
+    (
+        fold(
+            read.0,
+            direct.contains(&TypeId::NUMBER),
+            of(TypeId::NUMBER).map(TypeDescription::number),
+            widen_number,
+            NumberQualifiers::default(),
+        ),
+        fold(
+            read.1,
+            direct.contains(&TypeId::STRING),
+            of(TypeId::STRING).map(TypeDescription::string),
+            length,
+            StringQualifiers::default(),
+        ),
+        fold(
+            read.2,
+            direct.contains(&TypeId::DATE),
+            of(TypeId::DATE).map(TypeDescription::date),
+            widen_date,
+            DateQualifiers::default(),
+        ),
+        fold(
+            read.3,
+            direct.contains(&binary),
+            of(binary).map(TypeDescription::binary),
+            blength,
+            BinaryQualifiers::default(),
+        ),
+    )
 }
 
 fn prop<'a>(props: &'a [(String, Vec<XdtoData>)], name: &str) -> Option<&'a [XdtoData]> {

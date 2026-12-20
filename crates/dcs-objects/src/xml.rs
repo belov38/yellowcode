@@ -344,6 +344,7 @@ const RENAMES: &[(&str, &str, &str)] = &[
 ];
 
 pub(crate) const SKIPPED: &str = "\u{0}skipped structure items";
+pub(crate) const TOTAL_GROUPS: &str = "\u{0}groupings of a resource";
 
 pub(crate) const TEMPLATES: &str = "\u{0}layout templates";
 
@@ -978,13 +979,31 @@ fn plain_value(v: &Value) -> bool {
 }
 
 fn design_time_value(ex: &mut Execution, text: &str) -> Value {
+    const MANAGERS: &[(&str, &str)] = &[
+        ("Справочник", "Справочники"),
+        ("Документ", "Документы"),
+        ("Перечисление", "Перечисления"),
+        ("ПланВидовХарактеристик", "ПланыВидовХарактеристик"),
+        ("ПланСчетов", "ПланыСчетов"),
+        ("ПланВидовРасчета", "ПланыВидовРасчета"),
+        ("ПланОбмена", "ПланыОбмена"),
+        ("БизнесПроцесс", "БизнесПроцессы"),
+        ("Задача", "Задачи"),
+    ];
     let parts: Vec<&str> = text.split('.').collect();
-    if let ["Справочник", name, "ПустаяСсылка"] = parts.as_slice()
-        && let Ok(managers) = ex.global_property("Справочники")
+    if let [kind, name, item] = parts.as_slice()
+        && let Some((_, global)) = MANAGERS.iter().find(|(k, _)| k == kind)
+        && let Ok(managers) = ex.global_property(global)
         && let Ok(manager) = ex.get_member(&managers, name)
-        && let Ok(v) = ex.call_method(&manager, "ПустаяСсылка", &mut [], true)
     {
-        return v;
+        let v = if *item == "ПустаяСсылка" {
+            ex.call_method(&manager, item, &mut [], true)
+        } else {
+            ex.get_member(&manager, item)
+        };
+        if let Ok(v) = v {
+            return v;
+        }
     }
     Value::from(text)
 }
@@ -1300,6 +1319,10 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
         } else {
             None
         };
+        if key == "DataCompositionSchemaTotalField" && name == "group" {
+            node.assign(TOTAL_GROUPS, Value::Bool(true));
+            continue;
+        }
         if key == "DataCompositionSchema" && name == "dataSetLink" {
             node.assign(LINKS, Value::Bool(true));
             continue;

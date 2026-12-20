@@ -1,6 +1,9 @@
-use md_model::{ChildTag, Configuration, MdKind, MdObject, Value as MdValue};
+use md_model::{ChildTag, Configuration, MdKind, MdObject, TypeDescription, Value as MdValue};
 
-use super::dcs::{Field, FieldUse, Kind, answer, kind_of, quick_choice, write_field};
+use super::dcs::{
+    Field, FieldUse, Kind, answer, kind_of, quick_choice, quick_choice_refs, ref_object,
+    write_field,
+};
 use super::query::QueryError;
 
 fn unobserved(what: impl Into<String>) -> QueryError {
@@ -62,16 +65,56 @@ fn title_of_name(name: &str) -> String {
 fn tokens(q: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    for c in q.chars() {
+    let mut chars = q.chars().peekable();
+    while let Some(c) = chars.next() {
         if c.is_alphanumeric() || c == '_' || c == '&' {
+            cur.push(c);
+            continue;
+        }
+        if c == '.'
+            && !cur.is_empty()
+            && cur.chars().all(|d| d.is_ascii_digit())
+            && chars.peek().is_some_and(char::is_ascii_digit)
+        {
             cur.push(c);
             continue;
         }
         if !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
         }
-        if !c.is_whitespace() {
-            out.push(c.to_string());
+        match c {
+            '"' => {
+                let mut lit = String::from('"');
+                while let Some(d) = chars.next() {
+                    lit.push(d);
+                    if d == '"' {
+                        if chars.peek() == Some(&'"') {
+                            lit.push('"');
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out.push(lit);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for d in chars.by_ref() {
+                    if d == '\n' {
+                        break;
+                    }
+                }
+            }
+            '<' if matches!(chars.peek(), Some('=') | Some('>')) => {
+                let d = chars.next().unwrap_or_default();
+                out.push(format!("<{d}"));
+            }
+            '>' if chars.peek() == Some(&'=') => {
+                chars.next();
+                out.push(">=".to_string());
+            }
+            c if c.is_whitespace() => {}
+            c => out.push(c.to_string()),
         }
     }
     if !cur.is_empty() {
@@ -94,17 +137,49 @@ fn sources<'c>(cfg: &'c Configuration, t: &[String]) -> Result<Vec<Source<'c>>, 
     let mut out = Vec::new();
     let mut i = 0;
     while i + 2 < t.len() {
-        let after_from_join =
-            i > 0 && (is(&t[i - 1], "ИЗ") || is(&t[i - 1], "СОЕДИНЕНИЕ") || t[i - 1] == ",");
+        let after_from_join = i > 0
+            && (is(&t[i - 1], "ИЗ")
+                || is(&t[i - 1], "FROM")
+                || is(&t[i - 1], "СОЕДИНЕНИЕ")
+                || is(&t[i - 1], "JOIN")
+                || t[i - 1] == ",");
         if !after_from_join {
             i += 1;
             continue;
         }
         let kind = match t[i].as_str() {
-            w if is(w, "Справочник") => MdKind::Catalog,
-            w if is(w, "Документ") => MdKind::Document,
-            w if is(w, "РегистрНакопления") => MdKind::AccumulationRegister,
-            w if is(w, "РегистрСведений") => MdKind::InformationRegister,
+            w if is(w, "Справочник") || is(w, "Catalog") => MdKind::Catalog,
+            w if is(w, "Документ") || is(w, "Document") => MdKind::Document,
+            w if is(w, "Перечисление") || is(w, "Enum") => MdKind::Enum,
+            w if is(w, "ПланВидовХарактеристик") || is(w, "ChartOfCharacteristicTypes") => {
+                MdKind::ChartOfCharacteristicTypes
+            }
+            w if is(w, "ПланСчетов") || is(w, "ChartOfAccounts") => {
+                MdKind::ChartOfAccounts
+            }
+            w if is(w, "ПланВидовРасчета") || is(w, "ChartOfCalculationTypes") => {
+                MdKind::ChartOfCalculationTypes
+            }
+            w if is(w, "ПланОбмена") || is(w, "ExchangePlan") => MdKind::ExchangePlan,
+            w if is(w, "БизнесПроцесс") || is(w, "BusinessProcess") => {
+                MdKind::BusinessProcess
+            }
+            w if is(w, "Задача") || is(w, "Task") => MdKind::Task,
+            w if is(w, "ЖурналДокументов") || is(w, "DocumentJournal") => {
+                MdKind::DocumentJournal
+            }
+            w if is(w, "РегистрНакопления") || is(w, "AccumulationRegister") => {
+                MdKind::AccumulationRegister
+            }
+            w if is(w, "РегистрСведений") || is(w, "InformationRegister") => {
+                MdKind::InformationRegister
+            }
+            w if is(w, "РегистрБухгалтерии") || is(w, "AccountingRegister") => {
+                MdKind::AccountingRegister
+            }
+            w if is(w, "РегистрРасчета") || is(w, "CalculationRegister") => {
+                MdKind::CalculationRegister
+            }
             _ => {
                 i += 1;
                 continue;
@@ -143,13 +218,15 @@ fn sources<'c>(cfg: &'c Configuration, t: &[String]) -> Result<Vec<Source<'c>>, 
                 }
             }
         }
-        let alias = if t.get(j).is_some_and(|w| is(w, "КАК")) {
+        let alias = if t.get(j).is_some_and(|w| is(w, "КАК") || is(w, "AS")) {
             let a = t
                 .get(j + 1)
                 .cloned()
                 .ok_or_else(|| unobserved("a source without an alias"))?;
             j += 2;
             a
+        } else if let Some(tb) = &table {
+            format!("{name}{tb}")
         } else {
             name.clone()
         };
@@ -166,7 +243,7 @@ fn sources<'c>(cfg: &'c Configuration, t: &[String]) -> Result<Vec<Source<'c>>, 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ColExpr {
     Path(Vec<String>),
-    Numeric,
+    Expr(Vec<String>),
 }
 
 fn split_top_level_commas(slice: &[String]) -> Vec<&[String]> {
@@ -207,13 +284,31 @@ fn parse_dotted_path(expr: &[String]) -> Option<Vec<String>> {
     (parts.len() >= 2).then_some(parts)
 }
 
-fn parse_select_list(slice: &[String]) -> Result<Vec<(String, ColExpr)>, QueryError> {
+fn parse_select_list(mut slice: &[String]) -> Result<Vec<(String, ColExpr)>, QueryError> {
+    loop {
+        match slice.first().map(String::as_str) {
+            Some(w)
+                if is(w, "РАЗЛИЧНЫЕ")
+                    || is(w, "DISTINCT")
+                    || is(w, "РАЗРЕШЕННЫЕ")
+                    || is(w, "ALLOWED") =>
+            {
+                slice = &slice[1..];
+            }
+            Some(w) if (is(w, "ПЕРВЫЕ") || is(w, "TOP")) && slice.len() >= 2 => {
+                slice = &slice[2..];
+            }
+            _ => break,
+        }
+    }
     let mut out = Vec::new();
     for item in split_top_level_commas(slice) {
         if item.is_empty() {
             continue;
         }
-        let (expr_slice, name) = if item.len() >= 3 && is(&item[item.len() - 2], "КАК") {
+        let (expr_slice, name) = if item.len() >= 3
+            && (is(&item[item.len() - 2], "КАК") || is(&item[item.len() - 2], "AS"))
+        {
             (&item[..item.len() - 2], item[item.len() - 1].clone())
         } else {
             (item, item.last().cloned().unwrap_or_default())
@@ -223,7 +318,10 @@ fn parse_select_list(slice: &[String]) -> Result<Vec<(String, ColExpr)>, QueryEr
             continue;
         }
         if expr_slice.len() >= 4
-            && (is(&expr_slice[0], "МАКСИМУМ") || is(&expr_slice[0], "МИНИМУМ"))
+            && (is(&expr_slice[0], "МАКСИМУМ")
+                || is(&expr_slice[0], "МИНИМУМ")
+                || is(&expr_slice[0], "MAX")
+                || is(&expr_slice[0], "MIN"))
             && expr_slice[1] == "("
             && expr_slice[expr_slice.len() - 1] == ")"
             && let Some(parts) = parse_dotted_path(&expr_slice[2..expr_slice.len() - 1])
@@ -231,19 +329,7 @@ fn parse_select_list(slice: &[String]) -> Result<Vec<(String, ColExpr)>, QueryEr
             out.push((name, ColExpr::Path(parts)));
             continue;
         }
-        let has_arith = expr_slice
-            .iter()
-            .any(|w| matches!(w.as_str(), "*" | "/" | "+" | "-"))
-            || expr_slice
-                .first()
-                .is_some_and(|w| is(w, "ВЫБОР") || is(w, "КОЛИЧЕСТВО") || is(w, "СРЕДНЕЕ"));
-        if has_arith {
-            out.push((name, ColExpr::Numeric));
-            continue;
-        }
-        return Err(unobserved(format!(
-            "the column {name} of an expression of the query"
-        )));
+        out.push((name, ColExpr::Expr(expr_slice.to_vec())));
     }
     Ok(out)
 }
@@ -251,7 +337,7 @@ fn parse_select_list(slice: &[String]) -> Result<Vec<(String, ColExpr)>, QueryEr
 fn columns(t: &[String]) -> Result<Vec<(String, ColExpr)>, QueryError> {
     let start = t
         .iter()
-        .position(|w| is(w, "ВЫБРАТЬ"))
+        .position(|w| is(w, "ВЫБРАТЬ") || is(w, "SELECT"))
         .ok_or_else(|| unobserved("a query without ВЫБРАТЬ"))?;
     let mut depth = 0usize;
     let mut end = None;
@@ -259,7 +345,7 @@ fn columns(t: &[String]) -> Result<Vec<(String, ColExpr)>, QueryError> {
         match w.as_str() {
             "(" => depth += 1,
             ")" => depth = depth.saturating_sub(1),
-            _ if depth == 0 && is(w, "ИЗ") => {
+            _ if depth == 0 && (is(w, "ИЗ") || is(w, "FROM")) => {
                 end = Some(idx);
                 break;
             }
@@ -274,7 +360,7 @@ fn subquery_columns(t: &[String]) -> Vec<(String, ColExpr)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 1 < t.len() {
-        if t[i] == "(" && is(&t[i + 1], "ВЫБРАТЬ") {
+        if t[i] == "(" && (is(&t[i + 1], "ВЫБРАТЬ") || is(&t[i + 1], "SELECT")) {
             let start = i + 2;
             let mut depth = 1usize;
             let mut iz_pos = None;
@@ -287,7 +373,7 @@ fn subquery_columns(t: &[String]) -> Vec<(String, ColExpr)> {
                             break;
                         }
                     }
-                    _ if depth == 1 && is(w, "ИЗ") => {
+                    _ if depth == 1 && (is(w, "ИЗ") || is(w, "FROM")) => {
                         iz_pos = Some(idx);
                         break;
                     }
@@ -303,6 +389,992 @@ fn subquery_columns(t: &[String]) -> Vec<(String, ColExpr)> {
         i += 1;
     }
     out
+}
+
+#[derive(Clone, Debug, Default)]
+struct ETy {
+    num: Option<(u32, u32, bool)>,
+    string: Option<(u32, bool)>,
+    date: u8,
+    boolean: bool,
+    refs: Vec<String>,
+    null: bool,
+    uuid: bool,
+    type_value: bool,
+    undefined: bool,
+    unknown: Option<String>,
+}
+
+impl ETy {
+    fn num(digits: u32, fraction: u32, nonnegative: bool) -> Self {
+        let digits = digits.min(64);
+        let fraction = if digits == 0 { 0 } else { fraction.min(digits) };
+        ETy {
+            num: Some((digits, fraction, nonnegative)),
+            ..Self::default()
+        }
+    }
+    fn string(len: u32, fixed: bool) -> Self {
+        ETy {
+            string: Some((len, fixed && len > 0)),
+            ..Self::default()
+        }
+    }
+    fn date(mask: u8) -> Self {
+        ETy {
+            date: mask,
+            ..Self::default()
+        }
+    }
+    fn boolean() -> Self {
+        ETy {
+            boolean: true,
+            ..Self::default()
+        }
+    }
+    fn unknown(what: impl Into<String>) -> Self {
+        ETy {
+            unknown: Some(what.into()),
+            ..Self::default()
+        }
+    }
+    fn atoms(&self) -> usize {
+        usize::from(self.num.is_some())
+            + usize::from(self.string.is_some())
+            + usize::from(self.date != 0)
+            + usize::from(self.boolean)
+            + self.refs.len()
+            + usize::from(self.null)
+            + usize::from(self.uuid)
+            + usize::from(self.type_value)
+            + usize::from(self.undefined)
+    }
+    fn is_empty(&self) -> bool {
+        self.atoms() == 0 && self.unknown.is_none()
+    }
+    fn null_only(&self) -> bool {
+        self.null && self.atoms() == 1 && self.unknown.is_none()
+    }
+    fn merge(&mut self, o: &ETy) {
+        self.num = match (self.num, o.num) {
+            (Some((d1, f1, n1)), Some((d2, f2, n2))) => Some(if d1 == 0 || d2 == 0 {
+                (0, 0, n1 && n2)
+            } else {
+                let fraction = f1.max(f2);
+                let digits = ((d1 - f1).max(d2 - f2) + fraction).min(64);
+                (digits, fraction.min(digits), n1 && n2)
+            }),
+            (a, b) => a.or(b),
+        };
+        self.string = match (self.string, o.string) {
+            (Some((l1, x1)), Some((l2, x2))) => {
+                let len = if l1 == 0 || l2 == 0 { 0 } else { l1.max(l2) };
+                Some((len, x1 && x2 && len > 0))
+            }
+            (a, b) => a.or(b),
+        };
+        self.date |= o.date;
+        self.boolean |= o.boolean;
+        for r in &o.refs {
+            push_unique_ref(&mut self.refs, r.clone());
+        }
+        self.null |= o.null;
+        self.uuid |= o.uuid;
+        self.type_value |= o.type_value;
+        self.undefined |= o.undefined;
+        if self.unknown.is_none() {
+            self.unknown.clone_from(&o.unknown);
+        }
+    }
+    fn from_kind(k: Kind) -> Self {
+        match k {
+            Kind::Str(n) => Self::string(n, false),
+            Kind::FixedStr(n) => Self::string(n, true),
+            Kind::Num {
+                digits,
+                fraction,
+                nonnegative,
+            } => Self::num(digits, fraction, nonnegative),
+            Kind::Date(f) => Self::date(match f {
+                "Date" => 1,
+                "Time" => 2,
+                _ => 3,
+            }),
+            Kind::Bool => Self::boolean(),
+            Kind::Ref(r) => ETy {
+                refs: vec![r],
+                ..Self::default()
+            },
+            Kind::Refs(rs) => ETy {
+                refs: rs,
+                ..Self::default()
+            },
+            Kind::RefOrFixedStr(r, n) => ETy {
+                refs: vec![r],
+                string: Some((n, true)),
+                ..Self::default()
+            },
+            Kind::Uuid => ETy {
+                uuid: true,
+                ..Self::default()
+            },
+            k => Self::unknown(format!("a field of the kind {k:?} in an expression")),
+        }
+    }
+    fn from_typed(t: Result<Typed<'_>, QueryError>) -> Self {
+        match t {
+            Ok(Typed::Value(k, _, _)) => Self::from_kind(k),
+            Ok(Typed::Storage) => Self::unknown("a value storage in an expression"),
+            Err(e) => Self::unknown(error_text(&e)),
+        }
+    }
+    fn into_kind(mut self, column: &str) -> Result<Kind, QueryError> {
+        let refuse = |what: String| unobserved(format!("the column {column} of the query: {what}"));
+        if let Some(u) = self.unknown.take() {
+            return Err(refuse(u));
+        }
+        self.undefined = false;
+        if self.null {
+            return Err(refuse("a type with NULL".to_string()));
+        }
+        if self.type_value {
+            return Err(refuse("the type Тип".to_string()));
+        }
+        let ETy {
+            num,
+            string,
+            date,
+            boolean,
+            refs,
+            uuid,
+            ..
+        } = self;
+        let prims = usize::from(num.is_some())
+            + usize::from(string.is_some())
+            + usize::from(date != 0)
+            + usize::from(boolean)
+            + usize::from(uuid);
+        match (prims, refs.len()) {
+            (0, 0) => Err(refuse("an empty type".to_string())),
+            (0, 1) => Ok(Kind::Ref(refs.into_iter().next().unwrap_or_default())),
+            (0, _) => Ok(Kind::Refs(refs)),
+            (1, 1) if matches!(string, Some((n, true)) if n > 0) => Ok(Kind::RefOrFixedStr(
+                refs.into_iter().next().unwrap_or_default(),
+                string.map_or(0, |(n, _)| n),
+            )),
+            (1, 0) => Ok(if let Some((digits, fraction, nonnegative)) = num {
+                Kind::Num {
+                    digits,
+                    fraction,
+                    nonnegative,
+                }
+            } else if let Some((n, fixed)) = string {
+                if fixed {
+                    Kind::FixedStr(n)
+                } else {
+                    Kind::Str(n)
+                }
+            } else if date != 0 {
+                Kind::Date(match date {
+                    1 => "Date",
+                    2 => "Time",
+                    _ => "DateTime",
+                })
+            } else if boolean {
+                Kind::Bool
+            } else {
+                Kind::Uuid
+            }),
+            _ => Err(refuse("a composite type".to_string())),
+        }
+    }
+}
+
+fn error_text(e: &QueryError) -> String {
+    match e {
+        QueryError::Request(t)
+        | QueryError::Unobserved(t)
+        | QueryError::Code(t)
+        | QueryError::Raised(t) => t.clone(),
+        QueryError::Cancelled => "a cancel".to_string(),
+    }
+}
+
+fn path_typed<'c>(
+    cfg: &'c Configuration,
+    sources: &[Source<'c>],
+    parts: &[String],
+) -> Result<Typed<'c>, QueryError> {
+    let source = sources
+        .iter()
+        .find(|s| is(&s.alias, &parts[0]))
+        .ok_or_else(|| unobserved(format!("the source {}", parts[0])))?;
+    let is_register = matches!(
+        source.object.kind,
+        MdKind::AccumulationRegister
+            | MdKind::InformationRegister
+            | MdKind::AccountingRegister
+            | MdKind::CalculationRegister
+    );
+    if let Some(ts_name) = source.table.as_deref()
+        && let Some(ts) = child(source.object, ChildTag::TabularSection, ts_name)
+    {
+        Ok(tabular_section_path(cfg, source.object, ts, &parts[1..])?.typed)
+    } else if !is_register && source.table.is_none() {
+        Ok(object_path(cfg, source.object, &parts[1..])?.typed)
+    } else if parts.len() > 2 {
+        match register_field(cfg, source.object, source.table.as_deref(), &parts[1])? {
+            Typed::Value(k, _, _) => Ok(deref_kind(cfg, &k, &parts[2..])?.typed),
+            Typed::Storage => Err(unobserved(format!("the fields of {}", parts.join(".")))),
+        }
+    } else if parts.len() == 2 {
+        register_field(cfg, source.object, source.table.as_deref(), &parts[1])
+    } else {
+        Err(unobserved(format!("the path {}", parts.join("."))))
+    }
+}
+
+fn table_ref(cfg: &Configuration, kind: &str, name: &str) -> Option<String> {
+    const KINDS: [(&str, &str, &str); 9] = [
+        ("Справочник", "Catalog", "CatalogRef"),
+        ("Документ", "Document", "DocumentRef"),
+        ("Перечисление", "Enum", "EnumRef"),
+        (
+            "ПланВидовХарактеристик",
+            "ChartOfCharacteristicTypes",
+            "ChartOfCharacteristicTypesRef",
+        ),
+        ("ПланСчетов", "ChartOfAccounts", "ChartOfAccountsRef"),
+        (
+            "ПланВидовРасчета",
+            "ChartOfCalculationTypes",
+            "ChartOfCalculationTypesRef",
+        ),
+        ("ПланОбмена", "ExchangePlan", "ExchangePlanRef"),
+        ("БизнесПроцесс", "BusinessProcess", "BusinessProcessRef"),
+        ("Задача", "Task", "TaskRef"),
+    ];
+    let (_, _, prefix) = KINDS.iter().find(|(r, e, _)| is(kind, r) || is(kind, e))?;
+    let o = ref_object(cfg, &format!("{prefix}.{name}"))?;
+    Some(format!("{prefix}.{}", o.name))
+}
+
+fn compat_before_8_3_8(cfg: &Configuration) -> bool {
+    let text = cfg
+        .props
+        .iter()
+        .find(|p| p.name == "CompatibilityMode")
+        .and_then(|p| match &p.value {
+            MdValue::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let d: Vec<u32> = text
+        .trim_start_matches("Version")
+        .split('_')
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    !d.is_empty() && d.as_slice() < [8, 3, 8].as_slice()
+}
+
+fn expr_kind(
+    cfg: &Configuration,
+    sources: &[Source<'_>],
+    toks: &[String],
+    column: &str,
+) -> Result<Kind, QueryError> {
+    let mut p = ExprParser {
+        cfg,
+        sources,
+        t: toks,
+        i: 0,
+        old_division: compat_before_8_3_8(cfg),
+    };
+    let ty = p.or();
+    if p.i < toks.len() {
+        return Err(unobserved(format!(
+            "the column {column} of the query: the expression after {}",
+            toks[p.i]
+        )));
+    }
+    ty.into_kind(column)
+}
+
+struct ExprParser<'a, 'c> {
+    cfg: &'c Configuration,
+    sources: &'a [Source<'c>],
+    t: &'a [String],
+    i: usize,
+    old_division: bool,
+}
+
+impl<'a, 'c> ExprParser<'a, 'c> {
+    fn peek(&self) -> Option<&str> {
+        self.t.get(self.i).map(String::as_str)
+    }
+    fn peek_at(&self, k: usize) -> Option<&str> {
+        self.t.get(self.i + k).map(String::as_str)
+    }
+    fn at(&self, ru: &str, en: &str) -> bool {
+        self.peek().is_some_and(|w| is(w, ru) || is(w, en))
+    }
+    fn eat(&mut self, ru: &str, en: &str) -> bool {
+        let yes = self.at(ru, en);
+        if yes {
+            self.i += 1;
+        }
+        yes
+    }
+    fn eat_sign(&mut self, s: &str) -> bool {
+        let yes = self.peek() == Some(s);
+        if yes {
+            self.i += 1;
+        }
+        yes
+    }
+    fn skip_group(&mut self) {
+        let mut depth = 0usize;
+        let t = self.t;
+        while let Some(w) = t.get(self.i) {
+            self.i += 1;
+            match w.as_str() {
+                "(" => depth += 1,
+                ")" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn or(&mut self) -> ETy {
+        let a = self.and();
+        if !self.at("ИЛИ", "OR") {
+            return a;
+        }
+        while self.eat("ИЛИ", "OR") {
+            self.and();
+        }
+        ETy::boolean()
+    }
+
+    fn and(&mut self) -> ETy {
+        let a = self.not();
+        if !self.at("И", "AND") {
+            return a;
+        }
+        while self.eat("И", "AND") {
+            self.not();
+        }
+        ETy::boolean()
+    }
+
+    fn not(&mut self) -> ETy {
+        if self.eat("НЕ", "NOT") {
+            self.not();
+            return ETy::boolean();
+        }
+        self.cmp()
+    }
+
+    fn cmp(&mut self) -> ETy {
+        let a = self.add();
+        if matches!(self.peek(), Some("=" | "<>" | "<" | ">" | "<=" | ">=")) {
+            self.i += 1;
+            self.add();
+            return ETy::boolean();
+        }
+        let negated = self.at("НЕ", "NOT")
+            && self.peek_at(1).is_some_and(|w| {
+                ["В", "IN", "МЕЖДУ", "BETWEEN", "ПОДОБНО", "LIKE"]
+                    .iter()
+                    .any(|k| is(w, k))
+            });
+        if negated {
+            self.i += 1;
+        }
+        if self.eat("В", "IN") {
+            self.eat("ИЕРАРХИИ", "HIERARCHY");
+            if self.peek() == Some("(") {
+                self.skip_group();
+            }
+            return ETy::boolean();
+        }
+        if self.eat("МЕЖДУ", "BETWEEN") {
+            self.add();
+            self.eat("И", "AND");
+            self.add();
+            return ETy::boolean();
+        }
+        if self.eat("ПОДОБНО", "LIKE") {
+            self.add();
+            if self.eat("СПЕЦСИМВОЛ", "ESCAPE") {
+                self.add();
+            }
+            return ETy::boolean();
+        }
+        if self.eat("ЕСТЬ", "IS") {
+            self.eat("НЕ", "NOT");
+            self.eat("NULL", "NULL");
+            return ETy::boolean();
+        }
+        if self.eat("ССЫЛКА", "REFS") {
+            while self
+                .peek()
+                .is_some_and(|w| w == "." || w.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                && !self.at("И", "AND")
+                && !self.at("ИЛИ", "OR")
+                && !self.at("ТОГДА", "THEN")
+            {
+                self.i += 1;
+            }
+            return ETy::boolean();
+        }
+        a
+    }
+
+    fn add(&mut self) -> ETy {
+        let mut acc = self.mul();
+        loop {
+            if self.peek() == Some("+") {
+                let mut operands = vec![acc];
+                while self.eat_sign("+") {
+                    operands.push(self.mul());
+                }
+                acc = plus(operands);
+            } else if self.eat_sign("-") {
+                self.mul();
+                acc = minus(acc);
+            } else {
+                return acc;
+            }
+        }
+    }
+
+    fn mul(&mut self) -> ETy {
+        let mut acc = self.unary();
+        loop {
+            if self.eat_sign("*") {
+                self.unary();
+                acc = ETy::num(0, 0, false);
+            } else if self.eat_sign("/") {
+                self.unary();
+                acc = if self.old_division {
+                    minus(acc)
+                } else {
+                    ETy::num(0, 0, false)
+                };
+            } else {
+                return acc;
+            }
+        }
+    }
+
+    fn unary(&mut self) -> ETy {
+        if self.eat_sign("-") {
+            let a = self.unary();
+            if a.is_empty() {
+                return a;
+            }
+            return ETy::num(0, 0, false);
+        }
+        let a = self.primary();
+        self.deref(a)
+    }
+
+    fn deref(&mut self, a: ETy) -> ETy {
+        let mut names = Vec::new();
+        while self.peek() == Some(".")
+            && self
+                .peek_at(1)
+                .is_some_and(|w| w.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        {
+            names.push(self.t[self.i + 1].clone());
+            self.i += 2;
+        }
+        if names.is_empty() {
+            return a;
+        }
+        if a.unknown.is_some() {
+            return a;
+        }
+        let kind = match a.refs.as_slice() {
+            [] => return ETy::unknown(format!("the field {} of a value", names.join("."))),
+            [r] => Kind::Ref(r.clone()),
+            rs => Kind::Refs(rs.to_vec()),
+        };
+        ETy::from_typed(deref_kind(self.cfg, &kind, &names).map(|r| r.typed))
+    }
+
+    fn args(&mut self) -> Vec<&'a [String]> {
+        let t = self.t;
+        let start = self.i + 1;
+        self.skip_group();
+        let end = self.i.saturating_sub(1).max(start);
+        let inner = &t[start..end];
+        if inner.is_empty() {
+            Vec::new()
+        } else {
+            split_top_level_commas(inner)
+        }
+    }
+
+    fn sub(&self, toks: &'a [String]) -> ETy {
+        let mut p = ExprParser {
+            cfg: self.cfg,
+            sources: self.sources,
+            t: toks,
+            i: 0,
+            old_division: self.old_division,
+        };
+        let ty = p.or();
+        if p.i < toks.len() {
+            return ETy::unknown(format!("the expression after {}", toks[p.i]));
+        }
+        ty
+    }
+
+    fn primary(&mut self) -> ETy {
+        let Some(w) = self.peek().map(str::to_string) else {
+            return ETy::unknown("an expression without an operand");
+        };
+        if let Some(body) = w.strip_prefix('"') {
+            self.i += 1;
+            let len = body
+                .strip_suffix('"')
+                .unwrap_or(body)
+                .replace("\"\"", "\"")
+                .chars()
+                .count() as u32;
+            return ETy::string(
+                if len <= 1 {
+                    1
+                } else if len <= 1024 {
+                    len
+                } else {
+                    0
+                },
+                false,
+            );
+        }
+        if w.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+            return ETy::num(0, 0, false);
+        }
+        if w.starts_with('&') {
+            self.i += 1;
+            return ETy::unknown(format!("the parameter {w}"));
+        }
+        if w == "(" {
+            if self
+                .peek_at(1)
+                .is_some_and(|n| is(n, "ВЫБРАТЬ") || is(n, "SELECT"))
+            {
+                self.skip_group();
+                return ETy::unknown("a subquery");
+            }
+            self.i += 1;
+            let a = self.or();
+            if !self.eat_sign(")") {
+                return ETy::unknown("an unclosed parenthesis");
+            }
+            return a;
+        }
+        if is(&w, "ИСТИНА") || is(&w, "TRUE") || is(&w, "ЛОЖЬ") || is(&w, "FALSE") {
+            self.i += 1;
+            return ETy::boolean();
+        }
+        if is(&w, "NULL") {
+            self.i += 1;
+            return ETy {
+                null: true,
+                ..ETy::default()
+            };
+        }
+        if is(&w, "НЕОПРЕДЕЛЕНО") || is(&w, "UNDEFINED") {
+            self.i += 1;
+            return ETy {
+                undefined: true,
+                ..ETy::default()
+            };
+        }
+        if is(&w, "ВЫБОР") || is(&w, "CASE") {
+            self.i += 1;
+            return self.case();
+        }
+        if !w.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            self.i += 1;
+            return ETy::unknown(format!("the sign {w}"));
+        }
+        if self.peek_at(1) == Some("(") {
+            self.i += 1;
+            return self.call(&w);
+        }
+        let mut parts = vec![w.clone()];
+        self.i += 1;
+        if !self.sources.iter().any(|s| is(&s.alias, &w)) {
+            return ETy::unknown(format!("the name {w}"));
+        }
+        while self.peek() == Some(".")
+            && self
+                .peek_at(1)
+                .is_some_and(|n| n.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        {
+            parts.push(self.t[self.i + 1].clone());
+            self.i += 2;
+        }
+        if parts.len() < 2 {
+            return ETy::unknown(format!("the source {w} as a value"));
+        }
+        ETy::from_typed(path_typed(self.cfg, self.sources, &parts))
+    }
+
+    fn case(&mut self) -> ETy {
+        let mut thens = Vec::new();
+        while self.eat("КОГДА", "WHEN") {
+            self.or();
+            if !self.eat("ТОГДА", "THEN") {
+                return ETy::unknown("ВЫБОР without ТОГДА");
+            }
+            thens.push(self.or());
+        }
+        let otherwise = if self.eat("ИНАЧЕ", "ELSE") {
+            Some(self.or())
+        } else {
+            None
+        };
+        if !self.eat("КОНЕЦ", "END") || thens.is_empty() {
+            return ETy::unknown("ВЫБОР without КОНЕЦ");
+        }
+        let (mut acc, rest) = match otherwise {
+            Some(e) if !e.null_only() => (e, &thens[..]),
+            _ => {
+                let k = thens
+                    .iter()
+                    .position(|t| !t.null_only())
+                    .unwrap_or(thens.len() - 1);
+                (thens[k].clone(), &thens[k + 1..])
+            }
+        };
+        let mut any_empty = acc.is_empty();
+        for b in rest {
+            acc.merge(b);
+            any_empty |= b.is_empty();
+        }
+        if any_empty && acc.atoms() == 1 {
+            acc.undefined = true;
+        }
+        acc
+    }
+
+    fn call(&mut self, name: &str) -> ETy {
+        let f = |ru: &str, en: &str| is(name, ru) || is(name, en);
+        if f("СУММА", "SUM") || f("СРЕДНЕЕ", "AVG") {
+            self.skip_group();
+            return ETy::num(0, 0, false);
+        }
+        if f("КОЛИЧЕСТВО", "COUNT") {
+            self.skip_group();
+            return ETy::num(0, 0, true);
+        }
+        let args = self.args();
+        let n = args.len();
+        let arg = |k: usize| -> ETy {
+            args.get(k).map_or_else(
+                || ETy::unknown(format!("{name} without an argument")),
+                |a| {
+                    let a = match a.first() {
+                        Some(w) if is(w, "РАЗЛИЧНЫЕ") || is(w, "DISTINCT") => &a[1..],
+                        _ => a,
+                    };
+                    self.sub(a)
+                },
+            )
+        };
+        let unit = |k: usize| -> Option<String> {
+            match args.get(k) {
+                Some([w]) => Some(w.clone()),
+                _ => None,
+            }
+        };
+        let int_literal = |k: usize| -> Option<i64> {
+            match args.get(k)? {
+                [w] => w.parse().ok(),
+                [m, w] if m == "-" => w.parse::<i64>().ok().map(|v| -v),
+                _ => None,
+            }
+        };
+        let digits = |a: &ETy| a.num.unwrap_or((0, 0, false));
+        if f("МАКСИМУМ", "MAX") || f("МИНИМУМ", "MIN") {
+            return arg(0);
+        }
+        if f("РАЗНОСТЬДАТ", "DATEDIFF")
+            || f("ДЛИНАСТРОКИ", "STRINGLENGTH")
+            || f("СТРНАЙТИ", "STRFIND")
+            || f("РАЗМЕРХРАНИМЫХДАННЫХ", "STOREDDATASIZE")
+        {
+            return ETy::num(12, 0, false);
+        }
+        if f("НАЧАЛОПЕРИОДА", "BEGINOFPERIOD") {
+            let short = unit(1).is_some_and(|u| {
+                ["СЕКУНДА", "SECOND", "МИНУТА", "MINUTE", "ЧАС", "HOUR"]
+                    .iter()
+                    .any(|k| is(&u, k))
+            });
+            return ETy::date(if short { 3 } else { 1 });
+        }
+        if f("КОНЕЦПЕРИОДА", "ENDOFPERIOD") || f("ДОБАВИТЬКДАТЕ", "DATEADD")
+        {
+            return ETy::date(3);
+        }
+        for (ru, en, d) in [
+            ("ГОД", "YEAR", 4),
+            ("ДЕНЬГОДА", "DAYOFYEAR", 3),
+            ("МЕСЯЦ", "MONTH", 2),
+            ("ДЕНЬ", "DAY", 2),
+            ("НЕДЕЛЯ", "WEEK", 2),
+            ("ЧАС", "HOUR", 2),
+            ("МИНУТА", "MINUTE", 2),
+            ("СЕКУНДА", "SECOND", 2),
+            ("КВАРТАЛ", "QUARTER", 1),
+            ("ДЕНЬНЕДЕЛИ", "WEEKDAY", 1),
+        ] {
+            if f(ru, en) {
+                return ETy::num(d, 0, true);
+            }
+        }
+        if f("ДАТАВРЕМЯ", "DATETIME") {
+            return ETy::date(if n == 6 { 3 } else { 1 });
+        }
+        if f("ПОДСТРОКА", "SUBSTRING") {
+            return match int_literal(2) {
+                Some(len) if len >= 1 => ETy::string(len.min(i64::from(u32::MAX)) as u32, false),
+                Some(_) => arg(0),
+                None if args
+                    .get(2)
+                    .is_some_and(|a| a.iter().any(|w| w.starts_with('&'))) =>
+                {
+                    ETy::unknown("ПОДСТРОКА of a length given by a parameter")
+                }
+                None => ETy::string(0, false),
+            };
+        }
+        if f("ЛЕВ", "LEFT") || f("ПРАВ", "RIGHT") {
+            let s = arg(0);
+            if s.unknown.is_some() {
+                return s;
+            }
+            return match s.num {
+                Some((d, _, _)) if d > 0 => ETy::unknown(format!("{name} of a number")),
+                _ => ETy::string(0, false),
+            };
+        }
+        if f("ВРЕГ", "UPPER")
+            || f("НРЕГ", "LOWER")
+            || f("СОКРЛ", "TRIML")
+            || f("СОКРП", "TRIMR")
+            || f("СОКРЛП", "TRIMALL")
+        {
+            return arg(0);
+        }
+        if f("СТРЗАМЕНИТЬ", "STRREPLACE") {
+            let (s, fnd, r) = (arg(0), arg(1), arg(2));
+            for a in [&s, &fnd, &r] {
+                if a.unknown.is_some() {
+                    return a.clone();
+                }
+            }
+            let (Some((l, _)), Some((fl, _)), Some((rl, _))) = (s.string, fnd.string, r.string)
+            else {
+                return ETy::unknown("СТРЗАМЕНИТЬ not of strings");
+            };
+            let constant = matches!(args.get(1), Some([w]) if w.starts_with('"'));
+            let len = if l == 0 || rl == 0 {
+                0
+            } else if !constant {
+                l.saturating_mul(rl)
+            } else if fl == 0 {
+                l
+            } else {
+                let v = l
+                    .div_ceil(fl)
+                    .saturating_mul(rl.saturating_sub(fl))
+                    .saturating_add(l);
+                if rl > fl { v } else { l }
+            };
+            return ETy::string(if len > 1024 { 0 } else { len }, false);
+        }
+        if f("ОКР", "ROUND") {
+            let x = arg(0);
+            let (d, fr, _) = digits(&x);
+            if x.unknown.is_some() || d == 0 {
+                return x;
+            }
+            let p = int_literal(1).filter(|v| *v > 0).unwrap_or(0);
+            return ETy::num(d, (p.min(i64::from(fr))) as u32, false);
+        }
+        if f("ЦЕЛ", "INT") {
+            let x = arg(0);
+            let (d, fr, _) = digits(&x);
+            if x.unknown.is_some() || d == 0 {
+                return x;
+            }
+            return ETy::num(d - fr, 0, false);
+        }
+        if f("SQRT", "SQRT") {
+            let x = arg(0);
+            let (d, fr, _) = digits(&x);
+            if x.unknown.is_some() || d == 0 {
+                return x;
+            }
+            let fr2 = if fr < 9 { (fr + 6).min(9) } else { fr };
+            return ETy::num(d - fr + fr2, fr2, false);
+        }
+        if f("POW", "POW") {
+            let x = arg(0);
+            if x.unknown.is_some() {
+                return x;
+            }
+            let (_, fr, _) = digits(&x);
+            let fr2 = if fr < 9 { (fr + 6).min(9) } else { fr };
+            return ETy::num(38, fr2, false);
+        }
+        if f("EXP", "EXP") {
+            return ETy::num(38, 9, false);
+        }
+        if f("LOG", "LOG") || f("LOG10", "LOG10") {
+            return ETy::num(12, 9, false);
+        }
+        if ["SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN"]
+            .iter()
+            .any(|k| f(k, k))
+        {
+            return ETy::num(10, 9, false);
+        }
+        if f("ЕСТЬNULL", "ISNULL") {
+            let (a, b) = (arg(0), arg(1));
+            if a.null_only() {
+                return b;
+            }
+            let mut acc = a;
+            let any_empty = acc.is_empty() || b.is_empty();
+            acc.merge(&b);
+            if any_empty && acc.atoms() == 1 {
+                acc.undefined = true;
+            }
+            return acc;
+        }
+        if f("ПРЕДСТАВЛЕНИЕ", "PRESENTATION") {
+            return ETy::string(0, false);
+        }
+        if f("ТИПЗНАЧЕНИЯ", "VALUETYPE") || f("ТИП", "TYPE") {
+            return ETy {
+                type_value: true,
+                ..ETy::default()
+            };
+        }
+        if f("УНИКАЛЬНЫЙИДЕНТИФИКАТОР", "UUID") {
+            return ETy {
+                uuid: true,
+                ..ETy::default()
+            };
+        }
+        if f("АВТОНОМЕРЗАПИСИ", "RECORDAUTONUMBER") {
+            return ETy::num(0, 0, false);
+        }
+        if f("СГРУППИРОВАНОПО", "GROUPEDBY") {
+            return ETy::boolean();
+        }
+        if f("ЗНАЧЕНИЕ", "VALUE") {
+            return match args.first() {
+                Some([k, d1, o, d2, _item]) if d1 == "." && d2 == "." => {
+                    self.cfg_ref(k, o).map_or_else(
+                        || ETy::unknown(format!("ЗНАЧЕНИЕ({k}.{o}…)")),
+                        |r| ETy {
+                            refs: vec![r],
+                            ..ETy::default()
+                        },
+                    )
+                }
+                _ => ETy::unknown("ЗНАЧЕНИЕ of a value that is not a reference"),
+            };
+        }
+        if f("ВЫРАЗИТЬ", "CAST") {
+            let Some(a) = args.first() else {
+                return ETy::unknown("ВЫРАЗИТЬ without an argument");
+            };
+            let Some(k) = a.iter().rposition(|w| is(w, "КАК") || is(w, "AS")) else {
+                return ETy::unknown("ВЫРАЗИТЬ without КАК");
+            };
+            return match &a[k + 1..] {
+                [w, ..] if is(w, "ЧИСЛО") || is(w, "NUMBER") => ETy::num(0, 0, false),
+                [w] if is(w, "СТРОКА") || is(w, "STRING") => ETy::string(0, false),
+                [w, o, len, c] if (is(w, "СТРОКА") || is(w, "STRING")) && o == "(" && c == ")" => {
+                    len.parse().map_or_else(
+                        |_| ETy::unknown(format!("ВЫРАЗИТЬ КАК СТРОКА({len})")),
+                        |n| ETy::string(n, false),
+                    )
+                }
+                [w] if is(w, "ДАТА") || is(w, "DATE") => ETy::date(3),
+                [w] if is(w, "БУЛЕВО") || is(w, "BOOLEAN") => ETy::boolean(),
+                [kind, d, o] if d == "." => self.cfg_ref(kind, o).map_or_else(
+                    || ETy::unknown(format!("ВЫРАЗИТЬ КАК {kind}.{o}")),
+                    |r| ETy {
+                        refs: vec![r],
+                        ..ETy::default()
+                    },
+                ),
+                rest => ETy::unknown(format!("ВЫРАЗИТЬ КАК {}", rest.join(""))),
+            };
+        }
+        ETy::unknown(format!("the function {name}"))
+    }
+
+    fn cfg_ref(&self, kind: &str, name: &str) -> Option<String> {
+        table_ref(self.cfg, kind, name)
+    }
+}
+
+fn plus(operands: Vec<ETy>) -> ETy {
+    let mut acc: Option<ETy> = None;
+    let mut last = ETy::default();
+    for mut o in operands {
+        if o.unknown.is_some() {
+            return o;
+        }
+        last = o.clone();
+        o.null = false;
+        o.undefined = false;
+        if o.atoms() == 0 {
+            continue;
+        }
+        acc = Some(match acc {
+            None => o,
+            Some(a) => match (a.string, o.string, a.num.is_some() && o.num.is_some()) {
+                (Some((l1, x1)), Some((l2, x2)), _) if a.atoms() == 1 && o.atoms() == 1 => {
+                    let len = if l1 == 0 || l2 == 0 {
+                        0
+                    } else {
+                        l1.saturating_add(l2)
+                    };
+                    ETy::string(len, x1 && x2)
+                }
+                (None, None, true) if a.atoms() == 1 && o.atoms() == 1 => ETy::num(0, 0, false),
+                _ => return ETy::unknown("+ of operands of different types"),
+            },
+        });
+    }
+    acc.unwrap_or(last)
+}
+
+fn minus(mut a: ETy) -> ETy {
+    if a.num.is_some() {
+        a.num = Some((0, 0, false));
+    }
+    a
 }
 
 enum Typed<'c> {
@@ -329,127 +1401,795 @@ fn num_prop(o: &MdObject, name: &str, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
-fn catalog_path<'c>(
-    cfg: &'c Configuration,
-    o: &'c MdObject,
-    path: &[String],
-) -> Result<Typed<'c>, QueryError> {
-    let name = path.first().ok_or_else(|| unobserved("an empty path"))?;
-    let rest = &path[1..];
-    if is(name, "Ссылка") && rest.is_empty() {
-        return Ok(Typed::Value(
-            Kind::Ref(format!("CatalogRef.{}", o.name)),
-            None,
-            true,
-        ));
-    }
-    if is(name, "Наименование") && rest.is_empty() {
-        return Ok(Typed::Value(
-            Kind::Str(num_prop(o, "DescriptionLength", 25)),
-            None,
-            false,
-        ));
-    }
-    let c = child(o, ChildTag::Attribute, name)
-        .ok_or_else(|| unobserved(format!("the field {name} of {}", o.name)))?;
-    let ty = c
-        .type_desc()
-        .ok_or_else(|| unobserved(format!("the field {name} without a type")))?;
-    if ty.types.len() == 1 && ty.types[0].name.to_string() == "v8:ValueStorage" {
-        return Ok(Typed::Storage);
-    }
-    let kind = kind_of(name, ty)?;
-    if rest.is_empty() {
-        return Ok(Typed::Value(kind, Some(c), false));
-    }
-    match &kind {
-        Kind::Ref(r) if r.starts_with("CatalogRef.") => {
-            let target = cfg
-                .objects
-                .iter()
-                .find(|x| x.kind == MdKind::Catalog && x.name == r["CatalogRef.".len()..])
-                .ok_or_else(|| unobserved(format!("the catalog of {name}")))?;
-            catalog_path(cfg, target, rest)
-        }
-        _ => Err(unobserved(format!("the fields of the field {name}"))),
-    }
-}
-
 type Links = Vec<(String, String, String)>;
 
-fn document_path<'c>(
-    o: &'c MdObject,
-    path: &[String],
-) -> Result<(Typed<'c>, String, Links), QueryError> {
-    let [name] = path else {
-        return Err(unobserved(format!(
-            "the fields of the field {}",
-            path.join(".")
-        )));
-    };
-    let standard = |en: &str, title: &str| {
-        super::dcs::standard_synonym(o, en).unwrap_or_else(|| title.to_string())
-    };
-    let value = |k: Kind, own_ref: bool| Typed::Value(k, None, own_ref);
-    if is(name, "Ссылка") {
-        return Ok((
-            value(Kind::Ref(format!("DocumentRef.{}", o.name)), true),
-            standard("Ref", "Ссылка"),
-            Vec::new(),
-        ));
-    }
-    if is(name, "Номер") {
-        if matches!(o.prop("NumberType"), Some(MdValue::Text(t)) if t.trim() != "String") {
-            return Err(unobserved(format!("the number of {} not a string", o.name)));
-        }
-        return Ok((
-            value(Kind::Str(num_prop(o, "NumberLength", 9)), false),
-            standard("Number", "Номер"),
-            Vec::new(),
-        ));
-    }
-    if is(name, "Дата") {
-        return Ok((
-            value(Kind::Date("DateTime"), false),
-            standard("Date", "Дата"),
-            Vec::new(),
-        ));
-    }
-    if is(name, "Проведен") {
-        return Ok((
-            value(Kind::Bool, false),
-            standard("Posted", "Проведен"),
-            Vec::new(),
-        ));
-    }
-    if is(name, "ПометкаУдаления") {
-        return Ok((
-            value(Kind::Bool, false),
-            standard("DeletionMark", "Пометка удаления"),
-            Vec::new(),
-        ));
-    }
-    let c = child(o, ChildTag::Attribute, name)
-        .ok_or_else(|| unobserved(format!("the field {name} of {}", o.name)))?;
-    let ty = c
-        .type_desc()
-        .ok_or_else(|| unobserved(format!("the field {name} without a type")))?;
-    if ty.types.len() == 1 && ty.types[0].name.to_string() == "v8:ValueStorage" {
-        return Ok((Typed::Storage, String::new(), Vec::new()));
-    }
-    let title = c
-        .synonym
+struct ResolvedPath<'c> {
+    typed: Typed<'c>,
+    title: Option<String>,
+    links: Links,
+    merged_edit: Option<(bool, Option<String>)>,
+}
+
+fn child_synonym(c: &md_model::Child) -> Option<String> {
+    c.synonym
         .0
         .iter()
         .find(|(l, t)| l == "ru" && !t.is_empty())
         .map(|(_, t)| t.clone())
-        .unwrap_or_else(|| title_of_name(&c.name));
-    let links = super::dcs::links(o, c)?;
-    Ok((
-        Typed::Value(kind_of(name, ty)?, Some(c), false),
+}
+
+fn owner_ref_name(o: &MdObject) -> Option<String> {
+    let prefix = match o.kind {
+        MdKind::Catalog => "CatalogRef",
+        MdKind::Document => "DocumentRef",
+        MdKind::Enum => "EnumRef",
+        MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
+        MdKind::ChartOfAccounts => "ChartOfAccountsRef",
+        MdKind::ChartOfCalculationTypes => "ChartOfCalculationTypesRef",
+        MdKind::ExchangePlan => "ExchangePlanRef",
+        MdKind::BusinessProcess => "BusinessProcessRef",
+        MdKind::Task => "TaskRef",
+        _ => return None,
+    };
+    Some(format!("{prefix}.{}", o.name))
+}
+
+fn attr_field_kind(
+    cfg: &Configuration,
+    name: &str,
+    ty: &TypeDescription,
+) -> Result<Kind, QueryError> {
+    if ty.types.len() == 1 {
+        let one = &ty.types[0];
+        if one.set {
+            let s = one.name.to_string();
+            if let Some(c) = s.strip_prefix("cfg:Characteristic.") {
+                return Ok(Kind::Characteristic(format!("Characteristic.{c}")));
+            }
+            if let Some(d) = s.strip_prefix("cfg:DefinedType.")
+                && let Some(dt) = cfg
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == MdKind::DefinedType && is(&o.name, d))
+                && let Some(MdValue::Type(td)) = dt.prop("Type")
+            {
+                return attr_field_kind(cfg, name, td);
+            }
+        }
+        return kind_of(name, ty);
+    }
+    let refs: Option<Vec<String>> = ty
+        .types
+        .iter()
+        .map(|r| {
+            r.name
+                .to_string()
+                .strip_prefix("cfg:")
+                .filter(|n| !r.set && n.contains("Ref."))
+                .map(str::to_string)
+        })
+        .collect();
+    if let Some(rs) = refs
+        && !rs.is_empty()
+    {
+        return Ok(Kind::Refs(rs));
+    }
+    if let [a, b] = ty.types.as_slice() {
+        let (a, b) = (a.name.to_string(), b.name.to_string());
+        let reference = [&a, &b]
+            .into_iter()
+            .find_map(|x| x.strip_prefix("cfg:").filter(|r| r.contains("Ref.")));
+        let string = a == "xs:string" || b == "xs:string";
+        if let (Some(r), true, Some(q)) = (reference, string, ty.string)
+            && q.fixed
+            && q.length > 0
+        {
+            return Ok(Kind::RefOrFixedStr(r.to_string(), q.length));
+        }
+    }
+    kind_of(name, ty)
+}
+
+fn merge_kinds(a: Kind, b: Kind) -> Result<Kind, QueryError> {
+    match (a, b) {
+        (Kind::Str(la), Kind::Str(lb)) => {
+            Ok(Kind::Str(if la == 0 || lb == 0 { 0 } else { la.max(lb) }))
+        }
+        (Kind::FixedStr(la), Kind::FixedStr(lb)) => Ok(if la == lb {
+            Kind::FixedStr(la)
+        } else {
+            Kind::Str(la.max(lb))
+        }),
+        (Kind::FixedStr(la), Kind::Str(lb)) | (Kind::Str(lb), Kind::FixedStr(la)) => {
+            Ok(Kind::Str(if lb == 0 { 0 } else { la.max(lb) }))
+        }
+        (
+            Kind::Num {
+                digits: d1,
+                fraction: f1,
+                nonnegative: nn1,
+            },
+            Kind::Num {
+                digits: d2,
+                fraction: f2,
+                nonnegative: nn2,
+            },
+        ) => {
+            let fraction = f1.max(f2);
+            let digits = if d1 == 0 || d2 == 0 {
+                0
+            } else {
+                let int1 = d1.saturating_sub(f1);
+                let int2 = d2.saturating_sub(f2);
+                (int1.max(int2) + fraction).min(38)
+            };
+            Ok(Kind::Num {
+                digits,
+                fraction,
+                nonnegative: nn1 && nn2,
+            })
+        }
+        (Kind::Date(da), Kind::Date(db)) => Ok(Kind::Date(if da == db { da } else { "DateTime" })),
+        (Kind::Bool, Kind::Bool) => Ok(Kind::Bool),
+        (Kind::Uuid, Kind::Uuid) => Ok(Kind::Uuid),
+        (Kind::Ref(ra), Kind::Ref(rb)) => {
+            if is(&ra, &rb) {
+                Ok(Kind::Ref(ra))
+            } else {
+                Ok(Kind::Refs(vec![ra, rb]))
+            }
+        }
+        (Kind::Refs(mut rs), Kind::Ref(rb)) => {
+            if !rs.iter().any(|r| is(r, &rb)) {
+                rs.push(rb);
+            }
+            Ok(Kind::Refs(rs))
+        }
+        (Kind::Ref(ra), Kind::Refs(mut rs)) => {
+            if !rs.iter().any(|r| is(r, &ra)) {
+                rs.insert(0, ra);
+            }
+            Ok(Kind::Refs(rs))
+        }
+        (Kind::Refs(mut a), Kind::Refs(b)) => {
+            for r in b {
+                if !a.iter().any(|x| is(x, &r)) {
+                    a.push(r);
+                }
+            }
+            Ok(Kind::Refs(a))
+        }
+        _ => Err(unobserved("a dereferenced field of incompatible types")),
+    }
+}
+
+fn push_unique_ref(out: &mut Vec<String>, r: String) {
+    if !out.iter().any(|x| is(x, &r)) {
+        out.push(r);
+    }
+}
+
+fn collect_ref_names(cfg: &Configuration, ty: &TypeDescription, out: &mut Vec<String>) {
+    for t in &ty.types {
+        let s = t.name.to_string();
+        let Some(local) = s.strip_prefix("cfg:") else {
+            continue;
+        };
+        if !t.set {
+            if local.contains("Ref.") {
+                push_unique_ref(out, local.to_string());
+            }
+            continue;
+        }
+        if let Some(d) = local.strip_prefix("DefinedType.") {
+            if let Some(dt) = cfg
+                .objects
+                .iter()
+                .find(|o| o.kind == MdKind::DefinedType && is(&o.name, d))
+                && let Some(MdValue::Type(inner)) = dt.prop("Type")
+            {
+                collect_ref_names(cfg, inner, out);
+            }
+        } else if let Some(c) = local.strip_prefix("Characteristic.") {
+            if let Some(coct) = cfg
+                .objects
+                .iter()
+                .find(|o| o.kind == MdKind::ChartOfCharacteristicTypes && is(&o.name, c))
+                && let Some(MdValue::Type(inner)) = coct.prop("Type")
+            {
+                collect_ref_names(cfg, inner, out);
+            }
+        } else if local == "AnyRef" || local == "AnyIBRef" {
+            for o in &cfg.objects {
+                if let Some(r) = owner_ref_name(o) {
+                    push_unique_ref(out, r);
+                }
+            }
+        } else {
+            let target_kind = match local {
+                "CatalogRef" => Some(MdKind::Catalog),
+                "DocumentRef" => Some(MdKind::Document),
+                "EnumRef" => Some(MdKind::Enum),
+                "ChartOfCharacteristicTypesRef" => Some(MdKind::ChartOfCharacteristicTypes),
+                "ChartOfAccountsRef" => Some(MdKind::ChartOfAccounts),
+                "ChartOfCalculationTypesRef" => Some(MdKind::ChartOfCalculationTypes),
+                "ExchangePlanRef" => Some(MdKind::ExchangePlan),
+                "BusinessProcessRef" => Some(MdKind::BusinessProcess),
+                "TaskRef" => Some(MdKind::Task),
+                _ => None,
+            };
+            if let Some(k) = target_kind {
+                for o in cfg.objects.iter().filter(|o| o.kind == k) {
+                    if let Some(r) = owner_ref_name(o) {
+                        push_unique_ref(out, r);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn leaf_edit_info(
+    cfg: &Configuration,
+    kind: &Kind,
+    own: Option<&md_model::Child>,
+    own_ref: bool,
+) -> Result<(bool, Option<String>), QueryError> {
+    match kind {
+        Kind::Ref(_) | Kind::Refs(_) if own_ref => Ok((false, Some("FoldersAndItems".to_string()))),
+        Kind::Ref(r) => {
+            let setting = own.and_then(|c| match c.prop("QuickChoice") {
+                Some(MdValue::Text(t)) => Some(t.trim().to_string()),
+                _ => None,
+            });
+            let folders = match own.and_then(|c| c.prop("ChoiceFoldersAndItems")) {
+                Some(MdValue::Text(t)) => t.trim().to_string(),
+                _ => "Items".to_string(),
+            };
+            Ok((quick_choice(cfg, r, setting.as_deref())?, Some(folders)))
+        }
+        Kind::Refs(rs) => {
+            let setting = own.and_then(|c| match c.prop("QuickChoice") {
+                Some(MdValue::Text(t)) => Some(t.trim().to_string()),
+                _ => None,
+            });
+            let folders = match own.and_then(|c| c.prop("ChoiceFoldersAndItems")) {
+                Some(MdValue::Text(t)) => t.trim().to_string(),
+                _ => "Items".to_string(),
+            };
+            let refs: Vec<&str> = rs.iter().map(String::as_str).collect();
+            Ok((
+                quick_choice_refs(cfg, &refs, setting.as_deref())?,
+                Some(folders),
+            ))
+        }
+        Kind::RefOrFixedStr(r, _) => {
+            let setting = own.and_then(|c| match c.prop("QuickChoice") {
+                Some(MdValue::Text(t)) => Some(t.trim().to_string()),
+                _ => None,
+            });
+            let folders = match own.and_then(|c| c.prop("ChoiceFoldersAndItems")) {
+                Some(MdValue::Text(t)) => t.trim().to_string(),
+                _ => "Items".to_string(),
+            };
+            Ok((quick_choice(cfg, r, setting.as_deref())?, Some(folders)))
+        }
+        _ => Ok((false, None)),
+    }
+}
+
+fn deref_refs<'c>(
+    cfg: &'c Configuration,
+    refs: &[String],
+    rest: &[String],
+) -> Result<ResolvedPath<'c>, QueryError> {
+    let mut found: Vec<ResolvedPath<'c>> = Vec::new();
+    for r in refs {
+        let Some(target) = ref_object(cfg, r) else {
+            continue;
+        };
+        if let Ok(res) = object_path(cfg, target, rest) {
+            found.push(res);
+        }
+    }
+    if found.is_empty() {
+        return Err(unobserved(format!(
+            "the fields of the field {}",
+            rest.join(".")
+        )));
+    }
+    if found.len() == 1 {
+        return Ok(found.remove(0));
+    }
+    let mut merged_kind: Option<Kind> = None;
+    let mut merged_title: Option<String> = None;
+    let mut quick_acc = false;
+    let mut folders_acc: Option<String> = None;
+    let mut first_folders = true;
+    for item in found {
+        let (k, own, own_ref) = match item.typed {
+            Typed::Storage => continue,
+            Typed::Value(k, c, r) => (k, c, r),
+        };
+        let (q, f) = match item.merged_edit {
+            Some(e) => e,
+            None => leaf_edit_info(cfg, &k, own, own_ref)?,
+        };
+        quick_acc = q;
+        if let Some(fl) = f {
+            if first_folders {
+                folders_acc = Some(fl);
+                first_folders = false;
+            } else if folders_acc.as_deref() != Some("FoldersAndItems")
+                && folders_acc.as_deref() != Some(fl.as_str())
+            {
+                folders_acc = Some("FoldersAndItems".to_string());
+            }
+        }
+        if let Some(t) = item.title
+            && !t.is_empty()
+        {
+            match &merged_title {
+                None => merged_title = Some(t),
+                Some(cur)
+                    if bsl_prim::fold_name(&t).replace('ё', "е")
+                        < bsl_prim::fold_name(cur).replace('ё', "е") =>
+                {
+                    merged_title = Some(t);
+                }
+                _ => {}
+            }
+        }
+        merged_kind = Some(match merged_kind {
+            None => k,
+            Some(prev) => merge_kinds(prev, k)?,
+        });
+    }
+    let Some(kind) = merged_kind else {
+        return Ok(ResolvedPath {
+            typed: Typed::Storage,
+            title: None,
+            links: Vec::new(),
+            merged_edit: None,
+        });
+    };
+    let is_ref = matches!(kind, Kind::Ref(_) | Kind::Refs(_) | Kind::RefOrFixedStr(..));
+    Ok(ResolvedPath {
+        typed: Typed::Value(kind, None, false),
+        title: merged_title,
+        links: Vec::new(),
+        merged_edit: Some((quick_acc, if is_ref { folders_acc } else { None })),
+    })
+}
+
+fn deref_type_desc<'c>(
+    cfg: &'c Configuration,
+    ty: &TypeDescription,
+    rest: &[String],
+) -> Result<ResolvedPath<'c>, QueryError> {
+    let mut refs = Vec::new();
+    collect_ref_names(cfg, ty, &mut refs);
+    if refs.is_empty() {
+        return Err(unobserved(format!(
+            "the fields of the field {}",
+            rest.join(".")
+        )));
+    }
+    deref_refs(cfg, &refs, rest)
+}
+
+fn deref_kind<'c>(
+    cfg: &'c Configuration,
+    kind: &Kind,
+    rest: &[String],
+) -> Result<ResolvedPath<'c>, QueryError> {
+    match kind {
+        Kind::Ref(r) | Kind::RefOrFixedStr(r, _) => deref_refs(cfg, std::slice::from_ref(r), rest),
+        Kind::Refs(rs) => deref_refs(cfg, rs, rest),
+        _ => Err(unobserved(format!(
+            "the fields of the field {}",
+            rest.join(".")
+        ))),
+    }
+}
+
+fn document_number_kind(cfg: &Configuration, o: &MdObject) -> Kind {
+    let num_obj = text_prop(o, "DocumentNumerator")
+        .as_deref()
+        .and_then(|s| s.strip_prefix("DocumentNumerator.").or(Some(s)))
+        .filter(|s| !s.is_empty())
+        .and_then(|n| {
+            cfg.objects
+                .iter()
+                .find(|x| x.kind == MdKind::DocumentNumerator && is(&x.name, n))
+        })
+        .unwrap_or(o);
+    let len = num_prop(num_obj, "NumberLength", 9);
+    if text_prop(num_obj, "NumberType").as_deref() == Some("Number") {
+        return Kind::Num {
+            digits: len,
+            fraction: 0,
+            nonnegative: true,
+        };
+    }
+    if len > 0 && text_prop(num_obj, "NumberAllowedLength").as_deref() == Some("Fixed") {
+        Kind::FixedStr(len)
+    } else {
+        Kind::Str(len)
+    }
+}
+
+fn object_code_kind(o: &MdObject) -> Kind {
+    let len = num_prop(o, "CodeLength", 9);
+    if o.kind == MdKind::ChartOfAccounts {
+        return Kind::Str(len);
+    }
+    if matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCalculationTypes)
+        && text_prop(o, "CodeType").as_deref() == Some("Number")
+    {
+        return Kind::Num {
+            digits: len,
+            fraction: 0,
+            nonnegative: true,
+        };
+    }
+    if len > 0 && text_prop(o, "CodeAllowedLength").as_deref() == Some("Fixed") {
+        Kind::FixedStr(len)
+    } else {
+        Kind::Str(len)
+    }
+}
+
+fn object_path<'c>(
+    cfg: &'c Configuration,
+    o: &'c MdObject,
+    path: &[String],
+) -> Result<ResolvedPath<'c>, QueryError> {
+    let Some((name, rest)) = path.split_first() else {
+        return Err(unobserved("an empty path"));
+    };
+    let standard = |en: &str, title: &str| {
+        Some(super::dcs::standard_synonym(o, en).unwrap_or_else(|| title.to_string()))
+    };
+    let simple = |k: Kind, title: Option<String>, own_ref: bool| ResolvedPath {
+        typed: Typed::Value(k, None, own_ref),
         title,
+        links: Vec::new(),
+        merged_edit: None,
+    };
+
+    if is(name, "Ссылка") || is(name, "Ref") {
+        if !rest.is_empty() {
+            return object_path(cfg, o, rest);
+        }
+        if let Some(r) = owner_ref_name(o) {
+            return Ok(simple(Kind::Ref(r), standard("Ref", "Ссылка"), true));
+        }
+    }
+    if rest.is_empty() {
+        if (is(name, "Номер") || is(name, "Number"))
+            && matches!(
+                o.kind,
+                MdKind::Document | MdKind::BusinessProcess | MdKind::Task
+            )
+        {
+            return Ok(simple(
+                document_number_kind(cfg, o),
+                standard("Number", "Номер"),
+                false,
+            ));
+        }
+        if (is(name, "Код") || is(name, "Code"))
+            && matches!(
+                o.kind,
+                MdKind::Catalog
+                    | MdKind::ChartOfCharacteristicTypes
+                    | MdKind::ChartOfAccounts
+                    | MdKind::ChartOfCalculationTypes
+                    | MdKind::ExchangePlan
+            )
+        {
+            return Ok(simple(object_code_kind(o), standard("Code", "Код"), false));
+        }
+        if (is(name, "Наименование") || is(name, "Description"))
+            && matches!(
+                o.kind,
+                MdKind::Catalog
+                    | MdKind::ChartOfCharacteristicTypes
+                    | MdKind::ChartOfAccounts
+                    | MdKind::ChartOfCalculationTypes
+                    | MdKind::ExchangePlan
+                    | MdKind::Task
+            )
+        {
+            return Ok(simple(
+                Kind::Str(num_prop(o, "DescriptionLength", 25)),
+                standard("Description", "Наименование"),
+                false,
+            ));
+        }
+        if is(name, "Дата") || is(name, "Date") {
+            return Ok(simple(
+                Kind::Date("DateTime"),
+                standard("Date", "Дата"),
+                false,
+            ));
+        }
+        if is(name, "Проведен") || is(name, "Posted") {
+            return Ok(simple(Kind::Bool, standard("Posted", "Проведен"), false));
+        }
+        if is(name, "ПометкаУдаления") || is(name, "DeletionMark") {
+            return Ok(simple(
+                Kind::Bool,
+                standard("DeletionMark", "Пометка удаления"),
+                false,
+            ));
+        }
+        if is(name, "ЭтоГруппа") || is(name, "IsFolder") {
+            return Ok(simple(
+                Kind::Bool,
+                standard("IsFolder", "Это группа"),
+                false,
+            ));
+        }
+        if is(name, "Предопределенный") || is(name, "Predefined") {
+            return Ok(simple(
+                Kind::Bool,
+                standard("Predefined", "Предопределенный"),
+                false,
+            ));
+        }
+        if is(name, "ИмяПредопределенныхДанных") || is(name, "PredefinedDataName")
+        {
+            return Ok(simple(
+                Kind::Str(256),
+                standard("PredefinedDataName", "Имя предопределенных данных"),
+                false,
+            ));
+        }
+        if is(name, "ВерсияДанных") || is(name, "DataVersion") {
+            return Ok(simple(
+                Kind::FixedStr(12),
+                standard("DataVersion", "Версия данных"),
+                false,
+            ));
+        }
+        if (is(name, "Порядок") || is(name, "Order")) && o.kind == MdKind::ChartOfAccounts {
+            return Ok(simple(
+                Kind::Str(num_prop(o, "OrderLength", 0)),
+                standard("Order", "Порядок"),
+                false,
+            ));
+        }
+        if (is(name, "Забалансовый") || is(name, "OffBalance")) && o.kind == MdKind::ChartOfAccounts
+        {
+            return Ok(simple(
+                Kind::Bool,
+                standard("OffBalance", "Забалансовый"),
+                false,
+            ));
+        }
+        if (is(name, "Выполнена") || is(name, "Executed")) && o.kind == MdKind::Task {
+            return Ok(simple(Kind::Bool, standard("Executed", "Выполнена"), false));
+        }
+        if (is(name, "Завершен") || is(name, "Completed")) && o.kind == MdKind::BusinessProcess
+        {
+            return Ok(simple(Kind::Bool, standard("Completed", "Завершен"), false));
+        }
+        if (is(name, "Стартован") || is(name, "Started")) && o.kind == MdKind::BusinessProcess
+        {
+            return Ok(simple(Kind::Bool, standard("Started", "Стартован"), false));
+        }
+        if (is(name, "ЭтотУзел") || is(name, "ThisNode")) && o.kind == MdKind::ExchangePlan
+        {
+            return Ok(simple(Kind::Bool, standard("ThisNode", "Этот узел"), false));
+        }
+        if (is(name, "НомерОтправленного") || is(name, "SentNo")) && o.kind == MdKind::ExchangePlan
+        {
+            return Ok(simple(
+                Kind::Num {
+                    digits: 9,
+                    fraction: 0,
+                    nonnegative: true,
+                },
+                standard("SentNo", "Номер отправленного"),
+                false,
+            ));
+        }
+        if (is(name, "НомерПринятого") || is(name, "ReceivedNo")) && o.kind == MdKind::ExchangePlan
+        {
+            return Ok(simple(
+                Kind::Num {
+                    digits: 9,
+                    fraction: 0,
+                    nonnegative: true,
+                },
+                standard("ReceivedNo", "Номер принятого"),
+                false,
+            ));
+        }
+    }
+    if is(name, "Родитель") || is(name, "Parent") {
+        if !rest.is_empty() {
+            return object_path(cfg, o, rest);
+        }
+        if let Some(r) = owner_ref_name(o) {
+            return Ok(simple(Kind::Ref(r), standard("Parent", "Родитель"), true));
+        }
+    }
+    if (is(name, "Владелец") || is(name, "Owner"))
+        && let Some(MdValue::RefList(list)) = o.prop("Owners")
+        && !list.is_empty()
+    {
+        let mut owners: Vec<String> = list
+            .iter()
+            .filter_map(|r| {
+                let (k, n) = r.name.split_once('.')?;
+                let rk = match k {
+                    "Catalog" => "CatalogRef",
+                    "ChartOfCharacteristicTypes" => "ChartOfCharacteristicTypesRef",
+                    "ChartOfAccounts" => "ChartOfAccountsRef",
+                    "ExchangePlan" => "ExchangePlanRef",
+                    _ => return None,
+                };
+                Some(format!("{rk}.{n}"))
+            })
+            .collect();
+        owners.sort();
+        if !rest.is_empty() {
+            return deref_refs(cfg, &owners, rest);
+        }
+        let k = if owners.len() == 1 {
+            Kind::Ref(owners.remove(0))
+        } else {
+            Kind::Refs(owners)
+        };
+        return Ok(simple(k, standard("Owner", "Владелец"), true));
+    }
+
+    if let Some(c) = child(o, ChildTag::Attribute, name)
+        .or_else(|| child(o, ChildTag::AccountingFlag, name))
+        .or_else(|| child(o, ChildTag::ExtDimensionAccountingFlag, name))
+        .or_else(|| child(o, ChildTag::AddressingAttribute, name))
+    {
+        if matches!(
+            c.tag,
+            ChildTag::AccountingFlag | ChildTag::ExtDimensionAccountingFlag
+        ) {
+            return Ok(simple(Kind::Bool, child_synonym(c), false));
+        }
+        let ty = c
+            .type_desc()
+            .ok_or_else(|| unobserved(format!("the field {name} without a type")))?;
+        if ty.types.len() == 1 && ty.types[0].name.to_string() == "v8:ValueStorage" {
+            return Ok(ResolvedPath {
+                typed: Typed::Storage,
+                title: None,
+                links: Vec::new(),
+                merged_edit: None,
+            });
+        }
+        if !rest.is_empty() {
+            return deref_type_desc(cfg, ty, rest);
+        }
+        let kind = attr_field_kind(cfg, &c.name, ty)?;
+        let links = super::dcs::links(o, c).unwrap_or_default();
+        return Ok(ResolvedPath {
+            typed: Typed::Value(kind, Some(c), false),
+            title: child_synonym(c),
+            links,
+            merged_edit: None,
+        });
+    }
+
+    if let Some(ca) = cfg
+        .objects
+        .iter()
+        .find(|x| x.kind == MdKind::CommonAttribute && is(&x.name, name))
+        && let Some(MdValue::Type(ty)) = ca.prop("Type")
+    {
+        if ty.types.len() == 1 && ty.types[0].name.to_string() == "v8:ValueStorage" {
+            return Ok(ResolvedPath {
+                typed: Typed::Storage,
+                title: None,
+                links: Vec::new(),
+                merged_edit: None,
+            });
+        }
+        if !rest.is_empty() {
+            return deref_type_desc(cfg, ty, rest);
+        }
+        let kind = attr_field_kind(cfg, &ca.name, ty)?;
+        let syn = ca
+            .synonym
+            .0
+            .iter()
+            .find(|(l, t)| l == "ru" && !t.is_empty())
+            .map(|(_, t)| t.clone());
+        return Ok(ResolvedPath {
+            typed: Typed::Value(kind, None, false),
+            title: syn,
+            links: Vec::new(),
+            merged_edit: None,
+        });
+    }
+
+    Err(unobserved(format!("the field {name} of {}", o.name)))
+}
+
+fn tabular_section_path<'c>(
+    cfg: &'c Configuration,
+    o: &'c MdObject,
+    ts: &'c md_model::Child,
+    path: &[String],
+) -> Result<ResolvedPath<'c>, QueryError> {
+    let Some((name, rest)) = path.split_first() else {
+        return Err(unobserved("an empty path"));
+    };
+    if is(name, "Ссылка") || is(name, "Ref") {
+        if !rest.is_empty() {
+            return object_path(cfg, o, rest);
+        }
+        let r = owner_ref_name(o)
+            .ok_or_else(|| unobserved(format!("the owner ref of {}.{}", o.name, ts.name)))?;
+        let title =
+            Some(super::dcs::standard_synonym(o, "Ref").unwrap_or_else(|| "Ссылка".to_string()));
+        return Ok(ResolvedPath {
+            typed: Typed::Value(Kind::Ref(r), None, true),
+            title,
+            links: Vec::new(),
+            merged_edit: None,
+        });
+    }
+    if is(name, "НомерСтроки") || is(name, "LineNumber") {
+        if !rest.is_empty() {
+            return Err(unobserved(format!(
+                "the fields of the field {}",
+                path.join(".")
+            )));
+        }
+        return Ok(ResolvedPath {
+            typed: Typed::Value(
+                Kind::Num {
+                    digits: 5,
+                    fraction: 0,
+                    nonnegative: true,
+                },
+                None,
+                false,
+            ),
+            title: Some("Номер строки".to_string()),
+            links: Vec::new(),
+            merged_edit: None,
+        });
+    }
+    let c = ts
+        .children
+        .iter()
+        .find(|c| c.tag == ChildTag::Attribute && is(&c.name, name))
+        .ok_or_else(|| unobserved(format!("the field {name} of {}.{}", o.name, ts.name)))?;
+    let ty = c
+        .type_desc()
+        .ok_or_else(|| unobserved(format!("the field {name} without a type")))?;
+    if ty.types.len() == 1 && ty.types[0].name.to_string() == "v8:ValueStorage" {
+        return Ok(ResolvedPath {
+            typed: Typed::Storage,
+            title: None,
+            links: Vec::new(),
+            merged_edit: None,
+        });
+    }
+    if !rest.is_empty() {
+        return deref_type_desc(cfg, ty, rest);
+    }
+    let kind = attr_field_kind(cfg, &c.name, ty)?;
+    let links = super::dcs::links(o, c).unwrap_or_default();
+    Ok(ResolvedPath {
+        typed: Typed::Value(kind, Some(c), false),
+        title: child_synonym(c),
         links,
-    ))
+        merged_edit: None,
+    })
 }
 
 const BALANCES_AND_TURNOVERS: [(&str, &str); 5] = [
@@ -461,7 +2201,7 @@ const BALANCES_AND_TURNOVERS: [(&str, &str); 5] = [
 ];
 
 fn register_title(o: &MdObject, table: &str, name: &str) -> Option<String> {
-    if !is(table, "ОстаткиИОбороты") {
+    if !is(table, "ОстаткиИОбороты") && !is(table, "BalancesAndTurnovers") {
         return None;
     }
     if let Some((_, t)) = dcs_objects::BALANCE_PERIODS
@@ -484,6 +2224,40 @@ fn register_title(o: &MdObject, table: &str, name: &str) -> Option<String> {
     })
 }
 
+fn register_recorders(cfg: &Configuration, o: &MdObject) -> Result<Vec<String>, QueryError> {
+    let prefix = match o.kind {
+        MdKind::AccumulationRegister => "AccumulationRegister",
+        MdKind::InformationRegister => "InformationRegister",
+        MdKind::AccountingRegister => "AccountingRegister",
+        MdKind::CalculationRegister => "CalculationRegister",
+        _ => "",
+    };
+    let full = format!("{prefix}.{}", o.name);
+    let mut docs: Vec<(String, String)> = cfg
+        .objects
+        .iter()
+        .filter(|d| d.kind == MdKind::Document)
+        .filter(|d| {
+            matches!(d.prop("RegisterRecords"), Some(MdValue::RefList(l))
+                if l.iter().any(|r| r.id == Some(o.id) || r.name == full))
+        })
+        .filter_map(|d| {
+            d.generated_types
+                .iter()
+                .find(|g| g.category == "Ref")
+                .map(|g| (g.type_id.to_string(), format!("DocumentRef.{}", d.name)))
+        })
+        .collect();
+    if docs.is_empty() {
+        return Err(unobserved(format!(
+            "the register {} without recorders",
+            o.name
+        )));
+    }
+    docs.sort();
+    Ok(docs.into_iter().map(|(_, t)| t).collect())
+}
+
 fn register_field<'c>(
     cfg: &Configuration,
     o: &'c MdObject,
@@ -494,13 +2268,20 @@ fn register_field<'c>(
         let ty = c
             .type_desc()
             .ok_or_else(|| unobserved(format!("the field {} without a type", c.name)))?;
-        Ok(Typed::Value(kind_of(&c.name, ty)?, Some(c), false))
+        if ty.types.len() == 1 && ty.types[0].name.to_string() == "v8:ValueStorage" {
+            return Ok(Typed::Storage);
+        }
+        Ok(Typed::Value(
+            attr_field_kind(cfg, &c.name, ty)?,
+            Some(c),
+            false,
+        ))
     };
     if let Some(c) = child(o, ChildTag::Dimension, name) {
         return typed(c);
     }
     let Some(table) = table else {
-        if is(name, "Период") {
+        if is(name, "Период") || is(name, "Period") {
             let fr = if o.kind == MdKind::InformationRegister
                 && text_prop(o, "InformationRegisterPeriodicity").as_deref() == Some("Day")
             {
@@ -510,6 +2291,27 @@ fn register_field<'c>(
             };
             return Ok(Typed::Value(Kind::Date(fr), None, false));
         }
+        if is(name, "Регистратор") || is(name, "Recorder") {
+            return Ok(Typed::Value(
+                Kind::Refs(register_recorders(cfg, o)?),
+                None,
+                true,
+            ));
+        }
+        if is(name, "НомерСтроки") || is(name, "LineNumber") {
+            return Ok(Typed::Value(
+                Kind::Num {
+                    digits: 9,
+                    fraction: 0,
+                    nonnegative: true,
+                },
+                None,
+                false,
+            ));
+        }
+        if is(name, "Активность") || is(name, "Active") {
+            return Ok(Typed::Value(Kind::Bool, None, false));
+        }
         if let Some(c) =
             child(o, ChildTag::Resource, name).or_else(|| child(o, ChildTag::Attribute, name))
         {
@@ -517,55 +2319,158 @@ fn register_field<'c>(
         }
         return Err(unobserved(format!("the field {name} of {}", o.name)));
     };
-    if o.kind == MdKind::AccumulationRegister && is(table, "ОстаткиИОбороты") {
+    let is_bal_turn = is(table, "ОстаткиИОбороты") || is(table, "BalancesAndTurnovers");
+    let is_turn = is(table, "Обороты") || is(table, "Turnovers");
+    let is_bal = is(table, "Остатки") || is(table, "Balances");
+    let is_slice = is(table, "СрезПоследних")
+        || is(table, "СрезПервых")
+        || is(table, "SliceLast")
+        || is(table, "SliceFirst");
+    let is_acc_turn_drcr = is(table, "ОборотыДтКт") || is(table, "TurnoversDrCr");
+    let is_acc_rec = is(table, "ДвиженияССубконто") || is(table, "RecordsWithExtDimensions");
+    let is_acc_ext = is(table, "Субконто") || is(table, "ExtDimensions");
+
+    if (o.kind == MdKind::AccumulationRegister && (is_bal_turn || is_turn))
+        || (o.kind == MdKind::AccountingRegister && (is_bal_turn || is_turn || is_acc_turn_drcr))
+    {
         if dcs_objects::BALANCE_PERIODS
             .iter()
             .any(|(p, _)| is(p, name))
         {
             return Ok(Typed::Value(Kind::Date("DateTime"), None, false));
         }
-        if is(name, "Регистратор") {
-            let full = format!("AccumulationRegister.{}", o.name);
-            let mut docs: Vec<(String, String)> = cfg
-                .objects
-                .iter()
-                .filter(|d| d.kind == MdKind::Document)
-                .filter(|d| {
-                    matches!(d.prop("RegisterRecords"), Some(MdValue::RefList(l))
-                        if l.iter().any(|r| r.id == Some(o.id) || r.name == full))
-                })
-                .filter_map(|d| {
-                    d.generated_types
-                        .iter()
-                        .find(|g| g.category == "Ref")
-                        .map(|g| (g.type_id.to_string(), format!("DocumentRef.{}", d.name)))
-                })
-                .collect();
-            if docs.is_empty() {
-                return Err(unobserved(format!(
-                    "the register {} without recorders",
-                    o.name
-                )));
-            }
-            docs.sort();
+        if is(name, "Регистратор") || is(name, "Recorder") {
             return Ok(Typed::Value(
-                Kind::Refs(docs.into_iter().map(|(_, t)| t).collect()),
+                Kind::Refs(register_recorders(cfg, o)?),
                 None,
                 true,
             ));
         }
+        if is(name, "НомерСтроки") || is(name, "LineNumber") {
+            return Ok(Typed::Value(
+                Kind::Num {
+                    digits: 9,
+                    fraction: 0,
+                    nonnegative: true,
+                },
+                None,
+                false,
+            ));
+        }
     }
-    let suffixes: &[&str] = match (o.kind, table) {
-        (MdKind::AccumulationRegister, t) if is(t, "ОстаткиИОбороты") => &[
+    if o.kind == MdKind::InformationRegister && is_slice {
+        if is(name, "Регистратор") || is(name, "Recorder") {
+            return Ok(Typed::Value(
+                Kind::Refs(register_recorders(cfg, o)?),
+                None,
+                true,
+            ));
+        }
+        if is(name, "НомерСтроки") || is(name, "LineNumber") {
+            return Ok(Typed::Value(
+                Kind::Num {
+                    digits: 5,
+                    fraction: 0,
+                    nonnegative: true,
+                },
+                None,
+                false,
+            ));
+        }
+        if is(name, "Активность") || is(name, "Active") {
+            return Ok(Typed::Value(Kind::Bool, None, false));
+        }
+    }
+    if o.kind == MdKind::AccountingRegister {
+        if (is(name, "Счет")
+            || is(name, "Account")
+            || is(name, "СчетДт")
+            || is(name, "AccountDr")
+            || is(name, "СчетКт")
+            || is(name, "AccountCr"))
+            && let Some(coa) = text_prop(o, "ChartOfAccounts")
+        {
+            let coa_name = coa.strip_prefix("ChartOfAccounts.").unwrap_or(&coa);
+            return Ok(Typed::Value(
+                Kind::Ref(format!("ChartOfAccountsRef.{coa_name}")),
+                None,
+                true,
+            ));
+        }
+        if is_acc_rec {
+            if is(name, "Регистратор") || is(name, "Recorder") {
+                return Ok(Typed::Value(
+                    Kind::Refs(register_recorders(cfg, o)?),
+                    None,
+                    true,
+                ));
+            }
+            if is(name, "НомерСтроки") || is(name, "LineNumber") {
+                return Ok(Typed::Value(
+                    Kind::Num {
+                        digits: 9,
+                        fraction: 0,
+                        nonnegative: true,
+                    },
+                    None,
+                    false,
+                ));
+            }
+            if is(name, "Активность") || is(name, "Active") {
+                return Ok(Typed::Value(Kind::Bool, None, false));
+            }
+        }
+    }
+
+    let suffixes: &[&str] = match o.kind {
+        MdKind::AccumulationRegister if is_bal_turn => &[
             "НачальныйОстаток",
             "КонечныйОстаток",
             "Оборот",
             "Приход",
             "Расход",
+            "OpeningBalance",
+            "ClosingBalance",
+            "Turnover",
+            "Receipt",
+            "Expense",
         ],
-        (MdKind::AccumulationRegister, t) if is(t, "Остатки") => &["Остаток"],
-        (MdKind::AccumulationRegister, t) if is(t, "Обороты") => &["Оборот"],
-        (MdKind::InformationRegister, t) if is(t, "СрезПоследних") => &[""],
+        MdKind::AccumulationRegister if is_bal => &["Остаток", "Balance"],
+        MdKind::AccumulationRegister if is_turn => &[
+            "Оборот",
+            "Приход",
+            "Расход",
+            "Turnover",
+            "Receipt",
+            "Expense",
+        ],
+        MdKind::InformationRegister if is_slice => &[""],
+        MdKind::AccountingRegister if is_bal_turn => &[
+            "НачальныйОстатокДт",
+            "НачальныйОстатокКт",
+            "НачальныйОстаток",
+            "НачальныйРазвернутыйОстатокДт",
+            "НачальныйРазвернутыйОстатокКт",
+            "КонечныйОстатокДт",
+            "КонечныйОстатокКт",
+            "КонечныйОстаток",
+            "КонечныйРазвернутыйОстатокДт",
+            "КонечныйРазвернутыйОстатокКт",
+            "ОборотДт",
+            "ОборотКт",
+            "Оборот",
+        ],
+        MdKind::AccountingRegister if is_bal => &[
+            "ОстатокДт",
+            "ОстатокКт",
+            "Остаток",
+            "РазвернутыйОстатокДт",
+            "РазвернутыйОстатокКт",
+        ],
+        MdKind::AccountingRegister if is_turn => &["ОборотДт", "ОборотКт", "Оборот"],
+        MdKind::AccountingRegister if is_acc_turn_drcr => &["Оборот"],
+        MdKind::AccountingRegister if is_acc_rec => &["Дт", "Кт", ""],
+        MdKind::AccountingRegister if is_acc_ext => &[""],
         _ => {
             return Err(unobserved(format!(
                 "the virtual table {table} of {}",
@@ -573,7 +2478,7 @@ fn register_field<'c>(
             )));
         }
     };
-    if is(name, "Период") && !is(table, "Остатки") {
+    if (is(name, "Период") || is(name, "Period")) && !is_bal {
         return Ok(Typed::Value(Kind::Date("DateTime"), None, false));
     }
     for suffix in suffixes {
@@ -789,9 +2694,7 @@ fn write_root_report_fields(
         .into_iter()
         .partition(|f| resources.iter().any(|r| is(r, &f.int)));
     for f in &plain {
-        if matches!(field_use, 1 | 5)
-            && matches!(f.kind, Kind::Table | Kind::Str(0) | Kind::DocType(_))
-        {
+        if matches!(field_use, 1 | 5) && matches!(f.kind, Kind::Table | Kind::DocType(_)) {
             continue;
         }
         let is_leaf = super::dcs::field_is_leaf(&f.kind);
@@ -1438,16 +3341,30 @@ fn filter_fields_ordered(
             continue;
         };
         let parts = match expr {
-            ColExpr::Numeric => {
+            ColExpr::Expr(toks) => {
+                let kind = expr_kind(cfg, &sources, toks, &path)?;
+                let resource = totals
+                    .iter()
+                    .any(|(p, e)| is(p, &path) && is(e, &format!("Сумма({path})")));
+                let kind = match kind {
+                    Kind::Num {
+                        digits, fraction, ..
+                    } if resource && digits > 0 => Kind::Num {
+                        digits: 38,
+                        fraction,
+                        nonnegative: false,
+                    },
+                    Kind::Num { .. } => kind,
+                    _ if resource => {
+                        return Err(unobserved(format!("the resource {path} not a number")));
+                    }
+                    k => k,
+                };
                 fields.push(Field {
                     int: path.clone(),
                     rus: None,
                     title: own_title.unwrap_or_else(|| title_of_name(&path)),
-                    kind: Kind::Num {
-                        digits: 0,
-                        fraction: 0,
-                        nonnegative: false,
-                    },
+                    kind,
                     predefined_name: false,
                     quick: false,
                     folders: None,
@@ -1465,49 +3382,78 @@ fn filter_fields_ordered(
             .ok_or_else(|| unobserved(format!("the source {} of {path}", parts[0])))?;
         let mut own_title = own_title;
         let mut links = Vec::new();
-        let typed = match source.object.kind {
-            MdKind::Catalog => catalog_path(cfg, source.object, &parts[1..])?,
-            MdKind::Document if source.table.is_none() => {
-                let (typed, title, l) = document_path(source.object, &parts[1..])?;
-                if is_outer_col {
-                    for (p, f, m) in l {
-                        if columns.iter().any(|(n, e)| {
-                            is(n, &f)
-                                && matches!(e, ColExpr::Path(c) if c.len() == 2 && is(&c[0], &parts[0]) && is(&c[1], &f))
-                        }) {
-                            links.push((p, f, m));
-                        }
+        let auto_alias = parts.last().is_some_and(|last| is(field, last));
+        let mut merged_edit: Option<(bool, Option<String>)> = None;
+        let is_register = matches!(
+            source.object.kind,
+            MdKind::AccumulationRegister
+                | MdKind::InformationRegister
+                | MdKind::AccountingRegister
+                | MdKind::CalculationRegister
+        );
+        let typed = if let Some(ts_name) = source.table.as_deref()
+            && let Some(ts) = child(source.object, ChildTag::TabularSection, ts_name)
+        {
+            let resolved = tabular_section_path(cfg, source.object, ts, &parts[1..])?;
+            if is_outer_col {
+                let prefix_len = parts.len() - 1;
+                for (p, f, m) in resolved.links {
+                    if columns.iter().any(|(n, e)| {
+                        is(n, &f)
+                            && matches!(e, ColExpr::Path(c) if c.len() == prefix_len + 1
+                                && c[..prefix_len].iter().zip(&parts[..prefix_len]).all(|(a, b)| is(a, b))
+                                && is(&c[prefix_len], &f))
+                    }) {
+                        links.push((p, f, m));
                     }
                 }
-                own_title = own_title.or(Some(title));
-                typed
             }
-            _ => {
-                if parts.len() > 2 {
-                    let base =
-                        register_field(cfg, source.object, source.table.as_deref(), &parts[1])?;
-                    if let Typed::Value(Kind::Ref(ref r), _, _) = base
-                        && let Some(cat_name) = r.strip_prefix("CatalogRef.")
-                        && let Some(cat_obj) = cfg
-                            .objects
-                            .iter()
-                            .find(|o| o.kind == MdKind::Catalog && is(&o.name, cat_name))
-                    {
-                        catalog_path(cfg, cat_obj, &parts[2..])?
-                    } else {
-                        return Err(unobserved(format!("the fields of the field {path}")));
+            if own_title.is_none() && auto_alias {
+                own_title = resolved.title;
+            }
+            merged_edit = resolved.merged_edit;
+            resolved.typed
+        } else if !is_register && source.table.is_none() {
+            let resolved = object_path(cfg, source.object, &parts[1..])?;
+            if is_outer_col {
+                let prefix_len = parts.len() - 1;
+                for (p, f, m) in resolved.links {
+                    if columns.iter().any(|(n, e)| {
+                        is(n, &f)
+                            && matches!(e, ColExpr::Path(c) if c.len() == prefix_len + 1
+                                && c[..prefix_len].iter().zip(&parts[..prefix_len]).all(|(a, b)| is(a, b))
+                                && is(&c[prefix_len], &f))
+                    }) {
+                        links.push((p, f, m));
                     }
-                } else if parts.len() != 2 {
-                    return Err(unobserved(format!("the fields of the field {path}")));
-                } else {
-                    if let Some(table) = source.table.as_deref()
-                        && own_title.is_none()
-                    {
-                        own_title = register_title(source.object, table, &parts[1]);
-                    }
-                    register_field(cfg, source.object, source.table.as_deref(), &parts[1])?
                 }
             }
+            if own_title.is_none() && auto_alias {
+                own_title = resolved.title;
+            }
+            merged_edit = resolved.merged_edit;
+            resolved.typed
+        } else if parts.len() > 2 {
+            let base = register_field(cfg, source.object, source.table.as_deref(), &parts[1])?;
+            if let Typed::Value(ref k, _, _) = base {
+                let resolved = deref_kind(cfg, k, &parts[2..])?;
+                if own_title.is_none() && auto_alias {
+                    own_title = resolved.title;
+                }
+                merged_edit = resolved.merged_edit;
+                resolved.typed
+            } else {
+                return Err(unobserved(format!("the fields of the field {path}")));
+            }
+        } else if parts.len() != 2 {
+            return Err(unobserved(format!("the fields of the field {path}")));
+        } else {
+            if let Some(table) = source.table.as_deref()
+                && own_title.is_none()
+            {
+                own_title = register_title(source.object, table, &parts[1]);
+            }
+            register_field(cfg, source.object, source.table.as_deref(), &parts[1])?
         };
         let (kind, own, own_ref) = match typed {
             Typed::Storage => continue,
@@ -1530,24 +3476,10 @@ fn filter_fields_ordered(
         };
         let (quick, folders) = if !is_outer_col {
             (false, None)
+        } else if let Some(edit) = merged_edit {
+            edit
         } else {
-            match &kind {
-                Kind::Ref(_) | Kind::Refs(_) if own_ref => {
-                    (false, Some("FoldersAndItems".to_string()))
-                }
-                Kind::Ref(r) => {
-                    let setting = own.and_then(|c| match c.prop("QuickChoice") {
-                        Some(MdValue::Text(t)) => Some(t.trim().to_string()),
-                        _ => None,
-                    });
-                    let folders = match own.and_then(|c| c.prop("ChoiceFoldersAndItems")) {
-                        Some(MdValue::Text(t)) => t.trim().to_string(),
-                        _ => "Items".to_string(),
-                    };
-                    (quick_choice(cfg, r, setting.as_deref())?, Some(folders))
-                }
-                _ => (false, None),
-            }
+            leaf_edit_info(cfg, &kind, own, own_ref)?
         };
         fields.push(Field {
             int: path.clone(),

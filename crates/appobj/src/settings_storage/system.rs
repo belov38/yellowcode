@@ -68,6 +68,7 @@ fn find_record_in(
         return Ok(None);
     };
     let table = storage.table(id).clone();
+    let unscoped = !table.separators.is_empty() && app.options().area().is_none();
     let at = |name: &str| {
         table
             .field_by_name(name)
@@ -96,7 +97,7 @@ fn find_record_in(
         {
             continue;
         }
-        if !table.separators.is_empty() {
+        if unscoped {
             return Err("a record of the system settings of a separated base".to_string());
         }
         let version = match row.get(version_at) {

@@ -54,7 +54,16 @@ fn read<T>(
 }
 
 fn items<'a, 'i>(user: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 'i>> {
-    user.children().filter(|n| named(n, "item")).collect()
+    let top: Vec<_> = user.children().filter(|n| named(n, "item")).collect();
+    let inner: Vec<_> = top
+        .iter()
+        .flat_map(|t| {
+            t.descendants()
+                .skip(1)
+                .filter(|n| named(n, "item") && n.children().any(|c| named(&c, "userSettingID")))
+        })
+        .collect();
+    top.into_iter().chain(inner).collect()
 }
 
 fn value_name(item: &roxmltree::Node) -> Result<&'static str, String> {
@@ -177,7 +186,7 @@ fn value_xml(qname: &str, v: &Value) -> Result<String, String> {
 
 pub(crate) fn composer_with(raw: &str, edits: &[(usize, Part, Value)]) -> Result<String, String> {
     read(raw, |text, user| {
-        let list = items(user);
+        let list: Vec<_> = user.children().filter(|n| named(n, "item")).collect();
         if let Some((i, _, _)) = edits.iter().find(|(i, _, _)| *i >= list.len()) {
             return Err(format!("no user setting {i} of the composer"));
         }

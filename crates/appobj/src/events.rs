@@ -466,6 +466,24 @@ pub(crate) fn run(
     run_for(ex, &owner, event, params, cancel)
 }
 
+fn run_module_only(
+    ex: &mut Execution,
+    inst: &Rc<ObjectInstance>,
+    event: Event,
+    params: &[Param],
+    cancel: Option<&Place>,
+) -> CallResult<bool> {
+    let app = inst.app.clone();
+    let owner = Owner {
+        app: &app,
+        def: app.model().obj(inst.obj),
+        module: inst.module(),
+        source: Value::Object(inst.clone()),
+        category: "Object",
+    };
+    run_with(ex, &owner, event, params, cancel, false, false)
+}
+
 pub(crate) fn run_for(
     ex: &mut Execution,
     owner: &Owner<'_>,
@@ -473,7 +491,7 @@ pub(crate) fn run_for(
     params: &[Param],
     cancel: Option<&Place>,
 ) -> CallResult<bool> {
-    run_with(ex, owner, event, params, cancel, false)
+    run_with(ex, owner, event, params, cancel, false, true)
 }
 
 fn run_with(
@@ -483,6 +501,7 @@ fn run_with(
     params: &[Param],
     cancel: Option<&Place>,
     privileged: bool,
+    with_subscriptions: bool,
 ) -> CallResult<bool> {
     let app = owner.app;
     if event.is_write()
@@ -520,6 +539,9 @@ fn run_with(
         if stopped() {
             return Ok(true);
         }
+    }
+    if !with_subscriptions {
+        return Ok(stopped());
     }
     for (module_name, method) in subscribed(app, owner.def, owner.category, event) {
         let module = app
@@ -731,6 +753,7 @@ pub(crate) fn undo_posting(
         &[Param::Ref(cancel.clone())],
         Some(&cancel),
         privileged,
+        true,
     )? {
         return Err(cant_document(ex, inst, keys::REFERENCE_CANT_UNPOST, new)?.into());
     }
@@ -761,6 +784,7 @@ pub(crate) fn posting(
         &params,
         Some(&cancel),
         privileged,
+        true,
     )? {
         return Err(cant_document(ex, inst, keys::REFERENCE_CANT_POST, new)?.into());
     }
@@ -906,6 +930,10 @@ pub(crate) fn fail_fill_check() {
 fn check_filling_inner(ex: &mut Execution, inst: &Rc<ObjectInstance>) -> CallResult<bool> {
     let app = inst.app.clone();
     let def = app.model().obj(inst.obj);
+    let report_or_processor = matches!(
+        def.kind,
+        crate::model::ObjKind::Report | crate::model::ObjKind::DataProcessor
+    );
     let checked: Vec<usize> = def
         .fields
         .iter()
@@ -942,7 +970,11 @@ fn check_filling_inner(ex: &mut Execution, inst: &Rc<ObjectInstance>) -> CallRes
     ));
     let cancel = Place::temp(Value::Bool(false));
     let params = [Param::Ref(cancel.clone()), Param::Ref(list.clone())];
-    let refused = run(ex, inst, Event::FillCheck, &params, Some(&cancel))?;
+    let refused = if report_or_processor {
+        run_module_only(ex, inst, Event::FillCheck, &params, Some(&cancel))?
+    } else {
+        run(ex, inst, Event::FillCheck, &params, Some(&cancel))?
+    };
     let wanted = list
         .temp_value()
         .and_then(|v| bsl_stdlib::array_items(&v))

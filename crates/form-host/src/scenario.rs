@@ -60,6 +60,14 @@ pub struct Action {
     pub last: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +170,13 @@ pub const ACTIONS: &[&str] = &[
     "activate",
     "activate_item",
     "row",
+    "row_next",
+    "row_prev",
+    "row_first",
+    "row_last",
+    "type",
+    "window_next",
+    "window_prev",
     "table_choose",
     "table_add",
     "table_change",
@@ -171,6 +186,9 @@ pub const ACTIONS: &[&str] = &[
     "table_mark",
     "table_expand",
     "table_rows",
+    "table_sort",
+    "table_level_down",
+    "table_level_up",
     "answer",
     "close_error",
     "close",
@@ -183,11 +201,14 @@ pub const ACTIONS: &[&str] = &[
     "list_menus",
     "click_menu",
     "ui_click",
+    "ui_dump",
     "open_external",
     "sheet_text",
 ];
 
 pub const LIVE_ACTIONS: &[&str] = &["global_search", "drop_files"];
+
+pub const DRAWN_ACTIONS: &[&str] = &["global_search", "drop_files", "ui_click", "ui_dump"];
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Scenario {

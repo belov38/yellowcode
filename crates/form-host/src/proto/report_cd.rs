@@ -967,9 +967,6 @@ pub(super) fn parse_input_params(
                     out.quick_choice_is_auto = false;
                     out.quick_choice = b;
                     seen_quick_choice = true;
-                } else if out.quick_choice != b {
-                    out.quick_choice_is_auto = true;
-                    out.quick_choice = false;
                 }
             }
             "choicefoldersanditems" | "выборгруппиэлементов" => {
@@ -1002,15 +999,12 @@ pub(super) fn parse_input_params(
                     }
                     _ => None,
                 };
-                if let Some(e) = canon {
-                    if !seen_folders_and_items {
-                        out.choice_folders_and_items_is_auto = false;
-                        out.choice_folders_and_items = e.to_string();
-                        seen_folders_and_items = true;
-                    } else if out.choice_folders_and_items != e {
-                        out.choice_folders_and_items_is_auto = true;
-                        out.choice_folders_and_items = String::from("FoldersAndItems");
-                    }
+                if let Some(e) = canon
+                    && !seen_folders_and_items
+                {
+                    out.choice_folders_and_items_is_auto = false;
+                    out.choice_folders_and_items = e.to_string();
+                    seen_folders_and_items = true;
                 }
             }
             _ => {}
@@ -1984,6 +1978,10 @@ fn uf_types_from_kind(kind: &Kind) -> Vec<UfType> {
         Kind::Str(len) => vec![UfType::Str {
             len: *len,
             fixed: false,
+        }],
+        Kind::FixedStr(len) => vec![UfType::Str {
+            len: *len,
+            fixed: true,
         }],
         Kind::Num {
             digits,

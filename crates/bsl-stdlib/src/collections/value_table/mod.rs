@@ -440,7 +440,8 @@ impl SchemaRows for TableState {
             revision,
             schema,
             cells: vec_with_capacity(ex, self.len() as u64)?,
-            clear: matches!(change, SchemaChange::Clear),
+            clear: matches!(change, SchemaChange::Clear)
+                || (matches!(change, SchemaChange::Delete { .. }) && self.columns.len() == 1),
             materialize: false,
             retired: Vec::new(),
         };

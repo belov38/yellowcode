@@ -364,7 +364,7 @@ pub struct Session<R: RandomSource = OsRandom> {
     home_page: bool,
     desktop_avail_form_count: u32,
     interface_variant: Option<String>,
-    message_templates: Vec<(usize, String, bool)>,
+    message_templates: Vec<MessageTemplate>,
     stray_messages: Vec<crate::write::UserMessage>,
     info: Option<LoginInfo>,
     login_body: Vec<u8>,
@@ -477,9 +477,7 @@ impl<R: RandomSource> Session<R> {
 
     pub(crate) fn set_last_exception(&mut self, info: Option<xml::ExceptionInfo>) {
         self.last_exception = info.map(|mut i| {
-            if let Some(t) = user_text(&self.message_templates, &i) {
-                i.friendly = Some(t);
-            }
+            i.friendly = Some(user_text(&self.message_templates, &i, false));
             i
         });
     }
@@ -514,7 +512,7 @@ impl<R: RandomSource> Session<R> {
         self.info.as_ref()
     }
 
-    fn rand<const N: usize>(&mut self) -> Result<[u8; N], SessionError> {
+    pub(crate) fn rand<const N: usize>(&mut self) -> Result<[u8; N], SessionError> {
         let mut b = [0u8; N];
         self.rng.fill(&mut b)?;
         Ok(b)
@@ -2902,6 +2900,11 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         let types = self.session_types("the types of the values of the form")?;
         let run = self.form_in((&pro.conf, &pro.defs), query, types, None, true, true)?;
         let recipe = (find.0)(&run).map_err(ReportError::NoRecipe)?;
+        if !d.client
+            && let Some(why) = &recipe.unknown
+        {
+            return Err(ReportError::NoRecipe(why.clone()).into());
+        }
         let pending = PendingReport {
             run,
             recipe,
@@ -2939,6 +2942,9 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
             limits,
             ..
         } = pending;
+        if let Some(why) = &recipe.unknown {
+            return Err(ReportError::NoRecipe(why.clone()).into());
+        }
         let (mut sheets, mut states, mut calls) = (Vec::new(), Vec::new(), Vec::new());
         let (returned, changed) = self.form_call(
             form,
@@ -3616,7 +3622,14 @@ fn desktop_has_forms(body: &[u8]) -> bool {
         })
 }
 
-fn message_templates(body: &[u8]) -> Vec<(usize, String, bool)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MessageTemplate {
+    category: usize,
+    not_requires_restart: (String, bool),
+    requires_restart: (String, bool),
+}
+
+fn message_templates(body: &[u8]) -> Vec<MessageTemplate> {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
     let Ok(doc) = roxmltree::Document::parse(&text) else {
         return Vec::new();
@@ -3625,6 +3638,11 @@ fn message_templates(body: &[u8]) -> Vec<(usize, String, bool)> {
         n.descendants()
             .find(|c| c.is_element() && c.tag_name().name() == name)
             .map(|c| c.text().unwrap_or("").to_string())
+    };
+    let template = |item: roxmltree::Node<'_, '_>, name: &str| {
+        let text = child(item, name).unwrap_or_default();
+        let formatted = child(item, &format!("{name}Formatted")).as_deref() == Some("true");
+        (text, formatted)
     };
     doc.descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "errorProcessingSettings")
@@ -3635,33 +3653,140 @@ fn message_templates(body: &[u8]) -> Vec<(usize, String, bool)> {
         })
         .filter_map(|item| {
             let category = xml::error_category(child(item, "category")?.trim())?;
-            let template = child(item, "templateNotRequiresRestart")?;
-            let formatted =
-                child(item, "templateNotRequiresRestartFormatted").as_deref() == Some("true");
-            Some((category, template, formatted))
+            Some(MessageTemplate {
+                category,
+                not_requires_restart: template(item, "templateNotRequiresRestart"),
+                requires_restart: template(item, "templateRequiresRestart"),
+            })
         })
         .collect()
 }
 
-const SIMPLE_TEMPLATE_CATEGORIES: [usize; 10] = [7, 8, 11, 13, 15, 17, 19, 20, 22, 23];
+const T_FURTHER_RESTART: &str = "Дальнейшая работа возможна только после перезапуска.";
+const T_ASK_TECH: &str = "Если ошибка повторится, обратитесь к техническому специалисту.";
+const T_RIGHTS: &str = "Попробуйте уточнить параметры действия или обратиться к администратору приложения для предоставления прав.";
+const T_FILE_HELP: &str = "Что может помочь?\n    • Убедитесь, что файл не захвачен другой программой\n    • Проверьте доступность диска\n    • Убедитесь, что есть разрешения на доступ к файлу\n    • Проверьте свободное место на диске";
+const T_INET: &str = "Проверьте сетевое соединение и попробуйте повторить операцию.\nЕсли ошибка повторится, возможно, сервер временно недоступен, обратитесь к техническому специалисту.";
+const T_PRINTER: &str = "Проверьте соединение с принтером и его работоспособность.";
+const T_DCS: &str = "Исправьте настройки, если возможно, и повторите действие.";
+const T_SEANCE: &str = "<fontsize 120%>К сожалению, возникла непредвиденная ошибка или сеанс был завершен администратором</>";
+const T_FTEXT: &str = "Измените поисковый запрос и повторите поиск.\nПри повторном возникновении ошибки обратитесь к техническому специалисту.";
+const T_NAVIGATOR: &str = "<fontsize 140%>Не удалось перейти по навигационной ссылке</>\n\nВозможно, ссылка введена не полностью, получена для другого приложения, или устарела.";
+const T_NAVIGATOR_HELP: &str = "Что может помочь?\n    • Проверьте правильность ссылки\n    • Убедитесь, что ссылка открывается в соответствующем приложении";
+const T_OSPERMISSION: &str = "Перейдите в настройки устройства для этого приложения и разрешите использовать функциональность";
+const T_DOCCONV: &str =
+    "<fontsize 140%>К сожалению, при преобразовании документа возникла ошибка</>";
+const T_UNSUPPORTED: &str = "<fontsize 140%>Неподдерживаемый формат</>";
+const T_OTHER: &str = "<fontsize 140%>К сожалению, возникла непредвиденная ошибка</>";
+const P: &str = "[ErrorDescriptionForUser]";
 
-fn user_text(templates: &[(usize, String, bool)], info: &xml::ExceptionInfo) -> Option<String> {
-    let category = info.category?;
-    if !SIMPLE_TEMPLATE_CATEGORIES.contains(&category) {
-        return None;
-    }
-    let for_user = info.helper_text.clone().unwrap_or_default();
-    let Some((_, template, formatted)) = templates
-        .iter()
-        .find(|t| t.0 == category)
-        .or_else(|| templates.iter().find(|t| t.0 == 28))
-    else {
-        return Some(for_user);
+fn standard_template(category: usize, restart: bool) -> String {
+    let simple = |size: &str, tail: &str| {
+        let head = format!("<fontsize {size}%>{P}</>");
+        if tail.is_empty() {
+            head
+        } else {
+            format!("{head}\n\n{tail}")
+        }
     };
-    let mut s = if *formatted {
-        formatted_text(template)
+    let titled = |title: &str, tail: &str| format!("{title}\n\n{P}\n\n{tail}");
+    let file_title = "<fontsize 140%>К сожалению, возникла ошибка при работе с файлом</>";
+    let inet_title = "<fontsize 140%>К сожалению, возникла ошибка сетевого соединения</>";
+    let printer_title = "<fontsize 140%>К сожалению, возникла ошибка при работе с принтером</>";
+    let ask_admin = "Если ошибка повторится, попробуйте перезапустить приложение или обратитесь к администратору приложения или техническому специалисту.";
+    match (category, restart) {
+        (7 | 8 | 11 | 13 | 15 | 17 | 19 | 20 | 22 | 23, false) => simple("120", ""),
+        (7 | 8 | 11 | 13 | 15 | 17 | 19 | 20 | 22 | 23, true) => {
+            simple("120", &format!("{T_FURTHER_RESTART}\n{T_ASK_TECH}"))
+        }
+        (0, false) => simple("140", T_RIGHTS),
+        (0, true) => simple("140", &format!("{T_FURTHER_RESTART}\n{T_RIGHTS}")),
+        (1, false) => titled(file_title, &format!("{T_FILE_HELP}\n\n{T_ASK_TECH}")),
+        (1, true) => titled(
+            file_title,
+            &format!("{T_FURTHER_RESTART}\n{T_FILE_HELP}\n\n{T_ASK_TECH}"),
+        ),
+        (2, false) => titled(inet_title, T_INET),
+        (2, true) => titled(inet_title, &format!("{T_FURTHER_RESTART}\n{T_INET}")),
+        (3, false) => titled(printer_title, &format!("{T_PRINTER}\n{T_ASK_TECH}")),
+        (3, true) => titled(
+            printer_title,
+            &format!("{T_FURTHER_RESTART}\n{T_PRINTER}\n{T_ASK_TECH}"),
+        ),
+        (9, false) => simple("120", &format!("{T_DCS}\n{T_ASK_TECH}")),
+        (9, true) => simple(
+            "120",
+            &format!("{T_FURTHER_RESTART}\n{T_DCS}\n{T_ASK_TECH}"),
+        ),
+        (10, false) => format!(
+            "{T_SEANCE}\n\nПопробуйте повторить операцию.\nЕсли ошибка повторится, перезапустите приложение."
+        ),
+        (10, true) => {
+            format!("{T_SEANCE}\n\nДля продолжения работы необходимо перезапустить приложение.")
+        }
+        (12, false) => simple("120", T_FTEXT),
+        (12, true) => simple("120", &format!("{T_FURTHER_RESTART}\n{T_ASK_TECH}")),
+        (14, false) => format!("{T_NAVIGATOR}\n\n{T_NAVIGATOR_HELP}\n\n{T_ASK_TECH}"),
+        (14, true) => format!("{T_NAVIGATOR}\n\n{T_FURTHER_RESTART}\n{T_ASK_TECH}"),
+        (16, false) => simple(
+            "120",
+            &format!("{T_OSPERMISSION}, затем повторите действие."),
+        ),
+        (16, true) => simple(
+            "120",
+            &format!("{T_OSPERMISSION}.\n{T_FURTHER_RESTART}\n{T_ASK_TECH}"),
+        ),
+        (18, false) => titled(
+            T_DOCCONV,
+            &format!("Попробуйте отредактировать документ и повторите попытку.\n{T_ASK_TECH}"),
+        ),
+        (18, true) => titled(T_DOCCONV, &format!("{T_FURTHER_RESTART}\n{T_ASK_TECH}")),
+        (24, false) => simple(
+            "120",
+            "Проверьте параметры операции и попробуйте выполнить ещё раз.\nЕсли ошибка повторится, обратитесь к администратору приложения.",
+        ),
+        (24, true) => simple("120", "Для продолжения работы перезапустите приложение."),
+        (25, false) => format!("{T_UNSUPPORTED}\n\nПопробуйте другой формат.\n{T_ASK_TECH}"),
+        (25, true) => format!("{T_UNSUPPORTED}\n\n{T_FURTHER_RESTART}\n{T_ASK_TECH}"),
+        (_, false) => format!("{T_OTHER}\n\nПопробуйте повторить операцию.\n{ask_admin}"),
+        (_, true) => format!(
+            "{T_OTHER}\n\n{T_FURTHER_RESTART}\nЕсли ошибка повторится, обратитесь к администратору приложения или техническому специалисту."
+        ),
+    }
+}
+
+fn user_text(templates: &[MessageTemplate], info: &xml::ExceptionInfo, restart: bool) -> String {
+    let category = info.category.unwrap_or(27);
+    let for_user = info
+        .helper_text
+        .clone()
+        .unwrap_or_else(|| xml::UNEXPECTED_ERROR.to_string());
+    let standard = formatted_text(&standard_template(category, restart))
+        .replace(P, &for_user)
+        .replace("[ПредставлениеОшибкиДляПользователя]", &for_user);
+    let detail = if info.detail.is_empty() {
+        &info.brief
     } else {
-        template.clone()
+        &info.detail
+    };
+    let mut s = match templates
+        .iter()
+        .find(|t| t.category == category)
+        .or_else(|| templates.iter().find(|t| t.category == 28))
+    {
+        Some(t) => {
+            let (template, formatted) = if restart {
+                &t.requires_restart
+            } else {
+                &t.not_requires_restart
+            };
+            if *formatted {
+                formatted_text(template)
+            } else {
+                template.clone()
+            }
+        }
+        None => return standard,
     };
     for (names, value) in [
         (
@@ -3669,7 +3794,7 @@ fn user_text(templates: &[(usize, String, bool)], info: &xml::ExceptionInfo) -> 
                 "[StandardErrorMessageForUser]",
                 "[СтандартноеСообщениеОбОшибкеДляПользователя]",
             ],
-            &for_user,
+            &standard,
         ),
         (
             ["[BriefErrorDescription]", "[КраткоеПредставлениеОшибки]"],
@@ -3677,7 +3802,7 @@ fn user_text(templates: &[(usize, String, bool)], info: &xml::ExceptionInfo) -> 
         ),
         (
             ["[DetailErrorDescription]", "[ПодробноеПредставлениеОшибки]"],
-            &info.brief,
+            detail,
         ),
         (
             [
@@ -3691,7 +3816,7 @@ fn user_text(templates: &[(usize, String, bool)], info: &xml::ExceptionInfo) -> 
             s = s.replace(n, value);
         }
     }
-    Some(s)
+    s
 }
 
 fn formatted_text(s: &str) -> String {

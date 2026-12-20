@@ -1,7 +1,9 @@
 mod cas;
 pub mod cfe;
 mod compose;
-pub(crate) use compose::{ComposeError, MeteredComposeInput, compose, compose_metered};
+pub(crate) use compose::{
+    ComposeError, MeteredComposePrepare, prepare_compose, prepare_compose_metered,
+};
 mod control;
 mod logic;
 mod row;

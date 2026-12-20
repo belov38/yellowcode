@@ -201,6 +201,10 @@ impl Builder<'_> {
         let mut out = Vec::new();
         let cat = self.category();
         for (name, handler) in event_rows(xml::child(self.root, "Events"))? {
+            if let Some(guid) = brace::Guid::parse(name) {
+                out.push((guid.to_string(), handler.to_owned()));
+                continue;
+            }
             let id = self
                 .data
                 .get("form_events")

@@ -1614,22 +1614,43 @@ clientId=\"\" admin=\"true\"/>"
         }
     }
 
-    fn message_templates(&self) -> String {
+    fn error_processing_settings(&self, user: &str) -> String {
         let app = self.process.application();
-        appobj::error_processing_records(app)
-            .unwrap_or_default()
-            .iter()
-            .find(|r| {
-                r.user.eq_ignore_ascii_case(errors::COMMON_SETTINGS_USER)
-                    && r.object == "ErrorProcessingSettings"
-            })
-            .and_then(|r| r.text.as_deref())
-            .map(errors::message_templates)
-            .unwrap_or_default()
+        let records = appobj::error_processing_records(app).unwrap_or_default();
+        let of = |who: &str| {
+            records
+                .iter()
+                .find(|r| {
+                    r.user == who && r.object == "ErrorProcessingSettings" && r.settings.is_empty()
+                })
+                .and_then(|r| r.text.as_deref())
+                .and_then(errors::Settings::parse)
+        };
+        let user = (!user.is_empty()).then(|| of(user)).flatten();
+        errors::session_settings(of(errors::COMMON_SETTINGS_USER), user)
     }
 
     fn start_info(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
         let m = &self.model;
+        let speed = appobj::ClientConnectionSpeed::of_start_info(query(req, "connSpeed"));
+        if let Err(e) = self.process.set_client_connection_speed(live.handle, speed) {
+            return refused(&format!("стартовые параметры (misc?cmd=startInfo): {e}"));
+        }
+        if m.interface == Interface::Version82EnableTaxi {
+            if query(req, "intMode").is_some() {
+                return refused(
+                    "интерфейс Version8_2EnableTaxi с параметром intMode (не наблюдалось)",
+                );
+            }
+            if self
+                .stored_client_settings_flags(live)
+                .is_some_and(|f| f & 0x2080 != 0)
+            {
+                return refused(
+                    "интерфейс Version8_2EnableTaxi с вариантом интерфейса, сохранённым пользователем (не наблюдалось)",
+                );
+            }
+        }
         let compress = texts::text(match negotiate(header(req, "Accept-Encoding")) {
             Encoding::Zstd => texts::COMPRESS_ZSTD,
             Encoding::Deflate => texts::COMPRESS_DEFLATE,
@@ -1681,7 +1702,7 @@ clientId=\"\" admin=\"true\"/>"
         };
         let styles = styles::style_entries(&self.process.application().model().config, m.interface);
         let desktop = &m.desktop;
-        let templates = self.message_templates();
+        let error_settings = self.error_processing_settings(&live.shown.name);
         let ext = extensions::start_info(&self.process.application().options().extensions, "ru");
         let has_ext = if ext.has_ext { "true" } else { "false" };
         let ext_name: String = ext
@@ -1721,11 +1742,7 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
 {styles}<app:fullConfName>{}</app:fullConfName>{ext_name}{disabled_ext_name}<app:extensionLicensingText/>\
 <app:configLicenseInfo>{}</app:configLicenseInfo>{ext_issue}<app:compress>{}</app:compress>{panels}{choice_history}\
 {}{}<app:externalResourceMode/><app:deploymentType>2</app:deploymentType>\
-<app:errorProcessingSettings><app:createReportMode>AskUser</app:createReportMode>\
-<app:createCrashReport>AskUser</app:createCrashReport><app:addUserName>AskUser</app:addUserName>\
-<app:addSystemInfo>AskUser</app:addSystemInfo><app:addScreenshot>AskUser</app:addScreenshot>\
-<app:addErrorFullDescription>AskUser</app:addErrorFullDescription><app:addConfigInfo>AskUser</app:addConfigInfo>\
-<app:sendCrashReportTo1C>Send</app:sendCrashReportTo1C>{templates}</app:errorProcessingSettings>\
+{error_settings}\
 <app:configHash>{}</app:configHash><app:configCode>{name}</app:configCode><app:configVersion>{}</app:configVersion>\
 {data_zone}<app:configChangeEnabled>{change}</app:configChangeEnabled>{ext_version}<app:serverVersion>{}</app:serverVersion>\
 <app:serverType>{server_type}</app:serverType><app:serverDBMS>DBEng8</app:serverDBMS><app:serverNeedFunctionalities/>\
@@ -2592,17 +2609,7 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
         let std = of
             .strip_prefix("0:")
             .or_else(|| of.starts_with('-').then_some(of));
-        if let Some(url) = std.and_then(pictures::std_url) {
-            if self.model.compat < pictures::OWN_PICTURES_FROM
-                && ["_calendar.zip", "_calculator.zip", "_circleHelp.zip"]
-                    .iter()
-                    .any(|f| url.ends_with(f))
-            {
-                return refused(&format!(
-                    "стандартная картинка {url} в режиме совместимости {} (pictureCollection/item)",
-                    self.model.compat
-                ));
-            }
+        if let Some(url) = std.and_then(|id| pictures::std_url_for_compat(id, self.model.compat)) {
             return cached(xml(pictures::std_item_xml(url)), "private");
         }
         if let Ok(Err(r)) = self.model.window.as_ref().map(|w| &w.pictures) {
@@ -4469,7 +4476,7 @@ clientInterfaceScale=\"Normal\" defWindowOpeningVariant=\"OpenDataInDialogs\" ne
 clientInterfaceScale=\"Normal\" defWindowOpeningVariant=\"OpenDataInDialogs\" enableChoiceInterface=\"true\" \
 newInterfaceByDefault=\"true\" largeFont=\"true\""
         }
-        Interface::Version82 => {
+        Interface::Version82 | Interface::Version82EnableTaxi => {
             "clientInterfaceVariant=\"Version8_2\" clientInterfaceTheme=\"Light\" clientInterfaceThemeFromAuto=\"Light\" \
 clientInterfaceScale=\"Normal\" defWindowOpeningVariant=\"OpenDataInDialogs\""
         }

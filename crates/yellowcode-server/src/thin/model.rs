@@ -196,11 +196,16 @@ pub enum Interface {
     Taxi,
     TaxiEnableVersion82,
     Version82,
+    Version82EnableTaxi,
     Version85,
     Version85EnableTaxi,
 }
 
 impl Interface {
+    pub(crate) fn is_v82(self) -> bool {
+        matches!(self, Interface::Version82 | Interface::Version82EnableTaxi)
+    }
+
     pub(crate) fn is_v85(self) -> bool {
         matches!(self, Interface::Version85 | Interface::Version85EnableTaxi)
     }
@@ -272,6 +277,7 @@ fn interface(c: &Configuration) -> Result<Interface, Refusal> {
         "Taxi" => Ok(Interface::Taxi),
         "TaxiEnableVersion8_2" => Ok(Interface::TaxiEnableVersion82),
         "Version8_2" => Ok(Interface::Version82),
+        "Version8_2EnableTaxi" => Ok(Interface::Version82EnableTaxi),
         "Version8_5" => Ok(Interface::Version85),
         "Version8_5EnableTaxi" => Ok(Interface::Version85EnableTaxi),
         other => Err(Refusal(format!("InterfaceCompatibilityMode = {other}"))),
@@ -593,6 +599,7 @@ pub(crate) fn window(
             | Interface::Version85
             | Interface::Version85EnableTaxi
             | Interface::TaxiEnableVersion82
+            | Interface::Version82EnableTaxi
     ) && (!main.is_empty()
         || main_picture.is_some()
         || main_unserved.is_some()
@@ -1681,7 +1688,7 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
             } else {
                 ""
             };
-            let time = if periodicity == Some("Second") {
+            let time = if matches!(periodicity, Some("Second" | "RecorderPosition")) {
                 " timePeriodicity=\"true\""
             } else {
                 ""
@@ -1993,7 +2000,7 @@ fn cmi_xml(
     interface: Interface,
     shortcuts: &str,
 ) -> String {
-    let main = esc(texts::text(if interface == Interface::Version82 {
+    let main = esc(texts::text(if interface.is_v82() {
         texts::DESKTOP
     } else {
         texts::ROOT_SECTION

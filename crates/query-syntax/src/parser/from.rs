@@ -92,7 +92,13 @@ impl<'t> Parser<'t> {
         let open = self.tok().span;
         self.enter(open.start)?;
         self.bump()?;
-        let mut block = crate::resource::list(self.memory, [self.join(scope, kind)?])?;
+        let (first, still_open) = self.join_inner(scope, kind, true)?;
+        if !still_open {
+            self.leave();
+            crate::resource::push(self.memory, &mut *joins, first)?;
+            return Ok(());
+        }
+        let mut block = crate::resource::list(self.memory, [first])?;
         self.joins(scope, &mut block)?;
         self.expect_punct(Punct::RBrace)?;
         self.leave();
@@ -235,32 +241,81 @@ impl<'t> Parser<'t> {
     }
 
     fn join(&mut self, scope: &mut AliasScope, kind: JoinKind) -> PResult<Join> {
+        Ok(self.join_inner(scope, kind, false)?.0)
+    }
+
+    fn join_inner(
+        &mut self,
+        scope: &mut AliasScope,
+        kind: JoinKind,
+        outer_open: bool,
+    ) -> PResult<(Join, bool)> {
         let kw = self.tok().span;
         self.enter(kw.start)?;
+        let mut open = outer_open;
+        let mut local_open = false;
         if self.eat_kw(Kw::Join)?.is_none() {
             self.bump()?;
-            if kind != JoinKind::Inner {
-                self.eat_kw(Kw::Outer)?;
+            if open && self.eat_punct(Punct::RBrace)?.is_some() {
+                open = false;
+            }
+            if kind != JoinKind::Inner
+                && self.eat_kw(Kw::Outer)?.is_some()
+                && open
+                && self.eat_punct(Punct::RBrace)?.is_some()
+            {
+                open = false;
+            }
+            if !open && self.at_punct(Punct::LBrace) && self.nth_kw(1, Kw::Join) {
+                let brace = self.tok().span;
+                self.enter(brace.start)?;
+                self.bump()?;
+                open = true;
+                local_open = true;
             }
             self.expect_kw(Kw::Join)?;
+        }
+        let optional = open && self.dcs();
+        if open && self.eat_punct(Punct::RBrace)?.is_some() {
+            open = false;
+            if local_open {
+                self.leave();
+                local_open = false;
+            }
         }
         if self.tok().kind == TokKind::Param {
             return Err(self.err_here(MsgId::SELECT_ERROR_TABLENAMEEXPECTED));
         }
         let right = self.source(scope, true)?;
         self.leave();
+        if open && self.at_punct(Punct::RBrace) && self.nth_kw(1, Kw::On) {
+            self.bump()?;
+            open = false;
+            if local_open {
+                self.leave();
+                local_open = false;
+            }
+        }
         let Some(on_kw) = self.eat_kw(Kw::On)? else {
             return Err(self.err_here(MsgId::SELECT_ERROR_TABLENAMEEXPECTED));
         };
         let on = self.expr()?;
-        Ok(Join {
-            kind,
-            kw,
-            right,
-            on_kw,
-            on,
-            optional: false,
-        })
+        if local_open {
+            self.expect_punct(Punct::RBrace)?;
+            self.leave();
+            open = false;
+        }
+        Ok((
+            Join {
+                kind,
+                kw,
+                right,
+                on_kw,
+                on,
+                optional,
+            },
+            open,
+        ))
     }
 
     fn declare_source_alias(&self, scope: &mut AliasScope, a: &Alias) -> PResult<()> {

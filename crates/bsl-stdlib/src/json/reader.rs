@@ -23,6 +23,22 @@ pub(crate) struct JsonReaderState {
     pub consumed: bool,
 }
 
+fn reader_encoding(ex: &mut Execution, v: &Value) -> CallResult<bsl_lib::codec::Encoding> {
+    let (enc, _) = encoding_from_value(ex, v, 2)?;
+    if let Value::String(name) = v {
+        let plain: String = name
+            .to_string_lossy()
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_' | ' '))
+            .flat_map(char::to_lowercase)
+            .collect();
+        if plain == "utf16" {
+            return Ok(bsl_lib::codec::Encoding::Utf16Be);
+        }
+    }
+    Ok(enc)
+}
+
 impl JsonReaderState {
     pub(crate) fn current_clone_bound(&self) -> Option<u64> {
         let backing = match &self.current {
@@ -137,7 +153,7 @@ impl JsonReader {
     fn open_file(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
         let path = arg_str(ex, args.first())?.to_string_lossy();
         let ev = arg_value(ex, args.get(1))?;
-        let (enc, _) = encoding_from_value(ex, &ev, 2)?;
+        let enc = reader_encoding(ex, &ev)?;
         let f = fs(ex, &path)?;
         if let Some(st) = f.get().stat(&path).map_err(fs_error)? {
             let n = usize::try_from(st.size).unwrap_or(usize::MAX);
@@ -160,7 +176,7 @@ impl JsonReader {
             return Err(crate::bind::type_mismatch(1).into());
         };
         let ev = arg_value(ex, args.get(1))?;
-        let (enc, _) = encoding_from_value(ex, &ev, 2)?;
+        let enc = reader_encoding(ex, &ev)?;
         let start = ex
             .call_method(&first, "CurrentPosition", &mut [], true)
             .map_err(bsl_vm::CallError::Exc)?;

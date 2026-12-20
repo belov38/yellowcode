@@ -9,6 +9,7 @@
 )]
 #![forbid(unsafe_code)]
 
+mod aggregate;
 mod appearance;
 mod avail;
 mod charts;

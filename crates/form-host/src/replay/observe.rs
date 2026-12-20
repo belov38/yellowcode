@@ -2213,10 +2213,13 @@ fn user_setting_text(view: &FormView, path: &str) -> Option<String> {
     let doc = roxmltree::Document::parse(&text).ok()?;
     let local = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
     let settings = doc.descendants().find(|n| local(n, "userSettings"))?;
-    let item = settings
-        .children()
-        .filter(|n| local(n, "item"))
-        .nth(index)?;
+    let top: Vec<_> = settings.children().filter(|n| local(n, "item")).collect();
+    let inner = top.iter().flat_map(|t| {
+        t.descendants()
+            .skip(1)
+            .filter(|n| local(n, "item") && n.children().any(|c| local(&c, "userSettingID")))
+    });
+    let item = top.iter().copied().chain(inner).nth(index)?;
     let child = |name: &str| item.children().find(|n| local(n, name));
     match prop {
         "USE" => match child("use").and_then(|u| u.text()) {
@@ -5107,6 +5110,13 @@ fn walk_live(
                     "text".into(),
                     if in_hidden_table || in_group_hidden_table || in_off_layout_table {
                         json!("")
+                    } else if in_table
+                        && (user_hidden_column(cx, it) || it.user_visible == Some(false))
+                        && cx.view.editing.iter().any(|(t, _, _)| {
+                            table_of(cx, it).is_some_and(|(table, _)| *t == table.name)
+                        })
+                    {
+                        J::Null
                     } else if let Some(t) = in_table.then(|| editor_text(cx, it)).flatten() {
                         json!(t)
                     } else if let Some(t) = in_table

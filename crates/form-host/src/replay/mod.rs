@@ -124,6 +124,7 @@ struct Side<'a> {
     record_forms: std::collections::HashMap<usize, onec_client::dlist::RecordKey>,
     today: (i64, u32, u32),
     stand_root: Option<std::path::PathBuf>,
+    drawn: bool,
 }
 
 pub fn replay(r: &Replica, s: &Scenario) -> Vec<J> {
@@ -162,6 +163,13 @@ pub fn replay_over_on(
         machine,
     );
     side.row_ids = by_client(s);
+    side.drawn = s
+        .actions
+        .iter()
+        .any(|a| crate::scenario::DRAWN_ACTIONS.contains(&a.kind.as_str()));
+    if let Some(f) = side.forms.as_mut() {
+        f.set_drawn(side.drawn);
+    }
     let mut out = vec![json!({
         "format": crate::scenario::OBSERVATION_FORMAT, "id": s.id, "side": side_name,
         "started_utc": "1970-01-01T00:00:00Z",
@@ -343,6 +351,8 @@ fn window_locks(
     (locked, home)
 }
 
+const TM_SNAPSHOT_PERIOD: std::time::Duration = std::time::Duration::from_secs(2);
+
 const ITEMS_NOT_READ: &str = "the items of the form were not read";
 
 fn blocked_form(form: &J) -> J {
@@ -469,6 +479,10 @@ fn security_warning_window(text: &str) -> Window {
     w
 }
 
+fn first_row_target(v85: bool, inside: bool, walked: usize) -> usize {
+    usize::from(v85 && inside && walked > 9)
+}
+
 fn is_file_open_menu(a: &Action) -> bool {
     let is_open = a.then.as_deref().is_some_and(|t| {
         t.len() == 2 && t[0] == "Файл" && (t[1] == "Открыть..." || t[1] == "Открыть")
@@ -505,6 +519,9 @@ fn is_choice(kind: &str) -> bool {
     )
 }
 
+const ADDITION_TYPE: &str = "Тестируемое дополнение элемента формы";
+const INVISIBLE: &str =
+    "Невидимый пользователю элемент управления не может выполнять интерактивные действия.";
 const BLIND: &str = "exception: Недоступный пользователю элемент управления не может выполнять интерактивные действия.";
 
 fn dialog_window(name: &str, text: Option<&str>, title: &str, buttons: &[String]) -> Window {
@@ -722,6 +739,53 @@ fn list_new_object(
     Some((main.id.to_string(), main.kind, handled))
 }
 
+fn drawn_rows(form: &mut J, rows: &onec_client::DrawnRows) {
+    let Some(items) = form.get_mut("items").and_then(J::as_array_mut) else {
+        return;
+    };
+    for (table, cols) in rows {
+        let Some(at) = items
+            .iter()
+            .position(|i| i["t"] == "table" && i["name"] == table.as_str())
+        else {
+            continue;
+        };
+        let depth = items[at]["d"].as_u64().unwrap_or(0);
+        let mut row = serde_json::Map::new();
+        for o in items[at + 1..].iter() {
+            if o["d"].as_u64().unwrap_or(0) <= depth {
+                break;
+            }
+            let (Some(name), Some(title)) = (o["name"].as_str(), o["title"].as_str()) else {
+                continue;
+            };
+            if o["t"] != "field"
+                || o["visible"] != json!(true)
+                || title.is_empty()
+                || name.contains("Картинка")
+            {
+                continue;
+            }
+            let suffix = name.strip_prefix(table.as_str()).unwrap_or(name);
+            let text = cols
+                .iter()
+                .find(|(c, _)| *c == suffix)
+                .map_or("", |(_, t)| t.as_str());
+            row.insert(title.to_string(), json!(text));
+        }
+        let check_boxes: Vec<usize> = (at + 1..items.len())
+            .take_while(|&i| items[i]["d"].as_u64().unwrap_or(0) > depth)
+            .filter(|&i| items[i]["t"] == "field" && items[i]["kind"] == "Поле флажка")
+            .collect();
+        for i in check_boxes {
+            if let Some(t) = items[i]["title"].as_str().and_then(|t| row.get(t)).cloned() {
+                items[i]["text"] = t;
+            }
+        }
+        items[at]["row"] = J::Object(row);
+    }
+}
+
 fn current_rows(form: &mut J, c: &onec_client::CurrentView) {
     let Some(items) = form.get_mut("items").and_then(J::as_array_mut) else {
         return;
@@ -791,6 +855,7 @@ impl<'a> Side<'a> {
             record_forms: std::collections::HashMap::new(),
             today,
             stand_root: None,
+            drawn: false,
         };
         let base = onec_client::Wire::base_location(&wire).map(str::to_string);
         let mut session = onec_client::Session::new(wire);
@@ -943,6 +1008,9 @@ impl<'a> Side<'a> {
         {
             current_rows(&mut form, c);
         }
+        if let Some(rows) = forms.list_settings_rows(k) {
+            drawn_rows(&mut form, &rows);
+        }
         let mut messages = messages_of(&view);
         if let Some((hk, said)) = self.held
             && hk == k
@@ -1083,23 +1151,7 @@ impl<'a> Side<'a> {
             }
         }
         self.opened = opened;
-        let short = self
-            .forms
-            .as_ref()
-            .map(|f| f.short_title().to_string())
-            .unwrap_or_default();
-        let title = self
-            .forms
-            .as_ref()
-            .map(|f| f.app_title().to_string())
-            .unwrap_or_default();
-        let caption = if !title.is_empty() {
-            title
-        } else if short.is_empty() {
-            self.main.caption.clone()
-        } else {
-            format!("{short}.{}", self.main.caption)
-        };
+        let caption = self.main_caption();
         let main = Window::plain(&caption, true, false);
         let main_json = self.window_json(&main, &mut messages);
         if !under_error
@@ -1167,6 +1219,15 @@ impl<'a> Side<'a> {
             if let Some(home) = home_json {
                 windows.push(home);
             }
+            let active = if self.drawn && active.is_null() {
+                windows
+                    .iter()
+                    .find(|w| w.get("main") != Some(&J::Bool(true)))
+                    .and_then(|w| w.get("caption").cloned())
+                    .unwrap_or_else(|| json!(self.home.caption))
+            } else {
+                active
+            };
             (active, windows)
         };
         (error, messages, active, windows)
@@ -1182,93 +1243,107 @@ impl<'a> Side<'a> {
             return true;
         }
         let start = std::time::Instant::now();
-        let quiet = std::time::Duration::from_secs(u64::from(settle.quiet_s));
-        let max = std::time::Duration::from_secs(u64::from(settle.max_s));
-        let deadline = start + max;
-        let Some(first_due) = self.forms.as_ref().and_then(|f| f.next_idle_due()) else {
-            return true;
-        };
-        if first_due > (start + quiet).min(deadline) {
-            return true;
-        }
-        let mut prev = self.snapshot_json();
-        let mut last_change = start;
+        let period = TM_SNAPSHOT_PERIOD;
+        let quiet = settle.quiet_s;
+        let last = u32::try_from(
+            std::time::Duration::from_secs(u64::from(settle.max_s)).as_millis()
+                / period.as_millis(),
+        )
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
+        let at = |k: u32| start + period * k;
+        let mut prev: Option<J> = None;
+        let mut changed = 1u32;
+        let mut k = 0u32;
         loop {
+            let settles = changed.saturating_add(quiet);
+            let end = settles.min(last);
+            let due = self.forms.as_ref().and_then(|f| f.next_idle_due());
+            if due.is_none_or(|d| d > at(end)) {
+                return k == 0 || settles <= last;
+            }
+            k += 1;
+            let snap_at = at(k);
+            while let Some(due) = self.forms.as_ref().and_then(|f| f.next_idle_due()) {
+                if due > snap_at {
+                    break;
+                }
+                let now = std::time::Instant::now();
+                if due > now {
+                    std::thread::sleep(due - now);
+                }
+                if !self.run_idle_tick(fail) {
+                    return false;
+                }
+            }
             let now = std::time::Instant::now();
-            let quiet_end = last_change + quiet;
-            if now >= quiet_end {
+            if snap_at > now {
+                std::thread::sleep(snap_at - now);
+            }
+            let cur = self.snapshot_json();
+            if prev.as_ref() != Some(&cur) {
+                changed = k;
+                prev = Some(cur);
+            }
+            if k >= changed.saturating_add(quiet) {
                 return true;
             }
-            if now >= deadline {
+            if k >= last {
                 return false;
             }
-            let Some(due) = self.forms.as_ref().and_then(|f| f.next_idle_due()) else {
+        }
+    }
+
+    fn run_idle_tick(&mut self, fail: &mut Option<String>) -> bool {
+        let tick = {
+            let Some(forms) = self.forms.as_mut() else {
                 return true;
             };
-            let stop_at = quiet_end.min(deadline);
-            if due > stop_at {
-                return quiet_end <= deadline;
+            forms.run_due_idle(std::time::Instant::now())
+        };
+        let run = match tick {
+            Err(e) => {
+                if fail.is_none() {
+                    *fail = Some(e);
+                }
+                return false;
             }
-            if due > now {
-                std::thread::sleep(due - now);
+            Ok(run) => run,
+        };
+        self.drop_closed_windows();
+        if let Err(e) = self.adopt_windows() {
+            if fail.is_none() {
+                *fail = Some(e);
             }
-            let tick = {
-                let Some(forms) = self.forms.as_mut() else {
-                    return true;
-                };
-                forms.run_due_idle(std::time::Instant::now())
+            return false;
+        }
+        for (fk, before) in run.touched_forms {
+            self.show_asked(fk, before);
+        }
+        if !run.events.is_empty() {
+            self.show_asked_events(None, &run.events);
+        }
+        for (text, module, line) in run.errors {
+            if !module.is_empty() {
+                self.log_client_error(&text, &module, line);
+            }
+            let full = if module.is_empty() {
+                text.clone()
+            } else {
+                format!("{{{module}({line})}}: {text}")
             };
-            match tick {
+            let w = self.error_window(&full, None);
+            match self.error_displayed(w) {
+                Ok(w) => self.opened.insert(0, w),
                 Err(e) => {
                     if fail.is_none() {
                         *fail = Some(e);
                     }
                     return false;
                 }
-                Ok(run) => {
-                    self.drop_closed_windows();
-                    if let Err(e) = self.adopt_windows() {
-                        if fail.is_none() {
-                            *fail = Some(e);
-                        }
-                        return false;
-                    }
-                    for (fk, before) in run.touched_forms {
-                        self.show_asked(fk, before);
-                    }
-                    if !run.events.is_empty() {
-                        self.show_asked_events(None, &run.events);
-                    }
-                    for (text, module, line) in run.errors {
-                        if !module.is_empty() {
-                            self.log_client_error(&text, &module, line);
-                        }
-                        let full = if module.is_empty() {
-                            text.clone()
-                        } else {
-                            format!("{{{module}({line})}}: {text}")
-                        };
-                        let w = self.error_window(&full, None);
-                        match self.error_displayed(w) {
-                            Ok(w) => self.opened.insert(0, w),
-                            Err(e) => {
-                                if fail.is_none() {
-                                    *fail = Some(e);
-                                }
-                                return false;
-                            }
-                        }
-                    }
-                    if run.ran {
-                        let cur = self.snapshot_json();
-                        if cur != prev {
-                            prev = cur;
-                            last_change = std::time::Instant::now();
-                        }
-                    }
-                }
             }
         }
+        true
     }
 
     fn line(&mut self, n: u32, kind: &str, fail: Option<String>, settled: bool) -> J {
@@ -1439,6 +1514,26 @@ impl<'a> Side<'a> {
             self.blind_failure_at(at)
         } else {
             "the form is blocked by a modal window".into()
+        }
+    }
+
+    fn main_caption(&self) -> String {
+        let short = self
+            .forms
+            .as_ref()
+            .map(|f| f.short_title().to_string())
+            .unwrap_or_default();
+        let title = self
+            .forms
+            .as_ref()
+            .map(|f| f.app_title().to_string())
+            .unwrap_or_default();
+        if !title.is_empty() {
+            title
+        } else if short.is_empty() {
+            self.main.caption.clone()
+        } else {
+            format!("{short}.{}", self.main.caption)
         }
     }
 
@@ -1769,6 +1864,25 @@ impl<'a> Side<'a> {
                 "Недоступный пользователю элемент управления не может выполнять интерактивные действия.".into(),
             );
         }
+        if a.kind == "ui_click"
+            && a.form.is_none()
+            && a.item.is_none()
+            && let Some(name) = a.name.as_deref()
+            && let Ok(at) = self.window_of(a)
+            && self.opened[at].name == observe::LIST_SETTINGS_NAME
+        {
+            if self.under_question() {
+                return Err("the form is blocked by a modal window".into());
+            }
+            let k = self.opened[at]
+                .live
+                .ok_or("the settings form of a dynamic list is not a form of the client")?;
+            let forms = self
+                .forms
+                .as_mut()
+                .ok_or("the session of the client did not start")?;
+            return forms.list_settings_pick(k, name);
+        }
         if let Ok(at) = self.window_of(a)
             && self.opened[at].name == observe::LIST_SETTINGS_NAME
             && (a.form.is_some() || a.item.is_some())
@@ -1781,6 +1895,36 @@ impl<'a> Side<'a> {
                 }
                 let answers = std::mem::take(&mut self.answers);
                 return self.user_close(at, answers, false).map(|_| ());
+            }
+            if a.kind == "click"
+                && let Some(item) = a
+                    .item
+                    .as_deref()
+                    .filter(|i| i.ends_with("ДоступныеПоляВыбрать"))
+            {
+                if self.under_question() {
+                    return Err("the form is blocked by a modal window".into());
+                }
+                if let (Some(k), Some(forms)) = (self.opened[at].live, self.forms.as_mut()) {
+                    forms.list_settings_choose(k, item)?;
+                }
+                return Ok(());
+            }
+            if a.kind == "click" && a.item.as_deref() == Some("ФормаЗакончитьРедактирование")
+            {
+                if self.under_question() {
+                    return Err("the form is blocked by a modal window".into());
+                }
+                let k = self.opened[at]
+                    .live
+                    .ok_or("the settings form of a dynamic list is not a form of the client")?;
+                let forms = self
+                    .forms
+                    .as_mut()
+                    .ok_or("the session of the client did not start")?;
+                forms.list_settings_apply(k, None)?;
+                self.close_window(at);
+                return Ok(());
             }
             return Err(format!(
                 "the action {} in the settings form of a dynamic list is not implemented in the replica",
@@ -2127,7 +2271,10 @@ impl<'a> Side<'a> {
             }
             "pick" => self.pick(a),
             "select" => self.select(a),
-            "clear" => self.change(a, &FieldChange::Clear),
+            "clear" => match self.addition_of(a)? {
+                Some(visible) => self.type_into_addition(a, visible),
+                None => self.change(a, &FieldChange::Clear),
+            },
             "check" => {
                 self.in_disabled_group(a)?;
                 if self.column_without_row(a) {
@@ -2136,10 +2283,18 @@ impl<'a> Side<'a> {
                 self.change(a, &FieldChange::Toggle)
             }
             "activate_item" => self.activate_item(a),
-            "row" | "table_change" | "table_end_edit" | "table_choose" | "table_expand" => {
-                self.table_row(a)
-            }
+            "row" | "table_change" | "table_end_edit" | "table_choose" | "table_expand"
+            | "row_last" => self.table_row(a),
+            "row_first" => self.row_first(a),
+            "table_sort" => self.table_sort(a),
+            "table_level_down" | "table_level_up" => Err(format!(
+                "the action {} (the test manager moving a level of a list) is not implemented in the replica (not observed)",
+                a.kind
+            )),
             "table_copy" | "table_add" => self.table_row(a),
+            "row_next" | "row_prev" => self.row_step(a),
+            "window_next" | "window_prev" => self.switch_window(),
+            "type" => self.type_text(a),
             "table_delete" => self.table_delete(a),
             "table_mark" => self.table_mark(a),
             "table_rows" => self.table_rows(a),
@@ -2151,6 +2306,7 @@ impl<'a> Side<'a> {
             "create_value" => self.create_value(a),
             "open_external" => self.open_external_action(a),
             "ui_click" if is_file_open_menu(a) => self.open_external_action(a),
+            "ui_dump" => Ok(()),
             "sheet_text" => self.sheet_text_action(a),
             other => Err(format!(
                 "the action {other} is not implemented in the replica"
@@ -2591,6 +2747,7 @@ impl<'a> Side<'a> {
             .forms
             .as_mut()
             .ok_or("sheet_text: the session of the client did not start")?;
+        forms.activate(k, item_name);
         let view = forms.view(k).ok_or("sheet_text: the form is closed")?;
         let attr_name = view
             .item_states
@@ -2609,26 +2766,31 @@ impl<'a> Side<'a> {
             .and_then(|pos| docs.iter().find(|d| d.position == pos))
             .or_else(|| docs.last());
         let Some(doc) = doc else {
+            let empty = vec![String::new(); a.rows.unwrap_or(0) as usize];
             return Err(format!(
                 "info:{}",
-                serde_json::to_string(&Vec::<String>::new()).unwrap_or_else(|_| "[]".into())
+                serde_json::to_string(&empty).unwrap_or_else(|_| "[]".into())
             ));
         };
         let sheet = &doc.sheet;
-        let max_row = sheet
-            .cells
-            .iter()
-            .map(|c| c.row + 1)
-            .max()
-            .unwrap_or(sheet.height)
-            .min(60);
-        let max_col = sheet
-            .cells
-            .iter()
-            .map(|c| c.column + 1)
-            .max()
-            .unwrap_or(sheet.width)
-            .min(12);
+        let max_row = a.rows.unwrap_or_else(|| {
+            sheet
+                .cells
+                .iter()
+                .map(|c| c.row + 1)
+                .max()
+                .unwrap_or(sheet.height)
+                .min(60)
+        });
+        let max_col = a.cols.unwrap_or_else(|| {
+            sheet
+                .cells
+                .iter()
+                .map(|c| c.column + 1)
+                .max()
+                .unwrap_or(sheet.width)
+                .min(12)
+        });
         let mut grid = vec![vec![String::new(); max_col as usize]; max_row as usize];
         for cell in &sheet.cells {
             if cell.row < max_row && cell.column < max_col {
@@ -2858,43 +3020,28 @@ impl<'a> Side<'a> {
             (item, it)
         } else {
             let obs = observe::form(&self.r.app, &view, None, false, self.today);
-            let mut by_title: Vec<String> = obs
+            let items: Vec<J> = obs
                 .get("items")
                 .and_then(J::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let want = item.to_lowercase();
+            item_owned = tm_find_order(&items)
                 .into_iter()
-                .flatten()
-                .filter(|i| {
-                    i.get("t").and_then(J::as_str) == Some("button")
-                        && i.get("visible").and_then(J::as_bool) == Some(true)
-                        && i.get("title").and_then(J::as_str) == Some(item)
+                .map(|n| &items[n])
+                .find(|i| {
+                    i.get("title")
+                        .and_then(J::as_str)
+                        .is_some_and(|t| t.to_lowercase() == want)
                 })
-                .filter_map(|i| i.get("name").and_then(J::as_str).map(String::from))
-                .collect();
-            if by_title.len() > 1 {
-                let non_ctx: Vec<String> = by_title
-                    .iter()
-                    .filter(|n| !n.contains("КонтекстноеМеню"))
-                    .cloned()
-                    .collect();
-                if non_ctx.len() == 1 {
-                    by_title = non_ctx;
-                }
-            }
-            if by_title.len() == 1 {
-                item_owned = by_title.pop().unwrap_or_default();
-                let it = view
-                    .item_states
-                    .iter()
-                    .find(|i| i.name == item_owned)
-                    .ok_or_else(|| format!("no item {item}"))?;
-                (item_owned.as_str(), it)
-            } else if by_title.len() > 1 {
-                return Err(format!(
-                    "the button title {item} is not unique on {name} ({by_title:?})"
-                ));
-            } else {
-                return Err(format!("no item {item}"));
-            }
+                .and_then(|i| i.get("name").and_then(J::as_str).map(String::from))
+                .ok_or_else(|| format!("no item {item}"))?;
+            let it = view
+                .item_states
+                .iter()
+                .find(|i| i.name == item_owned)
+                .ok_or_else(|| format!("no item {item}"))?;
+            (item_owned.as_str(), it)
         };
         if !it.visible || !it.enabled {
             return Err(format!("the item {item} is not available"));
@@ -3151,6 +3298,7 @@ impl<'a> Side<'a> {
                 "SortListDesc" => RowAction::Sort { asc: false },
                 "Add" => RowAction::Add,
                 "ClearMarks" => return forms.load_table_marks_appearances(),
+                "LevelDown" => return forms.list_view_command(k, &table, cmd),
                 _ => {
                     return Err(format!(
                         "the table command {cmd} of {item} is not implemented in the replica"
@@ -3252,7 +3400,7 @@ impl<'a> Side<'a> {
                 "MoveDown" => forms.row(k, field, RowAction::MoveDown),
                 "SortListAsc" => forms.row(k, field, RowAction::Sort { asc: true }),
                 "SortListDesc" => forms.row(k, field, RowAction::Sort { asc: false }),
-                "LevelUp" | "Tree" | "List" | "HierarchicalList" => {
+                "LevelUp" | "LevelDown" | "Tree" | "List" | "HierarchicalList" => {
                     forms.list_view_command(k, field, c)
                 }
                 _ => forms.planner_command(k, field, c),
@@ -3350,7 +3498,18 @@ impl<'a> Side<'a> {
                     "Posting"
                 };
                 let before = forms.view(k).map_or(0, |v| v.clients.len());
-                let written = forms.write_document(k, mode)?;
+                let written = match forms.write_document(k, mode) {
+                    Err(text) if is_platform_write_error(&text) => {
+                        self.show_asked(k, before);
+                        let w = self.error_window(&text, None);
+                        let mut w = self.error_displayed(w)?;
+                        w.error = Some(J::Null);
+                        w.blocks_all = true;
+                        self.opened.insert(0, w);
+                        return Ok(());
+                    }
+                    r => r?,
+                };
                 if c == "PostAndClose" && written {
                     self.close_window(at);
                 } else {
@@ -3816,6 +3975,15 @@ impl<'a> Side<'a> {
         let k = self.opened[at]
             .live
             .ok_or("the window has no form of the configuration")?;
+        if self
+            .forms
+            .as_ref()
+            .is_some_and(|f| f.list_order_unread(k, table))
+        {
+            return Err(format!(
+                "{table}: the rows of a list ordered with no current row are not read again in the replica (not observed)"
+            ));
+        }
         let limit = a.max.unwrap_or(20) as usize;
         let mut rows = Vec::new();
         for idx in 0..limit {
@@ -3846,14 +4014,29 @@ impl<'a> Side<'a> {
                 .unwrap_or(J::Null);
             rows.push(row_val);
         }
+        if rows.is_empty() {
+            let w_snap = self.live_window(k);
+            let (form_list, _) = self.form_json(&w_snap);
+            let row_val = form_list
+                .first()
+                .and_then(|f| f.get("items"))
+                .and_then(J::as_array)
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .find(|i| i["t"] == "table" && i["name"] == table)
+                })
+                .and_then(|t| t.get("row"))
+                .cloned()
+                .unwrap_or(J::Null);
+            let json = serde_json::to_string(&[row_val]).map_err(|e| e.to_string())?;
+            return Err(format!("info:{json}"));
+        }
         if !rows.is_empty() {
             let v85 = self.is_v85();
             if let Some(forms) = self.forms.as_mut() {
-                let target = if v85 && forms.list_parent(k, table).is_some() && rows.len() > 9 {
-                    1
-                } else {
-                    0
-                };
+                let target =
+                    first_row_target(v85, forms.list_parent(k, table).is_some(), rows.len());
                 if forms.row(k, table, RowAction::Activate(target)).is_ok() {
                     self.table_row_index.insert((k, table.to_string()), target);
                 }
@@ -4128,6 +4311,158 @@ impl<'a> Side<'a> {
         r
     }
 
+    fn addition_of(&mut self, a: &Action) -> Result<Option<bool>, String> {
+        let Some(target) = a.item.as_deref() else {
+            return Ok(None);
+        };
+        let Ok(at) = self.window_of(a) else {
+            return Ok(None);
+        };
+        let Some(k) = self.opened[at].live else {
+            return Ok(None);
+        };
+        let w_snap = self.live_window(k);
+        let (form_list, _) = self.form_json(&w_snap);
+        Ok(form_list
+            .first()
+            .and_then(|f| f.get("items"))
+            .and_then(J::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|i| i.get("name").and_then(J::as_str) == Some(target))
+            })
+            .filter(|i| i.get("t").and_then(J::as_str) == Some("addition"))
+            .map(|i| i.get("visible").and_then(J::as_bool) == Some(true)))
+    }
+
+    fn type_text(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err(self.locked_err(at));
+        }
+        let target = a.item.as_deref().ok_or("type without item")?;
+        match self.addition_of(a)? {
+            Some(visible) => self.type_into_addition(a, visible),
+            None => Err(format!(
+                "typing into {target} without leaving it is not implemented in the replica"
+            )),
+        }
+    }
+
+    fn type_into_addition(&mut self, a: &Action, visible: bool) -> Result<(), String> {
+        let target = a.item.as_deref().unwrap_or_default();
+        if self.is_v85() && !visible {
+            return Err(format!("{ADDITION_TYPE}: {INVISIBLE} "));
+        }
+        Err(format!(
+            "the {} of the addition {target} is not implemented in the replica",
+            if a.kind == "clear" {
+                "clearing"
+            } else {
+                "typing"
+            }
+        ))
+    }
+
+    fn switch_window(&mut self) -> Result<(), String> {
+        let windows = self.opened.len() + usize::from(!self.home.forms.is_empty());
+        if self.is_v85() || windows < 2 {
+            return Err(format!(
+                "exception: Метод не может быть вызван для данного объекта ({})",
+                self.main_caption()
+            ));
+        }
+        Ok(())
+    }
+
+    fn row_first(&mut self, a: &Action) -> Result<(), String> {
+        let at = self.window_of(a)?;
+        let table = a.item.as_deref().ok_or("an action on a row without item")?;
+        let target = match (self.opened[at].live, self.forms.as_ref()) {
+            (Some(k), Some(f)) => {
+                let cur = f
+                    .list_current_index(k, table)
+                    .or_else(|| self.table_row_index.get(&(k, table.to_string())).copied())
+                    .unwrap_or(0);
+                first_row_target(self.is_v85(), f.list_parent(k, table).is_some(), cur + 1)
+            }
+            _ => 0,
+        };
+        let step = Action {
+            kind: "row".into(),
+            index: Some(target as u32),
+            row: None,
+            last: None,
+            up: None,
+            ..a.clone()
+        };
+        self.table_row(&step)
+    }
+
+    fn table_sort(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err(self.locked_err(at));
+        }
+        let table = a.item.as_deref().ok_or("table_sort without item")?;
+        let column = a.column.as_deref().ok_or("table_sort without column")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        if !forms.is_list_table(k, table) {
+            return Err(format!(
+                "table_sort of {table} (not a dynamic list) is not implemented in the replica (not observed)"
+            ));
+        }
+        forms.list_order(k, table, column)
+    }
+
+    fn row_step(&mut self, a: &Action) -> Result<(), String> {
+        let at = self.window_of(a)?;
+        let table = a.item.as_deref().ok_or("an action on a row without item")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let (cur, count) = match self.forms.as_ref() {
+            Some(f) => (
+                f.list_current_index(k, table)
+                    .or_else(|| self.table_row_index.get(&(k, table.to_string())).copied())
+                    .unwrap_or(0),
+                f.table_rows(k, table),
+            ),
+            None => return Err("the session of the client did not start".into()),
+        };
+        let want = a.count.unwrap_or(1) as usize;
+        let target = if a.kind == "row_next" {
+            let t = cur.saturating_add(want);
+            count.map_or(t, |c| t.min(c.saturating_sub(1)).max(cur))
+        } else {
+            cur.saturating_sub(want)
+        };
+        let moved = target.abs_diff(cur);
+        let step = Action {
+            kind: "row".into(),
+            index: Some(target as u32),
+            row: None,
+            last: None,
+            up: None,
+            ..a.clone()
+        };
+        self.table_row(&step)?;
+        Err(format!("info:{{\"moved\":{moved}}}"))
+    }
+
     fn table_row(&mut self, a: &Action) -> Result<(), String> {
         if self.blocked() {
             return Err("the form is blocked by a modal window".into());
@@ -4170,6 +4505,24 @@ impl<'a> Side<'a> {
                 }
                 (None, _, None, Some(n)) => RowAction::Activate(n as usize),
                 (None, _, None, None) => return Err("row without index".into()),
+            },
+            "row_last" => match self.opened[at].live {
+                Some(k)
+                    if self
+                        .forms
+                        .as_ref()
+                        .is_some_and(|f| f.is_list_table(k, table)) =>
+                {
+                    RowAction::Last
+                }
+                live => {
+                    let count = live
+                        .and_then(|k| self.forms.as_ref().and_then(|f| f.table_rows(k, table)))
+                        .ok_or_else(|| {
+                            format!("{table}: the rows of the table are not known here")
+                        })?;
+                    RowAction::Activate(count.saturating_sub(1))
+                }
             },
             "table_change" => RowAction::StartEdit,
             "table_choose" => RowAction::Choose,
@@ -4328,7 +4681,14 @@ impl<'a> Side<'a> {
             RowAction::Activate(n) => Some(n),
             _ => None,
         };
+        let last = action == RowAction::Last;
         let r = forms.row(k, table, action).map_err(why);
+        if last {
+            match forms.list_current_index(k, table) {
+                Some(n) => self.table_row_index.insert((k, table.to_string()), n),
+                None => self.table_row_index.remove(&(k, table.to_string())),
+            };
+        }
         if let Some(n) = activated {
             if r.is_ok() {
                 self.table_row_index.insert((k, table.to_string()), n);
@@ -4429,6 +4789,14 @@ impl<'a> Side<'a> {
             .ok_or_else(|| format!("no item {item}"))?;
         if !it.visible || !it.enabled {
             return Err(format!("the item {item} is not available"));
+        }
+        if view
+            .current
+            .as_ref()
+            .and_then(|c| c.item.as_deref())
+            .is_some_and(|c| c == item)
+        {
+            return Ok(());
         }
         forms.page(k, item)
     }
@@ -4756,6 +5124,36 @@ impl<'a> Side<'a> {
             .is_some_and(onec_client::Session::is_interface_85)
             || interface_85(self.r.app.model().config.as_ref())
     }
+}
+
+fn tm_find_order(items: &[J]) -> Vec<usize> {
+    let depth = |n: usize| items[n].get("d").and_then(J::as_u64).unwrap_or(0);
+    let mut children: std::collections::HashMap<Option<usize>, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for n in 0..items.len() {
+        while stack.last().is_some_and(|&p| depth(p) >= depth(n)) {
+            stack.pop();
+        }
+        children.entry(stack.last().copied()).or_default().push(n);
+        stack.push(n);
+    }
+    fn walk(
+        node: Option<usize>,
+        children: &std::collections::HashMap<Option<usize>, Vec<usize>>,
+        out: &mut Vec<usize>,
+    ) {
+        let Some(kids) = children.get(&node) else {
+            return;
+        };
+        out.extend(kids.iter().copied());
+        for &c in kids {
+            walk(Some(c), children, out);
+        }
+    }
+    let mut out = Vec::with_capacity(items.len());
+    walk(None, &children, &mut out);
+    out
 }
 
 fn is_v85_top_level(w: &Window) -> bool {

@@ -38,6 +38,67 @@ pub(crate) fn mark_body(r: &Ref, new: bool) -> String {
     )
 }
 
+pub(crate) fn delete_body(r: &Ref) -> String {
+    format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CONFIG}\" \
+         xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><form>00000000-0000-0000-0000-000000000000</form>\
+         <table>{TABLE}</table><current xsi:type=\"{}\">{}</current><mark>false</mark><newMark>true</newMark>\
+         <needBlock>true</needBlock></request>",
+        escape_attr(&ref_type(r)),
+        r.uuid()
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRefused {
+    pub reason: Option<String>,
+    pub text: String,
+}
+
+fn delete_answer(status: u16, body: &[u8]) -> Result<Result<String, DeleteRefused>, ObjectError> {
+    let bad = |why: String| ObjectError::WriteAnswer(format!("misc/delete: HTTP {status}: {why}"));
+    if status == 204 {
+        return Err(bad("nothing deleted (no list table)".to_string()));
+    }
+    let text = xml::value_text(body);
+    let doc = Document::parse(&text).map_err(|e| bad(e.to_string()))?;
+    let root = doc.root_element();
+    if xml::is_exception(body) {
+        let mut texts: Vec<String> = root
+            .descendants()
+            .filter(|n| n.tag_name().name() == "descr")
+            .filter_map(|n| n.text())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        texts.dedup();
+        return Ok(Err(DeleteRefused {
+            reason: root.attribute("reason").map(str::to_string),
+            text: texts.join(": "),
+        }));
+    }
+    if status != 200 || root.tag_name().name() != "request" {
+        return Err(bad(format!(
+            "<{}> is not the answer of a delete",
+            root.tag_name().name()
+        )));
+    }
+    let item = root
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "item")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    Ok(match item {
+        Some(link) => Ok(link.to_string()),
+        None => Err(DeleteRefused {
+            reason: None,
+            text: "the server did not delete the object (no item in its answer)".to_string(),
+        }),
+    })
+}
+
 pub(crate) fn post_body(r: &Ref, post: bool, operational: bool) -> String {
     format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CONFIG}\" \
@@ -125,6 +186,24 @@ impl<R: crate::session::RandomSource> Session<R> {
         )?;
         let decoded = Self::decoded(&resp)?;
         Ok(mark_answer(resp.status, &decoded)?)
+    }
+
+    pub fn delete_object(
+        &mut self,
+        r: &Ref,
+    ) -> Result<Result<String, DeleteRefused>, SessionError> {
+        let req = crate::body::zstd_compress(delete_body(r).as_bytes());
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step_once(
+            "misc/delete",
+            "POST",
+            "/e1cib/misc?cmd=delete",
+            &h,
+            &req,
+            &[200, 204, 400, 500],
+        )?;
+        let decoded = Self::decoded(&resp)?;
+        Ok(delete_answer(resp.status, &decoded)?)
     }
 
     pub fn post_document(

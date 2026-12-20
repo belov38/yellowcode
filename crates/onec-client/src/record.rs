@@ -187,7 +187,7 @@ fn record_form_key(kind: &MdKind, name: &str) -> String {
     format!("{}.{name}.ФормаЗаписи", kind.ru())
 }
 
-fn manager_of(body: &[u8]) -> Result<(String, Option<String>), ObjectError> {
+pub(crate) fn manager_of(body: &[u8]) -> Result<(String, Option<String>), ObjectError> {
     let text = xml::value_text(body);
     let doc = Document::parse(&text).map_err(|e| ObjectError::Shape(e.to_string()))?;
     let m = doc
@@ -265,6 +265,7 @@ const INFO_RECORD_MANAGER: &str = "infoRecordManager";
 
 struct Layout {
     key_slot: usize,
+    own: Vec<FormField>,
 }
 
 fn layout_of(data: &FormData, key_property: &str) -> Result<Layout, ObjectError> {
@@ -280,7 +281,10 @@ fn layout_of(data: &FormData, key_property: &str) -> Result<Layout, ObjectError>
         .ok_or_else(|| {
             ObjectError::Shape(format!("the record has no key field {key_property}"))
         })?;
-    Ok(Layout { key_slot })
+    Ok(Layout {
+        key_slot,
+        own: Vec::new(),
+    })
 }
 
 fn field_at(data: &FormData, slot: usize) -> Option<&FormField> {
@@ -517,6 +521,33 @@ fn read_shown(
     })
 }
 
+fn own_attributes(body: &[u8]) -> Result<Vec<FormField>, crate::answer::AnswerError> {
+    crate::answer::read(
+        "logForm/dataDescrWMethods",
+        body,
+        NS_WS,
+        &[],
+        &mut Vec::new(),
+        |r| {
+            let descr = r.one(NS_WS, "descr")?.ok_or_else(|| r.missing("descr"))?;
+            let is_uo = |n: &Node, local: &str| {
+                n.is_element()
+                    && n.tag_name().namespace() == Some(NS_UO)
+                    && n.tag_name().name() == local
+            };
+            let root = descr
+                .children()
+                .find(|n| is_uo(n, "structure") && n.attribute("name") == Some("root"))
+                .ok_or_else(|| r.missing("structure root"))?;
+            root.children()
+                .filter(|f| is_uo(f, "field"))
+                .filter(|f| crate::formdescr::object_of(*f).is_none())
+                .map(|f| crate::formdescr::field(r, f))
+                .collect()
+        },
+    )
+}
+
 const RECORD_PARAMS: &str = "<m:param xsi:type=\"v8:Structure\"/><m:param xsi:type=\"xs:string\"/>";
 
 fn record_plan(
@@ -524,15 +555,58 @@ fn record_plan(
     data: &FormData,
     shown: &Shown,
     types: &[MdType],
+    own: &[FormField],
     set: &[Assign],
 ) -> Result<(String, Vec<Applied>), ObjectError> {
     let mut values = raw.values.clone();
     let mut seen = BTreeSet::new();
+    let mut seen_own = BTreeSet::new();
     let mut changes = Vec::new();
+    let mut parts: Vec<(usize, String)> = Vec::new();
     for a in set {
-        let slot = (0..data.layout.len())
-            .find(|s| field_at(data, *s).is_some_and(|f| named(f, &a.name)))
-            .ok_or_else(|| change_error(&a.name, "no such field of the record"))?;
+        let slot =
+            (0..data.layout.len()).find(|s| field_at(data, *s).is_some_and(|f| named(f, &a.name)));
+        let Some(slot) = slot else {
+            let f = own.iter().find(|f| named(f, &a.name)).ok_or_else(|| {
+                change_error(
+                    &a.name,
+                    "no such field of the record or attribute of the form",
+                )
+            })?;
+            settable(f, &a.name)?;
+            let place = raw
+                .property_ids
+                .iter()
+                .position(|id| *id == f.id)
+                .ok_or_else(|| {
+                    change_error(
+                        &a.name,
+                        "the attribute is not among the attributes of the opened form",
+                    )
+                })?;
+            if !seen_own.insert(place) {
+                return Err(change_error(&a.name, "the attribute is set twice"));
+            }
+            let v = field_value(&a.input, f, types).map_err(|e| change_error(&a.name, e))?;
+            let implied = implied_type(&f.ty, types);
+            let old = raw
+                .property_values
+                .as_ref()
+                .and_then(|all| all.get(place))
+                .and_then(|text| {
+                    let wrapped = format!("<r xmlns:uo=\"{NS_UO}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:cfg=\"{NS_CONFIG}\">{text}</r>");
+                    let doc = Document::parse(&wrapped).ok()?;
+                    let n = doc.root_element().first_element_child()?;
+                    cell(n, f, implied.as_ref()).ok()
+                });
+            parts.push((place, value_xml(&v, implied.is_none())?));
+            changes.push(Applied {
+                path: f.display_name().to_string(),
+                old,
+                new: Some(Cell::Value(v)),
+            });
+            continue;
+        };
         let f = field_at(data, slot).ok_or_else(|| change_error(&a.name, "no such field"))?;
         settable(f, &a.name)?;
         if !seen.insert(slot) {
@@ -546,11 +620,8 @@ fn record_plan(
             new: Some(Cell::Value(v)),
         });
     }
-    let body = raw.call_body(
-        RECORD_PARAMS,
-        0,
-        &format!("<uo:v>{}</uo:v>", values.concat()),
-    );
+    parts.push((raw.main_at(), format!("<uo:v>{}</uo:v>", values.concat())));
+    let body = raw.call_body_parts(RECORD_PARAMS, 0, &parts);
     Ok((body, changes))
 }
 
@@ -620,7 +691,7 @@ impl<R: RandomSource> Session<R> {
         let asked = match &w.target {
             crate::write::Target::New(name) => Asked::New(name),
             crate::write::Target::Record(a) => Asked::At(a),
-            crate::write::Target::Existing(_) => {
+            crate::write::Target::Existing(_) | crate::write::Target::RecordSet(_) => {
                 return Err(ObjectError::Change("not a record".into()).into());
             }
         };
@@ -673,8 +744,11 @@ impl<R: RandomSource> Session<R> {
         let key = record_form_key(&MdKind::InformationRegister, &name);
         let (fid, answer) = self.open_record_form(&key, "")?;
         let described = self
-            .describe_form(&conf, &answer)
-            .and_then(|(data, _)| {
+            .form_description(&conf, &answer)
+            .and_then(|body| {
+                let mut data = FormData::from_answer(&body, &mut Vec::new()).map_err(ObjectError::from)?;
+                crate::formdescr::apply_opened_changes(&mut data, &answer).map_err(ObjectError::from)?;
+                let own = own_attributes(&body).map_err(ObjectError::from)?;
                 let (class, kpn) = manager_of(&answer)?;
                 if subordinate(&data) {
                     return Err(ObjectError::Change(format!(
@@ -692,7 +766,8 @@ impl<R: RandomSource> Session<R> {
                         .into());
                     }
                 };
-                let layout = layout_of(&data, &kpn)?;
+                let mut layout = layout_of(&data, &kpn)?;
+                layout.own = own;
                 Ok((data, layout))
             });
         let (data, layout) = match described {
@@ -749,7 +824,7 @@ impl<R: RandomSource> Session<R> {
         }
     }
 
-    fn open_record_form(
+    pub(crate) fn open_record_form(
         &mut self,
         key: &str,
         prms: &str,
@@ -879,7 +954,7 @@ impl<R: RandomSource> Session<R> {
             return self.delete_in_record_form(data, types, register, &shown, w.dry_run);
         }
         let raw = raw_form(answer, data)?;
-        let (body, changes) = record_plan(&raw, data, &shown, types, &w.change.set)?;
+        let (body, changes) = record_plan(&raw, data, &shown, types, &layout.own, &w.change.set)?;
         let mut result = WriteResult {
             form_id: shown.form_id.clone(),
             title: shown.title.clone(),

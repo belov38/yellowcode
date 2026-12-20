@@ -37,7 +37,7 @@ pub(crate) fn plan(
     settings: &Value,
     query: &str,
     fields: &[SetField],
-    totals: &[(String, String)],
+    totals: &[crate::compose::Total],
     top_selection: &[String],
 ) -> CallResult<DetailPlan> {
     skipped(item)?;
@@ -71,7 +71,7 @@ pub(crate) fn plan(
     }
     let mut columns = Vec::new();
     for path in top_selection {
-        if totals.iter().any(|(p, _)| fold(p) == fold(path)) {
+        if totals.iter().any(|t| fold(&t.path) == fold(path)) {
             return Err(no(&format!("ресурс {path} в детальных записях")));
         }
         let f = fields
@@ -108,19 +108,27 @@ pub(crate) fn synonym(ex: &mut Execution, query: &str, column: &str) -> CallResu
     let [op] = q.operators.as_slice() else {
         return Ok(None);
     };
-    let Some(parts) = op.fields.iter().find_map(|item| {
+    let Some(parts) = op.fields.iter().zip(&q.names).find_map(|(item, name)| {
         let query_syntax::ast::ItemKind::Expr(e) = &item.kind else {
             return None;
         };
-        let query_syntax::ast::ExprKind::Path(p) = &e.kind else {
-            return None;
+        let p = match &e.kind {
+            query_syntax::ast::ExprKind::Path(p) => p,
+            query_syntax::ast::ExprKind::Func {
+                func,
+                args: query_syntax::ast::FuncArgs::List(args),
+                ..
+            } if *func == query_syntax::kw::Func::Sum => match args.as_slice() {
+                [a] => match &a.kind {
+                    query_syntax::ast::ExprKind::Path(p) => p,
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
         };
         let parts: Vec<String> = p.parts.iter().map(|i| i.text.to_string()).collect();
-        let name = match &item.alias {
-            Some(a) => a.name.text.to_string(),
-            None => parts.last().cloned().unwrap_or_default(),
-        };
-        (fold(&name) == fold(column)).then_some(parts)
+        (fold(name.as_deref()?) == fold(column)).then_some(parts)
     }) else {
         return Ok(None);
     };
@@ -128,9 +136,12 @@ pub(crate) fn synonym(ex: &mut Execution, query: &str, column: &str) -> CallResu
         return Ok(None);
     };
     let Some(table) = op.sources.iter().find_map(|s| {
-        let query_builder::Table::Named { path, args: None } = &s.table else {
+        let query_builder::Table::Named { path, args } = &s.table else {
             return None;
         };
+        if args.is_some() && path.parts.len() != 3 {
+            return None;
+        }
         let names: Vec<String> = path.parts.iter().map(|i| i.text.to_string()).collect();
         let own = match &s.alias {
             Some(a) => a.name.text.to_string(),
@@ -140,13 +151,18 @@ pub(crate) fn synonym(ex: &mut Execution, query: &str, column: &str) -> CallResu
     }) else {
         return Ok(None);
     };
-    let [kind, name] = table.as_slice() else {
+    let (kind, name, collections): (&String, &String, &[&str]) = match table.as_slice() {
+        [kind, name] if fold(kind) == fold("Документ") || fold(kind) == fold("Справочник") => {
+            (kind, name, &["Реквизиты"])
+        }
+        [kind, name] | [kind, name, _] if REGISTERS.iter().any(|r| fold(kind) == fold(r)) => {
+            (kind, name, &["Измерения", "Ресурсы", "Реквизиты"])
+        }
+        _ => return Ok(None),
+    };
+    let Ok(md) = ex.global_property("Метаданные") else {
         return Ok(None);
     };
-    if fold(kind) != fold("Документ") && fold(kind) != fold("Справочник") {
-        return Ok(None);
-    }
-    let md = ex.global_property("Метаданные")?;
     let full = format!("{kind}.{name}");
     let object = ex.call_method(
         &md,
@@ -157,13 +173,21 @@ pub(crate) fn synonym(ex: &mut Execution, query: &str, column: &str) -> CallResu
     if matches!(object, Value::Undefined) {
         return Ok(None);
     }
-    let attrs = get(ex, &object, "Реквизиты")?;
-    let a = ex.call_method(
-        &attrs,
-        "Найти",
-        &mut [Arg::Val(Value::from(attr.as_str()))],
-        true,
-    )?;
+    let mut a = Value::Undefined;
+    for c in collections {
+        let Ok(attrs) = ex.get_member(&object, c) else {
+            continue;
+        };
+        a = ex.call_method(
+            &attrs,
+            "Найти",
+            &mut [Arg::Val(Value::from(attr.as_str()))],
+            true,
+        )?;
+        if !matches!(a, Value::Undefined) {
+            break;
+        }
+    }
     if matches!(a, Value::Undefined) {
         return Ok(None);
     }
@@ -171,6 +195,13 @@ pub(crate) fn synonym(ex: &mut Execution, query: &str, column: &str) -> CallResu
     let s = ex.present(&s)?.to_string_lossy();
     Ok((!s.is_empty()).then_some(s))
 }
+
+const REGISTERS: [&str; 4] = [
+    "РегистрСведений",
+    "РегистрНакопления",
+    "РегистрБухгалтерии",
+    "РегистрРасчета",
+];
 
 pub(crate) struct Computed {
     pub rows: Vec<Vec<String>>,

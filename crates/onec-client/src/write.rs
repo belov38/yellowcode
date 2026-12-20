@@ -15,7 +15,10 @@ use crate::session::{RandomSource, Session, SessionError};
 use crate::value::{Date, Decimal, EnumRef, NS_CONFIG, NS_CORE, NS_XS, Ref, TypeName, Uuid, Value};
 use crate::xml::{self, escape_attr, escape_text};
 
+mod recordset;
 mod valuetype;
+
+pub use recordset::RecordSetAddress;
 
 const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const NS_ENT: &str = "http://v8.1c.ru/8.1/data/enterprise";
@@ -68,6 +71,7 @@ pub enum Target {
     New(String),
     Existing(Ref),
     Record(RecordAddress),
+    RecordSet(RecordSetAddress),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +115,14 @@ pub enum Outcome {
     RecordDeleted {
         record: RecordAddress,
         link: String,
+    },
+    Deleted {
+        reference: Ref,
+        link: String,
+    },
+    RecordSetWritten {
+        set: RecordSetAddress,
+        records: Option<usize>,
     },
     Refused {
         reason: Option<String>,
@@ -205,20 +217,53 @@ pub(crate) struct RawForm {
     dd: String,
     attributes: usize,
     main_at: usize,
+    pub(crate) property_ids: Vec<String>,
+    pub(crate) property_values: Option<Vec<String>>,
 }
 
 impl RawForm {
+    pub(crate) fn main_at(&self) -> usize {
+        self.main_at
+    }
+
+    pub(crate) fn call_body_parts(
+        &self,
+        params: &str,
+        ops: usize,
+        parts: &[(usize, String)],
+    ) -> String {
+        if let [(at, v)] = parts
+            && *at == self.main_at
+        {
+            return self.call_body(params, ops, v);
+        }
+        let mut parts: Vec<&(usize, String)> = parts.iter().collect();
+        parts.sort_by_key(|(at, _)| *at);
+        let places: Vec<String> = parts.iter().map(|(at, _)| at.to_string()).collect();
+        let values: String = parts.iter().map(|(_, v)| v.as_str()).collect();
+        self.call_body_fields(
+            params,
+            ops,
+            &format!(" fields=\"{}\"", places.join(" ")),
+            &values,
+        )
+    }
+
     pub(crate) fn call_body(&self, params: &str, ops: usize, fields: &str) -> String {
-        let ns: String = self
-            .namespaces
-            .iter()
-            .map(|(p, u)| format!(" xmlns:{p}=\"{}\"", escape_attr(u)))
-            .collect();
         let root = if self.attributes > 1 {
             format!(" fields=\"{}\"", self.main_at)
         } else {
             String::new()
         };
+        self.call_body_fields(params, ops, &root, fields)
+    }
+
+    fn call_body_fields(&self, params: &str, ops: usize, root: &str, fields: &str) -> String {
+        let ns: String = self
+            .namespaces
+            .iter()
+            .map(|(p, u)| format!(" xmlns:{p}=\"{}\"", escape_attr(u)))
+            .collect();
         let fover = self.fover.as_ref().map_or(String::new(), |f| {
             format!("<fover>{}</fover>", escape_text(f))
         });
@@ -292,6 +337,10 @@ fn raw_table(text: &str, n: Node) -> Result<RawTable, ObjectError> {
 }
 
 pub(crate) fn raw_form(body: &[u8], data: &FormData) -> Result<RawForm, ObjectError> {
+    raw_form_of(body, Some(data))
+}
+
+fn raw_form_of(body: &[u8], data: Option<&FormData>) -> Result<RawForm, ObjectError> {
     let text = xml::value_text(body);
     let doc = Document::parse(&text).map_err(|e| shape(format!("logForm/query: {e}")))?;
     let root = doc.root_element();
@@ -320,20 +369,23 @@ pub(crate) fn raw_form(body: &[u8], data: &FormData) -> Result<RawForm, ObjectEr
         .iter()
         .position(|p| p.attribute("main").and_then(boolean) == Some(true))
         .unwrap_or(0);
-    let nodes: Vec<Node> = uo_children(main).collect();
-    if nodes.len() != data.layout.len() {
-        return Err(shape(format!(
-            "{} values for {} fields of the description",
-            nodes.len(),
-            data.layout.len()
-        )));
-    }
-    let mut tables = Vec::with_capacity(nodes.len());
-    for (n, slot) in nodes.iter().zip(&data.layout) {
-        tables.push(match slot {
-            Slot::Table(_) => Some(raw_table(&text, *n)?),
-            _ => None,
-        });
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut tables = Vec::new();
+    if let Some(data) = data {
+        nodes = uo_children(main).collect();
+        if nodes.len() != data.layout.len() {
+            return Err(shape(format!(
+                "{} values for {} fields of the description",
+                nodes.len(),
+                data.layout.len()
+            )));
+        }
+        for (n, slot) in nodes.iter().zip(&data.layout) {
+            tables.push(match slot {
+                Slot::Table(_) => Some(raw_table(&text, *n)?),
+                _ => None,
+            });
+        }
     }
     let prms = child("prms").ok_or_else(|| shape("no prms (the parameters of the form)"))?;
     let dd = child("dd").ok_or_else(|| shape("no dd (the window data of the form)"))?;
@@ -376,6 +428,16 @@ pub(crate) fn raw_form(body: &[u8], data: &FormData) -> Result<RawForm, ObjectEr
         dd: text[dd.range()].to_string(),
         attributes: properties.len(),
         main_at,
+        property_ids: properties
+            .iter()
+            .map(|p| p.attribute("id").unwrap_or_default().to_string())
+            .collect(),
+        property_values: {
+            let all: Vec<String> = uo_children(props)
+                .map(|n| text[n.range()].to_string())
+                .collect();
+            (all.len() == properties.len()).then_some(all)
+        },
     })
 }
 
@@ -457,6 +519,15 @@ fn typed_date(t: &str) -> Option<Result<Date, String>> {
             .ok_or(())
             .or_else(|()| refused()),
     )
+}
+
+fn is_typed_day(t: &str) -> bool {
+    let parts: Vec<&str> = t.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .zip([1..=2, 1..=2, 4..=4])
+            .all(|(p, w)| w.contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn empty_date() -> Result<Value, String> {
@@ -546,14 +617,20 @@ fn of_type(v: &Value, ty: &TypeName) -> bool {
     v.type_name().is_some_and(|t| same_type(&t, ty))
 }
 
-const PLATFORM_ENUMS: &[(&str, &[(&str, &str)])] = &[(
-    "872f7198-7083-4e3e-b57e-a2a9802c769e",
-    &[
-        ("Active", "Активный"),
-        ("Passive", "Пассивный"),
-        ("ActivePassive", "АктивноПассивный"),
-    ],
-)];
+const PLATFORM_ENUMS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "872f7198-7083-4e3e-b57e-a2a9802c769e",
+        &[
+            ("Active", "Активный"),
+            ("Passive", "Пассивный"),
+            ("ActivePassive", "АктивноПассивный"),
+        ],
+    ),
+    (
+        "5a49abd5-936d-4f46-8499-9cb204efe378",
+        &[("Receipt", "Приход"), ("Expense", "Расход")],
+    ),
+];
 
 fn platform_enum_value(
     input: &Input,
@@ -601,6 +678,14 @@ pub(crate) fn field_value(
         return Err("a value of this type is not written by the client".to_string());
     }
     let v = match (input, &single) {
+        (Input::Text(t), Some(ty))
+            if field.ty.date_fraction.as_deref() == Some("Date")
+                && ty.ns() == NS_XS
+                && ty.local() == "dateTime"
+                && is_typed_day(t) =>
+        {
+            Value::Date(date_text(&format!("{t} 0:00:00"))?)
+        }
         (Input::Text(t), Some(ty)) => single_text(t, ty)?,
         (Input::Text(t), None) => prefixed_text(t)?,
         (Input::Value(Value::Undefined), Some(ty)) => single_text("", ty)?,
@@ -838,6 +923,17 @@ pub(crate) fn table_xml(
     edit: Option<&TableEdit>,
     types: &[MdType],
 ) -> Result<(String, usize, Vec<Applied>), ObjectError> {
+    table_xml_from(raw, (false, -1), table, read, edit, types)
+}
+
+pub(crate) fn table_xml_from(
+    raw: &RawTable,
+    state: (bool, i64),
+    table: &FormTable,
+    read: Option<&crate::object::ObjectTable>,
+    edit: Option<&TableEdit>,
+    types: &[MdType],
+) -> Result<(String, usize, Vec<Applied>), ObjectError> {
     struct Row {
         orig: Option<usize>,
         id: String,
@@ -866,13 +962,13 @@ pub(crate) fn table_xml(
     let mut ops = Vec::new();
     let mut applied = Vec::new();
     let mut last_id = raw.last_id;
-    let mut removed = false;
+    let (mut full, mut first_added) = state;
     let old_cell = |line: usize, col: usize| -> Option<Cell> {
         read.and_then(|t| t.rows.get(line - 1))
             .and_then(|r| r.get(col))
             .cloned()
     };
-    let column = |cell: &Assign, path: &str| -> Result<(usize, Value), ObjectError> {
+    let column = |cell: &Assign, path: &str| -> Result<(usize, Value, String), ObjectError> {
         let (ci, col) = table
             .columns
             .iter()
@@ -886,14 +982,19 @@ pub(crate) fn table_xml(
             ));
         }
         settable(col, path)?;
+        if let Some(named) = platform_enum_value(&cell.input, col) {
+            let (v, x) = named.map_err(|e| change_error(path, e))?;
+            return Ok((ci, v, x));
+        }
         let v = field_value(&cell.input, col, types).map_err(|e| change_error(path, e))?;
-        Ok((ci, v))
+        let x = value_xml(&v, implied_type(&col.ty, types).is_none())?;
+        Ok((ci, v, x))
     };
     if let Some(edit) = edit {
         if edit.clear {
             ops.push("<uo:clear/>".to_string());
             rows.clear();
-            removed = true;
+            full = true;
             applied.push(Applied {
                 path: name.to_string(),
                 old: None,
@@ -932,7 +1033,7 @@ pub(crate) fn table_xml(
                 .ok_or_else(|| change_error(&format!("{name}[{line}]"), "no such row"))?;
             ops.push(format!("<uo:remove index=\"{pos}\"/>"));
             rows.remove(pos);
-            removed = true;
+            full = true;
             applied.push(Applied {
                 path: format!("{name}[{line}]"),
                 old: None,
@@ -943,19 +1044,24 @@ pub(crate) fn table_xml(
             let RowEdit::Set { line, cells } = r else {
                 continue;
             };
-            let row = rows
-                .iter_mut()
-                .find(|x| x.orig == Some(line - 1))
+            let at = rows
+                .iter()
+                .position(|x| x.orig == Some(line - 1))
                 .ok_or_else(|| change_error(&format!("{name}[{line}]"), "no such row"))?;
+            if !cells.is_empty()
+                && (first_added == -1 || i64::try_from(at).is_ok_and(|i| i < first_added))
+            {
+                full = true;
+            }
+            let row = &mut rows[at];
             let mut seen_cells = BTreeSet::new();
             for cell in cells {
                 let path = format!("{name}[{line}].{}", cell.name);
-                let (ci, v) = column(cell, &path)?;
+                let (ci, v, x) = column(cell, &path)?;
                 if !seen_cells.insert(ci) {
                     return Err(change_error(&path, "the cell is set twice"));
                 }
-                row.cells[ci] =
-                    value_xml(&v, implied_type(&table.columns[ci].ty, types).is_none())?;
+                row.cells[ci] = x;
                 row.changed = true;
                 applied.push(Applied {
                     path,
@@ -976,11 +1082,11 @@ pub(crate) fn table_xml(
             let mut seen_cells = BTreeSet::new();
             for cell in cells {
                 let path = format!("{name}[+{added}].{}", cell.name);
-                let (ci, v) = column(cell, &path)?;
+                let (ci, v, x) = column(cell, &path)?;
                 if !seen_cells.insert(ci) {
                     return Err(change_error(&path, "the cell is set twice"));
                 }
-                values[ci] = value_xml(&v, implied_type(&table.columns[ci].ty, types).is_none())?;
+                values[ci] = x;
                 applied.push(Applied {
                     path,
                     old: None,
@@ -995,6 +1101,9 @@ pub(crate) fn table_xml(
                 });
             }
             last_id += 1;
+            if !full && first_added == -1 {
+                first_added = i64::try_from(rows.len()).unwrap_or(-1);
+            }
             ops.push(format!(
                 "<uo:add index=\"{}\" id=\"{last_id}\"/>",
                 rows.len()
@@ -1008,15 +1117,6 @@ pub(crate) fn table_xml(
             });
         }
     }
-    let full = removed || rows.iter().any(|r| r.changed);
-    let first_added = if full {
-        -1
-    } else {
-        rows.iter()
-            .position(|r| r.added)
-            .and_then(|p| i64::try_from(p).ok())
-            .unwrap_or(-1)
-    };
     let line_col = table.columns.iter().position(is_line_number);
     let mut items = String::new();
     for (i, r) in rows.iter_mut().enumerate() {
@@ -1523,6 +1623,7 @@ fn messages_of(body: &[u8]) -> Result<Vec<UserMessage>, ObjectError> {
         .root_element()
         .children()
         .filter(|c| c.is_element() && c.tag_name().name() == "message")
+        .filter(|c| !matches!(c.attribute("notification"), Some("true" | "1")))
     {
         let text = m
             .children()
@@ -1650,15 +1751,18 @@ impl<R: RandomSource> Session<R> {
         let (r, new) = match &w.target {
             Target::New(name) if register_of(name).is_some() => return self.write_record(w),
             Target::Record(_) => return self.write_record(w),
+            Target::RecordSet(a) => return self.write_record_set(a, w),
             Target::New(name) => (new_object_ref(name).map_err(ObjectError::Change)?, true),
             Target::Existing(r) => (r.clone(), false),
         };
         if w.delete {
-            return Err(ObjectError::Change(
-                "only a record of a register is deleted (an object is marked for deletion)"
-                    .to_string(),
-            )
-            .into());
+            if new {
+                return Err(ObjectError::Change(
+                    "only an existing object is deleted (--ref)".to_string(),
+                )
+                .into());
+            }
+            return self.delete_existing(&r, w);
         }
         let kind = kind_of(&r);
         check_mode(kind, w.mode)?;
@@ -1685,6 +1789,75 @@ impl<R: RandomSource> Session<R> {
             }
             Err(e) => self.closing(&fid, Err(e)),
         }
+    }
+
+    fn delete_existing(&mut self, r: &Ref, w: &WriteRequest) -> Result<WriteResult, SessionError> {
+        if !w.change.set.is_empty() || !w.change.tables.is_empty() {
+            return Err(ObjectError::Change(
+                "an object deleted is not changed: --set with --delete".to_string(),
+            )
+            .into());
+        }
+        if w.mode != WriteMode::Default {
+            return Err(ObjectError::Change(
+                "an object deleted is not posted, started or executed".to_string(),
+            )
+            .into());
+        }
+        let conf = self.prologue(true)?.conf;
+        let body = crate::mark::delete_body(r);
+        let mut result = WriteResult {
+            form_id: String::new(),
+            title: None,
+            document_mode: None,
+            changes: Vec::new(),
+            outcome: Outcome::DryRun { body },
+            not_applied: Vec::new(),
+            messages: Vec::new(),
+            warnings: Vec::new(),
+        };
+        if w.dry_run {
+            let types = self.session_types("the types of the values of the object")?;
+            let (fid, answer) = self.open_form(&form_key(r)?, Some(r))?;
+            let shown = self
+                .describe_form(&conf, &answer)
+                .and_then(|(data, mut unrecognized)| {
+                    Ok(object_of(
+                        &answer,
+                        &data,
+                        &types,
+                        Asked::Existing(r),
+                        &mut unrecognized,
+                    )?)
+                });
+            let object = match shown {
+                Ok(o) => o,
+                Err(e) => return self.closing(&fid, Err(e)),
+            };
+            result.form_id = object.form_id;
+            result.title = object.title;
+            self.close_form(&fid)?;
+            return Ok(result);
+        }
+        let sent = |e: String| SessionError::from(ObjectError::WriteSent(e));
+        let answer = self.delete_object(r).map_err(|e| sent(e.to_string()))?;
+        result.outcome = match answer {
+            Ok(link) => Outcome::Deleted {
+                reference: r.clone(),
+                link,
+            },
+            Err(refused) => Outcome::Refused {
+                reason: refused.reason,
+                text: refused.text,
+            },
+        };
+        match self.user_messages() {
+            Ok(m) => result.messages = m,
+            Err(e) => result
+                .warnings
+                .push(format!("the messages to the user were not read: {e}")),
+        }
+        Ok(result)
     }
 
     #[allow(clippy::too_many_arguments)]

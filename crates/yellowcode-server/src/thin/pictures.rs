@@ -380,12 +380,21 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     ))
 }
 
-pub const OLD_PICTURES_UNTIL: u32 = 80312;
-pub const OWN_PICTURES_FROM: u32 = 80327;
+pub const OLD_PICTURES_UNTIL: u32 = 80316;
+pub const OWN_PICTURES_FROM: u32 = 80317;
 pub const OLD_PICTURES: [(&str, &str); 3] = [
     ("Calendar", "InputFieldCalendar"),
     ("Calculator", "InputFieldCalculator"),
     ("Help", "FormHelp"),
+];
+
+const OLD_PICTURE_IDS: [(&str, &str); 3] = [
+    ("97c5a6d5-47ed-43f9-8c8c-10e9903c23d2", "-5"),
+    ("fada8a16-8b14-4151-87a9-775099f37832", "-6"),
+    (
+        "6ecee038-9722-4d80-bb91-7ee7046ec4c7",
+        "b7c81c62-d6ad-4eae-9cea-0e203182db67",
+    ),
 ];
 
 fn platform_manifest<'t>(line: &'t str, name: &str) -> Option<&'t str> {
@@ -399,11 +408,6 @@ fn platform_manifests(compat: u32) -> Result<std::borrow::Cow<'static, str>, Ref
     let line = platform_pictures(true);
     if compat >= OWN_PICTURES_FROM {
         return Ok(line.into());
-    }
-    if compat > OLD_PICTURES_UNTIL {
-        return Err(Refusal(format!(
-            "the standard pictures Calendar, Calculator, Help in the compatibility mode {compat}"
-        )));
     }
     let mut out = line.to_owned();
     for (name, from) in OLD_PICTURES {
@@ -494,6 +498,18 @@ pub fn std_url(id: &str) -> Option<&'static str> {
         .filter_map(|l| l.split_once('\t'))
         .find(|(u, _)| u.eq_ignore_ascii_case(id))
         .map(|(_, url)| url)
+}
+
+pub fn std_url_for_compat(id: &str, compat: u32) -> Option<&'static str> {
+    let resolved = if compat <= OLD_PICTURES_UNTIL {
+        OLD_PICTURE_IDS
+            .iter()
+            .find(|(old, _)| old.eq_ignore_ascii_case(id))
+            .map_or(id, |(_, target)| *target)
+    } else {
+        id
+    };
+    std_url(resolved)
 }
 
 pub fn std_item_xml(url: &str) -> String {

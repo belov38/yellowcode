@@ -1,6 +1,11 @@
 use super::*;
 use crate::collections::{array::Array, structure::Structure};
 
+struct CopySource {
+    record: Rc<RowRecord>,
+    foreign: bool,
+}
+
 impl TableState {
     pub(super) fn selected_records(
         &self,
@@ -44,6 +49,38 @@ impl TableState {
         }
         self.check_revision(revision, schema)?;
         Ok((records, live))
+    }
+
+    fn array_sources(
+        &self,
+        ex: &mut Execution,
+        selector: &Value,
+        live: u64,
+        revision: u64,
+        schema: u64,
+    ) -> CallResult<(Vec<CopySource>, u64)> {
+        let array = Array::of(selector)
+            .filter(|a| !a.is_fixed())
+            .ok_or_else(|| type_mismatch(1))?;
+        let (items, live) = array.guarded_items(ex, live)?;
+        let live = live.saturating_add(
+            (items.len() as u64).saturating_mul(std::mem::size_of::<CopySource>() as u64),
+        );
+        ex.reserve(live)?;
+        ex.charge(items.len() as u64)?;
+        let mut sources = vec_with_capacity(ex, items.len() as u64)?;
+        for item in &items {
+            let row = item
+                .as_object()
+                .and_then(|o| o.as_any().downcast_ref::<TableRow>())
+                .ok_or_else(|| value_mismatch(1))?;
+            sources.push(CopySource {
+                record: row.record.clone(),
+                foreign: !std::ptr::eq(self, &*row.state),
+            });
+        }
+        self.check_revision(revision, schema)?;
+        Ok((sources, live))
     }
 
     pub(super) fn copy_table(
@@ -90,8 +127,20 @@ impl TableState {
         self.check_revision(revision, schema)?;
         let (rows, live) = if columns_only {
             (Vec::new(), live)
+        } else if Array::of(&selector).is_some() {
+            self.array_sources(ex, &selector, live, revision, schema)?
         } else {
-            self.selected_records(ex, &selector, live, revision, schema)?
+            let (records, live) = self.selected_records(ex, &selector, live, revision, schema)?;
+            let live = live.saturating_add(
+                (records.len() as u64).saturating_mul(std::mem::size_of::<CopySource>() as u64),
+            );
+            ex.reserve(live)?;
+            let mut sources = vec_with_capacity(ex, records.len() as u64)?;
+            sources.extend(records.into_iter().map(|record| CopySource {
+                record,
+                foreign: false,
+            }));
+            (sources, live)
         };
         let next_id = u64::try_from(rows.len()).map_err(|_| ex.out_of_memory())?;
         let (copied_columns, mut live) = self.columns.copy_selected(ex, &columns, live)?;
@@ -108,7 +157,8 @@ impl TableState {
         ex.charge(rows.len() as u64)?;
         let mut copied_rows = vec_with_capacity(ex, rows.len() as u64)?;
         let mut total = 0u64;
-        for (id, row) in rows.iter().enumerate() {
+        for (id, source) in rows.iter().enumerate() {
+            let row = &source.record;
             live = live
                 .saturating_add(
                     (std::mem::size_of::<RowRecord>() + 2 * std::mem::size_of::<usize>()) as u64,
@@ -121,7 +171,16 @@ impl TableState {
             ex.charge(columns.len() as u64)?;
             let mut cells = Cells(vec_with_capacity(ex, columns.len() as u64)?);
             for (new_id, column) in columns.iter().enumerate() {
-                let value = self.search_cell(ex, row, column.id, live)?;
+                let value = if !row.member.get() {
+                    Value::Undefined
+                } else {
+                    self.search_cell(ex, row, column.id, live)?
+                };
+                let value = if source.foreign || !row.member.get() {
+                    adjust_cell(ex, &column.value_type(), value, live)?
+                } else {
+                    value
+                };
                 live = live.saturating_add(value_bytes(&value));
                 ex.reserve(live)?;
                 cells.0.push((new_id as u32, value));
@@ -141,6 +200,22 @@ impl TableState {
         }
         self.check_revision(revision, schema)?;
         let indexes = indexes::Indexes::new(ex, copied_columns.clone(), live)?;
+        let full = !columns_only
+            && matches!(selector, Value::Undefined)
+            && match &column_selector {
+                Value::Undefined => true,
+                Value::String(s) => s.is_empty(),
+                _ => false,
+            };
+        if full {
+            live = live.saturating_add(
+                (columns.len() as u64).saturating_mul(std::mem::size_of::<u32>() as u64),
+            );
+            ex.reserve(live)?;
+            let mut source_ids = vec_with_capacity(ex, columns.len() as u64)?;
+            source_ids.extend(columns.iter().map(|c| c.id));
+            indexes.copy_definitions(ex, &self.indexes, &source_ids, live)?;
+        }
         let state = Rc::new(Self {
             columns: copied_columns,
             indexes,

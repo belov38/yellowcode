@@ -50,6 +50,7 @@ const CLSID_POINT_OF_TIME_ADJ: &str = "aa6f5c9e-2949-463e-a685-84f3e32b31a4";
 const CLSID_BOUND: &str = "6733e851-ebd2-484a-acfc-6009b6d1ec2d";
 const CLSID_ANY_REF: &str = "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63";
 const CLSID_ACCOUNT_TYPE: &str = "872f7198-7083-4e3e-b57e-a2a9802c769e";
+const CLSID_ACCOUNTING_RECORD_TYPE: &str = "741ae838-6e42-4ac0-b6a4-17e5604b0669";
 
 const CLSID_ARRAY: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
 
@@ -125,6 +126,93 @@ picmnf!(
     picture_document_written_marked,
     ["v8res://basic/_documentFoldedCloseCheck.zip"]
 );
+picmnf!(picture_task_open, ["v8res://bp/_tablet.zip"]);
+picmnf!(picture_task_executed, ["v8res://bp/_tabletCheck1.zip"]);
+picmnf!(picture_task_marked, ["v8res://bp/_tabletClose.zip"]);
+picmnf!(picture_accnt_dt_blue, ["v8res://accnt/_DtBlue.zip"]);
+picmnf!(picture_accnt_ct_red, ["v8res://accnt/_CtRed.zip"]);
+picmnf!(picture_accnt_dt, ["v8res://accnt/_Dt.zip"]);
+picmnf!(picture_accnt_ct, ["v8res://accnt/_Ct.zip"]);
+picmnf!(
+    picture_accnt_dt_ct_blue_red,
+    ["v8res://accnt/_DtCtBlueRed.zip"]
+);
+picmnf!(picture_accnt_dt_ct, ["v8res://accnt/_DtCt.zip"]);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TaskPicture {
+    Open,
+    Executed,
+    Marked,
+}
+
+impl TaskPicture {
+    fn of_row(row: &[(String, Value)], marked_col: &str, executed_col: &str) -> Option<Self> {
+        let marked = col(row, marked_col).is_some_and(|v| matches!(v, Value::Bool(true)));
+        let executed = col(row, executed_col).is_some_and(|v| matches!(v, Value::Bool(true)));
+        match (marked, executed) {
+            (false, false) => Some(Self::Open),
+            (false, true) => Some(Self::Executed),
+            (true, false) => Some(Self::Marked),
+            (true, true) => None,
+        }
+    }
+
+    fn manifest(self) -> &'static str {
+        match self {
+            Self::Open => picture_task_open(),
+            Self::Executed => picture_task_executed(),
+            Self::Marked => picture_task_marked(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccntPicture {
+    DtBlue,
+    CtRed,
+    Dt,
+    Ct,
+    DtCtBlueRed,
+    DtCt,
+}
+
+impl AccntPicture {
+    fn of_row(
+        row: &[(String, Value)],
+        correspondence: bool,
+        active_col: &str,
+        credit_col: &str,
+    ) -> Self {
+        let active = !matches!(col(row, active_col), Some(Value::Bool(false)));
+        if correspondence {
+            if active {
+                Self::DtCtBlueRed
+            } else {
+                Self::DtCt
+            }
+        } else {
+            let credit = col(row, credit_col).is_some_and(|v| matches!(v, Value::Bool(true)));
+            match (active, credit) {
+                (true, false) => Self::DtBlue,
+                (true, true) => Self::CtRed,
+                (false, false) => Self::Dt,
+                (false, true) => Self::Ct,
+            }
+        }
+    }
+
+    fn manifest(self) -> &'static str {
+        match self {
+            Self::DtBlue => picture_accnt_dt_blue(),
+            Self::CtRed => picture_accnt_ct_red(),
+            Self::Dt => picture_accnt_dt(),
+            Self::Ct => picture_accnt_ct(),
+            Self::DtCtBlueRed => picture_accnt_dt_ct_blue_red(),
+            Self::DtCt => picture_accnt_dt_ct(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CoaPicture {
@@ -324,6 +412,7 @@ enum Cell {
     Num,
     Date,
     AccountType,
+    AccountingRecordType,
     Type,
     TypeDesc,
     Picture,
@@ -410,6 +499,10 @@ struct Shape {
     info_subordinate: bool,
     info_pictures: std::cell::RefCell<Vec<bool>>,
     coa_pictures: std::cell::RefCell<Vec<CoaPicture>>,
+    accnt_pictures: std::cell::RefCell<Vec<AccntPicture>>,
+    accnt_corr: bool,
+    task_pictures: std::cell::RefCell<Vec<TaskPicture>>,
+    executed_col: String,
     journal_doc_clsids: Vec<String>,
     journal_unpostable_clsids: Vec<String>,
     posted_col: String,
@@ -619,6 +712,9 @@ fn platform_type_clsid(uri: &str, local: &str) -> Option<&'static str> {
         ("http://v8.1c.ru/8.1/data/enterprise", "Bound") => CLSID_BOUND,
         ("http://v8.1c.ru/8.1/data/enterprise", "AnyRef" | "AnyIBRef") => CLSID_ANY_REF,
         ("http://v8.1c.ru/8.1/data/enterprise/accounts", "AccountType") => CLSID_ACCOUNT_TYPE,
+        ("http://v8.1c.ru/8.1/data/enterprise", "AccountingRecordType") => {
+            CLSID_ACCOUNTING_RECORD_TYPE
+        }
         _ => return None,
     })
 }
@@ -673,7 +769,44 @@ fn composite_cell(cfg: &Configuration, td: &md_model::TypeDescription) -> Result
             let n = t.name.to_string();
             match n.as_str() {
                 "xs:boolean" | "xs:string" | "xs:decimal" | "xs:dateTime" | "v8:Type"
-                | "v8:Null" => {}
+                | "v8:Null" | "v8:UUID" | "v8:ValueStorage" => {}
+                "cfg:AnyRef" => {
+                    for o in &cfg.objects {
+                        if let Some(id) = generated(o, "Ref") {
+                            clsids.push(id);
+                        }
+                    }
+                }
+                n if n.starts_with("cfg:") && !n[4..].contains('.') => {
+                    let kind_cat = match &n[4..] {
+                        "CatalogRef" => Some((MdKind::Catalog, "Ref")),
+                        "DocumentRef" => Some((MdKind::Document, "Ref")),
+                        "EnumRef" => Some((MdKind::Enum, "Ref")),
+                        "ChartOfCharacteristicTypesRef" => {
+                            Some((MdKind::ChartOfCharacteristicTypes, "Ref"))
+                        }
+                        "ChartOfAccountsRef" => Some((MdKind::ChartOfAccounts, "Ref")),
+                        "ChartOfCalculationTypesRef" => {
+                            Some((MdKind::ChartOfCalculationTypes, "Ref"))
+                        }
+                        "ExchangePlanRef" => Some((MdKind::ExchangePlan, "Ref")),
+                        "BusinessProcessRef" => Some((MdKind::BusinessProcess, "Ref")),
+                        "BusinessProcessRoutePointRef" => {
+                            Some((MdKind::BusinessProcess, "RoutePointRef"))
+                        }
+                        "TaskRef" => Some((MdKind::Task, "Ref")),
+                        _ => None,
+                    };
+                    if let Some((mk, cat)) = kind_cat {
+                        for o in cfg.objects.iter().filter(|o| o.kind == mk) {
+                            if let Some(id) = generated(o, cat) {
+                                clsids.push(id);
+                            }
+                        }
+                    } else {
+                        return Err(unobserved(format!("the type {n} of a field of a list")));
+                    }
+                }
                 n if n.starts_with("cfg:") => {
                     clsids.push(
                         ref_clsid(cfg, &n[4..])
@@ -710,6 +843,13 @@ fn single_cell(cfg: &Configuration, td: &md_model::TypeDescription) -> Result<Ce
         {
             Cell::AccountType
         }
+        _ if td
+            .types
+            .first()
+            .is_some_and(|t| t.name.local == "AccountingRecordType") =>
+        {
+            Cell::AccountingRecordType
+        }
         n => return Err(unobserved(format!("the type {n} of a field of a list"))),
     })
 }
@@ -718,7 +858,10 @@ fn child_type<'a>(o: &'a MdObject, name: &str) -> Option<&'a md_model::TypeDescr
     let c = o.children.iter().find(|c| {
         matches!(
             c.tag,
-            ChildTag::Attribute | ChildTag::Dimension | ChildTag::Resource
+            ChildTag::Attribute
+                | ChildTag::AddressingAttribute
+                | ChildTag::Dimension
+                | ChildTag::Resource
         ) && c.name == name
     })?;
     match c.props.iter().find(|p| p.name == "Type").map(|p| &p.value) {
@@ -895,6 +1038,57 @@ fn own_field(cfg: &Configuration, t: &MainTable, f: &ListField) -> Result<RowFie
             column: Some(f.ru.clone()),
             cell: Cell::Bool,
         });
+    }
+    if o.kind == MdKind::AccountingRegister {
+        let corr = matches!(o.prop("Correspondence"), Some(MdValue::Bool(true)));
+        let child = o.children.iter().find(|c| {
+            if !matches!(
+                c.tag,
+                ChildTag::Dimension | ChildTag::Resource | ChildTag::Attribute
+            ) {
+                return false;
+            }
+            if c.name == f.ru {
+                return true;
+            }
+            if corr
+                && matches!(c.tag, ChildTag::Dimension | ChildTag::Resource)
+                && !matches!(c.prop("Balance"), Some(MdValue::Bool(true)))
+            {
+                return f.ru.strip_suffix("Дт") == Some(c.name.as_str())
+                    || f.ru.strip_suffix("Кт") == Some(c.name.as_str());
+            }
+            false
+        });
+        if let Some(child) = child
+            && let Some(td) = child.type_desc()
+        {
+            let has_flag = matches!(
+                child.prop("AccountingFlag"),
+                Some(MdValue::Ref(r)) if r.id.is_some() || !r.name.is_empty()
+            ) && matches!(child.tag, ChildTag::Dimension | ChildTag::Resource);
+            let mut pattern = pattern_of_type(cfg, td)?;
+            let cell = if has_flag {
+                if !pattern
+                    .iter()
+                    .any(|n| *n == BinNode::List(vec![int(CODE_NULL)]))
+                {
+                    pattern.push(BinNode::List(vec![int(CODE_NULL)]));
+                }
+                composite_cell(cfg, td)?
+            } else {
+                cell_of_type(cfg, td)?
+            };
+            return Ok(RowField {
+                id: f.id,
+                en: f.ru.clone(),
+                ru: f.ru.clone(),
+                pattern,
+                service: false,
+                column: Some(f.ru.clone()),
+                cell,
+            });
+        }
     }
     let owned_td;
     let td = if let Some((_, ty)) = t
@@ -1140,9 +1334,12 @@ fn shape(
     let mut journal_unpostable_clsids: Vec<String> = Vec::new();
     let mut info_subordinate = false;
     let mut accum_balance = false;
+    let mut accnt_corr = false;
+    let mut accnt_has_rt = false;
     let mut posted_col = "Проведен".to_string();
     let mut marked_col = "ПометкаУдаления".to_string();
     let mut active_col = "Активность".to_string();
+    let executed_col = "Выполнена".to_string();
     let expense_col = "ВидДвиженияРасход".to_string();
     let mut accum_rt_col = "ВидДвижения".to_string();
     let own = t.own.as_ref();
@@ -1575,6 +1772,230 @@ fn shape(
             }
             ord_cols.push("Т.Ссылка".to_string());
             order = ord_cols.join(", ");
+        }
+        MdKind::Task => {
+            let key_r = own.and_then(|m| m.key.as_ref());
+            let mark_r = own.and_then(|m| m.marked.as_ref());
+            let period_r = own.and_then(|m| m.period.as_ref());
+            let descr_r = own.and_then(|m| m.main_field.as_ref());
+            let key_col = key_r.map_or("Ссылка", |r| r.col.as_str());
+            let mark_col = mark_r.map_or("ПометкаУдаления", |r| r.col.as_str());
+            let period_col = period_r.map_or("Дата", |r| r.col.as_str());
+            marked_col = mark_col.to_string();
+            extra_select.push((format!("Т.{key_col}"), key_col.to_string()));
+            extra_select.push((format!("Т.{mark_col}"), mark_col.to_string()));
+            extra_select.push((format!("Т.{period_col}"), period_col.to_string()));
+            if picture {
+                extra_select.push((format!("Т.{executed_col}"), executed_col.clone()));
+            }
+            if key_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) =
+                    key_r.map_or(("Ref", "Ссылка"), |r| (r.en.as_str(), r.ru.as_str()));
+                let rf = if let Some(u) = is_role_used("Ref", key_r) {
+                    RowField {
+                        id: u.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: ref_pattern(&key_clsid)?,
+                        service: false,
+                        column: Some(key_col.to_string()),
+                        cell: Cell::Ref {
+                            clsid: key_clsid.clone(),
+                        },
+                    }
+                } else {
+                    service(
+                        en,
+                        ru,
+                        ref_pattern(&key_clsid)?,
+                        Some(key_col),
+                        Cell::Ref {
+                            clsid: key_clsid.clone(),
+                        },
+                    )
+                };
+                fields.push(rf);
+            }
+            if mark_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = mark_r
+                    .map_or(("DeletionMark", "ПометкаУдаления"), |r| {
+                        (r.en.as_str(), r.ru.as_str())
+                    });
+                let mf = if let Some(u) = is_role_used("DeletionMark", mark_r) {
+                    RowField {
+                        id: u.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: simple(CODE_BOOL),
+                        service: false,
+                        column: Some(mark_col.to_string()),
+                        cell: Cell::Bool,
+                    }
+                } else {
+                    service(en, ru, simple(CODE_BOOL), Some(mark_col), Cell::Bool)
+                };
+                fields.push(mf);
+            }
+            if period_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) =
+                    period_r.map_or(("Date", "Дата"), |r| (r.en.as_str(), r.ru.as_str()));
+                if let Some(date) = is_role_used("Date", period_r) {
+                    fields.push(RowField {
+                        id: date.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: simple(CODE_DATE),
+                        service: false,
+                        column: Some(period_col.to_string()),
+                        cell: Cell::Date,
+                    });
+                } else {
+                    fields.push(service(
+                        en,
+                        ru,
+                        simple(CODE_DATE),
+                        Some(period_col),
+                        Cell::Date,
+                    ));
+                }
+            }
+            let len_or = |prop: &str, default: u32| {
+                text_prop(o, prop)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(default)
+            };
+            let num_len = len_or("NumberLength", 9);
+            let descr_len = len_or("DescriptionLength", 25);
+            if num_len > 0
+                && let Some(f) = is_used("Number")
+            {
+                let (pat, cell) = if matches!(
+                    o.prop("NumberType"),
+                    Some(MdValue::Text(v)) if v == "Number"
+                ) {
+                    (
+                        vec![BinNode::List(vec![
+                            int(CODE_NUM),
+                            int(i128::from(num_len)),
+                            int(0),
+                            int(0),
+                        ])],
+                        Cell::Num,
+                    )
+                } else {
+                    (string_pattern(num_len), Cell::Str)
+                };
+                fields.push(shown("Number", "Номер", f, pat, cell));
+            }
+            let descr_used = is_role_used("Description", descr_r);
+            if descr_len > 0
+                && let Some(f) = descr_used
+            {
+                let (en, ru, col) = descr_r.map_or(
+                    ("Description", "Наименование", "Наименование"),
+                    |r| (r.en.as_str(), r.ru.as_str(), r.col.as_str()),
+                );
+                fields.push(RowField {
+                    id: f.id,
+                    en: en.into(),
+                    ru: ru.into(),
+                    pattern: string_pattern(descr_len),
+                    service: false,
+                    column: Some(col.to_string()),
+                    cell: Cell::Str,
+                });
+            }
+            if let Some(f) = is_used("Executed") {
+                fields.push(shown(
+                    "Executed",
+                    "Выполнена",
+                    f,
+                    simple(CODE_BOOL),
+                    Cell::Bool,
+                ));
+            }
+            let bps = super::generated::task_business_processes(cfg, o);
+            if !bps.is_empty() {
+                if let Some(f) = is_used("BusinessProcess") {
+                    let clsids: Vec<String> =
+                        bps.iter().filter_map(|bp| generated(bp, "Ref")).collect();
+                    let pat: Vec<BinNode> = clsids
+                        .iter()
+                        .map(|c| Ok(BinNode::List(vec![int(CODE_REF), guid(c)?])))
+                        .collect::<Result<_, QueryError>>()?;
+                    let cell = if clsids.len() == 1 {
+                        Cell::Ref {
+                            clsid: clsids[0].clone(),
+                        }
+                    } else {
+                        Cell::AnyRef { clsids }
+                    };
+                    fields.push(shown("BusinessProcess", "БизнесПроцесс", f, pat, cell));
+                }
+                if let Some(f) = is_used("RoutePoint") {
+                    let clsids: Vec<String> = bps
+                        .iter()
+                        .filter_map(|bp| generated(bp, "RoutePointRef"))
+                        .collect();
+                    let pat: Vec<BinNode> = clsids
+                        .iter()
+                        .map(|c| Ok(BinNode::List(vec![int(CODE_REF), guid(c)?])))
+                        .collect::<Result<_, QueryError>>()?;
+                    let cell = if clsids.len() == 1 {
+                        Cell::Ref {
+                            clsid: clsids[0].clone(),
+                        }
+                    } else {
+                        Cell::AnyRef { clsids }
+                    };
+                    fields.push(shown("RoutePoint", "ТочкаМаршрута", f, pat, cell));
+                }
+            }
+            rest(
+                &mut fields,
+                &[
+                    "Date",
+                    "Number",
+                    "Description",
+                    "DeletionMark",
+                    "Executed",
+                    "BusinessProcess",
+                    "RoutePoint",
+                ],
+            )?;
+            main_field = if descr_len > 0 && descr_used.is_some() {
+                descr_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
+                    if own.is_some() {
+                        String::new()
+                    } else {
+                        "Наименование".to_string()
+                    }
+                })
+            } else {
+                String::new()
+            };
+            let mut a = Vec::new();
+            if let Some(v) = key_r.map_or(Some("Ссылка".to_string()), |r| r.attr.clone()) {
+                a.push(("key", v));
+            }
+            if let Some(v) = mark_r.map_or(Some("ПометкаУдаления".to_string()), |r| r.attr.clone())
+            {
+                a.push(("marked", v));
+            }
+            if let Some(v) = period_r.map_or(Some("Дата".to_string()), |r| r.attr.clone()) {
+                a.push(("period", v));
+            }
+            if picture {
+                a.push(("image", "StandardRowPicture".to_string()));
+            }
+            part_attrs = a;
+            period_col_name = Some(period_col.to_string());
+            key_column = Some(key_col.to_string());
+            catalog = false;
+            from_end = true;
+            pictures = picture_task_open();
+            normalize = false;
+            order = format!("Т.{period_col}, Т.{key_col}");
         }
         MdKind::Document => {
             let key_r = own.and_then(|m| m.key.as_ref());
@@ -2522,6 +2943,283 @@ fn shape(
             normalize = false;
             order = format!("Т.{period_col}, Т.{rec_col}, Т.{line_col}");
         }
+        MdKind::AccountingRegister => {
+            let key = generated(o, "RecordKey")
+                .ok_or_else(|| unobserved("the record key type of an accounting register"))?;
+            let mut recorders: Vec<String> = cfg
+                .objects
+                .iter()
+                .filter(|d| d.kind == MdKind::Document)
+                .filter(|d| match d.prop("RegisterRecords") {
+                    Some(MdValue::RefList(l)) => l.iter().any(|r| {
+                        r.id == Some(o.id) || r.name == format!("AccountingRegister.{}", o.name)
+                    }),
+                    _ => false,
+                })
+                .filter_map(|d| generated(d, "Ref"))
+                .collect();
+            recorders.sort();
+            let coa = super::generated::accnt_chart_of_accounts(cfg, o);
+            let coct = super::generated::accnt_ext_dim_types_coct(cfg, o);
+            accnt_corr = matches!(o.prop("Correspondence"), Some(MdValue::Bool(true)));
+            accnt_has_rt = coa.is_none() || !accnt_corr;
+            let has_adj = num_prop(o, "PeriodAdjustmentLength") > 0;
+            let period_r = own.and_then(|m| m.period.as_ref());
+            let rec_r = own.and_then(|m| m.registrator.as_ref());
+            let period_col = period_r.map_or("Период", |r| r.col.as_str());
+            let rec_col = rec_r.map_or("Регистратор", |r| r.col.as_str());
+            let line_col = own
+                .and_then(|m| m.line_number_col.as_deref())
+                .unwrap_or("НомерСтроки");
+            if let Some(ac) = own.and_then(|m| m.active_col.as_deref()) {
+                active_col = ac.to_string();
+            }
+            if let Some(rt) = own.and_then(|m| m.record_type_col.as_deref()) {
+                accum_rt_col = rt.to_string();
+            }
+            extra_select.push((format!("Т.{period_col}"), period_col.to_string()));
+            if has_adj {
+                extra_select.push((
+                    "Т.УточнениеПериода".to_string(),
+                    "УточнениеПериода".to_string(),
+                ));
+            }
+            extra_select.push((format!("Т.{rec_col}"), rec_col.to_string()));
+            extra_select.push((format!("Т.{line_col}"), line_col.to_string()));
+            if picture {
+                extra_select.push((format!("Т.{active_col}"), active_col.clone()));
+            }
+            let key_name = "СтрокаДинамическогоСписка.ГруппировкаСтроки";
+            fields.push(service(
+                key_name,
+                key_name,
+                ref_pattern(&key)?,
+                None,
+                Cell::AccumKey {
+                    clsid: key,
+                    recorders: recorders.clone(),
+                    recorder_col: rec_col.to_string(),
+                    line_col: line_col.to_string(),
+                },
+            ));
+            let period_used = is_role_used("Period", period_r);
+            let rec_used = is_role_used("Recorder", rec_r);
+            let line_used = used
+                .iter()
+                .find(|f| f.ru == line_col || f.en == Some("LineNumber"));
+            if period_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = period_r.map_or(("Period", "Период"), |r| {
+                    (r.en.as_str(), r.ru.as_str())
+                });
+                if let Some(period) = period_used {
+                    fields.push(RowField {
+                        id: period.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: simple(CODE_DATE),
+                        service: false,
+                        column: Some(period_col.to_string()),
+                        cell: Cell::Date,
+                    });
+                } else if !t.records_with_ext_dims {
+                    fields.push(service(
+                        en,
+                        ru,
+                        simple(CODE_DATE),
+                        Some(period_col),
+                        Cell::Date,
+                    ));
+                }
+            }
+            if has_adj && let Some(f) = is_used("PeriodAdjustment") {
+                let digits = num_prop(o, "PeriodAdjustmentLength").max(1);
+                fields.push(shown(
+                    "PeriodAdjustment",
+                    "УточнениеПериода",
+                    f,
+                    vec![BinNode::List(vec![
+                        int(CODE_NUM),
+                        int(i128::from(digits)),
+                        int(0),
+                        int(0),
+                    ])],
+                    Cell::Num,
+                ));
+            }
+            if rec_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = rec_r.map_or(("Recorder", "Регистратор"), |r| {
+                    (r.en.as_str(), r.ru.as_str())
+                });
+                let rec_pat: Vec<BinNode> = recorders
+                    .iter()
+                    .map(|c| Ok(BinNode::List(vec![int(CODE_REF), guid(c)?])))
+                    .collect::<Result<_, QueryError>>()?;
+                let rec_cell = Cell::AnyRef {
+                    clsids: recorders.clone(),
+                };
+                if let Some(recorder) = rec_used {
+                    fields.push(RowField {
+                        id: recorder.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: rec_pat,
+                        service: false,
+                        column: Some(rec_col.to_string()),
+                        cell: rec_cell,
+                    });
+                } else if !t.records_with_ext_dims {
+                    fields.push(service(en, ru, rec_pat, Some(rec_col), rec_cell));
+                }
+            }
+            if let Some(line) = line_used {
+                let (en, ru) = if line.en.is_some() {
+                    ("LineNumber", "НомерСтроки")
+                } else {
+                    (line_col, line_col)
+                };
+                fields.push(RowField {
+                    id: line.id,
+                    en: en.into(),
+                    ru: ru.into(),
+                    pattern: vec![BinNode::List(vec![int(CODE_NUM), int(9), int(0), int(1)])],
+                    service: false,
+                    column: Some(line_col.to_string()),
+                    cell: Cell::Num,
+                });
+            }
+            if let Some(f) = is_used("Active") {
+                fields.push(shown(
+                    "Active",
+                    "Активность",
+                    f,
+                    simple(CODE_BOOL),
+                    Cell::Bool,
+                ));
+            }
+            if let Some(f) = is_used("RecordType") {
+                fields.push(shown(
+                    "RecordType",
+                    "ВидДвижения",
+                    f,
+                    ref_pattern(CLSID_ACCOUNTING_RECORD_TYPE)?,
+                    Cell::AccountingRecordType,
+                ));
+            }
+            let mut handled_std: Vec<&str> = vec![
+                "Period",
+                "PeriodAdjustment",
+                "Recorder",
+                "LineNumber",
+                "Active",
+                "RecordType",
+            ];
+            if let Some(coa) = coa
+                && let Some(coa_clsid) = generated(coa, "Ref")
+            {
+                for (en, ru) in [
+                    ("Account", "Счет"),
+                    ("AccountDr", "СчетДт"),
+                    ("AccountCr", "СчетКт"),
+                ] {
+                    if let Some(f) = is_used(en) {
+                        fields.push(shown(
+                            en,
+                            ru,
+                            f,
+                            ref_pattern(&coa_clsid)?,
+                            Cell::Ref {
+                                clsid: coa_clsid.clone(),
+                            },
+                        ));
+                        handled_std.push(en);
+                    }
+                }
+            }
+            if let Some(coct) = coct {
+                let coct_ref = generated(coct, "Ref");
+                let coct_char = generated(coct, "Characteristic");
+                let ext_cell = match coct.prop("Type") {
+                    Some(MdValue::Type(td)) => Some(composite_cell(cfg, td)?),
+                    _ => Some(Cell::Composite { clsids: Vec::new() }),
+                };
+                for f in used {
+                    let Some(en) = f.en else { continue };
+                    if en.starts_with("ExtDimensionType") {
+                        if let Some(ref c) = coct_ref {
+                            fields.push(shown(
+                                en,
+                                &f.ru,
+                                f,
+                                ref_pattern(c)?,
+                                Cell::Ref { clsid: c.clone() },
+                            ));
+                            handled_std.push(en);
+                        }
+                    } else if en.starts_with("ExtDimension")
+                        && let (Some(c), Some(cell)) = (coct_char.as_ref(), ext_cell.as_ref())
+                    {
+                        fields.push(shown(en, &f.ru, f, ref_pattern(c)?, cell.clone()));
+                        handled_std.push(en);
+                    }
+                }
+            }
+            rest(&mut fields, &handled_std)?;
+            if t.records_with_ext_dims {
+                main_field = String::new();
+                let mut a = vec![("key", key_name.to_string())];
+                if picture {
+                    a.push(("image", "StandardRowPicture".to_string()));
+                }
+                part_attrs = a;
+            } else {
+                main_field = if rec_used.is_some() {
+                    rec_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
+                        if own.is_some() {
+                            String::new()
+                        } else {
+                            "Регистратор".to_string()
+                        }
+                    })
+                } else {
+                    String::new()
+                };
+                let mut a = vec![("key", key_name.to_string())];
+                if let Some(v) =
+                    period_r.map_or(Some("Период".to_string()), |r| r.attr.clone())
+                {
+                    a.push(("period", v));
+                }
+                if let Some(v) = rec_r.map_or(Some("Регистратор".to_string()), |r| {
+                    r.attr.clone()
+                }) {
+                    a.push(("owner", v));
+                }
+                if picture {
+                    a.push(("image", "StandardRowPicture".to_string()));
+                }
+                if let Some(v) = rec_r.map_or(Some("Регистратор".to_string()), |r| {
+                    r.attr.clone()
+                }) {
+                    a.push(("registrator", v));
+                }
+                part_attrs = a;
+            }
+            period_col_name = Some(period_col.to_string());
+            key_column = None;
+            catalog = false;
+            from_end = true;
+            pictures = if accnt_corr {
+                picture_accnt_dt_ct_blue_red()
+            } else {
+                picture_accnt_dt_blue()
+            };
+            normalize = false;
+            order = if has_adj {
+                format!("Т.{period_col}, Т.УточнениеПериода, Т.{rec_col}, Т.{line_col}")
+            } else {
+                format!("Т.{period_col}, Т.{rec_col}, Т.{line_col}")
+            };
+        }
         _ => return Err(unobserved("the rows of a list of this kind")),
     }
     let appearance: Vec<super::dlist::CellAppearance> = if o.kind == MdKind::Document
@@ -2642,6 +3340,14 @@ fn shape(
             expense_col.clone(),
         ));
     }
+    if o.kind == MdKind::AccountingRegister && picture && accnt_has_rt {
+        select.push((
+            format!(
+                "ВЫБОР КОГДА Т.{accum_rt_col} = ЗНАЧЕНИЕ(ВидДвиженияБухгалтерии.Кредит) ТОГДА ИСТИНА ИНАЧЕ ЛОЖЬ КОНЕЦ"
+            ),
+            expense_col.clone(),
+        ));
+    }
     let kind_word = match o.kind {
         MdKind::Catalog => "Справочник",
         MdKind::ChartOfCharacteristicTypes => "ПланВидовХарактеристик",
@@ -2650,6 +3356,8 @@ fn shape(
         MdKind::DocumentJournal => "ЖурналДокументов",
         MdKind::FilterCriterion => "КритерийОтбора",
         MdKind::AccumulationRegister => "РегистрНакопления",
+        MdKind::AccountingRegister => "РегистрБухгалтерии",
+        MdKind::Task => "Задача",
         _ => "РегистрСведений",
     };
     Ok(Shape {
@@ -2676,6 +3384,8 @@ fn shape(
             format!("({q})")
         } else if t.slice_last {
             format!("{kind_word}.{}.СрезПоследних()", o.name)
+        } else if t.records_with_ext_dims {
+            format!("{kind_word}.{}.ДвиженияССубконто()", o.name)
         } else if o.kind == MdKind::FilterCriterion {
             format!("{kind_word}.{}(&Значение)", o.name)
         } else {
@@ -2699,6 +3409,10 @@ fn shape(
         info_subordinate,
         info_pictures: Default::default(),
         coa_pictures: Default::default(),
+        accnt_pictures: Default::default(),
+        accnt_corr,
+        task_pictures: Default::default(),
+        executed_col,
         journal_doc_clsids,
         journal_unpostable_clsids,
         posted_col,
@@ -3120,6 +3834,7 @@ fn ref_type_ru(t: &MainTable) -> Option<String> {
         MdKind::Catalog => "СправочникСсылка",
         MdKind::ChartOfCharacteristicTypes => "ПланВидовХарактеристикСсылка",
         MdKind::ChartOfAccounts => "ПланСчетовСсылка",
+        MdKind::Task => "ЗадачаСсылка",
         _ => return None,
     };
     Some(format!("{prefix}.{}", t.object.name))
@@ -3892,6 +4607,19 @@ fn plain_cell(
             let idx = account_type_index(ex, v)?;
             vec![int(CODE_REF), guid(CLSID_ACCOUNT_TYPE)?, int(idx)]
         }
+        Cell::AccountingRecordType => {
+            let name = match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
+                Ok(Value::String(s)) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            let idx = if name.eq_ignore_ascii_case("Credit") || name.eq_ignore_ascii_case("Кредит")
+            {
+                1
+            } else {
+                0
+            };
+            vec![int(CODE_REF), guid(CLSID_ACCOUNTING_RECORD_TYPE)?, int(idx)]
+        }
         Cell::Type => match v {
             Value::Null => vec![int(CODE_NULL)],
             Value::Undefined => vec![int(CODE_UNDEF)],
@@ -4255,10 +4983,24 @@ fn row_cells(
                     && (s.source.starts_with("Документ.")
                         || s.source.starts_with("ЖурналДокументов."));
                 let is_coa = s.source.starts_with("ПланСчетов.");
-                if marked && !is_doc && !s.catalog && !is_coa {
+                let is_task = s.source.starts_with("Задача.");
+                if marked && !is_doc && !s.catalog && !is_coa && !is_task {
                     return Err(unobserved("the picture of a row marked for deletion"));
                 }
                 let n = match s.key_column.as_deref() {
+                    _ if is_task => {
+                        match TaskPicture::of_row(row, &s.marked_col, &s.executed_col) {
+                            Some(kind) => {
+                                s.task_pictures
+                                    .borrow()
+                                    .iter()
+                                    .position(|k| *k == kind)
+                                    .map_or(0, |i| i as i128)
+                                    + s.doc_picture_base
+                            }
+                            None => -1,
+                        }
+                    }
                     _ if is_coa => {
                         let kind = CoaPicture::of_row(row, &s.marked_col);
                         s.coa_pictures
@@ -4311,6 +5053,16 @@ fn row_cells(
                             }
                             None => -1,
                         }
+                    }
+                    _ if s.source.starts_with("РегистрБухгалтерии.") => {
+                        let kind =
+                            AccntPicture::of_row(row, s.accnt_corr, &s.active_col, &s.expense_col);
+                        s.accnt_pictures
+                            .borrow()
+                            .iter()
+                            .position(|k| *k == kind)
+                            .map_or(0, |i| i as i128)
+                            + s.doc_picture_base
                     }
                     Some(_) if is_doc => {
                         let unpostable = row_doc_unpostable(ex, cfg, s, row)?;
@@ -4480,15 +5232,13 @@ fn row_cells(
                 RowNode::Node(BinNode::List(vec![int(CODE_NUM), int(n)]))
             }
             Cell::Appearance { column } => {
-                let n = match cell_appearance(ex, s, row, column)? {
-                    Some(k) => s
-                        .cas
-                        .borrow()
-                        .iter()
-                        .position(|i| *i == k)
-                        .map_or(0, |p| p as i128 + 1),
-                    None => 0,
-                };
+                let k = cell_appearance(ex, s, row, column)?.unwrap_or(NO_APPEARANCE);
+                let n = s
+                    .cas
+                    .borrow()
+                    .iter()
+                    .position(|i| *i == k)
+                    .map_or(0, |p| p as i128);
                 RowNode::Node(BinNode::List(vec![int(CODE_NUM), int(n)]))
             }
             other => {
@@ -4880,9 +5630,8 @@ fn write_portion_rows(
             .collect();
         for r in p.forward.iter().chain(p.backward.iter().rev()) {
             for c in &columns {
-                if let Some(k) = cell_appearance(ex, s, &r.cells, c)?
-                    && !cas.contains(&k)
-                {
+                let k = cell_appearance(ex, s, &r.cells, c)?.unwrap_or(NO_APPEARANCE);
+                if !cas.contains(&k) {
                     cas.push(k);
                 }
             }
@@ -4941,6 +5690,27 @@ fn write_portion_rows(
         }
     }
     *s.coa_pictures.borrow_mut() = coa_pictures;
+    let mut accnt_pictures = Vec::new();
+    if s.picture && s.source.starts_with("РегистрБухгалтерии.") {
+        for r in p.forward.iter().chain(p.backward.iter().rev()) {
+            let k = AccntPicture::of_row(&r.cells, s.accnt_corr, &s.active_col, &s.expense_col);
+            if !accnt_pictures.contains(&k) {
+                accnt_pictures.push(k);
+            }
+        }
+    }
+    *s.accnt_pictures.borrow_mut() = accnt_pictures;
+    let mut task_pictures = Vec::new();
+    if s.picture && s.source.starts_with("Задача.") {
+        for r in p.forward.iter().chain(p.backward.iter().rev()) {
+            if let Some(k) = TaskPicture::of_row(&r.cells, &s.marked_col, &s.executed_col)
+                && !task_pictures.contains(&k)
+            {
+                task_pictures.push(k);
+            }
+        }
+    }
+    *s.task_pictures.borrow_mut() = task_pictures;
     let mut fa: Vec<(&'static str, String)> = Vec::new();
     if p.fif {
         fa.push(("fif", "true".into()));
@@ -5151,6 +5921,26 @@ fn write_tail(
                 out.push_str(&k.manifest());
             }
             out.push_str("</picmnf>");
+        } else if !s.accnt_pictures.borrow().is_empty() {
+            out.push_str("<picmnf>");
+            for k in s.accnt_pictures.borrow().iter() {
+                let m = k.manifest();
+                out.push_str(
+                    m.trim_start_matches("<picmnf>")
+                        .trim_end_matches("</picmnf>"),
+                );
+            }
+            out.push_str("</picmnf>");
+        } else if !s.task_pictures.borrow().is_empty() {
+            out.push_str("<picmnf>");
+            for k in s.task_pictures.borrow().iter() {
+                let m = k.manifest();
+                out.push_str(
+                    m.trim_start_matches("<picmnf>")
+                        .trim_end_matches("</picmnf>"),
+                );
+            }
+            out.push_str("</picmnf>");
         } else if !s.doc_pictures.borrow().is_empty() {
             out.push_str("<picmnf>");
             for k in s.doc_pictures.borrow().iter() {
@@ -5163,7 +5953,7 @@ fn write_tail(
             out.push_str("</picmnf>");
         } else if !(p.forward.is_empty()
             && p.backward.is_empty()
-            && s.source.starts_with("Документ."))
+            && (s.source.starts_with("Документ.") || s.source.starts_with("Задача.")))
         {
             out.push_str(s.pictures);
         }
@@ -5374,12 +6164,7 @@ fn write_tail(
         }
     }
     if !s.appearance.is_empty() {
-        out.push_str("<cas/>");
-        for k in s.cas.borrow().iter() {
-            out.push_str("<cas><tc>");
-            escape(&s.appearance[*k].color, out);
-            out.push_str("</tc></cas>");
-        }
+        write_cas(out, s);
     }
     Ok(())
 }
@@ -5485,13 +6270,32 @@ pub(crate) fn output_rows(
                     (title, "Тип")
                 }
             };
-            let color =
-                cell_appearance(ex, &s, &r.cells, app_col)?.map(|k| s.appearance[k].color.clone());
+            let color = cell_appearance(ex, &s, &r.cells, app_col)?
+                .map(|k| s.appearance[k].color.clone())
+                .filter(|c| !c.is_empty());
             cells.push((text, color));
         }
         out.push(cells);
     }
     Ok(out)
+}
+
+const NO_APPEARANCE: usize = usize::MAX;
+
+fn write_cas(out: &mut String, s: &Shape) {
+    let cas = s.cas.borrow();
+    if cas.is_empty() {
+        out.push_str("<cas/>");
+    }
+    for k in cas.iter() {
+        if *k == NO_APPEARANCE {
+            out.push_str("<cas/>");
+        } else {
+            out.push_str("<cas>");
+            s.appearance[*k].cas_inner(out);
+            out.push_str("</cas>");
+        }
+    }
 }
 
 fn cell_appearance(
@@ -5500,13 +6304,19 @@ fn cell_appearance(
     row: &[(String, Value)],
     column: &str,
 ) -> Result<Option<usize>, QueryError> {
+    use super::dlist::AppearanceRight;
     let mut found = None;
     for (k, a) in s.appearance.iter().enumerate() {
-        if !a.fields.iter().any(|f| f == column) {
+        if !a.fields.is_empty() && !a.fields.iter().any(|f| f == column) {
             continue;
         }
         let v = col(row, &a.left).cloned().unwrap_or(Value::Undefined);
-        if bsl_vm::ops::equal(&v, &design_time_value(ex, &a.right)?) {
+        let right = match &a.right {
+            AppearanceRight::DesignTime(path) => design_time_value(ex, path)?,
+            AppearanceRight::Bool(b) => Value::Bool(*b),
+            AppearanceRight::Text(t) => Value::from(t.as_str()),
+        };
+        if bsl_vm::ops::equal(&v, &right) {
             if found.is_some() {
                 return Err(unobserved(
                     "two items of the conditional appearance of one cell",
@@ -5728,6 +6538,10 @@ fn write_dsfd_main_grouped(
         info_subordinate: s.info_subordinate,
         info_pictures: std::cell::RefCell::new(Vec::new()),
         coa_pictures: std::cell::RefCell::new(Vec::new()),
+        accnt_pictures: std::cell::RefCell::new(Vec::new()),
+        accnt_corr: s.accnt_corr,
+        task_pictures: std::cell::RefCell::new(Vec::new()),
+        executed_col: s.executed_col.clone(),
         accum_balance: s.accum_balance,
         accum_pictures: std::cell::RefCell::new(Vec::new()),
         journal_doc_clsids: s.journal_doc_clsids.clone(),
@@ -5831,7 +6645,7 @@ fn first_portion(
     if let Some(k) = current
         && matches!(
             t.object.kind,
-            MdKind::InformationRegister | MdKind::AccumulationRegister
+            MdKind::InformationRegister | MdKind::AccumulationRegister | MdKind::AccountingRegister
         )
     {
         let forward: Vec<&Row> = all.iter().take(FIRST_PORTION).collect();
@@ -5929,10 +6743,10 @@ fn first_portion(
 }
 
 pub(crate) fn record_key_type(t: &MainTable) -> String {
-    let word = if t.object.kind == MdKind::AccumulationRegister {
-        "AccumulationRegisterRecordKey"
-    } else {
-        "InformationRegisterRecordKey"
+    let word = match t.object.kind {
+        MdKind::AccumulationRegister => "AccumulationRegisterRecordKey",
+        MdKind::AccountingRegister => "AccountingRegisterRecordKey",
+        _ => "InformationRegisterRecordKey",
     };
     format!("cfg:{word}.{}", t.object.name)
 }
@@ -7678,8 +8492,29 @@ fn apply_user_settings(
     xml: Option<&str>,
     appearance: usize,
 ) -> Result<(), QueryError> {
+    let (order, rest) = split_user_order(parts);
+    default_user_settings(&rest, t.order_fields, appearance)?;
+    *l.user_parts.borrow_mut() = Some(parts.to_vec());
+    *l.variant_xml.borrow_mut() = None;
+    let mut next_filter = parts
+        .iter()
+        .find(|p| p.kind == "Filter")
+        .map(|p| p.filter.clone())
+        .unwrap_or_default();
+    let has_user_filter = !next_filter.is_empty();
+    for existing in l.user_filter.borrow().iter() {
+        if matches!(existing, FilterNode::Fixed(_)) {
+            next_filter.push(existing.clone());
+        }
+    }
+    *l.user_filter.borrow_mut() = next_filter;
+    *l.user_settings_xml.borrow_mut() = xml.filter(|_| has_user_filter).map(str::to_string);
+    set_user_order(l, t, order)
+}
+
+fn split_user_order(parts: &[UserPart]) -> (Vec<(String, String)>, Vec<UserPart>) {
     let mut order = Vec::new();
-    let rest: Vec<UserPart> = parts
+    let rest = parts
         .iter()
         .map(|p| {
             if p.kind == "Order" {
@@ -7698,22 +8533,14 @@ fn apply_user_settings(
             }
         })
         .collect();
-    default_user_settings(&rest, t.order_fields, appearance)?;
-    *l.user_parts.borrow_mut() = Some(parts.to_vec());
-    *l.variant_xml.borrow_mut() = None;
-    let mut next_filter = parts
-        .iter()
-        .find(|p| p.kind == "Filter")
-        .map(|p| p.filter.clone())
-        .unwrap_or_default();
-    let has_user_filter = !next_filter.is_empty();
-    for existing in l.user_filter.borrow().iter() {
-        if matches!(existing, FilterNode::Fixed(_)) {
-            next_filter.push(existing.clone());
-        }
-    }
-    *l.user_filter.borrow_mut() = next_filter;
-    *l.user_settings_xml.borrow_mut() = xml.filter(|_| has_user_filter).map(str::to_string);
+    (order, rest)
+}
+
+fn set_user_order(
+    l: &ListRef,
+    t: &super::dlist::MainTable,
+    order: Vec<(String, String)>,
+) -> Result<(), QueryError> {
     if is_default_order(&order, t.order_fields) {
         l.user_order.borrow_mut().clear();
         return Ok(());
@@ -8093,12 +8920,18 @@ fn user_order_clause(
     {
         parts.push(format!("Т.Ссылка{}", dir(last)));
     } else {
-        let accumulation = t.object.kind == MdKind::AccumulationRegister;
+        let accumulation = matches!(
+            t.object.kind,
+            MdKind::AccumulationRegister | MdKind::AccountingRegister
+        );
         for p in key_order
             .split(',')
             .map(str::trim)
             .filter(|p| !p.is_empty())
-            .filter(|p| !(accumulation && p.starts_with("Т.Период")))
+            .filter(|p| {
+                !(accumulation
+                    && (p.starts_with("Т.Период") || p.starts_with("Т.УточнениеПериода")))
+            })
         {
             let base = p
                 .strip_suffix(" УБЫВ")
@@ -8180,7 +9013,9 @@ pub(crate) fn unchanged_user_settings(
     }
     let t = super::dlist::main_table(cfg, &l.main)?;
     let parts = read_user_settings(value);
-    default_user_settings(&parts, t.order_fields, l.appearance.len())?;
+    let (order, rest) = split_user_order(&parts);
+    default_user_settings(&rest, t.order_fields, l.appearance.len())?;
+    set_user_order(l, &t, order)?;
     *l.user_parts.borrow_mut() = Some(parts);
     Ok(())
 }
@@ -9459,6 +10294,28 @@ fn dlist_group_rows(
                     }
                 }
                 *s.accum_pictures.borrow_mut() = accum_pics;
+            } else if s.source.starts_with("РегистрБухгалтерии.") {
+                let mut accnt_pics = Vec::new();
+                for r in &all_leaf_rows_in_order {
+                    let k =
+                        AccntPicture::of_row(&r.cells, s.accnt_corr, &s.active_col, &s.expense_col);
+                    if !accnt_pics.contains(&k) {
+                        accnt_pics.push(k);
+                        picmnf_parts.push(strip_picmnf(k.manifest()));
+                    }
+                }
+                *s.accnt_pictures.borrow_mut() = accnt_pics;
+            } else if s.source.starts_with("Задача.") {
+                let mut task_pics = Vec::new();
+                for r in &all_leaf_rows_in_order {
+                    if let Some(k) = TaskPicture::of_row(&r.cells, &s.marked_col, &s.executed_col)
+                        && !task_pics.contains(&k)
+                    {
+                        task_pics.push(k);
+                        picmnf_parts.push(strip_picmnf(k.manifest()));
+                    }
+                }
+                *s.task_pictures.borrow_mut() = task_pics;
             } else {
                 picmnf_parts.push(strip_picmnf(s.pictures));
             }
@@ -9492,9 +10349,8 @@ fn dlist_group_rows(
         let mut cas = Vec::new();
         for r in &all_leaf_rows_in_order {
             for c in &columns {
-                if let Some(k) = cell_appearance(ex, &s, &r.cells, c)?
-                    && !cas.contains(&k)
-                {
+                let k = cell_appearance(ex, &s, &r.cells, c)?.unwrap_or(NO_APPEARANCE);
+                if !cas.contains(&k) {
                     cas.push(k);
                 }
             }
@@ -9751,12 +10607,7 @@ fn dlist_group_rows(
         }
     }
     if !s.appearance.is_empty() {
-        out.push_str("<cas/>");
-        for k in s.cas.borrow().iter() {
-            out.push_str("<cas><tc>");
-            escape(&s.appearance[*k].color, &mut out);
-            out.push_str("</tc></cas>");
-        }
+        write_cas(&mut out, &s);
     }
 
     let write_echo = |out: &mut String, tag: &str, k: &GroupedKey| match k {
@@ -9916,6 +10767,7 @@ fn ref_type_name(cfg: &Configuration, clsid: &str) -> Result<String, QueryError>
         MdKind::Enum => "EnumRef",
         MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
         MdKind::ChartOfAccounts => "ChartOfAccountsRef",
+        MdKind::Task => "TaskRef",
         k => return Err(unobserved(format!("a group of a reference of {k:?}"))),
     };
     Ok(format!("{kind}.{}", o.name))
@@ -10120,7 +10972,7 @@ pub(crate) fn standard_settings_dsfd(
     let tree = if grouped { " showTree=\"true\"" } else { "" };
     let page = if matches!(
         t.object.kind,
-        MdKind::InformationRegister | MdKind::AccumulationRegister
+        MdKind::InformationRegister | MdKind::AccumulationRegister | MdKind::AccountingRegister
     ) {
         FIRST_PORTION - 3
     } else {
@@ -11413,7 +12265,7 @@ fn dlist_register_scrolled(
 ) -> Result<String, QueryError> {
     if !matches!(
         t.object.kind,
-        MdKind::InformationRegister | MdKind::AccumulationRegister
+        MdKind::InformationRegister | MdKind::AccumulationRegister | MdKind::AccountingRegister
     ) {
         return Err(unobserved(
             "dlist scrolled from a row of a list without its key",
@@ -11480,7 +12332,7 @@ fn dlist_register_positioned(
 ) -> Result<String, QueryError> {
     if !matches!(
         t.object.kind,
-        MdKind::InformationRegister | MdKind::AccumulationRegister
+        MdKind::InformationRegister | MdKind::AccumulationRegister | MdKind::AccountingRegister
     ) || !ask.forward
         || ask.after.is_some()
     {
@@ -11976,6 +12828,10 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             info_subordinate: false,
             info_pictures: Default::default(),
             coa_pictures: Default::default(),
+            accnt_pictures: Default::default(),
+            accnt_corr: false,
+            task_pictures: Default::default(),
+            executed_col: "Выполнена".to_string(),
             journal_doc_clsids: Vec::new(),
             journal_unpostable_clsids: Vec::new(),
             posted_col: "Проведен".to_string(),
@@ -12162,6 +13018,10 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             info_subordinate: false,
             info_pictures: Default::default(),
             coa_pictures: Default::default(),
+            accnt_pictures: Default::default(),
+            accnt_corr: false,
+            task_pictures: Default::default(),
+            executed_col: "Выполнена".to_string(),
             journal_doc_clsids: Vec::new(),
             journal_unpostable_clsids: Vec::new(),
             posted_col: "Проведен".to_string(),
@@ -12190,7 +13050,13 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
     };
     if l.ref_selected {
         let shown = l.shown.iter().any(|x| x == "Ссылка");
-        let (ref_en, ref_ru) = std_of("Ссылка").unwrap_or(("Ссылка", "Ссылка"));
+        let (ref_en, ref_ru) = std_of("Ссылка").unwrap_or(
+            if !l.aliased && l.service_selected.contains(&"Ссылка") {
+                ("Ref", "Ссылка")
+            } else {
+                ("Ссылка", "Ссылка")
+            },
+        );
         let mut f = service(
             ref_en,
             ref_ru,
@@ -12201,6 +13067,11 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         if shown {
             f.service = false;
             f.id = id_of("Ссылка");
+        } else if !l.aliased
+            && let Some(k) = l.always.iter().position(|c| c == "Ref")
+        {
+            f.service = false;
+            f.id = always_id(k);
         }
         fields.push(f);
     } else {
@@ -12328,6 +13199,32 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
     for (id, f) in (after_used..).zip(fields.iter_mut().filter(|f| f.service)) {
         f.id = id;
     }
+    if !l.code_appearance.is_empty() {
+        let mut next = fields.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        let mut with = Vec::with_capacity(fields.len() * 2);
+        for f in fields.drain(..) {
+            let column = f
+                .column
+                .clone()
+                .filter(|c| !f.service && c != "Ссылка")
+                .filter(|c| l.shown.contains(c) && !l.hidden.contains(c));
+            let (en, ru) = (f.en.clone(), f.ru.clone());
+            with.push(f);
+            if let Some(column) = column {
+                let mut a = service(
+                    &format!("{en}CellAppearance"),
+                    &format!("{ru}ОформлениеЯчейки"),
+                    simple(CODE_NUM),
+                    None,
+                    Cell::Appearance { column },
+                );
+                a.id = next;
+                next += 1;
+                with.push(a);
+            }
+        }
+        fields = with;
+    }
     let mut select: Vec<(String, String)> = Vec::new();
     for f in &fields {
         if let Some(c) = &f.column {
@@ -12372,7 +13269,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         },
         manual: true,
         own_columns: l.own.clone(),
-        appearance: Vec::new(),
+        appearance: l.code_appearance.clone(),
         cas: Default::default(),
         doc_pictures: Default::default(),
         doc_picture_base: 0,
@@ -12381,6 +13278,10 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         info_subordinate: false,
         info_pictures: Default::default(),
         coa_pictures: Default::default(),
+        accnt_pictures: Default::default(),
+        accnt_corr: false,
+        task_pictures: Default::default(),
+        executed_col: "Выполнена".to_string(),
         journal_doc_clsids: Vec::new(),
         journal_unpostable_clsids: Vec::new(),
         posted_col: "Проведен".to_string(),
@@ -12419,6 +13320,10 @@ pub(crate) fn write_dsfd_manual(
             return Err(unobserved("a grouped dynamic list opened on a current row"));
         }
         return write_dsfd_manual_grouped(out, app, ex, l, group_col, table);
+    }
+    if l.tree_no_expand {
+        write_dsfd_tree_empty(out, table);
+        return Ok(None);
     }
     let cfg: &Configuration = &app.model().config;
     let (mut s, all) = manual_rows(app, ex, l)?;
@@ -12587,6 +13492,10 @@ fn write_dsfd_manual_grouped(
         info_subordinate: false,
         info_pictures: Default::default(),
         coa_pictures: Default::default(),
+        accnt_pictures: Default::default(),
+        accnt_corr: false,
+        task_pictures: Default::default(),
+        executed_col: "Выполнена".to_string(),
         journal_doc_clsids: Vec::new(),
         journal_unpostable_clsids: Vec::new(),
         posted_col: "Проведен".to_string(),
@@ -12700,6 +13609,21 @@ fn manual_rows(
     if let Some(c) = &added_col {
         s.select.push((c.clone(), c.clone()));
     }
+    let mut appearance_cols = Vec::new();
+    for a in &l.code_appearance {
+        if !l.names.contains(&a.left) {
+            return Err(unobserved(format!(
+                "the conditional appearance the code set by {}, not a column of the query of the list",
+                a.left
+            )));
+        }
+        if !s.select.iter().any(|(c, _)| *c == a.left) && !appearance_cols.contains(&a.left) {
+            appearance_cols.push(a.left.clone());
+        }
+    }
+    for c in &appearance_cols {
+        s.select.push((c.clone(), c.clone()));
+    }
     let result = super::dlist::run_query(ex, &super::dlist::rows_query(l), &l.values)?;
     let mut all = read_result(ex, app, cfg, &s, &result)?;
     if let Some(c) = &filter_col {
@@ -12721,6 +13645,7 @@ fn manual_rows(
             r.cells.retain(|(a, _)| a != c);
         }
     }
+    s.select.retain(|(a, _)| !appearance_cols.contains(a));
     if !l.table.hierarchical && l.rows_order.is_none() && !all.is_empty() {
         return Err(unobserved(
             "the rows of a dynamic list of a catalog without folders without an order of its rows",

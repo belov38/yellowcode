@@ -76,6 +76,15 @@ impl HostObject for XmlExpandedName {
         Err(not_implemented(expanded_name_type(), m).into())
     }
 
+    fn boost_hash(&self) -> Option<i32> {
+        let hash = |s: &str| bsl_prim::boost_hash::string(&s.encode_utf16().collect::<Vec<u16>>());
+        Some(
+            hash(&self.local)
+                .wrapping_mul(5)
+                .wrapping_add(hash(&self.uri)),
+        )
+    }
+
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
         let o = other.as_any().downcast_ref::<XmlExpandedName>()?;
         Some(o.uri == self.uri && o.local == self.local)

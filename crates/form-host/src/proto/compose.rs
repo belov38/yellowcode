@@ -28,8 +28,7 @@ fn number(v: &Value) -> Option<i64> {
 }
 
 pub(crate) fn details_address(cfg: &md_model::Configuration, o: &Opened) -> Option<Value> {
-    let (id, _, _) = super::elements::locate(cfg, &o.form_id).ok()?;
-    let text = super::descr::form_xml_text(cfg, id)?;
+    let text = form_text(cfg, &o.form_id)?;
     let name = form_prop(&text, "DetailsData")?;
     o.form.form.attribute(&name)
 }
@@ -230,6 +229,45 @@ fn missing_required_parameter(
     Ok(false)
 }
 
+fn form_text(cfg: &md_model::Configuration, form_id: &str) -> Option<String> {
+    let role = super::query::common_of_role(cfg, form_id);
+    let form_id = role.as_deref().unwrap_or(form_id);
+    let (id, _, _) = super::elements::locate(cfg, form_id).ok()?;
+    super::descr::form_xml_text(cfg, id)
+}
+
+fn call_err(e: bsl_vm::CallError) -> QueryError {
+    match e {
+        bsl_vm::CallError::Exc(e) => code(e),
+        bsl_vm::CallError::Host(h) => unobserved(format!("{h:?}")),
+    }
+}
+
+fn is_details_data(v: &Value) -> bool {
+    platform_catalog::catalog()
+        .find_type("DataCompositionDetailsData")
+        .is_some_and(|t| v.type_id() == bsl_vm::TypeId::of_catalog(t))
+}
+
+fn put_details(
+    ex: &mut Execution,
+    o: &Opened,
+    name: &str,
+    details: Value,
+) -> Result<(), QueryError> {
+    let uuid = ex
+        .construct_by_name("УникальныйИдентификатор", &mut [])
+        .map_err(code)?;
+    let address = ex
+        .call_global(
+            "ПоместитьВоВременноеХранилище",
+            &mut [Arg::Val(details), Arg::Val(uuid)],
+        )
+        .map_err(code)?;
+    o.form.form.set_attribute(name, address);
+    Ok(())
+}
+
 fn run(
     ex: &mut Execution,
     cfg: &md_model::Configuration,
@@ -237,9 +275,7 @@ fn run(
     skip_if_missing_required: bool,
     direct: bool,
 ) -> Result<Option<Value>, QueryError> {
-    let (id, _, _) = super::elements::locate(cfg, &o.form_id)
-        .map_err(|_| unobserved("the form is not found"))?;
-    let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
+    let text = form_text(cfg, &o.form_id).unwrap_or_default();
     let result = form_prop(&text, "ReportResult")
         .ok_or_else(|| unobserved("a form without the attribute of its result"))?;
     let details_attr = form_prop(&text, "DetailsData");
@@ -255,33 +291,147 @@ fn run(
     let report = crate::data::from_form(ex, &data)
         .map_err(code)?
         .ok_or_else(|| unobserved("the main attribute is no object"))?;
-    let meta = ex
-        .call_method(&report, "Метаданные", &mut [], true)
-        .map_err(code)?;
-    let name = ex.get_member(&meta, "Имя").map_err(code)?;
-    let name = ex.present(&name).map_err(code)?.to_string_lossy();
-    if handles_composition(cfg, &name) {
-        return Err(unobserved(format!(
-            "the report {name} whose object module has ПриКомпоновкеРезультата"
-        )));
-    }
     let document = o
         .form
         .form
         .attribute(&result)
         .ok_or_else(|| unobserved(format!("the attribute {result}")))?;
-    let composer = ex
-        .get_member(&report, "КомпоновщикНастроек")
-        .map_err(code)?;
+    if skip_if_missing_required {
+        let composer = ex
+            .get_member(&report, "КомпоновщикНастроек")
+            .map_err(code)?;
+        let settings = ex
+            .call_method(&composer, "ПолучитьНастройки", &mut [], true)
+            .map_err(code)?;
+        let schema = ex
+            .get_member(&report, "СхемаКомпоновкиДанных")
+            .map_err(code)?;
+        if missing_required_parameter(ex, &schema, &settings)? {
+            return Ok(None);
+        }
+    }
+    let handled =
+        appobj::objects::report_handles(&report, appobj::objects::ReportEvent::OnComposeResult)
+            || appobj::objects::report_handles(
+                &report,
+                appobj::objects::ReportEvent::ResultCompositionProcessing,
+            );
+    if !handled {
+        return standard_composition(
+            ex,
+            o,
+            &report,
+            &result,
+            Doc::Attribute(document),
+            details_attr,
+            direct,
+        );
+    }
+    let document = target(ex, o, &result, document)?;
+    let first_details = if details_attr.is_some() {
+        Value::Undefined
+    } else {
+        Value::Null
+    };
+    let places = [
+        bsl_vm::Place::temp(document.clone()),
+        bsl_vm::Place::temp(first_details.clone()),
+        bsl_vm::Place::temp(Value::Bool(true)),
+    ];
+    let read = |p: &bsl_vm::Place| p.temp_value().unwrap_or_default();
+    appobj::objects::report_event(
+        ex,
+        &report,
+        appobj::objects::ReportEvent::OnComposeResult,
+        &places,
+    )
+    .map_err(call_err)?;
+    let mut given = Some(read(&places[1])).filter(is_details_data);
+    let mut standard = !matches!(read(&places[2]), Value::Bool(false));
+    if standard {
+        let places = if direct {
+            places
+        } else {
+            [
+                bsl_vm::Place::temp(document.clone()),
+                bsl_vm::Place::temp(Value::Undefined),
+                bsl_vm::Place::temp(Value::Bool(true)),
+            ]
+        };
+        if appobj::objects::report_event(
+            ex,
+            &report,
+            appobj::objects::ReportEvent::ResultCompositionProcessing,
+            &places,
+        )
+        .map_err(call_err)?
+        {
+            let d = Some(read(&places[1])).filter(is_details_data);
+            given = if direct { d } else { d.or(given) };
+            standard = !matches!(read(&places[2]), Value::Bool(false));
+        }
+    }
+    if !standard {
+        if let Some(name) = &details_attr {
+            match given {
+                Some(d) => put_details(ex, o, name, d)?,
+                None if !direct => put_details(ex, o, name, Value::Undefined)?,
+                None => {}
+            }
+        }
+        return Ok(Some(document));
+    }
+    standard_composition(
+        ex,
+        o,
+        &report,
+        &result,
+        Doc::Prepared(document),
+        details_attr,
+        direct,
+    )
+}
+
+fn target(
+    ex: &mut Execution,
+    o: &Opened,
+    result: &str,
+    document: Value,
+) -> Result<Value, QueryError> {
+    if sheet_doc::is_document(&document) {
+        ex.call_method(&document, "Очистить", &mut [], false)
+            .map_err(code)?;
+        Ok(document)
+    } else {
+        let d = ex
+            .construct_by_name("ТабличныйДокумент", &mut [])
+            .map_err(code)?;
+        o.form.form.set_attribute(result, d.clone());
+        Ok(d)
+    }
+}
+
+enum Doc {
+    Prepared(Value),
+    Attribute(Value),
+}
+
+fn standard_composition(
+    ex: &mut Execution,
+    o: &Opened,
+    report: &Value,
+    result: &str,
+    document: Doc,
+    details_attr: Option<String>,
+    direct: bool,
+) -> Result<Option<Value>, QueryError> {
+    let composer = ex.get_member(report, "КомпоновщикНастроек").map_err(code)?;
     let settings = ex
         .call_method(&composer, "ПолучитьНастройки", &mut [], true)
         .map_err(code)?;
     let schema = ex
-        .get_member(&report, "СхемаКомпоновкиДанных")
+        .get_member(report, "СхемаКомпоновкиДанных")
         .map_err(code)?;
-    if skip_if_missing_required && missing_required_parameter(ex, &schema, &settings)? {
-        return Ok(None);
-    }
     let details = ex
         .construct_by_name("ДанныеРасшифровкиКомпоновкиДанных", &mut [])
         .map_err(code)?;
@@ -321,16 +471,9 @@ fn run(
         false,
     )
     .map_err(code)?;
-    let document = if sheet_doc::is_document(&document) {
-        ex.call_method(&document, "Очистить", &mut [], false)
-            .map_err(code)?;
-        document
-    } else {
-        let d = ex
-            .construct_by_name("ТабличныйДокумент", &mut [])
-            .map_err(code)?;
-        o.form.form.set_attribute(&result, d.clone());
-        d
+    let document = match document {
+        Doc::Prepared(d) => d,
+        Doc::Attribute(d) => target(ex, o, result, d)?,
     };
     let output = ex
         .construct_by_name(
@@ -348,16 +491,7 @@ fn run(
     ex.call_method(&output, "Вывести", &mut [Arg::Val(processor)], false)
         .map_err(code)?;
     if let Some(name) = details_attr {
-        let uuid = ex
-            .construct_by_name("УникальныйИдентификатор", &mut [])
-            .map_err(code)?;
-        let address = ex
-            .call_global(
-                "ПоместитьВоВременноеХранилище",
-                &mut [Arg::Val(details), Arg::Val(uuid)],
-            )
-            .map_err(code)?;
-        o.form.form.set_attribute(&name, address);
+        put_details(ex, o, &name, details)?;
     }
     Ok(Some(document))
 }
@@ -407,41 +541,4 @@ clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"-35\"><descr xmlns=\"htt
 <creationStack xmlns=\"http://v8.1c.ru/8.1/data/core\"/></exception>"
     ));
     out
-}
-
-pub(crate) fn handles_composition(cfg: &md_model::Configuration, name: &str) -> bool {
-    let Some(o) = cfg
-        .objects
-        .iter()
-        .find(|o| o.kind == md_model::MdKind::Report && o.name == name)
-    else {
-        return false;
-    };
-    let Some(m) = o
-        .modules
-        .iter()
-        .find(|m| m.kind == md_model::ModuleKind::ObjectModule)
-    else {
-        return false;
-    };
-    declares_handler(&String::from_utf8_lossy(&m.source))
-}
-
-fn declares_handler(text: &str) -> bool {
-    let words: Vec<String> = text
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .map(bsl_prim::fold_name)
-        .collect();
-    let proc_ = [
-        bsl_prim::fold_name("Процедура"),
-        bsl_prim::fold_name("Procedure"),
-    ];
-    let handler = [
-        bsl_prim::fold_name("ПриКомпоновкеРезультата"),
-        bsl_prim::fold_name("OnComposeResult"),
-    ];
-    words
-        .windows(2)
-        .any(|w| proc_.contains(&w[0]) && handler.contains(&w[1]))
 }

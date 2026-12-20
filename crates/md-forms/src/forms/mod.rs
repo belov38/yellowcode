@@ -1,3 +1,4 @@
+mod code_order;
 mod codecs_a;
 mod codecs_b;
 mod command_policy;
@@ -393,13 +394,7 @@ fn render(
     let d = decode::decode_form(root)?;
     let mut stats = upgrade::Stats::default();
     let entry = upgrade::writer_set::for_writer(&d, &mut stats).ok()?;
-    let mut xml =
-        write::form_to_xml_coded(cfg, shared, &entry, owner, d.layout.serialization, code)?;
-    if d.layout.serialization == variant::V3_38.serialization
-        && let Some(c) = strict338::entry_refusal(&entry)
-    {
-        xml.0 = format!("<!--{c}-->");
-    }
+    let xml = write::form_to_xml_coded(cfg, shared, &entry, owner, d.layout.serialization, code)?;
     Some((xml, d.layout.serialization))
 }
 

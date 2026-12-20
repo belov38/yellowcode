@@ -1708,6 +1708,10 @@ fn run_command(ex: &mut Execution, b: &Shared, k: usize, c: &str) -> CallResult<
                 onec_client::MethodPlace::Server => super::planner::changes(ex, b, k)?,
                 onec_client::MethodPlace::ServerWithoutContext => Vec::new(),
             };
+            let lists = match method.place {
+                onec_client::MethodPlace::Server => super::listvalue::param_changes(ex, b, k)?,
+                onec_client::MethodPlace::ServerWithoutContext => Vec::new(),
+            };
             let at = {
                 let mut bb = b.borrow_mut();
                 let bb = &mut *bb;
@@ -1716,6 +1720,7 @@ fn run_command(ex: &mut Execution, b: &Shared, k: usize, c: &str) -> CallResult<
                 };
                 let mut change = super::pending_change(&f.pending, method.place);
                 change.set.extend(planners);
+                change.set.extend(lists);
                 let r = bb
                     .session
                     .form_method_call(&mut f.run, &change, &method, &params, command, true);

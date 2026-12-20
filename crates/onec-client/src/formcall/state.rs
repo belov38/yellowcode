@@ -725,9 +725,10 @@ impl FormState {
         let doc = Document::parse(body).map_err(|e| shape(WHAT, e.to_string()))?;
         let root = doc.root_element();
         if let Some(dd) = ws_children(root, "dd").next() {
-            let mut next = Dd::read(dd);
+            let mut next = Dd::read_typed(dd, types);
             if let Some(prev) = self.dd.take() {
                 next.keep_records(&prev);
+                next.preserve_missing_pages(&prev);
                 next.preserve_missing_tables(prev);
             }
             self.dd = Some(next);

@@ -150,6 +150,68 @@ pub fn fresh_movements(v: &Value) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportEvent {
+    OnComposeResult,
+    ResultCompositionProcessing,
+}
+
+impl ReportEvent {
+    const fn names(self) -> (&'static str, &'static str) {
+        match self {
+            ReportEvent::OnComposeResult => ("ПриКомпоновкеРезультата", "OnComposeResult"),
+            ReportEvent::ResultCompositionProcessing => (
+                "ОбработкаКомпоновкиРезультата",
+                "ResultCompositionProcessing",
+            ),
+        }
+    }
+}
+
+const REPORT_EVENT_WEIGHT: u32 = 991;
+
+fn report_handler(
+    report: &Value,
+    event: ReportEvent,
+) -> Option<(ModuleInstanceRef, &'static str, usize)> {
+    let o = report
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ObjectInstance>())?;
+    if o.app.model().obj(o.obj).kind != ObjKind::Report {
+        return None;
+    }
+    let module = o.module()?;
+    let (ru, en) = event.names();
+    let (name, declared) = [ru, en]
+        .into_iter()
+        .find_map(|n| module.module().method(n).map(|(_, m)| (n, m.params.len())))?;
+    Some((module, name, declared))
+}
+
+pub fn report_handles(report: &Value, event: ReportEvent) -> bool {
+    report_handler(report, event).is_some()
+}
+
+pub fn report_event(
+    ex: &mut Execution,
+    report: &Value,
+    event: ReportEvent,
+    args: &[bsl_vm::Place],
+) -> CallResult<bool> {
+    let Some((module, name, declared)) = report_handler(report, event) else {
+        return Ok(false);
+    };
+    let mut call_args: Vec<Arg> = (0..declared)
+        .map(|i| match args.get(i) {
+            Some(p) => Arg::Place(p.clone()),
+            None => Arg::Val(Value::Undefined),
+        })
+        .collect();
+    ex.call_weighted(&module, name, &mut call_args, REPORT_EVENT_WEIGHT)
+        .map_err(CallError::Exc)?;
+    Ok(true)
+}
+
 pub fn get_object(ex: &mut Execution, app: &Application, r: RefValue) -> CallResult<Value> {
     if r.is_empty() {
         if app.model().obj(r.obj).kind == ObjKind::ExchangePlan {
@@ -537,7 +599,7 @@ impl ObjectInstance {
         Ok(v)
     }
 
-    fn set_report_schema(&self, v: Value) -> CallResult<()> {
+    fn set_report_schema(&self, ex: &mut Execution, v: Value) -> CallResult<()> {
         let schema_type = platform_catalog::catalog()
             .find_type("DataCompositionSchema")
             .map(TypeId::of_catalog);
@@ -546,6 +608,28 @@ impl ObjectInstance {
             .is_some_and(|o| Some(HostObject::type_id(o.as_ref())) == schema_type);
         if !is_schema && !matches!(v, Value::Undefined) {
             return Err(HostError::key(keys::TYPE_MISMATCH).into());
+        }
+        let composer = self.state.borrow().composer.clone();
+        if let Some(composer) = composer {
+            if !is_schema {
+                return Err(self
+                    .not_implemented(
+                        "СхемаКомпоновкиДанных = Неопределено после чтения КомпоновщикНастроек",
+                    )
+                    .into());
+            }
+            let source = ex
+                .construct_by_name(
+                    "ИсточникДоступныхНастроекКомпоновкиДанных",
+                    &mut [Arg::Val(v.clone())],
+                )
+                .map_err(CallError::Exc)?;
+            ex.call_method(
+                &composer,
+                "Инициализировать",
+                &mut [Arg::Val(source)],
+                false,
+            )?;
         }
         self.state.borrow_mut().schema = Some(v);
         Ok(())
@@ -586,11 +670,111 @@ impl ObjectInstance {
             .and_then(|p| match &p.value {
                 md_model::Value::Ref(r) => r.id,
                 _ => None,
-            })
-            .ok_or_else(|| self.not_implemented("СхемаКомпоновкиДанных: нет основной схемы"))?;
+            });
+        let Some(id) = id else {
+            self.state.borrow_mut().schema = Some(Value::Undefined);
+            return Ok(Value::Undefined);
+        };
         let v = crate::templates::body(ex, &self.app, id, false, "СхемаКомпоновкиДанных")?;
         self.state.borrow_mut().schema = Some(v.clone());
         Ok(v)
+    }
+
+    fn compose_result(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<()> {
+        if matches!(args.first(), None | Some(Arg::Omitted)) {
+            return Err(self
+                .not_implemented("СкомпоноватьРезультат без параметров")
+                .into());
+        }
+        let document = arg_value(ex, args, 0)?;
+        let wants_details = matches!(args.get(1), Some(Arg::Place(_) | Arg::Val(_)));
+        let places = [
+            bsl_vm::Place::temp(document.clone()),
+            bsl_vm::Place::temp(if wants_details {
+                Value::Undefined
+            } else {
+                Value::Null
+            }),
+            bsl_vm::Place::temp(Value::Bool(true)),
+        ];
+        let me = self.this()?;
+        let read = |p: &bsl_vm::Place| p.temp_value().unwrap_or_default();
+        let standard = |p: &[bsl_vm::Place; 3]| !matches!(read(&p[2]), Value::Bool(false));
+        report_event(ex, &me, ReportEvent::OnComposeResult, &places)?;
+        if standard(&places) {
+            report_event(ex, &me, ReportEvent::ResultCompositionProcessing, &places)?;
+        }
+        let details_type = platform_catalog::catalog()
+            .find_type("DataCompositionDetailsData")
+            .map(TypeId::of_catalog);
+        let out_details = |ex: &mut Execution, args: &mut [Arg], v: Value| -> CallResult<()> {
+            if Some(v.type_id()) != details_type {
+                return Ok(());
+            }
+            if let Some(Arg::Place(p)) = args.get(1) {
+                p.set(ex, v).map_err(CallError::Exc)?;
+            }
+            Ok(())
+        };
+        if !standard(&places) {
+            return out_details(ex, args, read(&places[1]));
+        }
+        let sheet = platform_catalog::catalog()
+            .find_type("SpreadsheetDocument")
+            .map(TypeId::of_catalog);
+        if Some(document.type_id()) != sheet {
+            return Err(self
+                .not_implemented("СкомпоноватьРезультат не в табличный документ")
+                .into());
+        }
+        let schema = self.report_schema(ex)?;
+        if matches!(schema, Value::Undefined) {
+            return Err(HostError::text(
+                "Не установлена схема компоновки данных",
+                "Data composition schema is not set",
+            )
+            .into());
+        }
+        let composer = self.report_composer(ex)?;
+        let settings = ex.call_method(&composer, "ПолучитьНастройки", &mut [], true)?;
+        let details = if wants_details {
+            ex.construct_by_name("ДанныеРасшифровкиКомпоновкиДанных", &mut [])
+                .map_err(CallError::Exc)?
+        } else {
+            Value::Undefined
+        };
+        let template_composer = ex
+            .construct_by_name("КомпоновщикМакетаКомпоновкиДанных", &mut [])
+            .map_err(CallError::Exc)?;
+        let mut template_args = vec![Arg::Val(schema), Arg::Val(settings)];
+        if wants_details {
+            template_args.push(Arg::Val(details.clone()));
+        }
+        let template = ex.call_method(&template_composer, "Выполнить", &mut template_args, true)?;
+        let processor = ex
+            .construct_by_name("ПроцессорКомпоновкиДанных", &mut [])
+            .map_err(CallError::Exc)?;
+        let mut init_args = vec![Arg::Val(template)];
+        if wants_details {
+            init_args.push(Arg::Val(Value::Undefined));
+            init_args.push(Arg::Val(details.clone()));
+            init_args.push(Arg::Val(Value::Bool(true)));
+        }
+        ex.call_method(&processor, "Инициализировать", &mut init_args, false)?;
+        let output = ex
+            .construct_by_name(
+                "ПроцессорВыводаРезультатаКомпоновкиДанныхВТабличныйДокумент",
+                &mut [],
+            )
+            .map_err(CallError::Exc)?;
+        ex.call_method(
+            &output,
+            "УстановитьДокумент",
+            &mut [Arg::Val(document)],
+            false,
+        )?;
+        ex.call_method(&output, "Вывести", &mut [Arg::Val(processor)], false)?;
+        out_details(ex, args, details)
     }
 
     pub(crate) fn type_name(&self) -> String {
@@ -2076,7 +2260,7 @@ impl HostObject for ObjectInstance {
                 _ => Err(self.not_implemented(ru).into()),
             },
             Some((false, "СхемаКомпоновкиДанных")) if def.kind == ObjKind::Report => {
-                self.set_report_schema(v)
+                self.set_report_schema(ex, v)
             }
             Some((_, ru)) => Err(self.not_implemented(ru).into()),
             None => Err(self.not_implemented(&m.0.to_string()).into()),
@@ -2123,6 +2307,8 @@ impl HostObject for ObjectInstance {
         let chart = kind == ObjKind::ChartOfCharacteristicTypes;
         let process = kind == ObjKind::BusinessProcess;
         let task = kind == ObjKind::Task;
+        let report = kind == ObjKind::Report;
+        let data_processor = kind == ObjKind::DataProcessor;
         match member {
             Some((true, "Записать")) if document => {
                 crate::write::write_document(ex, &self.rc()?, args)?;
@@ -2134,6 +2320,11 @@ impl HostObject for ObjectInstance {
             Some((true, "Удалить")) if document => crate::delete::delete_document(ex, self),
             Some((true, "УстановитьПометкуУдаления")) if document => {
                 crate::delete::set_mark_document(ex, self, args)
+            }
+            Some((true, "СкомпоноватьРезультат")) if kind == ObjKind::Report =>
+            {
+                self.compose_result(ex, args)?;
+                Ok(Value::Undefined)
             }
             Some((true, "ПолучитьМакет"))
                 if matches!(
@@ -2178,7 +2369,14 @@ impl HostObject for ObjectInstance {
             Some((true, "Прочитать")) if catalog => self.read_again(ex),
             Some((true, "Уровень")) if catalog => self.level(ex),
             Some((true, "ПроверитьЗаполнение"))
-                if catalog || document || chart || process || task || node =>
+                if catalog
+                    || document
+                    || chart
+                    || process
+                    || task
+                    || node
+                    || report
+                    || data_processor =>
             {
                 Ok(Value::Bool(crate::events::check_filling(ex, &self.rc()?)?))
             }

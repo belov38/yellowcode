@@ -848,6 +848,7 @@ pub struct ExceptionInfo {
     pub can_create_report: bool,
     pub category: Option<usize>,
     pub helper_text: Option<String>,
+    pub detail: String,
 }
 
 impl Default for ExceptionInfo {
@@ -858,11 +859,19 @@ impl Default for ExceptionInfo {
             can_create_report: true,
             category: None,
             helper_text: None,
+            detail: String::new(),
         }
     }
 }
 
 const UI_HELPER_STORED_DATA: &str = "ab1674df-d2d4-4e38-b24d-fc5ac6cc7c9e";
+
+const UI_HELPER_RIGHTS: &str = "f0a73adb-f073-43ba-9bc9-b00ecc8938bd";
+const UI_HELPER_DELEGATE: &str = "dc462b67-5a44-43ea-bcc7-06664710ac71";
+const UI_HELPER_NAVIGATION: &str = "2373684d-5ded-4b49-bf12-ad29337e4510";
+const UI_HELPER_DCS: &str = "26508d18-84f5-44c5-87bf-0092afc1cb8a";
+const UI_HELPER_DCS_MARK: &str = "5cca6f74-04f3-4616-ac55-9af1878381b2";
+const CLSID_LOG_FORM_EXCEPTION: &str = "afd2b550-0d52-4e03-b448-15ed68d87ac5";
 
 const STORED_DATA_BITS: [(usize, Option<bool>); 18] = [
     (0, Some(false)),
@@ -991,71 +1000,146 @@ pub fn parse_exception_info(body: &[u8]) -> ExceptionInfo {
         _ => last_descr,
     };
 
-    let mut can_create_report = true;
     let mut friendly = None;
-    let mut category = None;
-    let mut helper_text = None;
     for node in &chain {
-        let helper = node
-            .children()
-            .find(|c| core(c, "uiHelperUUID"))
-            .and_then(|c| c.text())
-            .map(str::trim)
-            .unwrap_or("");
-        if helper.is_empty() {
-            continue;
-        }
-        if helper.eq_ignore_ascii_case(UI_HELPER_STORED_DATA) {
-            let cats = node
-                .children()
-                .find(|c| core(c, "category"))
-                .and_then(|c| c.text())
-                .unwrap_or("");
-            if let Some((bit, report)) = STORED_DATA_BITS
-                .iter()
-                .find(|(bit, _)| category_bit(cats, *bit))
-            {
-                can_create_report = report.unwrap_or(false);
-                category = Some(*bit);
-                helper_text = Some(node_descr(node).unwrap_or_default());
-                break;
-            }
-            continue;
-        }
-        if helper.eq_ignore_ascii_case(UI_HELPER_BSL_RUNTIME)
+        if node_helper(node).eq_ignore_ascii_case(UI_HELPER_BSL_RUNTIME)
             && node
                 .attribute("clsid")
                 .is_some_and(|c| c.eq_ignore_ascii_case(CLSID_BSL_RUNTIME))
             && node.attribute("reason") == Some("36")
             && let Some(msg) = bsl_message(node)
         {
-            let cats = node
-                .children()
-                .find(|c| core(c, "category"))
-                .and_then(|c| c.text())
-                .unwrap_or("");
-            if category_bit(cats, 21) {
-                can_create_report = true;
-                friendly = None;
-            } else if let Some(cat) = (0..26).find(|&i| i != 5 && i != 7 && category_bit(cats, i)) {
-                can_create_report = can_create_report_for_category(cat, false);
-                friendly = Some(msg);
-            } else {
-                can_create_report = false;
+            if !category_bit(node_bits(node), 21) {
                 friendly = Some(msg);
             }
             break;
         }
     }
-
+    let taken = ui_helper(&chain, false);
+    let detail = chain
+        .iter()
+        .filter_map(node_descr)
+        .collect::<Vec<_>>()
+        .join("\nпо причине:\n");
     ExceptionInfo {
         brief,
         friendly,
-        can_create_report,
-        category,
-        helper_text,
+        can_create_report: taken.as_ref().is_none_or(|t| t.2),
+        category: taken.as_ref().map(|t| t.0),
+        helper_text: taken.map(|t| t.1),
+        detail,
     }
 }
+
+fn node_core<'a, 'i>(
+    node: &roxmltree::Node<'a, 'i>,
+    local: &str,
+) -> Option<roxmltree::Node<'a, 'i>> {
+    node.children().find(|c| {
+        c.is_element() && c.tag_name().name() == local && c.tag_name().namespace() == Some(NS_CORE)
+    })
+}
+
+fn node_descr(node: &roxmltree::Node<'_, '_>) -> Option<String> {
+    node_core(node, "descr")
+        .and_then(|c| c.text())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn node_helper<'a>(node: &roxmltree::Node<'a, '_>) -> &'a str {
+    node_core(node, "uiHelperUUID")
+        .and_then(|c| c.text())
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn node_bits<'a>(node: &roxmltree::Node<'a, '_>) -> &'a str {
+    node_core(node, "category")
+        .and_then(|c| c.text())
+        .unwrap_or("")
+}
+
+fn ui_helper(
+    chain: &[roxmltree::Node<'_, '_>],
+    unrecoverable: bool,
+) -> Option<(usize, String, bool)> {
+    chain
+        .iter()
+        .enumerate()
+        .find_map(|(i, node)| helper_fill(chain, i, node, unrecoverable))
+}
+
+fn helper_fill(
+    chain: &[roxmltree::Node<'_, '_>],
+    at: usize,
+    node: &roxmltree::Node<'_, '_>,
+    unrecoverable: bool,
+) -> Option<(usize, String, bool)> {
+    let helper = node_helper(node);
+    let bits = node_bits(node);
+    let has_inner = at + 1 < chain.len();
+    let descr = || node_descr(node).unwrap_or_default();
+    let is = |uuid: &str| helper.eq_ignore_ascii_case(uuid);
+    if is(UI_HELPER_RIGHTS) {
+        let lf = node
+            .attribute("clsid")
+            .is_some_and(|c| c.eq_ignore_ascii_case(CLSID_LOG_FORM_EXCEPTION));
+        return (lf && category_bit(bits, 0)).then(|| (0, descr(), false));
+    }
+    if is(UI_HELPER_STORED_DATA) || (is(UI_HELPER_DELEGATE) && !has_inner) {
+        return STORED_DATA_BITS
+            .iter()
+            .find(|(bit, _)| category_bit(bits, *bit))
+            .map(|(bit, report)| (*bit, descr(), report.unwrap_or(unrecoverable)));
+    }
+    if is(UI_HELPER_BSL_RUNTIME) {
+        if !node
+            .attribute("clsid")
+            .is_some_and(|c| c.eq_ignore_ascii_case(CLSID_BSL_RUNTIME))
+            || node.attribute("reason") != Some("36")
+        {
+            return None;
+        }
+        let msg = node
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "message")
+            .and_then(|c| c.text())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        if category_bit(bits, 21) {
+            return Some((21, UNEXPECTED_ERROR.to_string(), true));
+        }
+        return Some(
+            match (0..26).find(|&i| i != 5 && i != 7 && category_bit(bits, i)) {
+                Some(i) => (i, msg, can_create_report_for_category(i, unrecoverable)),
+                None => (7, msg, false),
+            },
+        );
+    }
+    if is(UI_HELPER_NAVIGATION) {
+        return (!has_inner && category_bit(bits, 14))
+            .then(|| (14, NAVIGATION_ERROR.to_string(), false));
+    }
+    if is(UI_HELPER_DCS) {
+        if !category_bit(bits, 9) {
+            return None;
+        }
+        if has_inner && ui_helper(&chain[at + 1..], unrecoverable).is_some() {
+            return None;
+        }
+        let text = chain[at + 1..]
+            .iter()
+            .find(|n| node_helper(n).eq_ignore_ascii_case(UI_HELPER_DCS_MARK))
+            .and_then(node_descr)
+            .unwrap_or_else(descr);
+        return Some((9, text, unrecoverable));
+    }
+    None
+}
+
+pub const UNEXPECTED_ERROR: &str = "Непредвиденная ошибка";
+const NAVIGATION_ERROR: &str = "Ошибка перехода по навигационной ссылке";
 
 pub fn build_call_request(name: &str, params: &[Value]) -> Result<Vec<u8>, XmlError> {
     if !params.iter().all(fits_depth) {

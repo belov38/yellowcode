@@ -39,6 +39,8 @@ struct TableHyperlinks {
     choice_mode: bool,
     multiple_choice: bool,
     cell_hyperlinks_repr: Option<String>,
+    auto_insert_incomplete: bool,
+    change_row_set: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,6 +49,7 @@ struct ColumnHyperlink {
     explicit_hyperlink: bool,
     repr: Option<String>,
     display_variant: Option<String>,
+    edit_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -139,6 +142,12 @@ impl FormLayout {
             .is_some_and(|t| t.choice_mode)
     }
 
+    pub fn table_inserts_on_entry(&self, table: &str) -> Option<bool> {
+        self.table_hyperlinks
+            .get(table)
+            .map(|t| t.auto_insert_incomplete && t.change_row_set != Some(false))
+    }
+
     pub fn table_multiple_choice(&self, table: &str) -> bool {
         self.table_hyperlinks
             .get(table)
@@ -173,6 +182,12 @@ impl FormLayout {
         self.column_hyperlinks
             .get(col)
             .and_then(|c| c.display_variant.as_deref())
+    }
+
+    pub fn column_edit_mode(&self, col: &str) -> Option<&str> {
+        self.column_hyperlinks
+            .get(col)
+            .map(|c| c.edit_mode.as_deref().unwrap_or("Enter"))
     }
 
     pub fn items(&self) -> BTreeSet<&str> {
@@ -392,6 +407,12 @@ impl FormLayout {
                     if let Some(repr) = elem.attribute("cellHyperlinksRepresentation") {
                         entry.cell_hyperlinks_repr = Some(repr.to_string());
                     }
+                    if let Some(v) = flag("autoInsertNotcompleted") {
+                        entry.auto_insert_incomplete = v;
+                    }
+                    if let Some(v) = flag("changeRowSet") {
+                        entry.change_row_set = Some(v);
+                    }
                 }
                 if xsi_type == Some("TableColumn") {
                     if let Some(f) = elem.attribute("format").filter(|f| !f.is_empty()) {
@@ -413,6 +434,9 @@ impl FormLayout {
                     }
                     if let Some(v) = elem.attribute("cellHyperlinkDisplayVariant") {
                         entry.display_variant = Some(v.to_string());
+                    }
+                    if let Some(v) = elem.attribute("editMode") {
+                        entry.edit_mode = Some(v.to_string());
                     }
                 }
                 if xsi_type == Some("Pages") && name.ends_with("#scrl") {

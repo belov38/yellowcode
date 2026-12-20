@@ -321,6 +321,53 @@ pub(crate) fn event_list(
     Ok(Some(out))
 }
 
+const CONDITIONAL_EVENTS: [&str; 23] = [
+    "390d5e4b-e732-4c88-8748-9e211a416984",
+    "9cc34712-da5f-4faa-a653-343d2085fbe8",
+    "bf0ac0e1-bcbb-4dfe-8fc4-0b1923b461a6",
+    "8a5894c9-d2ff-4c1d-b433-89cc352bbfbc",
+    "8f42e083-be92-4102-b1f0-fa58452c1a63",
+    "c1bc0d3e-d35e-4207-a06b-ece68ed25314",
+    "213d1900-dcad-4616-9f20-3f077156a40f",
+    "047d4d09-961c-4bdc-8519-eef10674c35b",
+    "499bb7af-6262-4de4-819f-ef264d1a20ec",
+    "1dd89674-8b50-4240-9899-e3426b79cb02",
+    "87ce636e-9de6-4e42-9395-f0f189d08397",
+    "961ee7c6-0327-422b-adcb-97a90c46753d",
+    "40925042-2517-455b-a600-d68282829334",
+    "7b15b3db-1cd0-4e1d-a74b-2c972c9e2226",
+    "acb39a89-2fa6-4a11-a764-5597b67f5fff",
+    "b634e40b-c7cd-471b-9d2d-03406a7ee2b2",
+    "58a9c022-69bc-495e-aab1-32be2210fb79",
+    "81c01005-9b73-4278-853b-1a8d203c8e8c",
+    "21da18af-c6f6-4433-9fbc-86b3b22dd7b3",
+    "36205ca4-af87-4708-b594-00ffb647b887",
+    "ea0a9886-1607-44fe-a446-2cc57548f57d",
+    "d817bccf-504e-4133-a79a-dd16e3a4df73",
+    "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
+];
+
+fn conditional_as_guid(
+    tables: TableView<'_>,
+    node: Option<&Node>,
+) -> Py<Option<Vec<(String, String)>>> {
+    let Some(mut out) = event_list(tables, node)? else {
+        return Ok(None);
+    };
+    let l = node.and_then(Node::as_list).ok_or(Raised)?;
+    for (i, ev) in out.iter_mut().enumerate() {
+        let gi = i
+            .checked_mul(2)
+            .and_then(|x| x.checked_add(1))
+            .ok_or(Raised)?;
+        let g = py_str(l.get(gi).ok_or(Raised)?).to_ascii_lowercase();
+        if CONDITIONAL_EVENTS.contains(&g.as_str()) {
+            ev.0 = g;
+        }
+    }
+    Ok(Some(out))
+}
+
 pub(crate) fn events_el(evs: Vec<(String, String)>) -> Emit {
     if evs.is_empty() {
         return Emit::Absent;
@@ -348,6 +395,9 @@ fn events(fc: &FormCtx<'_>, ctx: &str, src: &Src<'_>) -> Py<Emit> {
     let tables = fc.tables();
     if ctx == "Form" {
         let f = src.form().ok_or(Raised)?;
+        if fc.strict_source() && matches!(fc.form_cat.as_str(), "none" | "DynamicList") {
+            return Ok(conditional_as_guid(tables, f.events())?.map_or(Emit::Cannot, events_el));
+        }
         return Ok(event_list(tables, f.events())?.map_or(Emit::Cannot, events_el));
     }
     let tag = src.tag();
@@ -386,6 +436,10 @@ pub(crate) fn dp_value(fc: &mut FormCtx<'_>, v: Option<&Node>, prop: &str) -> Em
         None if prop == "DataPath" && fc.strict_source() && fc.info.unmapped_list_field() => {
             Emit::Absent
         }
+        None if fc.strict_source() && !fc.raised() => match fc.info.unresolved_text(v) {
+            Some(s) => leaf(prop, s),
+            None => Emit::Cannot,
+        },
         None => Emit::Cannot,
     }
 }
@@ -574,6 +628,12 @@ fn bag_item(fc: &FormCtx<'_>, prop: &str, src: &Src<'_>, key: &str) -> Py<Emit> 
     }
     Ok(match item_by_id(fc, &id) {
         Some(it) => Emit::El(E::new(prop, name_text(it), Vec::new(), Vec::new())),
+        None if fc.strict_source() && is_digits(&id) => Emit::El(E::new(
+            prop,
+            Some(format!("{id}:{FORMID}")),
+            Vec::new(),
+            Vec::new(),
+        )),
         None => Emit::Cannot,
     })
 }
@@ -587,6 +647,37 @@ pub(crate) fn c_user_settings_group(
 ) -> Option<Emit> {
     let r = bag_item(fc, prop, src, "16");
     checked(fc, r)
+}
+
+pub(crate) fn c_settings_storage(
+    fc: &mut FormCtx<'_>,
+    _ctx: &str,
+    prop: &str,
+    _src: &Src<'_>,
+    _ent: Option<PropRef<'_>>,
+) -> Option<Emit> {
+    if !fc.strict_source() {
+        return Some(Emit::Absent);
+    }
+    let Some(g) = fc
+        .info
+        .form
+        .head()
+        .get(7)
+        .and_then(Node::text)
+        .and_then(brace::Guid::parse)
+    else {
+        fc.raise_strict("strict338:unwritten-property");
+        return Some(Emit::Cannot);
+    };
+    if g == brace::Guid::default() {
+        return Some(Emit::Absent);
+    }
+    let text = g.to_string();
+    Some(match md_name(fc.cfg, &text) {
+        Some(full) => leaf(prop, full),
+        None => leaf(prop, text),
+    })
 }
 
 fn cmd_sources(g: &str) -> Option<&'static str> {
@@ -664,6 +755,14 @@ fn any_std_cmd(tables: TableView<'_>, g: &str) -> Py<bool> {
         .any(|k| k.rsplit_once('|').is_some_and(|(_, id)| id == g)))
 }
 
+fn any_field_cmd(tables: TableView<'_>, g: &str) -> Py<bool> {
+    let cmd = tables.misc.get("cmd").ok_or(Raised)?;
+    let keys = cmd.as_object().ok_or(Raised)?;
+    Ok(keys
+        .keys()
+        .any(|k| k.starts_with("F:") && k.rsplit_once('|').is_some_and(|(_, id)| id == g)))
+}
+
 fn literal_composite_id(k: &str, g: &str) -> Option<String> {
     let id = k.parse::<i64>().ok()?;
     let guid = brace::Guid::parse(g)?;
@@ -714,6 +813,21 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
         }
         if g == CUSTOMIZE_FORM && fc.strict_source() && not_customizable(fc.info.form.head()) {
             return Ok(Some(format!("0:{g}")));
+        }
+        if fc.strict_source() && brace::Guid::parse(&g).is_some() {
+            let excluded = fc
+                .info
+                .form
+                .command_set()
+                .and_then(Node::as_list)
+                .is_some_and(|set| set.iter().skip(1).any(|x| x.text() == Some(g.as_ref())));
+            let builtin = std_cmd(fc.tables(), &format!("none|{g}"))?;
+            if excluded || (builtin.is_none() && fc.form_cat == "none") {
+                return Ok(Some(format!("0:{g}")));
+            }
+            if let Some(name) = builtin {
+                return Ok(Some(format!("Form.StandardCommand.{name}")));
+            }
         }
         let key = format!("{}|{g}", fc.form_cat);
         let external = super::write::fc_external_owner(fc.info.owner);
@@ -1034,21 +1148,26 @@ fn not_customizable(head: &[Node]) -> bool {
     head.get(13).and_then(Node::as_i64) == Some(0)
 }
 
-fn without(v: &Node, id: &str) -> Option<Node> {
-    let items = v.as_list()?;
-    let count = usize::try_from(items.first()?.as_i64()?).ok()?;
+const FORM_CHOOSE: &str = "8e2b82cf-d1ea-46b2-afdf-a8d64e66ea2b";
+
+fn retained(v: &Node, keep: impl Fn(&str) -> Py<bool>) -> Py<Node> {
+    let items = v.as_list().ok_or(Raised)?;
+    let count =
+        usize::try_from(items.first().and_then(Node::as_i64).ok_or(Raised)?).map_err(|_| Raised)?;
     if count.checked_add(1) != Some(items.len()) {
-        return None;
+        return Err(Raised);
     }
-    let kept: Vec<Node> = items
-        .iter()
-        .skip(1)
-        .filter(|x| x.text() != Some(id))
-        .cloned()
-        .collect();
-    let mut out = vec![Node::Atom(kept.len().to_string())];
-    out.extend(kept);
-    Some(Node::List(out))
+    let mut out = vec![Node::Atom(String::new())];
+    for x in items.iter().skip(1) {
+        if keep(x.text().ok_or(Raised)?)? {
+            out.push(x.clone());
+        }
+    }
+    let n = out.len().saturating_sub(1);
+    if let Some(first) = out.first_mut() {
+        *first = Node::Atom(n.to_string());
+    }
+    Ok(Node::List(out))
 }
 
 const TABLE_SELECTION_MODE: usize = 24;
@@ -1075,8 +1194,19 @@ fn cmdset(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'_>) -> Py<Emit
                 |id, name| policy.unavailable(id, name).map_err(|_| Raised),
             );
         }
-        if fc.strict_source() && not_customizable(fc.info.form.head()) {
-            let kept = without(v, CUSTOMIZE_FORM).ok_or(Raised)?;
+        if fc.strict_source() {
+            let none = fc.form_cat == "none";
+            let dynamic = fc.form_cat == "DynamicList";
+            let customizable = !not_customizable(fc.info.form.head());
+            let kept = retained(v, |id| {
+                Ok(if id == CUSTOMIZE_FORM {
+                    customizable
+                } else if none {
+                    std_cmd(tables, &format!("none|{id}"))?.is_some()
+                } else {
+                    !(dynamic && id == FORM_CHOOSE)
+                })
+            })?;
             return cmdset_el(tables, prop, &kept, &fc.form_cat, None);
         }
         return cmdset_el(tables, prop, v, &fc.form_cat, None);
@@ -1136,13 +1266,20 @@ fn cmdset(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'_>) -> Py<Emit
         }
         "Field" => {
             let v = src.body()?.get(48).ok_or(Raised)?;
-            cmdset_el(
-                tables,
-                prop,
-                v,
-                &format!("F:{}", src.tag().unwrap_or_default()),
-                None,
-            )
+            let tag = src.tag().unwrap_or_default();
+            let kept;
+            let v = if fc.strict_source() {
+                kept = retained(v, |id| {
+                    Ok(super::std_commands::field_command(tag, id).is_some()
+                        || std_cmd(tables, &format!("F:{tag}|{id}"))?.is_some()
+                        || !(super::std_commands::FIELD.iter().any(|(_, u, _)| *u == id)
+                            || any_field_cmd(tables, id)?))
+                })?;
+                &kept
+            } else {
+                v
+            };
+            cmdset_el(tables, prop, v, &format!("F:{tag}"), None)
         }
         _ => Ok(Emit::Cannot),
     }

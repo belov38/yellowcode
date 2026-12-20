@@ -203,6 +203,9 @@ fn picture_ref_el(fc: &FormCtx<'_>, prop: &str, l: &[Node]) -> Py<Emit> {
         Some(n) => n.to_string(),
         None => match std_pict(fc, &key)? {
             Some(p) => format!("StdPicture.{p}"),
+            None if fc.strict_source() && py_len(r) > 1 && brace::Guid::parse(&key).is_some() => {
+                format!("{}:{key}", str_item(r, 0)?)
+            }
             None => return Ok(Emit::Cannot),
         },
     };
@@ -330,14 +333,32 @@ pub(crate) fn color_el(fc: &FormCtx<'_>, prop: &str, v: &Node) -> Py<Option<E>> 
 
 pub(crate) fn c_color(
     fc: &mut FormCtx<'_>,
-    _ctx: &str,
+    ctx: &str,
     prop: &str,
     src: &Src<'_>,
     ent: Option<PropRef<'_>>,
 ) -> Option<Emit> {
+    if ent.is_none()
+        && prop == "TextColor"
+        && fc.strict_source()
+        && ctx.ends_with("/ExtendedTooltip")
+    {
+        let r = tooltip_color(fc, prop, src);
+        return run(fc, r);
+    }
     let path = learned_path(ent)?;
     let r = color(fc, prop, src, ent, path);
     run(fc, r)
+}
+
+fn tooltip_color(fc: &FormCtx<'_>, prop: &str, src: &Src<'_>) -> Py<Option<Emit>> {
+    let Some(v) = value_at(src, &[Seg::Int(14)])?.filter(|v| is_color(v)) else {
+        return Ok(Some(Emit::Cannot));
+    };
+    if brace::to_compact(v) == "{4,4,{0},4}" {
+        return Ok(Some(Emit::Absent));
+    }
+    Ok(Some(color_el(fc, prop, v)?.map_or(Emit::Cannot, Emit::El)))
 }
 
 fn color(
@@ -639,7 +660,7 @@ pub(crate) fn c_numeric_bound(
     src: &Src<'_>,
     ent: Option<PropRef<'_>>,
 ) -> Option<Emit> {
-    if !super::write::fc_external_owner(fc.info.owner) {
+    if !super::write::fc_external_owner(fc.info.owner) && !fc.strict_source() {
         return None;
     }
     let path = learned_path(ent)?;
@@ -877,9 +898,17 @@ pub(crate) fn c_choice_links(
 fn segs_path(fc: &mut FormCtx<'_>, k: i64, segs: &[Node]) -> Py<Option<String>> {
     let mut full = vec![Node::atom(k.to_string())];
     full.extend(segs.iter().cloned());
-    let p = fc.info.data_path(&Node::List(full));
+    let full = Node::List(full);
+    let p = fc.info.data_path(&full);
     if fc.raised() {
         return Err(Raised);
+    }
+    if p.is_none() && fc.strict_source() {
+        let t = fc.info.unresolved_text(&full);
+        if fc.raised() {
+            return Err(Raised);
+        }
+        return Ok(t);
     }
     Ok(p)
 }
