@@ -31,6 +31,17 @@ pub(crate) fn check(inst: &ObjectInstance, posted: bool, marked: bool) -> CallRe
             "набор регистра сведений с записями до проведения",
         ));
     }
+    let auto_delete = def.behavior.register_records_deletion == RecordsDeletion::AutoDelete
+        && !inst.state.borrow().is_new;
+    if auto_delete {
+        if crate::regread::sets_touched(inst)? {
+            return Err(refuse(
+                inst,
+                "проведение с удалением движений при прочитанных или изменённых наборах",
+            ));
+        }
+        return no_changed_sets(inst);
+    }
     match def.behavior.register_records_writing {
         RecordsWriting::WriteSelected => {}
         RecordsWriting::WriteModified if inst.state.borrow().is_new => {}
@@ -43,11 +54,6 @@ pub(crate) fn check(inst: &ObjectInstance, posted: bool, marked: bool) -> CallRe
                 "проведение записанного документа при WriteModified",
             ));
         }
-    }
-    match def.behavior.register_records_deletion {
-        RecordsDeletion::AutoDeleteOnUnpost => {}
-        RecordsDeletion::AutoDelete if inst.state.borrow().is_new => {}
-        _ => return Err(refuse(inst, "удаление движений не AutoDeleteOnUnpost")),
     }
     no_changed_sets(inst)
 }
@@ -73,13 +79,28 @@ pub(crate) fn post(
         .behavior
         .post_in_privileged_mode;
     let movements = inst.movements_of(ex)?;
-    let repost = !inst
-        .state
-        .borrow()
-        .written
-        .as_ref()
-        .is_some_and(|w| w.was_new);
-    crate::regread::posting_begin(inst, &movements, r, repost)?;
+    let auto_delete = !new
+        && inst
+            .app
+            .model()
+            .obj(inst.obj)
+            .behavior
+            .register_records_deletion
+            == RecordsDeletion::AutoDelete;
+    if auto_delete {
+        let txn = crate::txn::CallTxn::of_call(ex).ok_or_else(|| {
+            HostError::not_implemented(&inst.type_name(), "Записать: проведение вне вызова")
+        })?;
+        unpost(ex, inst, &txn, r)?;
+    }
+    let repost = !auto_delete
+        && !inst
+            .state
+            .borrow()
+            .written
+            .as_ref()
+            .is_some_and(|w| w.was_new);
+    crate::regread::posting_begin(inst, &movements, r, repost, auto_delete)?;
     let handled = crate::events::posting(ex, inst, mode, privileged, new);
     crate::regread::posting_end(&movements, handled.is_err());
     handled?;
@@ -100,8 +121,11 @@ pub(crate) fn undo_check(
     let app = inst.app.clone();
     let def = app.model().obj(inst.obj);
     let refuse = |what: &str| refuse_in(inst, method, what);
-    if def.behavior.register_records_deletion != RecordsDeletion::AutoDeleteOnUnpost {
-        return Err(refuse("удаление движений не AutoDeleteOnUnpost"));
+    if def.behavior.register_records_deletion == RecordsDeletion::DontDelete
+        && method != "Удалить"
+        && method != "Записать"
+    {
+        return Err(refuse("удаление движений DontDelete"));
     }
     if method == "Удалить" {
         if crate::events::handled(inst, crate::events::Event::UndoPosting) {
@@ -198,6 +222,9 @@ pub(crate) fn unpost(
     r: RefValue,
 ) -> CallResult<()> {
     let app = inst.app.clone();
+    if app.model().obj(inst.obj).behavior.register_records_deletion == RecordsDeletion::DontDelete {
+        return Ok(());
+    }
     let regs: Vec<crate::model::ObjId> = {
         let model = app.model();
         model

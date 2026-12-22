@@ -14,26 +14,26 @@ pub enum Error {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Flags {
-    users: u8,
-    legacy_users: u8,
-    policies: u8,
-    compromised: u8,
-    auth_keys: u8,
-    storage_content: u8,
-    storage_version: u8,
-    external_stores: u8,
-    external_blobs: u8,
-    config_cas: u8,
-    config_cas_save: u8,
-    schema_unstable: u8,
-    version_unverified: u8,
+pub(crate) struct Flags {
+    pub(crate) users: u8,
+    pub(crate) legacy_users: u8,
+    pub(crate) policies: u8,
+    pub(crate) compromised: u8,
+    pub(crate) auth_keys: u8,
+    pub(crate) storage_content: u8,
+    pub(crate) storage_version: u8,
+    pub(crate) external_stores: u8,
+    pub(crate) external_blobs: u8,
+    pub(crate) config_cas: u8,
+    pub(crate) config_cas_save: u8,
+    pub(crate) schema_unstable: u8,
+    pub(crate) version_unverified: u8,
     #[serde(default)]
-    ib_version_rows: Option<i64>,
+    pub(crate) ib_version_rows: Option<i64>,
     #[serde(default)]
-    ib_version: Option<i64>,
+    pub(crate) ib_version: Option<i64>,
     #[serde(default)]
-    platform_version_req: Option<i64>,
+    pub(crate) platform_version_req: Option<i64>,
 }
 
 pub const VERIFIED_IB_VERSION: (i64, i64) = (7, 80313);
@@ -86,6 +86,7 @@ pub struct PublicSupportPresence {
     pub users_present: bool,
     pub legacy_users_present: bool,
     pub config_cas_present: bool,
+    pub password_policies_present: bool,
 }
 
 pub fn read_support_findings(input: impl Read) -> Result<Result<UsersPresence, Error>, Error> {
@@ -181,12 +182,12 @@ fn read_flags(input: impl Read) -> Result<Flags, Error> {
     Ok(flags)
 }
 
-fn common_findings(flags: &Flags) -> Vec<String> {
+fn common_findings(flags: &Flags, carry_policies: bool) -> Vec<String> {
     let mut found = Vec::new();
     for (text, flag) in [
         (
             "в базе заданы политики паролей (таблица V8USERPWDPLCS не пуста)",
-            flags.policies,
+            if carry_policies { 0 } else { flags.policies },
         ),
         (
             "в базе есть список скомпрометированных паролей (таблица V8CMSDPWDS не пуста)",
@@ -224,11 +225,30 @@ fn read_support_public(
     input: impl Read,
     has_extension_storage: bool,
 ) -> Result<PublicSupportPresence, Error> {
-    let flags = read_flags(input)?;
+    support_public(read_flags(input)?, has_extension_storage)
+}
+
+pub(crate) fn support_findings_public(
+    flags: Flags,
+    has_extension_storage: bool,
+) -> Result<Result<PublicSupportPresence, Error>, Error> {
+    if flags.users > 1 || flags.legacy_users > 1 {
+        return Err(Error::Unsupported("invalid user presence flags"));
+    }
+    found_as_value(support_public(flags, has_extension_storage))
+}
+
+fn support_public(
+    flags: Flags,
+    has_extension_storage: bool,
+) -> Result<PublicSupportPresence, Error> {
     if flags.config_cas > 1 || flags.config_cas_save > 1 {
         return Err(Error::Unsupported("invalid extension presence flags"));
     }
-    let mut found = common_findings(&flags);
+    if flags.policies > 1 {
+        return Err(Error::Unsupported("invalid password policy presence flag"));
+    }
+    let mut found = common_findings(&flags, true);
     if has_extension_storage && flags.config_cas == 0 {
         found.push(
             "в базе есть схема хранения расширений (SchemaStorage SchemaID 1), но таблица ConfigCAS пуста"
@@ -253,12 +273,13 @@ fn read_support_public(
         users_present: flags.users != 0,
         legacy_users_present: flags.legacy_users != 0,
         config_cas_present: flags.config_cas != 0,
+        password_policies_present: flags.policies != 0,
     })
 }
 
 pub fn read_support_for_separated_users(input: impl Read) -> Result<UsersPresence, Error> {
     let flags = read_flags(input)?;
-    let mut found = common_findings(&flags);
+    let mut found = common_findings(&flags, false);
     match (flags.config_cas != 0, flags.config_cas_save != 0) {
         (false, false) => {}
         (cas, save) => found.push(format!(

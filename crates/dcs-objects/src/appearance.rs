@@ -46,6 +46,79 @@ impl Template {
             .find(|((a, l), _)| *a == area && *l == level)
             .map(|(_, s)| s)
     }
+
+    pub(crate) fn area(&self, area: &str, level: u32) -> Option<&Style> {
+        let levels = !matches!(
+            area,
+            "Detail" | "ListDetail" | "ColumnDetail" | "ResourcesTotalDetail" | "TableHeader"
+        );
+        if !levels {
+            return self.style(area, 0);
+        }
+        self.style(area, level).or_else(|| self.style(area, 0))
+    }
+}
+
+const LINE: &str = "<line width=\"1\" gap=\"false\"><v8ui:style xsi:type=\"v8ui:SpreadsheetDocumentCellLineType\">Solid</v8ui:style></line>";
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cut {
+    pub right: bool,
+    pub placement: Option<&'static str>,
+    pub indent: Option<u32>,
+    pub format: Option<String>,
+}
+
+pub(crate) fn format(s: Option<&Style>, c: &Cut) -> std::rc::Rc<sheet_doc::model::Format> {
+    use sheet_doc::model::FormatItem;
+    let raw = |n: &str, v: &str| (n.to_string(), FormatItem::Raw(format!("<{n}>{v}</{n}>")));
+    let mut items = Vec::new();
+    if let Some(f) = s.and_then(|s| s.font.as_ref()) {
+        items.push(("font".to_string(), FormatItem::Font(f.xml())));
+    }
+    if s.is_some_and(|s| s.line > 0) {
+        items.push(("border".to_string(), FormatItem::Line(LINE.to_string())));
+    }
+    if let Some(b) = s.and_then(|s| s.border.as_deref()) {
+        items.push(raw("borderColor", b));
+    }
+    if c.right {
+        items.push(raw("horizontalAlignment", "Right"));
+    }
+    items.push(raw("verticalAlignment", "Top"));
+    if let Some(t) = s.and_then(|s| s.text.as_deref()) {
+        items.push(raw("textColor", t));
+    }
+    if let Some(b) = s.and_then(|s| s.back.as_deref()) {
+        items.push(raw("backColor", b));
+    }
+    if let Some(p) = c.placement {
+        items.push(raw("textPlacement", p));
+    }
+    if let Some(i) = c.indent {
+        items.push(raw("indent", &i.to_string()));
+    }
+    if let Some(f) = &c.format {
+        items.push((
+            "format".to_string(),
+            FormatItem::Raw(format!(
+                "<format><v8:item><v8:lang>#</v8:lang><v8:content>{}</v8:content></v8:item></format>",
+                f.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+            )),
+        ));
+    }
+    if s.is_some_and(|s| s.quick) {
+        items.push(raw("columnSizeChange", "QuickChange"));
+    }
+    std::rc::Rc::new(sheet_doc::model::Format { items })
+}
+
+pub(crate) fn face(s: Option<&Style>) -> crate::widths::Face {
+    match s.and_then(|s| s.font.as_ref()) {
+        Some(f) if f.height >= 10 && f.bold => crate::widths::Face::Arial10Bold,
+        Some(f) if f.height >= 10 => crate::widths::Face::Arial10,
+        _ => crate::widths::Face::Arial8,
+    }
 }
 
 fn parse() -> HashMap<&'static str, Template> {
@@ -105,10 +178,10 @@ fn templates() -> &'static HashMap<&'static str, Template> {
 pub(crate) fn by_name(name: &str) -> Result<&'static Template, String> {
     let key = match name.trim() {
         "Antique" | "Античный" => "Antique",
-        "Arctic" | "Арктика" | "Gaudy" | "Яркий" | "Green" | "Зеленый" | "Зелёный" | "Sea"
-        | "Море" => {
-            return Err(format!("МакетОформления {name}"));
-        }
+        "Arctic" | "Арктика" => "Arctic",
+        "Gaudy" | "Яркий" => "Gaudy",
+        "Green" | "Зеленый" | "Зелёный" => "Green",
+        "Sea" | "Море" => "Sea",
         _ => "Main",
     };
     templates()

@@ -551,8 +551,20 @@ pub(crate) fn column_index(def: &TabDef, name: &str) -> Option<usize> {
                 let (ru, en) = a.names();
                 fold_name(ru) == n || fold_name(en) == n
             })
+            || (def.std_list == Some(ibschema::storage::StdList::ExtDimensionTypes)
+                && EXT_DIMENSION_TYPES_FIELDS.iter().any(|(ru, en)| {
+                    let (ru, en) = (fold_name(ru), fold_name(en));
+                    let own = fold_name(&f.name);
+                    (own == ru || own == en) && (n == ru || n == en)
+                }))
     })
 }
+
+pub(crate) const EXT_DIMENSION_TYPES_FIELDS: [(&str, &str); 3] = [
+    ("ВидСубконто", "ExtDimensionType"),
+    ("Предопределенное", "Predefined"),
+    ("ТолькоОбороты", "TurnoversOnly"),
+];
 
 fn index_arg(args: &[Arg], ex: &mut Execution) -> CallResult<usize> {
     let v = crate::meta::arg_value(ex, args, 0)?;

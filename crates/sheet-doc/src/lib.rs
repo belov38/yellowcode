@@ -412,6 +412,10 @@ fn as_output_text(cell: &mut model::Cell, text: String) {
     } else {
         vec![("#".to_owned(), text)]
     };
+    drop_fill_type(cell);
+}
+
+pub(crate) fn drop_fill_type(cell: &mut model::Cell) {
     let dropped = |n: &str, i: &model::FormatItem| {
         n == "fillType" && !matches!(i, model::FormatItem::Raw(x) if x.contains(">Text<"))
     };

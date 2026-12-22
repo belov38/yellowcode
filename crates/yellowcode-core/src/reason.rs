@@ -199,6 +199,31 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[derive(Debug)]
+pub struct Tagged {
+    code: &'static str,
+    error: crate::Error,
+}
+
+impl std::fmt::Display for Tagged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for Tagged {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+pub fn tag(code: &'static str, error: impl Into<crate::Error>) -> crate::Error {
+    Box::new(Tagged {
+        code,
+        error: error.into(),
+    })
+}
+
 enum Hit {
     Strong(&'static str),
     Weak(&'static str),
@@ -223,6 +248,12 @@ pub fn classify(error: &(dyn std::error::Error + 'static)) -> Option<Reason> {
 
 fn code_of(error: &(dyn std::error::Error + 'static)) -> Option<Hit> {
     use Hit::{Strong, Weak};
+    if let Some(error) = error.downcast_ref::<Tagged>() {
+        return Some(Strong(error.code));
+    }
+    if error.is::<crate::viewer::path::PathError>() {
+        return Some(Strong("user.path"));
+    }
     if let Some(error) = error.downcast_ref::<std::io::Error>() {
         return match error.kind() {
             std::io::ErrorKind::NotFound => Some(Strong("user.file_not_found")),

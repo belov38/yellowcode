@@ -280,6 +280,9 @@ fn method_kind(code: &bsl_compiler::MethodCode) -> MemberKind {
 }
 
 impl HostObject for ObjMgr {
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn session_edges(&self, _: &mut dyn bsl_vm::SessionEdges) -> bool {
         true
     }

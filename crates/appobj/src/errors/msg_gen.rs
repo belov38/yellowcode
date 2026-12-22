@@ -157,6 +157,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Errors occurred upon checking data population",
     },
     L5Msg {
+        key: "backend:IDS_DBERROR_LOADINCOMPATIBLE",
+        ru: "Действие не может выполняться в режиме загрузки данных",
+        en: "This action cannot be performed during data loading",
+    },
+    L5Msg {
         key: "backend:IDS_DBERROR_LOCKING",
         ru: "Конфликт блокировок при выполнении транзакции:",
         en: "Lock conflict during the transaction:",
@@ -280,6 +285,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "backend:IDS_ERR_NO_CORRESPONDING_RECORD",
         ru: "В регистре нет записи c совпадающими значениями ключевых полей.",
         en: "There is no record with matching values of key fields in the register.",
+    },
+    L5Msg {
+        key: "backend:IDS_ERR_RECORD_ACTIVE_NOT_CONGRUENT",
+        ru: "Не совпадает активность записей",
+        en: "The Active flags of the records do not match",
     },
     L5Msg {
         key: "backend:IDS_ERR_SEARCH_LIST_BEYOND_LIMITS",
@@ -1117,6 +1127,7 @@ pub mod keys {
     pub const LEVELS_LIMIT: &str = "basic:IDS_REFOBJERROR_LEVELSLIMIT";
     pub const LEVELS_LOOP: &str = "basic:IDS_REFOBJERROR_LEVELSLOOP";
     pub const LIST_STREAM_ERROR: &str = "core85:IDS_LISTSTREAMERROR";
+    pub const LOAD_INCOMPATIBLE: &str = "backend:IDS_DBERROR_LOADINCOMPATIBLE";
     pub const LOCK_FIELD_NOT_FOUND: &str = "backend:IDS_LOCKMAN_FIELD_NOT_FOUND";
     pub const LOCK_WRONG_VALUE_TYPE: &str = "backend:IDS_LOCKMAN_WRONG_VALUE_TYPE";
     pub const MD_OBJECT_TYPE: &str = "backend:IDS_TYPE_PRESENTATION_MDCONTEXT";
@@ -1290,6 +1301,7 @@ pub mod keys {
     pub const PRES_TASK_SELECTION: &str = "bp:IDS_BPTASK_SEL_TYPE_PRESENT";
     pub const PRES_TASK_TABULARSECTION: &str = "bp:IDS_BPTASK_TABULARPART_TYPE_PRESENT";
     pub const PRES_TASK_TABULARSECTIONROW: &str = "bp:IDS_BPTASK_TABULARPARTROW_TYPE_PRESENT";
+    pub const RECORD_ACTIVITY: &str = "backend:IDS_ERR_RECORD_ACTIVE_NOT_CONGRUENT";
     pub const RECORD_INVALID: &str = "backend:IDS_DBERROR_TEST_VALID";
     pub const RECORD_KEY_NOT_UNIQUE: &str = "backend:IDS_DBERROR_UNIQUE";
     pub const RECORD_LINE_NUMBER: &str = "backend:IDS_RECORDLINENO_PRESENT";

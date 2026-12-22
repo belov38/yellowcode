@@ -203,6 +203,10 @@ impl SessionState {
         self.client_id = id;
     }
 
+    pub fn set_temp_token(&mut self, token: &str) {
+        self.temp.set_token(token);
+    }
+
     pub fn set_client_connection_speed(&mut self, speed: ClientConnectionSpeed) {
         self.client_speed = speed;
     }

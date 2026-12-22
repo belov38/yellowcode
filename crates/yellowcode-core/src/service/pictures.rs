@@ -227,6 +227,17 @@ struct ZipFile<'d> {
 
 const MAX_UNPACKED: u64 = 1 << 24;
 
+pub fn zip_entry(data: &[u8], name: &str, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    let Ok(files) = zip_files(data) else {
+        return Ok(None);
+    };
+    let name = name.to_lowercase();
+    match files.iter().find(|f| f.name.to_lowercase() == name) {
+        Some(f) => Unpack { left: limit }.read(f).map(|b| Some(b.into_owned())),
+        None => Ok(None),
+    }
+}
+
 fn zip_files(data: &[u8]) -> Result<Vec<ZipFile<'_>>, &'static str> {
     const BAD: &str = "not a zip package";
     let end = (0..data.len().saturating_sub(21))

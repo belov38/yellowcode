@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bsl_prim::fold_name;
@@ -30,6 +31,49 @@ pub struct IdleOptions {
     pub max_callbacks: u64,
     #[doc(hidden)]
     pub virtual_clock: bool,
+    #[doc(hidden)]
+    pub step_clock: Option<StepClock>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StepClock {
+    base: Instant,
+    waited: Arc<AtomicU64>,
+}
+
+impl Default for StepClock {
+    fn default() -> StepClock {
+        StepClock {
+            base: Instant::now(),
+            waited: Arc::default(),
+        }
+    }
+}
+
+impl PartialEq for StepClock {
+    fn eq(&self, other: &StepClock) -> bool {
+        Arc::ptr_eq(&self.waited, &other.waited)
+    }
+}
+
+impl StepClock {
+    pub fn now(&self) -> Instant {
+        self.base + Duration::from_nanos(self.waited.load(Ordering::Relaxed))
+    }
+
+    pub fn wait_until(&self, t: Instant) {
+        let to = t.saturating_duration_since(self.base).as_nanos();
+        self.waited
+            .fetch_max(u64::try_from(to).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+}
+
+impl IdleOptions {
+    pub(crate) fn instant(&self) -> Instant {
+        self.step_clock
+            .as_ref()
+            .map_or_else(Instant::now, StepClock::now)
+    }
 }
 
 impl Default for IdleOptions {
@@ -41,6 +85,7 @@ impl Default for IdleOptions {
             max_idle_runs: 200,
             max_callbacks: 10_000,
             virtual_clock: false,
+            step_clock: None,
         }
     }
 }
@@ -129,9 +174,9 @@ pub(crate) struct Queue {
 impl Queue {
     pub(crate) fn new(opts: IdleOptions) -> Queue {
         Queue {
-            opts,
             persist: false,
-            started: Instant::now(),
+            started: opts.instant(),
+            opts,
             waited: Duration::ZERO,
             tasks: VecDeque::new(),
             idle: Vec::new(),
@@ -143,7 +188,7 @@ impl Queue {
     }
 
     pub(crate) fn new_persisted(opts: IdleOptions, saved: Vec<PersistedIdle>, seq: u64) -> Queue {
-        let started = Instant::now();
+        let started = opts.instant();
         let idle = saved
             .into_iter()
             .map(|p| {
@@ -194,6 +239,8 @@ impl Queue {
     fn now(&self) -> Duration {
         if self.opts.virtual_clock {
             self.waited
+        } else if let Some(clock) = &self.opts.step_clock {
+            clock.now().saturating_duration_since(self.started)
         } else {
             self.started.elapsed()
         }
@@ -202,6 +249,8 @@ impl Queue {
     fn sleep(&mut self, d: Duration) {
         if self.opts.virtual_clock {
             self.waited += d;
+        } else if let Some(clock) = &self.opts.step_clock {
+            clock.wait_until(clock.now() + d);
         } else {
             std::thread::sleep(d);
         }
@@ -456,7 +505,7 @@ fn attach(
         q.idle.retain(|h| !h.same(&owner_key, &name));
         q.seq += 1;
         let due = q.now().saturating_add(interval);
-        let due_at = (interval != Duration::MAX).then(|| Instant::now() + interval);
+        let due_at = (interval != Duration::MAX).then(|| q.opts.instant() + interval);
         let seq = q.seq;
         q.idle.push(Idle {
             owner,

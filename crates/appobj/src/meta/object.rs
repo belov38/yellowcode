@@ -1042,7 +1042,7 @@ impl HostObject for MdStd {
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let fd = self.def().ok_or_else(|| no_field(""))?;
         match member_name(self.cx.catalog, self.cx.std.idx, m) {
-            Some((false, ru, en)) => props::std_get(&self.cx, ex, self.obj, fd, ru, en),
+            Some((false, ru, en)) => props::std_get(&self.cx, ex, (self.obj, self.tab), fd, ru, en),
             _ => Err(no_field(&m.0.to_string()).into()),
         }
     }

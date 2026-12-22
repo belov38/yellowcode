@@ -169,7 +169,10 @@ pub(crate) fn to_value(
     })
 }
 
-fn sys_enum_value(t: platform_catalog::TypeIdx, i: u32) -> Result<Value, bsl_vm::HostError> {
+pub(crate) fn sys_enum_value(
+    t: platform_catalog::TypeIdx,
+    i: u32,
+) -> Result<Value, bsl_vm::HostError> {
     let refuse = || bsl_vm::HostError::not_implemented("Выборка", "значение этого типа");
     let info = platform_catalog::catalog()
         .types()

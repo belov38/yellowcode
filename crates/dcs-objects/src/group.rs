@@ -149,6 +149,9 @@ pub(crate) struct GroupPlan {
     pub no_fix_top: bool,
     pub grand_at: GrandAt,
     pub text_color: Option<String>,
+    pub template: Option<&'static crate::appearance::Template>,
+    pub level_looks: Vec<Option<ItemLook>>,
+    pub detail_look: Option<ItemLook>,
 }
 
 fn resource_levels(
@@ -174,6 +177,34 @@ fn resource_levels(
 }
 
 impl GroupPlan {
+    fn level_template(&self, depth: usize) -> Option<&'static crate::appearance::Template> {
+        self.level_looks
+            .get(depth)
+            .copied()
+            .flatten()
+            .unwrap_or(self.template)
+    }
+
+    fn detail_template(&self) -> Option<&'static crate::appearance::Template> {
+        self.detail_look.unwrap_or(self.template)
+    }
+
+    fn top_template(&self) -> Option<&'static crate::appearance::Template> {
+        if self.levels.is_empty() {
+            self.detail_template()
+        } else {
+            self.level_template(0)
+        }
+    }
+
+    fn top_has_look(&self) -> bool {
+        if self.levels.is_empty() {
+            self.detail_look.is_some()
+        } else {
+            self.level_looks.first().copied().flatten().is_some()
+        }
+    }
+
     pub(crate) fn set_presentations(&mut self, f: impl Fn(&str) -> Option<String>) {
         let cols = self
             .levels
@@ -320,6 +351,7 @@ fn level_selection(
 ) -> CallResult<bool> {
     let mut auto = false;
     let mut joined = false;
+    let mut named: Vec<String> = Vec::new();
     for s in elements(ex, item, "Выбор")? {
         if !used(ex, &s)? {
             continue;
@@ -328,10 +360,20 @@ fn level_selection(
             auto = true;
             continue;
         }
-        if is(&s, "DataCompositionSelectedField")
-            && is_res(&path_of(&get(ex, &s, "Поле")?, Kind::Field).unwrap_or_default())
-        {
-            continue;
+        if is(&s, "DataCompositionSelectedField") {
+            let p = path_of(&get(ex, &s, "Поле")?, Kind::Field).unwrap_or_default();
+            if is_res(&p) {
+                continue;
+            }
+            if cols.iter().any(|c| fold(&c.path) == fold(&p)) {
+                let title = get(ex, &s, "Заголовок")?;
+                if !ex.present(&title)?.to_string_lossy().is_empty() {
+                    return Err(no("заголовок поля выбора группировки"));
+                }
+                named.push(p);
+                continue;
+            }
+            return Err(no("выбор группировки"));
         }
         if !is(&s, "DataCompositionSelectedFieldGroup") {
             return Err(no("выбор группировки"));
@@ -369,6 +411,17 @@ fn level_selection(
             }
             other => return Err(no(&format!("папка выбора группировки {other:?}"))),
         }
+    }
+    if !named.is_empty() {
+        let all = named.len() == cols.len()
+            && named
+                .iter()
+                .zip(cols)
+                .all(|(p, c)| fold(p) == fold(&c.path));
+        if auto || joined || !all {
+            return Err(no("выбор группировки не из всех её полей по порядку"));
+        }
+        return Ok(false);
     }
     if !auto {
         return Err(no("выбор группировки без автополя"));
@@ -437,8 +490,9 @@ fn children(ex: &mut Execution, item: &Value) -> CallResult<Vec<Value>> {
     Ok(out)
 }
 
-fn plain_rest(ex: &mut Execution, item: &Value, what: &str) -> CallResult<()> {
+fn plain_rest(ex: &mut Execution, item: &Value, what: &str) -> CallResult<Option<ItemLook>> {
     skipped(item)?;
+    let mut own = None;
     for f in elements(ex, item, "Отбор")? {
         if used(ex, &f)? {
             return Err(no(&format!("отбор {what}")));
@@ -449,6 +503,10 @@ fn plain_rest(ex: &mut Execution, item: &Value, what: &str) -> CallResult<()> {
             continue;
         }
         let name = path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).unwrap_or_default();
+        if let Some(t) = own_template(ex, &p, &name)? {
+            own = Some(t);
+            continue;
+        }
         let together = (fold(&name) == fold("РасположениеПолейГруппировки")
             || fold(&name) == fold("GroupFieldsPlacement"))
             && enum_name(&get(ex, &p, "Значение")?) == Some("Together");
@@ -461,7 +519,25 @@ fn plain_rest(ex: &mut Execution, item: &Value, what: &str) -> CallResult<()> {
             return Err(no(&format!("условное оформление {what}")));
         }
     }
-    Ok(())
+    Ok(own)
+}
+
+pub(crate) type ItemLook = Option<&'static crate::appearance::Template>;
+
+fn own_template(ex: &mut Execution, p: &Value, name: &str) -> CallResult<Option<ItemLook>> {
+    if fold(name) != fold("МакетОформления") && fold(name) != fold("AppearanceTemplate")
+    {
+        return Ok(None);
+    }
+    let v = get(ex, p, "Значение")?;
+    let value = ex.present(&v)?.to_string_lossy();
+    if value.trim() == "Основной" {
+        return Ok(Some(None));
+    }
+    match crate::appearance::by_name(&value) {
+        Ok(t) if t.name != "Main" => Ok(Some(Some(t))),
+        _ => Err(no(&format!("МакетОформления элемента структуры {value}"))),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,7 +564,19 @@ pub(crate) fn plan(
     )
 }
 
-type DetailPart = (Vec<(String, Value)>, Vec<String>, Vec<OrderItem>);
+#[derive(Clone, Debug, Default)]
+struct DetailFields {
+    auto: bool,
+    own: Vec<String>,
+    look: Option<ItemLook>,
+}
+
+type DetailPart = (
+    Vec<(String, Value)>,
+    Vec<String>,
+    Vec<OrderItem>,
+    DetailFields,
+);
 
 fn detail_part(
     ex: &mut Execution,
@@ -496,25 +584,42 @@ fn detail_part(
     parent_sel: &[String],
     is_res: &dyn Fn(&str) -> bool,
 ) -> CallResult<DetailPart> {
+    let mut f = DetailFields::default();
+    let mut any = false;
     for s in elements(ex, next, "Выбор")? {
-        if !used(ex, &s)? || is(&s, "DataCompositionAutoSelectedField") {
+        if !used(ex, &s)? {
             continue;
         }
-        let p = match is(&s, "DataCompositionSelectedField") {
-            true => path_of(&get(ex, &s, "Поле")?, Kind::Field).unwrap_or_default(),
-            false => String::new(),
-        };
-        if !is_res(&p) {
+        any = true;
+        if is(&s, "DataCompositionAutoSelectedField") {
+            if !f.own.is_empty() {
+                return Err(no("Авто после полей выбора детальных записей"));
+            }
+            f.auto = true;
+            continue;
+        }
+        if !is(&s, "DataCompositionSelectedField") {
             return Err(no("выбор детальных записей"));
         }
+        let p = path_of(&get(ex, &s, "Поле")?, Kind::Field).unwrap_or_default();
+        if is_res(&p) {
+            continue;
+        }
+        let title = get(ex, &s, "Заголовок")?;
+        if !ex.present(&title)?.to_string_lossy().is_empty() {
+            return Err(no("заголовок поля выбора детальных записей"));
+        }
+        f.own.push(p);
     }
-    let filter = details_rest(ex, next, is_res)?;
+    f.auto |= !any;
+    let (filter, look) = details_rest(ex, next, is_res)?;
+    f.look = look;
     if !children(ex, next)?.is_empty() {
         return Err(no("вложенная структура детальных записей"));
     }
     let sel = inherit(parent_sel, &item_selection(ex, next, is_res)?);
     let order = order_items_of(ex, next, "Порядок")?;
-    Ok((filter, sel, order))
+    Ok((filter, sel, order, f))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,6 +643,7 @@ fn plan_of(
     let is_res = |p: &str| totals.iter().any(|t| fold(&t.path) == fold(p));
     let mut levels: Vec<(Vec<GroupColumn>, Vec<OrderItem>, bool, bool)> = Vec::new();
     let mut level_sels: Vec<Vec<String>> = Vec::new();
+    let mut level_looks: Vec<Option<ItemLook>> = Vec::new();
     let mut parent_sel: Vec<String> = top_selection
         .iter()
         .filter(|p| is_res(p))
@@ -547,18 +653,28 @@ fn plan_of(
     let mut details_sel = Vec::new();
     let mut detail_filter_paths = Vec::new();
     let mut details_order_items = Vec::new();
+    let mut detail_fields = DetailFields {
+        auto: true,
+        own: Vec::new(),
+        look: None,
+    };
     let mut cur = item.clone();
     let top_details = !table && crate::detail::is_detail(ex, item)?;
     loop {
         if top_details {
-            let (filter, sel, order) = detail_part(ex, item, &parent_sel, &is_res)?;
+            let (filter, sel, order, own) = detail_part(ex, item, &parent_sel, &is_res)?;
+            detail_fields = own;
             detail_filter_paths = filter;
             details_sel = sel;
             details_order_items = order;
             details_item = Some(item.clone());
             break;
         }
-        plain_rest(ex, &cur, "группировки")?;
+        let look = plain_rest(ex, &cur, "группировки")?;
+        if look.is_some() && table {
+            return Err(no("МакетОформления группировки таблицы"));
+        }
+        level_looks.push(look);
         let mut cols = Vec::new();
         let mut auto_field = false;
         for g in elements(ex, &cur, "ПоляГруппировки")? {
@@ -637,7 +753,11 @@ fn plan_of(
             return Err(no("элемент структуры группировки не группировка"));
         }
         if is_detail_group(ex, &next, table)? || is_auto_group(ex, &next, table)? {
-            let (filter, sel, order) = detail_part(ex, &next, &parent_sel, &is_res)?;
+            let (filter, sel, order, own) = detail_part(ex, &next, &parent_sel, &is_res)?;
+            if table && (!own.auto || !own.own.is_empty()) {
+                return Err(no("выбор детальных записей таблицы"));
+            }
+            detail_fields = own;
             detail_filter_paths = filter;
             details_sel = sel;
             details_order_items = order;
@@ -655,9 +775,15 @@ fn plan_of(
     let mut details = Vec::new();
     let mut res_cols = Vec::new();
     let mut aggs = Vec::new();
-    for path in top_selection {
+    let own: Vec<(&String, bool)> = top_selection
+        .iter()
+        .map(|p| (p, false))
+        .chain(detail_fields.own.iter().map(|p| (p, true)))
+        .collect();
+    for (path, mine) in own {
+        let shown = details_item.is_some() && (mine || detail_fields.auto);
         if let Some((serial, title)) = serial_of(path) {
-            if details_item.is_some() {
+            if shown {
                 if !details.is_empty() {
                     return Err(no("номер по порядку не первым полем детальных записей"));
                 }
@@ -675,7 +801,7 @@ fn plan_of(
             .iter()
             .find(|u| fold(&u.data_path) == fold(path))
         {
-            if details_item.is_some() {
+            if shown {
                 if !u.total_expression.trim().is_empty() {
                     return Err(no(&format!(
                         "пользовательское поле {path} с выражением итога"
@@ -698,6 +824,9 @@ fn plan_of(
         }
         let f = field_of(path, "поле выборки")?;
         if totals.iter().any(|t| fold(&t.path) == fold(&f.path)) {
+            if mine {
+                continue;
+            }
             let i = resource_of(resources, totals, fields, &f.path)?;
             aggs.push(resources.get(i).map_or(Agg::Sum, |r| r.agg));
             res_cols.push(GroupColumn {
@@ -707,7 +836,13 @@ fn plan_of(
                 serial: None,
                 expr: None,
             });
-        } else if !in_levels(&f.path) {
+        } else if (mine || !in_levels(&f.path))
+            && (!mine || details_item.is_some())
+            && (mine || detail_fields.auto)
+            && !details
+                .iter()
+                .any(|c: &GroupColumn| fold(&c.path) == fold(&f.path))
+        {
             details.push(GroupColumn {
                 path: f.path.clone(),
                 title: crate::table::title_of(f),
@@ -772,6 +907,10 @@ fn plan_of(
             }
         }
     }
+    let detail_look = detail_fields.look;
+    if table && detail_look.is_some() {
+        return Err(no("МакетОформления детальных записей таблицы"));
+    }
     let levels: Vec<Level> = levels
         .into_iter()
         .map(|(cols, order, auto, joined)| Level {
@@ -816,6 +955,9 @@ fn plan_of(
         no_fix_top: false,
         grand_at: GrandAt::default(),
         text_color: None,
+        template: None,
+        level_looks,
+        detail_look,
     })
 }
 
@@ -873,11 +1015,13 @@ fn inherit(parent: &[String], s: &ItemSelection) -> Vec<String> {
     out
 }
 
+type DetailsRest = (Vec<(String, Value)>, Option<ItemLook>);
+
 fn details_rest(
     ex: &mut Execution,
     item: &Value,
     is_res: &dyn Fn(&str) -> bool,
-) -> CallResult<Vec<(String, Value)>> {
+) -> CallResult<DetailsRest> {
     skipped(item)?;
     let mut filter = Vec::new();
     for f in elements(ex, item, "Отбор")? {
@@ -898,11 +1042,16 @@ fn details_rest(
         filter.push((left, right));
     }
     let mut filter_hidden = false;
+    let mut own = None;
     for p in elements(ex, item, "ПараметрыВывода")? {
         if !used(ex, &p)? {
             continue;
         }
         let name = path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).unwrap_or_default();
+        if let Some(t) = own_template(ex, &p, &name)? {
+            own = Some(t);
+            continue;
+        }
         let value = enum_name(&get(ex, &p, "Значение")?);
         let together = (fold(&name) == fold("РасположениеПолейГруппировки")
             || fold(&name) == fold("GroupFieldsPlacement"))
@@ -922,7 +1071,7 @@ fn details_rest(
             return Err(no("условное оформление детальных записей"));
         }
     }
-    Ok(filter)
+    Ok((filter, own))
 }
 
 fn level_order(
@@ -1579,6 +1728,97 @@ struct Formats {
     total_num: Rc<sheet_doc::model::Format>,
 }
 
+impl Formats {
+    fn of(t: &crate::appearance::Template) -> Formats {
+        use crate::appearance::{Cut, format};
+        let head = t.area("TableHeader", 0);
+        let overall = t.area("VerticalOverall", 1);
+        Formats {
+            header: format(
+                head,
+                &Cut {
+                    placement: Some("Wrap"),
+                    ..Cut::default()
+                },
+            ),
+            total_header: format(head, &Cut::default()),
+            total_label: format(overall, &Cut::default()),
+            total_num: format(
+                overall,
+                &Cut {
+                    right: true,
+                    placement: Some("Block"),
+                    ..Cut::default()
+                },
+            ),
+        }
+    }
+}
+
+struct Paint<'t> {
+    fields: Option<&'t crate::appearance::Style>,
+    resources: Option<&'t crate::appearance::Style>,
+}
+
+impl<'t> Paint<'t> {
+    fn new(t: &'t crate::appearance::Template, fields: &str, resources: &str, level: u32) -> Self {
+        Paint {
+            fields: t.area(fields, level),
+            resources: t.area(resources, level),
+        }
+    }
+
+    fn cell(
+        &self,
+        indent: Option<u32>,
+        placement: Option<&'static str>,
+    ) -> Rc<sheet_doc::model::Format> {
+        crate::appearance::format(
+            self.fields,
+            &crate::appearance::Cut {
+                placement,
+                indent,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn field_number(
+        &self,
+        indent: Option<u32>,
+        placement: Option<&'static str>,
+    ) -> Rc<sheet_doc::model::Format> {
+        crate::appearance::format(
+            self.fields,
+            &crate::appearance::Cut {
+                right: true,
+                placement,
+                indent,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn number(&self) -> Rc<sheet_doc::model::Format> {
+        self.field_number(None, Some("Block"))
+    }
+
+    fn total(&self) -> Rc<sheet_doc::model::Format> {
+        crate::appearance::format(
+            self.resources,
+            &crate::appearance::Cut {
+                right: true,
+                placement: Some("Block"),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn blank(&self) -> Rc<sheet_doc::model::Format> {
+        crate::appearance::format(self.resources, &crate::appearance::Cut::default())
+    }
+}
+
 fn row_look(small: bool, indent: Option<u32>, placement: Option<&'static str>) -> Look {
     Look {
         small,
@@ -1595,6 +1835,7 @@ struct Out<'a> {
     vgs: Vec<(u32, u32)>,
     depth_max: usize,
     c: &'a Computed,
+    painted: Vec<u32>,
 }
 
 impl Out<'_> {
@@ -1648,14 +1889,42 @@ impl Out<'_> {
         let has_inner = depth + 1 < levels || gp.details.is_some();
         let small = has_inner && depth < 2;
         let indent = u32::try_from(2 * depth).unwrap_or(u32::MAX);
-        let first = format_of(&row_look(small, Some(indent), Some("Wrap")));
-        let other = format_of(&row_look(small, None, Some("Wrap")));
-        let num = format_of(&Look {
-            small,
-            right: true,
-            placement: Some("Block"),
-            ..Look::default()
-        });
+        let template = gp.level_template(depth);
+        if template.is_some() {
+            self.painted.push(self.r);
+        }
+        let (first, other, num, total, blank) = match template {
+            Some(t) => {
+                let level = if has_inner {
+                    u32::try_from(depth + 1).unwrap_or(u32::MAX)
+                } else {
+                    0
+                };
+                let p = Paint::new(t, "GroupHeader", "ResourcesGroupHeader", level);
+                (
+                    p.cell(Some(indent), Some("Wrap")),
+                    p.cell(None, Some("Wrap")),
+                    p.number(),
+                    p.total(),
+                    p.blank(),
+                )
+            }
+            None => {
+                let num = format_of(&Look {
+                    small,
+                    right: true,
+                    placement: Some("Block"),
+                    ..Look::default()
+                });
+                (
+                    format_of(&row_look(small, Some(indent), Some("Wrap"))),
+                    format_of(&row_look(small, None, Some("Wrap"))),
+                    num.clone(),
+                    num,
+                    format_of(&row_look(small, None, None)),
+                )
+            }
+        };
         let is_num = self.c.level_is_num.get(depth).cloned().unwrap_or_default();
         for (i, t) in g.texts.iter().enumerate() {
             let f = if is_num.get(i).copied().unwrap_or(false) {
@@ -1668,10 +1937,9 @@ impl Out<'_> {
             self.put(i, t, f);
         }
         self.merge_rest(g.texts.len());
-        let blank = format_of(&row_look(small, None, None));
         self.numbers(
             &g.totals,
-            &num,
+            &total,
             gp.res_on.get(depth).map(Vec::as_slice),
             &blank,
         );
@@ -1693,23 +1961,48 @@ impl Out<'_> {
     fn details(&mut self, gp: &GroupPlan, levels: usize, rows: &[DetailRow]) {
         let fields = gp.details.as_ref().map_or(0, Vec::len);
         let indent = u32::try_from(2 * levels).unwrap_or(u32::MAX);
-        let first = format_of(&row_look(true, Some(indent), Some("Wrap")));
-        let empty = format_of(&row_look(true, Some(indent), None));
-        let other = format_of(&row_look(true, None, Some("Wrap")));
-        let num = format_of(&Look {
-            small: true,
-            right: true,
-            placement: Some("Block"),
-            ..Look::default()
-        });
-        let serial = format_of(&Look {
-            small: true,
-            right: true,
-            placement: Some("Wrap"),
-            indent: Some(indent),
-            ..Look::default()
-        });
-        let blank = format_of(&row_look(true, None, None));
+        let template = gp.detail_template();
+        if template.is_some() {
+            self.painted
+                .extend(self.r..self.r + u32::try_from(rows.len()).unwrap_or(0));
+        }
+        let (first, empty, other, num, serial, total, blank) = match template {
+            Some(t) => {
+                let p = Paint::new(t, "Detail", "ResourcesDetail", 0);
+                (
+                    p.cell(Some(indent), Some("Wrap")),
+                    p.cell(Some(indent), None),
+                    p.cell(None, Some("Wrap")),
+                    p.field_number(None, Some("Block")),
+                    p.field_number(Some(indent), Some("Wrap")),
+                    p.total(),
+                    p.blank(),
+                )
+            }
+            None => {
+                let num = format_of(&Look {
+                    small: true,
+                    right: true,
+                    placement: Some("Block"),
+                    ..Look::default()
+                });
+                (
+                    format_of(&row_look(true, Some(indent), Some("Wrap"))),
+                    format_of(&row_look(true, Some(indent), None)),
+                    format_of(&row_look(true, None, Some("Wrap"))),
+                    num.clone(),
+                    format_of(&Look {
+                        small: true,
+                        right: true,
+                        placement: Some("Wrap"),
+                        indent: Some(indent),
+                        ..Look::default()
+                    }),
+                    num,
+                    format_of(&row_look(true, None, None)),
+                )
+            }
+        };
         let is_serial: Vec<bool> = gp
             .details
             .iter()
@@ -1733,7 +2026,7 @@ impl Out<'_> {
                 self.put(i, t, f);
             }
             self.merge_rest(fields.max(1));
-            self.numbers(&row.resources, &num, Some(&gp.res_detail), &blank);
+            self.numbers(&row.resources, &total, Some(&gp.res_detail), &blank);
             self.r += 1;
         }
     }
@@ -1759,8 +2052,27 @@ pub(crate) fn write(
     for line in filter_lines(ex, &plan.filters)? {
         head_lines.push(("Отбор:", line));
     }
-    let head = match plan.title.as_deref() {
-        Some(title) => {
+    if gp.top_has_look() && (plan.title.is_some() || !head_lines.is_empty()) {
+        return Err(no(
+            "МакетОформления верхнего элемента структуры при заголовке или параметрах",
+        ));
+    }
+    let head = match (plan.title.as_deref(), gp.template) {
+        (title, Some(t)) if title.is_some() || !head_lines.is_empty() => {
+            let mut sheet = Sheet::default();
+            let font = t.area("Information", 0).and_then(|s| s.font.clone());
+            let top = crate::output::head_block_styled(
+                ex,
+                &mut sheet,
+                title,
+                &head_lines,
+                font.as_ref(),
+                false,
+                t.area("Title", 1),
+            )?;
+            Some((sheet, top))
+        }
+        (Some(title), None) => {
             let mut sheet = Sheet::default();
             let font = crate::appearance::Font {
                 height: 10,
@@ -1776,7 +2088,7 @@ pub(crate) fn write(
             )?;
             Some((sheet, top))
         }
-        None => None,
+        _ => None,
     };
     if !sheet_doc::set_sheet(doc, layout_under(gp, c, &head_lines, head)) {
         return Err(no("Вывести: не ТабличныйДокумент"));
@@ -1790,28 +2102,31 @@ fn layout_under(
     head_lines: &[(&str, String)],
     head: Option<(Sheet, u32)>,
 ) -> Sheet {
-    let f = Formats {
-        header: format_of(&Look {
-            font: true,
-            placement: Some("Wrap"),
-            quick_change: true,
-            ..Look::default()
-        }),
-        total_header: format_of(&Look {
-            font: true,
-            quick_change: true,
-            ..Look::default()
-        }),
-        total_label: format_of(&Look {
-            font: true,
-            ..Look::default()
-        }),
-        total_num: format_of(&Look {
-            font: true,
-            right: true,
-            placement: Some("Block"),
-            ..Look::default()
-        }),
+    let f = match gp.top_template() {
+        Some(t) => Formats::of(t),
+        None => Formats {
+            header: format_of(&Look {
+                font: true,
+                placement: Some("Wrap"),
+                quick_change: true,
+                ..Look::default()
+            }),
+            total_header: format_of(&Look {
+                font: true,
+                quick_change: true,
+                ..Look::default()
+            }),
+            total_label: format_of(&Look {
+                font: true,
+                ..Look::default()
+            }),
+            total_num: format_of(&Look {
+                font: true,
+                right: true,
+                placement: Some("Block"),
+                ..Look::default()
+            }),
+        },
     };
     let plain = format_of(&row_look(true, Some(0), Some("Wrap")));
     let detail_fields = gp.details.as_ref().map_or(0, Vec::len);
@@ -1832,6 +2147,7 @@ fn layout_under(
         vgs: Vec::new(),
         depth_max: 0,
         c,
+        painted: Vec::new(),
     };
 
     if !headed && !head_lines.is_empty() {
@@ -1917,7 +2233,11 @@ fn layout_under(
     let fixed_rows = o.r;
 
     let grand = (!gp.resources.is_empty() && gp.grand_row) || (gp.table && gp.table_total);
+    let top_painted = gp.top_template().is_some();
     let total_row = |o: &mut Out| {
+        if top_painted {
+            o.painted.push(o.r);
+        }
         o.put(0, "Итого", &f.total_label);
         o.merge_rest(1);
         let totals = c.grand_totals.clone();
@@ -1941,10 +2261,15 @@ fn layout_under(
         r,
         vgs,
         depth_max,
+        painted,
         ..
     } = o;
     sheet.height = r;
     let total_cols = width + gp.resources.len();
+    let head_face = match gp.top_template() {
+        Some(t) => crate::appearance::face(t.area("TableHeader", 0)),
+        None => Face::Arial10,
+    };
     let mut columns = ColumnSet {
         size: u32::try_from(total_cols).unwrap_or(u32::MAX),
         ..ColumnSet::default()
@@ -1970,7 +2295,15 @@ fn layout_under(
                 continue;
             }
             let face = if *ri < n_header + header_top {
-                title_width(Face::Arial10, t)
+                title_width(head_face, t)
+            } else if painted.contains(ri) {
+                match cell_face(cell) {
+                    Some(face) => text_width(face, t),
+                    None => {
+                        let a10 = text_width(Face::Arial10, t).max(1);
+                        text_width(Face::Arial8, t) * text_width(Face::Arial10Bold, t) / a10
+                    }
+                }
             } else {
                 text_width(Face::Arial8, t)
             };
@@ -2003,6 +2336,23 @@ fn layout_under(
         view_settings_with(fixed_rows, fixed_column),
     ));
     sheet
+}
+
+fn cell_face(cell: &Cell) -> Option<Face> {
+    use sheet_doc::model::FormatItem;
+    let font = cell.fmt.as_ref().and_then(|f| {
+        f.items.iter().find_map(|(n, i)| match i {
+            FormatItem::Font(x) if n == "font" => Some(x.as_str()),
+            _ => None,
+        })
+    });
+    let bold = font.is_some_and(|x| x.contains("bold=\"true\""));
+    match font {
+        Some(x) if x.contains("height=\"10\"") && bold => Some(Face::Arial10Bold),
+        Some(x) if x.contains("height=\"10\"") => Some(Face::Arial10),
+        _ if bold => None,
+        _ => Some(Face::Arial8),
+    }
 }
 
 fn colored(sheet: &mut Sheet, color: &str) {

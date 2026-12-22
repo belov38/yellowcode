@@ -1,6 +1,7 @@
 mod ca_content;
 mod chars;
 mod children;
+mod choice;
 mod coll;
 mod fo_content;
 mod http;
@@ -31,7 +32,7 @@ use std::sync::Arc;
 
 pub(crate) use crate::model::MdPath;
 pub(crate) use object::{full_name, synonym_text, type_idx};
-pub(crate) use props::type_mismatch;
+pub(crate) use props::{design_time_value, parse_date, type_mismatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MdKey {
@@ -184,6 +185,7 @@ impl MdCtx {
 }
 
 pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) -> Result<()> {
+    choice::register(reg);
     let catalog = platform_catalog::catalog();
     let find = |name: &str| -> Result<Ty> {
         catalog

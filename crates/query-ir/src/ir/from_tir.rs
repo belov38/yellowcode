@@ -940,36 +940,57 @@ impl<'a> Builder<'a> {
         let mut sort_meta: Vec<SortMeta> = Vec::new();
         let mut hidden: Vec<Expr> = Vec::new();
         let mut hier: Option<(u16, u16)> = None;
+        let mut hier_pair: Option<(Expr, Expr)> = None;
+        let mut by_reference: Option<bool> = None;
+        let mut reading_desc = false;
         let mut items_index: Option<HashMap<u64, Vec<usize>>> = None;
         if let Some(order) = order.filter(|o| !o.is_empty()) {
-            let h_at = order
-                .iter()
-                .position(|k| matches!(k.dir, OrderDir::Hierarchy | OrderDir::HierarchyDesc));
-            let paired_hierarchy = matches!(order, [_, suffixes @ ..] if !suffixes.is_empty()
+            let is_hier =
+                |k: &tir::OrderKey| matches!(k.dir, OrderDir::Hierarchy | OrderDir::HierarchyDesc);
+            let h_at = order.iter().position(is_hier);
+            let scalar =
+                |k: &tir::OrderKey| k.expr.ty.refs.is_empty() && k.expr.ty.others.is_empty();
+            let through_reference = |k: &tir::OrderKey| matches!(&k.expr.kind, TKind::Field { derefs, .. } if !derefs.is_empty());
+            let plain_root =
+                self.query_depth == 1 && !self.temp_out && self.single_part && !auto && !aggregated;
+            let reachable = plain_root
+                && matches!(sel.sources.as_slice(), [source] if source.joins.is_empty())
+                && !order
+                    .iter()
+                    .any(|k| matches!(k.dir, OrderDir::HierarchyDesc));
+            let turned_between = order.iter().rposition(is_hier).is_some_and(|last| {
+                let keys = order.get(..=last).unwrap_or_default();
+                !keys.iter().all(is_hier)
+                    && keys.iter().any(|k| matches!(k.dir, OrderDir::Hierarchy))
+                    && keys
+                        .iter()
+                        .any(|k| matches!(k.dir, OrderDir::HierarchyDesc))
+            });
+            let paired_hierarchy = matches!(order, [leading, suffixes @ ..] if !suffixes.is_empty()
                 && h_at == Some(0)
-                && self.query_depth == 1
-                && !self.temp_out
-                && self.single_part
-                && !auto
-                && suffixes.iter().all(|suffix| {
-                    matches!(suffix.dir, OrderDir::Asc | OrderDir::Desc)
-                        && suffix.expr.ty.refs.is_empty()
-                        && suffix.expr.ty.others.is_empty()
-                })
+                && plain_root
+                && !turned_between
+                && suffixes.iter().all(scalar)
                 && order.iter().all(|key| {
-                    matches!(
-                        &key.expr.kind,
-                        TKind::Field { level: 0, source: 0, derefs, .. } if derefs.is_empty()
-                    )
+                    matches!(&key.expr.kind, TKind::Field { level: 0, source: 0, .. })
                 })
+                && (!suffixes.iter().any(is_hier) || scalar(leading))
+                && (!order.iter().any(through_reference) || order.iter().all(is_hier))
                 && matches!(sel.sources.as_slice(), [source]
                     if source.joins.is_empty()
                         && matches!(&source.from, tir::From::Table { id, .. }
-                            if matches!(self.schema.table(*id).kind, TableKind::Object(_))
-                                && self.role_field(*id, StdRole::Ref).is_some()
-                                && self.role_field(*id, StdRole::Parent).is_some())));
+                            if order.iter().all(through_reference)
+                                || matches!(self.schema.table(*id).kind, TableKind::Object(_))
+                                    && self.role_field(*id, StdRole::Ref).is_some()
+                                    && self.role_field(*id, StdRole::Parent).is_some())));
+            if h_at.is_some() && self.query_depth == 1 && self.temp_out {
+                return later("ПОМЕСТИТЬ с сортировкой ИЕРАРХИЯ", "Q3");
+            }
+            let in_subquery = self.query_depth > 1;
             if h_at.is_some()
-                && (aggregated || sel.distinct || (order.len() != 1 && !paired_hierarchy))
+                && (aggregated
+                    || sel.distinct
+                    || (order.len() != 1 && !paired_hierarchy && !in_subquery))
             {
                 return later("ИЕРАРХИЯ с несколькими ключами или группировкой", "Q3");
             }
@@ -1022,15 +1043,33 @@ impl<'a> Builder<'a> {
                         (e, same)
                     }
                 };
-                if matches!(k.dir, OrderDir::Hierarchy | OrderDir::HierarchyDesc) {
-                    if autoorder::last_deref_tables(&base)
-                        .into_iter()
-                        .any(|t| self.role_field(t, StdRole::Parent).is_some())
+                if !in_subquery && matches!(k.dir, OrderDir::Hierarchy | OrderDir::HierarchyDesc) {
+                    let reached = if reachable {
+                        self.deref_hierarchy(&base)
+                    } else {
+                        None
+                    };
+                    if reached.is_none()
+                        && autoorder::last_deref_tables(&base)
+                            .into_iter()
+                            .any(|t| self.role_field(t, StdRole::Parent).is_some())
                     {
                         return later("ИЕРАРХИЯ по полю через разыменование", "Q3");
                     }
-                    match autoorder::first_src(&base).and_then(|src| self.hierarchy_of(src)) {
+                    let pair = reached.or_else(|| {
+                        autoorder::first_src(&base).and_then(|src| self.hierarchy_of(src))
+                    });
+                    if pair.is_some() && base.ty.refs.is_empty() {
+                        by_reference = Some(desc);
+                    }
+                    match pair {
+                        Some(pair) if hier_pair.as_ref() == Some(&pair) => {}
+                        Some(_) if hier_pair.is_some() => {
+                            return later("несколько ключей ИЕРАРХИЯ по разным иерархиям", "Q3");
+                        }
                         Some((id, parent)) => {
+                            hier_pair = Some((id.clone(), parent.clone()));
+                            reading_desc = desc;
                             hier = Some((
                                 push_hidden(&mut hidden, items.len(), id)?,
                                 push_hidden(&mut hidden, items.len(), parent)?,
@@ -1106,13 +1145,16 @@ impl<'a> Builder<'a> {
                     key: meta_base,
                 });
             }
+            if let (Some(desc), Some((id, _)), Some((e, _))) = (by_reference, hier, &hier_pair) {
+                sort.push((out(usize::from(id), e.ty.clone())?, desc));
+            }
         } else if auto && !aggregated && !sel.distinct {
             let first = self.levels.last().and_then(|ids| ids.first()).copied();
             if let Some(main) = match first {
                 Some(src) => self.main_order(src, sel)?,
                 None => None,
             } {
-                if let Some((id, parent)) = main.hier {
+                if let Some((id, parent)) = main.hier.filter(|_| !self.totals_open) {
                     hier = Some((
                         push_hidden(&mut hidden, items.len(), id)?,
                         push_hidden(&mut hidden, items.len(), parent)?,
@@ -1322,6 +1364,17 @@ impl<'a> Builder<'a> {
                 };
             }
         }
+        let column_type = |slot: u16| {
+            usize::from(slot)
+                .checked_sub(items.len())
+                .and_then(|k| hidden.get(k))
+                .map(|e: &Expr| e.ty.clone())
+                .unwrap_or_default()
+        };
+        let mut top = sel.top;
+        let hier_types = hier
+            .filter(|_| self.query_depth == 1 && !self.temp_out)
+            .map(|(id, parent)| (column_type(id), column_type(parent)));
         items.extend(hidden);
         rel = Rel::Project {
             input: Box::new(rel),
@@ -1335,6 +1388,27 @@ impl<'a> Builder<'a> {
                 .into_iter()
                 .map(|(expr, desc)| SortKey { expr, desc })
                 .collect();
+            if let (Some((id, parent)), Some(n), Some((id_expr, parent_expr))) =
+                (hier, top, &hier_types)
+            {
+                rel = Rel::Top {
+                    input: Box::new(Rel::Sort {
+                        input: Box::new(rel),
+                        keys: vec![
+                            SortKey {
+                                expr: out(usize::from(parent), parent_expr.clone())?,
+                                desc: reading_desc,
+                            },
+                            SortKey {
+                                expr: out(usize::from(id), id_expr.clone())?,
+                                desc: reading_desc,
+                            },
+                        ],
+                    }),
+                    n,
+                };
+                top = None;
+            }
             rel = match hier {
                 Some((id, parent)) => Rel::Hierarchy {
                     input: Box::new(rel),
@@ -1348,7 +1422,7 @@ impl<'a> Builder<'a> {
                 },
             };
         }
-        if let Some(n) = sel.top {
+        if let Some(n) = top {
             rel = Rel::Top {
                 input: Box::new(rel),
                 n,

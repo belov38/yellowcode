@@ -34,6 +34,7 @@ pub enum FieldRole {
     Dimension,
     Resource,
     AddressingAttribute,
+    AccountingFlag,
     Common,
 }
 
@@ -201,6 +202,14 @@ impl Ctx<'_> {
         }
     }
 
+    fn flag(&mut self, c: &Child) -> FieldDef {
+        FieldDef {
+            types: TypeSet::of_atom(TypeAtom::Bool),
+            usage: Usage::ForFolderAndItem,
+            ..self.field(c, FieldRole::AccountingFlag)
+        }
+    }
+
     fn constant_value(&mut self, o: &MdObject) -> FieldDef {
         let td = match o.prop("Type") {
             Some(Value::Type(t)) => Some(t),
@@ -227,6 +236,7 @@ fn role_of(tag: ChildTag) -> Option<FieldRole> {
         ChildTag::Dimension => Some(FieldRole::Dimension),
         ChildTag::Resource => Some(FieldRole::Resource),
         ChildTag::AddressingAttribute => Some(FieldRole::AddressingAttribute),
+        ChildTag::AccountingFlag => Some(FieldRole::AccountingFlag),
         _ => None,
     }
 }
@@ -380,7 +390,11 @@ impl AppModel {
                     }),
                     t => {
                         if let Some(role) = role_of(t) {
-                            fields.push(cx.field(c, role));
+                            fields.push(if role == FieldRole::AccountingFlag {
+                                cx.flag(c)
+                            } else {
+                                cx.field(c, role)
+                            });
                         }
                     }
                 }

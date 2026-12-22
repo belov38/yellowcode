@@ -39,7 +39,10 @@ const BASE: &str = "http://127.0.0.1/";
 pub struct ElementSetting {
     pub form_id: String,
     pub element: String,
-    pub representation: String,
+    pub kind: String,
+    pub representation: Option<String>,
+    pub attributes: Vec<(String, String)>,
+    pub children: String,
 }
 
 pub struct FormSession {
@@ -346,10 +349,10 @@ fn failed(e: QueryError, what: &str, cancelled: &str) -> Response {
     }
 }
 
-fn read_element_setting(body: &[u8]) -> Result<Option<ElementSetting>, String> {
+fn read_element_setting(body: &[u8]) -> Result<ElementSetting, String> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| e.to_string())?;
+    let text = text.trim_start_matches('\u{feff}');
+    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
     let root = doc.root_element();
     let child = |name: &str| root.children().find(|c| c.tag_name().name() == name);
     let form_id = child("id")
@@ -362,40 +365,56 @@ fn read_element_setting(body: &[u8]) -> Result<Option<ElementSetting>, String> {
         .ok_or("no en")?
         .trim()
         .to_string();
+    let kind = child("sn")
+        .and_then(|n| n.text())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let sv = child("sv").ok_or("no sv")?;
     let ty = sv
         .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
         .unwrap_or("");
-    if ty.ends_with(":TableExtensionSettings")
-        && !sv.children().any(|c| c.is_element())
-        && sv.attributes().all(|a| a.name() == "type")
-    {
-        return Ok(None);
-    }
-    if !ty.ends_with(":TableExtensionSettings")
-        || sv.attribute("restoreRepresentation") != Some("true")
-    {
+    if !ty.ends_with(":TableExtensionSettings") {
         return Err(format!("a setting {ty} (not observed)"));
     }
     let children: Vec<_> = sv.children().filter(|c| c.is_element()).collect();
-    let representation = match children.as_slice() {
-        [] => "List".to_string(),
-        [only] if only.tag_name().name() == "representation" => {
-            let r = only.text().unwrap_or("").trim().to_string();
-            if !matches!(r.as_str(), "Tree" | "HierarchicalList" | "List") {
-                return Err(format!("the representation {r} (not observed)"));
-            }
-            r
+    if sv.attribute("applyOnStartUp") == Some("true")
+        && children.iter().any(|c| c.tag_name().name() == "period")
+    {
+        return Err("a period of a list to apply at the opening (not applied)".into());
+    }
+    let representation = if sv.attribute("restoreRepresentation") == Some("true") {
+        let r = children
+            .iter()
+            .find(|c| c.tag_name().name() == "representation")
+            .and_then(|c| c.text())
+            .unwrap_or("List")
+            .trim()
+            .to_string();
+        if !matches!(r.as_str(), "Tree" | "HierarchicalList" | "List") {
+            return Err(format!("the representation {r} (not observed)"));
         }
-        _ => {
-            return Err("a table setting with more than the representation (not observed)".into());
-        }
+        Some(r)
+    } else {
+        None
     };
-    Ok(Some(ElementSetting {
+    let attributes = sv
+        .attributes()
+        .filter(|a| a.namespace().is_none())
+        .map(|a| (a.name().to_string(), a.value().to_string()))
+        .collect();
+    let children = match (children.first(), children.last()) {
+        (Some(a), Some(b)) => text[a.range().start..b.range().end].to_string(),
+        _ => String::new(),
+    };
+    Ok(ElementSetting {
         form_id,
         element,
+        kind,
         representation,
-    }))
+        attributes,
+        children,
+    })
 }
 
 const FORM_OF_TYPE: &str = "/e1cib/logForm/id/";
@@ -1420,13 +1439,12 @@ impl FormSession {
             ("POST", "/e1cib/logForm", Some("saveElementSettings")) => {
                 match read_element_setting(body) {
                     Ok(s) => {
-                        if let Some(s) = s {
-                            self.element_settings.retain(|k| {
-                                !(k.form_id.eq_ignore_ascii_case(&s.form_id)
-                                    && k.element == s.element)
-                            });
-                            self.element_settings.push(s);
-                        }
+                        self.element_settings.retain(|k| {
+                            !(k.form_id.eq_ignore_ascii_case(&s.form_id)
+                                && k.element == s.element
+                                && k.kind == s.kind)
+                        });
+                        self.element_settings.push(s);
                         Response {
                             status: 200,
                             headers: Vec::new(),
@@ -2238,7 +2256,27 @@ impl FormSession {
                 "dcs?cmd={cmd} of a list without its settings form"
             )));
         }
-        let (opened, l) = self.settings_form_and_list(&list_fid)?;
+        if cmd == "getInitialInfo"
+            && let Some(text) = self.tableless_list_query(cfg, &list_fid, body)
+        {
+            return super::dcs::initial_info_for_list(cfg, app, exs, text.as_deref(), body);
+        }
+        let named = (cmd == "getInitialInfo")
+            .then(|| {
+                let form = self
+                    .forms
+                    .iter()
+                    .find(|f| f.fid.eq_ignore_ascii_case(&list_fid))?;
+                let data = extract_xml_tag_text(body, "data")?;
+                let attr = super::list_call::list_of_source(form, &data)?;
+                let l = form.lists.iter().find(|l| l.attr == attr)?;
+                Some((form, l))
+            })
+            .flatten();
+        let (opened, l) = match named {
+            Some(n) => n,
+            None => self.settings_form_and_list(&list_fid)?,
+        };
         if cmd == "getInitialInfo" {
             let query_text = self.list_query_text(cfg, app, exs, opened, l);
             return super::dcs::initial_info_for_list(cfg, app, exs, query_text.as_deref(), body);
@@ -2253,6 +2291,49 @@ impl FormSession {
         }
         let t = super::dlist::main_table(cfg, &l.main)?;
         super::dcs::child_fields(cfg, body, &t)
+    }
+
+    fn tableless_list_query(
+        &self,
+        cfg: &Configuration,
+        list_fid: &str,
+        body: &[u8],
+    ) -> Option<Option<String>> {
+        let form = self
+            .forms
+            .iter()
+            .find(|f| f.fid.eq_ignore_ascii_case(list_fid))?;
+        if !form.lists.is_empty() {
+            return None;
+        }
+        let data: String = extract_xml_tag_text(body, "data")?
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let id = brace::Guid::parse(form.form_id.rsplit(':').next()?)?;
+        let xml = super::descr::form_xml_text(cfg, id)?;
+        let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')).ok()?;
+        let name = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "Attribute")
+            .filter(|n| {
+                n.children().any(|t| {
+                    t.tag_name().name() == "Type"
+                        && t.children()
+                            .any(|x| x.text().is_some_and(|x| x.trim() == "cfg:DynamicList"))
+                })
+            })
+            .filter_map(|n| n.attribute("name"))
+            .find(|name| {
+                let opening =
+                    super::session::uuid_of(format!("dl-source:{}:{name}", form.fid).as_bytes());
+                let ours: String = super::dlist::source_data(&form.fid, &opening)
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                ours == data
+            })?;
+        Some(super::dlist::list_attr(&xml, name).query_text)
     }
 
     fn list_query_text(

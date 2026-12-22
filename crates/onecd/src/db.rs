@@ -30,11 +30,12 @@ use crate::format::{Format, FormatInfo};
 use crate::fsinfo::is_network_fs;
 use crate::ifile::IFile;
 use crate::index::write::create_index_file;
+use crate::opened::OpenedTables;
 use crate::pager::txn::TxnPages;
 use crate::pager::versioned::{POISONED, Pager, Snapshot};
 use crate::pager::{FileStorage, PageRead, Storage};
 use crate::table::{
-    RestoreTableWrite, RowSource, TableFiles, TableRead, TableWrite, check_writable,
+    RestoreTableWrite, RowSource, Stored, TableFiles, TableRead, TableWrite, check_writable,
     has_string_keys,
 };
 use crate::verify::{self, VerifyOptions, VerifyReport};
@@ -468,6 +469,7 @@ impl Database {
         ReadTxn {
             inner: self.inner.clone(),
             snap: self.inner.pager.snapshot(),
+            opened: OpenedTables::default(),
         }
     }
 
@@ -958,6 +960,7 @@ fn write_root(
 pub struct ReadTxn {
     inner: Metadata<Inner>,
     snap: Snapshot,
+    pub(crate) opened: OpenedTables,
 }
 
 impl fmt::Debug for ReadTxn {
@@ -971,6 +974,7 @@ impl fmt::Debug for ReadTxn {
 impl ReadTxn {
     pub fn set_read_budget(&mut self, budget: memory_budget::MemoryBudget) {
         self.snap.read_budget = Some(budget);
+        self.opened = OpenedTables::default();
     }
 
     pub fn memory_budget(&self) -> Option<&memory_budget::MemoryBudget> {
@@ -981,18 +985,30 @@ impl ReadTxn {
     }
 
     pub fn table(&self, name: &str) -> Result<TableRead<'_>> {
-        let entry = self.snap.catalog.find(name).ok_or_else(|| {
-            Error::NotFound(NotFound::Table(crate::error::brief(name).to_owned()))
-        })?;
-        TableRead::open(&self.snap, self.inner.fi, entry, self.keys())
+        self.find_table(name)?
+            .ok_or_else(|| Error::NotFound(NotFound::Table(crate::error::brief(name).to_owned())))
     }
 
     pub fn find_table(&self, name: &str) -> Result<Option<TableRead<'_>>> {
-        self.snap
-            .catalog
-            .find(name)
-            .map(|entry| TableRead::open(&self.snap, self.inner.fi, entry, self.keys()))
-            .transpose()
+        let (snap, fi) = (&self.snap, self.inner.fi);
+        if snap.memory_budget().is_some() {
+            return (snap.catalog.find(name))
+                .map(|entry| TableRead::open(snap, fi, entry, self.keys()))
+                .transpose();
+        }
+        if let Some((position, table)) = self.opened.get(name)
+            && let Some(entry) = snap.catalog.entries.get(position)
+        {
+            snap.check_alive()?;
+            return Ok(Some(TableRead::kept(snap, fi, entry, self.keys(), table)));
+        }
+        let Some((position, entry)) = (snap.catalog.position(name))
+            .and_then(|p| snap.catalog.entries.get(p).map(|entry| (p, entry)))
+        else {
+            return Ok(None);
+        };
+        let table = (self.opened).keep(name, position, Stored::open(snap, fi, entry)?);
+        Ok(Some(TableRead::kept(snap, fi, entry, self.keys(), table)))
     }
 
     pub fn verify(&self) -> Result<VerifyReport> {

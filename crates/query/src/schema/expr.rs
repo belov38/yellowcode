@@ -11,6 +11,15 @@ pub struct QueryExpression {
     ty: TypeIdx,
     text: Str,
     aggregate: Option<bool>,
+    place: Option<FieldPlace>,
+}
+
+#[derive(Clone)]
+pub(crate) struct FieldPlace {
+    pub state: Rc<super::State>,
+    pub query: query_builder::ops::QueryRef,
+    pub op: usize,
+    pub column: usize,
 }
 
 impl QueryExpression {
@@ -24,18 +33,28 @@ impl QueryExpression {
             ty,
             text,
             aggregate: None,
+            place: None,
         })))
     }
 
     pub(crate) fn value(text: &str, aggregate: Option<bool>) -> Value {
+        Self::placed(text, aggregate, None)
+    }
+
+    pub(crate) fn placed(text: &str, aggregate: Option<bool>, place: Option<FieldPlace>) -> Value {
         match types().expression {
             Some(ty) => Value::Object(Rc::new(Self {
                 ty,
                 text: Str::from(text),
                 aggregate,
+                place,
             })),
             None => Value::from(text),
         }
+    }
+
+    pub(crate) fn place(&self) -> Option<&FieldPlace> {
+        self.place.as_ref()
     }
 
     pub fn text(&self) -> String {

@@ -407,6 +407,12 @@ fn named_seance(req: &RequestData) -> Option<String> {
     header(req, "vrs-session")
         .and_then(wire::seance_of)
         .or_else(|| {
+            req.path
+                .starts_with("/e1cib/tempstorage/")
+                .then(|| query(req, "seanceId").and_then(wire::seance_of))
+                .flatten()
+        })
+        .or_else(|| {
             query(req, "sid")
                 .filter(|s| wire::is_guid(s))
                 .map(str::to_ascii_lowercase)
@@ -863,6 +869,12 @@ impl ThinServer {
             ("GET", p) if p.starts_with("/e1cib/tempstorage/") && cmd.is_none() => match live {
                 Some(l) => self.temp_storage_file(req, p, l.handle),
                 None => empty(406),
+            },
+            (m, p) if p == "/e1cib/addin" || p.starts_with("/e1cib/addin/") => match live {
+                _ if m != "GET" => empty(405),
+                _ if !matches!(p, "/e1cib/addin" | "/e1cib/addin/") => not_found(req),
+                Some(l) => self.component(req, l.handle),
+                None => empty(403),
             },
             ("GET", p) if p.starts_with("/e1cib/data/") => match live {
                 Some(l) => self.data_file(req, l.handle),
@@ -1486,11 +1498,12 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
                 )),
             },
         );
+        let token = wire::vrs_session(&seance, &m.confver_bytes);
+        if let Err(e) = self.process.set_temp_token(handle, &token) {
+            return exception(e.status(), &e.to_string());
+        }
         let mut r = xml(body);
-        r.headers.push((
-            "vrs-session".to_owned(),
-            wire::vrs_session(&seance, &m.confver_bytes),
-        ));
+        r.headers.push(("vrs-session".to_owned(), token));
         r
     }
 
@@ -3374,8 +3387,14 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 .params
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.has_default)
-                .map(|(i, _)| format!("<param pos=\"{i}\" def=\"true\"/>"))
+                .filter(|(_, p)| p.has_default || p.by_val)
+                .map(|(i, p)| {
+                    format!(
+                        "<param pos=\"{i}\"{}{}/>",
+                        if p.has_default { " def=\"true\"" } else { "" },
+                        if p.by_val { " dir=\"In\"" } else { "" }
+                    )
+                })
                 .collect();
             if defaults.is_empty() {
                 r.push_str(&head);
@@ -3717,11 +3736,15 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     fn presented_ref_type(&self, clsid: &str) -> Option<String> {
         let config = &self.process.application().model().config;
         config.objects.iter().find_map(|o| {
-            (o.kind == md_model::MdKind::ChartOfCharacteristicTypes
-                && o.generated_types
-                    .iter()
-                    .any(|t| t.category == "Ref" && t.type_id.to_string() == clsid))
-            .then(|| format!("ChartOfCharacteristicTypesRef.{}", o.name))
+            let set = match o.kind {
+                md_model::MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
+                md_model::MdKind::ChartOfAccounts => "ChartOfAccountsRef",
+                _ => return None,
+            };
+            o.generated_types
+                .iter()
+                .any(|t| t.category == "Ref" && t.type_id.to_string() == clsid)
+                .then(|| format!("{set}.{}", o.name))
         })
     }
 
@@ -3762,6 +3785,63 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             "private, must-revalidate, max-age=0".to_owned(),
         ));
         r
+    }
+
+    fn component(&self, req: &RequestData, handle: SessionHandle) -> ResponseData {
+        let (Some(location), Some(os), Some(client)) = (
+            query(req, "location"),
+            query(req, "os"),
+            query(req, "client"),
+        ) else {
+            return not_found(req);
+        };
+        let version = query(req, "version").unwrap_or("");
+        let stored = location
+            .trim_start_matches('/')
+            .strip_prefix("e1cib/tempstorage/")
+            .map(|r| r.split('?').next().unwrap_or(r).to_owned());
+        let template = match &stored {
+            Some(_) => None,
+            None => match appobj::component_template(self.process.application(), location) {
+                Ok(Some(b)) => Some(b),
+                Ok(None) => return not_found(req),
+                Err(why) => {
+                    eprintln!("yellowcode: the external component {location}: {why}");
+                    return not_found(req);
+                }
+            },
+        };
+        let result = self.process.client_call(&self.context(), handle, |_, ex| {
+            let bytes = match (&template, &stored) {
+                (Some(b), _) => b.clone(),
+                (None, Some(id)) => match form_host::proto::files::temp_storage_file(ex, id) {
+                    Ok(f) => f.bytes,
+                    Err(_) => return Ok(Ok(None)),
+                },
+                (None, None) => return Ok(Ok(None)),
+            };
+            Ok(
+                match form_host::proto::addin::choose(&bytes, os, client, version) {
+                    Ok(Some(c)) => form_host::proto::addin::put(ex, c).map(Some),
+                    Ok(None) => Ok(None),
+                    Err(why) => Err(why),
+                },
+            )
+        });
+        match result {
+            Ok(Ok(Some(text))) => wire::no_cache(xml(format!(
+                "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+xsi:type=\"xs:string\">{}</response>",
+                esc(&text)
+            ))),
+            Ok(Ok(None)) => not_found(req),
+            Ok(Err(why)) => {
+                eprintln!("yellowcode: the external component {location}: {why}");
+                not_found(req)
+            }
+            Err(e) => exception(e.status(), &e.to_string()),
+        }
     }
 
     fn data_file(&self, req: &RequestData, handle: SessionHandle) -> ResponseData {

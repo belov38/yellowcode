@@ -1,3 +1,4 @@
+pub mod addin;
 pub mod adopted;
 pub(crate) mod appearance;
 pub(crate) mod auto_graft;
@@ -10,6 +11,7 @@ pub use call::{
     spreadsheet_of_call_param, spreadsheet_param_xml, spreadsheet_ret_xml,
 };
 mod choice;
+mod choice_list;
 mod choice_rebuild;
 pub mod cmi;
 mod compose;
@@ -29,6 +31,7 @@ mod generated;
 pub mod gsearch;
 mod hierarchy;
 mod hippo;
+mod list_call;
 pub(crate) mod list_quick;
 pub(crate) use created::{PictureKind, picture_kind};
 pub(crate) use hippo::platform_text;

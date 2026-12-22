@@ -393,7 +393,13 @@ fn standard(ex: &mut Execution, app: &Application, obj: ObjId, row: &ReadRow) ->
     let has_number = fields.len() == 2;
     if has_number {
         let number = attr(ex, StdAttr::Number)?.unwrap_or_default();
-        let date = attr(ex, StdAttr::Date)?.unwrap_or_default();
+        let date = match def.fields.iter().position(|f| f.std == Some(StdAttr::Date)) {
+            Some(i) => {
+                let v = row.value(ex, app, obj, i)?;
+                date_text(ex, app, obj, &v)?
+            }
+            None => Str::default(),
+        };
         let lang = &app.model().lang_code;
         let title = crate::types::localized(&def.object_presentation, lang).map_or_else(
             || strict_synonym(&def.synonym, &def.name, lang),
@@ -416,6 +422,38 @@ fn standard(ex: &mut Execution, app: &Application, obj: ObjId, row: &ReadRow) ->
             Ok(if d.is_empty() { Str::from("<>") } else { d })
         }
         None => Ok(Str::from("<>")),
+    }
+}
+
+pub(crate) fn date_text(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+    date: &Value,
+) -> CallResult<Str> {
+    match date_format(app, obj) {
+        Some(f) => match ex
+            .call_global(
+                "Формат",
+                &mut [Arg::Val(date.clone()), Arg::Val(Value::from(f))],
+            )
+            .map_err(CallError::Exc)?
+        {
+            Value::String(s) => Ok(s),
+            other => ex.present(&other).map_err(CallError::Exc),
+        },
+        None => ex.present(date).map_err(CallError::Exc),
+    }
+}
+
+fn date_format(app: &Application, obj: ObjId) -> Option<&str> {
+    let model = app.model();
+    let md = model.config.object(model.obj(obj).md)?;
+    let (_, en) = StdAttr::Date.names();
+    let attr = md.standard_attributes().iter().find(|s| s.name == en)?;
+    match &attr.props.iter().find(|p| p.name == "Format")?.value {
+        md_model::Value::LStr(l) => crate::types::localized(l, &model.lang_code),
+        _ => None,
     }
 }
 

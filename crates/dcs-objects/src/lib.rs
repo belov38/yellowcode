@@ -48,7 +48,7 @@ pub use node::{
     reset_composer_changes, reset_composer_notifications, restore_variant_settings,
     set_fields_host, set_list_parameters, settings_with_appearance,
 };
-pub use quick::{QuickKind, QuickSetting, quick_settings};
+pub use quick::{QuickKind, QuickSetting, quick_settings, title_of_name};
 pub use xml::{
     UserFieldExpr, chart_color_keys, schema_from_xml, settings_from_xml,
     settings_user_field_expressions, user_settings_from_xml,

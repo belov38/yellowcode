@@ -1,6 +1,7 @@
 use mdconf::{Child, Configuration, MdObject, Module};
 
 use super::scope::Scope;
+use crate::reason;
 use crate::viewer::module::{module_of, modules_of};
 use crate::viewer::names::{child_tag_en, fold_path_name, module_name, sub_kind_en};
 use crate::viewer::out::Lang;
@@ -232,12 +233,17 @@ fn only_module<'a>(cfg: &Configuration, t: &Target<'a>) -> crate::Result<ModuleR
     let mut refs = refs_of(&owner, modules_of(t));
     match refs.len() {
         1 => Ok(refs.remove(0)),
-        0 => Err(format!("{owner} has no modules").into()),
-        _ => Err(format!(
-            "several modules in {owner}, name one: {}",
-            list_paths(&refs)
-        )
-        .into()),
+        0 => Err(reason::tag(
+            "user.path.no_module",
+            format!("{owner} has no modules"),
+        )),
+        _ => Err(reason::tag(
+            "user.path.ambiguous",
+            format!(
+                "several modules in {owner}, name one: {}",
+                list_paths(&refs)
+            ),
+        )),
     }
 }
 
@@ -273,7 +279,7 @@ pub fn resolve_module<'a>(cfg: &'a Configuration, path: &str) -> crate::Result<M
     match path::resolve(cfg, path) {
         Ok(t) => only_module(cfg, &t),
         Err(e) => match prefix_failure {
-            Some(msg) if e.suggestions.is_empty() => Err(msg.into()),
+            Some(msg) if e.suggestions.is_empty() => Err(reason::tag("user.path.module", msg)),
             _ => Err(e.into()),
         },
     }

@@ -14,6 +14,7 @@ pub mod bak_checksum;
 pub mod bak_config_source;
 pub mod bak_consistency;
 pub mod bak_direct;
+pub mod bak_dt;
 pub mod bak_idle;
 pub mod bak_lob;
 pub mod bak_logscan;

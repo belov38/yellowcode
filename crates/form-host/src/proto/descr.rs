@@ -43,6 +43,12 @@ pub(crate) const DCS_GROUP_ITEM_FIELD: &str = "6bdb31c2-941c-447a-aafc-24048fc06
 pub(crate) const DCS_COND_APPEARANCE_ITEM: &str = "27abef2f-b82f-4076-8402-0f977fffd0ab";
 pub(crate) const ARRAY: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
 pub(crate) const TYPE_DESCRIPTION: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
+pub(crate) const EXT_DIMENSIONS_LINE: &str = "-12";
+pub(crate) const EXT_DIMENSION_TYPE: &str = "-13";
+pub(crate) const EXT_DIMENSION_PREDEFINED: &str = "-14";
+const EXT_DIMENSION_TURNOVERS: &str = "-15";
+pub(crate) const ACCOUNT_UUID_FIELD: &str = "-27";
+pub(crate) const ACCOUNT_TYPE: &str = "872f7198-7083-4e3e-b57e-a2a9802c769e";
 const SECTION_LINE: &str = "-2";
 
 #[derive(Clone, Default)]
@@ -212,6 +218,16 @@ fn platform_type_id(q: &str) -> Option<String> {
         return None;
     }
     catalog_type_id(&t.name_ru)
+}
+
+pub(crate) fn interface_xml_type(id: &str) -> Option<&'static str> {
+    if id == PICTURE {
+        return Some("v8ui:Picture");
+    }
+    [("Шрифт", "v8ui:Font"), ("Цвет", "v8ui:Color")]
+        .into_iter()
+        .find(|(name, _)| catalog_type_id(name).as_deref() == Some(id))
+        .map(|(_, x)| x)
 }
 
 pub(crate) fn settings_composer_type_id() -> Option<String> {
@@ -900,6 +916,88 @@ fn data_version() -> Field {
     )
 }
 
+fn flag_fields(o: &MdObject, tag: ChildTag) -> impl Iterator<Item = Field> + '_ {
+    o.children
+        .iter()
+        .filter(move |c| c.tag == tag)
+        .map(|c| Field {
+            id: format!("0:{}", c.id),
+            name: Some(c.name.clone()),
+            name_ru: None,
+            read_only: false,
+            ty: FieldKind::Value(FieldType::of(&[BOOLEAN])),
+        })
+}
+
+fn ext_dimension_types(
+    cfg: &Configuration,
+    o: &MdObject,
+    path: &str,
+    d: &mut Descr,
+) -> Result<Field, DescrError> {
+    let kinds = match o.prop("ExtDimensionTypes") {
+        Some(Value::Ref(r)) => type_id(cfg, &r.name.replacen('.', "Ref.", 1)),
+        _ => None,
+    }
+    .ok_or_else(|| DescrError::Unobserved(format!("the kinds of ext dimensions of {}", o.name)))?;
+    let name = format!("{path}.ExtDimensionTypes");
+    let item = format!("{name}.item");
+    let mut items = vec![
+        std_field(
+            EXT_DIMENSIONS_LINE,
+            "LineNumber",
+            "НомерСтроки",
+            false,
+            FieldType::number(5, 0, true),
+        ),
+        std_field(
+            EXT_DIMENSION_TYPE,
+            "ExtDimensionType",
+            "ВидСубконто",
+            false,
+            FieldType::of(&[kinds.as_str()]),
+        ),
+        std_field(
+            EXT_DIMENSION_PREDEFINED,
+            "Predefined",
+            "Предопределенное",
+            false,
+            FieldType::of(&[BOOLEAN]),
+        ),
+        std_field(
+            EXT_DIMENSION_TURNOVERS,
+            "TurnoversOnly",
+            "ТолькоОбороты",
+            false,
+            FieldType::of(&[BOOLEAN]),
+        ),
+    ];
+    items.extend(flag_fields(o, ChildTag::ExtDimensionAccountingFlag));
+    items.push(std_field(
+        SOURCE_LINE_ID,
+        "SourceLineNumber",
+        "ИсходныйНомерСтроки",
+        true,
+        FieldType::number(0, 0, false),
+    ));
+    d.structures.push(Structure {
+        name: item.clone(),
+        fields: items,
+    });
+    d.collections.push(Collection {
+        name: name.clone(),
+        item,
+        line_no: Some(EXT_DIMENSIONS_LINE),
+    });
+    Ok(Field {
+        id: EXT_DIMENSIONS_LINE.into(),
+        name: Some("ExtDimensionTypes".into()),
+        name_ru: Some("ВидыСубконто".into()),
+        read_only: false,
+        ty: FieldKind::Object(name),
+    })
+}
+
 fn object_structure(
     cfg: &Configuration,
     o: &MdObject,
@@ -911,6 +1009,7 @@ fn object_structure(
         let word = match o.kind {
             MdKind::Catalog => "CatalogRef",
             MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
+            MdKind::ChartOfAccounts => "ChartOfAccountsRef",
             _ => "DocumentRef",
         };
         type_id(cfg, &format!("{word}.{}", o.name))
@@ -1052,6 +1151,60 @@ fn object_structure(
             fields.push(data_version());
             fields.push(Field {
                 id: "-13".into(),
+                name: None,
+                name_ru: None,
+                read_only: true,
+                ty: FieldKind::Value(FieldType::of(&[UUID])),
+            });
+        }
+        MdKind::ChartOfAccounts => {
+            if o.children.iter().any(|c| c.tag == ChildTag::TabularSection) {
+                return Err(DescrError::Unobserved(format!(
+                    "the object of the chart of accounts {} with a tabular section",
+                    o.name
+                )));
+            }
+            fields.push(std_field("-2", "Ref", "Ссылка", true, own_ref()?));
+            for (len, id, en, ru) in [
+                ("CodeLength", "-7", "Code", "Код"),
+                ("DescriptionLength", "-8", "Description", "Наименование"),
+                ("OrderLength", "-17", "Order", "Порядок"),
+            ] {
+                let n = num_prop(o, len).unwrap_or(0);
+                if n > 0 {
+                    fields.push(std_field(id, en, ru, false, FieldType::string(n)));
+                }
+            }
+            fields.push(std_field("-6", "Parent", "Родитель", false, own_ref()?));
+            fields.push(std_field(
+                "-10",
+                "Type",
+                "Вид",
+                false,
+                FieldType::of(&[ACCOUNT_TYPE]),
+            ));
+            for (id, en, ru, read_only) in [
+                ("-11", "OffBalance", "Забалансовый", false),
+                ("-4", "DeletionMark", "ПометкаУдаления", false),
+                ("-5", "Predefined", "Предопределенный", true),
+            ] {
+                fields.push(std_field(id, en, ru, read_only, FieldType::of(&[BOOLEAN])));
+            }
+            fields.push(std_field(
+                "-28",
+                "PredefinedDataName",
+                "ИмяПредопределенныхДанных",
+                false,
+                FieldType::string(256),
+            ));
+            fields.extend(own_fields(cfg, o, path, 9, d)?);
+            fields.extend(flag_fields(o, ChildTag::AccountingFlag));
+            if num_prop(o, "MaxExtDimensionCount").unwrap_or(0) > 0 {
+                fields.push(ext_dimension_types(cfg, o, path, d)?);
+            }
+            fields.push(data_version());
+            fields.push(Field {
+                id: ACCOUNT_UUID_FIELD.into(),
                 name: None,
                 name_ru: None,
                 read_only: true,
@@ -1230,6 +1383,13 @@ fn register_records(
                     ..FieldType::of(&[DATE])
                 },
             )),
+            (MdKind::InformationRegister, _, Some("Second")) => items.push(std_field(
+                "-2",
+                "Period",
+                "Период",
+                false,
+                FieldType::of(&[DATE]),
+            )),
             _ => return Err(unknown()),
         }
         for tag in [ChildTag::Dimension, ChildTag::Resource, ChildTag::Attribute] {
@@ -1380,6 +1540,7 @@ fn object_of<'a>(cfg: &'a Configuration, qname: &str) -> Option<&'a MdObject> {
     let kind = match head {
         "CatalogObject" => MdKind::Catalog,
         "ChartOfCharacteristicTypesObject" => MdKind::ChartOfCharacteristicTypes,
+        "ChartOfAccountsObject" => MdKind::ChartOfAccounts,
         "DocumentObject" => MdKind::Document,
         "DataProcessorObject" => MdKind::DataProcessor,
         "ReportObject" => MdKind::Report,

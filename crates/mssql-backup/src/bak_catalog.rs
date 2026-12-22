@@ -1,4 +1,6 @@
 // Derived from bcdb 0.2.1, src/BcDb.Core/Catalog.cs. Copyright (c) 2026 Stefan Maron, MIT License; see crates/mssql-backup/LICENSE-BCDB-MIT.
+use std::collections::{HashMap, HashSet};
+
 use crate::{
     bak_bytes::{i16_at, i32_at, i64_at, u8_at, u16_at, u32_at},
     bak_checksum::PAGE_SIZE,
@@ -479,19 +481,7 @@ impl Catalog {
             if physical.len() >= MAX_COLUMNS {
                 return Err(Error::Limit("physical columns of a rowset"));
             }
-            let column_id = u32_at(fixed, 8).ok_or_else(cut)?;
-            let status = u32_at(fixed, 36).ok_or_else(cut)?;
-            physical.push(PhysColumn {
-                column_id: column_id & RSCOL_ID_MASK,
-                dropped: status & RSCOL_DROPPED_STATUS != 0 || column_id & RSCOL_DROPPED_ID != 0,
-                internal: column_id & RSCOL_INTERNAL_ID != 0,
-                sparse: status & RSCOL_SPARSE != 0,
-                default_for_absent: status & RSCOL_DEFAULT_FOR_ABSENT != 0,
-                ti: u32_at(fixed, 24).ok_or_else(cut)?,
-                leaf_offset: i16_at(fixed, 40).ok_or_else(cut)?,
-                null_bit: u16_at(fixed, 44).ok_or_else(cut)?,
-                bit_position: u16_at(fixed, 48).ok_or_else(cut)?,
-            });
+            physical.push(phys_column(fixed)?);
             Ok(())
         })?;
         if physical.is_empty() {
@@ -500,6 +490,209 @@ impl Catalog {
         physical.sort_by_key(|column| column.null_bit);
         Ok(physical)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogIndex {
+    tables: Vec<TableName>,
+    rowsets: HashMap<i32, Vec<Rowset>>,
+    units: HashMap<i64, Vec<AllocUnit>>,
+    columns: HashMap<i32, Vec<SysColumn>>,
+    layouts: HashMap<i64, Vec<PhysColumn>>,
+}
+
+impl Catalog {
+    pub fn index<S: PageSource>(&self, reader: &mut PageReader<S>) -> Result<CatalogIndex, Error> {
+        let tables = self.tables(reader)?;
+        let ids: HashSet<i32> = tables.iter().map(|table| table.object_id).collect();
+        let mut rowsets: HashMap<i32, Vec<Rowset>> = HashMap::new();
+        let mut kept_rowsets = 0_usize;
+        for_each_catalog_record(reader, SYSROWSETS, &self.rowsets, |record| {
+            let rowset = Rowset::from_fixed(record.fixed)?;
+            if ids.contains(&rowset.object) && rowset.index <= 1 {
+                if kept_rowsets >= MAX_TABLES.saturating_mul(4) {
+                    return Err(Error::Limit("rowsets of the user tables"));
+                }
+                kept_rowsets += 1;
+                rowsets.entry(rowset.object).or_default().push(rowset);
+            }
+            Ok(())
+        })?;
+        let rowset_ids: HashSet<i64> = rowsets.values().flatten().map(|rowset| rowset.id).collect();
+        let mut units: HashMap<i64, Vec<AllocUnit>> = HashMap::new();
+        for_each_allocation_unit(reader, self.first_allocation_page, |record| {
+            let Some(owner) = i64_at(record.fixed, 9) else {
+                return Ok(());
+            };
+            if !rowset_ids.contains(&owner) {
+                return Ok(());
+            }
+            let unit = AllocUnit::from_fixed(record.fixed)?;
+            let known = units.entry(owner).or_default();
+            if known.iter().any(|other| other.kind == unit.kind) {
+                return Err(Error::Inconsistent(
+                    "sysallocunits has two units of one kind for a rowset",
+                ));
+            }
+            known.push(unit);
+            Ok(())
+        })?;
+        let mut columns: HashMap<i32, Vec<SysColumn>> = HashMap::new();
+        for_each_catalog_record(reader, SYSCOLPARS, &self.columns, |record| {
+            let fixed = record.fixed;
+            let cut = || Error::Inconsistent("a syscolpars record is cut off");
+            let object_id = i32_at(fixed, 0).ok_or_else(cut)?;
+            if !ids.contains(&object_id) || i16_at(fixed, 4).ok_or_else(cut)? != 0 {
+                return Ok(());
+            }
+            let known = columns.entry(object_id).or_default();
+            if known.len() >= MAX_COLUMNS {
+                return Err(Error::Limit("columns of a table"));
+            }
+            let column_id = u32::try_from(i32_at(fixed, 6).ok_or_else(cut)?)
+                .map_err(|_| Error::Inconsistent("a column has a negative id"))?;
+            if known.iter().any(|other| other.column_id == column_id) {
+                return Err(Error::Inconsistent("syscolpars has a column twice"));
+            }
+            known.push(SysColumn {
+                column_id,
+                name: name_of(record)?,
+                xtype: u8_at(fixed, 10).ok_or_else(cut)?,
+                status: u32_at(fixed, 23).ok_or_else(cut)?,
+            });
+            Ok(())
+        })?;
+        for known in columns.values_mut() {
+            known.sort_by_key(|column| column.column_id);
+        }
+        let mut layouts: HashMap<i64, Vec<PhysColumn>> = HashMap::new();
+        for_each_catalog_record(reader, SYSRSCOLS, &self.layouts, |record| {
+            let fixed = record.fixed;
+            let cut = || Error::Inconsistent("a sysrscols record is cut off");
+            let rowset = i64_at(fixed, 0).ok_or_else(cut)?;
+            if !rowset_ids.contains(&rowset) {
+                return Ok(());
+            }
+            let known = layouts.entry(rowset).or_default();
+            if known.len() >= MAX_COLUMNS {
+                return Err(Error::Limit("physical columns of a rowset"));
+            }
+            known.push(phys_column(fixed)?);
+            Ok(())
+        })?;
+        for known in layouts.values_mut() {
+            known.sort_by_key(|column| column.null_bit);
+        }
+        Ok(CatalogIndex {
+            tables,
+            rowsets,
+            units,
+            columns,
+            layouts,
+        })
+    }
+}
+
+impl CatalogIndex {
+    pub fn tables(&self) -> &[TableName] {
+        &self.tables
+    }
+
+    pub fn table(&self, name: &str) -> Result<TableDef, Error> {
+        let mut exact = self
+            .tables
+            .iter()
+            .filter(|table| table.schema_id == DBO_SCHEMA_ID && table.name == name);
+        let found = match (exact.next(), exact.next()) {
+            (Some(_), Some(_)) => {
+                return Err(Error::Inconsistent(
+                    "two user tables of schema dbo have the same name",
+                ));
+            }
+            (Some(table), None) => table,
+            (None, _) => {
+                let other_case = self.tables.iter().any(|table| {
+                    table.schema_id == DBO_SCHEMA_ID && differ_only_in_case(&table.name, name)
+                });
+                return Err(if other_case {
+                    Error::Unsupported(
+                        "a table whose name differs from the one asked for only in case (this reader does not know the collation of the database, so it does not take them for one name)",
+                    )
+                } else {
+                    Error::NotFound {
+                        schema: "dbo".to_owned(),
+                        name: name.to_owned(),
+                    }
+                });
+            }
+        };
+        let object_id = found.object_id;
+        let rowsets = self
+            .rowsets
+            .get(&object_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if rowsets
+            .iter()
+            .any(|rowset| rowset.compression >= COLUMNSTORE_LEVEL)
+        {
+            return Err(Error::Unsupported("a columnstore table"));
+        }
+        let rowset = match rowsets {
+            [] => return Err(Error::Inconsistent("a table has no rowset")),
+            [only] => *only,
+            _ => return Err(Error::Unsupported("a partitioned table")),
+        };
+        let mut units = self.units.get(&rowset.id).cloned().unwrap_or_default();
+        units.sort_by_key(|unit| match unit.kind {
+            UnitKind::InRow => 0,
+            UnitKind::Lob => 1,
+            UnitKind::RowOverflow => 2,
+        });
+        let sys_columns = self
+            .columns
+            .get(&object_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let physical = self
+            .layouts
+            .get(&rowset.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if physical.is_empty() {
+            return Err(Error::Inconsistent("a rowset has no physical layout"));
+        }
+        let compressed = rowset.compression != 0;
+        let (columns, layout) = assemble(sys_columns, physical, compressed)?;
+        let mut table = TableDef::new(
+            object_id,
+            found.name.clone(),
+            columns,
+            layout,
+            compressed,
+            units,
+        )
+        .with_catalog_row_count(u64::try_from(rowset.rows).ok());
+        table.clustered = rowset.index == 1;
+        Ok(table)
+    }
+}
+
+fn phys_column(fixed: &[u8]) -> Result<PhysColumn, Error> {
+    let cut = || Error::Inconsistent("a sysrscols record is cut off");
+    let column_id = u32_at(fixed, 8).ok_or_else(cut)?;
+    let status = u32_at(fixed, 36).ok_or_else(cut)?;
+    Ok(PhysColumn {
+        column_id: column_id & RSCOL_ID_MASK,
+        dropped: status & RSCOL_DROPPED_STATUS != 0 || column_id & RSCOL_DROPPED_ID != 0,
+        internal: column_id & RSCOL_INTERNAL_ID != 0,
+        sparse: status & RSCOL_SPARSE != 0,
+        default_for_absent: status & RSCOL_DEFAULT_FOR_ABSENT != 0,
+        ti: u32_at(fixed, 24).ok_or_else(cut)?,
+        leaf_offset: i16_at(fixed, 40).ok_or_else(cut)?,
+        null_bit: u16_at(fixed, 44).ok_or_else(cut)?,
+        bit_position: u16_at(fixed, 48).ok_or_else(cut)?,
+    })
 }
 
 pub fn accelerated_recovery<S: PageSource>(reader: &mut PageReader<S>) -> Result<bool, Error> {

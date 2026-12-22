@@ -51,30 +51,30 @@ pub(crate) fn admit(
     let mut in_mode = Vec::new();
     for (obj, read) in found {
         let def = app.model().obj(obj);
-        if crate::totals::service(app, def, role::ACCUMULATION_REGISTERS_AGGREGATES_OPTIONS)
-            .is_none()
-        {
+        let Some(opt) =
+            crate::totals::service(app, def, role::ACCUMULATION_REGISTERS_AGGREGATES_OPTIONS)
+        else {
             continue;
-        }
-        let reg =
-            Reg::new(app, obj, "Запрос").map_err(|_| refusal("таблицы агрегатов регистра"))?;
+        };
         let snapshot = app
             .store()
             .read()
             .map_err(|e| ExecError::Fatal(format!("aggregates statistics: {e}")))?;
-        let opt_info = reg.info(reg.opt);
+        let opt_info = app.store().storage().table(opt);
         let mut has_row = false;
         for r in snapshot
-            .scan(reg.opt)
+            .scan(opt)
             .map_err(|e| ExecError::Fatal(format!("aggregates statistics: {e}")))?
         {
             let (_, row) =
                 r.map_err(|e| ExecError::Fatal(format!("aggregates statistics: {e}")))?;
-            has_row |= matches!(crate::totals::std_value(opt_info, &row, StdField::RegId), Some(FieldValue::Uuid(u)) if *u == reg.def.md);
+            has_row |= matches!(crate::totals::std_value(opt_info, &row, StdField::RegId), Some(FieldValue::Uuid(u)) if *u == def.md);
         }
         if !has_row {
             continue;
         }
+        let reg =
+            Reg::new(app, obj, "Запрос").map_err(|_| refusal("таблицы агрегатов регистра"))?;
         let state = reg.state(&*snapshot).map_err(|e| match e {
             super::Failure::Host(h) => host(h),
             super::Failure::Store(e) => ExecError::Fatal(format!("aggregates statistics: {e}")),

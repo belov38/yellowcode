@@ -2005,6 +2005,7 @@ fn uf_types_from_kind(kind: &Kind) -> Vec<UfType> {
         ],
         Kind::Uuid => vec![UfType::Uuid],
         Kind::RecordType => vec![UfType::SysEnum("ent:AccumulationRecordType".to_string())],
+        Kind::PointInTime => vec![UfType::Other("ent:PointOfTime".to_string())],
         Kind::DocType(_) | Kind::Table | Kind::Characteristic(_) => Vec::new(),
     }
 }

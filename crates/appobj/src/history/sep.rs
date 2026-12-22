@@ -148,6 +148,45 @@ impl SepCtx {
         }
     }
 
+    pub(crate) fn header_separators(
+        &self,
+        app: &Application,
+        obj: ObjId,
+        main: &TableInfo,
+    ) -> Result<Vec<(Uuid16, usize, FieldValue)>, String> {
+        let map = app.store().storage();
+        let config = &app.model().config;
+        let mut out = Vec::new();
+        for s in &self.seps {
+            let Some(column) = main.separators.iter().find(|c| c.common_attribute == s.md) else {
+                continue;
+            };
+            let Some(ca) = config.object(s.md) else {
+                continue;
+            };
+            if !obj_uses_independent(app, obj, ca) {
+                continue;
+            }
+            let at = usize::from(column.field.0);
+            let fi = main
+                .fields
+                .get(at)
+                .ok_or_else(|| format!("поле разделителя {}", ca.name))?;
+            let value = if s.cond_off {
+                empty_value(map, fi)?
+            } else if s.strictly_used {
+                match &s.session_val {
+                    Some(v) => v.clone(),
+                    None => empty_value(map, fi)?,
+                }
+            } else {
+                continue;
+            };
+            out.push((s.md, at, value));
+        }
+        Ok(out)
+    }
+
     pub(crate) fn queue_value(
         &self,
         app: &Application,

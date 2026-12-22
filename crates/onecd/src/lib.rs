@@ -22,6 +22,7 @@ pub(crate) mod freelist;
 pub(crate) mod fsinfo;
 pub(crate) mod ifile;
 pub(crate) mod lock;
+mod opened;
 mod page_numbers;
 mod read_buffer;
 pub(crate) mod verify;

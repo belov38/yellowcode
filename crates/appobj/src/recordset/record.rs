@@ -69,9 +69,7 @@ impl Record {
                 Slot::Stored(None)
             } else {
                 match core.field(col) {
-                    Some(f) if core.movements.get() && f.std == Some(StdAttr::Active) => {
-                        Slot::Value(Value::Bool(true))
-                    }
+                    Some(f) if f.std == Some(StdAttr::Active) => Slot::Value(Value::Bool(true)),
                     Some(f) => Slot::Value(crate::values::field::default_of(&core.app, f)?),
                     None => Slot::Value(Value::Undefined),
                 }

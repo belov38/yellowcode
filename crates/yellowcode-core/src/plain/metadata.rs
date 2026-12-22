@@ -665,8 +665,9 @@ fn parse_kinds_arg(kind: Option<&str>) -> Result<Vec<MdKind>> {
             kinds
                 .split(',')
                 .map(|kind| {
-                    viewer::names::kind_from_name(kind.trim())
-                        .ok_or_else(|| format!("unknown metadata kind: {kind}"))
+                    viewer::names::kind_from_name(kind.trim()).ok_or_else(|| {
+                        crate::reason::tag("user.args", format!("unknown metadata kind: {kind}"))
+                    })
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()
         })

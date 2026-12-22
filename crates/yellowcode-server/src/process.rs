@@ -1243,6 +1243,14 @@ impl RuntimeProcess {
         Ok(())
     }
 
+    pub fn set_temp_token(&self, handle: SessionHandle, token: &str) -> Result<(), ProcessError> {
+        let mut sessions = self.lock();
+        let slot = sessions.slots.get_mut(&handle).ok_or(ProcessError::Gone)?;
+        let state = slot.state.as_mut().ok_or(ProcessError::Busy)?;
+        state.set_temp_token(token);
+        Ok(())
+    }
+
     pub fn session_user(&self, handle: SessionHandle) -> Option<SessionUser> {
         self.lock().slots.get(&handle).map(|s| s.user.clone())
     }

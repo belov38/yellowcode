@@ -599,7 +599,9 @@ GO
     }
 }
 
-fn storage_columns(actual: &[crate::sql_catalog::SqlColumn]) -> Result<[String; 4], Error> {
+pub(crate) fn storage_columns(
+    actual: &[crate::sql_catalog::SqlColumn],
+) -> Result<[String; 4], Error> {
     use ibschema::columns::{ColRole, ColType, Column, Origin, Part};
     if actual.len() != 4 {
         return Err(Error::InvalidTable(

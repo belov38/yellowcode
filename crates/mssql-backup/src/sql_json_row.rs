@@ -103,7 +103,7 @@ pub fn convert_json_row_with_resolver(
     convert_inner(columns, input, year_offset, Some(&mut resolver))
 }
 
-type Resolver<'a> =
+pub(crate) type Resolver<'a> =
     dyn FnMut(&crate::sql_blob::StorageRef) -> Result<Vec<crate::sql_blob::BlobPart>, String> + 'a;
 
 fn convert_inner(
@@ -130,33 +130,44 @@ fn convert_inner(
         let cell = match value {
             None => SqlCell::Null,
             Some(text) => match column.ty {
-                ColType::I => {
-                    let data = binary(&text)?;
-                    if let Some(resolve) = resolver.as_deref_mut()
-                        && let Some(reference) = crate::sql_blob::parse_reference(&data)?
-                    {
-                        let parts = resolve(&reference).map_err(Error::StorageRead)?;
-                        let payload = crate::sql_blob::resolve_single_part(&reference, parts)?;
-                        let value = ColumnValue::Bytes(payload);
-                        column
-                            .check(&value)
-                            .map_err(crate::sql_values::Error::Column)?;
-                        output.push(value);
-                        continue;
-                    }
-                    SqlCell::Binary(data)
+                ColType::L | ColType::B(_) | ColType::VB(_) | ColType::I => {
+                    SqlCell::Binary(binary(&text)?)
                 }
-                ColType::L | ColType::B(_) | ColType::VB(_) => SqlCell::Binary(binary(&text)?),
                 ColType::NC(_) | ColType::NVC(_) | ColType::NT => SqlCell::Text(utf16_text(&text)?),
                 ColType::N(_, _) => SqlCell::Decimal(text),
                 ColType::DT => SqlCell::Date(text),
                 ColType::RV => return Err(Error::Invalid("rowversion is not a DT data column")),
             },
         };
-        output.push(convert_cell(column, cell, year_offset)?);
+        output.push(cell_value(
+            column,
+            cell,
+            year_offset,
+            resolver.as_deref_mut(),
+        )?);
     }
     if !fields.is_empty() {
         return Err(Error::Invalid("unexpected SQL column"));
     }
     Ok(output)
+}
+
+pub(crate) fn cell_value(
+    column: &Column,
+    cell: SqlCell,
+    year_offset: i32,
+    resolver: Option<&mut Resolver<'_>>,
+) -> Result<ColumnValue, Error> {
+    if let (ColType::I, SqlCell::Binary(data), Some(resolve)) = (column.ty, &cell, resolver)
+        && let Some(reference) = crate::sql_blob::parse_reference(data)?
+    {
+        let parts = resolve(&reference).map_err(Error::StorageRead)?;
+        let payload = crate::sql_blob::resolve_single_part(&reference, parts)?;
+        let value = ColumnValue::Bytes(payload);
+        column
+            .check(&value)
+            .map_err(crate::sql_values::Error::Column)?;
+        return Ok(value);
+    }
+    Ok(convert_cell(column, cell, year_offset)?)
 }

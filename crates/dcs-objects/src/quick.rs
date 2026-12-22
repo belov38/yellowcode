@@ -41,7 +41,7 @@ fn enum_name(n: &Node, en: &str) -> Option<&'static str> {
         .map(|e| e.name_en())
 }
 
-pub(crate) fn title_of_name(name: &str) -> String {
+pub fn title_of_name(name: &str) -> String {
     name.split('.')
         .map(name_to_synonym)
         .collect::<Vec<_>>()

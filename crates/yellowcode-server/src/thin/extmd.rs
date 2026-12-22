@@ -5,7 +5,7 @@ use form_host::proto::extmd::{
     parse_multipart_file, parse_opersec_json,
 };
 
-use super::wire::{answer, empty, exception, xml};
+use super::wire::{answer, empty, exception, no_cache, xml};
 use super::{Live, ThinServer};
 use crate::service::{RequestData, ResponseData};
 
@@ -111,15 +111,10 @@ impl ThinServer {
                 .read()
                 .ok()
                 .is_some_and(|reg| reg.is_opersec_allowed(&sign, oper));
-            let body = if ok {
-                b"true".to_vec()
-            } else {
-                b"false".to_vec()
-            };
-            let mut r = answer(200, Some("application/json; charset=utf-8"), body);
-            r.headers
-                .push(("Content-Language".to_owned(), "ru".to_owned()));
-            r
+            let body = format!("{{\r\n\"mask\": {}\r\n}}", if ok { oper } else { 0 });
+            let mut r = answer(200, Some("application/json"), body.into_bytes());
+            r.headers.retain(|(k, _)| k != "Content-Language");
+            no_cache(r)
         }
     }
 

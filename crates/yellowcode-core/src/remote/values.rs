@@ -310,6 +310,7 @@ pub(super) fn to_json(v: &Value) -> Json {
         Value::EnumRef(e) => json!({"enum": [e.type_name().to_string(), e.name()]}),
         Value::Picture(name) => json!({ "picture": name }),
         Value::ErrorInfo(x) => json!({ "error_info": x }),
+        Value::ValueStorage(text) => json!({ "storage": text }),
         Value::SysEnum(t, name) => json!({"sysenum": [t.to_string(), name]}),
         Value::Ui { local, attrs, text } => {
             let part = |p: &onec_client::UiPart| match p {

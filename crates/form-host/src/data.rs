@@ -78,8 +78,44 @@ pub(crate) fn uo_ops() -> u64 {
     UO_OPS.with(Cell::get)
 }
 
-fn count_uo_op() {
-    UO_OPS.with(|c| c.set(c.get().wrapping_add(1)));
+fn count_uo_ops(n: u64) {
+    UO_OPS.with(|c| c.set(c.get().wrapping_add(n)));
+}
+
+pub(crate) fn count_filled(target: &Value) {
+    fn of(c: &FormColl) -> u64 {
+        let rows = c.rows.borrow();
+        let nested = rows
+            .iter()
+            .filter_map(|r| r.children.as_ref())
+            .filter(|c| c.len() > 0)
+            .map(|c| of(c))
+            .sum::<u64>();
+        1 + rows.len() as u64 + nested
+    }
+    if let Some(c) = target
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<FormColl>())
+    {
+        count_uo_ops(of(c));
+    }
+}
+
+fn exchanges(order: &[usize]) -> u64 {
+    let mut seen = vec![false; order.len()];
+    let mut cycles = 0;
+    for i in 0..order.len() {
+        if seen[i] {
+            continue;
+        }
+        cycles += 1;
+        let mut k = i;
+        while let Some(s) = seen.get_mut(k).filter(|s| !**s) {
+            *s = true;
+            k = order[k];
+        }
+    }
+    (order.len() - cycles) as u64
 }
 
 pub struct FormColl {
@@ -88,6 +124,7 @@ pub struct FormColl {
     columns: RefCell<Vec<String>>,
     defaults: RefCell<Vec<Value>>,
     types: RefCell<Vec<(String, Value)>>,
+    section_types: RefCell<Vec<(String, Value)>>,
     rows: Rc<RefCell<Vec<Rc<FormRow>>>>,
     view: RefCell<Option<Rc<FormColl>>>,
     ids: Rc<Cell<i64>>,
@@ -100,6 +137,9 @@ pub struct FormColl {
 type Columns = Vec<(String, Value)>;
 
 const LINE_NUMBER: MemberId = MemberId(u32::MAX);
+
+const LINE: &str = "НомерСтроки";
+const SOURCE_LINE: &str = "ИсходныйНомерСтроки";
 
 pub struct FormRow {
     t: TypeIdx,
@@ -160,6 +200,7 @@ fn coll_in(
         columns: RefCell::new(columns),
         defaults: RefCell::new(defaults),
         types: RefCell::new(Vec::new()),
+        section_types: RefCell::new(Vec::new()),
         rows: Rc::new(RefCell::new(Vec::new())),
         view: RefCell::new(None),
         ids,
@@ -302,6 +343,7 @@ impl FormColl {
             columns: RefCell::new(self.columns.borrow().clone()),
             defaults: RefCell::new(self.defaults.borrow().clone()),
             types: RefCell::new(self.types.borrow().clone()),
+            section_types: RefCell::new(self.section_types.borrow().clone()),
             rows: self.rows.clone(),
             view: RefCell::new(None),
             ids: self.ids.clone(),
@@ -503,24 +545,25 @@ fn key_name(_ex: &mut Execution, key: &Value) -> CallResult<String> {
 
 impl FormColl {
     fn columns_of(&self, list: &Value) -> CallResult<Vec<String>> {
-        let all = self.columns.borrow().clone();
-        let Value::String(s) = list else {
-            return Ok(all);
+        let plain = |c: &String| !self.nested.borrow().iter().any(|(n, _)| same(n, c));
+        let text = match list {
+            Value::Undefined => String::new(),
+            Value::String(s) => s.to_string_lossy(),
+            _ => return Err(bsl_stdlib::bind::type_mismatch(2).into()),
         };
+        if text.is_empty() {
+            return Ok(self.unloaded().into_iter().filter(plain).collect());
+        }
         let mut out = Vec::new();
-        for name in s
-            .to_string_lossy()
-            .split(',')
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-        {
-            let c = all.iter().find(|c| same(c, name)).ok_or_else(|| {
-                CallError::from(HostError::text(
-                    &format!("Колонка не найдена ({name})"),
-                    &format!("Column not found ({name})"),
-                ))
-            })?;
-            out.push(c.clone());
+        for name in text.split(',').filter(|n| !n.is_empty()) {
+            let c = self.column_of(name.trim())?;
+            if !plain(&c) {
+                continue;
+            }
+            if out.contains(&c) {
+                return Err(HostError::not_implemented(COLL, "Выгрузить (повтор колонки)").into());
+            }
+            out.push(c);
         }
         Ok(out)
     }
@@ -552,6 +595,7 @@ impl FormColl {
         ex.call_method(&table, "Сортировать", args, false)?;
         let old = self.rows.borrow().clone();
         let mut order = Vec::with_capacity(count);
+        let mut from = Vec::with_capacity(count);
         for k in 0..count {
             let line = ex.call_method(
                 &table,
@@ -564,52 +608,19 @@ impl FormColl {
                 _ => k,
             };
             order.push(old.get(i).cloned().ok_or_else(index_error)?);
+            from.push(i);
         }
         *self.rows.borrow_mut() = order;
+        count_uo_ops(exchanges(&from));
         Ok(())
     }
 
     fn find_rows(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-        let table = self.unload(ex, &[])?;
-        let cols = ex.get_member(&table, "Колонки")?;
-        let names = self.columns.borrow().clone();
-        let mut at = String::from("ПозицияСтроки");
-        while names.iter().any(|n| same(n, &at)) {
-            at.push('_');
-        }
-        ex.call_method(
-            &cols,
-            "Добавить",
-            &mut [Arg::Val(Value::from(at.as_str()))],
-            false,
-        )?;
-        for i in 0..self.len() {
-            let line = ex.call_method(
-                &table,
-                "Получить",
-                &mut [Arg::Val(Value::from(i as i64))],
-                true,
-            )?;
-            ex.set_member(&line, &at, Value::from(i as i64))?;
-        }
-        let found = ex.call_method(&table, "НайтиСтроки", args, true)?;
+        let filter = args::value(ex, args, 0)?;
+        let found = self.matching(ex, &filter)?;
         let out = ex.construct_by_name("Массив", &mut [])?;
-        let count = match ex.call_method(&found, "Количество", &mut [], true)? {
-            Value::Number(n) => n.trunc_to_i64_saturating().max(0) as usize,
-            _ => 0,
-        };
-        for k in 0..count {
-            let line = ex.call_method(
-                &found,
-                "Получить",
-                &mut [Arg::Val(Value::from(k as i64))],
-                true,
-            )?;
-            let i = match ex.get_member(&line, &at)? {
-                Value::Number(n) => n.trunc_to_i64_saturating().max(0) as usize,
-                _ => continue,
-            };
-            let row = self.row(i).ok_or_else(index_error)?;
+        for at in found {
+            let row = self.row(at).ok_or_else(index_error)?;
             ex.call_method(
                 &out,
                 "Добавить",
@@ -620,27 +631,126 @@ impl FormColl {
         Ok(out)
     }
 
+    fn matching(&self, ex: &mut Execution, filter: &Value) -> CallResult<Vec<usize>> {
+        let fields = match filter.as_object().map(|o| HostObject::type_id(&**o)) {
+            Some(t) if t == TypeId::of_catalog(type_idx("Структура")) => {
+                bsl_stdlib::structure_fields(filter)
+            }
+            _ => None,
+        }
+        .ok_or_else(|| bsl_stdlib::bind::type_mismatch(1))?;
+        let mut wanted = Vec::with_capacity(fields.len());
+        for (name, value) in fields {
+            wanted.push((self.column_of(&name)?, value));
+        }
+        let mut out = Vec::new();
+        let rows = self.rows.borrow().clone();
+        'rows: for (at, row) in rows.iter().enumerate() {
+            ex.charge(1)?;
+            for (c, value) in &wanted {
+                let cell = self.cell(row, at, c);
+                bsl_vm::ops::charge_equal(ex, &cell, value)?;
+                if matches!(cell, Value::Bool(_)) != matches!(value, Value::Bool(_))
+                    || !bsl_vm::ops::equal(&cell, value)
+                {
+                    continue 'rows;
+                }
+            }
+            out.push(at);
+        }
+        Ok(out)
+    }
+
+    fn unloaded(&self) -> Vec<String> {
+        let own = self.columns.borrow();
+        if !self.section.get() {
+            return own.clone();
+        }
+        std::iter::once(LINE)
+            .chain(
+                own.iter()
+                    .map(String::as_str)
+                    .filter(|c| !same(c, LINE) && !same(c, SOURCE_LINE)),
+            )
+            .chain(std::iter::once(SOURCE_LINE))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn column_of(&self, name: &str) -> CallResult<String> {
+        let mut all = self.unloaded().into_iter();
+        let other = other_name(name).or(same(name, "SourceLineNumber").then_some(SOURCE_LINE));
+        all.find(|c| same(c, name) || other.is_some_and(|o| same(c, o)))
+            .ok_or_else(|| HostError::text("Неизвестная колонка", "Unknown column").into())
+    }
+
+    fn cell(&self, row: &FormRow, at: usize, name: &str) -> Value {
+        if self.section.get() && name == LINE {
+            return Value::from(i64::try_from(at).map_or(0, |i| i + 1));
+        }
+        if self.section.get() && name == SOURCE_LINE {
+            return Value::from(row.source_line.get());
+        }
+        row.value(name).unwrap_or_default()
+    }
+
     fn unload(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let which = args::value(ex, args, 0)?;
+        let picked = self.rows_given(ex, &which)?;
         let list = args::value(ex, args, 1)?;
         let columns = self.columns_of(&list)?;
         let table = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
         let cols = ex.get_member(&table, "Колонки")?;
-        let types = self.types.borrow().clone();
+        let mut types = self.types.borrow().clone();
+        types.extend(self.section_types.borrow().iter().cloned());
         for c in &columns {
             let mut args = vec![Arg::Val(Value::from(c.as_str()))];
             if let Some((_, t)) = types.iter().find(|(n, _)| same(n, c)) {
                 args.push(Arg::Val(t.clone()));
+            } else if self.section.get() && (c == LINE || c == SOURCE_LINE) {
+                let number = ex.call_global("Тип", &mut [Arg::Val(Value::from("Число"))])?;
+                let list = ex.construct_by_name("Массив", &mut [])?;
+                ex.call_method(&list, "Добавить", &mut [Arg::Val(number)], false)?;
+                args.push(Arg::Val(
+                    ex.construct_by_name("ОписаниеТипов", &mut [Arg::Val(list)])?,
+                ));
+            } else {
+                args.push(Arg::Omitted);
             }
+            args.push(Arg::Val(Value::from("")));
+            args.push(Arg::Val(Value::from(20i64)));
             ex.call_method(&cols, "Добавить", &mut args, false)?;
         }
-        let picked: Vec<Rc<FormRow>> = match &which {
-            Value::Undefined => self.rows.borrow().clone(),
-            v => {
+        for at in picked {
+            let row = ex.call_method(&table, "Добавить", &mut [], true)?;
+            let Some((at, r)) = at.and_then(|at| Some((at, self.row(at)?))) else {
+                continue;
+            };
+            for c in &columns {
+                ex.set_member(&row, c, self.cell(&r, at, c))?;
+            }
+        }
+        Ok(table)
+    }
+
+    fn rows_given(&self, ex: &mut Execution, which: &Value) -> CallResult<Vec<Option<usize>>> {
+        let mismatch = || CallError::from(bsl_stdlib::bind::type_mismatch(1));
+        match which {
+            Value::Undefined => Ok((0..self.len()).map(Some).collect()),
+            v if v.as_object().map(|o| HostObject::type_id(&**o))
+                == Some(TypeId::of_catalog(type_idx("Массив"))) =>
+            {
                 let n = match ex.call_method(v, "Количество", &mut [], true)? {
                     Value::Number(n) => n.trunc_to_i64_saturating().max(0) as usize,
                     _ => 0,
                 };
+                let places: std::collections::HashMap<i64, usize> = self
+                    .rows
+                    .borrow()
+                    .iter()
+                    .enumerate()
+                    .map(|(at, r)| (r.id.get(), at))
+                    .collect();
                 let mut out = Vec::with_capacity(n);
                 for i in 0..n {
                     let item = ex.call_method(
@@ -649,31 +759,18 @@ impl FormColl {
                         &mut [Arg::Val(Value::from(i as i64))],
                         true,
                     )?;
-                    let row = item
+                    let id = item
                         .as_object()
                         .and_then(|o| o.as_any().downcast_ref::<FormRow>())
-                        .and_then(|r| {
-                            self.rows
-                                .borrow()
-                                .iter()
-                                .find(|x| x.id.get() == r.id.get())
-                                .cloned()
-                        })
-                        .ok_or_else(|| {
-                            HostError::text("Неверный тип параметра", "Invalid parameter type")
-                        })?;
-                    out.push(row);
+                        .filter(|r| r.t == type_idx(ROW))
+                        .map(|r| r.id.get())
+                        .ok_or_else(mismatch)?;
+                    out.push(places.get(&id).copied());
                 }
-                out
+                Ok(out)
             }
-        };
-        for r in picked {
-            let row = ex.call_method(&table, "Добавить", &mut [], true)?;
-            for c in &columns {
-                ex.set_member(&row, c, r.value(c).unwrap_or_default())?;
-            }
+            v => Ok(self.matching(ex, v)?.into_iter().map(Some).collect()),
         }
-        Ok(table)
     }
 
     fn load(&self, ex: &mut Execution, table: &Value) -> Result<(), Exception> {
@@ -736,11 +833,9 @@ impl HostObject for FormColl {
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let name = crate::names::member_ru(self.t, m).unwrap_or("");
-        if matches!(
-            name,
-            "Добавить" | "Вставить" | "Очистить" | "Удалить" | "Сортировать" | "Загрузить"
-        ) {
-            count_uo_op();
+        if matches!(name, "Добавить" | "Вставить" | "Очистить" | "Удалить")
+        {
+            count_uo_ops(1);
         }
         match name {
             "Количество" => Ok(Value::from(self.len() as i64)),
@@ -799,6 +894,7 @@ impl HostObject for FormColl {
             "Загрузить" => {
                 let table = args::value(ex, args, 0)?;
                 self.load(ex, &table)?;
+                count_uo_ops(1 + self.len() as u64);
                 Ok(Value::Undefined)
             }
             "ПолучитьРодителя" => Ok(self
@@ -1037,7 +1133,10 @@ pub(crate) fn record_manager_names(
 }
 
 fn is_section(ex: &Execution, v: &Value) -> bool {
-    applied_name(ex, v).is_some_and(|n| n.contains("ТабличнаяЧасть") && !n.contains("Строка"))
+    applied_name(ex, v).is_some_and(|n| {
+        n.contains("ТабличнаяЧасть") && !n.contains("Строка")
+            || n.starts_with("ПланСчетовВидыСубконто.")
+    })
 }
 
 fn is_value_tree(v: &Value) -> bool {
@@ -1078,6 +1177,20 @@ fn table_columns(ex: &mut Execution, t: &Value) -> Result<Vec<(String, Value)>, 
                 .and_then(|t| type_default(ex, &t))
                 .unwrap_or_default();
             out.push((s.to_string_lossy(), d));
+        }
+    }
+    Ok(out)
+}
+
+fn table_types(ex: &mut Execution, t: &Value) -> Result<Vec<(String, Value)>, Exception> {
+    let cols = ex.get_member(t, "Колонки")?;
+    let Value::Object(o) = &cols else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for c in rows_of(ex, o)? {
+        if let Value::String(s) = ex.get_member(&c, "Имя")? {
+            out.push((s.to_string_lossy(), ex.get_member(&c, "ТипЗначения")?));
         }
     }
     Ok(out)
@@ -1144,6 +1257,7 @@ fn to_form_read(ex: &mut Execution, v: &Value, source: Option<&Value>) -> Result
     for t in metadata_names(ex, v, "СтандартныеРеквизиты")
         .into_iter()
         .chain(metadata_names(ex, v, "Реквизиты"))
+        .chain(metadata_names(ex, v, "ПризнакиУчета"))
         .chain(metadata_names(ex, v, "ТабличныеЧасти"))
     {
         if !names.iter().any(|n| same(n, &t)) {
@@ -1179,6 +1293,12 @@ fn to_form_read(ex: &mut Execution, v: &Value, source: Option<&Value>) -> Result
         && let Ok(m) = ex.get_member(v, MOVEMENTS)
     {
         fields.push((MOVEMENTS.to_string(), m));
+    }
+    if applied_name(ex, v).is_some_and(|n| n.starts_with("ПланСчетовОбъект."))
+        && let Ok(kinds) = ex.get_member(v, EXT_DIMENSION_TYPES)
+    {
+        let kinds = section_to_form(ex, &kinds, None)?;
+        fields.push((EXT_DIMENSION_TYPES.to_string(), kinds));
     }
     if record {
         fields.push((
@@ -1224,12 +1344,15 @@ pub(crate) fn set_source_key(data: &Value, key: Value) -> bool {
     }
 }
 
+const EXT_DIMENSION_TYPES: &str = "ВидыСубконто";
+
 const MOVEMENTS: &str = "Движения";
 
 fn other_name(name: &str) -> Option<&'static str> {
     const PLATFORM: &[(&str, &str)] = &[
         (REPORT_COMPOSER, "SettingsComposer"),
         (REPORT_TYPE_ID, "ReportObjectTypeID"),
+        (EXT_DIMENSION_TYPES, "ExtDimensionTypes"),
     ];
     PLATFORM
         .iter()
@@ -1275,15 +1398,25 @@ fn report_type_id(ex: &Execution, v: &Value) -> Option<String> {
 fn section_to_form(
     ex: &mut Execution,
     v: &Value,
-    md: Option<Vec<(String, Value)>>,
+    md: Option<Vec<(String, Value, Option<Value>)>>,
 ) -> Result<Value, Exception> {
     let Value::Object(o) = v else {
         return Ok(v.clone());
     };
+    let mut types = Vec::new();
     let columns = match ex.call_method(v, "ВыгрузитьКолонки", &mut [], true) {
-        Ok(t) => table_columns(ex, &t)?,
+        Ok(t) => {
+            types = table_types(ex, &t)?;
+            table_columns(ex, &t)?
+        }
         Err(_) => match md {
-            Some(md) => md,
+            Some(md) => md
+                .into_iter()
+                .map(|(n, d, t)| {
+                    types.extend(t.map(|t| (n.clone(), t)));
+                    (n, d)
+                })
+                .collect(),
             None => {
                 let rows = rows_of(ex, o)?;
                 match rows.first() {
@@ -1298,6 +1431,7 @@ fn section_to_form(
     };
     let c = new_coll_with(columns.clone(), false);
     c.mark_section();
+    *c.section_types.borrow_mut() = types;
     fill_coll(ex, &c, o, &names(&columns))?;
     for (k, r) in c.rows().iter().enumerate() {
         r.source_line.set(i64::try_from(k).map_or(0, |k| k + 1));
@@ -1305,7 +1439,11 @@ fn section_to_form(
     Ok(Value::Object(c))
 }
 
-fn section_columns(ex: &mut Execution, v: &Value, name: &str) -> Option<Vec<(String, Value)>> {
+fn section_columns(
+    ex: &mut Execution,
+    v: &Value,
+    name: &str,
+) -> Option<Vec<(String, Value, Option<Value>)>> {
     let md = ex.call_method(v, "Метаданные", &mut [], true).ok()?;
     let sections = ex.get_member(&md, "ТабличныеЧасти").ok()?;
     let section = ex.get_member(&sections, name).ok()?;
@@ -1315,11 +1453,12 @@ fn section_columns(ex: &mut Execution, v: &Value, name: &str) -> Option<Vec<(Str
     let mut columns = Vec::new();
     for c in rows_of(ex, &cols).ok()? {
         if let Ok(Value::String(cn)) = ex.get_member(&c, "Имя") {
-            let d = ex
-                .get_member(&c, "Тип")
-                .and_then(|t| type_default(ex, &t))
+            let t = ex.get_member(&c, "Тип").ok();
+            let d = t
+                .as_ref()
+                .and_then(|t| type_default(ex, t).ok())
                 .unwrap_or_default();
-            columns.push((cn.to_string_lossy(), d));
+            columns.push((cn.to_string_lossy(), d, t));
         }
     }
     Some(columns)
@@ -1487,20 +1626,24 @@ pub fn from_metadata(
             let Value::String(n) = ex.get_member(&r, "Имя")? else {
                 continue;
             };
+            let mut types = Vec::new();
             let mut columns = Vec::new();
             if let Value::Object(cols) = ex.get_member(&r, "Реквизиты")? {
                 for c in rows_of(ex, &cols)? {
                     if let Value::String(cn) = ex.get_member(&c, "Имя")? {
-                        let d = ex
-                            .get_member(&c, "Тип")
-                            .and_then(|t| type_default(ex, &t))
+                        let t = ex.get_member(&c, "Тип").ok();
+                        let d = t
+                            .as_ref()
+                            .and_then(|t| type_default(ex, t).ok())
                             .unwrap_or_default();
+                        types.extend(t.map(|t| (cn.to_string_lossy(), t)));
                         columns.push((cn.to_string_lossy(), d));
                     }
                 }
             }
             let section = new_coll_with(columns, false);
             section.mark_section();
+            *section.section_types.borrow_mut() = types;
             fields.push((n.to_string_lossy(), Value::Object(section)));
         }
     }
@@ -1815,6 +1958,7 @@ pub(crate) fn register(reg: &mut Registry) {
             let v = args::value(ex, args, 0)?;
             let target = args::value(ex, args, 1)?;
             if fill_form(ex, &v, &target)? {
+                count_filled(&target);
                 Ok(Value::Undefined)
             } else {
                 Err(not_form_data())

@@ -275,10 +275,15 @@ pub fn temp_storage_file(ex: &mut Execution, uuid: &str) -> Result<TempFile, Str
             &mut [bsl_vm::Arg::Val(Value::from(address.as_str()))],
         )
         .map_err(|e| format!("the temporary storage {address}: {}", super::exc_text(&e)))?;
-    let Some(bytes) = bsl_stdlib::values::binary_data_bytes(&v) else {
-        return Err(format!(
-            "the value of the temporary storage {address} that is not binary data"
-        ));
+    let of_picture = super::query::is_of(&v, "Картинка");
+    let data;
+    let bytes: &[u8] = if of_picture {
+        data = picture_data(ex, &v).map_err(|e| format!("the picture of {address}: {e}"))?;
+        bsl_stdlib::values::binary_data_bytes(&data).unwrap_or_default()
+    } else {
+        bsl_stdlib::values::binary_data_bytes(&v).ok_or_else(|| {
+            format!("the value of the temporary storage {address} that is not binary data")
+        })?
     };
     let svg = bytes
         .iter()
@@ -303,6 +308,8 @@ pub fn temp_storage_file(ex: &mut Execution, uuid: &str) -> Result<TempFile, Str
         ("application/octet-stream", "picture.emf".to_string(), true)
     } else if bytes.starts_with(&[0xd7, 0xcd, 0xc6, 0x9a]) || bytes.starts_with(&[1, 0, 9, 0]) {
         ("application/octet-stream", "picture.wmf".to_string(), true)
+    } else if bytes.starts_with(b"PK\x03\x04") && of_picture {
+        picture("application/zip", "zip")
     } else if bytes.starts_with(b"PK\x03\x04") {
         ("application/zip", "untitled".to_string(), false)
     } else if bytes.starts_with(b"%PDF") {
@@ -321,6 +328,19 @@ pub fn temp_storage_file(ex: &mut Execution, uuid: &str) -> Result<TempFile, Str
         attachment,
         etag,
     })
+}
+
+fn picture_data(ex: &mut Execution, v: &Value) -> Result<Value, String> {
+    let transparent = bsl_stdlib::picture_bytes(v).is_some_and(|(_, transparent)| transparent);
+    let data = ex
+        .call_method(v, "ПолучитьДвоичныеДанные", &mut [], true)
+        .map_err(|e| super::exc_text(&e))?;
+    if transparent
+        && bsl_stdlib::values::binary_data_bytes(&data).is_some_and(|b| !b.starts_with(b"GIF8"))
+    {
+        return Err("a transparent background".to_string());
+    }
+    Ok(data)
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -458,4 +478,34 @@ pub(super) fn get_file(ex: &mut Execution, path: &str) -> Result<Vec<u8>, QueryE
                 "files: a value of the temporary storage that is no binary data".into(),
             )
         })
+}
+
+pub(super) fn get_from_temp_storage(
+    ex: &mut Execution,
+    cfg: &md_model::Configuration,
+    path: &str,
+) -> Result<String, QueryError> {
+    let id = path
+        .strip_prefix("/e1cib/files/")
+        .and_then(|a| a.split(['?', '&']).next())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| QueryError::Request(format!("files: {path}")))?;
+    let address = format!("e1cib/tempstorage/{id}");
+    let value = ex
+        .call_global(
+            "ПолучитьИзВременногоХранилища",
+            &mut [Arg::Val(Value::from(address.as_str()))],
+        )
+        .map_err(fail)?;
+    let mut body = String::new();
+    super::call::write_typed(&mut body, ex, cfg, "response", &value, 1)?;
+    let body = body.replacen(
+        "<response",
+        "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"",
+        1,
+    );
+    Ok(format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>{body}"
+    ))
 }

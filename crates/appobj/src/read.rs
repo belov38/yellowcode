@@ -413,6 +413,22 @@ pub(crate) fn catalog_std_default(
 }
 
 fn convert(app: &Application, f: &FieldDef, v: &FieldValue) -> Result<Value, HostError> {
+    if f.std == Some(StdAttr::AccountType)
+        && let FieldValue::Number(n) = v
+        && let Some(name) = query_ir::convert::number_to_q(n)
+            .to_i64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| ["Active", "Passive", "ActivePassive"].get(i))
+        && let Some(t) = platform_catalog::catalog().find_type("AccountType")
+        && let Some(place) = platform_catalog::catalog()
+            .type_info(t)
+            .values
+            .iter()
+            .position(|v| v.name_en == *name)
+            .and_then(|i| u32::try_from(i).ok())
+    {
+        return crate::queryhost::sys_enum_value(t, place);
+    }
     let out = from_field(app, f, v)?;
     Ok(match (f.std, out) {
         (Some(StdAttr::IsFolder), Value::Bool(b)) => Value::Bool(!b),

@@ -54,11 +54,16 @@ pub(super) fn text(app: &Application, ex: &mut Execution, p: &PresentationInput)
                 return None;
             }
             let field = |role| p.fields.iter().find(|(r, _)| *r == role).map(|(_, v)| v);
-            let QValue::String(number) = field(StdRole::Number)? else {
-                return None;
+            let number = match field(StdRole::Number)? {
+                QValue::String(number) => number.clone(),
+                n @ QValue::Number(_) => {
+                    let n = super::to_value(app, n, None).ok()?;
+                    QStr::from_str(&ex.present(&n).ok()?.to_string_lossy())
+                }
+                _ => return None,
             };
             let date = super::to_value(app, field(StdRole::Date)?, None).ok()?;
-            let date = ex.present(&date).ok()?;
+            let date = crate::present::date_text(ex, app, obj, &date).ok()?;
             let lang = &app.model().lang_code;
             let title = crate::types::localized(&def.object_presentation, lang).map_or_else(
                 || crate::types::synonym(&def.synonym, &def.name, lang),

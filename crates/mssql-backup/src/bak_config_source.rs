@@ -990,6 +990,18 @@ pub fn stage_config<S: PageSource>(
     staging_dir: &Path,
     options: &Options,
 ) -> Result<Staged, Error> {
+    stage_config_with(reader, tables, staging_dir, options, |year_offset| {
+        Builder::new_in(year_offset, SPOOL_LIMITS, staging_dir)
+    })
+}
+
+pub fn stage_config_with<S: PageSource>(
+    reader: &mut PageReader<S>,
+    tables: &Tables,
+    staging_dir: &Path,
+    options: &Options,
+    builder: impl FnOnce(i32) -> Result<Builder, sql_config_spool::Error>,
+) -> Result<Staged, Error> {
     let row_options = if options.accept_unreleased_versions {
         RowOptions::accepting_unreleased_versions()
     } else {
@@ -1007,7 +1019,7 @@ pub fn stage_config<S: PageSource>(
     parts.sort_unstable_by(|a, b| compare_names(&a.name, &b.name).then(a.part_no.cmp(&b.part_no)));
     check_names_apart(&parts)?;
 
-    let mut builder = Builder::new_in(year_offset, SPOOL_LIMITS, staging_dir)?;
+    let mut builder = builder(year_offset)?;
     let mut summary = Summary {
         year_offset,
         files: 0,

@@ -197,6 +197,47 @@ pub(crate) fn common_binary(
     }
 }
 
+pub fn component_template(app: &Application, full_name: &str) -> Result<Option<Vec<u8>>, String> {
+    let common = full_name.split_once('.').and_then(|(kind, name)| {
+        let kind = fold_name(kind);
+        (kind == fold_name("ОбщийМакет") || kind == fold_name("CommonTemplate"))
+            .then(|| fold_name(name))
+    });
+    let id = match &common {
+        Some(name) => app
+            .model()
+            .config
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::CommonTemplate && fold_name(&o.name) == *name)
+            .map(|o| o.id),
+        None => match app.model().find_full_name(full_name) {
+            Some(MdPath::Template(o, i)) => source(app, o)
+                .and_then(|src| src.templates.get(i))
+                .filter(|t| t.kind == SubKind::Template)
+                .map(|t| t.id),
+            _ => None,
+        },
+    };
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let reader = app
+        .options()
+        .templates
+        .as_ref()
+        .ok_or("the bodies of the templates are not available")?;
+    let Some(t) = reader.read(id, common.is_some())? else {
+        return Ok(None);
+    };
+    Ok(match t.kind {
+        Some(TemplateType::BinaryData | TemplateType::AddIn) => {
+            file(&t, "Template.bin").map(<[u8]>::to_vec)
+        }
+        _ => None,
+    })
+}
+
 fn file<'a>(t: &'a Template, suffix: &str) -> Option<&'a [u8]> {
     t.files
         .iter()

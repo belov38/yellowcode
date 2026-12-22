@@ -18,6 +18,7 @@ pub(crate) struct DetailColumn {
 pub(crate) struct DetailPlan {
     pub columns: Vec<DetailColumn>,
     pub no_fix_top: bool,
+    pub template: Option<&'static crate::appearance::Template>,
 }
 
 pub(crate) fn is_detail(ex: &mut Execution, item: &Value) -> CallResult<bool> {
@@ -99,6 +100,7 @@ pub(crate) fn plan(
     Ok(DetailPlan {
         columns,
         no_fix_top: false,
+        template: None,
     })
 }
 
@@ -544,12 +546,16 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, d: &DetailPlan) -> CallRe
     })
 }
 
-fn width_of<'a>(title: &str, texts: impl Iterator<Item = &'a str>) -> u32 {
+fn width_in<'a>(
+    head: crate::widths::Face,
+    title: &str,
+    texts: impl Iterator<Item = &'a str>,
+) -> u32 {
     let text = texts
         .map(|t| crate::widths::text_width(crate::widths::Face::Arial8, t))
         .max()
         .unwrap_or(0);
-    crate::widths::title_width(crate::widths::Face::Arial10, title).max(text)
+    crate::widths::title_width(head, title).max(text)
 }
 
 pub(crate) fn write(
@@ -561,25 +567,46 @@ pub(crate) fn write(
     details: Option<&crate::details::DetailsData>,
 ) -> CallResult<()> {
     let id = || -> Option<u32> { details.map(crate::details::DetailsData::new_number) };
-    let header = format_of(&Look {
-        font: true,
-        placement: Some("Wrap"),
-        quick_change: true,
-        ..Look::default()
-    });
+    let header = match d.template {
+        Some(t) => crate::appearance::format(
+            t.area("TableHeader", 0),
+            &crate::appearance::Cut {
+                placement: Some("Wrap"),
+                ..Default::default()
+            },
+        ),
+        None => format_of(&Look {
+            font: true,
+            placement: Some("Wrap"),
+            quick_change: true,
+            ..Look::default()
+        }),
+    };
     let looks: Vec<Rc<sheet_doc::model::Format>> = c
         .numbers
         .iter()
         .enumerate()
         .map(|(i, n)| {
-            format_of(&Look {
-                small: true,
-                right: n.is_some(),
-                placement: Some("Wrap"),
-                indent: (i == 0).then_some(0),
-                format: n.filter(|s| *s > 0).map(|s| format!("ЧДЦ={s}")),
-                ..Look::default()
-            })
+            let format = n.filter(|s| *s > 0).map(|s| format!("ЧДЦ={s}"));
+            match d.template {
+                Some(t) => crate::appearance::format(
+                    t.area("Detail", 0),
+                    &crate::appearance::Cut {
+                        right: n.is_some(),
+                        placement: Some("Wrap"),
+                        indent: (i == 0).then_some(0),
+                        format,
+                    },
+                ),
+                None => format_of(&Look {
+                    small: true,
+                    right: n.is_some(),
+                    placement: Some("Wrap"),
+                    indent: (i == 0).then_some(0),
+                    format,
+                    ..Look::default()
+                }),
+            }
         })
         .collect();
     let mut sheet = Sheet {
@@ -601,7 +628,15 @@ pub(crate) fn write(
             .cells
             .insert(u32::try_from(col).unwrap_or(u32::MAX), cell);
     };
-    let top = crate::output::head_block(ex, &mut sheet, title, &[], None, false)?;
+    let top = crate::output::head_block_styled(
+        ex,
+        &mut sheet,
+        title,
+        &[],
+        None,
+        false,
+        d.template.and_then(|t| t.area("Title", 1)),
+    )?;
     let _group = id();
     for (i, col) in d.columns.iter().enumerate() {
         put(&mut sheet, top, i, &col.title, &header, None);
@@ -637,6 +672,10 @@ pub(crate) fn write(
         r += 1;
     }
     sheet.height = r;
+    let head_face = match d.template {
+        Some(t) => crate::appearance::face(t.area("TableHeader", 0)),
+        None => crate::widths::Face::Arial10,
+    };
     let mut columns = ColumnSet {
         size: u32::try_from(d.columns.len()).unwrap_or(u32::MAX),
         ..ColumnSet::default()
@@ -645,7 +684,7 @@ pub(crate) fn write(
         let texts = c.rows.iter().filter_map(|r| r.get(i).map(String::as_str));
         columns.items.insert(
             u32::try_from(i).unwrap_or(u32::MAX),
-            width_format(width_of(&col.title, texts)),
+            width_format(width_in(head_face, &col.title, texts)),
         );
     }
     sheet.columns.push(columns);

@@ -82,17 +82,70 @@ struct ListState {
     restricted: std::cell::Cell<bool>,
     restrictions: RefCell<[Vec<String>; 3]>,
     mutations: std::cell::Cell<ListMutations>,
+    ops: std::cell::Cell<ListOps>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct ListOps {
+    pub query_text: u32,
+    pub main_table: u32,
+    pub manual_query: u32,
+    pub other: u32,
+    pub autofill: u32,
+    pub restrictions: u32,
+    pub direct: u32,
+    pub refresh: u32,
+}
+
+impl ListOps {
+    pub(crate) fn since(&self, before: &ListOps) -> ListOps {
+        ListOps {
+            query_text: self.query_text - before.query_text,
+            main_table: self.main_table - before.main_table,
+            manual_query: self.manual_query - before.manual_query,
+            other: self.other - before.other,
+            autofill: self.autofill - before.autofill,
+            restrictions: self.restrictions - before.restrictions,
+            direct: self.direct - before.direct,
+            refresh: self.refresh - before.refresh,
+        }
+    }
+
+    pub(crate) fn of_list(&self) -> bool {
+        ListOps {
+            refresh: 0,
+            ..*self
+        } != ListOps::default()
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Created {
     pub parent: Option<String>,
     pub before: Option<String>,
+    pub offset: i32,
+}
+
+pub(crate) fn created_span(it: &ItemObject) -> i32 {
+    if it.is_type("ТаблицаФормы") {
+        return 21;
+    }
+    if it.is_type("ГруппаФормы") || it.is_type("КнопкаФормы") {
+        2
+    } else if it.is_type("ДекорацияФормы") {
+        3
+    } else {
+        4
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum ItemOp {
     Create(String),
+    Delete {
+        item: String,
+        offset: i32,
+    },
     Move {
         item: String,
         parent: Option<String>,
@@ -101,10 +154,11 @@ pub(crate) enum ItemOp {
     },
 }
 
+pub(crate) type ItemPlace = (String, Option<String>, usize);
+
 pub struct ItemsObject {
     t: TypeIdx,
     items: RefCell<Vec<Rc<ItemObject>>>,
-    reordered: std::cell::Cell<bool>,
     me: std::rc::Weak<ItemsObject>,
     form: RefCell<Option<std::rc::Weak<dyn HostObject>>>,
     top_children: RefCell<std::rc::Weak<ItemsObject>>,
@@ -135,14 +189,14 @@ fn type_of(kind: &ItemKind) -> &'static str {
 fn ext_of(kind: &ItemKind, list: bool) -> Option<TypeIdx> {
     let en = match kind {
         ItemKind::InputField => "Extension for a text box",
-        ItemKind::CheckBoxField => "Extension for a check box field",
+        ItemKind::CheckBoxField => "Extension for a check box",
         ItemKind::LabelField => {
             return crate::names::type_en_having("Extension for a label", "РежимПароля");
         }
         ItemKind::PictureField => {
             return crate::names::type_en_having("Extension for a picture", "КартинкаЗначений");
         }
-        ItemKind::RadioButtonField => "Extension for a radio button field",
+        ItemKind::RadioButtonField => "Extension for a radio button",
         ItemKind::SpreadSheetDocumentField => "Extension for a spreadsheet document",
         ItemKind::LabelDecoration => "Extension for a label",
         ItemKind::PictureDecoration => {
@@ -160,7 +214,7 @@ fn ext_of(kind: &ItemKind, list: bool) -> Option<TypeIdx> {
         ItemKind::ViewStatusAddition => "Extension for a view status representation",
         ItemKind::ColumnGroup => "Extension for a group of columns",
         ItemKind::Table if list => "Form table extension for dynamic list",
-        ItemKind::Stub(s) if s == "CalendarField" => "Extension for a calendar field",
+        ItemKind::Stub(s) if s == "CalendarField" => "Extension for a calendar",
         ItemKind::Stub(s) if s == "PlannerField" => "Extension for a planner",
         ItemKind::Stub(s) if s == "ChartField" => "Extension for a chart",
         ItemKind::Pages => {
@@ -211,7 +265,6 @@ pub(crate) fn dynamic_list(
         children: Rc::new(ItemsObject {
             t: type_idx("ЭлементыФормы"),
             items: RefCell::new(Vec::new()),
-            reordered: std::cell::Cell::new(false),
             me: std::rc::Weak::new(),
             form: RefCell::new(None),
             top_children: RefCell::new(std::rc::Weak::new()),
@@ -224,6 +277,7 @@ pub(crate) fn dynamic_list(
             restricted: std::cell::Cell::new(false),
             restrictions: RefCell::new(Default::default()),
             mutations: std::cell::Cell::new(ListMutations::default()),
+            ops: std::cell::Cell::new(ListOps::default()),
         }),
         choices: Vec::new(),
         described_choices: RefCell::new(None),
@@ -316,6 +370,7 @@ impl ItemObject {
             ex.set_member(&it, "Использование", Value::Bool(false))?;
         }
         dcs_objects::reset_composer_notifications(&composer);
+        dcs_objects::reset_composer_changes(&composer);
         if let Some(cfg) = self.list.as_ref().and_then(|l| l.cfg.clone()) {
             dcs_objects::set_fields_host(
                 &composer,
@@ -372,6 +427,10 @@ impl ItemObject {
             m.direct = m.direct.saturating_add(1);
             m.source_reset = true;
             list.mutations.set(m);
+            let mut ops = list.ops.get();
+            ops.restrictions += 1;
+            ops.direct += 1;
+            list.ops.set(ops);
             if n > 0 {
                 list.restricted.set(true);
                 let k = RESTRICTIONS.iter().position(|r| *r == name).unwrap_or(0);
@@ -384,6 +443,23 @@ impl ItemObject {
         }
         Ok(Value::Undefined)
     }
+}
+
+pub(crate) fn list_ops(v: &Value) -> Option<ListOps> {
+    let Value::Object(o) = v else {
+        return None;
+    };
+    let item = o.as_any().downcast_ref::<ItemObject>()?;
+    item.list.as_ref().map(|l| l.ops.get())
+}
+
+pub(crate) fn list_composer(v: &Value) -> Option<Value> {
+    let Value::Object(o) = v else {
+        return None;
+    };
+    let item = o.as_any().downcast_ref::<ItemObject>()?;
+    item.list.as_ref()?;
+    item.prop(COMPOSER)
 }
 
 pub(crate) fn list_changes_delta(v: &Value) -> u32 {
@@ -669,7 +745,6 @@ fn make_predefined_context_menu(
         children: Rc::new(ItemsObject {
             t: type_idx("ЭлементыФормы"),
             items: RefCell::new(Vec::new()),
-            reordered: std::cell::Cell::new(false),
             me: std::rc::Weak::new(),
             form: RefCell::new(None),
             top_children: RefCell::new(std::rc::Weak::new()),
@@ -789,7 +864,6 @@ fn make(
         children: Rc::new(ItemsObject {
             t: type_idx("ЭлементыФормы"),
             items: RefCell::new(direct[..item.children.len()].to_vec()),
-            reordered: std::cell::Cell::new(false),
             me: std::rc::Weak::new(),
             form: RefCell::new(None),
             top_children: RefCell::new(std::rc::Weak::new()),
@@ -840,7 +914,6 @@ pub(crate) fn all_items(
         ItemsObject {
             t: type_idx("ВсеЭлементыФормы"),
             items: RefCell::new(all),
-            reordered: std::cell::Cell::new(false),
             me: me.clone(),
             form: RefCell::new(None),
             top_children: RefCell::new(std::rc::Weak::new()),
@@ -1033,7 +1106,6 @@ impl ItemsObject {
             children: Rc::new(ItemsObject {
                 t: type_idx("ЭлементыФормы"),
                 items: RefCell::new(Vec::new()),
-                reordered: std::cell::Cell::new(false),
                 me: std::rc::Weak::new(),
                 form: RefCell::new(None),
                 top_children: RefCell::new(std::rc::Weak::new()),
@@ -1042,6 +1114,7 @@ impl ItemsObject {
             created: Some(Created {
                 parent: group.clone(),
                 before: before.clone(),
+                offset: self.next_created_offset(),
             }),
             list: None,
             choices: Vec::new(),
@@ -1139,9 +1212,19 @@ impl ItemsObject {
             .borrow_mut()
             .retain(|x| !subtree.iter().any(|n| same(&x.name, n)));
         let mut ops = self.ops.borrow_mut();
+        let created_here = ops
+            .iter()
+            .find_map(|op| match op {
+                ItemOp::Create(n) if same(n, &it.name) => Some(true),
+                ItemOp::Move { item, .. } if same(item, &it.name) => Some(false),
+                ItemOp::Delete { item, .. } if same(item, &it.name) => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
         ops.retain(|op| match op {
             ItemOp::Create(n) => !subtree.iter().any(|d| same(n, d)),
             ItemOp::Move { item, .. } => !subtree.iter().any(|d| same(item, d)),
+            ItemOp::Delete { .. } => true,
         });
         for op in ops.iter_mut() {
             if let ItemOp::Move {
@@ -1164,7 +1247,59 @@ impl ItemsObject {
                 }
             }
         }
+        if !created_here && let Some(c) = &it.created {
+            ops.push(ItemOp::Delete {
+                item: it.name.clone(),
+                offset: c.offset,
+            });
+        }
         Ok(Value::Undefined)
+    }
+
+    fn next_created_offset(&self) -> i32 {
+        self.items
+            .borrow()
+            .iter()
+            .filter_map(|i| i.created.as_ref().map(|c| c.offset + created_span(i)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn begin_answer(&self) {
+        self.ops.borrow_mut().clear();
+    }
+
+    pub(crate) fn has_structure_changes(&self) -> bool {
+        self.ops
+            .borrow()
+            .iter()
+            .any(|op| matches!(op, ItemOp::Move { .. } | ItemOp::Delete { .. }))
+    }
+
+    pub(crate) fn places(&self) -> Vec<ItemPlace> {
+        let top = self.top_children.borrow().upgrade();
+        self.items
+            .borrow()
+            .iter()
+            .map(|i| {
+                let parent = i.parent.borrow().upgrade();
+                let index = match (&parent, &top) {
+                    (Some(p), _) => p
+                        .children
+                        .items
+                        .borrow()
+                        .iter()
+                        .position(|x| Rc::ptr_eq(x, i)),
+                    (None, Some(t)) => t.items.borrow().iter().position(|x| Rc::ptr_eq(x, i)),
+                    (None, None) => None,
+                };
+                (
+                    i.name.clone(),
+                    parent.map(|p| p.name.clone()),
+                    index.unwrap_or(usize::MAX),
+                )
+            })
+            .collect()
     }
 
     fn move_item(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
@@ -1313,7 +1448,6 @@ impl ItemsObject {
             after_before,
             kind_change,
         });
-        self.reordered.set(true);
         Ok(Value::Undefined)
     }
 }
@@ -1448,14 +1582,6 @@ impl ItemsObject {
         }
     }
 
-    pub(crate) fn reordered(&self) -> bool {
-        self.reordered.get()
-    }
-
-    pub(crate) fn clear_reordered(&self) {
-        self.reordered.set(false);
-    }
-
     pub(crate) fn item_ops(&self) -> Vec<ItemOp> {
         self.ops.borrow().clone()
     }
@@ -1471,7 +1597,6 @@ impl ItemsObject {
         let top = Rc::new(ItemsObject {
             t: type_idx("ЭлементыФормы"),
             items: RefCell::new(names.iter().filter_map(|n| self.by_name(n)).collect()),
-            reordered: std::cell::Cell::new(false),
             me: std::rc::Weak::new(),
             form: RefCell::new(None),
             top_children: RefCell::new(std::rc::Weak::new()),
@@ -1615,7 +1740,12 @@ impl ItemObject {
                         Err(_) => return Ok(false),
                     }
                 }
-                None => return Ok(false),
+                None => {
+                    return Ok(matches!(
+                        crate::proto::picture_kind(ex, v),
+                        crate::proto::PictureKind::Empty
+                    ));
+                }
             },
         };
         let text = |ex: &mut Execution, x: &Value| -> CallResult<Option<String>> {
@@ -1685,6 +1815,34 @@ impl ItemObject {
         true
     }
 
+    pub(crate) fn button_group_representation(&self) -> Option<String> {
+        let mut cur = self.parent.borrow().upgrade();
+        while let Some(p) = cur {
+            let button_group = p.is_type("ГруппаФормы")
+                && p.prop("Вид").is_some_and(|v| {
+                    matches!(
+                        bsl_stdlib::api::system_enum_names(&v),
+                        Some(("FormGroupType", "ButtonGroup"))
+                    )
+                });
+            if !button_group {
+                return None;
+            }
+            match p
+                .prop("Отображение")
+                .as_ref()
+                .and_then(bsl_stdlib::api::system_enum_names)
+            {
+                Some(("ButtonGroupRepresentation", r)) if r != "Auto" => {
+                    return Some(r.to_string());
+                }
+                _ => {}
+            }
+            cur = p.parent.borrow().upgrade();
+        }
+        None
+    }
+
     pub(crate) fn is_container(&self) -> bool {
         self.is_type("ГруппаФормы")
             || self.is_type("ТаблицаФормы")
@@ -1738,6 +1896,14 @@ impl ItemObject {
     fn live_parent_class(&self) -> u8 {
         let parent = self.parent.borrow().upgrade();
         container_class(parent.as_deref())
+    }
+
+    pub(crate) fn has_described_choices(&self) -> bool {
+        !self.choices.is_empty()
+    }
+
+    pub(crate) fn described_choice_items(&self) -> Option<Vec<(Value, String, bool)>> {
+        self.described_choices.borrow().clone()
     }
 
     pub(crate) fn choice_list_as_described(&self) -> bool {
@@ -2113,34 +2279,45 @@ impl HostObject for ItemObject {
             && let Some(list) = &self.list
         {
             let mut m = list.mutations.get();
+            let mut ops = list.ops.get();
+            let direct = m.direct;
             let changed = !old.as_ref().is_some_and(|o| bsl_vm::ops::equal(o, &v));
             match name {
                 "ТекстЗапроса" => {
                     m.direct = m.direct.saturating_add(1);
                     m.source_reset = true;
+                    ops.query_text += 1;
                 }
                 "ОсновнаяТаблица" => {
                     m.direct = m.direct.saturating_add(1);
                     if changed {
                         m.source_events = m.source_events.saturating_add(1);
                     }
+                    ops.main_table += 1;
                 }
                 "ДинамическоеСчитываниеДанных" | "ВидКлюча" => {
                     if changed {
                         m.direct = m.direct.saturating_add(1);
+                        ops.other += 1;
                     }
                 }
                 "ПроизвольныйЗапрос" => {
                     if changed && matches!(v, Value::Bool(false)) {
                         m.direct = m.direct.saturating_add(1);
                     }
+                    if changed {
+                        ops.manual_query += 1;
+                    }
                 }
                 "АвтоЗаполнениеДоступныхПолей" => {
                     m.direct = m.direct.saturating_add(1);
+                    ops.autofill += 1;
                 }
                 _ => {}
             }
+            ops.direct += m.direct - direct;
             list.mutations.set(m);
+            list.ops.set(ops);
         }
         drop(old);
         Ok(())
@@ -2186,18 +2363,16 @@ impl HostObject for ItemObject {
                         None => None,
                     };
                 }
-                let list = !path.is_empty()
-                    && value.as_ref().and_then(Value::as_object).is_some_and(|o| {
-                        o.as_any()
-                            .downcast_ref::<ItemObject>()
-                            .is_some_and(|i| i.t == type_idx("ДинамическийСписок"))
-                    });
-                if list {
-                    return Err(HostError::not_implemented(
-                        "ТаблицаФормы",
-                        "Обновить: динамический список на сервере",
-                    )
-                    .into());
+                if !path.is_empty()
+                    && let Some(list) = value
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .and_then(|o| o.as_any().downcast_ref::<ItemObject>())
+                        .and_then(|i| i.list.as_ref())
+                {
+                    let mut ops = list.ops.get();
+                    ops.refresh += 1;
+                    list.ops.set(ops);
                 }
                 Ok(Value::Undefined)
             }

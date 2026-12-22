@@ -32,6 +32,7 @@ enum Op {
     Unload,
     UnloadColumn,
     Later,
+    Sort,
 }
 
 struct Method {
@@ -84,7 +85,7 @@ const METHODS: &[Method] = &[
     m("Найти", "Find", true, 1, Some(2), Op::Find),
     m("НайтиСтроки", "FindRows", true, 1, Some(1), Op::FindRows),
     m("Итог", "Total", true, 1, Some(1), Op::Total),
-    m("Сортировать", "Sort", false, 0, None, Op::Later),
+    m("Сортировать", "Sort", false, 1, Some(2), Op::Sort),
 ];
 
 fn internal(text: &str) -> HostError {
@@ -93,6 +94,16 @@ fn internal(text: &str) -> HostError {
 
 fn off_bound() -> HostError {
     HostError::key(bsl_stdlib::bind::msg::RANGE)
+}
+
+fn value_mismatch(n: usize) -> HostError {
+    let mut e = HostError::key(bsl_stdlib::bind::msg::VALUE_MISMATCH);
+    e.msg = bsl_vm::error::MsgRef::Key(bsl_vm::error::MsgKey {
+        key: bsl_stdlib::bind::msg::VALUE_MISMATCH,
+        args: vec![n.to_string()],
+        suffix: String::new(),
+    });
+    e
 }
 
 pub(crate) fn not_writable(name: &str) -> HostError {
@@ -389,6 +400,140 @@ impl ObjTab {
         Ok(Value::Undefined)
     }
 
+    fn sort(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let selector = crate::meta::arg_value(ex, args, 0)?;
+        let Value::String(selector) = selector else {
+            return Err(crate::meta::type_mismatch(1).into());
+        };
+        if args.len() > 1 {
+            let compare = crate::meta::arg_value(ex, args, 1)?;
+            let compare_values = compare.as_object().is_some()
+                && ex
+                    .runtime()
+                    .types()
+                    .name(compare.type_id(), bsl_vm::Lang::Ru)
+                    == "СравнениеЗначений";
+            if !matches!(compare, Value::Undefined) && !compare_values {
+                return Err(crate::meta::type_mismatch(2).into());
+            }
+        }
+        let def = self.def()?;
+        let is_space = |u: &u16| char::from_u32(u32::from(*u)).is_some_and(char::is_whitespace);
+        let mut columns: Vec<(usize, bool)> = Vec::new();
+        let mut line_number = false;
+        for piece in selector.units().split(|u| *u == u16::from(b',')) {
+            if piece.is_empty() {
+                continue;
+            }
+            let start = piece.iter().position(|u| !is_space(u));
+            let end = piece.iter().rposition(|u| !is_space(u));
+            let (Some(start), Some(end)) = (start, end) else {
+                return Err(value_mismatch(1).into());
+            };
+            let mut words = piece
+                .get(start..=end)
+                .unwrap_or_default()
+                .split(|u| *u == 0x20)
+                .filter(|w| !w.is_empty());
+            let name = words
+                .next()
+                .map(|w| bsl_prim::Str::from_units(w).to_string_lossy())
+                .unwrap_or_default();
+            let desc = words.next().is_some_and(|w| {
+                matches!(
+                    fold_name(&bsl_prim::Str::from_units(w).to_string_lossy()).as_str(),
+                    "убыв" | "desc"
+                )
+            });
+            if words.next().is_some() {
+                return Err(value_mismatch(1).into());
+            }
+            let folded = fold_name(&name);
+            if folded == fold_name("НомерСтроки") || folded == fold_name("LineNumber") {
+                line_number = true;
+                continue;
+            }
+            let col = def
+                .fields
+                .iter()
+                .position(|f| f.std.is_none() && fold_name(&f.name) == folded)
+                .ok_or_else(|| HostError::key("core85:IDS_VT_COLUMNCODE_ERROR"))?;
+            columns.push((col, desc));
+        }
+        if columns.is_empty() {
+            if line_number {
+                return Err(value_mismatch(1).into());
+            }
+            return Ok(Value::Undefined);
+        }
+        let table = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
+        let table_columns = ex.get_member(&table, "Колонки")?;
+        for i in 0..=columns.len() {
+            ex.call_method(
+                &table_columns,
+                "Добавить",
+                &mut [Arg::Val(Value::from(format!("К{i}").as_str()))],
+                false,
+            )?;
+        }
+        let items: Vec<(Vec<Value>, u64)> = {
+            let rows = self.rows.borrow();
+            let ids = self.ids.borrow();
+            rows.iter().cloned().zip(ids.iter().copied()).collect()
+        };
+        for (at, (row, _)) in items.iter().enumerate() {
+            let line = ex.call_method(&table, "Добавить", &mut [], true)?;
+            for (k, (c, _)) in columns.iter().enumerate() {
+                let v = row.get(*c).cloned().unwrap_or(Value::Undefined);
+                ex.set_member(&line, &format!("К{k}"), v)?;
+            }
+            let place = Value::Number(Number::from_i64(i64::try_from(at).unwrap_or(i64::MAX)));
+            ex.set_member(&line, &format!("К{}", columns.len()), place)?;
+        }
+        let order: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(k, (_, desc))| format!("К{k}{}", if *desc { " Убыв" } else { "" }))
+            .collect();
+        ex.call_method(
+            &table,
+            "Сортировать",
+            &mut [Arg::Val(Value::from(order.join(",").as_str()))],
+            false,
+        )?;
+        let places = ex.call_method(
+            &table,
+            "ВыгрузитьКолонку",
+            &mut [Arg::Val(Value::from(
+                format!("К{}", columns.len()).as_str(),
+            ))],
+            true,
+        )?;
+        let places =
+            bsl_stdlib::array_items(&places).ok_or_else(|| internal("the column of the places"))?;
+        let mut sorted = Vec::with_capacity(items.len());
+        for p in places {
+            let Value::Number(n) = p else {
+                return Err(internal("a place of a line").into());
+            };
+            let at = usize::try_from(n.trunc_to_i64_saturating())
+                .map_err(|_| internal("a place of a line"))?;
+            sorted.push(
+                items
+                    .get(at)
+                    .cloned()
+                    .ok_or_else(|| internal("a place of a line"))?,
+            );
+        }
+        let items = sorted;
+        let (rows, ids): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        *self.rows.borrow_mut() = rows;
+        *self.ids.borrow_mut() = ids;
+        self.renumber(0);
+        self.changed();
+        Ok(Value::Undefined)
+    }
+
     fn load(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let source = crate::meta::arg_value(ex, args, 0)?;
         let table = source
@@ -582,6 +727,7 @@ impl HostObject for ObjTab {
                 Ok(Value::Undefined)
             }
             Op::Load => self.load(ex, args),
+            Op::Sort => self.sort(ex, args),
             Op::Total | Op::Find | Op::Unload | Op::UnloadColumn => {
                 self.view_call(method.op, ex, args)
             }

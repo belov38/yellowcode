@@ -129,6 +129,7 @@ pub enum Value {
         text: Option<UiPart>,
     },
     ErrorInfo(Option<String>),
+    ValueStorage(String),
 }
 
 pub const NS_LOGFORM_EXCEPTION: &str = "http://v8.1c.ru/8.2/managed-application/logformexception";
@@ -160,6 +161,7 @@ pub enum Kind {
     SysEnum,
     Ui,
     ErrorInfo,
+    ValueStorage,
 }
 
 impl Kind {
@@ -175,6 +177,7 @@ impl Kind {
                 | Kind::Picture
                 | Kind::Ui
                 | Kind::ErrorInfo
+                | Kind::ValueStorage
         )
     }
 }
@@ -201,6 +204,7 @@ impl Value {
             Value::SysEnum(..) => Kind::SysEnum,
             Value::Ui { .. } => Kind::Ui,
             Value::ErrorInfo(_) => Kind::ErrorInfo,
+            Value::ValueStorage(_) => Kind::ValueStorage,
         }
     }
 
@@ -229,6 +233,7 @@ impl Value {
             Value::SysEnum(t, _) => t.clone(),
             Value::Ui { local, .. } => TypeName::new(crate::tabular::NS_UI, local),
             Value::ErrorInfo(_) => TypeName::new(NS_LOGFORM_EXCEPTION, "BSLExceptionValue"),
+            Value::ValueStorage(_) => core("ValueStorage"),
         })
     }
 
@@ -247,6 +252,7 @@ impl Value {
             Value::Ref(r) => Some(r.uuid().to_string()),
             Value::EnumRef(e) => Some(e.name().to_string()),
             Value::SysEnum(_, name) => Some(name.clone()),
+            Value::ValueStorage(text) => Some(text.clone()),
             Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
             Value::Number(n) => Some(n.as_str().to_string()),
             Value::String(s) => Some(s.clone()),
@@ -265,7 +271,8 @@ impl Value {
             | Kind::ValueList
             | Kind::Picture
             | Kind::Ui
-            | Kind::ErrorInfo => {
+            | Kind::ErrorInfo
+            | Kind::ValueStorage => {
                 return Err(ValueError::NotPrimitive(kind));
             }
             Kind::Ref | Kind::EnumRef | Kind::SysEnum => return Err(ValueError::NeedsType(kind)),

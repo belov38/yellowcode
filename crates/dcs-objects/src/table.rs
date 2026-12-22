@@ -1243,7 +1243,15 @@ pub(crate) fn filter_lines(
     ex: &mut Execution,
     filters: &[crate::compose::FilterPlan],
 ) -> CallResult<Vec<String>> {
-    filters.iter().map(|f| filter_text(ex, f)).collect()
+    let texts = filters
+        .iter()
+        .map(|f| filter_text(ex, f))
+        .collect::<CallResult<Vec<String>>>()?;
+    Ok(if texts.is_empty() {
+        Vec::new()
+    } else {
+        vec![texts.join(" И\n")]
+    })
 }
 
 fn filter_text(ex: &mut Execution, f: &crate::compose::FilterPlan) -> CallResult<String> {

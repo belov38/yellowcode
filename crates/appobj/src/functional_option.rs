@@ -385,6 +385,7 @@ fn register_value(
     let params = register_parameters(app, reg)
         .ok_or_else(|| refused("параметр функциональных опций не на измерении"))?;
     let mut filter: Vec<(String, Value)> = Vec::new();
+    let mut bound = None;
     match given {
         None | Some(Value::Undefined) => {}
         Some(v) => {
@@ -406,7 +407,7 @@ fn register_value(
                     && !is_option_parameter(app, &key)
                     && ["период", "period"].contains(&fold_name(&key).as_str())
                 {
-                    return Err(refused("период среза в параметрах").into());
+                    bound = slice_bound(&value)?;
                 }
             }
         }
@@ -429,7 +430,7 @@ fn register_value(
         return Err(refused("регистр без права Чтение").into());
     }
     if periodic {
-        return slice_value(app, ex, reg, resource, &filter);
+        return slice_value(app, ex, reg, resource, &filter, bound.as_ref());
     }
     let selection = select(ex, app, reg, SelectSpec::default())?;
     let mut any = false;
@@ -459,12 +460,22 @@ fn register_value(
     Ok(Value::Bool(any))
 }
 
+fn slice_bound(value: &Value) -> CallResult<Option<Value>> {
+    match value {
+        Value::Undefined => Ok(None),
+        Value::Date(d) if *d == bsl_prim::BslDate::EMPTY => Ok(None),
+        Value::Date(_) => Ok(Some(value.clone())),
+        _ => Err(refused("период среза в параметрах, не дата").into()),
+    }
+}
+
 fn slice_value(
     app: &Application,
     ex: &mut Execution,
     reg: ObjId,
     resource: &str,
     filter: &[(String, Value)],
+    bound: Option<&Value>,
 ) -> CallResult<Value> {
     let model = app.model();
     let def = model.obj(reg);
@@ -502,6 +513,12 @@ fn slice_value(
         if !matches {
             continue;
         }
+        let at = ex.get_member(&selection, &period)?;
+        if let Some(bound) = bound
+            && bsl_vm::ops::compare(ex, bsl_vm::ops::CmpOp::Gt, &at, bound)?
+        {
+            continue;
+        }
         let value = ex.get_member(&selection, resource)?;
         if all_records {
             match value {
@@ -514,7 +531,6 @@ fn slice_value(
             .iter()
             .map(|d| ex.get_member(&selection, d))
             .collect::<Result<_, _>>()?;
-        let at = ex.get_member(&selection, &period)?;
         let known = last
             .iter()
             .position(|(k, _, _)| k.iter().zip(&key).all(|(a, b)| bsl_vm::ops::equal(a, b)));

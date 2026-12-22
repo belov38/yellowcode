@@ -933,6 +933,15 @@ impl Metadata<Pager> {
     }
 }
 
+impl Snapshot {
+    pub fn check_alive(&self) -> Result<()> {
+        match self.epoch < self.pager.state().too_old_below {
+            true => Err(Error::SnapshotTooOld),
+            false => Ok(()),
+        }
+    }
+}
+
 impl Drop for Snapshot {
     fn drop(&mut self) {
         if self.pager.budget.is_none() {

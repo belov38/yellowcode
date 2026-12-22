@@ -22,6 +22,7 @@ pub fn serves_route(method: &str, route: &str, cmd: Option<&str>) -> bool {
         }
         ("POST", "/e1cib/misc") => matches!(cmd, Some("deleteMark" | "delete" | "post" | "move")),
         ("POST", "/e1cib/files") => matches!(cmd, Some("GetInfoBaseFileURL")),
+        ("GET", r) if r.starts_with("/e1cib/files/") => matches!(cmd, Some("GetFromTempStorage")),
         ("POST", "/e1cib/misc/hierarchy" | "/e1cib/misc/hierarchyKind" | "/e1cib/misc/trdata") => {
             true
         }
@@ -149,6 +150,9 @@ pub fn answer(
                 String::from_utf8(b).map_err(|e| QueryError::Request(format!("files: {e}")))
             })
         }
+        (r, Some("GetFromTempStorage")) if r.starts_with("/e1cib/files/") => {
+            super::files::get_from_temp_storage(ex, &app.model().config, path)
+        }
         _ => return not_implemented(&format!("{method} {route}")),
     };
     done(&what, r)
@@ -193,13 +197,10 @@ fn type_view(cfg: &md_model::Configuration, clsid: &str) -> Result<String, Strin
                 .any(|g| g.category == "Ref" && g.type_id.to_string().eq_ignore_ascii_case(clsid))
         })
         .ok_or_else(|| format!("no reference type {clsid}"))?;
-    let presented = matches!(o.prop("ObjectPresentation"), Some(md_model::Value::LStr(l))
-        if l.0.iter().any(|(lang, s)| lang == "ru" && !s.is_empty()));
-    let served = match o.kind {
-        md_model::MdKind::Document => true,
-        md_model::MdKind::Catalog => presented,
-        _ => false,
-    };
+    let served = matches!(
+        o.kind,
+        md_model::MdKind::Document | md_model::MdKind::Catalog
+    );
     if !served {
         return Err(format!("the type of {:?} {}", o.kind, o.name));
     }

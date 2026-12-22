@@ -4,7 +4,7 @@ use form_model::Item;
 use super::descr::Descr;
 use super::elements::DECORATION_CLICK_EVENT;
 use super::query::QueryError;
-use super::xml::{end, escape, leaf, open};
+use super::xml::{end, escape, escape_text, leaf, open};
 use std::rc::Rc;
 
 use crate::items::{Created, ItemObject, ItemsObject};
@@ -12,7 +12,6 @@ use crate::items::{Created, ItemObject, ItemsObject};
 const CREATED_CLASS: &str = "fd61cb9e-92dc-4c31-950a-c5105c637e71";
 
 const CREATED_BASE: i32 = 10_000;
-const CREATED_STEP: i32 = 4;
 
 fn id_in(items: &[Item], name: &str) -> Option<i32> {
     for i in items {
@@ -26,7 +25,7 @@ fn id_in(items: &[Item], name: &str) -> Option<i32> {
     None
 }
 
-fn text(ex: &mut Execution, f: &str, v: &Value) -> Result<String, QueryError> {
+pub(crate) fn text(ex: &mut Execution, f: &str, v: &Value) -> Result<String, QueryError> {
     match ex
         .call_global(f, &mut [Arg::Val(v.clone())])
         .map_err(|e| QueryError::Unobserved(format!("{f}: {}", crate::proto::exc_text(&e))))?
@@ -236,26 +235,16 @@ fn created_id(
     created: &[(Rc<ItemObject>, Created)],
     k: usize,
 ) -> i32 {
-    let start = match base {
+    created_start(base, items) + created.get(k).map_or(0, |(_, c)| c.offset)
+}
+
+fn created_start(base: Option<i32>, items: &[Item]) -> i32 {
+    match base {
         Some(last) => last + 1,
         None => {
             let max_id = items.iter().map(|i| i.id).max().unwrap_or(0);
             max_id.max(0) + CREATED_BASE
         }
-    };
-    start + created.iter().take(k).map(|(it, _)| step(it)).sum::<i32>()
-}
-
-fn step(it: &ItemObject) -> i32 {
-    if it.is_type("ТаблицаФормы") {
-        return 21;
-    }
-    if it.is_type("ГруппаФормы") || it.is_type("КнопкаФормы") {
-        2
-    } else if it.is_type("ДекорацияФормы") {
-        3
-    } else {
-        CREATED_STEP
     }
 }
 
@@ -366,12 +355,57 @@ pub(crate) fn created_since(
     from: usize,
     base: Option<i32>,
 ) -> Result<String, QueryError> {
+    created_entries(ex, form, items, descr, added, Entries::Since(from), base)
+}
+
+pub(crate) fn logged(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    items: &[Item],
+    descr: &Descr,
+    added: &[crate::AddedAttribute],
+    base: Option<i32>,
+) -> Result<String, QueryError> {
+    created_entries(ex, form, items, descr, added, Entries::Log, base)
+}
+
+pub(crate) fn alive(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    items: &[Item],
+    descr: &Descr,
+    added: &[crate::AddedAttribute],
+    base: Option<i32>,
+) -> Result<String, QueryError> {
+    created_entries(ex, form, items, descr, added, Entries::Alive, base)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entries {
+    Since(usize),
+    Log,
+    Alive,
+}
+
+fn created_entries(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    items: &[Item],
+    descr: &Descr,
+    added: &[crate::AddedAttribute],
+    entries: Entries,
+    base: Option<i32>,
+) -> Result<String, QueryError> {
     let Some(all) = items_of(form) else {
         return Ok(String::new());
     };
     let created = all.created();
-    let has_moves = from == 0 && all.has_moves();
-    if created.len() <= from && !has_moves {
+    let (from, use_log) = match entries {
+        Entries::Since(from) => (from, from == 0 && all.has_moves()),
+        Entries::Log => (0, true),
+        Entries::Alive => (0, false),
+    };
+    if created.len() <= from && !use_log {
         return Ok(String::new());
     }
     let root = descr.structure("root");
@@ -467,9 +501,13 @@ pub(crate) fn created_since(
         }
         created_field(ex, out, it, &id, &pid, &aid, &attribute)
     };
-    if has_moves {
+    if use_log {
         for op in all.item_ops() {
             match op {
+                crate::items::ItemOp::Delete { offset, .. } => {
+                    let id = (created_start(base, items) + offset).to_string();
+                    open(&mut out, "lf:elemcs", &[("type", "1"), ("id", &id)], true);
+                }
                 crate::items::ItemOp::Create(name) => {
                     if let Some((k, (it, c))) = created
                         .iter()
@@ -529,7 +567,7 @@ pub(crate) fn created_since(
             emit_created_at(&mut out, ex, k, it, c)?;
         }
     }
-    if from == 0 {
+    if entries == Entries::Since(0) {
         emit_described_popup_kind_changes(items, all, &mut out);
     }
     Ok(out)
@@ -682,39 +720,11 @@ fn events_part(events: &[(String, String)], data: bool) -> String {
     out
 }
 
-fn val_list_part(ex: &mut Execution, list: &Value, field: &str) -> Result<String, QueryError> {
-    let items = bsl_stdlib::value_list_items(list).unwrap_or_default();
-    if items.is_empty() {
+fn val_list_part(ex: &mut Execution, list: &Value) -> Result<String, QueryError> {
+    if bsl_stdlib::value_list_items(list).is_none_or(|l| l.is_empty()) {
         return Ok(String::new());
     }
-    let mut out = format!(
-        "<lf:valList><v8:valueType/><v8:lastId xsi:type=\"xs:decimal\">{}</v8:lastId>",
-        items.len() - 1
-    );
-    for (k, (v, shown, checked)) in items.iter().enumerate() {
-        if *checked {
-            return Err(QueryError::Unobserved(format!(
-                "an item of the choice list of the field {field} the code added with a mark"
-            )));
-        }
-        let ty = xml_name(ex, v.type_id())?;
-        let t = text(ex, "XMLСтрока", v)?;
-        out.push_str("<v8:item><v8:value xsi:type=\"");
-        escape(&ty, &mut out);
-        out.push_str("\">");
-        escape(&t, &mut out);
-        out.push_str("</v8:value>");
-        if !shown.is_empty() {
-            out.push_str("<v8:presentation>");
-            escape(shown, &mut out);
-            out.push_str("</v8:presentation>");
-        }
-        out.push_str(&format!(
-            "<v8:id xsi:type=\"xs:decimal\">{k}</v8:id></v8:item>"
-        ));
-    }
-    out.push_str("</lf:valList>");
-    Ok(out)
+    super::choice_list::val_list(ex, list)
 }
 
 fn resolve_field_path(
@@ -1163,7 +1173,7 @@ fn created_field(
     }
     let list = if changed(crate::items::CHOICE_LIST_CHANGE) {
         match it.property("СписокВыбора") {
-            Some(l) => val_list_part(ex, &l, &name)?,
+            Some(l) => val_list_part(ex, &l)?,
             None => String::new(),
         }
     } else {
@@ -1757,6 +1767,25 @@ fn library_pic_parts(ex: &mut Execution, v: &Value) -> Option<(String, bool)> {
     }
 }
 
+fn library_pic_transparent(ex: &mut Execution, v: &Value) -> bool {
+    let Ok(Value::String(s)) = ex.call_global("ЗначениеВСтрокуВнутр", &mut [Arg::Val(v.clone())])
+    else {
+        return true;
+    };
+    let text = s.to_string_lossy();
+    let Some(node) = brace::parse(&text).ok() else {
+        return true;
+    };
+    fn find(n: &brace::Node) -> Option<&brace::Node> {
+        let items = n.as_list()?;
+        if items.len() > 6 && items[0].as_atom() == Some("4") && items[1].as_atom() == Some("1") {
+            return items.get(6);
+        }
+        items.iter().find_map(find)
+    }
+    find(&node).and_then(|f| f.as_atom()) != Some("0")
+}
+
 pub(crate) enum PictureKind {
     Empty,
     Library { name: String },
@@ -1788,7 +1817,7 @@ pub(crate) fn library_pic_ref(ex: &mut Execution, v: &Value) -> Option<String> {
 
 fn hippo_pic_ref(ex: &mut Execution, v: &Value) -> Option<(String, String, bool)> {
     let (name, is_std) = library_pic_parts(ex, v)?;
-    let mut attrs = if is_std {
+    let mut attrs = if is_std && library_pic_transparent(ex, v) {
         String::from("ref=\"v8ui:")
     } else {
         String::from("t=\"false\" ref=\"v8ui:")
@@ -1830,6 +1859,17 @@ fn push_pic_manifest(
     true
 }
 
+pub(crate) fn library_pic_manifest(
+    ex: &mut Execution,
+    v: &Value,
+    pictures: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let (name, is_std) = library_pic_parts(ex, v)?;
+    let attrs = library_pic_ref(ex, v)?;
+    let mut out = String::new();
+    push_pic_manifest(&mut out, &attrs, &name, is_std, pictures).then_some(out)
+}
+
 fn library_pic(ex: &mut Execution, v: &Value, item: &str) -> Result<String, QueryError> {
     library_pic_ref(ex, v)
         .map(|r| format!("<lf:pic {r}/>"))
@@ -1858,25 +1898,28 @@ pub(crate) fn font_part(tag: &str, v: &Value) -> Option<String> {
     if local != "Font" {
         return None;
     }
-    let style_ns = "http://v8.1c.ru/8.1/data/ui/style";
+    const PREFIXES: [(&str, &str); 2] = [
+        ("style", "http://v8.1c.ru/8.1/data/ui/style"),
+        ("sys", "http://v8.1c.ru/8.1/data/ui/fonts/system"),
+    ];
     let mut out = format!("<{tag}");
     let mut body = String::new();
-    let mut styled = false;
+    let mut declared: Option<(&str, &str)> = None;
     for (k, a) in attrs {
         let text = match a {
             bsl_stdlib::api::WirePart::Plain(t) => t,
-            bsl_stdlib::api::WirePart::Name(ns, n) if ns == style_ns => {
-                styled = true;
-                format!("style:{n}")
+            bsl_stdlib::api::WirePart::Name(ns, n) => {
+                let (prefix, uri) = *PREFIXES.iter().find(|(_, uri)| *uri == ns)?;
+                declared = Some((prefix, uri));
+                format!("{prefix}:{n}")
             }
-            bsl_stdlib::api::WirePart::Name(..) => return None,
         };
         body.push_str(&format!(" {k}=\""));
         escape(&text, &mut body);
         body.push('"');
     }
-    if styled {
-        out.push_str(&format!(" xmlns:style=\"{style_ns}\""));
+    if let Some((prefix, uri)) = declared {
+        out.push_str(&format!(" xmlns:{prefix}=\"{uri}\""));
     }
     out.push_str(&body);
     out.push_str("/>");
@@ -2821,11 +2864,7 @@ fn bar_layout_children(layout: &str, bar_name: &str) -> Vec<(String, bool)> {
                 .unwrap_or_default()
                 .to_string();
             let elem_hdr = after.split('>').next().unwrap_or_default();
-            let is_tail = elem_hdr.contains("right=\"true\"")
-                || elem_hdr.contains("xsi:type=\"hlfl:TextBox\"")
-                || name.ends_with("СтрокаПоиска")
-                || name.ends_with("УправлениеПоиском")
-                || name.ends_with("ПросмотрИсторииПоиска");
+            let is_tail = elem_hdr.contains("right=\"true\"");
             if !name.is_empty() {
                 out.push((name, is_tail));
             }
@@ -2833,6 +2872,33 @@ fn bar_layout_children(layout: &str, bar_name: &str) -> Vec<(String, bool)> {
         rest = after;
     }
     out
+}
+
+type BarInserts = std::collections::BTreeMap<String, Vec<(usize, usize)>>;
+
+fn shifted_index(inserts: &BarInserts, bar: &str, old: Option<usize>) -> Option<usize> {
+    old.map(|b| {
+        b + inserts.get(bar).map_or(0, |v| {
+            v.iter()
+                .filter(|(o, _)| *o <= b)
+                .map(|(_, n)| n)
+                .sum::<usize>()
+        })
+    })
+}
+
+fn record_inserts(
+    inserts: &mut BarInserts,
+    bar: &str,
+    old: Option<usize>,
+    start: Option<usize>,
+    end: Option<usize>,
+) {
+    if let (Some(o), Some(a), Some(b)) = (old, start, end)
+        && b > a
+    {
+        inserts.entry(bar.to_string()).or_default().push((o, b - a));
+    }
 }
 
 fn bar_insert_index(layout: &str, items: &[Item], bar_name: &str, target: &str) -> Option<usize> {
@@ -2843,14 +2909,22 @@ fn bar_insert_index(layout: &str, items: &[Item], bar_name: &str, target: &str) 
     if let Some(bar_item) = find_described_item(items, bar_name)
         && let Some(pos) = bar_item.children.iter().position(|c| c.name == target)
     {
+        let end_sep = |n: &str| format!("{n}#endSep");
+        let begin_sep = |n: &str| format!("{n}#beginSep");
         for prev in bar_item.children[..pos].iter().rev() {
-            if let Some(i) = old.iter().position(|(n, tail)| n == &prev.name && !*tail) {
+            if let Some(i) = old
+                .iter()
+                .position(|(n, tail)| (n == &prev.name || *n == end_sep(&prev.name)) && !*tail)
+            {
                 let ins = i + 1;
                 return (ins < old.len()).then_some(ins);
             }
         }
         for next in &bar_item.children[pos + 1..] {
-            if let Some(i) = old.iter().position(|(n, _)| n == &next.name) {
+            if let Some(i) = old
+                .iter()
+                .position(|(n, _)| n == &next.name || *n == begin_sep(&next.name))
+            {
                 return Some(i);
             }
         }
@@ -3012,6 +3086,16 @@ fn emit_bar_command(
         ""
     };
     let right_attr = if force_right { " right=\"true\"" } else { "" };
+    let hyperlink = b
+        .property("Вид")
+        .and_then(|v| enum_name(&v, "FormButtonType"))
+        == Some("CommandBarHyperlink");
+    let sticky_attr =
+        if !is_v85 && !hyperlink && b.button_group_representation().as_deref() == Some("Compact") {
+            " sticky=\"true\""
+        } else {
+            ""
+        };
     let hyper_attr = if b
         .property("Вид")
         .and_then(|v| enum_name(&v, "FormButtonType"))
@@ -3038,10 +3122,10 @@ fn emit_bar_command(
     escape(bname, &mut bn);
     pre.push_str(&format!(
         "<hlfl:item name=\"{bn}\" create=\"true\"{idx_attr}><hlfl:parent>{parent_escaped}</hlfl:parent>\
-<hlfl:elem xsi:type=\"hlfl:Command\"{repres_attr}{def_btn_attr}{loc_attrs}{uniq_attr}{right_attr}{hyper_attr}>\
+<hlfl:elem xsi:type=\"hlfl:Command\"{repres_attr}{def_btn_attr}{loc_attrs}{sticky_attr}{uniq_attr}{right_attr}{hyper_attr}>\
 {pic}<hlfl:e formItem=\"{bn}\"{e_attrs}><hlfl:title>"
     ));
-    escape(&title, pre);
+    escape_text(&title, pre);
     pre.push_str("</hlfl:title><hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>");
 
     let tip_repres = b
@@ -3065,7 +3149,7 @@ fn emit_bar_command(
             post.push_str(&format!(
                 "<hlfl:item name=\"{bn}\"><hlfl:elem xsi:type=\"hlfl:Command\"><hlfl:tooltip>"
             ));
-            escape(&tip, post);
+            escape_text(&tip, post);
             post.push_str("</hlfl:tooltip></hlfl:elem></hlfl:item>");
         }
     }
@@ -3119,11 +3203,42 @@ fn emit_bar_children(
             if !has_surviving_bar_children(gname, created) {
                 continue;
             }
-            if child
+            let kind = child
                 .property("Вид")
-                .and_then(|v| enum_name(&v, "FormGroupType"))
-                != Some("ButtonGroup")
-            {
+                .and_then(|v| enum_name(&v, "FormGroupType"));
+            if kind == Some("Popup") {
+                let idx = take_idx(next_idx);
+                emit_described_submenu_creation(
+                    ex,
+                    gname,
+                    None,
+                    Some(child),
+                    target_parent_escaped,
+                    idx,
+                    pictures,
+                    pre,
+                    picmnf,
+                )?;
+                let mut sm = String::new();
+                escape(gname, &mut sm);
+                let mut no_idx = None;
+                emit_bar_children(
+                    ex,
+                    gname,
+                    &sm,
+                    &mut no_idx,
+                    true,
+                    is_v85,
+                    created,
+                    commands,
+                    pictures,
+                    pre,
+                    post,
+                    picmnf,
+                )?;
+                continue;
+            }
+            if kind != Some("ButtonGroup") {
                 return Err(QueryError::Unobserved(format!(
                     "the layout of the item {gname} the code added (a group in a submenu of another kind)"
                 )));
@@ -3282,7 +3397,7 @@ fn emit_described_submenu_creation(
     ));
     if !title.is_empty() {
         pre.push_str("<hlfl:title>");
-        escape(&flatten_eol(&title), pre);
+        escape_text(&flatten_eol(&title), pre);
         pre.push_str("</hlfl:title>");
     }
     pre.push_str(
@@ -3337,11 +3452,14 @@ pub(crate) fn created_bar_layout(
 
     let mut parts: Vec<(usize, String, String)> = Vec::new();
     let mut handled: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut inserts = BarInserts::new();
 
     if body {
         let mut bgroups = Vec::new();
         collect_described_button_groups(items, None, &mut bgroups);
         let mut bg_next_idx: std::collections::BTreeMap<String, Option<usize>> =
+            std::collections::BTreeMap::new();
+        let mut bg_starts: std::collections::BTreeMap<String, (Option<usize>, Option<usize>)> =
             std::collections::BTreeMap::new();
         for (bg, bg_parent) in bgroups {
             let has_created = created
@@ -3366,9 +3484,12 @@ pub(crate) fn created_bar_layout(
             let mut host_esc = String::new();
             escape(host_name, &mut host_esc);
             let (mut pre, mut post) = (String::new(), String::new());
-            let next_idx = bg_next_idx
-                .entry(host_name.to_string())
-                .or_insert_with(|| bar_insert_index(layout, items, host_name, &bg.name));
+            let next_idx = bg_next_idx.entry(host_name.to_string()).or_insert_with(|| {
+                let old = bar_insert_index(layout, items, host_name, &bg.name);
+                let start = shifted_index(&inserts, host_name, old);
+                bg_starts.insert(host_name.to_string(), (old, start));
+                start
+            });
             let already_sep = laid_out(&format!("{}#beginSep", bg.name));
             if !already_sep {
                 let b_idx = *next_idx;
@@ -3400,11 +3521,17 @@ pub(crate) fn created_bar_layout(
             }
             parts.push((usize::MAX, pre, post));
         }
+        for (host, (old, start)) in bg_starts {
+            let end = bg_next_idx.get(&host).copied().flatten();
+            record_inserts(&mut inserts, &host, old, start, end);
+        }
     }
     {
         let mut popups = Vec::new();
         collect_described_popups(items, None, &mut popups);
         let mut bar_next_idx: std::collections::BTreeMap<String, Option<usize>> =
+            std::collections::BTreeMap::new();
+        let mut bar_starts: std::collections::BTreeMap<String, (Option<usize>, Option<usize>)> =
             std::collections::BTreeMap::new();
         for (popup, popup_parent) in popups {
             let has_created = created
@@ -3443,9 +3570,12 @@ pub(crate) fn created_bar_layout(
                 if laid_out(&popup.name) {
                     pre.push_str(&format!("<hlfl:item name=\"{sm}\" delete=\"true\"/>"));
                 }
-                let next_idx = bar_next_idx
-                    .entry(bar_name.to_string())
-                    .or_insert_with(|| bar_insert_index(layout, items, bar_name, &popup.name));
+                let next_idx = bar_next_idx.entry(bar_name.to_string()).or_insert_with(|| {
+                    let old = bar_insert_index(layout, items, bar_name, &popup.name);
+                    let start = shifted_index(&inserts, bar_name, old);
+                    bar_starts.insert(bar_name.to_string(), (old, start));
+                    start
+                });
                 let b_idx = *next_idx;
                 if let Some(i) = next_idx.as_mut() {
                     *i += 1;
@@ -3483,9 +3613,12 @@ pub(crate) fn created_bar_layout(
                 }
                 let mut bar_esc = String::new();
                 escape(bar_name, &mut bar_esc);
-                let next_idx = bar_next_idx
-                    .entry(bar_name.to_string())
-                    .or_insert_with(|| bar_insert_index(layout, items, bar_name, &popup.name));
+                let next_idx = bar_next_idx.entry(bar_name.to_string()).or_insert_with(|| {
+                    let old = bar_insert_index(layout, items, bar_name, &popup.name);
+                    let start = shifted_index(&inserts, bar_name, old);
+                    bar_starts.insert(bar_name.to_string(), (old, start));
+                    start
+                });
                 let sub_idx = *next_idx;
                 if let Some(i) = next_idx.as_mut() {
                     *i += 1;
@@ -3518,6 +3651,10 @@ pub(crate) fn created_bar_layout(
                 &mut picmnf,
             )?;
             parts.push((usize::MAX, pre, post));
+        }
+        for (bar, (old, start)) in bar_starts {
+            let end = bar_next_idx.get(&bar).copied().flatten();
+            record_inserts(&mut inserts, &bar, old, start, end);
         }
     }
 
@@ -3606,7 +3743,9 @@ pub(crate) fn created_bar_layout(
                 }
                 let mut bar_esc = String::new();
                 escape(bar, &mut bar_esc);
-                let idx = bar_insert_index(layout, items, bar, name);
+                let old = bar_insert_index(layout, items, bar, name);
+                let idx = shifted_index(&inserts, bar, old);
+                record_inserts(&mut inserts, bar, old, idx, idx.map(|i| i + 1));
                 emit_described_submenu_creation(
                     ex,
                     name,
@@ -3650,7 +3789,8 @@ pub(crate) fn created_bar_layout(
                 }
                 let mut bar_esc = String::new();
                 escape(bar, &mut bar_esc);
-                let idx = bar_insert_index(layout, items, bar, name);
+                let old = bar_insert_index(layout, items, bar, name);
+                let idx = shifted_index(&inserts, bar, old);
                 emit_menu_separator(&mut pre, name, "begin", &bar_esc, idx);
                 let mut next = idx.map(|i| i + 1);
                 emit_bar_children(
@@ -3668,6 +3808,7 @@ pub(crate) fn created_bar_layout(
                     &mut picmnf,
                 )?;
                 emit_menu_separator(&mut pre, name, "end", &bar_esc, next);
+                record_inserts(&mut inserts, bar, old, idx, next.map(|i| i + 1));
                 parts.push((usize::MAX, pre, post));
                 continue;
             }
@@ -3720,7 +3861,10 @@ pub(crate) fn created_bar_layout(
         let idx = if target_bar == "ФормаВерхняяКоманднаяПанель" {
             None
         } else {
-            bar_insert_index(layout, items, target_bar, name)
+            let old = bar_insert_index(layout, items, target_bar, name);
+            let idx = shifted_index(&inserts, target_bar, old);
+            record_inserts(&mut inserts, target_bar, old, idx, idx.map(|i| i + 1));
+            idx
         };
         emit_bar_command(
             ex,
@@ -3880,7 +4024,7 @@ pub(crate) fn emit_body_button(
         ));
         if !tip.is_empty() {
             post.push_str("<hlfl:tooltip>");
-            escape(&tip, post);
+            escape_text(&tip, post);
             post.push_str("</hlfl:tooltip>");
         }
         if skip {

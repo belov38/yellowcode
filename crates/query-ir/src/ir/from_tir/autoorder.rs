@@ -96,6 +96,10 @@ impl Builder<'_> {
 
     fn deref_field(&mut self, e: &Expr, a: RefAtom, f: QFieldId) -> Expr {
         let t = self.schema.ref_info(a).table;
+        self.deref_table_field(e, t, f)
+    }
+
+    fn deref_table_field(&mut self, e: &Expr, t: QTableId, f: QFieldId) -> Expr {
         self.touch(t);
         Expr {
             kind: ExprKind::Deref {
@@ -245,6 +249,59 @@ impl Builder<'_> {
         let id = self.role_field(t, StdRole::Ref)?;
         let parent = self.role_field(t, StdRole::Parent)?;
         Some((self.col_of(src, t, id), self.col_of(src, t, parent)))
+    }
+
+    fn single_references(&self, ty: &QType, steps: &[tir::Deref]) -> bool {
+        let mut ty = ty;
+        for step in steps {
+            let single = ty.refs.len() == 1
+                && !ty.boolean
+                && ty.number.is_none()
+                && ty.string.is_none()
+                && ty.date.is_none()
+                && ty.others.is_empty();
+            let [(table, field)] = step.targets.as_slice() else {
+                return false;
+            };
+            let Some(field) = self.schema.field(*table, *field).filter(|_| single) else {
+                return false;
+            };
+            ty = &field.ty;
+        }
+        true
+    }
+
+    pub(super) fn deref_hierarchy(&mut self, e: &Expr) -> Option<(Expr, Expr)> {
+        let ExprKind::Deref { base, steps } = &e.kind else {
+            return None;
+        };
+        let (last, prefix) = steps.split_last()?;
+        let [(t, _)] = last.targets.as_slice() else {
+            return None;
+        };
+        if !e.ty.refs.is_empty()
+            || !e.ty.others.is_empty()
+            || !self.single_references(&base.ty, steps)
+        {
+            return None;
+        }
+        let id = self.role_field(*t, StdRole::Ref)?;
+        let parent = self.role_field(*t, StdRole::Parent)?;
+        let reference = if prefix.is_empty() {
+            (**base).clone()
+        } else {
+            Expr {
+                kind: ExprKind::Deref {
+                    base: base.clone(),
+                    steps: prefix.to_vec(),
+                },
+                ty: QType::default(),
+            }
+        };
+        Some((
+            self.deref_table_field(&reference, *t, id),
+            self.deref_table_field(&reference, *t, parent),
+        ))
     }
 
     pub(super) fn main_order(&self, src: SrcId, select: &tir::Select) -> R<Option<MainOrder>> {

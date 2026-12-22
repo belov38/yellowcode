@@ -54,6 +54,7 @@ pub(crate) struct Header {
     pub txn: [u8; 16],
     pub changed_by_extension: bool,
     pub no_tail: bool,
+    pub separators: Vec<([u8; 16], Val)>,
 }
 
 fn varint(out: &mut Vec<u8>, mut n: u64) {
@@ -92,6 +93,12 @@ fn header(h: &Header) -> Vec<u8> {
     bytes(&mut node, 1, &[0; 16]);
     number(&mut node, 2, 0);
     bytes(&mut out, 8, &node);
+    for (uuid, v) in &h.separators {
+        let mut item = Vec::with_capacity(32);
+        bytes(&mut item, 2, uuid);
+        item.extend(value(v));
+        bytes(&mut out, 10, &item);
+    }
     if h.changed_by_extension {
         number(&mut out, 11, 1);
     }
@@ -317,6 +324,7 @@ pub(crate) fn queued(content: &[u8]) -> Result<Queued<'_>, &'static str> {
             (6, Wire::Varint(t)) if ticks.is_none() => ticks = Some(t),
             (7, Wire::Bytes(b)) if txn.is_none() => txn = Some(<[u8; 16]>::try_from(b).ok()),
             (8, Wire::Bytes(b)) if node.is_none() => node = Some(b),
+            (10, _) => return Err("строка очереди разделённого объекта"),
             (11, _) => return Err("строка очереди объекта, изменённого расширением"),
             (14, Wire::Varint(0)) if tail_of_header.is_none() => tail_of_header = Some(()),
             _ => return Err("поле заголовка строки очереди"),

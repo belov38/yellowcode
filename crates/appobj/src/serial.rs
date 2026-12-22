@@ -560,7 +560,14 @@ fn record_set_xdto(
                     f.name
                 ))));
             }
-            match object::attribute_value(def, &f.name, &f.types, value, object::Writer::Xdto) {
+            match object::attribute_value(
+                &set.core.app,
+                def,
+                &f.name,
+                &f.types,
+                value,
+                object::Writer::Xdto,
+            ) {
                 Ok(v) => props.push(bsl_vm::AppXdtoProp {
                     name: f.name.clone(),
                     ns: None,

@@ -348,7 +348,16 @@ impl HostObject for AvailField {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        crate::field::find_type_alias(name)
+    }
+    fn member_kind(&self, m: MemberId) -> Option<bsl_vm::MemberKind> {
+        crate::field::type_alias_kind(m)
+    }
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if m == crate::field::TYPE_ALIAS {
+            return self.value_type(ex);
+        }
         let en = catalog_member(self.ty, m, false);
         match en {
             "Title" => Ok(Value::from(self.title.as_str())),

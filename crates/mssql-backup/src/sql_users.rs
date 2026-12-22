@@ -14,6 +14,43 @@ pub enum Error {
     Sql(#[from] crate::sql_rows::Error),
 }
 
+pub fn write_password_policies<W: Write>(
+    writer: &mut DtWriter<W>,
+    head: &TableHead,
+    input: impl Read,
+    year_offset: i32,
+) -> Result<u64, Error> {
+    write_policy_values(writer, head, |consume| {
+        crate::sql_rows::read_rows(input, 128 * 1024 * 1024, |row| {
+            let values = crate::sql_json_row::convert_json_row(&head.columns, row, year_offset)
+                .map_err(|e| e.to_string())?;
+            consume(values)
+        })
+        .map_err(Error::Sql)
+    })
+}
+
+pub(crate) fn write_policy_values<W: Write>(
+    writer: &mut DtWriter<W>,
+    head: &TableHead,
+    rows: impl FnOnce(&mut dyn FnMut(Vec<ColumnValue>) -> Result<(), String>) -> Result<(), Error>,
+) -> Result<u64, Error> {
+    if TableHead::system(&Source::PasswordPolicies).as_ref() != Some(head) {
+        return Err(Error::Unsupported("unexpected password policy layout"));
+    }
+    writer.begin_table(head)?;
+    let mut count = 0_u64;
+    rows(&mut |values: Vec<ColumnValue>| {
+        writer.row(&values).map_err(|e| e.to_string())?;
+        count = count
+            .checked_add(1)
+            .ok_or("password policy row count overflow")?;
+        Ok(())
+    })?;
+    writer.end_table()?;
+    Ok(count)
+}
+
 pub fn write_users<W: Write>(
     writer: &mut DtWriter<W>,
     head: &TableHead,
@@ -82,6 +119,23 @@ fn write_user_rows<W: Write>(
     year_offset: i32,
     source: Source,
 ) -> Result<u64, Error> {
+    write_user_values(writer, head, year_offset, source, |consume| {
+        crate::sql_rows::read_rows(input, 128 * 1024 * 1024, |row| {
+            let values = crate::sql_json_row::convert_json_row(&head.columns, row, year_offset)
+                .map_err(|e| e.to_string())?;
+            consume(values)
+        })
+        .map_err(Error::Sql)
+    })
+}
+
+pub(crate) fn write_user_values<W: Write>(
+    writer: &mut DtWriter<W>,
+    head: &TableHead,
+    year_offset: i32,
+    source: Source,
+    rows: impl FnOnce(&mut dyn FnMut(Vec<ColumnValue>) -> Result<(), String>) -> Result<(), Error>,
+) -> Result<u64, Error> {
     if head.source != source || TableHead::system(&source).as_ref() != Some(head) {
         return Err(Error::Unsupported("unexpected user layout"));
     }
@@ -90,9 +144,7 @@ fn write_user_rows<W: Write>(
     }
     writer.begin_table(head)?;
     let mut count = 0_u64;
-    crate::sql_rows::read_rows(input, 128 * 1024 * 1024, |row| {
-        let values = crate::sql_json_row::convert_json_row(&head.columns, row, year_offset)
-            .map_err(|e| e.to_string())?;
+    rows(&mut |values: Vec<ColumnValue>| {
         if source == Source::UsersSpr {
             for name in ["EAUTH", "ADMROLE", "USSPRH"] {
                 let index = head

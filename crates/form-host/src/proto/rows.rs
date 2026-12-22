@@ -5475,8 +5475,8 @@ pub(crate) struct ListRef {
     pub(crate) own_query: Option<String>,
     pub(crate) cond: Vec<String>,
     pub(crate) probe_values: Vec<(String, Value)>,
-    pub(crate) used: Vec<ListField>,
-    pub(crate) hidden: Vec<u32>,
+    pub(crate) used: std::cell::RefCell<Vec<ListField>>,
+    pub(crate) hidden: std::cell::RefCell<Vec<u32>>,
     pub(crate) picture: bool,
     pub(crate) manual: Option<ManualRef>,
     pub(crate) appearance: Vec<super::dlist::CellAppearance>,
@@ -5495,6 +5495,9 @@ pub(crate) struct ListRef {
     pub(crate) sent_version: std::cell::Cell<Option<u32>>,
     pub(crate) from_pool: bool,
     pub(crate) chars: Vec<super::dlist::CharColumn>,
+    pub(crate) code_query: std::cell::RefCell<Option<String>>,
+    pub(crate) opened_flat: bool,
+    pub(crate) opened_tree: bool,
 }
 
 fn list_table<'c>(
@@ -5503,7 +5506,8 @@ fn list_table<'c>(
     l: &ListRef,
 ) -> Result<MainTable<'c>, QueryError> {
     let mut t = super::dlist::main_table(cfg, &l.main)?;
-    if let Some(q) = &l.own_query {
+    let code_query = l.code_query.borrow().clone();
+    if let Some(q) = code_query.as_ref().or(l.own_query.as_ref()) {
         let attr = super::dlist::ListAttr {
             table_own: true,
             query_text: Some(q.clone()),
@@ -6319,8 +6323,8 @@ pub(crate) fn output_rows(
     let mut s = shape(
         cfg,
         &t,
-        &l.used,
-        &l.hidden,
+        &l.used.borrow(),
+        &l.hidden.borrow(),
         &l.chars,
         l.picture,
         &l.appearance,
@@ -6526,8 +6530,8 @@ pub(crate) fn write_dsfd(
     let mut s = shape(
         cfg,
         &t,
-        &l.used,
-        &l.hidden,
+        &l.used.borrow(),
+        &l.hidden.borrow(),
         &l.chars,
         l.picture,
         &l.appearance,
@@ -6706,7 +6710,7 @@ fn write_dsfd_main_grouped(
     }
     let more = groups.len() > FIRST_PORTION;
     let shown: Vec<&GroupEntry> = groups.iter().take(FIRST_PORTION).collect();
-    let mut id_alloc = IdAlloc::new(&l.used);
+    let mut id_alloc = IdAlloc::new(&l.used.borrow());
     let fields = build_group_fields(&meta, &mut id_alloc, l.picture)?;
     let dd = descr_data_of(&fields);
     let id = l.table.to_string();
@@ -7290,6 +7294,11 @@ fn filter_column(t: &MainTable, path: &str) -> Result<String, QueryError> {
                 .iter()
                 .find(|(en, ru)| *en == first || *ru == first)
                 .map(|(_, ru)| ru.to_string())
+        })
+        .or_else(|| {
+            let own = t.own.as_ref()?;
+            let c = own.columns.iter().find(|c| c.name == first)?;
+            Some(c.name.clone())
         })
         .ok_or_else(|| {
             unobserved(format!(
@@ -10062,8 +10071,8 @@ fn dlist_group_rows(
     let mut s = shape(
         cfg,
         &t,
-        &l.used,
-        &l.hidden,
+        &l.used.borrow(),
+        &l.hidden.borrow(),
         &l.chars,
         l.picture,
         &l.appearance,
@@ -10326,7 +10335,7 @@ fn dlist_group_rows(
         })
         .collect();
 
-    let mut id_alloc = IdAlloc::new(&l.used);
+    let mut id_alloc = IdAlloc::new(&l.used.borrow());
     let mut group_fields_opt: Option<Vec<RowField>> = None;
     let mut leaf_prepared = false;
     if req_parent.is_some() {
@@ -11132,6 +11141,134 @@ pub(crate) fn standard_settings_dsfd(
             1,
         ));
     }
+    rows_again(app, ex, l, fid, current, form, items)
+}
+
+pub(crate) fn with_ent(part: &str) -> String {
+    let dl = "xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\"";
+    let ent = "xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\"";
+    if part.contains(ent) {
+        return part.to_string();
+    }
+    part.replacen(dl, &format!("{dl} {ent}"), 1)
+}
+
+pub(crate) fn call_dsfd(
+    app: &Application,
+    ex: &mut Execution,
+    l: &ListRef,
+    fid: &str,
+    current: Option<(&str, &str)>,
+    form: &crate::open::ServerForm,
+    items: &[form_model::Item],
+) -> Result<String, QueryError> {
+    if current.is_some() {
+        let part = rows_again(app, ex, l, fid, current, form, items)?;
+        if !no_rows(&part) {
+            return Ok(part);
+        }
+    }
+    let cfg: &Configuration = &app.model().config;
+    stash_form_own_params(cfg, ex, l, form)?;
+    let mut part = String::new();
+    write_dsfd(&mut part, app, ex, l, None, l.opened_flat)?;
+    if no_rows(&part) {
+        part = without_rows(&part, opens_from_start(cfg, l)?);
+    }
+    Ok(with_ent(&part))
+}
+
+fn no_rows(part: &str) -> bool {
+    part.split("<rowsData>")
+        .skip(1)
+        .all(|r| r.find('<').is_some_and(|n| n <= 4))
+}
+
+fn without_rows(part: &str, from_start: bool) -> String {
+    let mut out = part.to_string();
+    while let Some(a) = out.find("<rowsData>") {
+        let Some(b) = out[a..].find("</rowsData>") else {
+            break;
+        };
+        out.replace_range(a..a + b + "</rowsData>".len(), "");
+    }
+    for old in ["<forward lil=\"true\"", "<forward fif=\"true\""] {
+        if !out.contains("<forward fif=\"true\" lil=\"true\"") {
+            out = out.replacen(old, "<forward fif=\"true\" lil=\"true\"", 1);
+        }
+    }
+    if from_start && !out.contains(" notFound=\"true\"") {
+        out = out.replacen(" level=\"-1\"", " level=\"-1\" notFound=\"true\"", 1);
+    }
+    out
+}
+
+fn opens_from_start(cfg: &Configuration, l: &ListRef) -> Result<bool, QueryError> {
+    let view = super::descr::form_xml_text(cfg, l.form)
+        .and_then(|text| initial_list_view(&text, &l.attr))
+        .unwrap_or_default();
+    match view.as_str() {
+        "Beginning" => return Ok(true),
+        "End" => return Ok(false),
+        _ => {}
+    }
+    let object = super::dlist::main_table(cfg, &l.main)?.object;
+    Ok(match object.kind {
+        MdKind::Document
+        | MdKind::DocumentJournal
+        | MdKind::BusinessProcess
+        | MdKind::Task
+        | MdKind::AccumulationRegister
+        | MdKind::AccountingRegister
+        | MdKind::CalculationRegister => false,
+        MdKind::InformationRegister => {
+            text_prop(object, "InformationRegisterPeriodicity") == Some("Nonperiodical")
+        }
+        _ => true,
+    })
+}
+
+fn initial_list_view(form_text: &str, attr: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(form_text.trim_start_matches('\u{feff}')).ok()?;
+    let text = |n: roxmltree::Node, tag: &str| {
+        n.children()
+            .find(|c| c.tag_name().name() == tag)
+            .and_then(|c| c.text())
+            .map(|t| t.trim().to_string())
+    };
+    doc.descendants()
+        .filter(|n| n.tag_name().name() == "Table")
+        .find(|n| text(*n, "DataPath").is_some_and(|p| p.eq_ignore_ascii_case(attr)))
+        .and_then(|n| text(n, "InitialListView"))
+}
+
+pub(crate) fn take_fixed_filter(l: &ListRef, value: &str) -> Result<(), QueryError> {
+    let text = format!("<r {}>{value}</r>", super::call::REQUEST_NS);
+    let doc = roxmltree::Document::parse(&text)
+        .map_err(|e| unobserved(format!("the fixed settings of a list: {e}")))?;
+    let composer = doc
+        .root_element()
+        .first_element_child()
+        .and_then(read_fixed_filter);
+    if let Some(fixed) = composer {
+        let mut uf = l.user_filter.borrow_mut();
+        uf.retain(|n| !matches!(n, FilterNode::Fixed(_)));
+        if !fixed.is_empty() {
+            uf.push(FilterNode::Fixed(fixed));
+        }
+    }
+    Ok(())
+}
+
+fn rows_again(
+    app: &Application,
+    ex: &mut Execution,
+    l: &ListRef,
+    fid: &str,
+    current: Option<(&str, &str)>,
+    form: &crate::open::ServerForm,
+    items: &[form_model::Item],
+) -> Result<String, QueryError> {
     let cfg: &Configuration = &app.model().config;
     let t = list_table(ex, cfg, l)?;
     let grouped = l.group_field.is_some();
@@ -11240,9 +11377,9 @@ pub(crate) fn dlist_answer(
     let cfg: &Configuration = &app.model().config;
     let t = list_table(ex, cfg, l)?;
     let mut tail = String::new();
-    let mut fields = ftext_fields(cfg, &t, &l.used);
+    let mut fields = ftext_fields(cfg, &t, &l.used.borrow());
     if text.split(ftext_separator).any(|w| ftext_day(w).is_some())
-        && let Some(f) = l.used.iter().find(|f| f.en == Some("Date"))
+        && let Some(f) = l.used.borrow().iter().find(|f| f.en == Some("Date"))
     {
         fields.insert(0, (f.ru.clone(), Some("Date")));
     }
@@ -11533,8 +11670,8 @@ fn dlist_answer_of(
     let mut s = shape(
         cfg,
         &t,
-        &l.used,
-        &l.hidden,
+        &l.used.borrow(),
+        &l.hidden.borrow(),
         &l.chars,
         l.picture,
         &l.appearance,
@@ -12098,7 +12235,7 @@ fn dlist_answer_of(
     }
     let mut all = read_all(ex, app, cfg, &s, &t, &l.open_filter)?;
     if let Some(text) = &ask.ftext {
-        let fields = ftext_fields(cfg, &t, &l.used);
+        let fields = ftext_fields(cfg, &t, &l.used.borrow());
         all = ftext_filter(ex, all, &fields, text)?;
     }
     if settings_end_refresh {

@@ -89,8 +89,11 @@ fn find_record_in(
     };
     let object = fold_name(object);
     let txn = app.store().read().map_err(|e| format!("{e:?}"))?;
-    for item in txn.scan(id).map_err(|e| format!("{e:?}"))? {
-        let (_, row) = item.map_err(|e| format!("{e:?}"))?;
+    for item in txn
+        .scan_fields(id, &super::key_fields(&table), None)
+        .map_err(|e| format!("{e:?}"))?
+    {
+        let (h, row) = item.map_err(|e| format!("{e:?}"))?;
         if key(&row, user_at) != user
             || key(&row, settings_at) != settings
             || fold_name(&key(&row, object_at)) != object
@@ -100,6 +103,7 @@ fn find_record_in(
         if unscoped {
             return Err("a record of the system settings of a separated base".to_string());
         }
+        let row = txn.get(id, h).map_err(|e| format!("{e:?}"))?;
         let version = match row.get(version_at) {
             Some(FieldValue::Uuid(u)) => u.to_string(),
             Some(FieldValue::Binary(b)) if b.len() == 16 => RefId(

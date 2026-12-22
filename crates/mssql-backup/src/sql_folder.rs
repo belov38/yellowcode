@@ -125,6 +125,25 @@ pub fn write_sql_folder_multipart<W: Write>(
     input: impl Read,
     year_offset: i32,
 ) -> Result<u64, Error> {
+    write_folder_rows(writer, head, actual, |columns, consume| {
+        crate::sql_rows::read_rows(input, MAX_ROW_BYTES, |row| {
+            let values = crate::sql_json_row::convert_json_row(columns, row, year_offset)
+                .map_err(|e| e.to_string())?;
+            consume(values)
+        })
+        .map_err(Error::Sql)
+    })
+}
+
+pub(crate) fn write_folder_rows<W: Write>(
+    writer: &mut DtWriter<W>,
+    head: &TableHead,
+    actual: &[crate::sql_catalog::SqlColumn],
+    rows: impl FnOnce(
+        &[Column],
+        &mut dyn FnMut(Vec<ColumnValue>) -> Result<(), String>,
+    ) -> Result<(), Error>,
+) -> Result<u64, Error> {
     struct Pending {
         name: String,
         values: Vec<ColumnValue>,
@@ -167,9 +186,7 @@ pub fn write_sql_folder_multipart<W: Write>(
     let mut pending: Option<Pending> = None;
     let mut count = 0_u64;
     writer.begin_table(head)?;
-    crate::sql_rows::read_rows(input, MAX_ROW_BYTES, |row| {
-        let mut values = crate::sql_json_row::convert_json_row(&columns, row, year_offset)
-            .map_err(|e| e.to_string())?;
+    rows(&columns, &mut |mut values: Vec<ColumnValue>| {
         let Some(ColumnValue::Number(part)) = values.pop() else {
             return Err("missing part number".into());
         };

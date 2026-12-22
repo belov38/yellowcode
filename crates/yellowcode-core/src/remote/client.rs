@@ -36,7 +36,7 @@ pub(crate) use ui::{ClientOptions, Coverage, InFormAction, InFormStep};
 
 pub use items::{SelectedRow, Selection};
 pub(crate) use queue::IdleOwner;
-pub use queue::{IdleMode, IdleOptions};
+pub use queue::{IdleMode, IdleOptions, StepClock};
 pub(super) use recipe::find as find_recipe;
 
 use std::cell::RefCell;
@@ -946,6 +946,94 @@ pub(crate) enum ModuleVar {
     Body,
     Dom(bsl_vm::Value),
     HelpExt,
+    Client(String, Carried),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Carried {
+    Value(Value),
+    Structure {
+        fixed: bool,
+        fields: Vec<(String, Carried)>,
+    },
+    Array {
+        fixed: bool,
+        items: Vec<Carried>,
+    },
+    Form(String),
+    Window(bsl_vm::Value),
+}
+
+fn carried(ex: &mut bsl_vm::Execution, v: &bsl_vm::Value, depth: usize) -> Option<Carried> {
+    if depth > 64 {
+        return None;
+    }
+    if let bsl_vm::Value::Object(o) = v {
+        if let Some(f) = o.as_any().downcast_ref::<form::FormObject>() {
+            return (!f.fid().is_empty()).then(|| Carried::Form(f.fid().to_string()));
+        }
+        if let Some(w) = o.as_any().downcast_ref::<windows::FormWindow>() {
+            return w.content.is_none().then(|| Carried::Window(v.clone()));
+        }
+        if o.as_any().downcast_ref::<MainWindow>().is_some() {
+            return Some(Carried::Window(v.clone()));
+        }
+        if let Some(items) = bsl_stdlib::array_items(v) {
+            let items = items
+                .iter()
+                .map(|x| carried(ex, x, depth + 1))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(Carried::Array {
+                fixed: bsl_stdlib::is_fixed_array(v),
+                items,
+            });
+        }
+        if let Some(fields) = bsl_stdlib::structure_fields(v) {
+            let fields = fields
+                .into_iter()
+                .map(|(k, x)| carried(ex, &x, depth + 1).map(|c| (k.to_string(), c)))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(Carried::Structure {
+                fixed: bsl_stdlib::is_fixed_structure(v),
+                fields,
+            });
+        }
+    }
+    values::from_vm(ex, v).ok().map(Carried::Value)
+}
+
+fn remade(ex: &mut bsl_vm::Execution, c: &Carried, types: Types) -> Option<bsl_vm::Value> {
+    Some(match c {
+        Carried::Value(v) => values::to_vm(ex, v, types.server),
+        Carried::Window(w) => w.clone(),
+        Carried::Form(fid) => {
+            let k = host_form_index_by_fid(ex, fid)?;
+            let bridge = host_data(ex).map(|d| Rc::downgrade(&d.bridge))?;
+            bsl_vm::Value::Object(form::form_value(bridge, types, k, fid.clone()))
+        }
+        Carried::Array { fixed, items } => {
+            let items = items
+                .iter()
+                .map(|x| remade(ex, x, types))
+                .collect::<Option<Vec<_>>>()?;
+            if *fixed {
+                bsl_stdlib::new_fixed_array_of(items)
+            } else {
+                bsl_stdlib::new_array(items)
+            }
+        }
+        Carried::Structure { fixed, fields } => {
+            let made = fields
+                .iter()
+                .map(|(k, x)| remade(ex, x, types).map(|v| (k.as_str(), v)))
+                .collect::<Option<Vec<_>>>()?;
+            if *fixed {
+                bsl_stdlib::new_fixed_structure_of(made)
+            } else {
+                bsl_stdlib::new_structure(made)
+            }
+        }
+    })
 }
 
 struct LostVar {
@@ -1056,6 +1144,12 @@ pub(super) fn restore_host_form_vars(
                 .as_ref()
                 .map(|w| help::value(w, types.help_ext))
                 .unwrap_or(bsl_vm::Value::Undefined),
+            ModuleVar::Client(name, c) => remade(ex, c, types).unwrap_or_else(|| {
+                bsl_vm::Value::Object(Rc::new(LostVar {
+                    name: name.clone(),
+                    ty: types.form,
+                }))
+            }),
         })
         .collect();
     inst.set_var_values(values).map_err(|(has, kept)| {
@@ -1134,6 +1228,12 @@ fn restore_module_vars(
                 .as_ref()
                 .map(|w| help::value(w, types.help_ext))
                 .unwrap_or(bsl_vm::Value::Undefined),
+            ModuleVar::Client(name, c) => remade(ex, c, types).unwrap_or_else(|| {
+                bsl_vm::Value::Object(Rc::new(LostVar {
+                    name: name.clone(),
+                    ty: types.form,
+                }))
+            }),
         })
         .collect();
     inst.set_var_values(values).map_err(|(has, kept)| {
@@ -1184,6 +1284,10 @@ fn keep_module_vars(
                 Ok(_) if shared => lost(),
                 Ok(v) => ModuleVar::Value(v),
                 Err(_) if body.get(i).is_some_and(|b| same(b, v)) => ModuleVar::Body,
+                Err(_) if !shared => match carried(ex, v, 0) {
+                    Some(c) => ModuleVar::Client(names.get(i).cloned().unwrap_or_default(), c),
+                    None => lost(),
+                },
                 Err(_) => lost(),
             }
         })
@@ -1708,6 +1812,8 @@ struct MainWindow {
     ty: TypeId,
 }
 
+const MAIN_WINDOW_ACTIVATE: bsl_vm::MemberId = bsl_vm::MemberId(0);
+
 impl bsl_vm::HostObject for MainWindow {
     fn type_id(&self) -> TypeId {
         self.ty
@@ -1720,6 +1826,12 @@ impl bsl_vm::HostObject for MainWindow {
         ex: &mut Execution,
         name: &str,
     ) -> Result<Option<bsl_vm::MemberId>, Exception> {
+        if matches!(
+            bsl_prim::fold_name(name).as_ref(),
+            "активизировать" | "activate"
+        ) {
+            return Ok(Some(MAIN_WINDOW_ACTIVATE));
+        }
         Err(stop(
             ex,
             &format!(
@@ -1727,6 +1839,13 @@ impl bsl_vm::HostObject for MainWindow {
             ),
             false,
         ))
+    }
+    fn member_kind(&self, m: bsl_vm::MemberId) -> Option<bsl_vm::MemberKind> {
+        (m == MAIN_WINDOW_ACTIVATE).then_some(bsl_vm::MemberKind::Method {
+            is_function: false,
+            min_args: 0,
+            max_args: Some(0),
+        })
     }
     fn get(&self, ex: &mut Execution, _: bsl_vm::MemberId) -> bsl_vm::CallResult<bsl_vm::Value> {
         Err(bsl_vm::CallError::Exc(stop(
@@ -1750,9 +1869,12 @@ impl bsl_vm::HostObject for MainWindow {
     fn call(
         &self,
         ex: &mut Execution,
-        _: bsl_vm::MemberId,
+        m: bsl_vm::MemberId,
         _: &mut [Arg],
     ) -> bsl_vm::CallResult<bsl_vm::Value> {
+        if m == MAIN_WINDOW_ACTIVATE {
+            return Ok(bsl_vm::Value::Undefined);
+        }
         Err(bsl_vm::CallError::Exc(stop(
             ex,
             "a method of ОкноКлиентскогоПриложения: not implemented",

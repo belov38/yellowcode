@@ -1,4 +1,4 @@
-use super::expr::{QueryExpression, arg_text, has_aggregate};
+use super::expr::{FieldPlace, QueryExpression, arg_text, has_aggregate};
 use super::{AliasCell, QuerySchemaSource, State};
 use crate::query_obj::member;
 use bsl_prim::{Str, fold_name};
@@ -428,7 +428,11 @@ impl Node {
                 };
                 Ok(items
                     .iter()
-                    .map(|(t, a)| QueryExpression::value(t, *a))
+                    .enumerate()
+                    .map(|(i, (t, a))| {
+                        let column = columns.get(i).filter(|_| *list == List::Fields);
+                        QueryExpression::placed(t, *a, column.map(|c| self.field_place(q, *op, *c)))
+                    })
                     .collect())
             }
             Kind::Columns(q) => {
@@ -478,6 +482,23 @@ impl Node {
 
     fn index_of(&self, ex: &mut Execution, a: Option<&Arg>) -> CallResult<Value> {
         let v = arg_value(ex, a)?;
+        if let (Kind::Expressions(q, op, List::Fields), Value::Object(o)) = (&self.kind, &v)
+            && let Some(p) = o
+                .as_any()
+                .downcast_ref::<QueryExpression>()
+                .and_then(QueryExpression::place)
+        {
+            let here = Rc::ptr_eq(&p.state, &self.state) && p.query == *q && p.op == *op;
+            let pos = self
+                .field_columns(q, *op)?
+                .iter()
+                .position(|c| *c == p.column);
+            return Ok(Value::from(
+                pos.filter(|_| here)
+                    .and_then(|p| i64::try_from(p).ok())
+                    .unwrap_or(-1),
+            ));
+        }
         let items = self.items()?;
         let pos = match node_of(&v) {
             Some(n) if self.same_state(n) => items
@@ -541,6 +562,15 @@ impl Node {
                     .collect(),
             )
         })
+    }
+
+    fn field_place(&self, q: &QueryRef, op: usize, column: usize) -> FieldPlace {
+        FieldPlace {
+            state: self.state.clone(),
+            query: q.clone(),
+            op,
+            column,
+        }
     }
 
     fn field_column(&self, q: &QueryRef, op: usize, i: usize) -> CallResult<usize> {
@@ -724,11 +754,7 @@ impl Node {
                     },
                     Some(&on),
                 )?;
-                Ok(self.child(Kind::Join(
-                    c.clone(),
-                    self.state.alias(&c.q, c.op, &right),
-                    0,
-                )))
+                Ok(Value::Bool(true))
             }
             (Kind::Joins(c), "Delete") => {
                 let i = self.element_index(ex, args.first(), 1)?;
@@ -761,6 +787,21 @@ impl Node {
             }
             (Kind::Expressions(q, op, list), "Add") => {
                 let text = arg_text(ex, args.first(), 1)?;
+                let place = match list {
+                    List::Fields => {
+                        let column = self.query(q, |sq| {
+                            let fields = &sq.operators.get(*op)?.fields;
+                            Some(
+                                fields
+                                    .iter()
+                                    .position(is_null_filler)
+                                    .unwrap_or(fields.len()),
+                            )
+                        })?;
+                        Some(self.field_place(q, *op, column))
+                    }
+                    List::Filter | List::Group => None,
+                };
                 let (q, op) = (top(q), *op);
                 let o = match list {
                     List::Fields => Op::AddField {
@@ -781,7 +822,20 @@ impl Node {
                     },
                 };
                 self.apply(ex, o, Some(&text))?;
-                Ok(Value::Undefined)
+                let Some(place) = place else {
+                    return Ok(Value::Undefined);
+                };
+                let shown = self
+                    .view(&place.query, place.op)?
+                    .tabs
+                    .fields
+                    .get(place.column)
+                    .map(|r| r.expr_text.clone());
+                Ok(QueryExpression::placed(
+                    &shown.unwrap_or(text),
+                    None,
+                    Some(place),
+                ))
             }
             (Kind::Expressions(q, op, list), "Set") => {
                 let i = index_arg(ex, args.first(), 1)?;
@@ -823,6 +877,17 @@ impl Node {
                 Ok(Value::Undefined)
             }
             (Kind::Columns(q), "Find") => {
+                if let Value::Object(o) = arg_value(ex, args.first())?
+                    && let Some(e) = o.as_any().downcast_ref::<QueryExpression>()
+                {
+                    let column = e
+                        .place()
+                        .filter(|p| Rc::ptr_eq(&p.state, &self.state) && p.query == *q)
+                        .map(|p| p.column);
+                    return Ok(
+                        column.map_or(Value::Undefined, |i| self.child(Kind::Column(q.clone(), i)))
+                    );
+                }
                 let alias = arg_str(ex, args.first())?.to_string_lossy();
                 let key = fold_name(&alias);
                 let v = self.view(q, 0)?;

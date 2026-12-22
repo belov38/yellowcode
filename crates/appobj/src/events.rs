@@ -377,42 +377,44 @@ fn pad_missing(module: &ModuleInstanceRef, name: &str, args: &mut Vec<Arg>) {
     }
 }
 
-fn fewer_fill_parameters(
-    owner: &Owner<'_>,
+fn fit_parameters(
     module: &ModuleInstanceRef,
     name: &str,
     event: Event,
     args: &mut Vec<Arg>,
     subscription: bool,
-) -> CallResult<()> {
+    text_for_subscriptions: bool,
+) {
     if event != Event::Filling && !subscription {
-        return Ok(());
+        return;
     }
     let Some((_, method)) = module.module().method(name) else {
-        return Ok(());
+        return;
     };
     let declared = method.params.len();
-    if declared >= args.len() {
-        return Ok(());
-    }
-    if event != Event::Filling {
-        args.truncate(declared);
-        return Ok(());
-    }
-    if subscription || declared != 2 {
-        let whose = if subscription {
-            "подписки"
+    if event == Event::Filling {
+        let (text_at, keep_text) = if subscription {
+            (2, text_for_subscriptions)
         } else {
-            "модуля объекта"
+            (1, declared == 3)
         };
-        return Err(HostError::not_implemented(
-            &format!("{}Объект", owner.def.kind.name(Lang::Ru)),
-            &format!("ОбработкаЗаполнения {whose} с {declared} параметрами"),
-        )
-        .into());
+        if !keep_text && args.len() > text_at {
+            args.remove(text_at);
+        }
     }
     args.truncate(declared);
-    Ok(())
+}
+
+fn fill_text_for_subscriptions(app: &Application, subs: &[(String, String)]) -> bool {
+    subs.iter()
+        .find_map(|(module_name, method)| {
+            let r = app
+                .modules()
+                .module_ref(&format!("ОбщийМодуль.{module_name}.Модуль"))?;
+            let compiled = app.modules().compiled(r).ok()?;
+            compiled.method(method).map(|(_, m)| m.params.len())
+        })
+        .is_none_or(|n| n == 4)
 }
 
 #[derive(Clone, Copy)]
@@ -522,7 +524,7 @@ fn run_with(
         && let Some(name) = handler_in(module, event)
     {
         let mut args = args_of(None, params);
-        fewer_fill_parameters(owner, module, name, event, &mut args, false)?;
+        fit_parameters(module, name, event, &mut args, false, false);
         call(
             ex,
             app,
@@ -543,14 +545,23 @@ fn run_with(
     if !with_subscriptions {
         return Ok(stopped());
     }
-    for (module_name, method) in subscribed(app, owner.def, owner.category, event) {
+    let subs = subscribed(app, owner.def, owner.category, event);
+    let text_for_subscriptions = event == Event::Filling && fill_text_for_subscriptions(app, &subs);
+    for (module_name, method) in subs {
         let module = app
             .modules()
             .module_ref(&format!("ОбщийМодуль.{module_name}.Модуль"))
             .ok_or_else(|| internal(&format!("no common module {module_name}")))?;
         let instance = app.instance_in_call(ex, module).map_err(CallError::Exc)?;
         let mut args = args_of(Some(&owner.source), params);
-        fewer_fill_parameters(owner, &instance, &method, event, &mut args, true)?;
+        fit_parameters(
+            &instance,
+            &method,
+            event,
+            &mut args,
+            true,
+            text_for_subscriptions,
+        );
         call(
             ex,
             app,

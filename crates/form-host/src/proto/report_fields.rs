@@ -2127,6 +2127,14 @@ fn object_path<'c>(
                 false,
             ));
         }
+        if o.kind == MdKind::Document && (is(name, "МоментВремени") || is(name, "PointInTime"))
+        {
+            return Ok(simple(
+                Kind::PointInTime,
+                standard("PointInTime", "Момент времени"),
+                false,
+            ));
+        }
         if is(name, "Проведен") || is(name, "Posted") {
             return Ok(simple(Kind::Bool, standard("Posted", "Проведен"), false));
         }
@@ -2946,6 +2954,10 @@ fn write_root_report_fields(
     out: &mut String,
     added: &mut Vec<(String, bool)>,
 ) -> Result<(), QueryError> {
+    let fields: Vec<Field> = fields
+        .into_iter()
+        .filter(|f| field_use == 0 || !matches!(f.kind, Kind::PointInTime))
+        .collect();
     if field_use == 2 {
         for f in &fields {
             let is_leaf = super::dcs::field_is_leaf(&f.kind);

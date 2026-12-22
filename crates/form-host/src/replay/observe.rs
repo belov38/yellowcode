@@ -5020,7 +5020,13 @@ fn walk_live(
         let bar_off = (d_item.is_some_and(|d| matches!(d.kind, ItemKind::CommandBar))
             || it.kind.as_deref() == Some("CommandBar"))
             && !enabled(cx, it, d_item);
+        let emptied = it.tag == "decoration"
+            && (it.title.as_deref() == Some("")
+                || layout
+                    .and_then(|l| l.titles.get(&it.name))
+                    .is_some_and(|t| t.is_empty()));
         let title = match &it.title {
+            _ if emptied => it.name.clone(),
             None if bar_off => String::new(),
             _ if it.tag == "searchControlRef" => search_control_title(cx, it),
             _ if let Some(h) = search_history_title(cx, it) => h,

@@ -92,6 +92,7 @@ impl Stamp {
             txn: self.txn,
             changed_by_extension,
             no_tail: false,
+            separators: Vec::new(),
         }
     }
 }
@@ -361,9 +362,6 @@ impl<'a> Queue<'a> {
                 .storage()
                 .try_table(st.main)
                 .ok_or("нет таблицы объекта")?;
-            if !main.separators.is_empty() {
-                return Err("разделённый объект".into());
-            }
             Ok(Queue {
                 app,
                 def,
@@ -563,6 +561,13 @@ impl<'a> Queue<'a> {
         let t = &self.tables;
         let mut header = self.stamp.header(header_key, changed_by_extension);
         header.no_tail = no_tail;
+        header.separators = match self.header_separators() {
+            Ok(v) => v,
+            Err(what) => {
+                self.refuse(&what);
+                return Ok(());
+            }
+        };
         let bytes = content::encode(&header, &self.md, change, body);
         let mut row: Row = vec![FieldValue::Null; t.q.fields.len()];
         for (at, v) in [
@@ -692,7 +697,19 @@ impl<'a> Queue<'a> {
                     .ok_or("колонка версии без колонки табличной части")?;
                 columns.push(fid);
             }
-            let key = [FieldValue::Ref { table: number, id }];
+            let mut key = if ti.key_index.as_ref().is_some_and(|k| k.prefix != 0) {
+                let scope = self
+                    .app
+                    .options()
+                    .area()
+                    .ok_or("табличная часть разделённого объекта без области")?;
+                scope
+                    .area(ti)
+                    .map_err(|_| "область табличной части".to_string())?
+            } else {
+                Vec::new()
+            };
+            key.push(FieldValue::Ref { table: number, id });
             let mut rows: Vec<(u64, Row)> = Vec::new();
             for item in r
                 .range(
@@ -723,9 +740,6 @@ impl<'a> Queue<'a> {
                 lines.push(line);
             }
             out.push(lines);
-        }
-        if several_with_an_empty(&out) {
-            return Err("несколько табличных частей, среди них без строк".into());
         }
         Ok(out)
     }
@@ -797,6 +811,14 @@ impl<'a> Queue<'a> {
         self.refuse("замещение или удаление записей регистра");
     }
 
+    fn header_separators(&self) -> Result<Vec<([u8; 16], Val)>, String> {
+        self.sep
+            .header_separators(self.app, self.def.id, self.main)?
+            .into_iter()
+            .map(|(md, at, cell)| Ok((RefId::from_uuid(md).0, self.value(self.main, at, &cell)?)))
+            .collect()
+    }
+
     fn column_of(&self, f: &Field) -> Result<usize, String> {
         let found = match f {
             Field::Std(n) => match std_field(self.def.kind, *n) {
@@ -810,6 +832,13 @@ impl<'a> Queue<'a> {
                     .iter()
                     .position(|fi| fi.md == Some(md) && fi.std.is_none())
                     .and_then(|i| u16::try_from(i).ok().map(FieldId))
+                    .or_else(|| {
+                        self.main
+                            .separators
+                            .iter()
+                            .find(|s| s.common_attribute == md)
+                            .map(|s| s.field)
+                    })
             }
         };
         found
@@ -948,10 +977,6 @@ impl<'a> Queue<'a> {
     }
 }
 
-fn several_with_an_empty(lines: &[Vec<Vec<Val>>]) -> bool {
-    lines.len() > 1 && lines.iter().any(|l| l.is_empty())
-}
-
 fn unused_null(usage: Option<Usage>, group: Option<bool>) -> Result<Val, String> {
     match (usage, group) {
         (Some(Usage::ForItem), Some(true)) => Ok(Val::Null),
@@ -1039,7 +1064,7 @@ fn value_of(cell: &FieldValue) -> Result<Val, String> {
             None => Ok(Val::Decimal(number_text(n))),
         },
         FieldValue::Date(d) if d.year != 0 => Ok(Val::Date(datetime_to_ticks(d))),
-        FieldValue::Date(_) => Err("пустая дата".into()),
+        FieldValue::Date(_) => Ok(Val::Date(0)),
         FieldValue::Ref { table, id } if !id.is_nil() => Ok(Val::Ref {
             id: id.0,
             table: *table,

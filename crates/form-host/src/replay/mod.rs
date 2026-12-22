@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use yellowcode_core::remote::ClientMachine;
+use yellowcode_core::remote::StepClock;
 use yellowcode_core::remote::live::{
     CodeWindowMode, FieldChange, FormOwner, ListChosen, RowAction,
 };
@@ -128,6 +129,15 @@ struct Side<'a> {
 }
 
 pub fn replay(r: &Replica, s: &Scenario) -> Vec<J> {
+    replay_in_process(r, s, None)
+}
+
+#[doc(hidden)]
+pub fn replay_by_step_clock(r: &Replica, s: &Scenario) -> Vec<J> {
+    replay_in_process(r, s, Some(StepClock::default()))
+}
+
+fn replay_in_process(r: &Replica, s: &Scenario, clock: Option<StepClock>) -> Vec<J> {
     let wire = InprocWire::start(
         r.app.clone(),
         r.env.clone(),
@@ -136,7 +146,7 @@ pub fn replay(r: &Replica, s: &Scenario) -> Vec<J> {
             ..bsl_vm::ExecOptions::default()
         },
     );
-    replay_over(r, s, wire, "replica")
+    replay_run(r, s, wire, "replica", &ClientMachine::default(), clock)
 }
 
 pub fn replay_over(
@@ -155,12 +165,24 @@ pub fn replay_over_on(
     side_name: &str,
     machine: &ClientMachine,
 ) -> Vec<J> {
+    replay_run(r, s, wire, side_name, machine, None)
+}
+
+fn replay_run(
+    r: &Replica,
+    s: &Scenario,
+    wire: impl onec_client::Wire + 'static,
+    side_name: &str,
+    machine: &ClientMachine,
+    clock: Option<StepClock>,
+) -> Vec<J> {
     let mut side = Side::start(
         r,
         wire,
         opens_home_page(r.home_page, s),
         !by_client(s),
         machine,
+        clock,
     );
     side.row_ids = by_client(s);
     side.drawn = s
@@ -823,6 +845,7 @@ impl<'a> Side<'a> {
         home_page: bool,
         start_client: bool,
         machine: &ClientMachine,
+        clock: Option<StepClock>,
     ) -> Side<'a> {
         let cfg = &r.app.model().config;
         let now = clock::session_now(&r.app, r.env.clone()).parts();
@@ -873,6 +896,9 @@ impl<'a> Side<'a> {
             let mut forms =
                 yellowcode_core::remote::live::LiveForms::new(session, r.client_coverage.clone());
             forms.set_persist_idle(true);
+            if let Some(clock) = clock {
+                forms.set_step_clock(clock);
+            }
             forms.set_clock(r.env.clone());
             forms.set_client_machine(machine.clone());
             if let Some(b) = &base {
@@ -1247,7 +1273,7 @@ impl<'a> Side<'a> {
         if settle.quiet_s == 0 || settle.max_s == 0 {
             return true;
         }
-        let start = std::time::Instant::now();
+        let start = self.step_now();
         let period = TM_SNAPSHOT_PERIOD;
         let quiet = settle.quiet_s;
         let last = u32::try_from(
@@ -1273,18 +1299,12 @@ impl<'a> Side<'a> {
                 if due > snap_at {
                     break;
                 }
-                let now = std::time::Instant::now();
-                if due > now {
-                    std::thread::sleep(due - now);
-                }
+                self.step_wait_until(due);
                 if !self.run_idle_tick(fail) {
                     return false;
                 }
             }
-            let now = std::time::Instant::now();
-            if snap_at > now {
-                std::thread::sleep(snap_at - now);
-            }
+            self.step_wait_until(snap_at);
             let cur = self.snapshot_json();
             if prev.as_ref() != Some(&cur) {
                 changed = k;
@@ -1299,12 +1319,26 @@ impl<'a> Side<'a> {
         }
     }
 
+    fn step_now(&self) -> std::time::Instant {
+        self.forms
+            .as_ref()
+            .map_or_else(std::time::Instant::now, |f| f.step_now())
+    }
+
+    fn step_wait_until(&self, t: std::time::Instant) {
+        match &self.forms {
+            Some(f) => f.step_wait_until(t),
+            None => std::thread::sleep(t.saturating_duration_since(std::time::Instant::now())),
+        }
+    }
+
     fn run_idle_tick(&mut self, fail: &mut Option<String>) -> bool {
         let tick = {
             let Some(forms) = self.forms.as_mut() else {
                 return true;
             };
-            forms.run_due_idle(std::time::Instant::now())
+            let now = forms.step_now();
+            forms.run_due_idle(now)
         };
         let run = match tick {
             Err(e) => {

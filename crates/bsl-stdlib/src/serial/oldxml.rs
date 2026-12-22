@@ -151,7 +151,7 @@ fn host_body(ex: &mut Execution, o: &bsl_vm::ObjRef) -> CallResult<Option<Vec<Ap
 
 struct BodyText {
     text: String,
-    xsi_type: Option<String>,
+    xsi_type: Option<(Option<(&'static str, &'static str)>, String)>,
 }
 
 fn body_refused(what: &str) -> bsl_vm::CallError {
@@ -182,13 +182,23 @@ fn body_texts(
         }
         match &prop.value {
             AppXdtoValue::Value { value, typed } => {
-                let xsi_type = match (typed, value) {
-                    (false, _) => None,
-                    (true, Value::Object(_)) => match xml_type_of(ex, value.type_id()) {
-                        Some((ns, name)) if ns != NS_XS && ns != NS_DATA => Some(name),
+                let xsi_type = if *typed {
+                    let named = xml_type_of(ex, value.type_id());
+                    match (value, named) {
+                        (Value::Object(_), Some((ns, name))) if ns != NS_XS && ns != NS_DATA => {
+                            Some((None, name))
+                        }
+                        (Value::Object(_), Some((ns, name))) if ns == NS_DATA && name == "UUID" => {
+                            Some((Some((NS_DATA, "v8")), name))
+                        }
+                        (
+                            Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Date(_),
+                            Some((_, name)),
+                        ) => Some((Some((NS_XS, "xs")), name)),
                         _ => return Err(body_refused("значение с типом этого вида")),
-                    },
-                    (true, _) => return Err(body_refused("значение с типом этого вида")),
+                    }
+                } else {
+                    None
                 };
                 let text = match value {
                     Value::Object(_) => crate::serial::xmlvalue::xml_string(ex, value)?
@@ -230,9 +240,15 @@ fn emit_body(
         match &prop.value {
             AppXdtoValue::Value { .. } => {
                 let t = texts.next().ok_or_else(|| type_mismatch(2))?;
-                if let Some(name) = &t.xsi_type {
+                if let Some((space, name)) = &t.xsi_type {
+                    let name = match space {
+                        Some((uri, prefix)) => {
+                            qualified(&ensure_prefix(st, ex, uri, prefix)?, name)
+                        }
+                        None => name.clone(),
+                    };
                     ensure_prefix(st, ex, NS_XSI, "xsi")?;
-                    st.attribute(ex, "type", Some(NS_XSI), name)?;
+                    st.attribute(ex, "type", Some(NS_XSI), &name)?;
                 }
                 if !t.text.is_empty() {
                     st.text(ex, &t.text)?;
@@ -364,7 +380,9 @@ fn write_xml(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         return Err(not_serializable());
     }
     if let Some(body) = &p.body {
-        if custom.is_some() || explicit {
+        let explicit_observed = p.family == Family::Applied
+            && (p.name.starts_with("DocumentObject.") || p.name.starts_with("CatalogObject."));
+        if custom.is_some() || (explicit && !explicit_observed) {
             return Err(body_refused(
                 "имя, пространство имён или явное назначение типа",
             ));
@@ -382,6 +400,10 @@ fn write_xml(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         )?;
         let ns = (p.family == Family::Data).then_some(NS_DATA);
         st.start_element(ex, &p.name, ns)?;
+        if explicit {
+            ensure_prefix(&mut st, ex, NS_XSI, "xsi")?;
+            st.attribute(ex, "type", Some(NS_XSI), &p.name)?;
+        }
         emit_body(
             &mut st,
             ex,
@@ -472,10 +494,18 @@ fn read_xml(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         Some(_) => return Err(not_serializable()),
         None => element_type(ex, &st).ok_or_else(not_serializable)?,
     };
+    let typed_root = st
+        .xsi_type()
+        .is_some_and(|(ns, local)| by_name(ex, &ns, &local, true) == Some(t));
     let app = ex.runtime().app().clone();
     if let Some(serializer) = app.serializer() {
         let mut read = |ex: &mut Execution| -> CallResult<Vec<AppXdtoProp>> {
-            match read_element(ex, &mut st, &mut crate::serial::depth::DepthGuard::new())? {
+            match read_element(
+                ex,
+                &mut st,
+                &mut crate::serial::depth::DepthGuard::new(),
+                typed_root,
+            )? {
                 AppXdtoValue::Object(props) => Ok(props),
                 AppXdtoValue::Text(t) if t.trim().is_empty() => Ok(Vec::new()),
                 _ => Err(xml_error(msg::XML_INVALID_DATA).into()),
@@ -492,6 +522,7 @@ fn read_element(
     ex: &mut Execution,
     st: &mut XmlReaderState,
     guard: &mut crate::serial::depth::DepthGuard,
+    typed_root: bool,
 ) -> CallResult<AppXdtoValue> {
     if guard.enter().is_err() {
         return Err(crate::serial::cycle_fatal(ex).into());
@@ -502,7 +533,7 @@ fn read_element(
         guard.leave();
         return Ok(AppXdtoValue::Nil);
     }
-    if let Some((ns, local)) = st.xsi_type() {
+    if let Some((ns, local)) = st.xsi_type().filter(|_| !typed_root) {
         let t = by_name(ex, &ns, &local, true).ok_or_else(not_serializable)?;
         let value = read_value(ex, st, t)?;
         guard.leave();
@@ -528,7 +559,7 @@ fn read_element(
             }
             Some(XmlEvent::Start { ns, local, .. }) => {
                 let (ns, name) = (ns.clone(), local.clone());
-                let value = read_element(ex, st, guard)?;
+                let value = read_element(ex, st, guard, false)?;
                 children.get_or_insert_with(Vec::new).push(AppXdtoProp {
                     name,
                     ns: (!ns.is_empty()).then_some(ns),

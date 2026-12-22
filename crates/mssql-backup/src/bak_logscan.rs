@@ -24,6 +24,7 @@ const BLOCK_OFFSET_AT: usize = 16;
 const BLOCK_CHECKSUM_AT: usize = 24;
 const RECORD_HEADER: usize = 24;
 const PAGE_RECORD_HEADER: usize = 46;
+pub const VLF_HEADER_SECTORS: u32 = 16;
 const MIN_EMPTY_BLOCK: usize = 32;
 const PAGE_ONLY_HEADER: usize = 30;
 
@@ -276,6 +277,14 @@ pub struct Summary {
     pub streams_without_checksum: u64,
     pub first_block: Option<(u32, u32)>,
     pub end_block: Option<(u32, u32)>,
+    pub ended_at_file_end: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum End {
+    #[default]
+    AtLastLsn,
+    AtLastLsnOrFileEnd,
 }
 
 fn sector_fold(sector: &[u8], skip: Option<usize>) -> u32 {
@@ -344,6 +353,22 @@ pub fn scan<R, F>(
     first: Lsn,
     last: Lsn,
     limits: Limits,
+    visit: F,
+) -> Result<Summary, Error>
+where
+    R: Read + Seek,
+    F: FnMut(&Record<'_>),
+{
+    scan_window(reader, regions, first, last, limits, End::AtLastLsn, visit)
+}
+
+pub fn scan_window<R, F>(
+    reader: &mut R,
+    regions: &[LogRegion],
+    first: Lsn,
+    last: Lsn,
+    limits: Limits,
+    end: End,
     mut visit: F,
 ) -> Result<Summary, Error>
 where
@@ -384,9 +409,25 @@ where
         });
     }
     if end_block != (last.vlf, last.block) {
-        return Err(Error::Bounds {
-            what: "the blocks do not end where LastLSN says",
-        });
+        let next_file = last.block == VLF_HEADER_SECTORS
+            && last.slot == 1
+            && end_block.0.checked_add(1) == Some(last.vlf);
+        if end != End::AtLastLsnOrFileEnd || !next_file {
+            return Err(Error::Bounds {
+                what: "the blocks do not end where LastLSN says",
+            });
+        }
+        let summary = &state.summary;
+        let verified = summary.blocks_without_checksum == 0
+            && summary.block_checksums_verified == summary.blocks
+            && summary.streams_without_checksum == 0
+            && summary.stream_checksums_verified == summary.streams;
+        if !verified {
+            return Err(Error::Bounds {
+                what: "the blocks end with a virtual log file before the one of LastLSN, which is taken only when every block and every stream of the log carries its checksum",
+            });
+        }
+        state.summary.ended_at_file_end = true;
     }
     Ok(state.summary)
 }

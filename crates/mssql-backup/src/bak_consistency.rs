@@ -1,12 +1,14 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     io::{Read, Seek},
 };
 
 use crate::{
     bak_direct::{GateFacts, GateRefusal},
-    bak_logscan::{self, Context, Limits, Operation, Record, Summary, TransactionId, page_lsn},
+    bak_logscan::{
+        self, Context, End, Limits, Operation, Record, Summary, TransactionId, page_lsn,
+    },
     bak_pagemap::PageMap,
     bak_read::ReadSet,
     media::{BackupHeader, LogRegion, Lsn},
@@ -21,6 +23,23 @@ pub const LISTED_OPEN_TRANSACTIONS: usize = 64;
 pub const LISTED_PAGES: usize = 64;
 const NAMED_PAGES: usize = 6;
 const LISTED_KINDS: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowRules {
+    pub before_first_lsn: bool,
+    pub end_at_file_end: bool,
+}
+
+impl WindowRules {
+    pub const BASE: WindowRules = WindowRules {
+        before_first_lsn: false,
+        end_at_file_end: false,
+    };
+    pub const STRICT: WindowRules = WindowRules {
+        before_first_lsn: true,
+        end_at_file_end: true,
+    };
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Footprint {
@@ -218,6 +237,22 @@ pub fn counter_action(record: &Record<'_>) -> Option<(CounterAction, u64)> {
     (word == table).then_some((action, rowset))
 }
 
+const END_CKPT_MIN_RECOVERY_AT: usize = 32;
+
+pub fn end_checkpoint_min_recovery(record: &Record<'_>) -> Option<Lsn> {
+    use crate::bak_bytes::{u16_at, u32_at};
+    if record.operation != Operation::EndCkpt
+        || usize::from(record.fixed_len) < END_CKPT_MIN_RECOVERY_AT + 10
+    {
+        return None;
+    }
+    Some(Lsn {
+        vlf: u32_at(record.bytes, END_CKPT_MIN_RECOVERY_AT)?,
+        block: u32_at(record.bytes, END_CKPT_MIN_RECOVERY_AT + 4)?,
+        slot: u16_at(record.bytes, END_CKPT_MIN_RECOVERY_AT + 8)?,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PfsEffect {
     Allocation { low: u32, high: u32 },
@@ -326,6 +361,9 @@ pub struct WindowFacts {
     pub frame_pages_unchanged: u64,
     pub frame_pages_unproven: Vec<u32>,
     pub frame_pages_unproven_count: u64,
+    pub records_before_first: u64,
+    pub pages_before_first_checked: u64,
+    pub checkpoint_min_recovery: Option<Lsn>,
 }
 
 impl WindowFacts {
@@ -409,6 +447,8 @@ pub enum Reason {
     PageHeaderNotRead(String),
     Records,
     BusyWindowWithoutChecksums,
+    BeforeWindowNotConfirmed { min_recovery: Option<Lsn> },
+    PagesOlderThanRecordsBeforeWindow { count: u64, pages: Vec<u32> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,6 +513,24 @@ impl fmt::Display for Refusal {
                 "the transaction log of the backup carries no block checksum (the database was set to PAGE_VERIFY NONE), and it holds records beyond the three checkpoint records; without checksums a damaged block could hide a record, so such a log is accepted only when it holds nothing else",
             )?,
             Reason::Records => f.write_str("the backup was written to while it ran")?,
+            Reason::BeforeWindowNotConfirmed { min_recovery } => {
+                f.write_str("the first block of the transaction log holds records before FirstLSN, and the checkpoint of the backup does not show that a restore begins at FirstLSN (")?;
+                match min_recovery {
+                    Some(lsn) => write!(f, "its log_minRecoveryLsn is {lsn}")?,
+                    None => f.write_str("no END_CKPT of the window carries one")?,
+                }
+                f.write_str(")")?;
+            }
+            Reason::PagesOlderThanRecordsBeforeWindow { count, pages } => {
+                write!(
+                    f,
+                    "{count} pages that the conversion read carry a sequence number older than a record of the transaction log before FirstLSN that changed them (the first pages:"
+                )?;
+                for page in pages.iter().take(NAMED_PAGES) {
+                    write!(f, " {page}")?;
+                }
+                f.write_str(")")?;
+            }
         }
         let Some(window) = &self.window else {
             if self.structural_pages_unprotected > 0 {
@@ -570,6 +628,30 @@ struct Rules<'a> {
     sequence: Vec<Operation>,
     idle_possible: bool,
     frames: BTreeMap<u32, Frame>,
+    before_first_lsn: bool,
+    first: Lsn,
+    first_is_begin_ckpt: bool,
+    before_pages: BTreeMap<u32, Lsn>,
+    before_live: HashMap<TransactionId, BlockedAt>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockedAt {
+    lsn: Lsn,
+    operation: Operation,
+    context: Context,
+    page: Option<u32>,
+}
+
+impl BlockedAt {
+    fn of(record: &Record<'_>) -> BlockedAt {
+        BlockedAt {
+            lsn: record.lsn,
+            operation: record.operation,
+            context: record.context,
+            page: record.page.map(|page| page.page),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -580,7 +662,12 @@ struct Frame {
 }
 
 impl<'a> Rules<'a> {
-    fn new(footprint: &'a Footprint, frames: BTreeMap<u32, Frame>) -> Rules<'a> {
+    fn new(
+        footprint: &'a Footprint,
+        frames: BTreeMap<u32, Frame>,
+        before_first_lsn: bool,
+        first: Lsn,
+    ) -> Rules<'a> {
         Rules {
             footprint,
             facts: WindowFacts {
@@ -593,25 +680,92 @@ impl<'a> Rules<'a> {
             sequence: Vec::new(),
             idle_possible: true,
             frames,
+            before_first_lsn,
+            first,
+            first_is_begin_ckpt: false,
+            before_pages: BTreeMap::new(),
+            before_live: HashMap::new(),
         }
     }
 
     fn block(&mut self, blocker: Blocker, record: &Record<'_>) {
+        self.block_at(blocker, BlockedAt::of(record));
+    }
+
+    fn block_at(&mut self, blocker: Blocker, at: BlockedAt) {
         *self
             .facts
             .blocked_kinds
-            .entry((record.operation, record.context))
+            .entry((at.operation, at.context))
             .or_insert(0) += 1;
-        let page = record.page.map(|page| page.page);
         self.facts
             .blocked
             .entry(blocker)
-            .and_modify(|blocked| blocked.records += 1)
+            .and_modify(|blocked| {
+                blocked.records += 1;
+                if at.lsn < blocked.first {
+                    blocked.first = at.lsn;
+                    blocked.first_page = at.page;
+                }
+            })
             .or_insert(Blocked {
                 records: 1,
-                first: record.lsn,
-                first_page: page,
+                first: at.lsn,
+                first_page: at.page,
             });
+    }
+
+    fn name_frame(&mut self, record: &Record<'_>) {
+        if let Some(page) = record.page
+            && let Some(frame) = self.frames.get_mut(&page.page)
+        {
+            frame.named = true;
+            frame.identified |= record.lsn == frame.header;
+        }
+    }
+
+    fn before_window(&mut self, record: &Record<'_>) {
+        use Operation::{
+            AbortXact, BeginCkpt, BeginXact, CommitXact, EndCkpt, LockXact, PrepXact, XactCkpt,
+        };
+        self.facts.records_before_first += 1;
+        let transaction = record.transaction;
+        match record.operation {
+            CommitXact | AbortXact => {
+                self.before_live.remove(&transaction);
+            }
+            _ if !transaction.is_none() && !self.before_live.contains_key(&transaction) => {
+                if self.before_live.len() >= MAX_OPEN_TRANSACTIONS {
+                    self.overflowed = true;
+                } else {
+                    self.before_live.insert(transaction, BlockedAt::of(record));
+                }
+            }
+            _ => {}
+        }
+        match record.page {
+            Some(page) if page.file != FIRST_FILE => self.block(Blocker::OtherFile, record),
+            Some(page) => {
+                self.name_frame(record);
+                if self.footprint.read_page(page.page) {
+                    let latest = self.before_pages.entry(page.page).or_insert(record.lsn);
+                    *latest = (*latest).max(record.lsn);
+                }
+            }
+            None => match record.operation {
+                BeginCkpt | XactCkpt | EndCkpt | BeginXact | CommitXact | AbortXact | PrepXact
+                | LockXact => {}
+                operation => self.block(Blocker::UndecodedOperation(operation), record),
+            },
+        }
+    }
+
+    fn finish_before_window(&mut self) {
+        let mut live: Vec<BlockedAt> = self.before_live.drain().map(|(_, at)| at).collect();
+        live.sort_unstable_by_key(|at| at.lsn);
+        for at in live {
+            self.block_at(Blocker::TransactionBeforeWindow, at);
+        }
     }
 
     fn record(&mut self, record: &Record<'_>) {
@@ -619,7 +773,21 @@ impl<'a> Rules<'a> {
             AbortXact, BeginCkpt, BeginXact, ClearGamBits, CommitXact, CountDelta, EndCkpt,
             LockXact, MigrateLocks, PrepXact, SetBits, XactCkpt,
         };
+        if self.before_first_lsn && record.lsn < self.first {
+            self.before_window(record);
+            return;
+        }
         let operation = record.operation;
+        if record.lsn == self.first {
+            self.first_is_begin_ckpt = operation == BeginCkpt;
+        }
+        if record.lsn >= self.first
+            && self.facts.checkpoint_min_recovery.is_none()
+            && let Some(lsn) = end_checkpoint_min_recovery(record)
+        {
+            self.facts.checkpoint_min_recovery = Some(lsn);
+        }
+        self.before_live.remove(&record.transaction);
         *self.facts.operations.entry(operation).or_insert(0) += 1;
         if self.idle_possible {
             self.sequence.push(operation);
@@ -656,12 +824,7 @@ impl<'a> Rules<'a> {
             self.block(Blocker::OtherFile, record);
             return;
         }
-        if let Some(page) = record.page
-            && let Some(frame) = self.frames.get_mut(&page.page)
-        {
-            frame.named = true;
-            frame.identified |= record.lsn == frame.header;
-        }
+        self.name_frame(record);
         match operation {
             BeginCkpt | XactCkpt | EndCkpt | BeginXact | CommitXact | AbortXact | PrepXact
             | LockXact => {
@@ -848,6 +1011,17 @@ pub fn check_pages_with_limits<R: Read + Seek>(
     limits: Limits,
     header_of: &mut PageLsns<'_>,
 ) -> Verdict {
+    check_pages_with_rules(log, input, footprint, limits, WindowRules::BASE, header_of)
+}
+
+pub fn check_pages_with_rules<R: Read + Seek>(
+    log: &mut R,
+    input: &LogInput<'_>,
+    footprint: &Footprint,
+    limits: Limits,
+    window_rules: WindowRules,
+    header_of: &mut PageLsns<'_>,
+) -> Verdict {
     let structure = footprint.structural_pages_unprotected();
     let refuse = |reason: Reason| {
         Verdict::Refused(Refusal {
@@ -884,19 +1058,31 @@ pub fn check_pages_with_limits<R: Read + Seek>(
         Ok(frames) => frames,
         Err(reason) => return refuse(reason),
     };
-    let mut rules = Rules::new(footprint, frames);
-    let scanned = bak_logscan::scan(
+    let mut rules = Rules::new(
+        footprint,
+        frames,
+        window_rules.before_first_lsn,
+        header.first_lsn,
+    );
+    let end = if window_rules.end_at_file_end {
+        End::AtLastLsnOrFileEnd
+    } else {
+        End::AtLastLsn
+    };
+    let scanned = bak_logscan::scan_window(
         log,
         input.regions,
         header.first_lsn,
         header.last_lsn,
         limits,
+        end,
         |record| rules.record(record),
     );
     let summary = match scanned {
         Ok(summary) => summary,
         Err(error) => return refuse(Reason::LogNotRead(error.to_string())),
     };
+    rules.finish_before_window();
     let idle = rules.idle();
     let start = summary
         .first_block
@@ -938,8 +1124,54 @@ pub fn check_pages_with_limits<R: Read + Seek>(
             facts,
         );
     }
+    let before_first = facts.records_before_first > 0;
+    if before_first
+        && !(rules.first_is_begin_ckpt
+            && header.checkpoint_lsn == header.first_lsn
+            && facts.checkpoint_min_recovery == Some(header.first_lsn))
+    {
+        let min_recovery = facts.checkpoint_min_recovery;
+        return refused(Reason::BeforeWindowNotConfirmed { min_recovery }, facts);
+    }
     if !facts.blocked.is_empty() {
         return refused(Reason::Records, facts);
+    }
+    if !rules.before_pages.is_empty() {
+        let mut older = Vec::new();
+        let mut older_count = 0_u64;
+        for (page, lsn) in &rules.before_pages {
+            match header_of(*page) {
+                Ok(Some(header)) if header >= *lsn => {}
+                Ok(Some(_)) => {
+                    older_count += 1;
+                    if older.len() < LISTED_PAGES {
+                        older.push(*page);
+                    }
+                }
+                Ok(None) => {
+                    return refused(
+                        Reason::PageHeaderNotRead(format!("page {page} is not in the backup")),
+                        facts,
+                    );
+                }
+                Err(why) => {
+                    return refused(
+                        Reason::PageHeaderNotRead(format!("page {page}: {why}")),
+                        facts,
+                    );
+                }
+            }
+        }
+        facts.pages_before_first_checked = rules.before_pages.len() as u64;
+        if older_count > 0 {
+            return refused(
+                Reason::PagesOlderThanRecordsBeforeWindow {
+                    count: older_count,
+                    pages: older,
+                },
+                facts,
+            );
+        }
     }
     if frame_verdict.unproven_count > 0 {
         return refused(

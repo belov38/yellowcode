@@ -274,16 +274,21 @@ fn read_default_row(
         .map_err(|e| classify_call_error(ex, store_call_error(ex, e)))?;
     let txn = view.txn();
     for item in txn
-        .scan(id)
+        .scan_fields(id, &super::key_fields(&table), None)
         .map_err(|e| classify_call_error(ex, store_call_error(ex, e)))?
     {
         ex.charge(1)
             .map_err(|e| UserSettingsError::Internal(exception_text(&e)))?;
-        let (_, row) = item.map_err(|e| classify_call_error(ex, store_call_error(ex, e)))?;
+        let (h, row) = item.map_err(|e| classify_call_error(ex, store_call_error(ex, e)))?;
         budget::admit(ex, &memory, budget::stored_row(&row))
             .map_err(|e| classify_call_error(ex, CallError::Exc(e)))?;
         let key = key_of(&row, obj_at).map_err(|e| classify_call_error(ex, e.into()))?;
         if fold_name(&key) == folded_object {
+            let row = txn
+                .get(id, h)
+                .map_err(|e| classify_call_error(ex, store_call_error(ex, e)))?;
+            budget::admit(ex, &memory, budget::stored_row(&row))
+                .map_err(|e| classify_call_error(ex, CallError::Exc(e)))?;
             let version = extract_uuid(row.get(ver_at)).unwrap_or(Uuid16::NIL);
             let data = match row.get(data_at) {
                 Some(FieldValue::Storage(b) | FieldValue::Binary(b)) if !b.is_empty() => {

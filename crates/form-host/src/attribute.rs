@@ -36,15 +36,6 @@ const FORM_ATTRIBUTE: Kind = Kind {
     writable: true,
 };
 
-const CHOICE_PARAMETER: Kind = Kind {
-    name: "ПараметрВыбора",
-    props: &[
-        ("Имя", Default::Undefined),
-        ("Значение", Default::Undefined),
-    ],
-    writable: false,
-};
-
 pub(crate) struct RecordObject {
     t: TypeIdx,
     writable: bool,
@@ -157,12 +148,11 @@ fn constructor(kind: &'static Kind) -> bsl_vm::CtorFn {
 }
 
 pub(crate) fn register(reg: &mut Registry) {
-    for kind in [&FORM_ATTRIBUTE, &CHOICE_PARAMETER] {
-        reg.type_impl(
-            type_idx(kind.name),
-            bsl_vm::TypeImpl {
-                ctor: Some(constructor(kind)),
-            },
-        );
-    }
+    let kind = &FORM_ATTRIBUTE;
+    reg.type_impl(
+        type_idx(kind.name),
+        bsl_vm::TypeImpl {
+            ctor: Some(constructor(kind)),
+        },
+    );
 }

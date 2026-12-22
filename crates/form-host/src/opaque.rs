@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use bsl_stdlib::formatted_html::{self as html, Paragraph};
+use platform_catalog::TypeIdx;
 
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, MemberKind, ObjRef,
@@ -13,6 +14,7 @@ use crate::names::type_idx;
 
 pub(crate) struct Opaque {
     name: String,
+    ty: Option<TypeIdx>,
     document: Option<String>,
     paras: html::SharedParagraphs,
     unseen: html::UnseenHtml,
@@ -48,6 +50,7 @@ const DOCUMENT_BASE: u32 = 0x4000_0000;
 pub(crate) fn value(type_name: &str) -> Value {
     Value::Object(Rc::new(Opaque {
         name: type_name.to_string(),
+        ty: type_of(type_name),
         document: None,
         paras: Rc::new(RefCell::new(None)),
         unseen: Rc::new(std::cell::Cell::new((None, 0))),
@@ -58,6 +61,7 @@ pub(crate) fn value(type_name: &str) -> Value {
 pub(crate) fn formatted_document(type_name: &str, id: String) -> Value {
     Value::Object(Rc::new(Opaque {
         name: type_name.to_string(),
+        ty: type_of(type_name),
         document: Some(id),
         paras: Rc::new(RefCell::new(None)),
         unseen: Rc::new(std::cell::Cell::new((None, 0))),
@@ -85,13 +89,36 @@ pub(crate) fn document_id(v: &Value) -> Option<&str> {
         .and_then(|d| d.document.as_deref())
 }
 
-fn member(m: MemberId) -> &'static str {
-    crate::names::member_ru(type_idx("Структура"), m).unwrap_or("?")
+fn type_of(name: &str) -> Option<TypeIdx> {
+    let local = name.rsplit(':').next().unwrap_or(name);
+    let known = match local {
+        "base64Binary" => "ДвоичныеДанные",
+        "FlowchartContextType" => "ГрафическаяСхема",
+        "SettingsComposer" => "КомпоновщикНастроекКомпоновкиДанных",
+        _ => local,
+    };
+    platform_catalog::catalog().find_type(&bsl_prim::fold_name(known))
 }
 
 impl Opaque {
     fn refuse(&self, what: &str) -> HostError {
         HostError::not_implemented(&format!("РеквизитФормы<{}>", self.name), what)
+    }
+
+    fn member(&self, m: MemberId) -> &'static str {
+        self.ty
+            .and_then(|t| crate::names::member_ru(t, m))
+            .unwrap_or("?")
+    }
+
+    fn document_method(&self, m: MemberId) -> Option<u32> {
+        if let Some(i) = m.0.checked_sub(DOCUMENT_BASE) {
+            return Some(i);
+        }
+        self.document.as_ref()?;
+        let name = self.member(m);
+        let i = DOCUMENT_METHODS.iter().position(|(ru, _)| *ru == name)?;
+        u32::try_from(i).ok()
     }
 
     fn is_sheet(&self) -> bool {
@@ -124,7 +151,7 @@ impl HostObject for Opaque {
         if self.is_sheet() {
             return TypeId::of_catalog(type_idx("ТабличныйДокумент"));
         }
-        TypeId::of_catalog(type_idx("Структура"))
+        TypeId::of_catalog(self.ty.unwrap_or_else(|| type_idx("Структура")))
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -153,13 +180,20 @@ impl HostObject for Opaque {
                 return Ok(u32::try_from(i).ok().map(|i| MemberId(DOCUMENT_BASE + i)));
             }
         }
+        if let Some(t) = self.ty
+            && platform_catalog::catalog()
+                .find_member(t, &bsl_prim::fold_name(name))
+                .is_none()
+        {
+            return Ok(None);
+        }
         Err(ex.error(self.refuse(name)))
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
         if let Some(doc) = self.made_sheet() {
             return doc.member_kind(m);
         }
-        let (min, max) = match m.0.checked_sub(DOCUMENT_BASE)? {
+        let (min, max) = match self.document_method(m)? {
             3 => {
                 return Some(MemberKind::Property {
                     readable: true,
@@ -172,7 +206,7 @@ impl HostObject for Opaque {
             _ => return None,
         };
         Some(MemberKind::Method {
-            is_function: m.0 == DOCUMENT_BASE + 2,
+            is_function: self.document_method(m) == Some(2),
             min_args: min,
             max_args: Some(max),
         })
@@ -181,25 +215,25 @@ impl HostObject for Opaque {
         if self.is_sheet() {
             return self.sheet_doc(ex)?.get(ex, m);
         }
-        if self.document.is_some() && m.0 == DOCUMENT_BASE + 3 {
+        if self.document.is_some() && self.document_method(m) == Some(3) {
             return Ok(html::paragraph_items(
                 self.paras.clone(),
                 self.unseen.clone(),
             ));
         }
-        Err(self.refuse(member(m)).into())
+        Err(self.refuse(self.member(m)).into())
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         if self.is_sheet() {
             return self.sheet_doc(ex)?.set(ex, m, v);
         }
-        Err(self.refuse(member(m)).into())
+        Err(self.refuse(self.member(m)).into())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         if self.is_sheet() {
             return self.sheet_doc(ex)?.call(ex, m, args);
         }
-        match m.0.checked_sub(DOCUMENT_BASE) {
+        match self.document_method(m) {
             Some(0) if self.document.is_some() => {
                 let (paras, plain) = html::set_html_args(ex, args)?;
                 *self.paras.borrow_mut() = paras;
@@ -230,7 +264,7 @@ impl HostObject for Opaque {
                     .unwrap_or_default();
                 Ok(Value::String(bsl_prim::Str::from(text.as_str())))
             }
-            _ => Err(self.refuse(member(m)).into()),
+            _ => Err(self.refuse(self.member(m)).into()),
         }
     }
 }

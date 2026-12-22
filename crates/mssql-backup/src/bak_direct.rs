@@ -30,6 +30,7 @@ pub enum IoStep {
     CreateStaging,
     WriteCf,
     SyncCf,
+    SyncDt,
     Publish,
 }
 
@@ -43,6 +44,7 @@ impl IoStep {
             | IoStep::CreateStaging
             | IoStep::WriteCf
             | IoStep::SyncCf
+            | IoStep::SyncDt
             | IoStep::Publish => true,
         }
     }
@@ -55,10 +57,11 @@ impl fmt::Display for IoStep {
             IoStep::CheckOutput => "cannot look at the output path",
             IoStep::ProbeOutputDirectory => "cannot create a file in the directory of the output",
             IoStep::StageConfig => "cannot write the temporary file of the configuration",
-            IoStep::CreateStaging => "cannot create the file the CF is written to",
+            IoStep::CreateStaging => "cannot create the file the result is written to",
             IoStep::WriteCf => "cannot write the CF",
             IoStep::SyncCf => "cannot make the CF durable",
-            IoStep::Publish => "cannot put the CF at the output path",
+            IoStep::SyncDt => "cannot make the DT durable",
+            IoStep::Publish => "cannot put the written file at the output path",
         })
     }
 }
@@ -158,7 +161,7 @@ pub enum Error {
         .0.display()
     )]
     OutputExists(PathBuf),
-    #[error("the output path {} does not name a file; give the path of the CF to write", .0.display())]
+    #[error("the output path {} does not name a file; give the path of the file to write", .0.display())]
     OutputPath(PathBuf),
     #[error("cannot read the backup {}: {source}", .path.display())]
     Source { path: PathBuf, source: io::Error },
@@ -190,6 +193,8 @@ pub enum Error {
     Limit { what: String },
     #[error("the configuration in the backup cannot be written as a CF: {0}")]
     Config(bak_config_source::Error),
+    #[error("the base in the backup cannot be written as a DT: {what}")]
+    Export { what: String },
     #[error(
         "the backup was refused by the consistency check of the direct reader: {0}; use --server to let SQL Server restore it"
     )]
@@ -217,7 +222,8 @@ impl Error {
             | Error::Damaged { .. }
             | Error::Corrupt { .. }
             | Error::NotAConfigurationStore { .. }
-            | Error::Config(_) => false,
+            | Error::Config(_)
+            | Error::Export { .. } => false,
         }
     }
 
@@ -248,6 +254,7 @@ impl Error {
             | Error::Io { .. }
             | Error::NotAConfigurationStore { .. }
             | Error::Config(_)
+            | Error::Export { .. }
             | Error::Gate(_)
             | Error::Scope(_) => self,
         }
@@ -628,13 +635,13 @@ pub struct DirectReport {
     pub gate: Option<Proof>,
 }
 
-fn parent(path: &Path) -> &Path {
+pub(crate) fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn open_source(path: &Path) -> Result<(File, u64), Error> {
+pub(crate) fn open_source(path: &Path) -> Result<(File, u64), Error> {
     let source_error = |source: io::Error| Error::Source {
         path: path.to_path_buf(),
         source,
@@ -945,7 +952,7 @@ fn write_and_publish<S: Staging>(
 
 const STAGING_PREFIX: &str = ".yellowcode-";
 
-fn staging_file(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+pub(crate) fn staging_file(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
     tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
         .tempfile_in(directory)
@@ -961,7 +968,7 @@ fn names_a_file(path: &Path) -> bool {
             .is_some_and(|last| !matches!(last, "" | "." | ".."))
 }
 
-fn check_output(output: &Path) -> Result<(), Error> {
+pub(crate) fn check_output(output: &Path) -> Result<(), Error> {
     if !names_a_file(output) {
         return Err(Error::OutputPath(output.to_path_buf()));
     }
@@ -1010,7 +1017,7 @@ where
 
 fn convert_streams<R, G, S>(
     pages: R,
-    mut container: R,
+    container: R,
     file_bytes: u64,
     (output, staging_dir): (&Path, &Path),
     options: &DirectOptions,
@@ -1022,6 +1029,50 @@ where
     G: FnOnce(&GateFacts<'_>) -> Result<(), GateRefusal>,
     S: Staging,
 {
+    let mut opened = open_streams(pages, container, file_bytes, options)?;
+    let catalog = Catalog::open(&mut opened.reader)?;
+    let tables = bak_config_source::locate_tables_in(&mut opened.reader, &catalog, opened.names)?;
+    let mut staged =
+        bak_config_source::stage_config(&mut opened.reader, &tables, staging_dir, &options.config)?;
+    let gated = opened.gate(options, gate)?;
+    let dynamic_update = write_and_publish(&mut staged.spool, &options.cf, create_staging, output)?;
+    Ok(DirectReport {
+        rows: staged.summary.parts,
+        config: staged.summary,
+        backup: gated.backup,
+        map: gated.map,
+        integrity: gated.integrity,
+        read_set: gated.read_set,
+        dynamic_update,
+        gate: gated.proof,
+    })
+}
+
+pub(crate) struct Opened<R: Read + Seek> {
+    pub(crate) reader: PageReader<PageMap<R>>,
+    container: R,
+    file_bytes: u64,
+    walk: Option<ContainerWalk>,
+    media: media::MediaInfo,
+    collation: Option<u32>,
+    pub(crate) names: bak_config_source::Names,
+    accelerated_recovery: bool,
+}
+
+pub(crate) struct Gated {
+    pub(crate) backup: BackupFacts,
+    pub(crate) map: MapFacts,
+    pub(crate) integrity: IntegrityReport,
+    pub(crate) read_set: ReadSet,
+    pub(crate) proof: Option<Proof>,
+}
+
+pub(crate) fn open_streams<R: Read + Seek>(
+    pages: R,
+    mut container: R,
+    file_bytes: u64,
+    options: &DirectOptions,
+) -> Result<Opened<R>, Error> {
     if bytes_at::<8>(&mut container, 0, file_bytes).as_ref() == Some(COMPRESSED_MAGIC) {
         return Err(Error::Scope(Scope::CompressedOrEncrypted));
     }
@@ -1078,82 +1129,101 @@ where
     if options.refuse_adr && accelerated_recovery {
         return Err(Error::Scope(Scope::Adr));
     }
-    let catalog = Catalog::open(&mut reader)?;
-    let tables = bak_config_source::locate_tables_in(&mut reader, &catalog, names)?;
-    let mut staged =
-        bak_config_source::stage_config(&mut reader, &tables, staging_dir, &options.config)?;
-    let (mut page_map, integrity, read_set) = reader.into_parts();
-
-    let backup = BackupFacts {
+    Ok(Opened {
+        reader,
+        container,
         file_bytes,
-        log_bytes: media.log_bytes,
-        log_read: false,
-        checksum_streams: walk.map(|walk| walk.checksum_streams),
-        set_attributes: walk.and_then(|walk| walk.set_attributes),
-        data_streams: media.regions.len(),
-        server_version: walk.and_then(|walk| walk.server_version),
-        database_collation: collation,
-        log_regions: media.log_regions,
-        log_regions_complete: media.log_regions_complete,
-        header: media.header,
+        walk,
+        media,
+        collation,
+        names,
         accelerated_recovery,
-    };
-    let mut map = MapFacts {
-        file_pages: page_map.file_pages(),
-        header_size_pages: page_map.header_size_pages(),
-        region2_extents: page_map.region2_extents().to_vec(),
-        unmarked_region2_extents: page_map.region2_unmarked_extents().to_vec(),
-        uncopied_extents: page_map.uncopied_extents().to_vec(),
-        structural_page_checks: page_map.structural_page_checks(),
-        header_checks: page_map.mtf_header_checks(),
-        layout_checked: None,
-    };
-    let check_layout = match options.layout_check {
-        LayoutCheck::Never => false,
-        LayoutCheck::WhenUnprotected => map.structural_page_checks.unprotected > 0,
-        LayoutCheck::Always => true,
-    };
-    if check_layout {
-        let started = Instant::now();
-        let extents = page_map.verify_layout()?;
-        map.layout_checked = Some(LayoutChecked {
-            extents,
-            elapsed: started.elapsed(),
-        });
-    }
-    let pages = RefCell::new(page_map);
-    let header_of = |page: u32| -> Result<Option<Lsn>, String> {
-        let mut bytes = [0_u8; 8192];
-        match pages.borrow_mut().read_page(page, &mut bytes) {
-            Ok(Some(_)) => page_lsn(&bytes)
-                .map(Some)
-                .ok_or_else(|| "the page is cut off".to_owned()),
-            Ok(None) => Ok(None),
-            Err(error) => Err(error.to_string()),
-        }
-    };
-    let container = RefCell::new(container);
-    let outcome = GateOutcome::default();
-    gate(&GateFacts {
-        read_set: &read_set,
-        integrity,
-        map: &map,
-        backup: &backup,
-        container: &container,
-        outcome: &outcome,
-        page_lsn: &header_of,
     })
-    .map_err(Error::Gate)?;
+}
 
-    let dynamic_update = write_and_publish(&mut staged.spool, &options.cf, create_staging, output)?;
-    Ok(DirectReport {
-        rows: staged.summary.parts,
-        config: staged.summary,
-        backup,
-        map,
-        integrity,
-        read_set,
-        dynamic_update,
-        gate: outcome.take(),
-    })
+impl<R: Read + Seek> Opened<R> {
+    pub(crate) fn gate<G>(self, options: &DirectOptions, gate: G) -> Result<Gated, Error>
+    where
+        G: FnOnce(&GateFacts<'_>) -> Result<(), GateRefusal>,
+    {
+        let Opened {
+            reader,
+            container,
+            file_bytes,
+            walk,
+            media,
+            collation,
+            accelerated_recovery,
+            ..
+        } = self;
+        let (mut page_map, integrity, read_set) = reader.into_parts();
+
+        let backup = BackupFacts {
+            file_bytes,
+            log_bytes: media.log_bytes,
+            log_read: false,
+            checksum_streams: walk.map(|walk| walk.checksum_streams),
+            set_attributes: walk.and_then(|walk| walk.set_attributes),
+            data_streams: media.regions.len(),
+            server_version: walk.and_then(|walk| walk.server_version),
+            database_collation: collation,
+            log_regions: media.log_regions,
+            log_regions_complete: media.log_regions_complete,
+            header: media.header,
+            accelerated_recovery,
+        };
+        let mut map = MapFacts {
+            file_pages: page_map.file_pages(),
+            header_size_pages: page_map.header_size_pages(),
+            region2_extents: page_map.region2_extents().to_vec(),
+            unmarked_region2_extents: page_map.region2_unmarked_extents().to_vec(),
+            uncopied_extents: page_map.uncopied_extents().to_vec(),
+            structural_page_checks: page_map.structural_page_checks(),
+            header_checks: page_map.mtf_header_checks(),
+            layout_checked: None,
+        };
+        let check_layout = match options.layout_check {
+            LayoutCheck::Never => false,
+            LayoutCheck::WhenUnprotected => map.structural_page_checks.unprotected > 0,
+            LayoutCheck::Always => true,
+        };
+        if check_layout {
+            let started = Instant::now();
+            let extents = page_map.verify_layout()?;
+            map.layout_checked = Some(LayoutChecked {
+                extents,
+                elapsed: started.elapsed(),
+            });
+        }
+        let pages = RefCell::new(page_map);
+        let header_of = |page: u32| -> Result<Option<Lsn>, String> {
+            let mut bytes = [0_u8; 8192];
+            match pages.borrow_mut().read_page(page, &mut bytes) {
+                Ok(Some(_)) => page_lsn(&bytes)
+                    .map(Some)
+                    .ok_or_else(|| "the page is cut off".to_owned()),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        let container = RefCell::new(container);
+        let outcome = GateOutcome::default();
+        gate(&GateFacts {
+            read_set: &read_set,
+            integrity,
+            map: &map,
+            backup: &backup,
+            container: &container,
+            outcome: &outcome,
+            page_lsn: &header_of,
+        })
+        .map_err(Error::Gate)?;
+        Ok(Gated {
+            backup,
+            map,
+            integrity,
+            read_set,
+            proof: outcome.take(),
+        })
+    }
 }

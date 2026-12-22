@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 
 use crate::blobstore::{BlobStore, ChainWriter};
 use crate::catalog::CatalogEntry;
@@ -19,6 +20,7 @@ use crate::format::value::{BlobRef, BlobVal, Row, Value};
 use crate::ifile::IFile;
 use crate::index::IndexRead;
 use crate::index::write::{IndexHead, IndexLoc, IndexWriter};
+use crate::opened::OpenTable;
 use crate::pager::PageRead;
 use crate::pager::txn::TxnPages;
 
@@ -27,18 +29,41 @@ pub struct TableRead<'a> {
     fi: FormatInfo,
     keys: KeyCtx<'a>,
     entry: &'a CatalogEntry,
-    files: Stored,
+    files: Files,
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a box would be an allocation a budgeted read does not pay for"
+)]
+enum Files {
+    Own(Stored),
+    Kept(Arc<OpenTable>),
+}
+
+impl std::ops::Deref for Files {
+    type Target = Stored;
+    fn deref(&self) -> &Stored {
+        match self {
+            Files::Own(files) => files,
+            Files::Kept(table) => &table.files,
+        }
+    }
 }
 
 #[derive(Debug)]
-struct Stored {
+pub(crate) struct Stored {
     data: Option<IFile>,
     blob: Option<BlobStore>,
     num_slots: u32,
 }
 
 impl Stored {
-    fn open(pr: &dyn PageRead, fi: FormatInfo, entry: &CatalogEntry) -> Result<Stored> {
+    pub(crate) fn files(&self) -> impl Iterator<Item = &IFile> {
+        (self.data.iter()).chain(self.blob.as_ref().map(|b| &b.file))
+    }
+
+    pub(crate) fn open(pr: &dyn PageRead, fi: FormatInfo, entry: &CatalogEntry) -> Result<Stored> {
         let [data_page, blob_page, _] = entry.descr.files;
         let record_len = u64::from(entry.layout.record_len.max(1));
         let (data, num_slots) = if data_page == 0 {
@@ -175,8 +200,31 @@ impl<'a> TableRead<'a> {
             fi,
             keys,
             entry,
-            files: Stored::open(pr, fi, entry)?,
+            files: Files::Own(Stored::open(pr, fi, entry)?),
         })
+    }
+
+    pub(crate) fn kept(
+        pr: &'a dyn PageRead,
+        fi: FormatInfo,
+        entry: &'a CatalogEntry,
+        keys: KeyCtx<'a>,
+        table: Arc<OpenTable>,
+    ) -> TableRead<'a> {
+        TableRead {
+            pr,
+            fi,
+            keys,
+            entry,
+            files: Files::Kept(table),
+        }
+    }
+
+    pub(crate) fn kept_table(&self) -> Option<&OpenTable> {
+        match &self.files {
+            Files::Own(_) => None,
+            Files::Kept(table) => Some(table),
+        }
     }
 
     pub fn descr(&self) -> &TableDescr {

@@ -750,6 +750,10 @@ impl ServerFormObject {
         self.changed.borrow()
     }
 
+    pub(crate) fn count_operations_from_here(&self) {
+        self.changed.borrow_mut().uo_base = crate::data::uo_ops();
+    }
+
     fn change_attributes(
         &self,
         ex: &mut Execution,
@@ -963,29 +967,20 @@ impl ServerFormObject {
         }
     }
 
-    pub(crate) fn items_reordered(&self) -> bool {
-        self.items
-            .as_object()
-            .and_then(|o| o.as_any().downcast_ref::<crate::items::ItemsObject>())
-            .is_some_and(|i| i.reordered())
-    }
-
-    pub(crate) fn clear_items_reordered(&self) {
-        if let Some(i) = self
-            .items
-            .as_object()
-            .and_then(|o| o.as_any().downcast_ref::<crate::items::ItemsObject>())
-        {
-            i.clear_reordered();
-        }
-    }
-
     pub(crate) fn added_commands_count(&self) -> usize {
         self.prop("Команды")
             .as_ref()
             .and_then(|v| v.as_object())
             .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>())
             .map_or(0, |c| c.added_numbered().len())
+    }
+
+    pub(crate) fn command_edits(&self) -> u64 {
+        self.prop("Команды")
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>())
+            .map_or(0, |c| c.edits())
     }
 
     pub(crate) fn property(&self, name: &str) -> Option<Value> {
@@ -1309,6 +1304,9 @@ impl HostObject for ServerFormObject {
                 let v = args::value(ex, args, 0)?;
                 let name = args::text(ex, args, 1)?;
                 self.value_to_attribute(ex, &v, &name)?;
+                if let Some(now) = self.attribute(&name) {
+                    data::count_filled(&now);
+                }
                 Ok(Value::Undefined)
             }
             "УстановитьПараметрыФункциональныхОпцийФормы" =>
@@ -1323,6 +1321,15 @@ impl HostObject for ServerFormObject {
                     Some(v) => Ok(v),
                     None => Ok(ex.construct_by_name("Структура", &mut [])?),
                 }
+            }
+            "ПолучитьФункциональнуюОпциюФормы" => {
+                let name = args::value(ex, args, 0)?;
+                let mut call = vec![Arg::Val(name)];
+                let params = self.fo_params();
+                if !matches!(params, Value::Undefined) {
+                    call.push(Arg::Val(params));
+                }
+                Ok(ex.call_global("ПолучитьФункциональнуюОпцию", &mut call)?)
             }
             "ПроверитьЗаполнение" => self.check_filling_on_server(ex, args),
             _ => Err(refuse(self.t, m).into()),

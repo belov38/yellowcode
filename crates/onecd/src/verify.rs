@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::blobstore::BlobStore;
 use crate::catalog::{Catalog, CatalogEntry, ROOT_CONTENT_BLOCK};
@@ -1380,7 +1380,7 @@ impl<'a> Checker<'a> {
             );
             return Ok(());
         };
-        let ix = match IndexRead::from_parts(tx.t, idx, tx.file.clone(), key_len) {
+        let ix = match IndexRead::from_parts(tx.t, idx, Arc::new(tx.file.clone()), key_len) {
             Ok(ix) => ix.with_root(root),
             Err(e) => {
                 listed.push(relocate(e, dp)?);

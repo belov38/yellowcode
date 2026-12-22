@@ -1028,7 +1028,7 @@ struct Chart {
     area_ext: Vec<ibschema::fields::FieldValue>,
 }
 
-fn area_of(
+pub(super) fn area_of(
     app: &Application,
     info: &ibschema::storage::TableInfo,
     what: &str,

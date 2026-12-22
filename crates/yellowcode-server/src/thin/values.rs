@@ -197,6 +197,9 @@ fn object_to_wire(
             text: text.map(ui_part),
         }));
     }
+    if ex.runtime().types().by_name("ValueStorage") == Some(v.type_id()) {
+        return Ok(fatal(bsl_stdlib::to_xml_string(ex, v))?.map(w::Value::ValueStorage));
+    }
     if ex.runtime().types().by_name("UUID") == Some(v.type_id()) {
         let text = match fatal(bsl_stdlib::to_xml_string(ex, v))? {
             Ok(t) => t,
@@ -354,6 +357,12 @@ pub fn from_wire(ex: &mut Execution, v: &w::Value) -> Converted<Value> {
             return match ex.runtime().types().by_name("UUID") {
                 Some(t) => fatal(bsl_stdlib::from_xml_string(ex, t, &u.to_string())),
                 None => Ok(Err("the type UUID".into())),
+            };
+        }
+        w::Value::ValueStorage(text) => {
+            return match ex.runtime().types().by_name("ValueStorage") {
+                Some(t) => fatal(bsl_stdlib::from_xml_string(ex, t, text)),
+                None => Ok(Err("the type ValueStorage".into())),
             };
         }
         w::Value::EnumRef(e) => {

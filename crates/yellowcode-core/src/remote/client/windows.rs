@@ -27,6 +27,8 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Открыть", "Open"),
     ("ОткрытьМодально", "DoModal"),
     ("Открыта", "IsOpen"),
+    ("ВводДоступен", "InputAvailable"),
+    ("Активизировать", "Activate"),
     ("ОбновитьОтображениеДанных", "RefreshDataRepresentation"),
     (
         "УстановитьПараметрыФункциональныхОпцийФормы",
@@ -65,7 +67,7 @@ const MEMBERS: &[(&str, &str)] = &[
 const ADD_PROP_VARIANT_MODIFIED: u32 = 14;
 const ADD_PROP_USER_SETTINGS_MODIFIED: u32 = 16;
 
-const FIRST_PROPERTY: usize = 14;
+const FIRST_PROPERTY: usize = 16;
 
 pub(super) const MEMBER_BASE: u32 = 1 << 20;
 
@@ -125,6 +127,8 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
         "ОповеститьОВыборе" => (false, 1, 1),
         "ОткрытьМодально" => (true, 0, 1),
         "Открыта" => (true, 0, 0),
+        "ВводДоступен" => (true, 0, 0),
+        "Активизировать" => (false, 0, 0),
         "ОбновитьОтображениеДанных" => (false, 0, 1),
         "УстановитьПараметрыФункциональныхОпцийФормы" => {
             (false, 0, 2)
@@ -1177,9 +1181,10 @@ pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmVal
                 return Ok(VmValue::Undefined);
             }
             let name = run.view().names.last().cloned().unwrap_or_default();
+            let fid = run.instance_id().to_string();
             drop(bb);
             let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.window);
-            VmValue::Object(Rc::new(FormWindow::of_form(name, ty)))
+            VmValue::Object(Rc::new(FormWindow::of_form(name, ty, fid)))
         }
         ("КлючТекущегоВарианта", _) => {
             let key = {
@@ -1371,6 +1376,11 @@ pub(super) fn call(
         }
         "ОткрытьМодально" if k > 0 => modal(ex, k),
         "Открыта" => Ok(VmValue::Bool(is_open(&bridge(ex)?.borrow(), k))),
+        "ВводДоступен" => Ok(VmValue::Bool(false)),
+        "Активизировать" => {
+            activate(ex, k)?;
+            Ok(VmValue::Undefined)
+        }
         "УстановитьПараметрыФункциональныхОпцийФормы" => {
             set_fo_params(ex, k, args)?;
             Ok(VmValue::Undefined)
@@ -1814,17 +1824,62 @@ fn run_command(ex: &mut Execution, b: &Shared, k: usize, c: &str) -> CallResult<
     }
 }
 
+fn window_form(ex: &mut Execution, fid: &str) -> CallResult<Option<usize>> {
+    let b = bridge(ex)?;
+    let bb = b.borrow();
+    Ok((0..=bb.ui.forms.len()).find(|k| is_open(&bb, *k) && bb.frm(*k).instance_id() == fid))
+}
+
+pub(super) fn activate(ex: &mut Execution, k: usize) -> CallResult<()> {
+    let b = bridge(ex)?;
+    let mut bb = b.borrow_mut();
+    if is_open(&bb, k) {
+        let count = bb.ui.forms.len();
+        bb.ui.activated = Some((k, count));
+    }
+    Ok(())
+}
+
 fn active(ex: &mut Execution) -> CallResult<VmValue> {
     let b = bridge(ex)?;
+    let activated = {
+        let bb = b.borrow();
+        bb.ui
+            .activated
+            .filter(|(k, n)| *n == bb.ui.forms.len() && is_open(&bb, *k))
+            .map(|(k, _)| k)
+    };
     let count = b.borrow().ui.forms.len();
-    for k in (1..=count).rev() {
-        if is_open(&b.borrow(), k) {
-            return Ok(vm(ex, k).map_or(VmValue::Undefined, |f| f.object.clone()));
-        }
-    }
-    Ok(host_data(ex)
-        .map(|d| d.main.clone())
-        .unwrap_or(VmValue::Undefined))
+    let k = activated.unwrap_or_else(|| {
+        (1..=count)
+            .rev()
+            .find(|k| is_open(&b.borrow(), *k))
+            .unwrap_or(0)
+    });
+    let form = if k == 0 {
+        host_data(ex).map(|d| d.main.clone())
+    } else {
+        vm(ex, k).map(|f| f.object.clone())
+    };
+    let Some(form) = form.filter(|f| !matches!(f, VmValue::Undefined)) else {
+        return Ok(VmValue::Undefined);
+    };
+    let (name, title, fid) = {
+        let bb = b.borrow();
+        let run = bb.frm(k);
+        let v = run.view();
+        (
+            v.names.last().cloned().unwrap_or_default(),
+            v.title.clone(),
+            run.instance_id().to_string(),
+        )
+    };
+    let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.window);
+    Ok(VmValue::Object(Rc::new(FormWindow {
+        title,
+        content: Some(vec![form]),
+        ..FormWindow::of_form(name, ty, fid)
+    })))
 }
 
 fn add(reg: &mut Registry, ru: &'static str, f: bsl_vm::GlobalFn) {
@@ -1900,10 +1955,11 @@ pub(super) struct FormWindow {
     pub(super) home: bool,
     pub(super) link: Option<Option<String>>,
     pub(super) content: Option<Vec<VmValue>>,
+    pub(super) fid: Option<String>,
 }
 
 impl FormWindow {
-    pub(super) fn of_form(name: String, ty: bsl_vm::TypeId) -> FormWindow {
+    pub(super) fn of_form(name: String, ty: bsl_vm::TypeId, fid: String) -> FormWindow {
         FormWindow {
             name,
             ty,
@@ -1912,6 +1968,7 @@ impl FormWindow {
             home: false,
             link: None,
             content: None,
+            fid: Some(fid).filter(|f| !f.is_empty()),
         }
     }
 
@@ -1941,6 +1998,7 @@ const WINDOW_MAIN: MemberId = MemberId(2);
 const WINDOW_HOME: MemberId = MemberId(3);
 const WINDOW_CONTENT: MemberId = MemberId(4);
 const WINDOW_GET_CONTENT: MemberId = MemberId(5);
+const WINDOW_ACTIVATE: MemberId = MemberId(6);
 
 fn window_refused(ex: &mut Execution, what: &str) -> bsl_vm::CallError {
     bsl_vm::CallError::Exc(super::stop(
@@ -1959,6 +2017,17 @@ impl bsl_vm::HostObject for FormWindow {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+    fn equals(&self, other: &dyn bsl_vm::HostObject) -> Option<bool> {
+        let other = other.as_any().downcast_ref::<FormWindow>()?;
+        Some(self.fid.as_deref()? == other.fid.as_deref()?)
+    }
+    fn boost_hash(&self) -> Option<i32> {
+        let fid = self.fid.as_deref()?;
+        Some(
+            fid.bytes()
+                .fold(0i32, |h, b| h.wrapping_mul(31).wrapping_add(i32::from(b))),
+        )
+    }
     fn find_member_guarded(
         &self,
         ex: &mut Execution,
@@ -1973,6 +2042,7 @@ impl bsl_vm::HostObject for FormWindow {
             "начальнаястраница" | "homepage" => Ok(Some(WINDOW_HOME)),
             "содержимое" | "content" => Ok(Some(WINDOW_CONTENT)),
             "получитьсодержимое" | "getcontent" => Ok(Some(WINDOW_GET_CONTENT)),
+            "активизировать" | "activate" => Ok(Some(WINDOW_ACTIVATE)),
             _ => Err(super::stop(
                 ex,
                 &format!(
@@ -1983,6 +2053,13 @@ impl bsl_vm::HostObject for FormWindow {
         }
     }
     fn member_kind(&self, m: MemberId) -> Option<bsl_vm::MemberKind> {
+        if m == WINDOW_ACTIVATE {
+            return Some(bsl_vm::MemberKind::Method {
+                is_function: false,
+                min_args: 0,
+                max_args: Some(0),
+            });
+        }
         Some(if m == WINDOW_LINK || m == WINDOW_GET_CONTENT {
             bsl_vm::MemberKind::Method {
                 is_function: true,
@@ -2015,6 +2092,18 @@ impl bsl_vm::HostObject for FormWindow {
         Err(bsl_vm::HostError::text("Нет свойства", "No property").into())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        if m == WINDOW_ACTIVATE {
+            if self.main || self.home {
+                return Ok(VmValue::Undefined);
+            }
+            let Some(fid) = self.fid.as_deref() else {
+                return Err(window_refused(ex, "Активизировать"));
+            };
+            if let Some(k) = window_form(ex, fid)? {
+                activate(ex, k)?;
+            }
+            return Ok(VmValue::Undefined);
+        }
         if m == WINDOW_GET_CONTENT {
             return match &self.content {
                 Some(c) => Ok(c.first().cloned().unwrap_or(VmValue::Undefined)),
@@ -2197,6 +2286,7 @@ pub(super) fn windows_value(ex: &mut Execution, app_title: String) -> CallResult
             home,
             link,
             content,
+            fid: None,
         }))
     };
     let stub = |name: &str, key: Option<VmValue>| {

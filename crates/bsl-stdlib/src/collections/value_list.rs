@@ -5,16 +5,13 @@ use super::{
 use crate::bind::{is_given, msg, to_number, type_mismatch, value_mismatch};
 use crate::typedesc::{AllowedLength, TypeDescription, cast_value, idx, new_type_description};
 use bsl_prim::{Number, Str};
+use bsl_vm::WatchedCell;
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, TypeId, Value,
 };
-use std::{
-    any::Any,
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::{any::Any, cell::Cell, rc::Rc};
 
-type Policy = Rc<RefCell<Option<TypeDescription>>>;
+type Policy = Rc<WatchedCell<Option<TypeDescription>>>;
 
 #[derive(Clone)]
 pub struct ValueListChoice(pub ChoiceFn);
@@ -33,7 +30,7 @@ fn retained_policy(
     revision: &Rc<Cell<u64>>,
     visit: &mut dyn bsl_vm::RetainedMemory,
 ) -> Result<(), Exception> {
-    let policy_bytes = (std::mem::size_of::<RefCell<Option<TypeDescription>>>()
+    let policy_bytes = (std::mem::size_of::<WatchedCell<Option<TypeDescription>>>()
         + 2 * std::mem::size_of::<usize>()) as u64;
     if visit.allocation(Rc::as_ptr(policy) as usize, policy_bytes)?
         && let Some(policy) = &*policy.borrow()
@@ -68,7 +65,7 @@ impl ItemData {
 }
 
 pub(crate) struct ValueListItem {
-    data: RefCell<ItemData>,
+    data: WatchedCell<ItemData>,
     policy: Policy,
     revision: Rc<Cell<u64>>,
     id: u64,
@@ -119,9 +116,9 @@ impl PreparedType {
 }
 
 pub(crate) struct ValueList {
-    items: RefCell<Vec<Rc<ValueListItem>>>,
+    items: WatchedCell<Vec<Rc<ValueListItem>>>,
     policy: Policy,
-    available: RefCell<Value>,
+    available: WatchedCell<Value>,
     next_id: Cell<u64>,
     revision: Rc<Cell<u64>>,
     hash: i32,
@@ -530,7 +527,7 @@ impl ValueListItem {
 
     fn new(data: ItemData, policy: Policy, revision: Rc<Cell<u64>>, id: u64) -> Rc<Self> {
         Rc::new(Self {
-            data: RefCell::new(data),
+            data: WatchedCell::new(data),
             policy,
             revision,
             id,
@@ -702,7 +699,7 @@ impl ValueList {
         let slots = Layout::array::<Rc<ValueListItem>>(count).ok()?.size();
         let items = rc_bytes::<ValueListItem>()?.checked_mul(count)?;
         let fixed = rc_bytes::<Self>()?
-            .checked_add(rc_bytes::<RefCell<Option<TypeDescription>>>()?)?
+            .checked_add(rc_bytes::<WatchedCell<Option<TypeDescription>>>()?)?
             .checked_add(rc_bytes::<Cell<u64>>()?)?;
         u64::try_from(fixed.checked_add(slots)?.checked_add(items)?)
             .ok()?
@@ -768,9 +765,9 @@ impl ValueList {
 
     fn empty() -> Self {
         Self {
-            items: RefCell::new(Vec::new()),
-            policy: Rc::new(RefCell::new(None)),
-            available: RefCell::new(Value::Undefined),
+            items: WatchedCell::new(Vec::new()),
+            policy: Rc::new(WatchedCell::new(None)),
+            available: WatchedCell::new(Value::Undefined),
             next_id: Cell::new(0),
             revision: Rc::new(Cell::new(0)),
             hash: creation_number(),
@@ -1204,8 +1201,13 @@ impl HostObject for ValueList {
             item: None,
         })))
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn retained_memory(&self, visit: &mut dyn bsl_vm::RetainedMemory) -> Result<bool, Exception> {
-        visit.mutable();
+        visit.watched(self.items.watch());
+        visit.watched(self.available.watch());
+        visit.watched(self.policy.watch());
         retained_policy(&self.policy, &self.revision, visit)?;
         visit.bytes(
             (self.items.borrow().capacity() as u64)
@@ -1554,8 +1556,12 @@ impl HostObject for ValueListItem {
             item: Some(data.check),
         })))
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn retained_memory(&self, visit: &mut dyn bsl_vm::RetainedMemory) -> Result<bool, Exception> {
-        visit.mutable();
+        visit.watched(self.data.watch());
+        visit.watched(self.policy.watch());
         retained_policy(&self.policy, &self.revision, visit)?;
         visit.string(&self.data.borrow().presentation)?;
         self.visit_values(&mut |value| visit.value(value))?;
@@ -1748,7 +1754,7 @@ impl bsl_vm::SessionObject for SessionList {
         let backing =
             imports.backing(ex, std::sync::Arc::as_ptr(&self.backing) as usize, |ex| {
                 Ok(Rc::new(ImportedPolicy {
-                    policy: Rc::new(RefCell::new(
+                    policy: Rc::new(WatchedCell::new(
                         self.backing
                             .policy
                             .as_ref()
@@ -1761,7 +1767,7 @@ impl bsl_vm::SessionObject for SessionList {
             })?;
         Ok(match self.item {
             Some(check) => Value::Object(Rc::new(ValueListItem {
-                data: RefCell::new(ItemData {
+                data: WatchedCell::new(ItemData {
                     value: Value::Undefined,
                     presentation: Str::new(),
                     check,
@@ -1773,9 +1779,9 @@ impl bsl_vm::SessionObject for SessionList {
                 hash: self.hash,
             })),
             None => Value::Object(Rc::new(ValueList {
-                items: RefCell::new(Vec::new()),
+                items: WatchedCell::new(Vec::new()),
                 policy: backing.policy.clone(),
-                available: RefCell::new(Value::Undefined),
+                available: WatchedCell::new(Value::Undefined),
                 next_id: Cell::new(self.id),
                 revision: backing.revision.clone(),
                 hash: self.hash,

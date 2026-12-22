@@ -580,7 +580,11 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     }
     let top_type = output_type(ex, settings, true)?;
     let title = settings_title(ex, settings)?;
-    let appearance = appearance_template(ex, settings)?;
+    let mut appearance = appearance_template(ex, settings)?;
+    let default_named = appearance.as_deref().map(str::trim) == Some("Основной");
+    if default_named {
+        appearance = None;
+    }
     let template = match appearance.as_deref() {
         Some("БезОформления") | None => None,
         Some(a) => Some(crate::appearance::by_name(a).map_err(|w| no(&w))?),
@@ -610,6 +614,9 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         }
         if crate::hier::is_hier(ex, &item)? {
             let Some(t) = template else {
+                if default_named {
+                    return Err(no("МакетОформления Основной над группировкой иерархии"));
+                }
                 return Err(no("группировка иерархии без оформления Antique"));
             };
             if !charts.is_empty() || table.is_some() || detail.is_some() || pivot.is_some() {
@@ -623,7 +630,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
                 "элемент структуры после детальных записей без оформления",
             ));
         }
-        if appearance.is_some() && crate::detail::is_detail(ex, &item)? {
+        if appearance.is_some() && template.is_none() && crate::detail::is_detail(ex, &item)? {
             if charts.is_empty() {
                 return Err(no("детальные записи без оформления не после диаграммы"));
             }
@@ -963,11 +970,23 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     if hier.is_none() && attributes_separately(ex, settings)? {
         return Err(no("параметр вывода РасположениеРеквизитов"));
     }
-    if template.is_some() && hier.is_none() {
+    if template.is_some()
+        && hier.is_none()
+        && (group.is_none() || !charts.is_empty() || pivot.is_some() || table.is_some())
+        && (detail.is_none() || !charts.is_empty() || pivot.is_some() || table.is_some())
+    {
         return Err(no(&format!(
-            "МакетОформления {} не над группировкой иерархии",
+            "МакетОформления {} не над группировкой иерархии, деревом группировок или детальными записями",
             appearance.as_deref().unwrap_or_default()
         )));
+    }
+    if let Some(t) = template.filter(|_| hier.is_none()) {
+        if let Some(g) = &mut group {
+            g.template = Some(t);
+        }
+        if let Some(d) = &mut detail {
+            d.template = Some(t);
+        }
     }
     if hier.is_some() && !filter_items.is_empty() {
         return Err(no("группировка иерархии с отбором настроек"));
@@ -1072,7 +1091,8 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
                     && table.is_none()
                     && pivot.is_none()
                     && grid.is_none()
-                    && hier.is_none() =>
+                    && hier.is_none()
+                    && g.template.is_none() =>
             {
                 g.text_color = Some(c);
             }
@@ -2213,7 +2233,11 @@ fn parameters(
             continue;
         }
         let name = path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).unwrap_or_default();
-        given.push((name, get(ex, &p, "Значение")?));
+        let mut v = get(ex, &p, "Значение")?;
+        if is(&v, "StandardBeginningDate") {
+            v = get(ex, &v, "Дата")?;
+        }
+        given.push((name, v));
     }
     let mut values: Vec<(String, Value)> = Vec::new();
     let mut by_name: Vec<(String, Value)> = Vec::new();
@@ -2248,9 +2272,12 @@ fn parameters(
             }
             continue;
         }
-        let source = expr
-            .strip_prefix('&')
-            .ok_or_else(|| no(&format!("выражение параметра {expr}")))?;
+        let Some(source) = expr.strip_prefix('&') else {
+            if !mentioned(ex, schema, &name)? {
+                continue;
+            }
+            return Err(no(&format!("выражение параметра {expr}")));
+        };
         let (src, part) = match source.split_once('.') {
             Some((s, p)) => (s, Some(p)),
             None => (source, None),
@@ -2295,6 +2322,35 @@ fn parameters(
         data_params.push((title, v.clone()));
     }
     Ok((args, values, data_params))
+}
+
+fn mentioned(ex: &mut Execution, schema: &Value, name: &str) -> CallResult<bool> {
+    let mut texts = Vec::new();
+    for set in items_of(ex, schema, "НаборыДанных")? {
+        if is(&set, "DataCompositionSchemaDataSetQuery") {
+            texts.push(text(ex, &set, "Запрос")?);
+        } else {
+            return Ok(true);
+        }
+    }
+    for (list, member) in [
+        ("ВычисляемыеПоля", "Выражение"),
+        ("ПоляИтога", "Выражение"),
+        ("Параметры", "Выражение"),
+    ] {
+        for i in items_of(ex, schema, list)? {
+            texts.push(text(ex, &i, member)?);
+        }
+    }
+    let want = format!("&{}", name.to_lowercase());
+    Ok(texts.iter().any(|t| {
+        let t = t.to_lowercase();
+        t.match_indices(&want).any(|(i, m)| {
+            t.get(i + m.len()..)
+                .and_then(|rest| rest.chars().next())
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        })
+    }))
 }
 
 fn filled_period(ex: &mut Execution, v: &Value) -> CallResult<bool> {
@@ -2868,7 +2924,14 @@ fn generate_with(
         fields.push(item_of(&format!("{text} КАК {}", c.path))?);
     }
     op.fields = fields;
-    if args.is_empty() && (op.sources.len() != 1 || op.sources.iter().any(|s| !s.joins.is_empty()))
+    let not_table =
+        |s: &query_builder::Source| !matches!(s.table, query_builder::Table::Named { .. });
+    if args.is_empty()
+        && (op.sources.len() != 1
+            || op
+                .sources
+                .iter()
+                .any(|s| !s.joins.is_empty() || not_table(s)))
     {
         if probe {
             if op.sources.iter().any(over_balances) {

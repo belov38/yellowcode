@@ -575,49 +575,69 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             None => None,
         };
         let aggregated = select.group.is_some() || select.having.is_some() || !self.aggs.is_empty();
-        let mut hidden = ctx.scratch(0)?;
+        let mut hidden: ScratchVec<NativeOwned<'a, ir::Expr>> = ctx.scratch(0)?;
         let mut sort = ctx.vector(0)?;
-        let mut hier = None;
+        let mut hier: Option<(u16, u16)> = None;
+        let mut by_reference: Option<bool> = None;
+        let mut reading_desc = false;
         let mut items_index: Option<Index<u64, ScratchVec<usize>>> = None;
         if let Some(order) = order.filter(|order| !order.is_empty()) {
-            let hierarchy = order.iter().any(|key| {
+            let is_hier = |key: &tir::OrderKey| {
                 matches!(
                     key.dir,
                     query_syntax::ast::OrderDir::Hierarchy
                         | query_syntax::ast::OrderDir::HierarchyDesc
                 )
+            };
+            let hierarchy = order.iter().any(is_hier);
+            let scalar =
+                |key: &tir::OrderKey| key.expr.ty.refs.is_empty() && key.expr.ty.others.is_empty();
+            let through_reference = |key: &tir::OrderKey| matches!(&key.expr.kind, tir::TKind::Field { derefs, .. } if !derefs.is_empty());
+            let plain_root =
+                self.query_depth == 1 && !self.temp_out && self.single_part && !auto && !aggregated;
+            let reachable = plain_root
+                && matches!(select.sources.as_slice(), [source] if source.joins.is_empty())
+                && !order
+                    .iter()
+                    .any(|k| matches!(k.dir, query_syntax::ast::OrderDir::HierarchyDesc));
+            let turned_between = order.iter().rposition(is_hier).is_some_and(|last| {
+                let keys = order.get(..=last).unwrap_or_default();
+                !keys.iter().all(is_hier)
+                    && keys
+                        .iter()
+                        .any(|k| matches!(k.dir, query_syntax::ast::OrderDir::Hierarchy))
+                    && keys
+                        .iter()
+                        .any(|k| matches!(k.dir, query_syntax::ast::OrderDir::HierarchyDesc))
             });
             let paired_hierarchy = matches!(order, [leading, suffixes @ ..] if !suffixes.is_empty()
-                && self.query_depth == 1
-                && !self.temp_out
-                && self.single_part
-                && !auto
-                && matches!(
-                    leading.dir,
-                    query_syntax::ast::OrderDir::Hierarchy
-                        | query_syntax::ast::OrderDir::HierarchyDesc
-                )
-                && suffixes.iter().all(|suffix| {
-                    matches!(
-                        suffix.dir,
-                        query_syntax::ast::OrderDir::Asc | query_syntax::ast::OrderDir::Desc
-                    ) && suffix.expr.ty.refs.is_empty()
-                        && suffix.expr.ty.others.is_empty()
-                })
+                && is_hier(leading)
+                && plain_root
+                && !turned_between
+                && suffixes.iter().all(scalar)
                 && order.iter().all(|key| {
-                    matches!(
-                        &key.expr.kind,
-                        tir::TKind::Field { level: 0, source: 0, derefs, .. } if derefs.is_empty()
-                    )
+                    matches!(&key.expr.kind, tir::TKind::Field { level: 0, source: 0, .. })
                 })
+                && (!suffixes.iter().any(is_hier) || scalar(leading))
+                && (!order.iter().any(through_reference) || order.iter().all(is_hier))
                 && matches!(select.sources.as_slice(), [source]
                     if source.joins.is_empty()
                         && matches!(&source.from, tir::From::Table { id, .. }
-                            if matches!(self.schema.table(*id).kind, crate::schema::TableKind::Object(_))
-                                && self.role_field(*id, crate::schema::StdRole::Ref).is_some()
-                                && self.role_field(*id, crate::schema::StdRole::Parent).is_some())));
+                            if order.iter().all(through_reference)
+                                || matches!(self.schema.table(*id).kind, crate::schema::TableKind::Object(_))
+                                    && self.role_field(*id, crate::schema::StdRole::Ref).is_some()
+                                    && self.role_field(*id, crate::schema::StdRole::Parent).is_some())));
+            if hierarchy && self.query_depth == 1 && self.temp_out {
+                return Err(BuildProblem::Later {
+                    what: "ПОМЕСТИТЬ с сортировкой ИЕРАРХИЯ",
+                    stage: "Q3",
+                });
+            }
+            let in_subquery = self.query_depth > 1;
             if hierarchy
-                && (aggregated || select.distinct || (order.len() != 1 && !paired_hierarchy))
+                && (aggregated
+                    || select.distinct
+                    || (order.len() != 1 && !paired_hierarchy && !in_subquery))
             {
                 return Err(BuildProblem::Later {
                     what: "ИЕРАРХИЯ с несколькими ключами или группировкой",
@@ -687,30 +707,60 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                         (e, same)
                     }
                 };
-                if matches!(
-                    key.dir,
-                    query_syntax::ast::OrderDir::Hierarchy
-                        | query_syntax::ast::OrderDir::HierarchyDesc
-                ) {
-                    if autoorder::last_deref_targets(base.trusted_borrow())
-                        .iter()
-                        .any(|(table, _)| {
-                            self.role_field(*table, crate::schema::StdRole::Parent)
-                                .is_some()
-                        })
+                if !in_subquery
+                    && matches!(
+                        key.dir,
+                        query_syntax::ast::OrderDir::Hierarchy
+                            | query_syntax::ast::OrderDir::HierarchyDesc
+                    )
+                {
+                    let reached = if reachable {
+                        self.deref_hierarchy(base.trusted_borrow())?
+                    } else {
+                        None
+                    };
+                    if reached.is_none()
+                        && autoorder::last_deref_targets(base.trusted_borrow())
+                            .iter()
+                            .any(|(table, _)| {
+                                self.role_field(*table, crate::schema::StdRole::Parent)
+                                    .is_some()
+                            })
                     {
                         return Err(BuildProblem::Later {
                             what: "ИЕРАРХИЯ по полю через разыменование",
                             stage: "Q3",
                         });
                     }
-                    let source = autoorder::first_src(base.trusted_borrow());
-                    let pair = match source {
-                        Some(src) => self.hierarchy_of(src)?,
-                        None => None,
+                    let pair = match (reached, autoorder::first_src(base.trusted_borrow())) {
+                        (Some(pair), _) => Some(pair),
+                        (None, Some(src)) => self.hierarchy_of(src)?,
+                        (None, None) => None,
                     };
+                    if pair.is_some() && base.trusted_borrow().ty.refs.is_empty() {
+                        by_reference = Some(desc);
+                    }
                     match pair {
+                        Some((id, parent)) if hier.is_some() => {
+                            let same = hier.is_some_and(|(i, p)| {
+                                let at = |slot: u16| {
+                                    usize::from(slot)
+                                        .checked_sub(select.items.len())
+                                        .and_then(|k| hidden.get(k))
+                                        .map(|e| &e.trusted_borrow().kind)
+                                };
+                                at(i) == Some(&id.trusted_borrow().kind)
+                                    && at(p) == Some(&parent.trusted_borrow().kind)
+                            });
+                            if !same {
+                                return Err(BuildProblem::Later {
+                                    what: "несколько ключей ИЕРАРХИЯ по разным иерархиям",
+                                    stage: "Q3",
+                                });
+                            }
+                        }
                         Some((id, parent)) => {
+                            reading_desc = desc;
                             hier = Some((
                                 push_hidden(ctx, &mut hidden, select.items.len(), id)?,
                                 push_hidden(ctx, &mut hidden, select.items.len(), parent)?,
@@ -761,6 +811,16 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                     None => usize::from(push_hidden(ctx, &mut hidden, select.items.len(), base)?),
                 };
                 let e = self.out(col, ty)?;
+                ctx.parent_depth(std::iter::once(e.depth()))?;
+                ctx.push(&mut sort, e.map(|expr| ir::SortKey { expr, desc }))?;
+            }
+            if let (Some(desc), Some((id, _))) = (by_reference, hier) {
+                let column = usize::from(id)
+                    .checked_sub(select.items.len())
+                    .and_then(|k| hidden.get(k))
+                    .ok_or(BuildProblem::Internal("a hierarchy without its column"))?;
+                let ty = ctx.copy(&column.trusted_borrow().ty)?;
+                let e = self.out(usize::from(id), ty)?;
                 ctx.parent_depth(std::iter::once(e.depth()))?;
                 ctx.push(&mut sort, e.map(|expr| ir::SortKey { expr, desc }))?;
             }
@@ -1008,6 +1068,26 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                 root = ctx.filter(root, having)?;
             }
         }
+        let mut top = select.top;
+        let reading = match (hier, top) {
+            (Some((id, parent)), Some(n)) if self.query_depth == 1 && !self.temp_out => {
+                let mut keys = ctx.vector(2)?;
+                for slot in [parent, id] {
+                    let column = usize::from(slot)
+                        .checked_sub(select.items.len())
+                        .and_then(|k| hidden.get(k))
+                        .ok_or(BuildProblem::Internal("a hierarchy without its column"))?;
+                    let ty = ctx.copy(&column.trusted_borrow().ty)?;
+                    let e = self.out(usize::from(slot), ty)?;
+                    ctx.parent_depth(std::iter::once(e.depth()))?;
+                    let desc = reading_desc;
+                    ctx.push(&mut keys, e.map(|expr| ir::SortKey { expr, desc }))?;
+                }
+                top = None;
+                Some((keys, n))
+            }
+            _ => None,
+        };
         if !hidden.is_empty() {
             let capacity = exprs
                 .trusted_borrow()
@@ -1032,10 +1112,18 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             let depth = ctx.parent_depth(std::iter::once(root.depth()))?;
             root = ctx.boxed(root)?.map(ir::Rel::Distinct).set_depth(depth);
         }
+        if let Some((keys, n)) = reading {
+            root = ctx.sort(root, keys.finish(), None)?;
+            let depth = ctx.parent_depth(std::iter::once(root.depth()))?;
+            root = ctx
+                .boxed(root)?
+                .map(|input| ir::Rel::Top { input, n })
+                .set_depth(depth);
+        }
         if !sort.items().is_empty() {
             root = ctx.sort(root, sort.finish(), hier)?;
         }
-        if let Some(n) = select.top {
+        if let Some(n) = top {
             let depth = ctx.parent_depth(std::iter::once(root.depth()))?;
             root = ctx
                 .boxed(root)?

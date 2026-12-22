@@ -331,6 +331,7 @@ struct Layout<'a> {
     ti: &'a ibschema::storage::TableInfo,
     fields: &'a [Option<FieldId>],
     by_recorder: IndexId,
+    area: Vec<FieldValue>,
 }
 
 fn refuse_write(what: &str) -> HostError {
@@ -402,9 +403,7 @@ fn layout<'a>(
         .storage()
         .try_table(st.main)
         .ok_or_else(|| internal("no main table of the register"))?;
-    if !ti.separators.is_empty() {
-        return Err(refuse_write("разделённые данные").into());
-    }
+    let area = super::acc::area_of(app, ti, "разделённые данные")?;
     let recorder = def
         .fields
         .iter()
@@ -414,7 +413,9 @@ fn layout<'a>(
     let pos = ti
         .indexes
         .iter()
-        .position(|ix| ix.unique && ix.prefix == 0 && ix.fields.first() == Some(&recorder))
+        .position(|ix| {
+            ix.unique && ix.prefix == area.len() && ix.fields.get(ix.prefix) == Some(&recorder)
+        })
         .ok_or_else(|| refuse_write("нет уникального индекса регистратора"))?;
     Ok(Layout {
         app,
@@ -423,6 +424,7 @@ fn layout<'a>(
         ti,
         fields: &st.fields,
         by_recorder: IndexId::Named(u16::try_from(pos).map_err(|_| internal("index number"))?),
+        area,
     })
 }
 
@@ -449,6 +451,11 @@ fn rows_of(
         ex.charge(1)?;
         let values = record.values();
         let mut row = crate::predefined::blank_row(app, lay.ti, &hints);
+        for (s, v) in lay.ti.separators.iter().zip(&lay.area) {
+            if let Some(slot) = row.get_mut(usize::from(s.field.0)) {
+                *slot = v.clone();
+            }
+        }
         for ((i, name), v) in set.cols.iter().zip(values) {
             let f = def
                 .fields
@@ -587,11 +594,12 @@ fn replace(
         .iter()
         .find(|f| f.std == Some(StdAttr::Recorder))
         .ok_or_else(|| internal("a register without a recorder"))?;
-    let key = vec![to_field(
+    let mut key = lay.area.clone();
+    key.push(to_field(
         app,
         recorder_field,
         &crate::values::refs::ref_value(app, r)?,
-    )?];
+    )?);
     let bytes = rows
         .iter()
         .fold(0u64, |n, row| n.saturating_add(budget::stored_row(row)));
@@ -1076,9 +1084,23 @@ pub(crate) fn posting_begin(
     movements: &Value,
     r: RefValue,
     repost: bool,
+    cleared: bool,
 ) -> CallResult<()> {
     let app = &*inst.app;
     let m = movements_of(movements)?;
+    if cleared
+        && m.sets
+            .borrow()
+            .iter()
+            .flatten()
+            .any(|v| set_of(v).is_some_and(|s| !s.records.borrow().is_empty()))
+    {
+        return Err(HostError::not_implemented(
+            &inst.type_name(),
+            "Записать: проведение с удалением движений при наборах с записями в памяти",
+        )
+        .into());
+    }
     if repost
         && m.sets.borrow().iter().flatten().any(|v| {
             set_of(v).is_some_and(|s| !s.state.by_document.get() && !s.records.borrow().is_empty())
@@ -1313,11 +1335,12 @@ fn has_records(
         .iter()
         .find(|f| f.std == Some(StdAttr::Recorder))
         .ok_or_else(|| internal("a register without a recorder"))?;
-    let key = vec![to_field(
+    let mut key = lay.area.clone();
+    key.push(to_field(
         app,
         recorder_field,
         &crate::values::refs::ref_value(app, r)?,
-    )?];
+    )?);
     let mut view = txn.view(&**app).map_err(|e| e.call_error(ex))?;
     let found = view
         .txn()

@@ -496,6 +496,28 @@ fn materialize(ex: &mut Execution, mut sheet: Sheet) -> CallResult<Sheet> {
             {
                 cell.details = v.clone();
             }
+            let substituted = match cell.fill_type().as_str() {
+                "Text" => false,
+                "Parameter" => {
+                    let value = cell.parameter.as_deref().and_then(|p| cell.value_of(p));
+                    if value
+                        .and_then(bsl_stdlib::formatted_string_markup)
+                        .is_some()
+                    {
+                        cell.shown = Some(text);
+                        continue;
+                    }
+                    cell.parameter.as_deref().is_some_and(|p| !p.is_empty())
+                }
+                _ => true,
+            };
+            if cell.fill_type() != "Text" {
+                cell.parameter = None;
+                crate::drop_fill_type(cell);
+                if substituted && text.is_empty() {
+                    cell.empty_text = true;
+                }
+            }
             cell.shown = Some(text);
         }
     }
@@ -1556,6 +1578,8 @@ impl HostObject for Areas {
     }
 }
 
+const CHART_BY_NAME: MemberId = MemberId(KEY_BASE - 1);
+
 pub(crate) struct Drawings {
     ty: TypeIdx,
     doc: Rc<Doc>,
@@ -1629,10 +1653,32 @@ impl HostObject for Drawings {
         self
     }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
-        Err(refuse(DRAWINGS, member(self.ty, m, false)))
+        if m == CHART_BY_NAME {
+            return Err(refuse(DRAWINGS, "диаграмма по имени свойства"));
+        }
+        match m.0.checked_sub(KEY_BASE) {
+            Some(id) => self.picture_ref(id),
+            None => Err(refuse(DRAWINGS, member(self.ty, m, false))),
+        }
     }
     fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
         Err(refuse(DRAWINGS, member(self.ty, m, false)))
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        if !self.doc.drawings.borrow().is_empty() {
+            return Some(CHART_BY_NAME);
+        }
+        let id = self.doc.sheet.borrow().find_drawing(name)?.id;
+        Some(MemberId(KEY_BASE.checked_add(id)?))
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if m != CHART_BY_NAME {
+            m.0.checked_sub(KEY_BASE)?;
+        }
+        Some(MemberKind::Property {
+            readable: true,
+            writable: false,
+        })
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let en = member(self.ty, m, true);

@@ -12,6 +12,7 @@ use super::metadata::Format;
 use super::module::write_json;
 use super::modules::{ImageModule, image_address, image_modules, resolve_module};
 use super::scope::{Scope, ScopeArgs};
+use crate::reason;
 use crate::viewer::names::{child_tag_en, fold_path_name, sub_kind_en};
 use crate::viewer::path::{self, RECALC_EN};
 use crate::viewer::source;
@@ -270,14 +271,23 @@ fn check_output_dir(out: &Path) -> crate::Result<()> {
                 .next()
                 .is_some();
             if used {
-                return Err(format!("output directory is not empty: {}", out.display()).into());
+                return Err(reason::tag(
+                    "user.output_exists",
+                    format!("output directory is not empty: {}", out.display()),
+                ));
             }
             Ok(())
         }
-        Ok(_) => Err(format!("output is not a directory: {}", out.display()).into()),
+        Ok(_) => Err(reason::tag(
+            "user.output_exists",
+            format!("output is not a directory: {}", out.display()),
+        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if std::fs::symlink_metadata(out).is_ok() {
-                return Err(format!("output is not a directory: {}", out.display()).into());
+                return Err(reason::tag(
+                    "user.output_exists",
+                    format!("output is not a directory: {}", out.display()),
+                ));
             }
             Ok(())
         }

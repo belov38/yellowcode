@@ -229,11 +229,14 @@ impl<'a> Reg<'a> {
         };
         let full = format!("{}.{}", md.as_str(), self.def.name);
         let transparent = |ca: &md_model::MdObject| {
-            self.def.kind == ObjKind::InformationRegister
-                && crate::recordset::text(ca, "DataSeparation") == Some("Separate")
-                && (separated
-                    || crate::recordset::text(ca, "SeparatedDataUse")
-                        != Some("IndependentlyAndSimultaneously"))
+            let separate = crate::recordset::text(ca, "DataSeparation") == Some("Separate");
+            let simultaneous = crate::recordset::text(ca, "SeparatedDataUse")
+                == Some("IndependentlyAndSimultaneously");
+            match self.def.kind {
+                ObjKind::InformationRegister => separate && (separated || !simultaneous),
+                ObjKind::AccumulationRegister => separate && !simultaneous,
+                _ => false,
+            }
         };
         let common = self
             .app
@@ -1215,6 +1218,10 @@ impl HostObject for Selection {
     }
 }
 
+fn is_storage_field(f: &crate::model::FieldDef) -> bool {
+    matches!(f.types.single(), Some(crate::model::TypeAtom::ValueStorage))
+}
+
 struct RecordManager {
     app: Arc<Application>,
     obj: ObjId,
@@ -1556,7 +1563,16 @@ impl RecordManager {
                         crate::model::TypeAtom::ValueStorage | crate::model::TypeAtom::Binary
                     )
                 }) {
-                    if touched.get(s).copied().unwrap_or(false) {
+                    let touched = touched.get(s).copied().unwrap_or(false);
+                    if touched && is_storage_field(f) {
+                        ex.set_member(
+                            &rec,
+                            &f.name,
+                            values.get(s).cloned().unwrap_or(Value::Undefined),
+                        )?;
+                        continue;
+                    }
+                    if touched {
                         return Err(refuse(&format!(
                             "{}: ХранилищеЗначения или ДвоичныеДанные",
                             f.name
@@ -1634,8 +1650,12 @@ impl HostObject for RecordManager {
             .fields
             .get(i)
             .ok_or_else(|| internal("a field"))?;
-        let cast = crate::values::typedesc::cast_to_field(&self.app, ex, f, v)?;
-        let cast = crate::recordset::record_period(self.def(), f, cast);
+        let cast = if is_storage_field(f) && bsl_stdlib::value_storage_bytes(&v).is_some() {
+            v
+        } else {
+            let cast = crate::values::typedesc::cast_to_field(&self.app, ex, f, v)?;
+            crate::recordset::record_period(self.def(), f, cast)
+        };
         crate::read_budget::reserve(ex, crate::read_budget::value_heap(&cast))?;
         if let Some(slot) = self.values.borrow_mut().get_mut(s) {
             *slot = cast;

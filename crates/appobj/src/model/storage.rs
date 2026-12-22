@@ -115,29 +115,38 @@ fn bind_object(o: &ObjDef, map: &StorageMap) -> Result<Option<ObjStorage>> {
         }
         .ok_or_else(|| AppError::Config(format!("{}.{}: no table", full_name(o), tab.name)))?;
         let ids = if let Some(list) = tab.std_list {
-            let fields = match list {
-                StdList::LeadingCalculationTypes => [
+            let fields: &[StdField] = match list {
+                StdList::LeadingCalculationTypes => &[
                     StdField::PredefinedLeadingCkTableLine,
                     StdField::LeadingCkLeadingCk,
                     StdField::LeadingCkLineNo,
                 ],
-                StdList::DisplacingCalculationTypes => [
+                StdList::DisplacingCalculationTypes => &[
                     StdField::PredefinedDisplCkTableLine,
                     StdField::DisplacedCkDisplCk,
                     StdField::DisplacedCkLineNo,
                 ],
-                StdList::BaseCalculationTypes => [
+                StdList::BaseCalculationTypes => &[
                     StdField::PredefinedBaseCkTableLine,
                     StdField::BaseCkBaseCk,
                     StdField::BaseCkLineNo,
                 ],
-                StdList::ExtDimensionTypes => {
-                    return Err(AppError::Config("not a calculation list".into()));
-                }
+                StdList::ExtDimensionTypes => &[
+                    StdField::LineNo,
+                    StdField::DimKind,
+                    StdField::DimIsMetadata,
+                    StdField::TurnoverOnly,
+                ],
             };
             fields
                 .iter()
                 .map(|f| map.table(id).field_by_std(*f))
+                .chain(
+                    tab.fields
+                        .iter()
+                        .skip(fields.len())
+                        .map(|f| field_in(map, id, f)),
+                )
                 .collect()
         } else {
             tab.fields.iter().map(|f| field_in(map, id, f)).collect()
@@ -167,6 +176,17 @@ impl AppModel {
     pub fn bind_leaving(&mut self, map: &StorageMap, unstored: &[String]) -> Result<()> {
         let mut definitions = self.objects.clone();
         for o in &mut definitions {
+            if o.kind == ObjKind::ChartOfAccounts {
+                o.tabular.retain(|t| t.std_list.is_none());
+                if map
+                    .object(o.md)
+                    .is_some_and(|st| st.list(StdList::ExtDimensionTypes).is_some())
+                {
+                    let list = self.ext_dimension_types(o);
+                    o.tabular.push(list);
+                }
+                continue;
+            }
             if o.kind != ObjKind::ChartOfCalculationTypes {
                 continue;
             }
@@ -252,6 +272,70 @@ impl AppModel {
             by_ref_number,
         });
         Ok(())
+    }
+
+    fn ext_dimension_types(&self, o: &ObjDef) -> super::TabDef {
+        let md = self.config.objects.iter().find(|m| m.id == o.md);
+        let kinds = md
+            .and_then(|m| match m.prop("ExtDimensionTypes")? {
+                md_model::Value::Ref(r) => Some(r),
+                _ => None,
+            })
+            .and_then(|r| {
+                self.objects.iter().find(|c| {
+                    c.kind == ObjKind::ChartOfCharacteristicTypes
+                        && (r.id == Some(c.md)
+                            || r.name.rsplit('.').next().is_some_and(|n| n == c.name))
+                })
+            })
+            .map_or(
+                super::TypeAtom::AnyRef(Some(ObjKind::ChartOfCharacteristicTypes)),
+                |c| super::TypeAtom::Ref(c.id),
+            );
+        let russian = self.script == md_model::ScriptVariant::Russian;
+        let own = |ru: &str, en: &str, atom| FieldDef {
+            md: None,
+            name: if russian { ru } else { en }.into(),
+            synonym: Default::default(),
+            std: None,
+            role: FieldRole::Standard,
+            types: super::TypeSet::of_atom(atom),
+            usage: super::Usage::ForFolderAndItem,
+            fill_check: false,
+            deny_incomplete: false,
+            indexed: false,
+        };
+        let [kind, predefined, turnovers] = crate::readtab::EXT_DIMENSION_TYPES_FIELDS;
+        let mut fields = vec![
+            super::stdattrs::line_number_field(self.script, 5),
+            own(kind.0, kind.1, kinds),
+            own(predefined.0, predefined.1, super::TypeAtom::Bool),
+            own(turnovers.0, turnovers.1, super::TypeAtom::Bool),
+        ];
+        fields.extend(
+            md.into_iter()
+                .flat_map(|m| &m.children)
+                .filter(|c| c.tag == md_model::ChildTag::ExtDimensionAccountingFlag)
+                .map(|c| FieldDef {
+                    md: Some(c.id),
+                    name: c.name.clone(),
+                    synonym: c.synonym.clone(),
+                    role: FieldRole::AccountingFlag,
+                    ..own(&c.name, &c.name, super::TypeAtom::Bool)
+                }),
+        );
+        super::TabDef {
+            std_list: Some(StdList::ExtDimensionTypes),
+            md: o.md,
+            name: if russian {
+                "ВидыСубконто"
+            } else {
+                "ExtDimensionTypes"
+            }
+            .into(),
+            synonym: Default::default(),
+            fields,
+        }
     }
 
     pub fn obj_of_ref_number(&self, number: u32) -> Option<ObjId> {

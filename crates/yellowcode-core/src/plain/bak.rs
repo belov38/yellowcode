@@ -397,10 +397,23 @@ pub fn convert_dt_with_memory(
     let _watch = watch_interrupts(err);
     let report =
         mssql_backup::sqlcmd::convert_dt_with_memory(&request, backup_set, options, &memory, err)?;
-    let mut status = serde_json::json!({"schemaVersion": 1, "output": request.output, "format": "dt", "tables": report.tables, "rows": report.rows, "files": report.files, "complete": true, "experimental": true});
+    let status = serde_json::json!({"schemaVersion": 1, "output": request.output, "format": "dt", "tables": report.tables, "rows": report.rows, "files": report.files, "complete": true, "experimental": true});
+    finish_dt_status(status, &report, None, out, err)
+}
+
+fn finish_dt_status(
+    mut status: serde_json::Value,
+    report: &mssql_backup::sqlcmd::DtReport,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
     note_users_email(report.users_with_email, &mut status, err);
     note_extension_tables(report.extension_tables, &mut status);
     note_ignored_extra_tables(&report.ignored_extra_tables, &mut status, err);
+    if let (Some(extra), Some(fields)) = (extra, status.as_object_mut()) {
+        fields.extend(extra);
+    }
     if let Err(error) = serde_json::to_writer(&mut *out, &status) {
         return if error.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe) {
             Ok(())
@@ -412,6 +425,53 @@ pub fn convert_dt_with_memory(
         Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(error.into()),
         _ => Ok(()),
     }
+}
+
+fn say_direct(err: &mut dyn Write) {
+    let _ = writeln!(
+        err,
+        "yellowcode: direct reading of the backup, without SQL Server"
+    );
+}
+
+fn direct_dt_fields(
+    report: &mssql_backup::bak_dt::DirectDtReport,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut fields = serde_json::Map::new();
+    fields.insert("reader".into(), "direct".into());
+    fields.insert(
+        "logRecords".into(),
+        report
+            .gate
+            .as_ref()
+            .map(|proof| proof.window.scan.records)
+            .into(),
+    );
+    fields.insert("logApplied".into(), false.into());
+    fields.insert("proven".into(), true.into());
+    fields.insert("warnings".into(), Vec::<serde_json::Value>::new().into());
+    fields
+}
+
+pub fn convert_dt_direct(
+    source: &Path,
+    output: &Path,
+    memory_limit: Option<String>,
+    options: DtOptions,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let memory = sql_memory(memory_limit)?;
+    say_direct(err);
+    let report = mssql_backup::bak_dt::convert_dt_direct(source, output, options, &memory)?;
+    let status = serde_json::json!({"schemaVersion": 1, "output": output, "format": "dt", "tables": report.dt.tables, "rows": report.dt.rows, "files": report.dt.files, "complete": true, "experimental": true});
+    finish_dt_status(
+        status,
+        &report.dt,
+        Some(direct_dt_fields(&report)),
+        out,
+        err,
+    )
 }
 
 pub fn convert_onecd(
@@ -458,12 +518,67 @@ pub fn convert_onecd_with_options(
 ) -> Result<()> {
     mssql_backup::sql_server::validate_backup_set(backup_set)?;
     let memory = sql_memory(memory_limit.clone())?;
-    match std::fs::symlink_metadata(&request.output) {
+    let target = request.output.clone();
+    convert_onecd_staged(
+        &target,
+        memory_limit,
+        |staged, err| {
+            request.output = staged.to_path_buf();
+            let _watch = watch_interrupts(err);
+            let report = mssql_backup::sqlcmd::convert_dt_with_memory(
+                &request, backup_set, options, &memory, err,
+            )?;
+            drop(memory);
+            Ok((report, None))
+        },
+        out,
+        err,
+    )
+}
+
+pub fn convert_onecd_direct(
+    source: &Path,
+    output: &Path,
+    memory_limit: Option<String>,
+    options: DtOptions,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let memory = sql_memory(memory_limit.clone())?;
+    say_direct(err);
+    convert_onecd_staged(
+        output,
+        memory_limit,
+        |staged, _err| {
+            let report = mssql_backup::bak_dt::convert_dt_direct(source, staged, options, &memory)?;
+            drop(memory);
+            let mut fields = direct_dt_fields(&report);
+            fields.remove("warnings");
+            Ok((report.dt, Some(fields)))
+        },
+        out,
+        err,
+    )
+}
+
+fn convert_onecd_staged(
+    target: &Path,
+    memory_limit: Option<String>,
+    export: impl FnOnce(
+        &Path,
+        &mut dyn Write,
+    ) -> Result<(
+        mssql_backup::sqlcmd::DtReport,
+        Option<serde_json::Map<String, serde_json::Value>>,
+    )>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    match std::fs::symlink_metadata(target) {
         Ok(_) => return Err("output already exists".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let target = request.output.clone();
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -471,18 +586,14 @@ pub fn convert_onecd_with_options(
     let staging = tempfile::Builder::new()
         .prefix(".yellowcode-")
         .tempdir_in(parent)?;
-    request.output = staging.path().join("source.dt");
-    let report = {
-        let _watch = watch_interrupts(err);
-        mssql_backup::sqlcmd::convert_dt_with_memory(&request, backup_set, options, &memory, err)?
-    };
-    drop(memory);
+    let staged = staging.path().join("source.dt");
+    let (report, extra) = export(&staged, err)?;
     let mut result = Vec::new();
     let code = crate::plain::convert::run(
         crate::plain::convert::Request {
-            source: request.output,
+            source: staged,
             to: crate::plain::convert::Format::Infobase,
-            output: target,
+            output: target.to_path_buf(),
             users_layout: None,
             memory_limit,
             without_users: false,
@@ -495,20 +606,7 @@ pub fn convert_onecd_with_options(
     }
     let mut status: serde_json::Value = serde_json::from_slice(&result)?;
     label_onecd_status(&mut status);
-    note_users_email(report.users_with_email, &mut status, err);
-    note_extension_tables(report.extension_tables, &mut status);
-    note_ignored_extra_tables(&report.ignored_extra_tables, &mut status, err);
-    if let Err(error) = serde_json::to_writer(&mut *out, &status) {
-        return if error.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe) {
-            Ok(())
-        } else {
-            Err(error.into())
-        };
-    }
-    match writeln!(out) {
-        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(error.into()),
-        _ => Ok(()),
-    }
+    finish_dt_status(status, &report, extra, out, err)
 }
 
 fn label_onecd_status(status: &mut serde_json::Value) {

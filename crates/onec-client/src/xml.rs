@@ -726,7 +726,8 @@ fn value_of_type(n: Node, ty: &TypeName, depth: usize) -> Result<Value, XmlError
     }
     let primitive = matches!(
         (ns, local),
-        (NS_XS, "string" | "decimal" | "boolean" | "dateTime") | (NS_CORE, "UUID" | "Null")
+        (NS_XS, "string" | "decimal" | "boolean" | "dateTime")
+            | (NS_CORE, "UUID" | "Null" | "ValueStorage")
     );
     if !primitive {
         return Err(unsupported());
@@ -744,6 +745,7 @@ fn value_of_type(n: Node, ty: &TypeName, depth: usize) -> Result<Value, XmlError
         (NS_XS, "dateTime") => Value::Date(Date::parse_xsd(text)?),
         (NS_CORE, "UUID") => Value::Uuid(Uuid::parse(text)?),
         (NS_CORE, "Null") => Value::Null,
+        (NS_CORE, "ValueStorage") => Value::ValueStorage(text.to_string()),
         _ => return Err(unsupported()),
     })
 }

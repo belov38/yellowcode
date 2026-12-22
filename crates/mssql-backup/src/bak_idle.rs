@@ -6,11 +6,15 @@ use std::{
 
 use crate::{
     bak_config_source,
-    bak_consistency::{Footprint, LogInput, LogIntegrity, ProofKind, Reason, Verdict, check_pages},
+    bak_consistency::{
+        Footprint, LogInput, LogIntegrity, PageLsns, ProofKind, Reason, Verdict, WindowRules,
+        check_pages_with_rules,
+    },
     bak_direct::{
         DirectOptions, DirectReport, Error, GateFacts, GateRefusal, ReadSeek, Scope,
         convert_cf_direct,
     },
+    bak_logscan::Limits,
     bak_pagemap::OpenOptions,
     bak_read::ReadSet,
     config_cf::CfOptions,
@@ -27,6 +31,22 @@ pub fn idle_options(cf: CfOptions) -> DirectOptions {
         idle_window_first: true,
         ..DirectOptions::default()
     }
+}
+
+fn strict_check<R: Read + Seek>(
+    log: &mut R,
+    input: &LogInput<'_>,
+    footprint: &Footprint,
+    header_of: &mut PageLsns<'_>,
+) -> Verdict {
+    check_pages_with_rules(
+        log,
+        input,
+        footprint,
+        Limits::DEFAULT,
+        WindowRules::STRICT,
+        header_of,
+    )
 }
 
 pub(crate) fn window_first<R: Read + Seek>(
@@ -47,7 +67,7 @@ pub(crate) fn window_first<R: Read + Seek>(
         regions_complete: media.log_regions_complete,
     };
     let footprint = Footprint::new(&ReadSet::new(), &[], &[], &[]);
-    let verdict = check_pages(container, &input, &footprint, &mut |_| {
+    let verdict = strict_check(container, &input, &footprint, &mut |_| {
         Err("no page has been read yet".to_owned())
     });
     idle_decision(&verdict)
@@ -69,7 +89,9 @@ pub fn idle_decision(verdict: &Verdict) -> Result<(), Scope> {
             }),
         },
         Verdict::Refused(refusal) => Err(match &refusal.reason {
-            Reason::Records | Reason::BusyWindowWithoutChecksums => Scope::LogWindowNotIdle {
+            Reason::Records
+            | Reason::BusyWindowWithoutChecksums
+            | Reason::BeforeWindowNotConfirmed { .. } => Scope::LogWindowNotIdle {
                 what: refusal.to_string(),
             },
             _ => Scope::LogNotProven {
@@ -94,12 +116,12 @@ fn gate_verdict(facts: &GateFacts<'_>) -> Verdict {
     };
     let mut container = facts.container.borrow_mut();
     let mut log: &mut dyn ReadSeek = &mut *container;
-    check_pages(&mut log, &input, &footprint, &mut |page| {
+    strict_check(&mut log, &input, &footprint, &mut |page| {
         (facts.page_lsn)(page)
     })
 }
 
-fn idle_gate<'s>(
+pub(crate) fn idle_gate<'s>(
     refused: &'s RefCell<Option<Scope>>,
 ) -> impl FnOnce(&GateFacts<'_>) -> Result<(), GateRefusal> + 's {
     move |facts| {
@@ -261,7 +283,7 @@ pub fn unapplied_log_records(source: &Path) -> Option<u64> {
         regions_complete: media.log_regions_complete,
     };
     let footprint = Footprint::new(&ReadSet::new(), &[], &[], &[]);
-    let verdict = check_pages(&mut file, &input, &footprint, &mut |_| {
+    let verdict = strict_check(&mut file, &input, &footprint, &mut |_| {
         Err("no page is read here".to_owned())
     });
     let idle = matches!(&verdict, Verdict::Proven(proof) if proof.kind == ProofKind::Idle);

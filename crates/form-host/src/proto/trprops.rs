@@ -156,6 +156,7 @@ fn children(
         Some(m) => (m, true),
         None => (
             list.used
+                .borrow()
                 .iter()
                 .map(|f| (f.name_en().to_string(), f.id))
                 .collect(),

@@ -27,9 +27,11 @@ pub struct TempStorage {
 #[derive(Default)]
 pub(crate) struct JobSide {
     known: HashMap<[u8; 16], Option<[u8; 16]>>,
-    written: Vec<([u8; 16], SharedValue)>,
+    job_values: HashMap<[u8; 16], SharedValue>,
     suffix: String,
 }
+
+const SESSION_OWNER: [u8; 16] = [0x7f, 0x66, 0x72, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 fn lock(side: &Mutex<JobSide>) -> MutexGuard<'_, JobSide> {
     side.lock().unwrap_or_else(|e| e.into_inner())
@@ -52,6 +54,13 @@ impl Default for TempStorage {
             suffix,
             parent: None,
         }
+    }
+}
+
+impl TempStorage {
+    pub(crate) fn set_token(&mut self, token: &str) {
+        self.suffix = format!("?seanceId={token}");
+        lock(&self.jobs).suffix = self.suffix.clone();
     }
 }
 
@@ -94,16 +103,21 @@ impl TempStorage {
 
 impl SessionState {
     pub fn release_temp_owner(&mut self, owner: &[u8; 16]) {
-        absorb_owned(&mut self.temp);
         self.temp.owned.retain(|_, (o, _)| o != owner);
-        lock(&self.temp.jobs)
-            .known
-            .retain(|_, o| o.as_ref() != Some(owner));
+        let mut side = lock(&self.temp.jobs);
+        let JobSide {
+            known, job_values, ..
+        } = &mut *side;
+        job_values.retain(|k, _| known.get(k).is_none_or(|o| o.as_ref() != Some(owner)));
+        known.retain(|_, o| o.as_ref() != Some(owner));
     }
 
-    pub fn temp_value(&self, address: &str) -> Option<&SharedValue> {
+    pub fn temp_value(&self, address: &str) -> Option<SharedValue> {
         let key = parse_address(address)?;
-        self.temp.owned.get(&key).map(|(_, v)| v)
+        if let Some(v) = lock(&self.temp.jobs).job_values.get(&key) {
+            return Some(v.clone());
+        }
+        self.temp.owned.get(&key).map(|(_, v)| v.clone())
     }
 
     pub fn put_temp_value(&mut self, value: SharedValue, owner: [u8; 16]) -> String {
@@ -123,21 +137,7 @@ pub(crate) struct CallTemp {
     live: HashMap<[u8; 16], (Option<[u8; 16]>, Value)>,
 }
 
-pub(crate) fn end_call(mut call: CallTemp, sess: &mut SessionState) {
-    for (key, value) in std::mem::take(&mut lock(&sess.temp.jobs).written) {
-        match call.live.remove(&key) {
-            Some((Some(owner), _)) => {
-                sess.temp.owned.insert(key, (owner, value));
-            }
-            Some((None, _)) => {}
-            None => {
-                if let Some((owner, _)) = sess.temp.owned.get(&key) {
-                    let owner = *owner;
-                    sess.temp.owned.insert(key, (owner, value));
-                }
-            }
-        }
-    }
+pub(crate) fn end_call(call: CallTemp, sess: &mut SessionState) {
     lock(&sess.temp.jobs).known.retain(|_, o| o.is_some());
     for (key, (owner, value)) in call.live {
         let Some(owner) = owner else { continue };
@@ -208,55 +208,12 @@ fn call_temp(ex: &mut Execution) -> CallResult<&mut crate::session::CallContext>
     Ok(call_ctx(ex).ok_or_else(outside_call)?)
 }
 
-fn absorb_owned(temp: &mut TempStorage) {
-    let mut side = lock(&temp.jobs);
-    let JobSide { known, written, .. } = &mut *side;
-    written.retain(|(key, value)| match known.get(key) {
-        Some(Some(owner)) => {
-            temp.owned.insert(*key, (*owner, value.clone()));
-            false
-        }
-        _ => true,
-    });
-}
-
-fn absorb(ex: &mut Execution) -> CallResult<()> {
-    let c = call_temp(ex)?;
-    let mut side = lock(&c.sess.temp.jobs);
-    let written = std::mem::take(&mut side.written);
-    let owners: Vec<Option<Option<[u8; 16]>>> = written
-        .iter()
-        .map(|(k, _)| side.known.get(k).copied())
-        .collect();
-    drop(side);
-    for ((key, value), owner) in written.into_iter().zip(owners) {
-        match owner {
-            Some(Some(owner)) => {
-                let c = call_temp(ex)?;
-                c.temp.live.remove(&key);
-                c.sess.temp.owned.insert(key, (owner, value));
-            }
-            Some(None) => {
-                let v = value.to_value(ex)?;
-                let c = call_temp(ex)?;
-                c.temp.live.insert(key, (None, v));
-            }
-            None => {}
-        }
-    }
-    Ok(())
-}
-
 fn parent_side(ex: &mut Execution, key: &[u8; 16]) -> CallResult<Option<Arc<Mutex<JobSide>>>> {
     let c = call_temp(ex)?;
     if c.temp.live.contains_key(key) || c.sess.temp.owned.contains_key(key) {
         return Ok(None);
     }
-    Ok(c.sess
-        .temp
-        .parent
-        .clone()
-        .filter(|p| lock(p).known.contains_key(key)))
+    Ok(c.sess.temp.parent.clone())
 }
 
 fn storable(ex: &Execution, v: &Value) -> bool {
@@ -275,7 +232,11 @@ fn put(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     if !storable(ex, &data) {
         return Err(HostError::key(UNSERIALIZABLE).into());
     }
+    let omitted = args.len() < 2;
     let (key, owner) = match arg(ex, args, 1)? {
+        Value::Undefined if omitted => {
+            (*crate::history::random_v4().as_bytes(), Some(SESSION_OWNER))
+        }
         Value::Undefined | Value::Number(_) | Value::Bool(_) => {
             (*crate::history::random_v4().as_bytes(), None)
         }
@@ -288,7 +249,6 @@ fn put(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
             if let Some(parent) = parent_side(ex, &key)? {
                 return put_to_parent(ex, &parent, key, &data);
             }
-            absorb(ex)?;
             let c = call_temp(ex)?;
             let owner = match c.temp.live.get(&key) {
                 Some((owner, _)) => *owner,
@@ -304,11 +264,14 @@ fn put(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
             None => return Err(refusal(&format!("{M}: тип адреса")).into()),
         },
     };
-    absorb(ex)?;
     let c = call_temp(ex)?;
     c.sess.temp.owned.remove(&key);
     c.temp.live.insert(key, (owner, data));
-    lock(&c.sess.temp.jobs).known.insert(key, owner);
+    let mut side = lock(&c.sess.temp.jobs);
+    side.known.insert(key, owner);
+    if owner.is_some() {
+        side.job_values.remove(&key);
+    }
     let suffix = c.sess.temp.suffix.clone();
     Ok(Value::String(Str::from(address_of(&key, &suffix))))
 }
@@ -326,8 +289,7 @@ fn put_to_parent(
         .into());
     };
     let mut side = lock(parent);
-    side.written.retain(|(k, _)| *k != key);
-    side.written.push((key, copy));
+    side.job_values.insert(key, copy);
     let suffix = side.suffix.clone();
     Ok(Value::String(Str::from(address_of(&key, &suffix))))
 }
@@ -346,21 +308,29 @@ fn get(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         return Err(e.into());
     };
     if let Some(parent) = parent_side(ex, &key)? {
-        let put = lock(&parent)
-            .written
-            .iter()
-            .rev()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| v.clone());
-        return match put {
-            Some(v) => Ok(v.to_value(ex)?),
-            None => Err(refusal(
-                "ПолучитьИзВременногоХранилища: значение родительского сеанса задания",
+        let (put, known) = {
+            let side = lock(&parent);
+            (
+                side.job_values.get(&key).cloned(),
+                side.known.contains_key(&key),
             )
-            .into()),
         };
+        match put {
+            Some(v) => return Ok(v.to_value(ex)?),
+            None if known => {
+                return Err(refusal(
+                    "ПолучитьИзВременногоХранилища: значение родительского сеанса задания",
+                )
+                .into());
+            }
+            None => {}
+        }
     }
-    absorb(ex)?;
+    let c = call_temp(ex)?;
+    let job = lock(&c.sess.temp.jobs).job_values.get(&key).cloned();
+    if let Some(v) = job {
+        return Ok(v.to_value(ex)?);
+    }
     let c = call_temp(ex)?;
     if let Some((_, v)) = c.temp.live.get(&key) {
         return Ok(v.clone());
@@ -389,14 +359,15 @@ fn delete(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let Some(key) = parse_address(&address) else {
         return Err(refusal(&format!("{M}: адрес не временного хранилища")).into());
     };
-    if parent_side(ex, &key)?.is_some() {
+    if parent_side(ex, &key)?.is_some_and(|p| lock(&p).known.contains_key(&key)) {
         return Err(refusal(&format!("{M}: адрес родительского сеанса задания")).into());
     }
-    absorb(ex)?;
     let c = call_temp(ex)?;
     c.temp.live.remove(&key);
     c.sess.temp.owned.remove(&key);
-    lock(&c.sess.temp.jobs).known.remove(&key);
+    let mut side = lock(&c.sess.temp.jobs);
+    side.known.remove(&key);
+    side.job_values.remove(&key);
     Ok(Value::Undefined)
 }
 

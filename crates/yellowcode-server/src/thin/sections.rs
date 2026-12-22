@@ -241,6 +241,7 @@ struct Node {
     id: String,
     path: String,
     shown: String,
+    tooltip: String,
     commands: Vec<Command>,
     search: Vec<Command>,
     children: Vec<Node>,
@@ -1224,10 +1225,10 @@ fn collect_flat_sections_xml(
             }
         }
         if !cmds.is_empty() {
-            let shown = esc(&child.shown);
+            let (shown, tooltip) = (esc(&child.shown), super::wire::esc_text(&child.tooltip));
             out.push_str(&format!(
                 "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"{}><cmi:text>{shown}</cmi:text>\
-<cmi:tooltip>{shown}</cmi:tooltip>{cmds}</cmi:section>",
+<cmi:tooltip>{tooltip}</cmi:tooltip>{cmds}</cmi:section>",
                 child.id,
                 esc(&child.path),
                 one_command_attr(child.one_command)
@@ -1247,10 +1248,10 @@ fn node_body_nav_v85(
     out.push_str(&merged_ordinary_group_xml(node, hidden, override_text)?);
     for child in &node.children {
         if let Some(body) = node_body_nav_v85(child, hidden, Some(&child.shown))? {
-            let shown = esc(&child.shown);
+            let (shown, tooltip) = (esc(&child.shown), super::wire::esc_text(&child.tooltip));
             out.push_str(&format!(
                 "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"{}><cmi:text>{shown}</cmi:text>\
-<cmi:tooltip>{shown}</cmi:tooltip>{body}</cmi:section>",
+<cmi:tooltip>{tooltip}</cmi:tooltip>{body}</cmi:section>",
                 child.id,
                 esc(&child.path),
                 one_command_attr(child.one_command)
@@ -1303,10 +1304,10 @@ fn node_body_cats(
                 continue;
             }
             if let Some(body) = node_body_cats(child, hidden, false, 1)? {
-                let shown = esc(&child.shown);
+                let (shown, tooltip) = (esc(&child.shown), super::wire::esc_text(&child.tooltip));
                 out.push_str(&format!(
                     "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"{}><cmi:text>{shown}</cmi:text>\
-<cmi:tooltip>{shown}</cmi:tooltip>{body}</cmi:section>",
+<cmi:tooltip>{tooltip}</cmi:tooltip>{body}</cmi:section>",
                     child.id,
                     esc(&child.path),
                     one_command_attr(child.one_command)
@@ -2016,11 +2017,6 @@ fn node(
     access: &Access<'_>,
 ) -> Result<Option<Node>, Refusal> {
     if nested {
-        if explanation(s, lang).is_some() {
-            return Err(Refusal(format!(
-                "Explanation of the nested subsystem {path}"
-            )));
-        }
         if !flag(s, "IncludeInCommandInterface") {
             return Ok(None);
         }
@@ -2145,10 +2141,12 @@ fn node(
             }
         }
     }
+    let shown = local(&s.synonym, lang).unwrap_or_else(|| s.name.clone());
     Ok(Some(Node {
         id: s.id.to_string(),
         path: path.to_owned(),
-        shown: local(&s.synonym, lang).unwrap_or_else(|| s.name.clone()),
+        tooltip: explanation(s, lang).unwrap_or_else(|| shown.clone()),
+        shown,
         commands,
         search,
         by_roles: by_roles || children.iter().any(|c| c.by_roles),

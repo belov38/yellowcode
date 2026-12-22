@@ -164,9 +164,6 @@ fn check_kind(app: &Application, def: &ObjDef, writer: Writer) -> Result<(), Hos
     if writer == Writer::Old && b.code_type == CodeType::Number {
         return Err(refused(def, "числовой код"));
     }
-    if writer == Writer::Old && b.hierarchical && !def.tabular.is_empty() {
-        return Err(refused(def, "табличная часть иерархического справочника"));
-    }
     Ok(())
 }
 
@@ -219,6 +216,7 @@ fn plain(value: Value) -> AppXdtoValue {
 }
 
 pub(super) fn attribute_value(
+    app: &Application,
     def: &ObjDef,
     name: &str,
     t: &TypeSet,
@@ -238,6 +236,20 @@ pub(super) fn attribute_value(
             def,
             &format!("составной реквизит «{name}» со значением не простого типа"),
         )),
+        (value, Writer::Old)
+            if crate::values::refs::as_ref(&value)
+                .is_some_and(|r| app.model().obj(r.obj).kind == ObjKind::Catalog) =>
+        {
+            Ok(AppXdtoValue::Value { value, typed: true })
+        }
+        (value, Writer::Old)
+            if matches!(
+                value,
+                Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Date(_)
+            ) || bsl_stdlib::values::uuid_bytes(&value).is_some() =>
+        {
+            Ok(AppXdtoValue::Value { value, typed: true })
+        }
         (_, Writer::Old) => Err(refused(
             def,
             &format!("непустой составной реквизит «{name}»"),
@@ -315,7 +327,7 @@ pub(super) fn object_props(
             continue;
         }
         let value = attr(ex, o, i)?;
-        let value = refuse!(attribute_value(def, &f.name, &f.types, value, writer));
+        let value = refuse!(attribute_value(app, def, &f.name, &f.types, value, writer));
         out.push(prop(&f.name, value));
     }
     let tabs = o.state.borrow().tabular.clone();
@@ -324,11 +336,29 @@ pub(super) fn object_props(
             Writer::Old if tab.is_empty() => {
                 out.push(prop(&t.name, AppXdtoValue::Object(vec![])));
             }
-            Writer::Old => {
+            Writer::Old if folder => {
                 return Ok(Err(refused(
                     def,
-                    &format!("непустая табличная часть «{}»", t.name),
+                    &format!("табличная часть группы «{}»", t.name),
                 )));
+            }
+            Writer::Old => {
+                let lines = tab.lines();
+                ex.charge((lines.len() as u64).saturating_mul(t.fields.len() as u64 + 1))?;
+                let mut rows = Vec::with_capacity(lines.len());
+                for line in lines {
+                    let mut row = Vec::with_capacity(t.fields.len());
+                    for (f, value) in t.fields.iter().zip(line) {
+                        if f.std == Some(StdAttr::LineNumber) {
+                            continue;
+                        }
+                        let value =
+                            refuse!(attribute_value(app, def, &f.name, &f.types, value, writer));
+                        row.push(prop(&f.name, value));
+                    }
+                    rows.push(prop("Row", AppXdtoValue::Object(row)));
+                }
+                out.push(prop(&t.name, AppXdtoValue::Object(rows)));
             }
             Writer::Xdto if folder && !tab.is_empty() => {
                 return Ok(Err(refused(
@@ -345,7 +375,8 @@ pub(super) fn object_props(
                         if f.std == Some(StdAttr::LineNumber) {
                             continue;
                         }
-                        let value = refuse!(attribute_value(def, &f.name, &f.types, value, writer));
+                        let value =
+                            refuse!(attribute_value(app, def, &f.name, &f.types, value, writer));
                         row.push(prop(&f.name, value));
                     }
                     out.push(prop(&t.name, AppXdtoValue::Object(row)));
@@ -590,7 +621,14 @@ pub(super) fn document_props_old(
             continue;
         }
         let value = attr(ex, o, i)?;
-        let value = refuse!(attribute_value(def, &f.name, &f.types, value, Writer::Old));
+        let value = refuse!(attribute_value(
+            app,
+            def,
+            &f.name,
+            &f.types,
+            value,
+            Writer::Old
+        ));
         out.push(prop(&f.name, value));
     }
     let tabs = o.state.borrow().tabular.clone();
@@ -604,7 +642,14 @@ pub(super) fn document_props_old(
                 if f.std == Some(StdAttr::LineNumber) {
                     continue;
                 }
-                let value = refuse!(attribute_value(def, &f.name, &f.types, value, Writer::Old));
+                let value = refuse!(attribute_value(
+                    app,
+                    def,
+                    &f.name,
+                    &f.types,
+                    value,
+                    Writer::Old
+                ));
                 row.push(prop(&f.name, value));
             }
             rows.push(prop("Row", AppXdtoValue::Object(row)));

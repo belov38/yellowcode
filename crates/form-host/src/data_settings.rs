@@ -71,6 +71,7 @@ fn step_id(cfg: &md_model::Configuration, types: &[&str], field: &str) -> Option
     let kind = match head {
         "CatalogObject" => md_model::MdKind::Catalog,
         "ChartOfCharacteristicTypesObject" => md_model::MdKind::ChartOfCharacteristicTypes,
+        "ChartOfAccountsObject" => md_model::MdKind::ChartOfAccounts,
         "DocumentObject" => md_model::MdKind::Document,
         "DataProcessorObject" => md_model::MdKind::DataProcessor,
         "ReportObject" => md_model::MdKind::Report,

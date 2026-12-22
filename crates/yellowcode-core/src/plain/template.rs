@@ -10,6 +10,7 @@ use serde_json::json;
 use super::metadata::Format;
 use super::module::write_json;
 use super::scope::{Scope, ScopeArgs};
+use crate::reason;
 use crate::viewer::names::{fold_path_name, kind_from_name, sub_kind_en};
 use crate::viewer::path::{self, Target};
 use crate::viewer::source;
@@ -63,13 +64,19 @@ pub fn resolve_template<'a>(cfg: &'a Configuration, path: &str) -> crate::Result
         Target::Object(o) if o.kind == MdKind::CommonTemplate => o.template.as_ref(),
         Target::Sub { sub, .. } if sub.kind == SubKind::Template => sub.template.as_ref(),
         _ => {
-            return Err(format!("{} is not a template", path::canonical(cfg, &target)).into());
+            return Err(reason::tag(
+                "user.path.not_template",
+                format!("{} is not a template", path::canonical(cfg, &target)),
+            ));
         }
     };
     let canonical = path::canonical(cfg, &target);
     match template {
         Some(t) => Ok(template_ref(canonical, t)),
-        None => Err(format!("{canonical} has no template data").into()),
+        None => Err(reason::tag(
+            "config.template.no_data",
+            format!("{canonical} has no template data"),
+        )),
     }
 }
 
@@ -578,7 +585,11 @@ fn parse_kind_filter(raw: &[String]) -> crate::Result<Vec<MdKind>> {
         if item.is_empty() {
             continue;
         }
-        kinds.push(kind_from_name(item).ok_or_else(|| format!("unknown metadata kind: {item}"))?);
+        kinds.push(
+            kind_from_name(item).ok_or_else(|| {
+                reason::tag("user.args", format!("unknown metadata kind: {item}"))
+            })?,
+        );
     }
     Ok(kinds)
 }
@@ -752,21 +763,26 @@ fn show_query(
 ) -> crate::Result<()> {
     let view = view_of(t.template);
     if !matches!(view, TemplateView::Dcs { .. }) {
-        return Err(format!("{} is not a data composition schema", t.path).into());
+        return Err(reason::tag(
+            "user.path.not_dcs",
+            format!("{} is not a data composition schema", t.path),
+        ));
     }
     let sets = query_sets(&view);
     let wanted = fold_path_name(set);
     let Some((name, query)) = sets.iter().find(|(name, _)| fold_path_name(name) == wanted) else {
         let names: Vec<&str> = sets.iter().map(|(n, _)| *n).collect();
-        return Err(format!(
-            "no data set {set} with a query (sets with queries: {})",
-            if names.is_empty() {
-                "none".to_string()
-            } else {
-                names.join(", ")
-            }
-        )
-        .into());
+        return Err(reason::tag(
+            "user.template.data_set",
+            format!(
+                "no data set {set} with a query (sets with queries: {})",
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                }
+            ),
+        ));
     };
     match format {
         Format::Text => {

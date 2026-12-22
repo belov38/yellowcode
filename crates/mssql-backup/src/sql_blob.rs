@@ -256,14 +256,7 @@ pub fn read_spool(
     expected: u64,
     budget: &memory_budget::MemoryBudget,
 ) -> Result<Spool, SpoolError> {
-    let capacity = usize::try_from(expected).map_err(|_| Error("storage row count overflow"))?;
-    let words =
-        usize::try_from(expected.div_ceil(64)).map_err(|_| Error("storage row count overflow"))?;
-    let category = memory_budget::Category::Metadata;
-    let mut index = memory_budget::BudgetedVec::try_with_capacity(budget, category, capacity)?;
-    let mut resolved = memory_budget::BudgetedVec::try_with_capacity(budget, category, words)?;
-    resolved.try_resize(words, 0)?;
-    let mut file = tempfile::tempfile_in(directory)?;
+    let mut builder = SpoolBuilder::new(directory, expected, budget)?;
     let mut frames = crate::sql_rows::Frames::new(input);
     crate::sql_batch::begin(&mut frames, 1)?;
     let max_row = MAX_BLOB_BYTES
@@ -271,42 +264,94 @@ pub fn read_spool(
         .and_then(|n| n.checked_add(4096))
         .and_then(|n| usize::try_from(n).ok())
         .ok_or(Error("row limit overflow"))?;
-    let mut writer = BufWriter::new(&mut file);
-    let mut at = 0_u64;
     let rows = frames.rows(max_row, |row| {
-        if index.len() >= capacity {
+        builder.check_room()?;
+        builder.push(wire_part(row)?)
+    })?;
+    crate::sql_batch::end(&mut frames, 1, rows)?;
+    frames.end()?;
+    builder.finish(rows)
+}
+
+pub(crate) struct SpoolBuilder {
+    writer: BufWriter<std::fs::File>,
+    index: memory_budget::BudgetedVec<Stored>,
+    resolved: memory_budget::BudgetedVec<u64>,
+    capacity: usize,
+    at: u64,
+}
+
+impl SpoolBuilder {
+    pub(crate) fn new(
+        directory: &std::path::Path,
+        expected: u64,
+        budget: &memory_budget::MemoryBudget,
+    ) -> Result<SpoolBuilder, SpoolError> {
+        let capacity =
+            usize::try_from(expected).map_err(|_| Error("storage row count overflow"))?;
+        let words = usize::try_from(expected.div_ceil(64))
+            .map_err(|_| Error("storage row count overflow"))?;
+        let category = memory_budget::Category::Metadata;
+        let index = memory_budget::BudgetedVec::try_with_capacity(budget, category, capacity)?;
+        let mut resolved = memory_budget::BudgetedVec::try_with_capacity(budget, category, words)?;
+        resolved.try_resize(words, 0)?;
+        let file = tempfile::tempfile_in(directory)?;
+        Ok(SpoolBuilder {
+            writer: BufWriter::new(file),
+            index,
+            resolved,
+            capacity,
+            at: 0,
+        })
+    }
+
+    pub(crate) fn check_room(&self) -> Result<(), String> {
+        if self.index.len() >= self.capacity {
             return Err(Error("more storage rows than the storage count").to_string());
         }
-        let part = wire_part(row)?;
+        Ok(())
+    }
+
+    pub(crate) fn push(&mut self, part: BlobPart) -> Result<(), String> {
+        self.check_room()?;
+        if u64::try_from(part.data.len()).map_or(true, |len| len > MAX_BLOB_BYTES) {
+            return Err(Error("payload limit exceeded").to_string());
+        }
         let len = u64::try_from(part.data.len()).map_err(|_| "payload size overflow")?;
-        writer
+        self.writer
             .write_all(&part.data)
             .map_err(|e| format!("binary storage staging file: {e}"))?;
-        index
+        self.index
             .try_push(Stored {
                 key: part.key,
                 offset: part.offset,
                 number: part.number,
-                at,
+                at: self.at,
                 len,
             })
             .map_err(|e| e.to_string())?;
-        at += len;
+        self.at += len;
         Ok(())
-    })?;
-    crate::sql_batch::end(&mut frames, 1, rows)?;
-    frames.end()?;
-    writer.flush()?;
-    drop(writer);
-    index
-        .as_mut_slice()
-        .sort_unstable_by_key(|stored| (stored.key, stored.at));
-    Ok(Spool {
-        file,
-        index,
-        resolved,
-        rows,
-    })
+    }
+
+    pub(crate) fn finish(self, rows: u64) -> Result<Spool, SpoolError> {
+        let SpoolBuilder {
+            writer,
+            mut index,
+            resolved,
+            ..
+        } = self;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        index
+            .as_mut_slice()
+            .sort_unstable_by_key(|stored| (stored.key, stored.at));
+        Ok(Spool {
+            file,
+            index,
+            resolved,
+            rows,
+        })
+    }
 }
 
 impl Spool {

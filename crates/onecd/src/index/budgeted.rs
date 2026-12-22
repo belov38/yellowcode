@@ -103,7 +103,7 @@ impl<'a> IndexRead<'a> {
             .filter(|&p| p != 0)
             .ok_or_else(invalid)?;
         let file = IFile::open(table.pager(), table.format_info(), header)?;
-        let mut ix = Self::from_parts(table, idx, file, key_len as u32)?;
+        let mut ix = Self::from_parts(table, idx, Arc::new(file), key_len as u32)?;
         let raw = ix.raw_page_budgeted(0)?;
         let count = d.indexes.len();
         let end = count

@@ -41,7 +41,6 @@ struct ByRecorder {
     recorder: usize,
     line: usize,
     period: Option<usize>,
-    by_position: bool,
 }
 
 impl<'a> Plan<'a> {
@@ -50,15 +49,13 @@ impl<'a> Plan<'a> {
         let def = core.def();
         let refuse = |why: &str| core.refusal(&format!("{what}: {why}"));
         let subordinate = def.behavior.write_mode == Some(InfoRegWriteMode::RecorderSubordinate);
-        if subordinate && !core.movements.get() {
-            return Err(refuse("регистр, подчинённый регистратору"));
-        }
         let periodicity = def.behavior.periodicity.unwrap_or_default();
         let by_position = periodicity == Periodicity::RecorderPosition;
-        if !matches!(
-            periodicity,
-            Periodicity::Nonperiodical | Periodicity::Day | Periodicity::Second
-        ) && !(by_position && subordinate)
+        if !subordinate
+            && !matches!(
+                periodicity,
+                Periodicity::Nonperiodical | Periodicity::Day | Periodicity::Second
+            )
         {
             return Err(refuse("периодичность регистра"));
         }
@@ -109,8 +106,8 @@ impl<'a> Plan<'a> {
         }
         let periodic = periodicity != Periodicity::Nonperiodical;
         if subordinate {
-            if by_second || !separated_cols.is_empty() {
-                return Err(refuse("набор движений: периодичность или разделитель"));
+            if !separated_cols.is_empty() {
+                return Err(refuse("набор движений: разделитель"));
             }
             return Plan::by_recorder(
                 core,
@@ -120,6 +117,7 @@ impl<'a> Plan<'a> {
                 ti,
                 fields,
                 periodic,
+                by_second,
                 by_position,
                 &refuse,
             );
@@ -191,6 +189,7 @@ impl<'a> Plan<'a> {
         ti: &'a TableInfo,
         fields: Vec<FieldId>,
         periodic: bool,
+        by_second: bool,
         by_position: bool,
         refuse: &dyn Fn(&str) -> HostError,
     ) -> Result<Plan<'a>, HostError> {
@@ -209,6 +208,9 @@ impl<'a> Plan<'a> {
             None
         };
         let mut dims: Vec<usize> = period.into_iter().collect();
+        if by_position {
+            dims.push(recorder);
+        }
         dims.extend(cols.iter().enumerate().filter_map(|(i, c)| {
             core.field(c)
                 .is_some_and(|f| f.std.is_none() && f.role == FieldRole::Dimension)
@@ -239,13 +241,12 @@ impl<'a> Plan<'a> {
             dims,
             area_prefix: ix.prefix != 0,
             periodic,
-            by_second: false,
+            by_second: by_second || by_position,
             key: vec![recorder],
             by_recorder: Some(ByRecorder {
                 recorder,
                 line,
                 period,
-                by_position,
             }),
         })
     }
@@ -384,6 +385,15 @@ fn same(a: &FieldValue, b: &FieldValue) -> bool {
     }
 }
 
+fn stored_error(ru: String, en: String) -> HostError {
+    let mut e = HostError::text(&ru, &en);
+    e.categories = Some(CategorySet::of(&[
+        Category::AllErrors,
+        Category::StoredDataError,
+    ]));
+    e
+}
+
 fn other_error(ru: String, en: String) -> HostError {
     let mut e = HostError::text(&ru, &en);
     e.categories = Some(CategorySet::of(&[
@@ -411,12 +421,19 @@ fn record_place(ex: &mut Execution, plan: &Plan<'_>, rec: &Record) -> CallResult
             parts.push(text);
             continue;
         }
-        parts.push(ex.present(&v)?.to_string_lossy());
+        let text = ex.present(&v)?.to_string_lossy();
+        parts.push(match v {
+            Value::String(_) => text.trim_end_matches(' ').to_string(),
+            _ => text,
+        });
     }
     let code = &plan.app.model().lang_code;
     let head = crate::types::localized(&def.record_presentation, code)
         .filter(|s| !s.is_empty())
         .unwrap_or(&def.name);
+    if parts.is_empty() {
+        return Ok(head.to_string());
+    }
     Ok(format!("{head}: {}", parts.join(", ")))
 }
 
@@ -457,7 +474,38 @@ fn duplicate(
             record_source(plan, line, None, lang)
         )
     };
-    Ok(other_error(text(Lang::Ru), text(Lang::En)))
+    Ok(plan_error(plan, text(Lang::Ru), text(Lang::En)))
+}
+
+fn plan_error(plan: &Plan<'_>, ru: String, en: String) -> HostError {
+    if plan.by_recorder.is_some() {
+        stored_error(ru, en)
+    } else {
+        other_error(ru, en)
+    }
+}
+
+fn while_loading(plan: &Plan<'_>) -> HostError {
+    let text = |lang| {
+        format!(
+            "{} - '{}'",
+            errors::render(keys::LOAD_INCOMPATIBLE, &[], lang),
+            record_source(plan, None, None, lang)
+        )
+    };
+    stored_error(text(Lang::Ru), text(Lang::En))
+}
+
+fn other_activity(plan: &Plan<'_>, line: usize) -> HostError {
+    let text = |lang| {
+        format!(
+            "{} {} {}",
+            errors::render(keys::RECORD_INVALID, &[], lang),
+            errors::render(keys::RECORD_ACTIVITY, &[], lang),
+            record_source(plan, Some(line), None, lang)
+        )
+    };
+    stored_error(text(Lang::Ru), text(Lang::En))
 }
 
 fn outside_filter(
@@ -495,7 +543,7 @@ fn empty_field(
             record_source(plan, line, None, lang)
         )
     };
-    Ok(other_error(text(Lang::Ru), text(Lang::En)))
+    Ok(plan_error(plan, text(Lang::Ru), text(Lang::En)))
 }
 
 fn empty_period(
@@ -513,12 +561,7 @@ fn empty_period(
             record_source(plan, Some(line), None, lang)
         )
     };
-    let mut e = HostError::text(&text(Lang::Ru), &text(Lang::En));
-    e.categories = Some(CategorySet::of(&[
-        Category::AllErrors,
-        Category::StoredDataError,
-    ]));
-    Ok(e)
+    Ok(stored_error(text(Lang::Ru), text(Lang::En)))
 }
 
 fn cancelled(core: &SetCore) -> HostError {
@@ -776,7 +819,7 @@ pub(super) fn write(ex: &mut Execution, set: &Rc<RecordSet>, args: &[Arg]) -> Ca
     let core = set.core.clone();
     let app = core.app.clone();
     let replace = replace_mode(ex, &core, args)?;
-    if no_recorder_filter(ex, set)? {
+    if no_recorder_filter(ex, set)? || new_document(ex, set)? {
         let def = core.def();
         let synonym = crate::types::synonym(&def.synonym, &def.name, &core.app.model().lang_code);
         let text = |lang| {
@@ -787,7 +830,7 @@ pub(super) fn write(ex: &mut Execution, set: &Rc<RecordSet>, args: &[Arg]) -> Ca
                 errors::render(keys::INFOREG_CLASS, &[], lang)
             )
         };
-        return Err(HostError::text(&text(Lang::Ru), &text(Lang::En)).into());
+        return Err(stored_error(text(Lang::Ru), text(Lang::En)).into());
     }
     let plan = Plan::new(&core, "Записать", true)?;
     admit_user_write(ex, &app, core.obj, replace.0, !set.records().is_empty())?;
@@ -814,6 +857,7 @@ pub(super) fn write(ex: &mut Execution, set: &Rc<RecordSet>, args: &[Arg]) -> Ca
 enum Stored {
     Done,
     Duplicate { record: usize, line: Option<usize> },
+    Taken { record: usize },
     Absent { record: usize },
 }
 
@@ -845,12 +889,15 @@ fn steps(
     let filter = set.filter(ex)?;
     let records = set.records();
     if let Some(by) = plan.by_recorder {
-        if mode != Mode::Replace {
-            return Err(core
-                .refusal("Записать: без замещения набора по регистратору")
-                .into());
-        }
-        by_recorder(ex, plan, by, &filter, &records)?;
+        let last = if mode == Mode::Append {
+            if exchange.loading() {
+                return Err(while_loading(plan).into());
+            }
+            last_line(ex, plan, txn, by, &filter)?
+        } else {
+            0
+        };
+        by_recorder(ex, plan, by, &filter, &records, last, exchange.loading())?;
     }
     let rows = rows_of(
         ex,
@@ -877,6 +924,10 @@ fn steps(
     let queue = crate::history::Queue::for_write(ex, app, txn, core.obj)?;
     let mut removed: Vec<Row> = Vec::new();
     let mut replaced: Vec<Row> = Vec::new();
+    let taken = match plan.by_recorder {
+        Some(by) if !exchange.loading() => Some((by, Taken::new(plan)?)),
+        _ => None,
+    };
     let stored = txn.with_write(app, |w| -> StoreResult<Stored> {
         if mode == Mode::Replace {
             let found = plan
@@ -890,6 +941,13 @@ fn steps(
                 w.delete(plan.table, h)?;
                 if registration.is_some() {
                     removed.push(row);
+                }
+            }
+        }
+        if let Some((_, taken)) = &taken {
+            for (i, row) in rows.iter().enumerate() {
+                if taken.holds(plan, &*w, row)? {
+                    return Ok(Stored::Taken { record: i });
                 }
             }
         }
@@ -967,6 +1025,20 @@ fn steps(
                 q.finish(txn);
             }
         }
+        Ok(Stored::Taken { record }) => {
+            let rec = records
+                .get(record)
+                .ok_or_else(|| internal("no such record"))?;
+            let line = match taken
+                .as_ref()
+                .map(|(by, _)| rec.value(by.line))
+                .transpose()?
+            {
+                Some(Value::Number(n)) => n.to_i64().and_then(|n| usize::try_from(n + 1).ok()),
+                _ => None,
+            };
+            return Err(duplicate(ex, plan, rec, line)?.into());
+        }
         Ok(Stored::Absent { record }) => {
             let rec = records
                 .get(record)
@@ -996,6 +1068,9 @@ fn steps(
     }
     crate::commit_guard::guard(app, txn, core.obj);
     core.modified.set(false);
+    if plan.by_recorder.is_some() && mode == Mode::Append {
+        set.replace_records(Vec::new());
+    }
     let cancel = Place::temp(Value::Bool(false));
     let params = [Param::Ref(cancel.clone()), Param::Ref(replacing)];
     if events::run_for(ex, &owner, Event::OnWrite, &params, Some(&cancel))? {
@@ -1084,7 +1159,19 @@ fn by_recorder(
     by: ByRecorder,
     filter: &Filter,
     records: &[Rc<Record>],
+    last: i64,
+    loading: bool,
 ) -> CallResult<()> {
+    if filter
+        .items
+        .iter()
+        .any(|it| it.col != by.recorder && it.used_value().is_some())
+    {
+        return Err(plan
+            .core
+            .refusal("Записать: отбор набора движений не только по регистратору")
+            .into());
+    }
     let recorder = filter
         .items
         .iter()
@@ -1094,57 +1181,206 @@ fn by_recorder(
             plan.core
                 .refusal("Записать: отбор по регистратору не используется")
         })?;
-    if crate::values::refs::as_ref(&recorder).is_none_or(|r| r.is_empty()) {
-        return Err(plan
-            .core
-            .refusal("Записать: набор движений нового документа")
-            .into());
+    let active = plan.cols.iter().position(|c| {
+        plan.core
+            .field(c)
+            .is_some_and(|f| f.std == Some(StdAttr::Active))
+    });
+    let collation = bsl_prim::IcuCollation::new(&plan.app.options().locale);
+    let mut keys = std::collections::HashSet::with_capacity(records.len());
+    if let Some(col) = active {
+        let mut first: Option<bool> = None;
+        for (i, rec) in records.iter().enumerate() {
+            ex.charge(1)?;
+            if let Value::Bool(is) = rec.value(col)?
+                && *first.get_or_insert(is) != is
+            {
+                return Err(other_activity(plan, i + 1).into());
+            }
+        }
     }
     for (i, rec) in records.iter().enumerate() {
-        let line = i64::try_from(i + 1).map_err(|_| internal("a line number"))?;
+        ex.charge(1)?;
+        let line = i64::try_from(i + 1)
+            .ok()
+            .and_then(|n| n.checked_add(last))
+            .ok_or_else(|| internal("a line number"))?;
+        let shown = usize::try_from(line).map_err(|_| internal("a line number"))?;
         rec.put(by.line, Value::from(line));
         rec.put(by.recorder, recorder.clone());
+        if !loading {
+            fill_check(ex, plan, rec, Some(shown))?;
+        }
         if let Some(col) = by.period {
             match rec.value(col)? {
                 Value::Date(d) if d != bsl_prim::BslDate::EMPTY => {
-                    if !by.by_position {
-                        let p = d.parts();
-                        let day = bsl_prim::BslDate::from_parts(p.year, p.month, p.day, 0, 0, 0)
-                            .ok_or_else(|| internal("a day"))?;
-                        rec.put(col, Value::Date(day));
-                    }
+                    let f = plan.field(col)?;
+                    rec.put(
+                        col,
+                        super::record_period(plan.core.def(), f, Value::Date(d)),
+                    );
                 }
-                _ if by.by_position => {
-                    return Err(plan
-                        .core
-                        .refusal("Записать: пустой период по позиции регистратора")
-                        .into());
-                }
-                _ => return Err(empty_period(ex, plan, rec, i + 1)?.into()),
+                _ if loading => {}
+                _ => return Err(empty_period(ex, plan, rec, shown)?.into()),
             }
         }
-    }
-    if by.by_position {
-        let mut keys: Vec<Vec<FieldValue>> = Vec::with_capacity(records.len());
-        for rec in records {
-            ex.charge(1)?;
-            let mut key = Vec::with_capacity(plan.dims.len());
-            for &col in &plan.dims {
-                key.push(to_field(plan.app, plan.field(col)?, &rec.value(col)?)?);
-            }
-            let repeated = keys
-                .iter()
-                .any(|k| k.len() == key.len() && k.iter().zip(&key).all(|(a, b)| same(a, b)));
-            if repeated {
-                return Err(plan
-                    .core
-                    .refusal("Записать: две записи с одними измерениями и периодом")
-                    .into());
-            }
-            keys.push(key);
+        let mut key = Vec::with_capacity(plan.dims.len());
+        for &col in &plan.dims {
+            let cell = to_field(plan.app, plan.field(col)?, &rec.value(col)?)?;
+            key.push(key_part(&collation, &cell));
+        }
+        if !keys.insert(key) {
+            return Err(duplicate(ex, plan, rec, Some(shown))?.into());
         }
     }
     Ok(())
+}
+
+fn key_part(collation: &bsl_prim::IcuCollation, cell: &FieldValue) -> Vec<u8> {
+    use bsl_prim::Collation;
+    match cell {
+        FieldValue::String(s) => {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let mut part = vec![0];
+            part.extend(collation.sort_key_for_sorting(&units));
+            part
+        }
+        FieldValue::Number(n) => {
+            let (int, frac) = n
+                .digits()
+                .split_at(n.digits().len().saturating_sub(n.scale() as usize));
+            let int = int.iter().skip_while(|d| **d == 0).copied();
+            let end = frac.iter().rposition(|d| *d != 0).map_or(0, |i| i + 1);
+            let mut part = vec![1, u8::from(n.is_negative())];
+            part.extend(int);
+            part.push(10);
+            part.extend(frac.iter().take(end));
+            if part.len() == 3 {
+                part = vec![1, 0, 10];
+            }
+            part
+        }
+        other => format!("{other:?}").into_bytes(),
+    }
+}
+
+fn last_line(
+    ex: &mut Execution,
+    plan: &Plan<'_>,
+    txn: &Rc<CallTxn>,
+    by: ByRecorder,
+    filter: &Filter,
+) -> CallResult<i64> {
+    let scope = plan.filter_scope(filter, "Записать")?;
+    let fid = *plan
+        .fields
+        .get(by.line)
+        .ok_or_else(|| internal("no field"))?;
+    let mut last = 0;
+    let mut view = crate::read::read_view(ex, Some(&**txn), plan.app)?;
+    let rd = view.txn();
+    for item in plan
+        .rows(&*rd, &scope.key)
+        .map_err(|e| crate::read::store_call_error(ex, e))?
+    {
+        let (_, row) = item.map_err(|e| crate::read::store_call_error(ex, e))?;
+        if let Some(cell) = row.get(usize::from(fid.0))
+            && let Value::Number(n) = from_field(plan.app, plan.field(by.line)?, cell)?
+        {
+            last = last.max(n.to_i64().unwrap_or(0));
+        }
+    }
+    Ok(last)
+}
+
+struct Taken {
+    collation: bsl_prim::IcuCollation,
+    index: IndexId,
+    known: usize,
+    area: Vec<FieldValue>,
+    fields: Vec<FieldId>,
+}
+
+impl Taken {
+    fn new(plan: &Plan<'_>) -> Result<Taken, HostError> {
+        let key: Vec<FieldId> = plan
+            .dims
+            .iter()
+            .filter_map(|&c| plan.fields.get(c).copied())
+            .collect();
+        let known = |ix: &ibschema::storage::IndexInfo| {
+            ix.fields
+                .get(ix.prefix..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|f| key.contains(f))
+                .count()
+        };
+        let (pos, ix) = plan
+            .ti
+            .indexes
+            .iter()
+            .enumerate()
+            .filter(|(_, ix)| !ix.absent && (ix.prefix != 0) == plan.area_prefix)
+            .max_by_key(|(i, ix)| (known(ix), std::cmp::Reverse(*i)))
+            .ok_or_else(|| plan.core.refusal("Записать: нет индекса измерений"))?;
+        let n = known(ix);
+        let mut fields: Vec<FieldId> = ix
+            .fields
+            .get(ix.prefix..)
+            .unwrap_or_default()
+            .iter()
+            .take(n)
+            .copied()
+            .collect();
+        for f in key {
+            if !fields.contains(&f) {
+                fields.push(f);
+            }
+        }
+        Ok(Taken {
+            collation: bsl_prim::IcuCollation::new(&plan.app.options().locale),
+            index: IndexId::Named(u16::try_from(pos).map_err(|_| internal("index number"))?),
+            known: n,
+            area: plan.area()?,
+            fields,
+        })
+    }
+
+    fn holds(
+        &self,
+        plan: &Plan<'_>,
+        txn: &dyn ibschema::store::ReadTxn,
+        row: &Row,
+    ) -> StoreResult<bool> {
+        let cell = |r: &Row, f: &FieldId| r.get(usize::from(f.0)).cloned();
+        let mut key = self.area.clone();
+        key.extend(
+            self.fields
+                .iter()
+                .take(self.known)
+                .filter_map(|f| cell(row, f)),
+        );
+        let bound = if key.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Included(key.as_slice())
+        };
+        let part = |r: &Row, f: &FieldId| cell(r, f).map(|v| key_part(&self.collation, &v));
+        let want: Vec<_> = self.fields.iter().map(|f| part(row, f)).collect();
+        for item in txn.range(plan.table, self.index, bound, bound, Direction::Forward)? {
+            let (_, found) = item?;
+            if self
+                .fields
+                .iter()
+                .zip(&want)
+                .all(|(f, w)| part(&found, f) == *w)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn full_filter(plan: &Plan<'_>, filter: &Filter) -> bool {
@@ -1172,11 +1408,12 @@ fn rows_of(
     for (i, rec) in records.iter().enumerate() {
         ex.charge(1)?;
         let line = (!full).then_some(i + 1);
-        if !loading && !rec.read.get() {
+        if !loading && !rec.read.get() && plan.by_recorder.is_none() {
             fill_check(ex, plan, rec, line)?;
         }
         if plan.periodic
             && plan.by_second
+            && plan.by_recorder.is_none()
             && let Some(&col) = plan.dims.first()
             && matches!(rec.value(col)?, Value::Date(d) if d == bsl_prim::BslDate::EMPTY)
         {
@@ -1332,6 +1569,23 @@ fn no_recorder_filter(ex: &mut Execution, set: &RecordSet) -> CallResult<bool> {
                 .get(it.col)
                 .and_then(|c| core.field(c))
                 .is_some_and(|f| f.std == Some(StdAttr::Recorder))
+    }))
+}
+
+fn new_document(ex: &mut Execution, set: &RecordSet) -> CallResult<bool> {
+    let core = &set.core;
+    if core.def().behavior.write_mode != Some(InfoRegWriteMode::RecorderSubordinate) {
+        return Ok(false);
+    }
+    let filter = set.filter(ex)?;
+    let cols = core.cols()?;
+    Ok(filter.items.iter().any(|it| {
+        cols.get(it.col)
+            .and_then(|c| core.field(c))
+            .is_some_and(|f| f.std == Some(StdAttr::Recorder))
+            && it
+                .used_value()
+                .is_some_and(|v| crate::values::refs::as_ref(&v).is_none_or(|r| r.is_empty()))
     }))
 }
 

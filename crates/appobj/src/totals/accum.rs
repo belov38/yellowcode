@@ -31,6 +31,7 @@ struct Layout {
     splitter: Option<FieldId>,
     index: IndexId,
     key: Vec<KeyPart>,
+    area: Vec<(FieldId, FieldValue)>,
 }
 
 #[derive(Clone, Copy)]
@@ -177,12 +178,10 @@ fn field_by_md(info: &TableInfo, md: Uuid16) -> Option<FieldId> {
 }
 
 impl Layout {
-    fn new(map: &StorageMap, def: &ObjDef, table: TableId) -> Result<Layout, HostError> {
+    fn new(app: &Application, def: &ObjDef, table: TableId) -> Result<Layout, HostError> {
         let name = &def.name;
-        let info = map.table(table);
-        if !info.separators.is_empty() {
-            return Err(refusal(name, "разделённая таблица итогов"));
-        }
+        let info = app.store().storage().table(table);
+        let area = super::acc::area_of(app, info, name)?;
         let period = info
             .field_by_std(StdField::Period)
             .ok_or_else(|| refusal(name, "таблица итогов без периода"))?;
@@ -214,7 +213,7 @@ impl Layout {
             }
         }
         let keyed = 1 + dims.len() + usize::from(splitter.is_some());
-        if info.fields.len() != keyed + res.len() {
+        if info.fields.len() != area.len() + keyed + res.len() {
             return Err(refusal(name, "в таблице итогов другие поля"));
         }
         let part = |f: FieldId| {
@@ -229,13 +228,20 @@ impl Layout {
         let index = info.indexes.iter().enumerate().find(|(_, ix)| {
             ix.unique
                 && !ix.absent
-                && ix.prefix == 0
-                && ix.fields.len() == keyed
-                && ix.fields.iter().all(|f| part(*f).is_some())
+                && ix.prefix == area.len()
+                && ix.fields.len() == area.len() + keyed
+                && ix.fields.iter().skip(ix.prefix).all(|f| part(*f).is_some())
         });
         let Some((k, ix)) = index else {
             return Err(refusal(name, "нет уникального индекса итогов"));
         };
+        let area = ix
+            .fields
+            .iter()
+            .take(ix.prefix)
+            .map(|f| area.iter().find(|(a, _)| a == f).cloned())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| refusal(name, "разделители индекса итогов"))?;
         let key: Vec<KeyPart> = ix.fields.iter().filter_map(|f| part(*f)).collect();
         let splitter_at = key.iter().position(|p| matches!(p, KeyPart::Splitter));
         if splitter_at.is_some_and(|i| i + 1 != key.len()) {
@@ -252,6 +258,7 @@ impl Layout {
             splitter,
             index,
             key,
+            area,
         })
     }
 
@@ -262,15 +269,12 @@ impl Layout {
         period: DateTime,
         dims: &[FieldValue],
     ) -> Result<Option<(RowHandle, Row)>, HostError> {
-        let prefix: Vec<FieldValue> = self
-            .key
-            .iter()
-            .filter_map(|p| match p {
-                KeyPart::Period => Some(FieldValue::Date(period)),
-                KeyPart::Dim(i) => dims.get(*i).cloned(),
-                KeyPart::Splitter => None,
-            })
-            .collect();
+        let mut prefix: Vec<FieldValue> = self.area.iter().map(|(_, v)| v.clone()).collect();
+        prefix.extend(self.key.iter().filter_map(|p| match p {
+            KeyPart::Period => Some(FieldValue::Date(period)),
+            KeyPart::Dim(i) => dims.get(*i).cloned(),
+            KeyPart::Splitter => None,
+        }));
         let rows = view
             .range(
                 self.table,
@@ -352,6 +356,9 @@ impl Layout {
     fn new_row(&self, info: &TableInfo, t: &Touched, res: Vec<Numeric>) -> Row {
         let mut row = vec![FieldValue::Null; info.fields.len()];
         put(&mut row, self.period, FieldValue::Date(t.period));
+        for (f, v) in &self.area {
+            put(&mut row, *f, v.clone());
+        }
         for (f, v) in self.dims.iter().zip(&t.dims) {
             put(&mut row, *f, v.clone());
         }
@@ -474,7 +481,7 @@ pub(super) fn plan(
     }
     let calc = settings(app, view, def, kind)?;
     let map = app.store().storage();
-    let layout = Layout::new(map, def, table)?;
+    let layout = Layout::new(app, def, table)?;
     let mut touched: Vec<Touched> = Vec::new();
     let steps = ch
         .removed

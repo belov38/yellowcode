@@ -1479,26 +1479,6 @@ fn main_state(cfg: &Configuration, ce: usize) -> String {
     format!("<m{cba} ce=\"{ce}\"/>")
 }
 
-fn camel_title(name: &str) -> String {
-    let mut out = String::new();
-    let chars: Vec<char> = name.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if i > 0
-            && c.is_uppercase()
-            && (chars.get(i - 1).is_some_and(|p| p.is_lowercase())
-                || chars.get(i + 1).is_some_and(|n| n.is_lowercase()))
-        {
-            out.push(' ');
-            for lc in c.to_lowercase() {
-                out.push(lc);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn md_kind_of_ref_prefix(local: &str) -> Option<(MdKind, &str)> {
     let (prefix, name) = local.split_once('.')?;
     let kind = match prefix {
@@ -1780,7 +1760,7 @@ fn initial_info_from_query(
         }
 
         let title = if p.title.is_empty() {
-            camel_title(&p.data_path_int)
+            dcs_objects::title_of_name(&p.data_path_int)
         } else {
             p.title.clone()
         };
@@ -2392,6 +2372,7 @@ pub(super) enum Kind {
     Table,
     Uuid,
     RecordType,
+    PointInTime,
     Characteristic(String),
 }
 
@@ -3084,6 +3065,7 @@ pub(super) fn field_is_leaf(kind: &Kind) -> bool {
             | Kind::DocType(_)
             | Kind::Uuid
             | Kind::RecordType
+            | Kind::PointInTime
     )
 }
 
@@ -3098,6 +3080,7 @@ pub(super) fn compare_kind_of(kind: &Kind, predefined_name: bool) -> u32 {
         Kind::Str(_) | Kind::FixedStr(_) => 1_035_519,
         Kind::Num { .. } | Kind::Date(_) | Kind::RecordType => 51391,
         Kind::Bool => 49155,
+        Kind::PointInTime => 0,
         Kind::Table | Kind::Characteristic(_) | Kind::RefOrFixedStr(..) => 1_048_575,
     }
 }
@@ -3166,6 +3149,15 @@ fn write_kind_value_type(out: &mut String, kind: &Kind, cache: bool) {
             out.push_str(&format!("<valueType><TypeSet{core} xmlns:d4p1=\"{NS_CFG}\">d4p1:"));
             escape(c, out);
             out.push_str("</TypeSet></valueType>");
+        }
+        Kind::PointInTime => {
+            if cache {
+                out.push_str("<valueType><v8:Type>ent:PointOfTime</v8:Type></valueType>");
+            } else {
+                out.push_str(&format!(
+                    "<valueType><Type{core} xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\">d4p1:PointOfTime</Type></valueType>"
+                ));
+            }
         }
         Kind::RecordType => {
             if cache {

@@ -7,6 +7,7 @@ use super::xml::PROLOG;
 
 const OWNER: &str = "ДоступныеПоляКомпоновкиДанных";
 const NS_CFG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+const NS_ENT: &str = "http://v8.1c.ru/8.1/data/enterprise";
 
 pub(crate) struct ListFields {
     pub(crate) cfg: Arc<Configuration>,
@@ -102,10 +103,14 @@ fn type_description(ex: &mut Execution, vt: roxmltree::Node<'_, '_>) -> CallResu
                     None => (c.lookup_namespace_uri(None).unwrap_or(""), qname),
                 };
                 let ns = if ns == NS_CFG { "" } else { ns };
-                let t = ex.call_global(
-                    "ИзXMLТипа",
-                    &mut [Arg::Val(Value::from(local)), Arg::Val(Value::from(ns))],
-                )?;
+                let t = if local == "PointOfTime" && ns == NS_ENT {
+                    ex.call_global("Тип", &mut [Arg::Val(Value::from("МоментВремени"))])?
+                } else {
+                    ex.call_global(
+                        "ИзXMLТипа",
+                        &mut [Arg::Val(Value::from(local)), Arg::Val(Value::from(ns))],
+                    )?
+                };
                 if matches!(t, Value::Undefined) {
                     return Err(refused(&format!("тип поля {qname}")));
                 }

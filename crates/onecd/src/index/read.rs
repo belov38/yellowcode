@@ -17,6 +17,7 @@ use crate::format::index_page::{
 use crate::format::key::{encode_key_values, index_key_len};
 use crate::format::value::{Row, Value};
 use crate::ifile::IFile;
+use crate::opened::{KeptBytes, OpenIndex};
 use crate::pager::PageBuf;
 use crate::table::TableRead;
 
@@ -35,26 +36,32 @@ pub struct IndexEntry {
 pub struct IndexRead<'a> {
     table: &'a TableRead<'a>,
     idx: &'a IndexDescr,
-    file: IFile,
+    file: Arc<IFile>,
     page_size: u64,
     npages: u32,
     ptr_unit: u64,
     key_len: u32,
     root: u32,
-    branches: Mutex<BranchCache>,
+    branches: Arc<Mutex<BranchCache>>,
 }
 
 const BRANCH_CACHE_BYTES: usize = 32 << 20;
 const BRANCH_ENTRY_OVERHEAD: usize = 48;
 const BRANCH_PAGE_OVERHEAD: usize = 128;
 
-#[derive(Default)]
-struct BranchCache {
+#[derive(Default, Debug)]
+pub(crate) struct BranchCache {
     pages: HashMap<u32, Arc<BranchPage>>,
     bytes: usize,
+    kept: Option<KeptBytes>,
 }
 
 impl BranchCache {
+    pub(crate) fn count_in(&mut self, kept: KeptBytes) {
+        kept.add(self.bytes);
+        self.kept = Some(kept);
+    }
+
     fn put(&mut self, no: u32, page: &Arc<BranchPage>, key_len: u32) {
         let per_entry = (key_len as usize).saturating_add(BRANCH_ENTRY_OVERHEAD);
         let size =
@@ -62,6 +69,9 @@ impl BranchCache {
         let bytes = self.bytes.saturating_add(size);
         if bytes <= BRANCH_CACHE_BYTES && !self.pages.contains_key(&no) {
             self.bytes = bytes;
+            if let Some(kept) = &self.kept {
+                kept.add(size);
+            }
             self.pages.insert(no, Arc::clone(page));
         }
     }
@@ -140,6 +150,13 @@ impl<'a> IndexRead<'a> {
             other => other,
         })?;
 
+        if let Some(open) = table.kept_table().and_then(|t| t.index(pos)) {
+            let mut ix = IndexRead::from_parts(table, idx, open.file, key_len)?;
+            ix.root = open.root;
+            ix.branches = open.branches;
+            return Ok(ix);
+        }
+
         let [_, _, header_page] = descr.files;
         if header_page == 0 {
             return Err(at_table(format!(
@@ -148,7 +165,7 @@ impl<'a> IndexRead<'a> {
             )));
         }
         let file = IFile::open(table.pager(), table.format_info(), header_page)?;
-        let mut ix = IndexRead::from_parts(table, idx, file, key_len)?;
+        let mut ix = IndexRead::from_parts(table, idx, Arc::new(file), key_len)?;
 
         let first = ix.raw_page(0)?;
         let descr_ptr = parse_index_descriptor_pointer(&first, table.descr().indexes.len(), pos)
@@ -166,13 +183,23 @@ impl<'a> IndexRead<'a> {
             ));
         }
         ix.root = ix.page_of(descriptor.root, descr_page)?;
+        if let Some(kept) = table.kept_table() {
+            kept.keep_index(
+                pos,
+                OpenIndex {
+                    file: Arc::clone(&ix.file),
+                    root: ix.root,
+                    branches: Arc::clone(&ix.branches),
+                },
+            );
+        }
         Ok(ix)
     }
 
     pub(crate) fn from_parts(
         table: &'a TableRead<'a>,
         idx: &'a IndexDescr,
-        file: IFile,
+        file: Arc<IFile>,
         key_len: u32,
     ) -> Result<IndexRead<'a>> {
         let fi = table.format_info();
@@ -210,7 +237,7 @@ impl<'a> IndexRead<'a> {
             ptr_unit: fi.index_ptr_unit(),
             key_len,
             root: 0,
-            branches: Mutex::default(),
+            branches: Arc::default(),
         })
     }
 

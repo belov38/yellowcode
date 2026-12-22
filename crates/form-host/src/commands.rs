@@ -14,6 +14,7 @@ use crate::names::{member_ru, own, own_index, refuse, same, type_idx};
 pub struct FormCommands {
     t: TypeIdx,
     list: RefCell<Vec<Rc<FormCommand>>>,
+    edits: std::cell::Cell<u64>,
 }
 
 pub struct FormCommand {
@@ -88,6 +89,7 @@ pub(crate) fn form_commands(
     Ok(Rc::new(FormCommands {
         t: type_idx("КомандыФормы"),
         list: RefCell::new(list),
+        edits: std::cell::Cell::new(0),
     }))
 }
 
@@ -98,6 +100,10 @@ impl FormCommands {
 
     fn at(&self, i: usize) -> Option<Rc<FormCommand>> {
         self.list.borrow().get(i).cloned()
+    }
+
+    pub(crate) fn edits(&self) -> u64 {
+        self.edits.get()
     }
 
     pub(crate) fn added_numbered(&self) -> Vec<(usize, Rc<FormCommand>)> {
@@ -130,6 +136,7 @@ impl FormCommands {
             props: RefCell::new(props(ex, &name, "", "", false, true)?),
         });
         self.list.borrow_mut().push(c.clone());
+        self.edits.set(self.edits.get() + 1);
         Ok(Value::Object(c as ObjRef))
     }
 
@@ -145,6 +152,9 @@ impl FormCommands {
         };
         let i = self.find(&c.name);
         let old = i.map(|i| self.list.borrow_mut().remove(i));
+        if old.is_some() {
+            self.edits.set(self.edits.get() + 1);
+        }
         drop(old);
         Ok(Value::Undefined)
     }

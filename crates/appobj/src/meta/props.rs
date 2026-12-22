@@ -278,6 +278,13 @@ pub(crate) fn obj_get(
         MdPath::Column(..) => Some("Графа"),
         _ => None,
     };
+    let owner = match path {
+        MdPath::Field(o, t, _) => Some((o, t)),
+        _ => None,
+    };
+    if let Some(v) = super::choice::property(cx, ex, owner, en, ru, prop_of(inf.props, en)) {
+        return v;
+    }
     let Some(p) = prop_of(inf.props, en) else {
         if f == "принадлежностьобъекта" {
             return enum_by_name(cx, "ПринадлежностьОбъекта", "Native")
@@ -391,12 +398,17 @@ pub(crate) fn std_synonym(cx: &Arc<MdCtx>, obj: ObjId, fd: &FieldDef) -> String 
 pub(crate) fn std_get(
     cx: &Arc<MdCtx>,
     ex: &mut Execution,
-    obj: ObjId,
+    owner: super::choice::Owner,
     fd: &FieldDef,
     ru: &str,
     en: &str,
 ) -> CallResult<Value> {
     let f = fold(ru);
+    let declared = super::choice::std_property(cx, owner, fd.std, en);
+    if let Some(v) = super::choice::property(cx, ex, Some(owner), en, ru, declared) {
+        return v;
+    }
+    let obj = owner.0;
     let def = cx.model().obj(obj);
     let sa = cx
         .cfg_index
@@ -685,7 +697,7 @@ fn typed(cx: &MdCtx, ex: &mut Execution, t: &TypedValue, ru: &str) -> CallResult
         TypedValue::Bool(b) => Value::Bool(*b),
         TypedValue::Date(s) => parse_date(s).ok_or_else(|| not_implemented(ru))?,
         TypedValue::DesignTimeRef(s) => {
-            design_time_ref(cx, ex, s)?.ok_or_else(|| not_implemented(ru))?
+            design_time_ref(&cx.app, ex, s)?.ok_or_else(|| not_implemented(ru))?
         }
         TypedValue::EmptyTypeDescription => crate::values::typedesc::from_metadata(
             &cx.app,
@@ -699,7 +711,7 @@ fn typed(cx: &MdCtx, ex: &mut Execution, t: &TypedValue, ru: &str) -> CallResult
 }
 
 pub(super) fn design_time_ref(
-    cx: &MdCtx,
+    app: &Arc<crate::Application>,
     ex: &mut Execution,
     text: &str,
 ) -> CallResult<Option<Value>> {
@@ -707,10 +719,9 @@ pub(super) fn design_time_ref(
     let (Some(head), Some(rest)) = (seg.get(..2), seg.get(2..)) else {
         return Ok(None);
     };
-    let Some(MdPath::Object(obj)) = cx.model().find_full_name(&head.join(".")) else {
+    let Some(MdPath::Object(obj)) = app.model().find_full_name(&head.join(".")) else {
         return Ok(None);
     };
-    let app = &cx.app;
     Ok(match rest {
         [e] if e.eq_ignore_ascii_case("EmptyRef") => {
             Some(crate::values::refs::empty_ref(app, obj)?)
@@ -742,7 +753,30 @@ pub(super) fn design_time_ref(
     })
 }
 
-fn parse_date(s: &str) -> Option<Value> {
+pub(crate) fn design_time_value(
+    app: &Arc<crate::Application>,
+    ex: &mut Execution,
+    text: &str,
+) -> CallResult<Option<Value>> {
+    if text.is_empty() {
+        return Ok(Some(Value::Undefined));
+    }
+    let seg: Vec<&str> = text.split('.').collect();
+    let (Some(head), Some(rest)) = (seg.get(..2), seg.get(2..)) else {
+        return Ok(None);
+    };
+    if app.model().find_full_name(&head.join(".")).is_none() {
+        return Ok(Some(Value::Undefined));
+    }
+    if matches!(rest, [item] if !item.eq_ignore_ascii_case("EmptyRef"))
+        && app.modules().compat() < bsl_prim::CompatMode::Version(8, 3, 3)
+    {
+        return Ok(None);
+    }
+    design_time_ref(app, ex, text)
+}
+
+pub(crate) fn parse_date(s: &str) -> Option<Value> {
     let (d, t) = s.split_once('T')?;
     let mut dp = d.split('-').map(|x| x.parse::<u32>().ok());
     let mut tp = t.split(':').map(|x| x.parse::<u32>().ok());

@@ -1,3 +1,4 @@
+mod fill;
 mod fill_names;
 
 use crate::Application;
@@ -1670,8 +1671,9 @@ impl ObjectInstance {
             if !self.state.borrow().is_new {
                 return Err(self.not_implemented("Заполнить").into());
             }
-            let document_ref = def.kind == ObjKind::Document && as_ref(&data).is_some();
-            if !matches!(data, Value::Undefined) && !document_ref {
+            let document_data = def.kind == ObjKind::Document
+                && (as_ref(&data).is_some() || bsl_stdlib::structure_fields(&data).is_some());
+            if !matches!(data, Value::Undefined) && !document_data {
                 return Err(self.not_implemented("Заполнить: данные заполнения").into());
             }
         }
@@ -1698,8 +1700,7 @@ impl ObjectInstance {
                         ))
                         .into());
                 }
-                self.fill_from_structure(ex, &data)?;
-                self.apply_fill_values(ex)?;
+                self.fill_fields(ex, &data)?;
                 if let Some(t) = filling {
                     self.fill_description(ex, t)?;
                 }
@@ -1711,7 +1712,7 @@ impl ObjectInstance {
                 if let Some(r) = as_ref(&data) {
                     self.document_ref_fill(ex, r)?;
                 }
-                self.apply_fill_values(ex)?;
+                self.fill_fields(ex, &data)?;
             }
             self.state.borrow().modified.set(true);
         }
@@ -1803,70 +1804,6 @@ impl ObjectInstance {
         ))
     }
 
-    fn fill_from_structure(&self, ex: &mut Execution, data: &Value) -> CallResult<()> {
-        if bsl_stdlib::structure_fields(data).is_none() {
-            return Ok(());
-        }
-        let model = self.app.model();
-        let def = model.obj(self.obj);
-        let md = model.config.object(def.md);
-        for (i, f) in def.fields.iter().enumerate() {
-            let flag = |props: &[md_model::Prop]| {
-                props
-                    .iter()
-                    .find(|p| p.name == "FillFromFillingValue")
-                    .map(|p| match &p.value {
-                        md_model::Value::Bool(b) => *b,
-                        md_model::Value::Text(t) => t == "true",
-                        _ => false,
-                    })
-            };
-            let (on, ru, en) = match f.std {
-                None => (
-                    f.md.and_then(|id| md.and_then(|m| m.children.iter().find(|c| c.id == id)))
-                        .and_then(|c| flag(&c.props))
-                        .unwrap_or(false),
-                    f.name.as_str(),
-                    f.name.as_str(),
-                ),
-                Some(a) => {
-                    let (ru, en) = a.names();
-                    let declared = md
-                        .and_then(|m| m.standard_attributes().iter().find(|s| s.name == en))
-                        .and_then(|s| flag(&s.props));
-                    (
-                        declared.unwrap_or(matches!(a, StdAttr::Owner | StdAttr::Parent)),
-                        ru,
-                        en,
-                    )
-                }
-            };
-            if !on {
-                continue;
-            }
-            let Some(v) =
-                bsl_stdlib::structure_get(data, en).or_else(|| bsl_stdlib::structure_get(data, ru))
-            else {
-                continue;
-            };
-            let td = crate::values::typedesc::description_of(&self.app, ex, &f.types)?;
-            let td = bsl_stdlib::typedesc::new_type_description(td);
-            let cast = ex.call_method(&td, "ПривестиЗначение", &mut [Arg::Val(v)], true)?;
-            let empty = ex.call_method(&td, "ПривестиЗначение", &mut [], true)?;
-            if bsl_vm::ops::equal(&cast, &empty) {
-                continue;
-            }
-            let current = self.attr(ex, i)?;
-            if !bsl_vm::ops::equal(&current, &empty)
-                && !matches!(current, Value::Undefined | Value::Null)
-            {
-                continue;
-            }
-            self.assign(ex, i, cast)?;
-        }
-        Ok(())
-    }
-
     fn ref_fill_target(&self, r: RefValue) -> Option<String> {
         let first = *self.ref_fill_fields(r).first()?;
         Some(
@@ -1911,126 +1848,6 @@ impl ObjectInstance {
             })
             .map(|(i, _)| i)
             .collect()
-    }
-
-    fn apply_fill_values(&self, ex: &mut Execution) -> CallResult<()> {
-        let def = self.app.model().obj(self.obj);
-        let Some(md) = self.app.model().config.object(def.md) else {
-            return Ok(());
-        };
-        for (i, f) in def.fields.iter().enumerate() {
-            let Some(id) = f.md else {
-                continue;
-            };
-            let Some(child) = md.children.iter().find(|c| c.id == id) else {
-                continue;
-            };
-            let prop = |name: &str| {
-                child
-                    .props
-                    .iter()
-                    .find(|p| p.name == name)
-                    .map(|p| &p.value)
-            };
-            if self.hidden(i) {
-                continue;
-            }
-            let fill = match prop("FillValue") {
-                Some(md_model::Value::Typed(md_model::TypedValue::Bool(b))) => Value::Bool(*b),
-                Some(md_model::Value::Typed(md_model::TypedValue::Str(s))) => {
-                    Value::from(s.as_str())
-                }
-                Some(md_model::Value::Typed(md_model::TypedValue::Number(t))) => {
-                    match bsl_prim::Number::parse(t.trim()) {
-                        Some(n) => Value::Number(n),
-                        None => {
-                            return Err(self
-                                .not_implemented(&format!(
-                                    "Заполнить: значение заполнения {}",
-                                    f.name
-                                ))
-                                .into());
-                        }
-                    }
-                }
-                Some(md_model::Value::Typed(md_model::TypedValue::Nil)) | None => continue,
-                Some(md_model::Value::Typed(md_model::TypedValue::DesignTimeRef(t)))
-                    if t.ends_with(".EmptyRef")
-                        && f.types.single().is_some()
-                        && as_ref(&self.attr(ex, i)?).is_some() =>
-                {
-                    continue;
-                }
-                Some(md_model::Value::Typed(md_model::TypedValue::DesignTimeRef(t)))
-                    if t.starts_with("Enum.") =>
-                {
-                    match enum_fill_value(&self.app, t)? {
-                        Some(v) => v,
-                        None => {
-                            return Err(self
-                                .not_implemented(&format!(
-                                    "Заполнить: значение заполнения {}",
-                                    f.name
-                                ))
-                                .into());
-                        }
-                    }
-                }
-                Some(_) => {
-                    return Err(self
-                        .not_implemented(&format!("Заполнить: значение заполнения {}", f.name))
-                        .into());
-                }
-            };
-            let current = self.attr(ex, i)?;
-            if is_empty_value(&current) {
-                self.assign(ex, i, fill)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn enum_fill_value(app: &Application, text: &str) -> Result<Option<Value>, HostError> {
-    let mut parts = text.split('.');
-    let (Some("Enum"), Some(name), Some("EnumValue"), Some(value), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
-        return Ok(None);
-    };
-    let Some(obj) = app.model().find(ObjKind::Enum, name) else {
-        return Ok(None);
-    };
-    let def = app.model().obj(obj);
-    let Some(v) = def
-        .enum_values
-        .iter()
-        .find(|v| bsl_prim::fold_name(&v.name) == bsl_prim::fold_name(value))
-    else {
-        return Ok(None);
-    };
-    ref_value(
-        app,
-        RefValue {
-            obj,
-            id: RefId::from_uuid(v.md),
-        },
-    )
-    .map(Some)
-}
-
-fn is_empty_value(v: &Value) -> bool {
-    match v {
-        Value::Undefined | Value::Null => true,
-        Value::Bool(b) => !*b,
-        Value::Number(n) => n.is_zero(),
-        Value::String(s) => s.units().is_empty(),
-        Value::Date(d) => *d == bsl_prim::BslDate::EMPTY,
-        other => as_ref(other).is_some_and(|r| r.is_empty()),
     }
 }
 

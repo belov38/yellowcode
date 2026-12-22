@@ -234,6 +234,21 @@ impl LiveForms {
         self.state.persist_idle = on;
     }
 
+    pub fn set_step_clock(&mut self, clock: super::client::StepClock) {
+        self.opts.idle.step_clock = Some(clock);
+    }
+
+    pub fn step_now(&self) -> std::time::Instant {
+        self.opts.idle.instant()
+    }
+
+    pub fn step_wait_until(&self, t: std::time::Instant) {
+        match &self.opts.idle.step_clock {
+            Some(clock) => clock.wait_until(t),
+            None => std::thread::sleep(t.saturating_duration_since(std::time::Instant::now())),
+        }
+    }
+
     pub fn next_idle_due(&self) -> Option<std::time::Instant> {
         self.state
             .idle_handlers

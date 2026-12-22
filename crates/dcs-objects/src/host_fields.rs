@@ -269,7 +269,16 @@ impl HostObject for Field {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        crate::field::find_type_alias(name)
+    }
+    fn member_kind(&self, m: MemberId) -> Option<bsl_vm::MemberKind> {
+        crate::field::type_alias_kind(m)
+    }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if m == crate::field::TYPE_ALIAS {
+            return Ok(self.f.types.clone());
+        }
         match member(self.ty, m).0 {
             "Field" => Ok(crate::field::new_field(&self.f.rus)),
             "Title" => Ok(Value::from(self.f.title.as_str())),

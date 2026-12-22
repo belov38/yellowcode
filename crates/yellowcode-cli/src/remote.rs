@@ -3031,6 +3031,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                     max_idle_runs,
                     max_callbacks,
                     virtual_clock: false,
+                    step_clock: None,
                 },
                 start: client_start.mode(),
                 documents: !no_documents,

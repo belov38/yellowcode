@@ -1510,6 +1510,7 @@ fn nocase_utf16(t: &str) -> Vec<u16> {
         .collect()
 }
 
+#[derive(Clone)]
 struct ParamCmd {
     cmd_ref: String,
     comp_id: String,
@@ -1700,6 +1701,7 @@ fn important(
 ) -> Vec<AutoItem> {
     by_form_entries(
         param_commands(cfg, o, "Форма", IMPORTANT_GROUP, &rights.cmd_denied),
+        &form_bar_pool(cfg, o, "Форма", &rights.cmd_denied, added),
         added,
         IMPORTANT_GROUP,
     )
@@ -1772,7 +1774,8 @@ fn based_on(
         "FormCommandBarCreateBasedOn",
         cmd_denied,
     ));
-    let ordered = by_form_entries(rest, added, "FormCommandBarCreateBasedOn");
+    let pool = form_bar_pool(cfg, o, prefix, cmd_denied, added);
+    let ordered = by_form_entries(rest, &pool, added, "FormCommandBarCreateBasedOn");
     let children = ordered.into_iter().map(|c| c.item).collect();
     AutoItem::group(
         format!("{prefix}СоздатьНаОсновании"),
@@ -1783,7 +1786,47 @@ fn based_on(
     .based_on_menu()
 }
 
-fn by_form_entries(mut rest: Vec<ParamCmd>, added: &[AddedCommand], group: &str) -> Vec<ParamCmd> {
+fn form_bar_pool(
+    cfg: &Configuration,
+    o: &MdObject,
+    prefix: &str,
+    cmd_denied: &std::collections::HashSet<brace::Guid>,
+    added: &[AddedCommand],
+) -> Vec<ParamCmd> {
+    if !added.iter().any(|a| a.auto && !a.group.is_empty()) {
+        return Vec::new();
+    }
+    let mut groups = vec![
+        IMPORTANT_GROUP.to_string(),
+        "FormCommandBarCreateBasedOn".to_string(),
+    ];
+    groups.extend(
+        cfg.objects
+            .iter()
+            .filter(|g| g.kind == MdKind::CommandGroup)
+            .filter(|g| matches!(g.prop("Category"), Some(Value::Text(c)) if c == "FormCommandBar"))
+            .map(|g| format!("CommandGroup.{}", g.name)),
+    );
+    groups
+        .iter()
+        .flat_map(|g| param_commands(cfg, o, prefix, g, cmd_denied))
+        .collect()
+}
+
+fn auto_entry_group<'a>(added: &'a [AddedCommand], cmd_ref: &str) -> Option<&'a str> {
+    added
+        .iter()
+        .rev()
+        .find(|a| a.auto && a.command == cmd_ref)
+        .map(|a| a.group.as_str())
+}
+
+fn by_form_entries(
+    mut rest: Vec<ParamCmd>,
+    pool: &[ParamCmd],
+    added: &[AddedCommand],
+    group: &str,
+) -> Vec<ParamCmd> {
     let mut placed: Vec<&AddedCommand> = Vec::new();
     for a in added.iter().filter(|a| a.group == group) {
         if let Some(k) = placed.iter().position(|p| p.index == a.index) {
@@ -1795,11 +1838,16 @@ fn by_form_entries(mut rest: Vec<ParamCmd>, added: &[AddedCommand], group: &str)
     placed.sort_by_key(|a| a.index);
     let mut ordered = Vec::new();
     for a in placed {
-        let Some(at) = rest.iter().position(|c| a.command == c.cmd_ref) else {
-            continue;
-        };
-        ordered.push(rest.remove(at));
+        if let Some(at) = rest.iter().position(|c| a.command == c.cmd_ref) {
+            ordered.push(rest.remove(at));
+        } else if a.auto
+            && let Some(c) = pool.iter().find(|c| a.command == c.cmd_ref)
+            && !ordered.iter().any(|o: &ParamCmd| o.cmd_ref == c.cmd_ref)
+        {
+            ordered.push(c.clone());
+        }
     }
+    rest.retain(|c| auto_entry_group(added, &c.cmd_ref).is_none_or(|g| g.is_empty() || g == group));
     rest.sort_by_cached_key(|c| (nocase_utf16(&c.item.title), c.comp_id.clone()));
     ordered.extend(rest);
     for c in &mut ordered {
@@ -1889,6 +1937,7 @@ fn group_menus(
             let mut children: Vec<AutoItem> = match owner {
                 Some(o) => by_form_entries(
                     param_commands(cfg, o, p, &key, &rights.cmd_denied),
+                    &form_bar_pool(cfg, o, p, &rights.cmd_denied, added),
                     added,
                     &key,
                 )
@@ -1941,7 +1990,7 @@ pub(crate) fn object_form_bar(
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
     let mut out = Vec::new();
     match o.kind {
-        MdKind::Catalog | MdKind::ChartOfCharacteristicTypes => {
+        MdKind::Catalog | MdKind::ChartOfCharacteristicTypes | MdKind::ChartOfAccounts => {
             out.push(AutoItem {
                 default_button: true,
                 ..b("ЗаписатьИЗакрыть", "Записать и закрыть")
@@ -2061,7 +2110,13 @@ pub(crate) fn object_form_bar(
     }
     if history(cfg, o) {
         out.push(b("ИсторияИзменений", "История изменений"));
-    } else if matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes) {
+    } else if matches!(
+        o.kind,
+        MdKind::Catalog
+            | MdKind::ChartOfCharacteristicTypes
+            | MdKind::ChartOfAccounts
+            | MdKind::Document
+    ) {
         out.push(AutoItem::hidden(format!("{p}ИсторияИзменений")));
     }
     let mut important = important(cfg, o, rights, added);
@@ -2429,7 +2484,8 @@ pub(crate) fn list_form_bar(
                     .collect();
                 out.push(AutoItem {
                     picture: Some("v8res://core/_plus.zip"),
-                    text_menu: true,
+                    degeneratable: true,
+                    text_menu: super::session::client_interface_variant(cfg) == "Taxi",
                     ..AutoItem::group(format!("{p}Создать"), "Popup", "Создать", children)
                 });
             } else if choose_folders {
@@ -2716,6 +2772,14 @@ const EXPLICIT_STANDARD: &[(&str, &str)] = &[
     ("Cancel", "ФормаОтмена"),
     ("OK", "ФормаОК"),
 ];
+
+pub(crate) fn object_bar_without_explicit(
+    mut items: Vec<AutoItem>,
+    explicit: &[String],
+) -> Vec<AutoItem> {
+    without_explicit_globals(&mut items, explicit);
+    items
+}
 
 pub(crate) fn without_explicit_commands(
     items: Vec<AutoItem>,
@@ -3489,14 +3553,27 @@ fn journal_documents_by_name<'c>(cfg: &'c Configuration, docs: &[String]) -> Vec
     out
 }
 
-fn journal_create_popup(cfg: &Configuration, o: &MdObject, prefix: &str, id: i32) -> AutoItem {
+fn journal_create_popup(
+    cfg: &Configuration,
+    o: &MdObject,
+    prefix: &str,
+    id: i32,
+    excluded: &[String],
+) -> AutoItem {
     let docs = refs(o, "RegisteredDocuments");
+    let off = excluded.iter().any(|e| e == "CreateByParameter");
     let children = journal_documents_by_name(cfg, &docs)
         .into_iter()
-        .map(|d| AutoItem {
-            command: Some(format!("{id}:{CREATE_BY_PARAM}")),
-            param_type: Some(format!("cfg:DocumentRef.{}", d.name)),
-            ..AutoItem::button(format!("{prefix}СоздатьПоПараметру{}", d.name), "")
+        .map(|d| {
+            let name = format!("{prefix}СоздатьПоПараметру{}", d.name);
+            if off {
+                return AutoItem::hidden(name);
+            }
+            AutoItem {
+                command: Some(format!("{id}:{CREATE_BY_PARAM}")),
+                param_type: Some(format!("cfg:DocumentRef.{}", d.name)),
+                ..AutoItem::button(name, "")
+            }
         })
         .collect();
     AutoItem {
@@ -3580,9 +3657,11 @@ fn list_table_bar(
         let (can_item, can_folder, can_copy) = autoform_create_caps(cfg, o, autoform, folders);
         if can_item {
             if o.kind == MdKind::DocumentJournal && refs(o, "RegisteredDocuments").len() > 1 {
-                if !excluded.iter().any(|e| e == "Create") {
-                    out.push(Some(journal_create_popup(cfg, o, name, id)));
-                }
+                out.push(Some(AutoItem {
+                    degeneratable: true,
+                    text_menu: super::session::client_interface_variant(cfg) == "Taxi",
+                    ..journal_create_popup(cfg, o, name, id, excluded)
+                }));
             } else {
                 out.push(b("Создать", "Create"));
             }
@@ -3720,6 +3799,7 @@ fn list_table_items(
     keep: bool,
     based_on_denied: &std::collections::HashSet<brace::Guid>,
     cmd_denied: &std::collections::HashSet<brace::Guid>,
+    added: &[AddedCommand],
     autoform: bool,
     multi_row: bool,
 ) -> TableItems {
@@ -3767,12 +3847,10 @@ fn list_table_items(
         let (can_item, can_folder, can_copy) = autoform_create_caps(cfg, o, autoform, hierarchical);
         if can_item {
             if journal && refs(o, "RegisteredDocuments").len() > 1 {
-                if !excluded.iter().any(|e| e == "Create") {
-                    menu.push(Some(AutoItem {
-                        degeneratable: true,
-                        ..journal_create_popup(cfg, o, &format!("{name}КонтекстноеМеню"), id)
-                    }));
-                }
+                menu.push(Some(AutoItem {
+                    degeneratable: true,
+                    ..journal_create_popup(cfg, o, &format!("{name}КонтекстноеМеню"), id, excluded)
+                }));
             } else if folders {
                 menu.push(Some(AutoItem::hidden(format!(
                     "{name}КонтекстноеМенюСоздать"
@@ -3869,7 +3947,7 @@ fn list_table_items(
     menu.push(Some(copying));
     if main {
         let prefix = format!("{name}КонтекстноеМеню");
-        let mut based = based_on(cfg, o, &prefix, based_on_denied, cmd_denied, &[]);
+        let mut based = based_on(cfg, o, &prefix, based_on_denied, cmd_denied, added);
         object_commands(std::slice::from_mut(&mut based), cfg, o, &prefix, &|a| {
             a.current_data = Some((name.to_string(), id));
         });
@@ -4219,7 +4297,7 @@ fn list_table_items_85(
             Vec::new()
         };
         out.push(if let Some(ro) = ref_obj {
-            based_on(cfg, ro, prefix, based_on_denied, cmd_denied, &[])
+            based_on(cfg, ro, prefix, based_on_denied, cmd_denied, &s.added)
         } else {
             AutoItem::group(
                 format!("{prefix}СоздатьНаОсновании"),
@@ -4727,6 +4805,7 @@ pub(crate) struct TableShape {
     pub form_group: bool,
     pub autoform: bool,
     pub based_on_denied: std::collections::HashSet<brace::Guid>,
+    pub added: Vec<AddedCommand>,
     pub cmd_denied: std::collections::HashSet<brace::Guid>,
     pub bar_based_on_denied: std::collections::HashSet<brace::Guid>,
     pub bar_cmd_denied: std::collections::HashSet<brace::Guid>,
@@ -4757,6 +4836,9 @@ const TABLE_COMMANDS: &[(&str, &str)] = &[
     ("SortListDesc", "58b2a785-23f6-4b0e-a324-9a1323285595"),
     ("ClearMarks", "daf40cdf-c477-48c5-9627-57d5450e1f3d"),
     ("OutputList", "49602716-fea6-497f-8047-726404038857"),
+    ("List", "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc"),
+    ("HierarchicalList", "01833a5a-6553-4c49-b445-095018107bb5"),
+    ("Tree", "05468165-f954-45a5-84f2-6641c51f9f23"),
 ];
 
 pub(crate) fn read_only_list_commands() -> Vec<&'static str> {
@@ -4980,6 +5062,9 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
             if e == "CancelEdit" {
                 return Some("8149a06a-c6a7-46c6-9c2d-07a0b6c6a244");
             }
+            if matches!(s.data, TableData::DynamicList { .. }) && e == "CreateByParameter" {
+                return Some(CREATE_BY_PARAM);
+            }
             commands
                 .iter()
                 .chain(
@@ -5071,6 +5156,7 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
                 true,
                 &s.based_on_denied,
                 &s.cmd_denied,
+                &s.added,
                 s.autoform,
                 !s.single_row,
             );
@@ -5396,7 +5482,7 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
         .flatten()
         .collect();
     }
-    if !s.platform && !section && s.data == TableData::ValueTable {
+    if !s.platform && !section && matches!(s.data, TableData::ValueTable | TableData::ValueTree) {
         value_table_taxi(name, id, s, &b, &g, &mut out);
     }
     if s.platform && s.bar && !section && !bar_filled {
@@ -5587,6 +5673,26 @@ fn value_table_taxi(
         }
         sorting.push(hb("ВывестиСписок", "Вывести список...", "OutputList"));
         items.push(g(&format!("Сортировка{n}"), "Сортировка", sorting));
+        if s.data == TableData::ValueTree {
+            let views = [
+                hb("Список", "Список", "List"),
+                hb(
+                    "ИерархическийСписок",
+                    "Иерархический список",
+                    "HierarchicalList",
+                ),
+                hb("Дерево", "Дерево", "Tree"),
+            ];
+            items.push(Some(AutoItem {
+                picture: Some("v8res://basic/_lineItemFolderFill.zip"),
+                ..AutoItem::group(
+                    format!("{name}РежимПросмотра{n}"),
+                    "Popup",
+                    "Режим просмотра",
+                    views.into_iter().flatten().collect(),
+                )
+            }));
+        }
         items.into_iter().flatten().collect()
     };
     let search_suffix = |filled: usize| {

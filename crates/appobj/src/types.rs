@@ -620,7 +620,12 @@ impl Registrar<'_> {
                         (ibschema::storage::StdList::BaseCalculationTypes, true) => {
                             Category::BaseCalculationTypesRow
                         }
-                        _ => continue,
+                        (ibschema::storage::StdList::ExtDimensionTypes, false) => {
+                            Category::ExtDimensionTypes
+                        }
+                        (ibschema::storage::StdList::ExtDimensionTypes, true) => {
+                            Category::ExtDimensionTypesRow
+                        }
                     };
                     if let Some(id) = self.out.by_obj.get(&(def.id, category)).copied() {
                         self.out.by_tab.insert((def.id, i, row), id);

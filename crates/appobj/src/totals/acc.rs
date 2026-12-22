@@ -141,7 +141,7 @@ struct Layout {
     area: Vec<(FieldId, FieldValue)>,
 }
 
-fn area_of(
+pub(super) fn area_of(
     app: &Application,
     info: &TableInfo,
     name: &str,

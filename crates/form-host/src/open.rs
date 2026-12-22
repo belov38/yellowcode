@@ -1926,6 +1926,28 @@ fn domain_initial(ex: &mut Execution, d: &Domain) -> Result<Value, Exception> {
     }
 }
 
+fn empty_value(ex: &mut Execution, t: &str) -> Option<Result<Value, Exception>> {
+    let (name, arg) = match t.rsplit(':').next()? {
+        "FormattedString" => ("ФорматированнаяСтрока", Some(Value::from(""))),
+        "Picture" => ("Картинка", None),
+        "Color" => ("Цвет", None),
+        "StandardBeginningDate" => ("СтандартнаяДатаНачала", None),
+        "TypeDescription" => ("ОписаниеТипов", Some(Value::from(""))),
+        "ValueStorage" => ("ХранилищеЗначения", Some(Value::Undefined)),
+        "TextDocument" => ("ТекстовыйДокумент", None),
+        "Font" => {
+            let fonts = ex.system_enum(crate::names::type_idx("WindowsFonts"));
+            return Some(fonts.and_then(|f| ex.get_member(&f, "ШрифтДиалоговИМеню")));
+        }
+        "base64Binary" => {
+            return Some(ex.call_global("Base64Значение", &mut [Arg::Val(Value::from(""))]));
+        }
+        _ => return None,
+    };
+    let mut args: Vec<Arg> = arg.into_iter().map(Arg::Val).collect();
+    Some(ex.construct_by_name(name, &mut args))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn initial(
     ex: &mut Execution,
@@ -1958,6 +1980,7 @@ fn initial(
         K::Other(t) if t == "v8:StandardPeriod" => {
             ex.construct_by_name("СтандартныйПериод", &mut [])?
         }
+        K::Other(t) if let Some(v) = empty_value(ex, &t) => v?,
         K::Other(t) => match applied(&t) {
             Some((kind, "Object", name)) => {
                 if matches!(kind, ObjKind::Report | ObjKind::DataProcessor)
@@ -2474,12 +2497,27 @@ pub fn open_on_server(
                         key = Some(empty.clone());
                     }
                 }
-                standard.extend([
-                    ("Ключ", Value::Undefined),
-                    ("ЗначениеКопирования", empty),
-                    ("ЗначенияЗаполнения", Value::Undefined),
-                    ("Основание", Value::Undefined),
-                ]);
+                if kind.is_reference() {
+                    let structure = |ex: &mut Execution| ex.construct_by_name("Структура", &mut []);
+                    standard.extend([
+                        ("Ключ", Value::Undefined),
+                        ("ЗначениеКопирования", empty),
+                        ("ЗначенияЗаполнения", structure(ex)?),
+                        ("Основание", Value::Undefined),
+                        ("ТекстЗаполнения", Value::from("")),
+                        ("РежимВыбора", Value::Bool(false)),
+                        ("ДополнительныеПараметры", structure(ex)?),
+                        ("ПараметрыВыбора", structure(ex)?),
+                        ("НомерВерсииДляПереходаВИсториюДанных", Value::Undefined),
+                    ]);
+                } else {
+                    standard.extend([
+                        ("Ключ", Value::Undefined),
+                        ("ЗначениеКопирования", empty),
+                        ("ЗначенияЗаполнения", Value::Undefined),
+                        ("Основание", Value::Undefined),
+                    ]);
+                }
             }
         }
         Some(form_model::TypeKind::DynamicList) => {
@@ -2792,6 +2830,7 @@ pub fn open_on_server(
             false,
         )?;
     }
+    form.count_operations_from_here();
     let create_out = run_event_onion(
         ex,
         inst.as_ref(),

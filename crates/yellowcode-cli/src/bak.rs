@@ -3,14 +3,15 @@ use std::{io::Write, path::PathBuf};
 use clap::ValueEnum as _;
 
 pub(crate) const SUMMARY: &str = "Копия восстанавливается во временную базу на вашем SQL Server, результат выгружается, \
-временная база удаляется; без --server CF читается прямо из файла BAK.
+временная база удаляется; без --server копия читается прямо из файла BAK.
 
 CF: из полной копии, в том числе сжатой; на копиях типовых конфигураций записи как в выгрузке Конфигуратора, \
 с --raw — как конфигурация хранится в базе.
 
 DT и 1CD: базы с управляемыми блокировками, в том числе типовых конфигураций на БСП с режимом совместимости \
 8.3.14–8.5.1, копии которых записаны платформой 8.5.1; что не поддерживается, команда отклоняет и называет причину; \
-приёмка DT и 1CD текущей сборки не закончена (в ответе \"experimental\": true).
+приёмка DT и 1CD текущей сборки не закончена (в ответе \"experimental\": true). Без --server DT и 1CD — только из \
+несжатой копии SQL Server 2022, сделанной без нагрузки на базу; иначе отказ с подсказкой --server.
 
 Разностные, журнальные, шифрованные (в том числе TDE), составные и повреждённые копии отклоняются до восстановления. \
 Проверено только на SQL Server 2022.
@@ -22,6 +23,9 @@ DT и 1CD: базы с управляемыми блокировками, в т�
 
   # CF прямо из файла копии, без SQL Server
   yellowcode bak convert base.bak --to cf --output base.cf
+
+  # DT прямо из файла копии, без SQL Server
+  yellowcode bak convert base.bak --to dt --output base.dt
 
   # DT через SQL Server в Docker на той же машине; каталог с копией смонтирован в контейнер как /backup
   SQLCMDPASSWORD='<пароль>' yellowcode bak convert /backup/base.bak --server 127.0.0.1 --user sa --trust-server-certificate --to dt --output base.dt";
@@ -63,10 +67,10 @@ pub(crate) enum Command {
         source: PathBuf,
     },
     #[command(
-        about = "Сохранить CF, DT или 1CD из копии MS SQL Server: через сервер (--server) или, только CF, прямым чтением файла",
+        about = "Сохранить CF, DT или 1CD из копии MS SQL Server: через сервер (--server) или прямым чтением файла",
         after_help = "\
 Копия восстанавливается во временную базу на вашем SQL Server, результат выгружается на машину с Yellowcode, временная \
-база удаляется. Без --server CF читается прямо из файла BAK, без SQL Server.
+база удаляется. Без --server копия читается прямо из файла BAK, без SQL Server.
 
 Что нужно для работы с --server:
   - Microsoft sqlcmd на ODBC (пакет mssql-tools18 или mssql-tools) на машине с Yellowcode; go-sqlcmd не подходит;
@@ -82,6 +86,10 @@ pub(crate) enum Command {
   # CF без SQL Server: прямое чтение локального файла копии
   yellowcode bak convert base.bak --to cf --output base.cf
 
+  # DT и 1CD без SQL Server (каталог new-base создать заранее)
+  yellowcode bak convert base.bak --to dt --output base.dt
+  yellowcode bak convert base.bak --to 1cd --output new-base/1Cv8.1CD --memory-limit 4GiB
+
   # DT: Linux, SQL Server 2022 в Docker на той же машине, SQL-логин; каталог с копией смонтирован в контейнер как /backup
   SQLCMDPASSWORD='<пароль>' yellowcode bak convert /backup/base.bak --server 127.0.0.1 --user sa --trust-server-certificate --to dt --output base.dt
 
@@ -96,6 +104,12 @@ pub(crate) enum Command {
 ускоренного восстановления (ADR) и с контрольными суммами журнала, CF совпадает с CF через сервер (в ответе proven: true). \
 Иначе CF всё равно пишется (кроме отклоняемых копий, см. ниже), а в stderr выводится строка предупреждения с причиной: журнал копии в этом режиме не \
 применяется. --strict вместо предупреждения отказывает; точный вид даёт --server.
+  DT и 1CD без --server: только строго, режима с предупреждением нет. Копия должна быть такой же, как для CF с proven: \
+true (полная, несжатая, одним файлом, SQL Server 2022, без нагрузки на базу, без ADR, с контрольными суммами журнала); \
+иначе отказ с кодом в квадратных скобках (например [log_window_not_idle]) и подсказкой --server. Проверки базы и \
+отказы те же, что через сервер; на проверенных копиях строки каждой таблицы DT совпадают с выгрузкой платформы того \
+же момента, порядок строк может отличаться. В ответе ещё reader, logRecords, logApplied, proven, warnings — как у CF \
+без --server.
   DT и 1CD — для баз с управляемыми блокировками, в том числе типовых конфигураций на БСП с режимом совместимости \
 8.3.14–8.5.1, копии которых записаны платформой 8.5.1 (приёмка текущей сборки не закончена, поэтому ответ DT и 1CD \
 помечен \"experimental\": true). 1CD — загрузка того же DT в новую файловую базу.
@@ -105,7 +119,8 @@ BINARYDATA, данные — во временном файле) занимае�
 же бюджетом: базам уровня УНФ нужно около 1792 МиБ, уровня ERP — около 3 ГиБ.
   Пользователи переносятся. Адреса почты пользователей не переносятся, как и в выгрузке платформы: результат пишется, \
 в stderr — предупреждение с числом пользователей с адресом, в ответе — usersWithEmail. В 1CD пользователи конфигурации \
-без разделения пользователей пересобираются при загрузке DT; вход таких пользователей платформой ещё не принят.
+без разделения пользователей пересобираются при загрузке DT; вход таких пользователей платформой ещё не принят. \
+Политики паролей (V8USERPWDPLCS) переносятся как есть, как в выгрузке платформы.
   Расширения конфигурации (ConfigCAS и блок хранения SchemaStorage SchemaID 1 с таблицами X1) переносятся в DT (число \
 таблиц расширений — extensionTables в ответе); в 1CD блок расширений загружается в рамках поддерживаемого профиля восстановления. \
 Сохранённые, но не применённые изменения конфигурации и расширений (ConfigSave, ConfigCASSave) переносятся как есть, как \
@@ -115,11 +130,12 @@ BINARYDATA, данные — во временном файле) занимае�
 скобках, например [compatibility_unverified]):
   - разностные, журнальные, шифрованные (в том числе TDE), составные и повреждённые копии — до восстановления, временная \
 база не создаётся;
-  - без --server: сжатые копии и копии SQL Server старше 2014 (поддерживаются только --to cf и первый набор);
+  - без --server: сжатые копии и копии SQL Server старше 2014 (поддерживается только первый набор); DT и 1CD — ещё \
+копии, сделанные под нагрузкой, с ADR, без контрольных сумм журнала или другой версией SQL Server;
   - DT и 1CD: незавершённая реструктуризация расширений, схемы расширений кроме SchemaID 1, \
 сторонние таблицы SQL (если не задан --ignore-extra-tables; не-dbo схемы и двойники X<N> отклоняются всегда), только старый \
-список пользователей (users.usr) при пустой V8USERS, политики паролей и другие служебные данные, которые команда не переносит \
-(сообщение перечисляет найденное);
+список пользователей (users.usr) при пустой V8USERS, скомпрометированные пароли, ключи сопоставления пользователей и другие \
+служебные данные, которые команда не переносит (сообщение перечисляет найденное);
   - DT и 1CD: режим блокировок не управляемый, режим совместимости 8.2.14 и ниже у любой конфигурации \
 ([compatibility_old]) и вне 8.3.14–8.5.1 у конфигурации с общими реквизитами;
   - 1CD: режим совместимости ниже 8.3.11 (загрузка в 1CD принимает 8.3.11–8.5.1); этот отказ приходит уже после \
@@ -140,7 +156,8 @@ sqlcmd — 30 минут, проход по двоичному хранилищ�
 шаг, сколько прочитано и значение для повтора) останавливают работу: временная база удаляется, результат не \
 публикуется; если удалить её не удалось, сообщение называет базу и команду для администратора.
 
-Отчёт о сбое и трасса (только с --server): после сбоя рядом с --output пишется отчёт \
+Отчёт о сбое и трасса (только с --server; без --server --trace и YELLOWCODE_TRACE — ошибка запуска, код 2): после \
+сбоя рядом с --output пишется отчёт \
 yellowcode-bak-failure-<время UTC>.log (имена в нём заменены хешами; что скрыто и что нет — \
 https://yellowcode.dev/guide/bak-failure-report/); --trace или переменная YELLOWCODE_TRACE пишут такую трассу и при \
 успехе. При YELLOWCODE_READONLY=1 запуск с --server отказывает до подключения (код 4).
@@ -155,7 +172,7 @@ https://yellowcode.dev/guide/bak-failure-report/); --trace или перемен
         source: String,
         #[arg(
             long,
-            help = "Сервер для sqlcmd -S: имя или адрес машины, имя\\экземпляр или имя,порт (см. «Подключение к SQL Server» ниже); без него CF читается из файла напрямую"
+            help = "Сервер для sqlcmd -S: имя или адрес машины, имя\\экземпляр или имя,порт (см. «Подключение к SQL Server» ниже); без него копия читается из файла напрямую"
         )]
         server: Option<String>,
         #[arg(long, default_value = "1", value_parser = parse_backup_set, help = "Номер набора резервной копии в BAK (позиция из RESTORE HEADERONLY; без --server поддерживается только 1)")]
@@ -187,7 +204,7 @@ https://yellowcode.dev/guide/bak-failure-report/); --trace или перемен
         #[arg(
             long,
             allow_hyphen_values = true,
-            help = "Только для DT и 1CD: бюджет памяти (auto или B/KiB/MiB/GiB; переменная YELLOWCODE_MEMORY_LIMIT) для индекса двоичного хранилища при выгрузке из SQL Server и, у 1CD, для восстановления DT; не ограничивает MS SQL Server"
+            help = "Только для DT и 1CD: бюджет памяти (auto или B/KiB/MiB/GiB; переменная YELLOWCODE_MEMORY_LIMIT) для индекса двоичного хранилища при выгрузке (из SQL Server или из файла) и, у 1CD, для восстановления DT; не ограничивает MS SQL Server"
         )]
         memory_limit: Option<String>,
         #[arg(
@@ -197,12 +214,12 @@ https://yellowcode.dev/guide/bak-failure-report/); --trace или перемен
         raw: bool,
         #[arg(
             long,
-            help = "Только без --server: отказать, если CF нельзя доказать равным восстановленному SQL Server (журнал не применён, ADR, другая версия SQL Server), вместо предупреждения"
+            help = "Только без --server: отказать, если CF нельзя доказать равным восстановленному SQL Server (журнал не применён, ADR, другая версия SQL Server), вместо предупреждения; DT и 1CD без --server всегда строгие"
         )]
         strict: bool,
         #[arg(
             long,
-            help = "Только для DT и 1CD с --server: пропустить сторонние не-1С таблицы в схеме dbo (отсутствующие таблицы 1С и двойники расширений X<N> не пропускаются)"
+            help = "Только для DT и 1CD: пропустить сторонние не-1С таблицы в схеме dbo (отсутствующие таблицы 1С и двойники расширений X<N> не пропускаются)"
         )]
         ignore_extra_tables: bool,
     },
@@ -221,18 +238,12 @@ fn direct_conflicts(command: &Command, trace_variable: Option<&std::ffi::OsStr>)
         trust_server_certificate,
         trace,
         memory_limit,
-        ignore_extra_tables,
         ..
     } = command
     else {
         return Vec::new();
     };
     let mut conflicts = Vec::new();
-    if !matches!(to, Format::Cf)
-        && let Some(value) = to.to_possible_value()
-    {
-        conflicts.push(format!("--to {}", value.get_name()));
-    }
     if *backup_set != 1 {
         conflicts.push(format!("--backup-set {backup_set}"));
     }
@@ -244,8 +255,10 @@ fn direct_conflicts(command: &Command, trace_variable: Option<&std::ffi::OsStr>)
             "--sqlcmd-lifecycle-timeout",
         ),
         (*trust_server_certificate, "--trust-server-certificate"),
-        (memory_limit.is_some(), "--memory-limit"),
-        (*ignore_extra_tables, "--ignore-extra-tables"),
+        (
+            memory_limit.is_some() && matches!(to, Format::Cf),
+            "--memory-limit",
+        ),
         (trace.is_some(), "--trace"),
         (
             trace_variable.is_some_and(|value| !value.is_empty()),
@@ -286,7 +299,7 @@ impl Command {
             )
         } else if *strict && server.is_some() {
             "--strict только без --server: через SQL Server журнал копии применяется, и предупреждать не о чем".to_owned()
-        } else if *ignore_extra_tables && server.is_some() && matches!(to, Format::Cf) {
+        } else if *ignore_extra_tables && matches!(to, Format::Cf) {
             "--ignore-extra-tables только для --to dt и --to 1cd: для CF таблицы данных SQL не проверяются".to_owned()
         } else {
             let conflicts = direct_conflicts(self, trace_variable);
@@ -302,7 +315,7 @@ impl Command {
                 ""
             };
             format!(
-                "без --server CF читается прямо из файла BAK (только --to cf, первый набор), и не допускается: {}{trace}",
+                "без --server копия читается прямо из файла BAK (только первый набор, без подключения к SQL Server), и не допускается: {}{trace}",
                 conflicts.join(", ")
             )
         };
@@ -348,15 +361,37 @@ pub(crate) fn run(
                     yellowcode_core::plain::bak::CfView::Applied
                 },
             };
+            let dt_options = yellowcode_core::plain::bak::DtOptions {
+                ignore_extra_tables,
+            };
             let Some(server) = server else {
-                return yellowcode_core::plain::bak::convert_direct(
-                    std::path::Path::new(&source),
-                    &output,
-                    &cf_options,
-                    strict,
-                    out,
-                    err,
-                );
+                let source = std::path::Path::new(&source);
+                return match to {
+                    Format::Cf => yellowcode_core::plain::bak::convert_direct(
+                        source,
+                        &output,
+                        &cf_options,
+                        strict,
+                        out,
+                        err,
+                    ),
+                    Format::Dt => yellowcode_core::plain::bak::convert_dt_direct(
+                        source,
+                        &output,
+                        memory_limit,
+                        dt_options,
+                        out,
+                        err,
+                    ),
+                    Format::Onecd => yellowcode_core::plain::bak::convert_onecd_direct(
+                        source,
+                        &output,
+                        memory_limit,
+                        dt_options,
+                        out,
+                        err,
+                    ),
+                };
             };
             let request = yellowcode_core::plain::bak::SqlConvertRequest {
                 backup_path: source,
@@ -366,9 +401,6 @@ pub(crate) fn run(
                 sqlcmd: sqlcmd.unwrap_or_else(|| PathBuf::from("sqlcmd")),
                 lifecycle_timeout: sqlcmd_lifecycle_timeout.map(std::time::Duration::from_secs),
                 trust_server_certificate,
-            };
-            let dt_options = yellowcode_core::plain::bak::DtOptions {
-                ignore_extra_tables,
             };
             match to {
                 Format::Cf => yellowcode_core::plain::bak::convert_with_options(

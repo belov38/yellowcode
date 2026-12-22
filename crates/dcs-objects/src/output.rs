@@ -667,6 +667,18 @@ pub(crate) fn head_block(
     font: Option<&crate::appearance::Font>,
     default_set: bool,
 ) -> CallResult<u32> {
+    head_block_styled(ex, sheet, title, lines, font, default_set, None)
+}
+
+pub(crate) fn head_block_styled(
+    ex: &mut Execution,
+    sheet: &mut sheet_doc::model::Sheet,
+    title: Option<&str>,
+    lines: &[(&str, String)],
+    font: Option<&crate::appearance::Font>,
+    default_set: bool,
+    title_style: Option<&crate::appearance::Style>,
+) -> CallResult<u32> {
     use sheet_doc::model::{Cell, ColumnSet, Format, FormatItem, Row};
     let Some(title) = title else {
         if lines.is_empty() {
@@ -690,10 +702,22 @@ pub(crate) fn head_block(
         bold: true,
         ..crate::appearance::Font::default()
     };
-    let title_fmt = fmt(vec![
-        ("font".to_string(), FormatItem::Font(big.xml())),
+    let mut title_items = vec![
+        (
+            "font".to_string(),
+            FormatItem::Font(
+                title_style
+                    .and_then(|s| s.font.as_ref())
+                    .unwrap_or(&big)
+                    .xml(),
+            ),
+        ),
         raw("verticalAlignment", "Top"),
-    ]);
+    ];
+    if let Some(c) = title_style.and_then(|s| s.text.as_deref()) {
+        title_items.push(raw("textColor", c));
+    }
+    let title_fmt = fmt(title_items);
     let label = match font {
         Some(f) => fmt(vec![
             ("font".to_string(), FormatItem::Font(f.xml())),

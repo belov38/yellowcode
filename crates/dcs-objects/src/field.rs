@@ -124,3 +124,20 @@ pub const BALANCE_PERIODS: [(&str, &str); 10] = [
     ("ПериодПолугодие", "Период, полугодие"),
     ("ПериодГод", "Период, год"),
 ];
+
+pub(crate) const TYPE_ALIAS: bsl_vm::MemberId = bsl_vm::MemberId(u32::MAX - 1);
+
+pub(crate) fn find_type_alias(name: &str) -> Option<bsl_vm::MemberId> {
+    let key = bsl_prim::fold_name(name);
+    ["Тип", "Type"]
+        .iter()
+        .any(|n| bsl_prim::fold_name(n) == key)
+        .then_some(TYPE_ALIAS)
+}
+
+pub(crate) fn type_alias_kind(m: bsl_vm::MemberId) -> Option<bsl_vm::MemberKind> {
+    (m == TYPE_ALIAS).then_some(bsl_vm::MemberKind::Property {
+        readable: true,
+        writable: false,
+    })
+}

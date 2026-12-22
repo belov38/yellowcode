@@ -248,7 +248,8 @@ impl HostObject for DescObj {
                 if local(ty) != "DesignTimeRef" {
                     return Err(not_implemented(&name).into());
                 }
-                design_time_ref(&self.cx, ex, text)?.ok_or_else(|| not_implemented(&name).into())
+                design_time_ref(&self.cx.app, ex, text)?
+                    .ok_or_else(|| not_implemented(&name).into())
             }
             f => {
                 let i = FIELDS

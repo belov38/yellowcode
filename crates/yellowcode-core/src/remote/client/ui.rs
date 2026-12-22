@@ -162,6 +162,7 @@ pub(crate) struct Ui {
     pub(crate) in_form: Vec<InFormStep>,
     pub(crate) unsupported: Vec<String>,
     pub(crate) refused: Vec<String>,
+    pub(crate) activated: Option<(usize, usize)>,
 }
 
 impl Ui {

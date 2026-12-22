@@ -25,7 +25,7 @@ mod odata;
 mod password_policies;
 mod templates;
 mod transfer;
-pub use templates::TemplateSource;
+pub use templates::{TemplateSource, component_template};
 pub type TemplateId = brace::Guid;
 pub use md_model::templates::Template as ConfigTemplate;
 mod changes;

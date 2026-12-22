@@ -8,6 +8,7 @@ use super::metadata::Format;
 use super::modules::{ImageModule, image_address, image_modules, modules, resolve_module};
 use super::restored::{self, Restored, RoundtripReport};
 use super::scope::{Scope, ScopeArgs};
+use crate::reason;
 use crate::viewer::names::{fold_path_name, module_name};
 use crate::viewer::out::Lang;
 use crate::viewer::outline::{OutlineItem, outline, render_text};
@@ -124,32 +125,41 @@ fn procedure_range(
         .filter(|i| fold_path_name(&i.name) == wanted)
         .collect();
     match found.as_slice() {
-        [] => Err(format!("no procedure or function {name} in {path}").into()),
+        [] => Err(reason::tag(
+            "user.procedure.not_found",
+            format!("no procedure or function {name} in {path}"),
+        )),
         [item] => {
             let Some(end) = item.end_line else {
-                return Err(format!(
-                    "{name} in {path} is cut by a syntax error: {}",
-                    syntax_error.unwrap_or("no end of the method")
-                )
-                .into());
+                return Err(reason::tag(
+                    "config.module.syntax",
+                    format!(
+                        "{name} in {path} is cut by a syntax error: {}",
+                        syntax_error.unwrap_or("no end of the method")
+                    ),
+                ));
             };
             let end = end as usize;
             if end > spans.len() {
-                return Err(format!(
-                    "procedure {name} ends at line {end}, past the end of the module ({} lines)",
-                    spans.len()
-                )
-                .into());
+                return Err(reason::tag(
+                    "internal.module.outline",
+                    format!(
+                        "procedure {name} ends at line {end}, past the end of the module ({} lines)",
+                        spans.len()
+                    ),
+                ));
             }
             Ok((procedure_start(spans, item.line as usize), end))
         }
         several => {
             let lines: Vec<String> = several.iter().map(|i| i.line.to_string()).collect();
-            Err(format!(
-                "several procedures {name} at lines {}; choose with --lines",
-                lines.join(", ")
-            )
-            .into())
+            Err(reason::tag(
+                "user.procedure.ambiguous",
+                format!(
+                    "several procedures {name} at lines {}; choose with --lines",
+                    lines.join(", ")
+                ),
+            ))
         }
     }
 }
@@ -189,19 +199,21 @@ fn show_text(
         Selection::Whole => (usize::from(count > 0), count),
         Selection::Lines { first, last } => {
             if *first == 0 {
-                return Err("--lines: lines start at 1".into());
+                return Err(reason::tag("user.lines", "--lines: lines start at 1"));
             }
             if let Some(last) = last
                 && first > last
             {
-                return Err(
-                    format!("--lines: the first line {first} is after the last {last}").into(),
-                );
+                return Err(reason::tag(
+                    "user.lines",
+                    format!("--lines: the first line {first} is after the last {last}"),
+                ));
             }
             if *first > count {
-                return Err(
-                    format!("line {first} is past the end of the module ({count} lines)").into(),
-                );
+                return Err(reason::tag(
+                    "user.lines",
+                    format!("line {first} is past the end of the module ({count} lines)"),
+                ));
             }
             (*first, last.map_or(count, |l| l.min(count)))
         }
@@ -285,9 +297,10 @@ fn show_restored(
     let Some(m) = image_address(&cfg, &images, module) else {
         return resolve_module(&cfg, module).map(|_| ());
     };
-    let image = restored::image_of_container(&m.image).map_err(|e| format!("{}: {e}", m.path))?;
-    let Restored { text, status } =
-        restored::restore(&m.path, &image, report).map_err(|e| format!("{}: {e}", m.path))?;
+    let image = restored::image_of_container(&m.image)
+        .map_err(|e| reason::tag("config.module.image", format!("{}: {e}", m.path)))?;
+    let Restored { text, status } = restored::restore(&m.path, &image, report)
+        .map_err(|e| reason::tag("config.module.restore", format!("{}: {e}", m.path)))?;
     show_text(
         &m.path,
         m.kind,

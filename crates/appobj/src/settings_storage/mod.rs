@@ -227,6 +227,13 @@ fn key_of(row: &[FieldValue], at: usize) -> Result<String, HostError> {
     }
 }
 
+pub(super) fn key_fields(table: &TableInfo) -> Vec<FieldId> {
+    ["UserId", "ObjectKey", "SettingsKey"]
+        .iter()
+        .filter_map(|name| table.field_by_name(name))
+        .collect()
+}
+
 fn key_hash(key: &str) -> u32 {
     let mut crc = u32::MAX;
     for byte in key.encode_utf16().flat_map(u16::to_le_bytes) {
@@ -977,12 +984,17 @@ fn records_in(
         .map_err(|e| store_call_error(ex, e))?;
     let txn = view.txn();
     let mut found = Vec::new();
-    for item in txn.scan(id).map_err(|e| store_call_error(ex, e))? {
+    for item in txn
+        .scan_fields(id, &key_fields(&table), None)
+        .map_err(|e| store_call_error(ex, e))?
+    {
         ex.charge(1)?;
-        let (_, row) = item.map_err(|e| store_call_error(ex, e))?;
+        let (h, row) = item.map_err(|e| store_call_error(ex, e))?;
         budget::admit(ex, &memory, budget::stored_row(&row))?;
         let keys = Keys::of(&row, &cols)?;
         if keep(&keys) {
+            let row = txn.get(id, h).map_err(|e| store_call_error(ex, e))?;
+            budget::admit(ex, &memory, budget::stored_row(&row))?;
             found.push(Record::of(&row, &cols)?);
             if first {
                 break;
@@ -1002,19 +1014,20 @@ pub(super) fn change_rows(
     let txn = CallTxn::of_call(ex).ok_or_else(|| internal("a write of settings outside a call"))?;
     txn.check().map_err(|e| e.host())?;
     txn.begin_unlogged();
+    let keys = key_fields(app.store().storage().table(id));
     let written = txn.with_write(app, |w| -> StoreResult<Result<(), HostError>> {
         let mut handles = Vec::new();
-        for item in w.scan(id)? {
+        for item in w.scan_fields(id, &keys, None)? {
             let (h, stored) = item?;
             match doomed(&stored) {
-                Ok(true) => handles.push((h, matches!(put, Put::InPlace(_)).then_some(stored))),
+                Ok(true) => handles.push(h),
                 Ok(false) => {}
                 Err(e) => return Ok(Err(e)),
             }
         }
         match put {
             Put::Insert(row) => {
-                for (h, _) in handles {
+                for h in handles {
                     w.delete(id, h)?;
                 }
                 if let Some(row) = &row {
@@ -1023,12 +1036,12 @@ pub(super) fn change_rows(
             }
             Put::InPlace(fields) => {
                 let mut found = handles.into_iter();
-                let (Some((h, Some(stored))), None) = (found.next(), found.next()) else {
+                let (Some(h), None) = (found.next(), found.next()) else {
                     return Ok(Err(refusal(
                         "Сохранить: несколько записей одного ключа в таблице настроек старого формата",
                     )));
                 };
-                let mut row = stored;
+                let mut row = w.get(id, h)?;
                 for (at, value) in fields {
                     if let Some(slot) = row.get_mut(*at) {
                         *slot = value.clone();

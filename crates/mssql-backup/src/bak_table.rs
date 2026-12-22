@@ -1148,6 +1148,30 @@ impl TableDef {
             read: 0,
         })
     }
+
+    pub fn scan_with<S: PageSource>(
+        &self,
+        reader: &mut PageReader<S>,
+        options: RowOptions,
+    ) -> Result<RecordScan, Error> {
+        let Rows { scan, .. } = self.rows_with(reader, options)?;
+        Ok(scan)
+    }
+
+    pub fn row_of(&self, live: &LiveRecord<'_>) -> Result<Row, Error> {
+        let record = live.frame()?;
+        let cells = decode_cells(&record, &self.layout, self.columns.len())?;
+        let values = cells
+            .into_iter()
+            .zip(&self.columns)
+            .map(|(cell, column)| decode_value(cell, column))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Row {
+            values,
+            page: live.page,
+            slot: live.slot,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1185,19 +1209,9 @@ impl<S: PageSource> Rows<'_, S> {
         let Some(live) = self.scan.next(self.reader)? else {
             return Ok(None);
         };
-        let record = live.frame()?;
-        let cells = decode_cells(&record, &self.table.layout, self.table.columns.len())?;
-        let values = cells
-            .into_iter()
-            .zip(&self.table.columns)
-            .map(|(cell, column)| decode_value(cell, column))
-            .collect::<Result<Vec<_>, _>>()?;
+        let row = self.table.row_of(&live)?;
         self.read = self.read.saturating_add(1);
-        Ok(Some(Row {
-            values,
-            page: live.page,
-            slot: live.slot,
-        }))
+        Ok(Some(row))
     }
 }
 

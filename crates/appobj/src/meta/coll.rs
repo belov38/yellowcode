@@ -110,14 +110,16 @@ pub(crate) fn std_coll(cx: &Arc<MdCtx>, obj: ObjId, tab: Option<usize>) -> Value
 }
 
 pub(crate) fn tabular_coll(cx: &Arc<MdCtx>, obj: ObjId) -> Value {
-    let n = cx.model().obj(obj).tabular.len();
-    new_coll(
-        cx,
-        CollTy::Objects,
-        (0..n)
-            .map(|t| MdKey::Path(MdPath::Tabular(obj, t)))
-            .collect(),
-    )
+    let items = cx
+        .model()
+        .obj(obj)
+        .tabular
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.std_list != Some(ibschema::storage::StdList::ExtDimensionTypes))
+        .map(|(t, _)| MdKey::Path(MdPath::Tabular(obj, t)))
+        .collect();
+    new_coll(cx, CollTy::Objects, items)
 }
 
 pub(crate) fn forms_coll(cx: &Arc<MdCtx>, obj: ObjId) -> Value {

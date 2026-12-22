@@ -4,6 +4,9 @@ use super::query::QueryError;
 use super::xml::{escape, leaf, open};
 
 const NS_DCS_SETTINGS: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
+#[path = "dlist_keyless.rs"]
+pub(crate) mod keyless;
+
 const PERIOD_PARAMETER: &str = "<parameter><dataPathInt>Period</dataPathInt><dataPathRus>Период</dataPathRus>\
 <title>Период</title><valueType><v8:Type>xs:dateTime</v8:Type><v8:DateQualifiers><v8:DateFractions>DateTime\
 </v8:DateFractions></v8:DateQualifiers></valueType><defaultValue xsi:type=\"xs:dateTime\">0001-01-01T00:00:00\
@@ -2379,6 +2382,37 @@ pub(crate) fn used_fields(
     )
 }
 
+fn standard_pair(t: &MainTable, name: &str) -> Option<&'static str> {
+    t.standard.iter().find_map(|(en, ru)| {
+        (*en == name)
+            .then_some(*ru)
+            .or((*ru == name).then_some(*en))
+    })
+}
+
+pub(crate) fn known_by_query(
+    cfg: &Configuration,
+    t: &MainTable,
+    known: Vec<(String, u32)>,
+) -> Vec<(String, u32)> {
+    let Some(own) = &t.own else {
+        return known;
+    };
+    let named = super::session::compat_code(cfg) >= 80318;
+    known
+        .into_iter()
+        .map(|(n, id)| {
+            let pair = t.standard.iter().find(|(en, ru)| *en == n || *ru == n);
+            let column = pair.and_then(|(_, ru)| own.columns.iter().find(|c| c.name == *ru));
+            match (pair, column) {
+                (Some((_, ru)), Some(c)) if named || c.en.is_none() => (ru.to_string(), id),
+                (Some((en, _)), Some(_)) => (en.to_string(), id),
+                _ => (n, id),
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn used_fields_with_rights(
     t: &MainTable,
     items: &[form_model::Item],
@@ -2522,6 +2556,10 @@ fn fields_of(
             .fields
             .iter()
             .find(|f| field_matches(f, field))
+            .or_else(|| {
+                let other = standard_pair(t, field)?;
+                t.fields.iter().find(|f| field_matches(f, other))
+            })
             .ok_or_else(|| unobserved(format!("the field {field} of a dynamic list")))?;
         if shown.contains(&p) {
             visible.push(f.id);
@@ -2868,8 +2906,9 @@ pub(crate) fn customized_value(
         .collect();
     let rows: Vec<ListField> = l
         .used
+        .borrow()
         .iter()
-        .filter(|u| !l.hidden.contains(&u.id) && !gone.contains(&u.id))
+        .filter(|u| !l.hidden.borrow().contains(&u.id) && !gone.contains(&u.id))
         .cloned()
         .collect();
     let more = 2 * l.chars.len() as u32;
@@ -2883,6 +2922,7 @@ pub(crate) fn customized_value(
             Some(m) => m,
             None => l
                 .used
+                .borrow()
                 .iter()
                 .map(|f| (f.name_en().to_string(), f.id))
                 .collect(),
@@ -3345,7 +3385,7 @@ fn items_of(xml: &str) -> String {
     s[k + 1..e].to_string()
 }
 
-fn source_data(fid: &str, opening: &str) -> String {
+pub(crate) fn source_data(fid: &str, opening: &str) -> String {
     let text = format!("{}{}SchemeCreationParamSuffix", fid.to_uppercase(), opening);
     base64_lines(text.as_bytes())
 }
@@ -3372,9 +3412,28 @@ pub(crate) fn write(
     from_pool: bool,
     connected: bool,
     fo_params: &bsl_vm::Value,
+    known: Option<&[(String, u32)]>,
 ) -> Result<(), QueryError> {
     let attr = list_attr(form_text, name);
-    let stored = super::descr::stored_field_map(cfg, form_id, name)?;
+    let stored = match known {
+        Some(k) => Some(k.to_vec()),
+        None => super::descr::stored_field_map(cfg, form_id, name)?,
+    };
+    if keyless::is_keyless(&attr) {
+        return keyless::write(
+            out,
+            ex,
+            cfg,
+            &desc.items,
+            &attr,
+            stored.as_deref(),
+            form_text,
+            name,
+            fid,
+            list,
+            connected,
+        );
+    }
     if attr.manual_query {
         let list = list.ok_or_else(|| {
             unobserved("a dynamic list with a query of its own without its value")
@@ -3843,14 +3902,16 @@ fn write_manual(
         ),
         ("FormUUID", fid.to_string()),
         ("MainTable", t.object.id.to_string()),
-        ("KeyType", t.key_type.clone()),
-        (
-            "MainTableCategory",
-            if t.by_executive.is_some() { "2" } else { "1" }.into(),
-        ),
-        ("ManualQuery", "true".into()),
     ];
-    if t.hierarchical {
+    if l.has_table {
+        a.push(("KeyType", t.key_type.clone()));
+    }
+    a.push((
+        "MainTableCategory",
+        if t.by_executive.is_some() { "2" } else { "1" }.into(),
+    ));
+    a.push(("ManualQuery", "true".into()));
+    if t.hierarchical && l.has_table {
         a.push(("HierAvailable", "true".into()));
     }
     let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -4065,6 +4126,18 @@ fn write_manual(
     if fixed == format!("<dcsset:fixedSettings{UI_NS}></dcsset:fixedSettings>") {
         fixed = format!("<dcsset:fixedSettings{UI_NS}/>");
     }
+    if !l.has_table {
+        if fixed != format!("<dcsset:fixedSettings{UI_NS}/>")
+            || l.code_order.is_some()
+            || l.bsl_changes != 0
+            || l.server_state_items != 0
+        {
+            return Err(unobserved(
+                "the changes the code made to a dynamic list with a query of its own that no table shows",
+            ));
+        }
+        fixed.clear();
+    }
     let mut structure_k = 0usize;
     let numbered = ListAttr {
         list_settings: attr
@@ -4085,7 +4158,7 @@ fn write_manual(
         ..ListAttr::default()
     };
     let auto_order_buf = [l.order.as_str()];
-    let auto_order: &[&str] = if l.code_order.is_some() || l.order.is_empty() {
+    let auto_order: &[&str] = if l.code_order.is_some() || l.order.is_empty() || !l.has_table {
         &[]
     } else {
         &auto_order_buf
@@ -4351,6 +4424,9 @@ fn manual_additional_data(l: &ManualList, table: Option<i32>) -> Vec<u8> {
 
 fn manual_changes_version(l: &ManualList) -> u32 {
     let stage1: u32 = if l.has_user_settings { 22 } else { 20 };
+    if !l.has_table {
+        return stage1 + l.bsl_changes + 2 * l.server_state_items;
+    }
     let first_src: u32 = 2;
     let auto_order_blocked = l.code_restricted.iter().any(|c| same_word(c, &l.order))
         && l.code
@@ -5060,7 +5136,7 @@ xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\">{inner}</userSettings><
         v.push_str("<AdditionalData>");
         v.push_str(&base64_lines(&additional_data(
             &t,
-            &l.used,
+            &l.used.borrow(),
             &l.chars,
             Some(l.table),
             &std::collections::BTreeSet::new(),
@@ -5368,6 +5444,7 @@ pub(crate) struct ManualList<'a> {
     pub(crate) tree_no_expand: bool,
     pub(crate) folders_unfiltered: bool,
     pub(crate) order_column: Option<String>,
+    pub(crate) has_table: bool,
     pub(crate) connected: bool,
     pub(crate) picture_field: Option<String>,
 }
@@ -6619,6 +6696,9 @@ fn catalog_table_vt(
                         }
                     }
                 }
+            } else if tail.get(end).is_some_and(|t| t == ".") {
+                i = end;
+                continue;
             }
             match (tail.get(end), tail.get(end + 1)) {
                 (Some(kw), Some(alias))
@@ -7103,16 +7183,7 @@ fn unused_filter_group(
 }
 
 pub(crate) fn title_of(name: &str) -> String {
-    let mut out = String::new();
-    for (i, ch) in name.chars().enumerate() {
-        if i > 0 && ch.is_uppercase() {
-            out.push(' ');
-            out.extend(ch.to_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+    dcs_objects::title_of_name(name)
 }
 
 fn md_type(
@@ -7589,6 +7660,18 @@ pub(crate) fn run_query_checked(
         Err(e) => Err(e),
     }
 }
+fn shown_by_table(items: &[form_model::Item], name: &str) -> bool {
+    items.iter().any(|it| {
+        (it.kind == form_model::ItemKind::Table
+            && it
+                .props
+                .data_path
+                .as_deref()
+                .is_some_and(|p| same_word(p, name)))
+            || shown_by_table(&it.children, name)
+    })
+}
+
 pub(crate) fn manual_list<'a>(
     ex: &mut bsl_vm::Execution,
     cfg: &'a Configuration,
@@ -7603,6 +7686,7 @@ pub(crate) fn manual_list<'a>(
         .as_deref()
         .ok_or_else(|| unobserved("a dynamic list with a query of its own without a main table"))?;
     let table = main_table(cfg, main)?;
+    let has_table = shown_by_table(items, name);
     if !matches!(
         table.object.kind,
         MdKind::Catalog | MdKind::ChartOfCharacteristicTypes
@@ -8154,6 +8238,7 @@ pub(crate) fn manual_list<'a>(
         picture,
         picture_field,
         connected: true,
+        has_table,
         order: description.clone(),
         main_field_selected,
         description,
@@ -8595,7 +8680,8 @@ pub(crate) fn manual_list<'a>(
             l.code_restricted = g;
         }
     } else if plain {
-        if !l.description_std
+        if l.has_table
+            && !l.description_std
             && !l.implicit_named
             && !(l.description != "Наименование" && l.shown.contains(&l.description))
         {

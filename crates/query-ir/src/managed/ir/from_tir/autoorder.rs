@@ -93,9 +93,17 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         atom: RefAtom,
         field: QFieldId,
     ) -> BuildResult<NativeOwned<'a, ir::Expr>> {
+        let table = self.schema.ref_info(atom).table;
+        self.deref_table_field(e, table, field)
+    }
+    fn deref_table_field(
+        &mut self,
+        e: &ir::Expr,
+        table: QTableId,
+        field: QFieldId,
+    ) -> BuildResult<NativeOwned<'a, ir::Expr>> {
         use std::fmt::Write;
         let ctx = self.ctx;
-        let table = self.schema.ref_info(atom).table;
         self.touch(table)?;
         struct Label {
             bytes: [u8; 64],
@@ -339,6 +347,72 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         Ok(Some((
             self.col_of(src, *table, id)?,
             self.col_of(src, *table, parent)?,
+        )))
+    }
+    fn single_references(&self, ty: &QType, steps: &[tir::Deref]) -> bool {
+        let mut ty = ty;
+        for step in steps {
+            let single = ty.refs.len() == 1
+                && !ty.boolean
+                && ty.number.is_none()
+                && ty.string.is_none()
+                && ty.date.is_none()
+                && ty.others.is_empty();
+            let [(table, field)] = step.targets.as_slice() else {
+                return false;
+            };
+            let Some(field) = self.schema.field(*table, *field).filter(|_| single) else {
+                return false;
+            };
+            ty = &field.ty;
+        }
+        true
+    }
+
+    pub(super) fn deref_hierarchy(
+        &mut self,
+        e: &ir::Expr,
+    ) -> BuildResult<Option<(NativeOwned<'a, ir::Expr>, NativeOwned<'a, ir::Expr>)>> {
+        let ctx = self.ctx;
+        let ir::ExprKind::Deref { base, steps } = &e.kind else {
+            return Ok(None);
+        };
+        let Some((last, prefix)) = steps.split_last() else {
+            return Ok(None);
+        };
+        let [(table, _)] = last.targets.as_slice() else {
+            return Ok(None);
+        };
+        if !e.ty.refs.is_empty()
+            || !e.ty.others.is_empty()
+            || !self.single_references(&base.ty, steps)
+        {
+            return Ok(None);
+        }
+        let (Some(id), Some(parent)) = (
+            self.role_field(*table, StdRole::Ref),
+            self.role_field(*table, StdRole::Parent),
+        ) else {
+            return Ok(None);
+        };
+        let reference = self.copy_expr(base)?;
+        let reference = if prefix.is_empty() {
+            reference
+        } else {
+            let mut path = ctx.vector(prefix.len())?;
+            for step in prefix {
+                ctx.push(&mut path, ctx.copy(step)?)?;
+            }
+            ctx.parent_depth(std::iter::once(reference.depth()))?;
+            let reference = ctx.boxed(reference)?;
+            let kind = ctx
+                .allocated(reference.zip(path.finish()))?
+                .map(|(base, steps)| ir::ExprKind::Deref { base, steps });
+            ctx.expr(kind, ctx.copy(&QType::default())?)?
+        };
+        Ok(Some((
+            self.deref_table_field(reference.trusted_borrow(), *table, id)?,
+            self.deref_table_field(reference.trusted_borrow(), *table, parent)?,
         )))
     }
     pub(super) fn main_order(

@@ -28,7 +28,7 @@ pub use cfe::{
 };
 pub use client::{
     Answers, ClientMachine, HomeForm, IdleMode, IdleOptions, SelectedRow, Selection, StartMode,
-    Unanswered,
+    StepClock, Unanswered,
 };
 pub use config_rows::Storage as CfStorage;
 pub use dt::{DtProgress, DtReport, DtRequest, Fail as DtFail, FailKind as DtFailKind};
@@ -1432,6 +1432,7 @@ fn show(v: &Value, inner: bool, pres: Option<&Shown>) -> String {
         Value::Uuid(u) => format!("u:{u}"),
         Value::Picture(name) => format!("picture:{name}"),
         Value::ErrorInfo(x) => format!("error_info:{x:?}"),
+        Value::ValueStorage(text) => format!("storage:{text}"),
         Value::SysEnum(t, name) => format!("sysenum:{t}.{name}"),
         Value::Ui { local, attrs, text } => format!("ui:{local}{attrs:?}{text:?}"),
         Value::Array(a) => format!(
