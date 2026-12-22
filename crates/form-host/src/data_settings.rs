@@ -97,6 +97,7 @@ enum Allowed {
     Any,
     Types(Value),
     Same(bsl_vm::TypeId),
+    FormData(bsl_vm::TypeId),
 }
 
 struct Field {
@@ -158,6 +159,18 @@ fn resolve(
     };
     let rest: Vec<&str> = segs.collect();
     if rest.is_empty() {
+        if is_form_data(&root)
+            && let Some(plain) = crate::data::from_form(ex, &root)?
+        {
+            let t = plain.type_id();
+            return Ok(Some(Field {
+                key: first.to_string(),
+                parent: None,
+                member: first.to_string(),
+                value: plain,
+                allowed: Allowed::FormData(t),
+            }));
+        }
         return Ok(Some(Field {
             key: first.to_string(),
             parent: None,
@@ -327,7 +340,7 @@ pub(crate) fn stored(
 fn takes(ex: &mut Execution, allowed: &Allowed, v: &Value) -> Result<bool, Exception> {
     match allowed {
         Allowed::Any => Ok(true),
-        Allowed::Same(t) => Ok(v.type_id() == *t),
+        Allowed::Same(t) | Allowed::FormData(t) => Ok(v.type_id() == *t),
         Allowed::Types(td) => {
             let list = ex.call_method(td, "Типы", &mut [], true)?;
             let n = ex.call_method(&list, "Количество", &mut [], true)?;
@@ -363,6 +376,9 @@ pub(crate) fn restore(
             continue;
         }
         match &f.parent {
+            None if matches!(f.allowed, Allowed::FormData(_)) => form
+                .value_to_attribute(ex, v, &f.member)
+                .map_err(|e| ex.call_error(e))?,
             None => {
                 form.set_attribute(&f.member, v.clone());
             }

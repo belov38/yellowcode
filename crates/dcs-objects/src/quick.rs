@@ -42,16 +42,78 @@ fn enum_name(n: &Node, en: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn title_of_name(name: &str) -> String {
-    let mut out = String::new();
-    let mut prev_lower = false;
-    for c in name.chars() {
-        if c.is_uppercase() && prev_lower {
-            out.push(' ');
+    name.split('.')
+        .map(name_to_synonym)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn name_to_synonym(name: &str) -> String {
+    let mut s: Vec<char> = name.chars().collect();
+    while let Some(p) = s.iter().position(|c| *c == '_') {
+        if p == 0 || s.get(p - 1) == Some(&' ') {
+            s.remove(p);
+        } else if let Some(c) = s.get_mut(p) {
+            *c = ' ';
         }
-        prev_lower = c.is_lowercase();
-        out.push(c);
     }
-    out
+    struct Synonym {
+        out: String,
+        window: std::collections::VecDeque<char>,
+        mask: u8,
+        abbreviation: bool,
+    }
+    impl Synonym {
+        fn space(&mut self) {
+            if !self.out.is_empty() && !self.out.ends_with(' ') {
+                self.out.push(' ');
+            }
+        }
+        fn emit(&mut self, limit: u32) {
+            if self.mask.count_ones() == limit && !self.abbreviation {
+                self.space();
+                self.abbreviation = true;
+            }
+            let Some(c) = self.window.pop_front() else {
+                return;
+            };
+            if self.mask & 1 == 0 {
+                self.abbreviation = false;
+                self.out.push(c);
+            } else if self.abbreviation || self.out.is_empty() {
+                self.out.push(c);
+            } else {
+                self.space();
+                self.out.extend(c.to_lowercase());
+            }
+        }
+    }
+    let mut w = Synonym {
+        out: String::new(),
+        window: std::collections::VecDeque::new(),
+        mask: 0,
+        abbreviation: false,
+    };
+    for (i, c) in s.iter().enumerate() {
+        if w.window.len() == 3 {
+            w.emit(3);
+        }
+        w.mask >>= 1;
+        if c.is_uppercase() {
+            w.mask |= 4;
+        }
+        match i {
+            0 => w.window.extend(c.to_uppercase()),
+            _ => w.window.push_back(*c),
+        }
+    }
+    w.mask >>= 3 - w.window.len().min(3);
+    while !w.window.is_empty() {
+        let n = u32::try_from(w.window.len()).unwrap_or(3);
+        w.emit(n);
+        w.mask >>= 1;
+    }
+    w.out
 }
 
 fn data_set_field(sets: &Rc<Node>, path: &str) -> Option<Rc<Node>> {

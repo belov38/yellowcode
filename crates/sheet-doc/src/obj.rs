@@ -111,6 +111,13 @@ pub(crate) struct Doc {
     props_changed: std::cell::Cell<bool>,
     pub(crate) drawings: RefCell<Vec<Rc<Drawing>>>,
     source: RefCell<Option<Rc<str>>>,
+    open_row_groups: RefCell<Vec<OpenRowGroup>>,
+}
+
+struct OpenRowGroup {
+    title: Option<(String, String)>,
+    collapsed: bool,
+    start: u32,
 }
 
 pub(crate) fn new_doc(sheet: Sheet) -> Option<Rc<Doc>> {
@@ -123,6 +130,7 @@ pub(crate) fn new_doc(sheet: Sheet) -> Option<Rc<Doc>> {
         props_changed: std::cell::Cell::new(false),
         drawings: RefCell::new(Vec::new()),
         source: RefCell::new(None),
+        open_row_groups: RefCell::new(Vec::new()),
     }))
 }
 
@@ -130,6 +138,33 @@ pub(crate) fn construct(_: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
     new_doc(Sheet::default())
         .map(|d| Value::Object(d))
         .ok_or_else(|| refuse(DOC, "Новый"))
+}
+
+pub(crate) struct DocParts {
+    pub(crate) ty: TypeIdx,
+    pub(crate) props: Vec<(&'static str, Value)>,
+    pub(crate) props_changed: bool,
+    pub(crate) has_drawings: bool,
+    pub(crate) source: Option<Rc<str>>,
+}
+
+pub(crate) fn doc_from_parts(
+    ty: TypeIdx,
+    sheet: Sheet,
+    props: Vec<(&'static str, Value)>,
+    props_changed: bool,
+    source: Option<Rc<str>>,
+) -> Option<Rc<Doc>> {
+    Some(Rc::new_cyclic(|me| Doc {
+        me: me.clone(),
+        ty,
+        sheet: RefCell::new(sheet),
+        props: RefCell::new(props),
+        props_changed: std::cell::Cell::new(props_changed),
+        drawings: RefCell::new(Vec::new()),
+        source: RefCell::new(source),
+        open_row_groups: RefCell::new(Vec::new()),
+    }))
 }
 
 pub(crate) fn doc_of(v: &Value) -> Option<Rc<Doc>> {
@@ -152,6 +187,16 @@ impl Doc {
 
     pub(crate) fn source(&self) -> Option<Rc<str>> {
         self.source.borrow().clone()
+    }
+
+    pub(crate) fn parts(&self) -> DocParts {
+        DocParts {
+            ty: self.ty,
+            props: self.props.borrow().clone(),
+            props_changed: self.props_changed.get(),
+            has_drawings: !self.drawings.borrow().is_empty(),
+            source: self.source(),
+        }
     }
 
     pub(crate) fn has_default_props(&self) -> bool {
@@ -241,11 +286,155 @@ impl Doc {
         ))
     }
 
+    fn start_row_group(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        if self.read_only() {
+            return Err(refuse(DOC, "НачатьГруппуСтрок (только просмотр)"));
+        }
+        let title = match args.first() {
+            None => None,
+            Some(a) if !is_given(Some(a)) => None,
+            Some(_) => match arg_value(ex, args.first())? {
+                Value::Undefined => None,
+                Value::String(s) => Some((self.language_mark(), s.to_string_lossy())),
+                _ => return Err(refuse(DOC, "НачатьГруппуСтрок (текст не строкой)")),
+            },
+        };
+        let open = match args.get(1) {
+            None => true,
+            Some(a) if !is_given(Some(a)) => true,
+            Some(_) => match arg_value(ex, args.get(1))? {
+                Value::Bool(b) => b,
+                Value::Undefined => return Err(type_mismatch(2).into()),
+                _ => return Err(refuse(DOC, "НачатьГруппуСтрок (открыта не булевым)")),
+            },
+        };
+        let start = self.sheet.borrow().height;
+        self.open_row_groups.borrow_mut().push(OpenRowGroup {
+            title,
+            collapsed: !open,
+            start,
+        });
+        Ok(Value::Undefined)
+    }
+
+    fn end_row_group(&self) -> CallResult<Value> {
+        if self.read_only() {
+            return Err(refuse(DOC, "ЗакончитьГруппуСтрок (только просмотр)"));
+        }
+        let Some(top) = self
+            .open_row_groups
+            .borrow()
+            .last()
+            .map(|g| (g.title.clone(), g.collapsed, g.start))
+        else {
+            return Err(HostError::key("moxel:IDS_DISP_E_GROUPNOTSTARTED").into());
+        };
+        let (title, collapsed, start) = top;
+        let height = self.sheet.borrow().height;
+        if height > start {
+            if has_raw_groups(&self.sheet.borrow()) {
+                return Err(refuse(
+                    DOC,
+                    "ЗакончитьГруппуСтрок (документ с группами макета)",
+                ));
+            }
+            let mut sheet = self.sheet_mut();
+            match sheet.group_rows(start, height - 1) {
+                Ok(Some(i)) => {
+                    if let Some(g) = sheet.row_groups.get_mut(i) {
+                        g.title = title;
+                        g.collapsed = collapsed;
+                    }
+                }
+                Ok(None) => {}
+                Err(crate::model::GroupRefusal::PartialOverlap) => {
+                    return Err(refuse(
+                        DOC,
+                        "ЗакончитьГруппуСтрок (пересечение групп строк)",
+                    ));
+                }
+            }
+        }
+        self.open_row_groups.borrow_mut().pop();
+        Ok(Value::Undefined)
+    }
+
+    fn put_horizontal_page_break(&self) -> CallResult<Value> {
+        const BEFORE: [&str; 8] = [
+            "font",
+            "border",
+            "leftBorder",
+            "rightBorder",
+            "topBorder",
+            "bottomBorder",
+            "borderColor",
+            "height",
+        ];
+        let height = self.sheet.borrow().height;
+        let Some(last) = height.checked_sub(1) else {
+            return Ok(Value::Undefined);
+        };
+        let current = self
+            .sheet
+            .borrow()
+            .rows
+            .get(&last)
+            .and_then(|r| r.fmt.clone());
+        let mut fmt = current.as_deref().cloned().unwrap_or_default();
+        match fmt.text("width").as_deref() {
+            Some("4") => return Ok(Value::Undefined),
+            Some(_) => {
+                return Err(refuse(
+                    DOC,
+                    "ВывестиГоризонтальныйРазделительСтраниц (строка с шириной)",
+                ));
+            }
+            None => {}
+        }
+        let at = fmt
+            .items
+            .iter()
+            .position(|(n, _)| !BEFORE.contains(&n.as_str()))
+            .unwrap_or(fmt.items.len());
+        fmt.items.insert(
+            at,
+            (
+                "width".to_string(),
+                crate::model::FormatItem::Raw("<width>4</width>".to_string()),
+            ),
+        );
+        let mut sheet = self.sheet_mut();
+        sheet.rows.entry(last).or_default().fmt = Some(Rc::new(fmt));
+        Ok(Value::Undefined)
+    }
+
+    fn read_only(&self) -> bool {
+        self.props
+            .borrow()
+            .iter()
+            .any(|(n, v)| *n == "ReadOnly" && matches!(v, Value::Bool(true)))
+    }
+
+    fn language_mark(&self) -> String {
+        match self
+            .props
+            .borrow()
+            .iter()
+            .find(|(n, _)| *n == "LanguageCode")
+        {
+            Some((_, Value::String(s))) if !s.is_empty() => s.to_string_lossy(),
+            _ => "#".to_string(),
+        }
+    }
+
     fn output(&self, ex: &mut Execution, args: &[Arg], join: bool) -> CallResult<Value> {
         let src = arg_value(ex, args.first())?;
         let Some(src) = doc_of(&src) else {
             return Err(type_mismatch(1).into());
         };
+        if join && !self.open_row_groups.borrow().is_empty() {
+            return Err(refuse(DOC, "Присоединить (при начатой группе строк)"));
+        }
         if is_given(args.get(1)) {
             arg_i64(ex, args.get(1), 2)?;
         }
@@ -256,16 +445,46 @@ impl Doc {
             let s = src.sheet.borrow().clone();
             materialize(ex, s)?
         };
+        if !piece.row_groups.is_empty() {
+            let dest = self.sheet.borrow();
+            if !dest.row_groups.is_empty() || has_raw_groups(&dest) {
+                return Err(refuse(
+                    DOC,
+                    &format!(
+                        "{} (группы строк в обоих документах)",
+                        if join {
+                            "Присоединить"
+                        } else {
+                            "Вывести"
+                        }
+                    ),
+                ));
+            }
+        }
         let area = {
             let mut dest = self.sheet_mut();
             let (top, left) = if join { dest.cursor } else { (dest.height, 0) };
             let area = dest.place(&piece, top, left, !join);
             let right = area.right.saturating_add(1);
             dest.cursor = (top, right);
+            for g in &piece.row_groups {
+                dest.row_groups.push(crate::model::RowGroup {
+                    start: g.start + top,
+                    end: g.end + top,
+                    ..g.clone()
+                });
+            }
             area
         };
         Ok(Value::Object(Rc::new(Range::new(self.rc()?, area, None))))
     }
+}
+
+fn has_raw_groups(sheet: &Sheet) -> bool {
+    sheet
+        .other
+        .iter()
+        .any(|(n, _)| n == "vg" || n == "vgLevels")
 }
 
 fn materialize(ex: &mut Execution, mut sheet: Sheet) -> CallResult<Sheet> {
@@ -337,6 +556,9 @@ impl HostObject for Doc {
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.ty)
     }
+    fn to_shared(&self) -> Option<bsl_vm::SharedValue> {
+        crate::shared::copy(self).map(|d| bsl_vm::SharedValue::Object(std::sync::Arc::new(d)))
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -383,7 +605,7 @@ impl HostObject for Doc {
             }
             "GetArea" => {
                 let (area, _) = self.area_of(ex, args)?;
-                let piece = self.sheet.borrow().extract(&area);
+                let piece = self.sheet.borrow().extract(&area.rows_in_order());
                 new_doc(piece)
                     .map(|d| Value::Object(d))
                     .ok_or_else(|| refuse(DOC, en))
@@ -406,6 +628,9 @@ impl HostObject for Doc {
             }
             "Put" => self.output(ex, args, false),
             "Join" => self.output(ex, args, true),
+            "PutHorizontalPageBreak" => self.put_horizontal_page_break(),
+            "StartRowGroup" => self.start_row_group(ex, args),
+            "EndRowGroup" => self.end_row_group(),
             "Clear" => {
                 self.sheet_mut().clear();
                 self.drawings.borrow_mut().clear();
@@ -427,6 +652,105 @@ pub(crate) struct Range {
 }
 
 impl Range {
+    fn area_color(&self, ex: &mut Execution, en: &str) -> CallResult<Value> {
+        let (item, ru) = match en {
+            "TextColor" => ("textColor", "ЦветТекста"),
+            "BackColor" => ("backColor", "ЦветФона"),
+            _ => ("borderColor", "ЦветРамки"),
+        };
+        let sheet = self.doc.sheet.borrow();
+        let a = &self.area;
+        let positions: Vec<(u32, u32)> = match a.kind {
+            Kind::Rect => {
+                let mut out = Vec::new();
+                for r in a.top..=a.bottom {
+                    for c in a.left..=a.right {
+                        let hidden = sheet.merges.iter().any(|m| {
+                            let (Some(mr), Some(mc)) = (m.row, m.col) else {
+                                return false;
+                            };
+                            (mr..=mr + m.height).contains(&r)
+                                && (mc..=mc + m.width).contains(&c)
+                                && (r, c) != (mr, mc)
+                        });
+                        if !hidden {
+                            out.push((r, c));
+                        }
+                    }
+                }
+                out
+            }
+            Kind::Table => {
+                let text = sheet
+                    .default_format
+                    .as_ref()
+                    .and_then(|f| f.color_text(item));
+                drop(sheet);
+                return match text {
+                    Some(text) => color_value(ex, text, ru),
+                    None => Ok(Value::Undefined),
+                };
+            }
+            Kind::Rows | Kind::Columns => {
+                return Err(refuse(RANGE, &format!("{ru} (область строк или колонок)")));
+            }
+        };
+        let mut colors: Vec<Result<Value, Option<Option<String>>>> = Vec::new();
+        for (r, c) in positions {
+            let cell = sheet.cell(r, c);
+            if let Some(v) = cell.and_then(|x| x.prop(en)) {
+                colors.push(Ok(v.clone()));
+                continue;
+            }
+            let row = sheet.rows.get(&r);
+            let column = row
+                .map_or_else(
+                    || sheet.default_columns(),
+                    |row| match &row.columns_id {
+                        None => sheet.default_columns(),
+                        Some(id) => sheet.columns.iter().find(|s| s.id.as_ref() == Some(id)),
+                    },
+                )
+                .and_then(|set| set.items.get(&c).or(set.default.as_ref()));
+            let text = cell
+                .and_then(|x| x.fmt.as_ref())
+                .and_then(|f| f.color_text(item))
+                .or_else(|| {
+                    row.and_then(|r| r.fmt.as_ref())
+                        .and_then(|f| f.color_text(item))
+                })
+                .or_else(|| column.and_then(|f| f.color_text(item)))
+                .or_else(|| {
+                    sheet
+                        .default_format
+                        .as_ref()
+                        .and_then(|f| f.color_text(item))
+                });
+            colors.push(Err(text));
+        }
+        drop(sheet);
+        let mut values: Vec<Option<Value>> = Vec::with_capacity(colors.len());
+        for c in colors {
+            values.push(match c {
+                Ok(v) => Some(v),
+                Err(Some(text)) => Some(color_value(ex, text, ru)?),
+                Err(None) => None,
+            });
+        }
+        let same = values.windows(2).all(|w| match (w.first(), w.get(1)) {
+            (Some(Some(a)), Some(Some(b))) => bsl_vm::ops::equal(a, b),
+            (Some(None), Some(None)) => true,
+            _ => false,
+        });
+        if !same {
+            return Ok(Value::Undefined);
+        }
+        match values.into_iter().next() {
+            Some(Some(v)) => Ok(v),
+            Some(None) | None => Ok(ex.construct_by_name("Цвет", &mut [])?),
+        }
+    }
+
     fn new(doc: Rc<Doc>, area: Area, name: Option<String>) -> Range {
         Range {
             ty: catalog_type(RANGE).unwrap_or(doc.ty),
@@ -626,6 +950,14 @@ fn font_value(ex: &mut Execution, raw: Option<&str>) -> CallResult<Value> {
     Ok(ex.construct_by_name("Шрифт", &mut args)?)
 }
 
+fn color_value(ex: &mut Execution, text: Option<String>, ru: &str) -> CallResult<Value> {
+    match text {
+        Some(text) => bsl_stdlib::color_of_lexical(ex, &text)
+            .ok_or_else(|| refuse(RANGE, &format!("{ru} (цвет формата {text})"))),
+        None => Err(refuse(RANGE, &format!("{ru} (цвет формата)"))),
+    }
+}
+
 const STORED: &[&str] = &[
     "TextColor",
     "BackColor",
@@ -760,6 +1092,7 @@ impl HostObject for Range {
                 ));
             }
             "Font" => return self.font(ex),
+            "TextColor" | "BackColor" | "BorderColor" => return self.area_color(ex, en),
             "Value" => {
                 let ((r, c), td) = self.value_field(ex, false, en)?;
                 let v = self
@@ -1229,12 +1562,42 @@ pub(crate) struct Drawings {
 }
 
 impl Drawings {
-    fn item(&self, i: usize) -> Option<Value> {
-        self.doc
+    fn pictures(&self) -> CallResult<bool> {
+        let pictures = !self.doc.sheet.borrow().pictures.is_empty();
+        if pictures && !self.doc.drawings.borrow().is_empty() {
+            return Err(refuse(DRAWINGS, "рисунки картинок вместе с диаграммами"));
+        }
+        Ok(pictures)
+    }
+
+    fn len(&self) -> CallResult<usize> {
+        Ok(if self.pictures()? {
+            self.doc.sheet.borrow().pictures.len()
+        } else {
+            self.doc.drawings.borrow().len()
+        })
+    }
+
+    fn picture_ref(&self, id: u32) -> CallResult<Value> {
+        let ty = catalog_type(DRAWING).ok_or_else(|| refuse(DRAWINGS, ""))?;
+        Ok(Value::Object(Rc::new(PictureRef {
+            ty,
+            doc: self.doc.clone(),
+            id,
+        })))
+    }
+
+    fn item(&self, i: usize) -> CallResult<Option<Value>> {
+        if self.pictures()? {
+            let id = self.doc.sheet.borrow().pictures.get(i).map(|d| d.id);
+            return id.map(|id| self.picture_ref(id)).transpose();
+        }
+        Ok(self
+            .doc
             .drawings
             .borrow()
             .get(i)
-            .map(|d| Value::Object(d.clone()))
+            .map(|d| Value::Object(d.clone())))
     }
 
     fn by_key(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
@@ -1243,9 +1606,17 @@ impl Drawings {
                 let n = arg_i64(ex, Some(&Arg::Val(key.clone())), 1)?;
                 usize::try_from(n).ok()
             }
+            Value::String(s) if self.pictures()? => {
+                let name = s.to_string_lossy();
+                let id = self.doc.sheet.borrow().find_drawing(&name).map(|d| d.id);
+                return match id {
+                    Some(id) => self.picture_ref(id),
+                    None => Err(HostError::key(msg::PROP_NOT_FOUND).with_arg(name).into()),
+                };
+            }
             _ => return Err(refuse(DRAWINGS, "Получить (по имени)")),
         };
-        i.and_then(|i| self.item(i))
+        i.map_or(Ok(None), |i| self.item(i))?
             .ok_or_else(|| HostError::key(msg::RANGE).into())
     }
 }
@@ -1266,14 +1637,18 @@ impl HostObject for Drawings {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let en = member(self.ty, m, true);
         match en {
-            "Count" => Ok(num(
-                u32::try_from(self.doc.drawings.borrow().len()).unwrap_or(u32::MAX)
-            )),
+            "Count" => Ok(num(u32::try_from(self.len()?).unwrap_or(u32::MAX))),
             "Get" => {
                 let key = arg_value(ex, args.first())?;
                 self.by_key(ex, &key)
             }
             "Add" => {
+                if !self.doc.sheet.borrow().pictures.is_empty() {
+                    return Err(refuse(
+                        DRAWINGS,
+                        "Добавить (в документ с рисунками картинок)",
+                    ));
+                }
                 let kind = arg_value(ex, args.first())?;
                 if enum_name(&kind) != Some("Chart") {
                     return Err(refuse(DRAWINGS, "Добавить (рисунок не диаграмма)"));
@@ -1297,10 +1672,10 @@ impl HostObject for Drawings {
         self.by_key(ex, key)
     }
     fn iter_len(&self, _: &mut Execution) -> Option<usize> {
-        Some(self.doc.drawings.borrow().len())
+        Some(self.len().unwrap_or(1))
     }
     fn iter_get(&self, _: &mut Execution, i: usize) -> CallResult<Value> {
-        self.item(i)
+        self.item(i)?
             .ok_or_else(|| HostError::key(msg::RANGE).into())
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
@@ -1385,16 +1760,48 @@ impl HostObject for PictureRef {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
-        Err(refuse(DRAWING, member(self.ty, m, false)))
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let en = member(self.ty, m, false);
+        let sheet = self.doc.sheet.borrow();
+        let Some(d) = sheet.pictures.iter().find(|d| d.id == self.id) else {
+            return Err(refuse(DRAWING, &format!("{en} (рисунок удален)")));
+        };
+        match en {
+            "Picture" => Ok(match &d.picture {
+                Some(p) => {
+                    ex.reserve(p.data.len() as u64)?;
+                    bsl_stdlib::picture_of_parts(bsl_stdlib::PictureParts {
+                        data: Some(p.data.clone()),
+                        transparent: p.transparent,
+                        pixel: p.pixel,
+                    })
+                }
+                None => ex.construct_by_name("Картинка", &mut [])?,
+            }),
+            "Name" => Ok(Value::from(
+                d.name
+                    .clone()
+                    .unwrap_or_else(|| format!("D{}", d.id))
+                    .as_str(),
+            )),
+            _ => Err(refuse(DRAWING, en)),
+        }
     }
     fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let en = member(self.ty, m, false);
         if en != "Picture" {
             return Err(refuse(DRAWING, en));
         }
-        let picture = match bsl_stdlib::picture_bytes(&v) {
-            Some((Some(data), transparent)) => Some((data, transparent)),
+        let picture = match bsl_stdlib::picture_parts(&v) {
+            Some(bsl_stdlib::PictureParts {
+                data: Some(data),
+                transparent,
+                pixel,
+            }) => Some(crate::model::SheetPicture {
+                data,
+                transparent,
+                pixel,
+            }),
             _ => return Err(refuse(DRAWING, "Картинка (не картинка из данных)")),
         };
         self.doc.forget_source();

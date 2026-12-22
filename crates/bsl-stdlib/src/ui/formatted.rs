@@ -183,7 +183,7 @@ fn text_color_tag(ex: &Execution, v: &Value) -> Option<String> {
         ColorKind::Web(n) => web_hex(n).map(|h| format!("color #{h:06x}")),
         k @ ColorKind::Style { .. } => Some(format!("colorstyle {}", style_ref(ex, k)?)),
         k @ ColorKind::Item(_) => Some(format!("colorstyle {}", style_ref(ex, k)?)),
-        ColorKind::Palette(_) => None,
+        ColorKind::Palette(_) | ColorKind::Windows(_) => None,
     }
 }
 

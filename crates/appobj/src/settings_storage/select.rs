@@ -7,16 +7,42 @@ use bsl_vm::{
 };
 use platform_catalog::{TypeIdx, catalog};
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub(super) const SELECT_TYPE: &str = "СтандартноеХранилищеНастроекВыборка";
 pub(super) const DEFAULTS_TYPE: &str = "СтандартноеХранилищеНастроекВыборкаНастроекПоУмолчанию";
 
+pub(super) struct Stored {
+    data: Option<Vec<u8>>,
+    decoded: RefCell<Option<Value>>,
+}
+
+impl Stored {
+    pub(super) fn new(data: Option<Vec<u8>>) -> Self {
+        Self {
+            data,
+            decoded: RefCell::new(None),
+        }
+    }
+
+    fn get(&self, ex: &mut Execution) -> CallResult<Value> {
+        if let Some(v) = self.decoded.borrow().as_ref() {
+            return Ok(v.clone());
+        }
+        let v = match &self.data {
+            Some(b) => super::decode(ex, b)?,
+            None => Value::Undefined,
+        };
+        *self.decoded.borrow_mut() = Some(v.clone());
+        Ok(v)
+    }
+}
+
 pub(super) struct Row {
     pub object: Value,
     pub settings: Value,
-    pub value: Value,
+    pub value: Stored,
     pub user: Value,
     pub presentation: Value,
     pub changed: Value,
@@ -141,14 +167,13 @@ impl HostObject for Selection {
         visit.work(1)?;
         visit.mutable();
         for r in &self.rows {
-            for v in [
-                &r.object,
-                &r.settings,
-                &r.value,
-                &r.user,
-                &r.presentation,
-                &r.changed,
-            ] {
+            for v in [&r.object, &r.settings, &r.user, &r.presentation, &r.changed] {
+                visit.value(v)?;
+            }
+            if let Some(b) = &r.value.data {
+                visit.bytes(b.len() as u64)?;
+            }
+            if let Some(v) = r.value.decoded.borrow().as_ref() {
                 visit.value(v)?;
             }
         }
@@ -162,12 +187,12 @@ impl HostObject for Selection {
         )))
     }
 
-    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let field = |f: fn(&Row) -> &Value| -> CallResult<Value> { Ok(f(self.current()?).clone()) };
         match member_name(catalog(), self.ty, m) {
             Some((false, _, "ObjectKey")) => field(|r| &r.object),
             Some((false, _, "SettingsKey")) => field(|r| &r.settings),
-            Some((false, _, "Settings")) => field(|r| &r.value),
+            Some((false, _, "Settings")) => self.current()?.value.get(ex),
             Some((false, _, "User")) => field(|r| &r.user),
             Some((false, _, "Presentation")) => field(|r| &r.presentation),
             Some((false, _, "ChangeDate")) => field(|r| &r.changed),

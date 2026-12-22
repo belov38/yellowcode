@@ -173,10 +173,53 @@ fn caller_context(ex: &Execution) -> Context {
 }
 
 fn type_by_name(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
-    let Value::String(s) = first_arg(ex, args)? else {
-        return Err(mismatch(1).into());
+    let not_defined = |p: String| -> crate::CallError {
+        HostError::key(TYPE_NOT_DEFINED).with_arg(p).raw().into()
     };
-    let name = s.to_string_lossy();
+    let name = match first_arg(ex, args)? {
+        Value::String(s) => s.to_string_lossy(),
+        Value::Type(t) => {
+            let p = ex.present(&Value::Type(t))?.to_string_lossy();
+            if ex.runtime().types().by_name(&p) != Some(t) {
+                return Err(not_defined(p));
+            }
+            p
+        }
+        Value::Object(o) => {
+            let own = crate::HostObject::type_id(&*o);
+            let v = Value::Object(o);
+            if ex.runtime().types().by_name("ОписаниеТипов") == Some(own) {
+                let list = ex.call_method(&v, "Типы", &mut [], true)?;
+                let count = ex.call_method(&list, "Количество", &mut [], true)?;
+                let one = if matches!(count, Value::Number(n) if n == bsl_prim::Number::from_i64(1))
+                {
+                    match ex.call_method(
+                        &list,
+                        "Получить",
+                        &mut [Arg::Val(Value::from(0))],
+                        true,
+                    )? {
+                        Value::Type(t) => Some(t),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let p = ex.present(&v)?.to_string_lossy();
+                match one {
+                    Some(t) if ex.runtime().types().by_name(&p) == Some(t) => p,
+                    _ => return Err(not_defined(p)),
+                }
+            } else {
+                let p = ex.present(&v)?.to_string_lossy();
+                if ex.runtime().types().by_name(&p) != Some(own) {
+                    return Err(mismatch(1).into());
+                }
+                p
+            }
+        }
+        _ => return Err(mismatch(1).into()),
+    };
     let ctx = caller_context(ex);
     let types = ex.runtime().types();
     let known = types.by_name(&name).filter(|t| {

@@ -354,6 +354,7 @@ impl HostObject for Job {
                 if !r.parameters_empty && self.live_parameters.borrow().is_none() =>
             {
                 let values = super::params::from_bytes(&r.parameters)
+                    .or_else(|| super::params::from_container(&r.parameters))
                     .ok_or_else(|| refusal(TYPE, "Параметры: форма хранения не наблюдалась"))?;
                 let live = bsl_stdlib::new_array(values);
                 *self.live_parameters.borrow_mut() = Some(live.clone());

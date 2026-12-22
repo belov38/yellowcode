@@ -498,11 +498,24 @@ impl Lower<'_> {
             key_of.push((*f, u16::try_from(keys.len()).or_else(|_| internal("keys"))?));
             keys.push(e);
         }
-        for (i, f) in shape.dims.iter().enumerate() {
-            if used.contains(f) {
-                key_of.push((*f, u16::try_from(keys.len()).or_else(|_| internal("keys"))?));
-                keys.push(col(raw::DIMS + i)?);
-            }
+        let mut dims_read: Vec<usize> = (0..shape.dims.len())
+            .filter(|i| shape.dims.get(*i).is_some_and(|f| used.contains(f)))
+            .collect();
+        if let Some(order) = self.vt_used.get(v.src.0 as usize) {
+            dims_read.sort_by_key(|i| {
+                shape
+                    .dims
+                    .get(*i)
+                    .and_then(|f| order.iter().position(|x| x == f))
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        for i in dims_read {
+            let Some(f) = shape.dims.get(i) else {
+                return internal("a dimension out of range");
+            };
+            key_of.push((*f, u16::try_from(keys.len()).or_else(|_| internal("keys"))?));
+            keys.push(col(raw::DIMS + i)?);
         }
         let nk = keys.len();
         let mut aggs = Vec::with_capacity(nr * raw::PER_RESOURCE);

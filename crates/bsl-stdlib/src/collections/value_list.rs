@@ -739,12 +739,23 @@ impl ValueList {
         Ok(Rc::new(list))
     }
     pub(crate) fn serial_push(&self, id: u64, value: Value, presentation: Str, check: bool) {
+        self.serial_push_with_picture(id, value, presentation, check, Value::Undefined);
+    }
+
+    pub(crate) fn serial_push_with_picture(
+        &self,
+        id: u64,
+        value: Value,
+        presentation: Str,
+        check: bool,
+        picture: Value,
+    ) {
         self.items.borrow_mut().push(ValueListItem::new(
             ItemData {
                 value,
                 presentation,
                 check,
-                picture: Value::Undefined,
+                picture,
             },
             self.policy.clone(),
             self.revision.clone(),

@@ -299,7 +299,7 @@ pub(super) fn json_nesting(j: &Json) -> usize {
 
 pub(super) fn to_json(v: &Value) -> Json {
     match v {
-        Value::Undefined => Json::Null,
+        Value::Undefined | Value::Omitted => Json::Null,
         Value::Null => json!({"null": null}),
         Value::Bool(b) => json!(b),
         Value::String(s) => json!(s),
@@ -309,6 +309,7 @@ pub(super) fn to_json(v: &Value) -> Json {
         Value::Ref(r) => json!({"ref": [r.type_name().to_string(), r.uuid().to_string()]}),
         Value::EnumRef(e) => json!({"enum": [e.type_name().to_string(), e.name()]}),
         Value::Picture(name) => json!({ "picture": name }),
+        Value::ErrorInfo(x) => json!({ "error_info": x }),
         Value::SysEnum(t, name) => json!({"sysenum": [t.to_string(), name]}),
         Value::Ui { local, attrs, text } => {
             let part = |p: &onec_client::UiPart| match p {

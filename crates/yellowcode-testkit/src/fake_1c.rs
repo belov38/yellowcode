@@ -98,9 +98,18 @@ pub fn anonymous(path: &str) -> (u16, &'static [u8]) {
         "/e1cib/additionalAuthSettings" => (200, fx!("auth-recon", "additionalAuthSettings.json")),
         "/e1cib/cmi/cmiStartData" => (200, fx!("info-recon", "cmiStartData.anon.xml")),
         "/e1cib/logout" => (200, b""),
+        "/e1cib/pictureCollection/info" => (200, PICTURES),
         _ => (404, b""),
     }
 }
+
+const PICTURES: &[u8] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\">\
+<item codeInt=\"ДлительнаяОперация48\" codeRus=\"ДлительнаяОперация48\" mdPic=\"true\"><descr>ДлительнаяОперация48</descr>\
+<id>0:6a1b7d3e-0000-0000-0000-000000000001</id></item>\
+<item codeInt=\"Sum\" codeRus=\"Сумма\" pictureUsing=\"4\"><descr>Сумма</descr><id>0:6a1b7d3e-0000-0000-0000-000000000002</id></item>\
+<item codeInt=\"OpenFile\" codeRus=\"ОткрытьФайл\" pictureUsing=\"4\"><descr>Открыть файл</descr>\
+<id>0:6a1b7d3e-0000-0000-0000-000000000003</id></item></request>"
+    .as_bytes();
 
 pub fn metadata(path: &str) -> (u16, &'static [u8]) {
     const LOGIN: &[u8] = br#"<response xmlns="http://v8.1c.ru/8.2/mngsrv/ws" xmlns:app="http://v8.1c.ru/8.2/managed-application/core"><app:config>a089c552b8b33b48b1c61dfb427e6a8d00000000</app:config><app:types>ead894c1823387428e82740b895be334</app:types><app:rolesID>0</app:rolesID></response>"#;

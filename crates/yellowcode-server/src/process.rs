@@ -284,6 +284,8 @@ impl RuntimeProcess {
             let services = crate::service::ServiceTable::from_config(&open.config)?;
             let ws = crate::service::ws::WsTable::from_config(&open.config);
             let app = Application::open(open).map_err(|_| ProcessError::Open)?;
+            let mut config = config;
+            config.env = in_mode(config.env, app.modules().compat());
             directory.with_cards(app.event_sink().enabled());
             app.install_users(directory.cards(), directory.name_key())
                 .map_err(|_| ProcessError::Open)?;
@@ -1229,6 +1231,18 @@ impl RuntimeProcess {
         Ok(())
     }
 
+    pub fn set_client_id(
+        &self,
+        handle: SessionHandle,
+        id: Option<[u8; 16]>,
+    ) -> Result<(), ProcessError> {
+        let mut sessions = self.lock();
+        let slot = sessions.slots.get_mut(&handle).ok_or(ProcessError::Gone)?;
+        let state = slot.state.as_mut().ok_or(ProcessError::Busy)?;
+        state.set_client_id(id);
+        Ok(())
+    }
+
     pub fn session_user(&self, handle: SessionHandle) -> Option<SessionUser> {
         self.lock().slots.get(&handle).map(|s| s.user.clone())
     }
@@ -1398,6 +1412,58 @@ impl SessionHooks for SessionEvents<'_> {
             self.process.app.event_sink().write(e);
         }
         Ok(())
+    }
+}
+
+fn in_mode(env: Arc<dyn SessionEnv>, mode: bsl_vm::CompatMode) -> Arc<dyn SessionEnv> {
+    if env.compat() == mode {
+        env
+    } else {
+        Arc::new(InMode { inner: env, mode })
+    }
+}
+
+struct InMode {
+    inner: Arc<dyn SessionEnv>,
+    mode: bsl_vm::CompatMode,
+}
+
+impl SessionEnv for InMode {
+    fn reuse_clock(&self) -> Duration {
+        self.inner.reuse_clock()
+    }
+    fn locale(&self) -> &str {
+        self.inner.locale()
+    }
+    fn ib_locale(&self) -> &str {
+        self.inner.ib_locale()
+    }
+    fn collation(&self) -> &dyn bsl_vm::Collation {
+        self.inner.collation()
+    }
+    fn interface_language(&self) -> bsl_vm::Lang {
+        self.inner.interface_language()
+    }
+    fn presentation_language(&self) -> bsl_vm::Lang {
+        self.inner.presentation_language()
+    }
+    fn config_language(&self) -> &str {
+        self.inner.config_language()
+    }
+    fn ib_regional_settings(&self) -> Option<Arc<bsl_vm::IbRegionalSettings>> {
+        self.inner.ib_regional_settings()
+    }
+    fn time_zone(&self) -> &str {
+        self.inner.time_zone()
+    }
+    fn now_utc(&self) -> bsl_vm::BslDate {
+        self.inner.now_utc()
+    }
+    fn compat(&self) -> bsl_vm::CompatMode {
+        self.mode
+    }
+    fn code_pages(&self) -> [&str; 3] {
+        self.inner.code_pages()
     }
 }
 

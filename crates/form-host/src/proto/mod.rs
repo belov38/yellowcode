@@ -1,13 +1,16 @@
 pub mod adopted;
 pub(crate) mod appearance;
+pub(crate) mod auto_graft;
 pub(crate) mod autoitems;
 mod call;
 mod characteristic;
+pub(crate) mod list_fields;
 pub use call::{
     KeptMessage, form_messages_body, is_spreadsheet_doc, message_reference, messages_body,
-    spreadsheet_ret_xml,
+    spreadsheet_of_call_param, spreadsheet_param_xml, spreadsheet_ret_xml,
 };
 mod choice;
+mod choice_rebuild;
 pub mod cmi;
 mod compose;
 pub(crate) mod composer_items;
@@ -27,6 +30,7 @@ pub mod gsearch;
 mod hierarchy;
 mod hippo;
 pub(crate) mod list_quick;
+pub(crate) use created::{PictureKind, picture_kind};
 pub(crate) use hippo::platform_text;
 pub mod host;
 pub mod misc;
@@ -35,6 +39,7 @@ pub(crate) mod pform;
 mod presentation;
 pub mod query;
 mod quick;
+mod relayout;
 mod report_cd;
 mod report_fields;
 pub(crate) mod report_form;

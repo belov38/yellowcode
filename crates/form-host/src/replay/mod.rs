@@ -275,6 +275,11 @@ fn object_of_title(title: &str) -> &str {
 }
 
 const FORM_SETTINGS: &str = "0:198ea630-fda2-4cda-8a23-f999f4c67ee6";
+const REPORT_PRINT: &str = "0:a11fe36e-0b45-4c07-80b3-2346b660a51e";
+const REPORT_SAVE: &str = "0:a6d73055-3730-42e7-8934-3145ee987141";
+const SHEET_FIND: &str = "0cf34151-92d3-42fd-954f-5938433908a4";
+const SHEET_FIND_NEXT: &str = "29fc1bfc-7bf8-4849-9b4b-3e42d12ebcbb";
+const SHEET_FIND_PREVIOUS: &str = "474180f3-c5bd-49bf-bfd4-fddb03918295";
 
 const OBJECT_DELETE: &str = "0:c32d43de-b820-49d0-bf7a-d70829f48f40";
 
@@ -1967,6 +1972,19 @@ impl<'a> Side<'a> {
                     )),
                 }
             }
+            "open"
+                if a.link
+                    .as_deref()
+                    .is_some_and(|l| l.starts_with("e1cib/command/")) =>
+            {
+                if self.interface_blocked() {
+                    return Err(
+                        "Недоступный пользователю элемент управления не может выполнять интерактивные действия.".into(),
+                    );
+                }
+                let link = a.link.clone().unwrap_or_default();
+                self.run_command_link(&link)
+            }
             "open" => {
                 if self.interface_blocked() {
                     return Err(
@@ -2421,6 +2439,32 @@ impl<'a> Side<'a> {
         self.opened.insert(0, w);
         if let Some(e) = self.pending_error.take() {
             self.opened.insert(0, e);
+        }
+        Ok(())
+    }
+
+    fn report_new_window(&mut self, k: usize) -> Result<(), String> {
+        let forms = self.forms.as_mut().ok_or("no forms")?;
+        let (form, raw) = forms.report_form_target(k, 1)?;
+        forms.set_next_form_params(raw);
+        let w = self.open_target(onec_client::FormTarget::Form(form), &[])?;
+        self.opened.insert(0, w);
+        if let Some(e) = self.pending_error.take() {
+            self.opened.insert(0, e);
+        }
+        Ok(())
+    }
+
+    fn open_report_storage(
+        &mut self,
+        k: usize,
+        t: yellowcode_core::remote::live::PlatformTarget,
+    ) -> Result<(), String> {
+        self.open_platform_target(k, t)?;
+        if let Some(new) = self.opened.first().and_then(|w| w.live)
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.note_report_storage_form(new);
         }
         Ok(())
     }
@@ -3199,6 +3243,63 @@ impl<'a> Side<'a> {
             del.item = Some(table_name);
             return self.table_delete(&del);
         }
+        if let Some(find) = view
+            .item_states
+            .iter()
+            .find(|i| i.name == item && i.tag == "button")
+            .and_then(|i| i.command.as_deref())
+            .and_then(|c| c.split_once(':'))
+            .and_then(|(id, uuid)| {
+                let id: i64 = id.parse().ok()?;
+                view.item_states
+                    .iter()
+                    .any(|f| f.id == id && f.kind.as_deref() == Some("SpreadsheetDocumentField"))
+                    .then_some(uuid)
+            })
+            .and_then(|uuid| match uuid {
+                SHEET_FIND => Some(true),
+                SHEET_FIND_NEXT | SHEET_FIND_PREVIOUS => Some(false),
+                _ => None,
+            })
+        {
+            if find {
+                self.form_settings_open = true;
+            }
+            return Ok(());
+        }
+        if let Some(cmd) = view
+            .item_states
+            .iter()
+            .find(|i| i.name == item && i.tag == "button")
+            .and_then(|i| i.command.as_deref())
+            .filter(|c| *c == REPORT_PRINT || *c == REPORT_SAVE)
+        {
+            let (rows, columns) = forms.report_result_size(k)?;
+            if cmd == REPORT_SAVE {
+                return Ok(());
+            }
+            if rows == 0 || columns == 0 {
+                let v85 = self.is_v85();
+                self.opened.insert(
+                    0,
+                    platform_message("Нет информации для вывода на печать.", v85),
+                );
+                return Ok(());
+            }
+            return Err(format!(
+                "«Печать…» of a report with a result of {rows} rows and {columns} columns: the print dialog is not \
+                 implemented"
+            ));
+        }
+        if view
+            .item_states
+            .iter()
+            .find(|i| i.name == item && i.tag == "button")
+            .and_then(|i| i.command.as_deref())
+            == Some(yellowcode_core::remote::live::REPORT_NEW_WINDOW)
+        {
+            return self.report_new_window(k);
+        }
         if command.is_none()
             && view
                 .item_states
@@ -3218,6 +3319,9 @@ impl<'a> Side<'a> {
         if command.is_none()
             && let Some(t) = forms.platform_form_target(k, item)?
         {
+            if forms.is_report_storage_command(k, item) {
+                return self.open_report_storage(k, t);
+            }
             return self.open_platform_target(k, t);
         }
         if command.is_none()
@@ -3410,6 +3514,21 @@ impl<'a> Side<'a> {
             forms.before_standard_command(k, c)?;
         }
         match command.strip_prefix("Form.StandardCommand.") {
+            Some("CompactViewMode") => forms.report_compact_view_mode(k),
+            Some("NewWindow") => self.report_new_window(k),
+            Some(
+                "LoadVariant" | "SaveVariant" | "LoadReportSettings" | "SaveReportSettings"
+                | "ReportSettings" | "ChangeVariant",
+            ) => {
+                let Some(t) = forms.platform_form_target(k, item)? else {
+                    return Err(format!(
+                        "the command {command} of a button without its command of a report is not implemented in \
+                         the replica"
+                    ));
+                };
+                self.open_report_storage(k, t)
+            }
+            Some("ClearChartAppearance") => forms.report_clear_chart_appearance(k),
             Some("ChangeHistory") => {
                 if let Some(record) = self.record_forms.get(&k).cloned() {
                     return self.record_history(k, &record);
@@ -3975,15 +4094,6 @@ impl<'a> Side<'a> {
         let k = self.opened[at]
             .live
             .ok_or("the window has no form of the configuration")?;
-        if self
-            .forms
-            .as_ref()
-            .is_some_and(|f| f.list_order_unread(k, table))
-        {
-            return Err(format!(
-                "{table}: the rows of a list ordered with no current row are not read again in the replica (not observed)"
-            ));
-        }
         let limit = a.max.unwrap_or(20) as usize;
         let mut rows = Vec::new();
         for idx in 0..limit {

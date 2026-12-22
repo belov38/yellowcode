@@ -55,9 +55,11 @@ pub use typedesc::{
     AllowedLength, AllowedSign, BinaryQualifiers, DateParts, DateQualifiers, NumberQualifiers,
     StringQualifiers, TypeDescription, cast_value, new_type_description, type_description_of,
 };
+pub use ui::color::color_of_lexical;
 pub use ui::fdoc::is_made_by_code as formatted_document_made_by_code;
 pub use ui::formatted::markup_of as formatted_string_markup;
-pub use ui::picture::picture_bytes;
+pub use ui::picture::{PictureParts, picture_bytes, picture_of_parts, picture_parts};
+pub use ui::shortcut;
 pub mod formatted_html {
     pub use crate::ui::fdoc::{
         ITEMS_HTML, Paragraph, Run, SharedParagraphs, UnseenHtml, get_html_args,

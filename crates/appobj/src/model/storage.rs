@@ -161,6 +161,10 @@ fn bind_object(o: &ObjDef, map: &StorageMap) -> Result<Option<ObjStorage>> {
 
 impl AppModel {
     pub fn bind(&mut self, map: &StorageMap) -> Result<()> {
+        self.bind_leaving(map, &[])
+    }
+
+    pub fn bind_leaving(&mut self, map: &StorageMap, unstored: &[String]) -> Result<()> {
         let mut definitions = self.objects.clone();
         for o in &mut definitions {
             if o.kind != ObjKind::ChartOfCalculationTypes {
@@ -230,7 +234,12 @@ impl AppModel {
         }
         let objects = definitions
             .iter()
-            .map(|o| bind_object(o, map))
+            .map(|o| {
+                if map.object(o.md).is_none() && unstored.contains(&full_name(o)) {
+                    return Ok(None);
+                }
+                bind_object(o, map)
+            })
             .collect::<Result<Vec<_>>>()?;
         let by_ref_number = objects
             .iter()

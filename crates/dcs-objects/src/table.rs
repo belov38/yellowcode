@@ -48,7 +48,7 @@ pub(crate) struct TablePlan {
 }
 
 pub(crate) fn title_of(f: &SetField) -> String {
-    if f.title.is_empty() {
+    if f.title.is_empty() && !f.calc {
         crate::quick::title_of_name(&f.path)
     } else {
         f.title.clone()
@@ -728,6 +728,9 @@ pub(crate) fn sorted(ex: &mut Execution, keys: &[Key], axis: &Axis) -> CallResul
 }
 
 pub(crate) fn fraction_digits(ex: &mut Execution, result: &Value, name: &str) -> CallResult<u32> {
+    if let Some(s) = query::dcs_format_scale(ex, result, name) {
+        return s;
+    }
     let columns = get(ex, result, "Колонки")?;
     let col = ex.call_method(&columns, "Найти", &mut [Arg::Val(Value::from(name))], true)?;
     if matches!(col, Value::Undefined) {

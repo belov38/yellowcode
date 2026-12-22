@@ -86,6 +86,7 @@ pub enum MdPath {
     Form(ObjId, usize),
     Command(ObjId, usize),
     Column(ObjId, usize),
+    Flag(ObjId, usize),
     Template(ObjId, usize),
     HttpUrlTemplate(usize, usize),
     HttpMethod(usize, usize, usize),

@@ -32,17 +32,15 @@ fn receive(
 ) -> Result<(), CallError> {
     let b = shared(bridge)?;
     let mut b = b.borrow_mut();
-    let Some(ask) = b.frm(form).coll_fragment(coll, id) else {
+    if b.frm(form).coll_fragment(coll, id).is_none() {
         return Ok(());
-    };
+    }
     let Some((session, run, _)) = b.form_parts(form) else {
         return Ok(());
     };
-    let answer = session
-        .fragment(&ask)
-        .map_err(|e| CallError::Exc(stop(ex, &e.to_string(), false)))?;
-    run.coll_complete(coll, &answer)
-        .map_err(|e| CallError::Exc(stop(ex, &e, false)))
+    session
+        .coll_receive(run, coll, id)
+        .map_err(|e| CallError::Exc(stop(ex, &e.to_string(), false)))
 }
 
 fn host(t: &str) -> CallError {

@@ -13,7 +13,7 @@ pub const VERSION_AT: usize = 15;
 pub enum VersionError {
     #[error("the root has no body of the configuration")]
     NoBody,
-    #[error("the body of the root has another version")]
+    #[error("the body of the root has another version ({version}, {values} values)")]
     OtherBody { version: String, values: usize },
     #[error("the position of Version in this body is not confirmed")]
     Unconfirmed,
@@ -27,7 +27,7 @@ pub fn version(root: &Node) -> Result<String, VersionError> {
     let head = body.at(0).and_then(Node::as_atom);
     if !matches!(
         (head, values),
-        (Some("53"), 49) | (Some("55"), 51) | (Some("76"), 77)
+        (Some("53"), 49) | (Some("55"), 51) | (Some("68"), 61) | (Some("76"), 77)
     ) {
         return Err(VersionError::OtherBody {
             version: head.unwrap_or("").to_owned(),

@@ -60,13 +60,14 @@ pub(super) fn spans<'a>(
         if index < first {
             return Err(read.invalid("row index order"));
         }
-        if coverage == RowCoverage::FullHeight && first < document.height {
-            let last = index
-                .min(document.height)
-                .checked_sub(1)
-                .ok_or_else(|| read.invalid("row index overflow"))?;
-            gap(&mut out, first, last, columns)?;
-        }
+        let limit = match coverage {
+            RowCoverage::FullHeight => index.min(document.height),
+            RowCoverage::Stored => index,
+        };
+        let last = limit
+            .checked_sub(1)
+            .ok_or_else(|| read.invalid("row index overflow"))?;
+        gap(&mut out, first, last, columns)?;
         out.push(RowSpan {
             begin: index,
             end: index,
@@ -83,6 +84,20 @@ pub(super) fn spans<'a>(
             .checked_sub(1)
             .ok_or_else(|| read.invalid("height"))?;
         gap(&mut out, first, last, columns)?;
+    } else if let Some(first) = next.filter(|_| coverage == RowCoverage::Stored) {
+        let mut previous = None;
+        for &row in columns.keys() {
+            if row < first || row >= document.height || previous == Some(row) {
+                continue;
+            }
+            previous = Some(row);
+            out.push(RowSpan {
+                begin: row,
+                end: row,
+                format: 0,
+                cells: Cells::Flat(&[]),
+            })?;
+        }
     }
     Ok(out)
 }

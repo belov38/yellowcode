@@ -17,6 +17,7 @@ pub(crate) struct DetailColumn {
 #[derive(Clone, Debug)]
 pub(crate) struct DetailPlan {
     pub columns: Vec<DetailColumn>,
+    pub no_fix_top: bool,
 }
 
 pub(crate) fn is_detail(ex: &mut Execution, item: &Value) -> CallResult<bool> {
@@ -81,7 +82,7 @@ pub(crate) fn plan(
         if fold(&f.column) != fold(&f.path) {
             return Err(no(&format!("поле {path} не колонка запроса")));
         }
-        let title = if f.title.is_empty() {
+        let title = if f.title.is_empty() && !f.calc {
             match synonym(ex, query, &f.column)? {
                 Some(t) => t,
                 None => crate::quick::title_of_name(&f.path),
@@ -95,77 +96,161 @@ pub(crate) fn plan(
             presentation: None,
         });
     }
-    Ok(DetailPlan { columns })
+    Ok(DetailPlan {
+        columns,
+        no_fix_top: false,
+    })
 }
 
 pub(crate) fn synonym(ex: &mut Execution, query: &str, column: &str) -> CallResult<Option<String>> {
-    let Ok(schema) = query_builder::parse(query, query_syntax::ParseMode::Dcs) else {
+    let Some((table, steps)) = column_path(query, column) else {
         return Ok(None);
-    };
-    let [query_builder::Stmt::Select(q)] = schema.batch.as_slice() else {
-        return Ok(None);
-    };
-    let [op] = q.operators.as_slice() else {
-        return Ok(None);
-    };
-    let Some(parts) = op.fields.iter().zip(&q.names).find_map(|(item, name)| {
-        let query_syntax::ast::ItemKind::Expr(e) = &item.kind else {
-            return None;
-        };
-        let p = match &e.kind {
-            query_syntax::ast::ExprKind::Path(p) => p,
-            query_syntax::ast::ExprKind::Func {
-                func,
-                args: query_syntax::ast::FuncArgs::List(args),
-                ..
-            } if *func == query_syntax::kw::Func::Sum => match args.as_slice() {
-                [a] => match &a.kind {
-                    query_syntax::ast::ExprKind::Path(p) => p,
-                    _ => return None,
-                },
-                _ => return None,
-            },
-            _ => return None,
-        };
-        let parts: Vec<String> = p.parts.iter().map(|i| i.text.to_string()).collect();
-        (fold(name.as_deref()?) == fold(column)).then_some(parts)
-    }) else {
-        return Ok(None);
-    };
-    let [alias, attr] = parts.as_slice() else {
-        return Ok(None);
-    };
-    let Some(table) = op.sources.iter().find_map(|s| {
-        let query_builder::Table::Named { path, args } = &s.table else {
-            return None;
-        };
-        if args.is_some() && path.parts.len() != 3 {
-            return None;
-        }
-        let names: Vec<String> = path.parts.iter().map(|i| i.text.to_string()).collect();
-        let own = match &s.alias {
-            Some(a) => a.name.text.to_string(),
-            None => names.last().cloned().unwrap_or_default(),
-        };
-        (fold(&own) == fold(alias)).then_some(names)
-    }) else {
-        return Ok(None);
-    };
-    let (kind, name, collections): (&String, &String, &[&str]) = match table.as_slice() {
-        [kind, name] if fold(kind) == fold("Документ") || fold(kind) == fold("Справочник") => {
-            (kind, name, &["Реквизиты"])
-        }
-        [kind, name] | [kind, name, _] if REGISTERS.iter().any(|r| fold(kind) == fold(r)) => {
-            (kind, name, &["Измерения", "Ресурсы", "Реквизиты"])
-        }
-        _ => return Ok(None),
     };
     let Ok(md) = ex.global_property("Метаданные") else {
         return Ok(None);
     };
-    let full = format!("{kind}.{name}");
-    let object = ex.call_method(
-        &md,
+    path_title(ex, &md, &table, &steps)
+}
+
+fn column_path(query: &str, column: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let schema = query_builder::parse(query, query_syntax::ParseMode::Dcs).ok()?;
+    let [query_builder::Stmt::Select(q)] = schema.batch.as_slice() else {
+        return None;
+    };
+    let op = q.operators.first()?;
+    let sources = sources_of(&op.sources);
+    let by_ref = |item: &query_syntax::ast::SelectItem| -> bool {
+        if item.alias.is_some() {
+            return false;
+        }
+        let query_syntax::ast::ItemKind::Expr(e) = &item.kind else {
+            return false;
+        };
+        let query_syntax::ast::ExprKind::Path(p) = &e.kind else {
+            return false;
+        };
+        let parts: Vec<String> = p.parts.iter().map(|i| i.text.to_string()).collect();
+        let rest = match sources
+            .iter()
+            .find(|(alias, _)| parts.first().is_some_and(|f| fold(f) == fold(alias)))
+        {
+            Some(_) => parts.get(1..).unwrap_or_default(),
+            None => parts.as_slice(),
+        };
+        match rest.split_first() {
+            Some((h, tail)) if fold(h) == fold("Ссылка") && !tail.is_empty() => {
+                fold(&tail.concat()) == fold(column)
+            }
+            _ => false,
+        }
+    };
+    let (item, name) = op
+        .fields
+        .iter()
+        .zip(&q.names)
+        .find(|(_, n)| n.as_deref().is_some_and(|n| fold(n) == fold(column)))
+        .or_else(|| op.fields.iter().zip(&q.names).find(|(i, _)| by_ref(i)))?;
+    let query_syntax::ast::ItemKind::Expr(e) = &item.kind else {
+        return None;
+    };
+    let p = match &e.kind {
+        query_syntax::ast::ExprKind::Path(p) => p,
+        query_syntax::ast::ExprKind::Func {
+            func:
+                query_syntax::kw::Func::Sum
+                | query_syntax::kw::Func::Count
+                | query_syntax::kw::Func::Min
+                | query_syntax::kw::Func::Max
+                | query_syntax::kw::Func::Avg,
+            args: query_syntax::ast::FuncArgs::List(args),
+            ..
+        } => match args.as_slice() {
+            [a] => match &a.kind {
+                query_syntax::ast::ExprKind::Path(p) => p,
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let parts: Vec<String> = p.parts.iter().map(|i| i.text.to_string()).collect();
+    let (table, steps): (Vec<String>, Vec<String>) = match sources
+        .iter()
+        .find(|(alias, _)| parts.first().is_some_and(|f| fold(f) == fold(alias)))
+    {
+        Some((_, t)) if parts.len() > 1 => (t.clone(), parts.get(1..)?.to_vec()),
+        _ => match sources.as_slice() {
+            [(_, t)] => (t.clone(), parts.clone()),
+            _ => return None,
+        },
+    };
+    if item.alias.is_some() {
+        let derived = steps.concat();
+        let without_ref = match steps.split_first() {
+            Some((h, rest)) if fold(h) == fold("Ссылка") && !rest.is_empty() => rest.concat(),
+            _ => derived.clone(),
+        };
+        let n = name.as_deref().unwrap_or_default();
+        if fold(n) != fold(&derived) && fold(n) != fold(&without_ref) {
+            return None;
+        }
+    }
+    Some((table, steps))
+}
+
+fn sources_of(sources: &[query_builder::Source]) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for s in sources {
+        if let query_builder::Table::Named { path, .. } = &s.table {
+            let names: Vec<String> = path.parts.iter().map(|i| i.text.to_string()).collect();
+            let own = match &s.alias {
+                Some(a) => a.name.text.to_string(),
+                None => names.last().cloned().unwrap_or_default(),
+            };
+            out.push((own, names));
+        }
+        let rights: Vec<query_builder::Source> = s.joins.iter().map(|j| j.right.clone()).collect();
+        out.extend(sources_of(&rights));
+    }
+    out
+}
+
+const OBJECTS: [&str; 9] = [
+    "Справочник",
+    "Документ",
+    "ПланВидовХарактеристик",
+    "ПланСчетов",
+    "ПланВидовРасчета",
+    "ПланОбмена",
+    "БизнесПроцесс",
+    "Задача",
+    "Перечисление",
+];
+
+const ACCUMULATION_COLUMNS: [(&str, &str); 6] = [
+    ("НачальныйОстаток", "Начальный остаток"),
+    ("КонечныйОстаток", "Конечный остаток"),
+    ("Остаток", "Остаток"),
+    ("Оборот", "Оборот"),
+    ("Приход", "Приход"),
+    ("Расход", "Расход"),
+];
+
+fn path_title(
+    ex: &mut Execution,
+    md: &Value,
+    table: &[String],
+    steps: &[String],
+) -> CallResult<Option<String>> {
+    let Some(kind) = table.first() else {
+        return Ok(None);
+    };
+    let full = match table.get(..2) {
+        Some([k, n]) => format!("{k}.{n}"),
+        _ => return Ok(None),
+    };
+    let mut object = ex.call_method(
+        md,
         "НайтиПоПолномуИмени",
         &mut [Arg::Val(Value::from(full.as_str()))],
         true,
@@ -173,27 +258,217 @@ pub(crate) fn synonym(ex: &mut Execution, query: &str, column: &str) -> CallResu
     if matches!(object, Value::Undefined) {
         return Ok(None);
     }
-    let mut a = Value::Undefined;
-    for c in collections {
-        let Ok(attrs) = ex.get_member(&object, c) else {
-            continue;
-        };
-        a = ex.call_method(
-            &attrs,
-            "Найти",
-            &mut [Arg::Val(Value::from(attr.as_str()))],
-            true,
-        )?;
-        if !matches!(a, Value::Undefined) {
-            break;
+    let mut steps = steps;
+    let mut titles = Vec::new();
+    if OBJECTS.iter().any(|o| fold(o) == fold(kind)) {
+        match table.get(2) {
+            None => {}
+            Some(ts) => {
+                let Some((first, rest)) = steps.split_first() else {
+                    return Ok(None);
+                };
+                if fold(first) == fold("Ссылка") {
+                    if !rest.is_empty() {
+                        steps = rest;
+                    } else {
+                        return Ok(Some("Ссылка".to_string()));
+                    }
+                } else {
+                    let sections = get(ex, &object, "ТабличныеЧасти")?;
+                    let section = ex.call_method(
+                        &sections,
+                        "Найти",
+                        &mut [Arg::Val(Value::from(ts.as_str()))],
+                        true,
+                    )?;
+                    if matches!(section, Value::Undefined) {
+                        return Ok(None);
+                    }
+                    let Some((title, next)) = field_of(ex, md, &section, first, &["Реквизиты"])?
+                    else {
+                        return Ok(None);
+                    };
+                    titles.push(title);
+                    steps = rest;
+                    match next {
+                        Some(o) => object = o,
+                        None if steps.is_empty() => return Ok(Some(titles.join("."))),
+                        None => return Ok(None),
+                    }
+                }
+            }
         }
-    }
-    if matches!(a, Value::Undefined) {
+    } else if fold(kind) == fold("ЖурналДокументов") {
+        let [first] = steps else {
+            return Ok(None);
+        };
+        return Ok(field_of(ex, md, &object, first, &["Графы"])?.map(|(t, _)| t));
+    } else if REGISTERS.iter().any(|r| fold(r) == fold(kind)) {
+        let [first] = steps else {
+            return register_path(ex, md, &object, steps);
+        };
+        if fold(kind) == fold("РегистрНакопления") && table.len() == 3 {
+            let resources = get(ex, &object, "Ресурсы")?;
+            for (suffix, text) in ACCUMULATION_COLUMNS {
+                let Some(base) = strip_suffix_fold(first, suffix) else {
+                    continue;
+                };
+                let r = ex.call_method(
+                    &resources,
+                    "Найти",
+                    &mut [Arg::Val(Value::from(base))],
+                    true,
+                )?;
+                if !matches!(r, Value::Undefined) {
+                    let p = presentation(ex, &r)?;
+                    return Ok(Some(format!("{p} {text}")));
+                }
+            }
+        }
+        return register_path(ex, md, &object, steps);
+    } else {
         return Ok(None);
     }
-    let s = get(ex, &a, "Синоним")?;
+    if titles.is_empty()
+        && let Some((first, rest)) = steps.split_first()
+        && fold(first) == fold("Ссылка")
+        && !rest.is_empty()
+    {
+        steps = rest;
+    }
+    object_path(ex, md, object, steps, titles)
+}
+
+fn register_path(
+    ex: &mut Execution,
+    md: &Value,
+    object: &Value,
+    steps: &[String],
+) -> CallResult<Option<String>> {
+    let Some((first, rest)) = steps.split_first() else {
+        return Ok(None);
+    };
+    let Some((title, next)) = field_of(
+        ex,
+        md,
+        object,
+        first,
+        &["Измерения", "Ресурсы", "Реквизиты"],
+    )?
+    else {
+        return Ok(None);
+    };
+    match next {
+        Some(o) => object_path(ex, md, o, rest, vec![title]),
+        None if rest.is_empty() => Ok(Some(title)),
+        None => Ok(None),
+    }
+}
+
+fn object_path(
+    ex: &mut Execution,
+    md: &Value,
+    mut object: Value,
+    steps: &[String],
+    mut titles: Vec<String>,
+) -> CallResult<Option<String>> {
+    for (i, step) in steps.iter().enumerate() {
+        let Some((title, next)) = field_of(ex, md, &object, step, &["Реквизиты"])? else {
+            return Ok(None);
+        };
+        titles.push(title);
+        match next {
+            Some(o) => object = o,
+            None if i + 1 == steps.len() => {}
+            None => return Ok(None),
+        }
+    }
+    Ok((!titles.is_empty()).then(|| titles.join(".")))
+}
+
+fn field_of(
+    ex: &mut Execution,
+    md: &Value,
+    object: &Value,
+    name: &str,
+    collections: &[&str],
+) -> CallResult<Option<(String, Option<Value>)>> {
+    for c in collections {
+        let Ok(attrs) = ex.get_member(object, c) else {
+            continue;
+        };
+        let a = ex.call_method(&attrs, "Найти", &mut [Arg::Val(Value::from(name))], true)?;
+        if matches!(a, Value::Undefined) {
+            continue;
+        }
+        let title = presentation(ex, &a)?;
+        let next = match ex.get_member(&a, "Тип") {
+            Ok(td) => {
+                let types = bsl_stdlib::type_description_of(&td)
+                    .map(|t| t.types().to_vec())
+                    .unwrap_or_default();
+                match types.as_slice() {
+                    [t] => {
+                        let o = ex.call_method(
+                            md,
+                            "НайтиПоТипу",
+                            &mut [Arg::Val(Value::Type(*t))],
+                            true,
+                        )?;
+                        (!matches!(o, Value::Undefined)).then_some(o)
+                    }
+                    _ => None,
+                }
+            }
+            Err(_) => None,
+        };
+        return Ok(Some((title, next)));
+    }
+    if STANDARD.iter().any(|s| fold(s) == fold(name)) {
+        let next = (fold(name) == fold("Ссылка")).then(|| object.clone());
+        return Ok(Some((crate::quick::title_of_name(name), next)));
+    }
+    Ok(None)
+}
+
+const STANDARD: [&str; 16] = [
+    "Ссылка",
+    "Дата",
+    "Номер",
+    "Наименование",
+    "Код",
+    "Проведен",
+    "ПометкаУдаления",
+    "Владелец",
+    "Родитель",
+    "ЭтоГруппа",
+    "НомерСтроки",
+    "Период",
+    "Регистратор",
+    "ВидДвижения",
+    "Активность",
+    "Предопределенный",
+];
+
+fn presentation(ex: &mut Execution, o: &Value) -> CallResult<String> {
+    let s = get(ex, o, "Синоним")?;
     let s = ex.present(&s)?.to_string_lossy();
-    Ok((!s.is_empty()).then_some(s))
+    if !s.trim().is_empty() {
+        return Ok(s);
+    }
+    let n = get(ex, o, "Имя")?;
+    Ok(ex.present(&n)?.to_string_lossy())
+}
+
+fn strip_suffix_fold<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let n = s.chars().count();
+    let m = suffix.chars().count();
+    if n <= m {
+        return None;
+    }
+    let cut = s.char_indices().nth(n - m).map(|(i, _)| i)?;
+    let (base, end) = s.split_at(cut);
+    (fold(end) == fold(suffix)).then_some(base)
 }
 
 const REGISTERS: [&str; 4] = [
@@ -278,9 +553,11 @@ fn width_of<'a>(title: &str, texts: impl Iterator<Item = &'a str>) -> u32 {
 }
 
 pub(crate) fn write(
+    ex: &mut Execution,
     doc: &Value,
     d: &DetailPlan,
     c: &Computed,
+    title: Option<&str>,
     details: Option<&crate::details::DetailsData>,
 ) -> CallResult<()> {
     let id = || -> Option<u32> { details.map(crate::details::DetailsData::new_number) };
@@ -324,11 +601,12 @@ pub(crate) fn write(
             .cells
             .insert(u32::try_from(col).unwrap_or(u32::MAX), cell);
     };
+    let top = crate::output::head_block(ex, &mut sheet, title, &[], None, false)?;
     let _group = id();
     for (i, col) in d.columns.iter().enumerate() {
-        put(&mut sheet, 0, i, &col.title, &header, None);
+        put(&mut sheet, top, i, &col.title, &header, None);
     }
-    let mut r = 1u32;
+    let mut r = top + 1;
     for (ri, row) in c.rows.iter().enumerate() {
         for (i, text) in row.iter().enumerate() {
             let Some(fmt) = looks.get(i) else { continue };
@@ -373,16 +651,7 @@ pub(crate) fn write(
     sheet.columns.push(columns);
     sheet.other.push((
         "viewSettings".to_string(),
-        "<viewSettings><currentColumn>0</currentColumn><currentRow>0</currentRow><scale>100</scale>\
-<showGrid>true</showGrid><showHeaders>true</showHeaders><showNames>false</showNames><showGroups>true</showGroups>\
-<showGroupsText>true</showGroupsText><showPageBreaks>false</showPageBreaks><blackAndWhite>false</blackAndWhite>\
-<fixedRow>1</fixedRow><fixationPointColumn>0</fixationPointColumn>\
-<fixationPointRow>0</fixationPointRow><topFixationPointColumn>0</topFixationPointColumn>\
-<topFixationPointRow>0</topFixationPointRow><screenBeginPointColumn>0</screenBeginPointColumn>\
-<screenBeginPointRow>0</screenBeginPointRow><showNamedRowsAndColumns>false</showNamedRowsAndColumns>\
-<showNamedRowsAndColumnsText>false</showNamedRowsAndColumnsText><currentLanguage/>\
-<showComments>false</showComments></viewSettings>"
-            .to_string(),
+        crate::group::view_settings(if d.no_fix_top { 0 } else { top + 1 }),
     ));
     sheet.other.push((
         "savedPicturesDensity".to_string(),

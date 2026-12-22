@@ -106,6 +106,11 @@ impl MdKey {
                     put(o.0);
                     put(idx(i));
                 }
+                MdPath::Flag(o, i) => {
+                    put(20);
+                    put(o.0);
+                    put(idx(i));
+                }
                 MdPath::HttpUrlTemplate(s, u) => {
                     put(14);
                     put(idx(s));

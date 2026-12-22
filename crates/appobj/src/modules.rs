@@ -65,6 +65,7 @@ fn kind_bytes(k: ModuleKind) -> [u8; 10] {
 pub enum ModuleError {
     InvalidRef(ModuleRef),
     Compile(CompileError),
+    Unrestored(String),
 }
 
 #[derive(Default)]
@@ -96,6 +97,7 @@ impl CompileCache {
 enum Source {
     Config(usize),
     Extension(Box<ExtSource>),
+    Unrestored,
 }
 
 struct ExtSource {
@@ -302,6 +304,57 @@ impl Modules {
         }
     }
 
+    pub fn with_unrestored(mut self, model: &AppModel, paths: &[String]) -> Modules {
+        for path in paths {
+            let mut parts = path.splitn(3, '.');
+            let (Some(kind), Some(name), Some(module)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let (kind, owner, ru) = if kind == "CommonModule" && module == "Module" {
+                (
+                    ModuleKind::Common(Default::default()),
+                    None,
+                    format!("ОбщийМодуль.{name}.Модуль"),
+                )
+            } else {
+                let Some(def) = model
+                    .objects
+                    .iter()
+                    .find(|d| d.kind.name(Lang::En) == kind && d.name == name)
+                else {
+                    continue;
+                };
+                let (kind, suffix) = match module {
+                    "ObjectModule" => (ModuleKind::Object, "МодульОбъекта"),
+                    "ManagerModule" => (ModuleKind::Manager, "МодульМенеджера"),
+                    "RecordSetModule" => (ModuleKind::RecordSet, "МодульНабораЗаписей"),
+                    "ValueManagerModule" => (ModuleKind::ValueManager, "МодульМенеджераЗначения"),
+                    _ => continue,
+                };
+                (
+                    kind,
+                    Some(def.id),
+                    format!("{}.{name}.{suffix}", def.kind.name(Lang::Ru)),
+                )
+            };
+            if self.by_name.contains_key(&fold_name(&ru)) {
+                continue;
+            }
+            let idx = self.entries.len() as u32;
+            self.by_name.insert(fold_name(&ru), idx);
+            self.by_name.entry(fold_name(path)).or_insert(idx);
+            self.entries.push(Entry {
+                source: Source::Unrestored,
+                name: ru,
+                kind,
+                owner,
+                compiled: OnceLock::new(),
+            });
+        }
+        self
+    }
+
     pub fn with_extensions(mut self, model: &AppModel, facts: &[crate::ExtensionFacts]) -> Modules {
         let mut order: Vec<usize> = (0..facts.len()).collect();
         order.sort_by_key(|&i| match facts.get(i).map(|e| &e.row) {
@@ -422,7 +475,7 @@ impl Modules {
     pub(crate) fn layer_base(&self, m: ModuleRef) -> Option<ModuleRef> {
         match &self.entry(m)?.source {
             Source::Extension(x) => x.base_ref,
-            Source::Config(_) => None,
+            Source::Config(_) | Source::Unrestored => None,
         }
     }
 
@@ -441,7 +494,7 @@ impl Modules {
     pub(crate) fn extension_of(&self, m: ModuleRef) -> Option<(usize, &str)> {
         match &self.entry(m)?.source {
             Source::Extension(x) => Some((x.facts, x.extension.as_str())),
-            Source::Config(_) => None,
+            Source::Config(_) | Source::Unrestored => None,
         }
     }
 
@@ -560,6 +613,9 @@ impl Modules {
 
     pub fn compiled(&self, m: ModuleRef) -> Got {
         let e = self.entry(m).ok_or(ModuleError::InvalidRef(m))?;
+        if let Source::Unrestored = &e.source {
+            return Err(ModuleError::Unrestored(e.name.clone()));
+        }
         e.compiled
             .get_or_init(|| self.compile_entry(e))
             .clone()
@@ -569,6 +625,7 @@ impl Modules {
     fn compile_entry(&self, e: &Entry) -> Compiled {
         let (text, extension) = match &e.source {
             Source::Config(at) => (self.names.module_at(*at).map_or(&[][..], |s| s.text), None),
+            Source::Unrestored => (&[][..], None),
             Source::Extension(x) => (x.text.as_bytes(), Some(&**x)),
         };
         let mut methods = HashSet::new();
@@ -633,6 +690,7 @@ impl Modules {
                 None => Err(invalid_ref(m)),
             },
             Err(ModuleError::InvalidRef(r)) => Err(invalid_ref(r)),
+            Err(ModuleError::Unrestored(name)) => Err(internal_error(unrestored_text(&name))),
         }
     }
 
@@ -650,6 +708,14 @@ impl Modules {
         m: ModuleRef,
         ctx: ModuleContext,
     ) -> Result<ModuleInstanceRef, Exception> {
+        if let Some(Entry {
+            source: Source::Unrestored,
+            name,
+            ..
+        }) = self.entry(m)
+        {
+            return Err(ex.error(unrestored_refusal(name)));
+        }
         let c = self.compiled_or_fatal(m, ex.lang())?;
         let copy = same_context(&ctx);
         let inst = ex.instantiate(&c, ctx)?;
@@ -698,6 +764,9 @@ impl Modules {
                     return Err(self.layer_refusal(ex, m, &why));
                 }
                 Err(ModuleError::InvalidRef(r)) => return Err(invalid_ref(r)),
+                Err(ModuleError::Unrestored(name)) => {
+                    return Err(ex.error(unrestored_refusal(&name)));
+                }
             };
             let layer = layers.len();
             for (k, code) in compiled.methods.iter().enumerate() {
@@ -824,7 +893,9 @@ impl Modules {
         self.entries
             .iter()
             .position(|e| {
-                e.owner == Some(obj) && e.kind == want && matches!(e.source, Source::Config(_))
+                e.owner == Some(obj)
+                    && e.kind == want
+                    && matches!(e.source, Source::Config(_) | Source::Unrestored)
             })
             .map(|i| ModuleRef(i as u32))
     }
@@ -859,6 +930,20 @@ fn duplicate_global_export(name: &str, lang: Lang) -> Exception {
         text: text.to_owned(),
         cause: Some(std::rc::Rc::new(cause)),
     }))
+}
+
+pub(crate) fn unrestored_refusal(name: &str) -> bsl_vm::HostError {
+    let mut e = bsl_vm::HostError::not_implemented(name, "");
+    e.msg = bsl_vm::HostError::text(
+        &unrestored_text(name),
+        &format!("Not implemented in the replica ({name}: the text of the module is not restored from its image)"),
+    )
+    .msg;
+    e
+}
+
+fn unrestored_text(name: &str) -> String {
+    format!("Не реализовано в реплике ({name}: текст модуля не восстановлен из образа)")
 }
 
 fn invalid_ref(m: ModuleRef) -> Exception {

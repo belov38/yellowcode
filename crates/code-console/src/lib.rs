@@ -18,6 +18,7 @@ mod console;
 mod job;
 mod report;
 
+pub use appobj::register_xml_strings;
 pub use console::{BUSY, CodeConsole, ConsoleInfo, INTERNAL, SessionMode};
 pub use job::{CodeJobState, CodeJobStatus, CodeJobs, KEEP, MAX_TEXT_BYTES};
 pub use report::{CodeError, MessageOut, Outcome, RunReport, StackOut};

@@ -19,7 +19,10 @@ pub use onec_client::value::{
     Array, Date, Decimal, EnumRef, Kind, MAX_DEPTH, Map, Ref, Structure, TypeName, UiPart, Uuid,
     Value,
 };
-pub use onec_client::xml::{XmlError, build_call_response, parse_call_request};
+pub use onec_client::xml::{
+    CallParam, CallPart, XmlError, build_call_response, build_call_response_parts,
+    parse_call_request, parse_call_request_parts,
+};
 pub use sha1::Sha1;
 pub use sha2::{Digest, Sha256};
 
@@ -27,6 +30,7 @@ pub struct FileBase {
     base: Arc<infobase::Infobase>,
     config: Arc<mdconf::Configuration>,
     dir: std::path::PathBuf,
+    unrestored: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +198,16 @@ impl FileBase {
             base: Arc::new(base),
             config,
             dir,
+            unrestored: Vec::new(),
         })
+    }
+
+    pub fn set_unrestored_modules(&mut self, modules: Vec<String>) {
+        self.unrestored = modules;
+    }
+
+    pub fn unrestored_modules(&self) -> &[String] {
+        &self.unrestored
     }
 
     pub fn store(&self) -> Arc<dyn ibschema::store::Store> {

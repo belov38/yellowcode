@@ -3094,7 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.58"
+version = "0.1.0-alpha.59"
 dependencies = [
  "cf-fixtures",
  "dunce",

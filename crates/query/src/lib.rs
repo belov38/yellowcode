@@ -11,10 +11,13 @@
 mod host;
 pub use host::{PresentationException, QueryHost, QueryHostProvider, VmExecHost};
 mod dcs;
+mod dcs_lineage;
+pub use dcs_lineage::SourceField;
 mod errors;
 mod query_obj;
 pub mod schema;
 pub use dcs::{DcsQueryShape, dcs_query_shape};
+pub use result_obj::dcs_format_scale;
 
 pub fn register(reg: &mut bsl_vm::Registry, provider: std::sync::Arc<dyn QueryHostProvider>) {
     use bsl_vm::TypeImpl;

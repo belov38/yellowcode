@@ -10,6 +10,7 @@ use crate::value::{
 const NS_APP: &str = "http://v8.1c.ru/8.2/managed-application/core";
 const APP_ENUMS: &[&str] = &["ErrorReportingMode"];
 const NS_STYLE: &str = "http://v8.1c.ru/8.1/data/ui/style";
+const NS_SYS_FONTS: &str = "http://v8.1c.ru/8.1/data/ui/fonts/system";
 const NS_MODULES: &str = "http://v8.1c.ru/8.2/managed-application/modules";
 const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
@@ -271,9 +272,13 @@ fn value_in(n: Node, depth: usize, implied: Option<&TypeName>) -> Result<Value, 
         if let Some(ty) = n
             .attribute((NS_XSI, "type"))
             .and_then(|q| resolve_qname(n, q))
-            .filter(|t| t.ns() == crate::tabular::NS_UI && t.local() == "Font")
+            .filter(|t| t.ns() == crate::tabular::NS_UI)
         {
-            return font_of(n, &ty);
+            match ty.local() {
+                "Font" => return font_of(n, &ty),
+                "Border" => return border_of(n),
+                _ => {}
+            }
         }
         return Err(XmlError::Shape(format!(
             "attribute {} on <{local}>",
@@ -538,6 +543,7 @@ const COLOR_NAMESPACES: &[&str] = &[
     "http://v8.1c.ru/8.1/data/ui/colors/web",
     NS_STYLE,
     "http://v8.1c.ru/8.1/data/ui/colors/palette",
+    "http://v8.1c.ru/8.1/data/ui/colors/windows",
 ];
 
 fn font_of(n: Node, ty: &TypeName) -> Result<Value, XmlError> {
@@ -562,10 +568,12 @@ fn font_of(n: Node, ty: &TypeName) -> Result<Value, XmlError> {
         }
         let part = if a.name() == "ref" {
             match resolve_qname(n, a.value()) {
-                Some(t) if t.ns() == NS_STYLE && a.value().contains(':') => UiPart::Name {
-                    ns: t.ns().to_string(),
-                    local: t.local().to_string(),
-                },
+                Some(t) if matches!(t.ns(), NS_STYLE | NS_SYS_FONTS) && a.value().contains(':') => {
+                    UiPart::Name {
+                        ns: t.ns().to_string(),
+                        local: t.local().to_string(),
+                    }
+                }
                 _ => {
                     return Err(XmlError::UnsupportedType(format!(
                         "{{{}}}{} with ref {:?}",
@@ -584,6 +592,55 @@ fn font_of(n: Node, ty: &TypeName) -> Result<Value, XmlError> {
         local: "Font".into(),
         attrs,
         text: None,
+    })
+}
+
+fn border_of(n: Node) -> Result<Value, XmlError> {
+    let bad = |what: &str| {
+        XmlError::UnsupportedType(format!("{{{}}}Border with {what}", crate::tabular::NS_UI))
+    };
+    let mut attrs = Vec::new();
+    for a in n.attributes() {
+        if a.namespace() == Some(NS_XSI) && a.name() == "type" {
+            continue;
+        }
+        if a.namespace().is_some() || a.name() != "width" {
+            return Err(bad(&format!("the attribute {}", a.name())));
+        }
+        attrs.push(("width".to_string(), UiPart::Plain(a.value().to_string())));
+    }
+    let mut style = None;
+    for c in n.children() {
+        if c.is_text() && c.text().unwrap_or("").trim().is_empty() {
+            continue;
+        }
+        let of_style = c.is_element()
+            && c.tag_name().namespace() == Some(crate::tabular::NS_UI)
+            && c.tag_name().name() == "style"
+            && c.attributes()
+                .all(|a| a.namespace() == Some(NS_XSI) && a.name() == "type")
+            && c.attribute((NS_XSI, "type"))
+                .and_then(|q| resolve_qname(c, q))
+                .is_some_and(|t| {
+                    t.ns() == crate::tabular::NS_UI && t.local() == "ControlBorderType"
+                });
+        if !of_style || style.is_some() {
+            return Err(bad("content not seen"));
+        }
+        let text = leaf_text(c)?;
+        if text.is_empty() {
+            return Err(bad("an empty style"));
+        }
+        style = Some(UiPart::Name {
+            ns: crate::tabular::NS_UI.to_string(),
+            local: text.into_owned(),
+        });
+    }
+    let style = style.ok_or_else(|| bad("no style"))?;
+    Ok(Value::Ui {
+        local: "Border".into(),
+        attrs,
+        text: Some(style),
     })
 }
 
@@ -1168,6 +1225,28 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ",
 }
 
 pub fn parse_call_request(body: &[u8]) -> Result<(String, Vec<Option<Value>>), XmlError> {
+    let (name, params) = parse_call_request_parts(body)?;
+    let mut out = Vec::with_capacity(params.len());
+    for p in params {
+        out.push(match p {
+            CallParam::Value(v) => v,
+            CallParam::SpreadsheetDocument(_) => {
+                return Err(XmlError::UnsupportedType(format!(
+                    "{{{NS_SPREADSHEET}}}SpreadsheetDocument"
+                )));
+            }
+        });
+    }
+    Ok((name, out))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallParam {
+    Value(Option<Value>),
+    SpreadsheetDocument(String),
+}
+
+pub fn parse_call_request_parts(body: &[u8]) -> Result<(String, Vec<CallParam>), XmlError> {
     let text = value_text(body);
     let doc = Document::parse(&text)?;
     let root = doc.root_element();
@@ -1190,7 +1269,13 @@ pub fn parse_call_request(body: &[u8]) -> Result<(String, Vec<Option<Value>>), X
             )));
         }
         let omitted = n.attributes().len() == 0 && !n.has_children();
-        params.push(if omitted { None } else { Some(value_of(n)?) });
+        params.push(if omitted {
+            CallParam::Value(None)
+        } else if spreadsheet(n) {
+            CallParam::SpreadsheetDocument(as_form_value(&doc, n))
+        } else {
+            CallParam::Value(Some(value_of(n)?))
+        });
     }
     Ok((name.to_string(), params))
 }
@@ -1200,7 +1285,47 @@ pub fn build_call_response(
     ret: Option<&Value>,
     params: &[Option<Value>],
 ) -> Result<Vec<u8>, XmlError> {
-    if !ret.is_none_or(fits_depth) || !params.iter().flatten().all(fits_depth) {
+    let params: Vec<Option<CallPart<'_>>> = params
+        .iter()
+        .map(|p| p.as_ref().map(CallPart::Value))
+        .collect();
+    build_call_response_parts(name, ret.map(CallPart::Value), &params)
+}
+
+thread_local! {
+    static SERVER_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ServerWrites(bool);
+
+impl ServerWrites {
+    fn enter() -> Self {
+        Self(SERVER_WRITES.with(|w| w.replace(true)))
+    }
+}
+
+impl Drop for ServerWrites {
+    fn drop(&mut self) {
+        SERVER_WRITES.with(|w| w.set(self.0));
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CallPart<'a> {
+    Value(&'a Value),
+    Raw(&'a str),
+}
+
+pub fn build_call_response_parts(
+    name: &str,
+    ret: Option<CallPart<'_>>,
+    params: &[Option<CallPart<'_>>],
+) -> Result<Vec<u8>, XmlError> {
+    let fits = |p: &CallPart<'_>| match p {
+        CallPart::Value(v) => fits_depth(v),
+        CallPart::Raw(_) => true,
+    };
+    if !ret.as_ref().is_none_or(fits) || !params.iter().flatten().all(fits) {
         return Err(XmlError::TooDeep);
     }
     let mut r = String::from(
@@ -1219,12 +1344,16 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ",
         return Ok(r.into_bytes());
     }
     r.push('>');
-    if let Some(v) = ret {
-        push_value(&mut r, "m:ret", v);
+    let _server = ServerWrites::enter();
+    match ret {
+        Some(CallPart::Value(v)) => push_value(&mut r, "m:ret", v),
+        Some(CallPart::Raw(x)) => r.push_str(x),
+        None => {}
     }
     for p in params {
         match p {
-            Some(v) => push_param(&mut r, v),
+            Some(CallPart::Value(v)) => push_param(&mut r, v),
+            Some(CallPart::Raw(x)) => r.push_str(x),
             None => r.push_str("<m:param/>"),
         }
     }
@@ -1253,7 +1382,7 @@ pub(crate) fn value_list_content(l: &crate::tabular::ValueList) -> String {
     r
 }
 
-pub(crate) fn value_element(elem: &str, v: &Value) -> Result<String, XmlError> {
+pub fn value_element(elem: &str, v: &Value) -> Result<String, XmlError> {
     if !fits_depth(v) {
         return Err(XmlError::TooDeep);
     }
@@ -1284,16 +1413,58 @@ fn push_value(r: &mut String, elem: &str, v: &Value) {
 }
 
 fn push_value_as(r: &mut String, elem: &str, v: &Value, implied: Option<&TypeName>) {
+    if matches!(v, Value::Omitted) {
+        r.push_str(&format!("<{elem}/>"));
+        return;
+    }
     let Some(ty) = v.type_name() else {
         r.push_str(&format!("<{elem} xsi:nil=\"true\"/>"));
         return;
     };
+    if let Value::ErrorInfo(exception) = v {
+        let head = format!(
+            "<{elem} xmlns:lfexc=\"{}\" xsi:type=\"lfexc:BSLExceptionValue\"",
+            crate::value::NS_LOGFORM_EXCEPTION
+        );
+        match exception {
+            Some(x) => r.push_str(&format!("{head}>{x}</{elem}>")),
+            None => r.push_str(&format!("{head}/>")),
+        }
+        return;
+    }
     if let Value::Picture(name) = v {
         let (decl, qname) = qname_of(&ty, "d3p1");
-        let prefix = qname.split_once(':').map_or("", |(p, _)| p);
+        let reference = if SERVER_WRITES.with(std::cell::Cell::get) {
+            format!("{}:{name}", qname.split_once(':').map_or("", |(p, _)| p))
+        } else {
+            format!("{{{}}}{name}", ty.ns())
+        };
         r.push_str(&format!(
-            "<{elem}{decl} xsi:type=\"{qname}\" t=\"false\" ref=\"{prefix}:{}\"/>",
-            escape_attr(name)
+            "<{elem}{decl} xsi:type=\"{qname}\" t=\"false\" ref=\"{}\"/>",
+            escape_attr(&reference)
+        ));
+        return;
+    }
+    if let Value::Ui {
+        local,
+        attrs,
+        text: Some(UiPart::Name { ns, local: style }),
+    } = v
+        && local == "Border"
+        && ns == crate::tabular::NS_UI
+    {
+        let attrs: String = attrs
+            .iter()
+            .map(|(k, a)| match a {
+                UiPart::Plain(t) => format!(" {k}=\"{}\"", escape_attr(t)),
+                UiPart::Name { local, .. } => format!(" {k}=\"{}\"", escape_attr(local)),
+            })
+            .collect();
+        r.push_str(&format!(
+            "<{elem} xmlns:d3p1=\"{}\" xsi:type=\"d3p1:Border\"{attrs}><d3p1:style \
+xsi:type=\"d3p1:ControlBorderType\">{}</d3p1:style></{elem}>",
+            crate::tabular::NS_UI,
+            escape_text(style)
         ));
         return;
     }
@@ -1303,17 +1474,22 @@ fn push_value_as(r: &mut String, elem: &str, v: &Value, implied: Option<&TypeNam
             match part {
                 UiPart::Plain(t) => t.clone(),
                 UiPart::Name { ns, local } => {
-                    let style = attr && ns == NS_STYLE;
-                    let found = prefixes
-                        .iter()
-                        .find(|(n, p)| n == ns && (p == "style") == style);
+                    let own = match ns.as_str() {
+                        NS_STYLE if attr => Some("style"),
+                        NS_SYS_FONTS if attr => Some("sys"),
+                        _ => None,
+                    };
+                    let named = |p: &str| p == "style" || p == "sys";
+                    let found = prefixes.iter().find(|(n, p)| {
+                        n == ns && (Some(p.as_str()) == own || (own.is_none() && !named(p)))
+                    });
                     let prefix = match found {
                         Some((_, p)) => p.clone(),
                         None => {
-                            let p = if style {
-                                "style".to_string()
+                            let p = if let Some(own) = own {
+                                own.to_string()
                             } else {
-                                let others = prefixes.iter().filter(|(_, p)| p != "style").count();
+                                let others = prefixes.iter().filter(|(_, p)| !named(p)).count();
                                 format!("d3p{}", others + 2)
                             };
                             prefixes.push((ns.clone(), p.clone()));

@@ -162,6 +162,22 @@ pub fn restore(
 pub struct ReplicaRestorer {
     report: Option<RoundtripReport>,
     warnings: Mutex<Vec<String>>,
+    restore: bool,
+    restored: Mutex<Vec<String>>,
+    unrestored: Mutex<Vec<String>>,
+}
+
+fn push(list: &Mutex<Vec<String>>, line: String) {
+    match list.lock() {
+        Ok(mut w) => w.push(line),
+        Err(poisoned) => poisoned.into_inner().push(line),
+    }
+}
+
+fn read(list: &Mutex<Vec<String>>) -> Vec<String> {
+    list.lock()
+        .map(|w| w.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
 }
 
 impl ReplicaRestorer {
@@ -169,21 +185,33 @@ impl ReplicaRestorer {
         ReplicaRestorer {
             report,
             warnings: Mutex::new(Vec::new()),
+            restore: true,
+            restored: Mutex::new(Vec::new()),
+            unrestored: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn refusing() -> Self {
+        ReplicaRestorer {
+            restore: false,
+            ..Self::new(None)
         }
     }
 
     pub fn warnings(&self) -> Vec<String> {
-        self.warnings
-            .lock()
-            .map(|w| w.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+        read(&self.warnings)
+    }
+
+    pub fn restored(&self) -> Vec<String> {
+        read(&self.restored)
+    }
+
+    pub fn unrestored(&self) -> Vec<String> {
+        read(&self.unrestored)
     }
 
     fn warn(&self, line: String) {
-        match self.warnings.lock() {
-            Ok(mut w) => w.push(line),
-            Err(poisoned) => poisoned.into_inner().push(line),
-        }
+        push(&self.warnings, line);
     }
 }
 
@@ -192,15 +220,21 @@ impl mdconf::ModuleRestorer for ReplicaRestorer {
         use crate::viewer::names::module_name;
         use crate::viewer::out::Lang;
         let path = format!("{owner}.{}", module_name(kind, Lang::En));
+        if !self.restore {
+            push(&self.unrestored, path);
+            return None;
+        }
         match restore(&path, image, self.report.as_ref()) {
             Ok(r) => {
                 if r.status != "equal" && r.status != "empty" {
                     self.warn(format!("{path}: restored text, round trip {}", r.status));
                 }
+                push(&self.restored, path);
                 Some(r.file_bytes())
             }
             Err(e) => {
                 self.warn(format!("{path}: no text, the restorer {e}"));
+                push(&self.unrestored, path);
                 None
             }
         }

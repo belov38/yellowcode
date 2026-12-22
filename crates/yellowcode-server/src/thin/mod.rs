@@ -142,10 +142,17 @@ struct Seance {
     ext_md: Arc<std::sync::RwLock<form_host::proto::extmd::ExtMdRegistry>>,
 }
 
+fn cln_id(req: &RequestData) -> Option<[u8; 16]> {
+    query(req, "clnId")
+        .and_then(brace::Guid::parse)
+        .map(|g| *g.as_bytes())
+}
+
 struct Pending {
     name: String,
     record: Option<LoginRecord>,
     version: String,
+    cln_id: Option<[u8; 16]>,
     stage: Stage,
     started: Instant,
 }
@@ -729,7 +736,24 @@ impl ThinServer {
                 None => refused(&format!("{method} {p}")),
             },
             ("POST", "/e1cib/login") => self.login(req),
-            ("POST", "/e1cib/cn") if cmd == Some("register") && live.is_some() => empty(200),
+            ("POST", "/e1cib/cn") if cmd == Some("register") => match live {
+                Some(l) => {
+                    if let Some(number) = self.process.session_number(l.handle) {
+                        self.process.application().open_notifications(number);
+                    }
+                    empty(200)
+                }
+                None => refused("регистрация оповещений (e1cib/cn?cmd=register) без сеанса"),
+            },
+            ("DELETE", "/e1cib/cn") if cmd == Some("poll") => match live {
+                Some(l) => {
+                    if let Some(number) = self.process.session_number(l.handle) {
+                        self.process.application().close_notifications(number);
+                    }
+                    empty(200)
+                }
+                None => refused("снятие ожидания оповещений (e1cib/cn?cmd=poll) без сеанса"),
+            },
             ("GET", p)
                 if p.strip_prefix("/e1cib/types/")
                     .is_some_and(|id| id.eq_ignore_ascii_case(model::ANY_REF)) =>
@@ -802,9 +826,13 @@ impl ThinServer {
                     None => refused(&format!("{method} {p}")),
                 }
             }
-            ("GET", "/e1cib/types") => match &self.model.types_xml {
-                Ok(t) => cached(xml(t.clone()), "public"),
-                Err(r) => refused(&format!("типы конфигурации (types): {r}")),
+            ("GET", "/e1cib/types") => match (&self.model.types_xml, self.types_view_differs(live))
+            {
+                (Ok(_), Some(name)) => refused(&format!(
+                    "типы конфигурации (types) для пользователя, чьё право просмотра {name} не такое, как у сеанса без пользователей"
+                )),
+                (Ok(t), None) => cached(xml(t.clone()), "public"),
+                (Err(r), _) => refused(&format!("типы конфигурации (types): {r}")),
             },
             ("POST", "/e1cib/misc") if cmd == Some("gsQuery") => match live {
                 Some(l) => self.global_search(req, l),
@@ -831,6 +859,10 @@ impl ThinServer {
                     evlog::write_log_event(&self.process, &self.context(), l.handle, &req.body)
                 }
                 None => refused("запись журнала регистрации вне сеанса"),
+            },
+            ("GET", p) if p.starts_with("/e1cib/tempstorage/") && cmd.is_none() => match live {
+                Some(l) => self.temp_storage_file(req, p, l.handle),
+                None => empty(406),
             },
             ("GET", p) if p.starts_with("/e1cib/data/") => match live {
                 Some(l) => self.data_file(req, l.handle),
@@ -880,9 +912,13 @@ impl ThinServer {
                         ));
                         r
                     }
-                    Some((png, version)) => picture_file(
-                        png.clone(),
-                        "image/png",
+                    Some((file, version)) => picture_file(
+                        file.clone(),
+                        if w.main_picture_svg {
+                            "image/svg+xml"
+                        } else {
+                            "image/png"
+                        },
                         "private, max-age=259200",
                         Some(version),
                     ),
@@ -974,7 +1010,10 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 None => refused("панели главного окна вне сеанса (misc?cmd=getPanels)"),
             },
             ("GET", "/e1cib/desktop") if query(req, "applyUserSettings").is_some() => {
-                xml(desktop_answer(&self.model.desktop_plain))
+                match self.desktop(live, "") {
+                    Ok(d) => xml(desktop_answer(&d)),
+                    Err(r) => r,
+                }
             }
             ("GET", "/e1cib/ecs") if cmd == Some("status") => match live {
                 Some(l) => self.ecs_status(l),
@@ -1081,15 +1120,10 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         w: &Window,
     ) -> ResponseData {
         match path {
-            "/e1cib/cmi/cmiStartData" => {
-                if let Err(r) = self.main_options(live, w) {
-                    return r;
-                }
-                cached(
-                    xml(w.cmi_xml.replace(model::CONFVER_SLOT, &self.model.confver)),
-                    "private",
-                )
-            }
+            "/e1cib/cmi/cmiStartData" => match self.start_data(live, w) {
+                Ok(x) => cached(xml(x), "private"),
+                Err(r) => r,
+            },
             "/e1cib/cmi/cmiUpdateInterface" => match live {
                 Some(l) => self.cmi_update_interface(req, l, w),
                 None => refused("командный интерфейс вне сеанса (cmi/cmiUpdateInterface)"),
@@ -1159,6 +1193,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 None,
                 None,
                 query(req, "version").unwrap_or_default().to_owned(),
+                cln_id(req),
             ),
             Err(StartError::Process(ProcessError::Unauthorized)) => match random_guid() {
                 Ok(g) => wire::login_refused(&req.method, &req.path, &g),
@@ -1265,6 +1300,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 name,
                 record,
                 version: query(req, "version").unwrap_or_default().to_owned(),
+                cln_id: cln_id(req),
                 stage: Stage::Answered,
                 started: Instant::now(),
             },
@@ -1323,6 +1359,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 };
                 let (name, version) = (p.name.clone(), p.version.clone());
                 let record = p.record.clone();
+                let cln = p.cln_id;
                 drop(pending);
                 let context = self.context();
                 let opened = self.process.open_client_session_raising(
@@ -1348,7 +1385,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     let _ = self.process.close_client_session(&self.context(), handle);
                     return wire::login_refused(&req.method, &req.path, sid);
                 }
-                self.opened(handle, Some(sid.to_owned()), Some(&record), version)
+                self.opened(handle, Some(sid.to_owned()), Some(&record), version, cln)
             }
             Stage::Refused => {
                 drop(pending);
@@ -1363,7 +1400,12 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         seance: Option<String>,
         user: Option<&LoginRecord>,
         version: String,
+        cln_id: Option<[u8; 16]>,
     ) -> ResponseData {
+        if let Err(e) = self.process.set_client_id(handle, cln_id) {
+            let _ = self.process.close_client_session(&self.context(), handle);
+            return exception(e.status(), &e.to_string());
+        }
         let shown = user
             .map(|r| Shown {
                 name: r.user.name.clone(),
@@ -1490,9 +1532,10 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
             Ok(o) => o,
             Err(r) => return r,
         };
-        if let Err(r) = self.main_options(Some(live), w) {
-            return r;
-        }
+        let start = match self.start_data(Some(live), w) {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
         let id = &self.model.config_id;
         let current_url = match query(req, "np").and_then(parse_navigation_point) {
             Some(np) if !np.is_null() => {
@@ -1504,7 +1547,6 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
             }
             _ => None,
         };
-        let start = w.cmi_xml.replace(model::CONFVER_SLOT, &self.model.confver);
         let Some(body) = start
             .find("<response")
             .and_then(|a| start[a..].find('>').map(|b| a + b + 1))
@@ -1546,6 +1588,71 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
 clientId=\"\" admin=\"true\"/>"
                 .to_owned(),
         )
+    }
+
+    fn types_view_differs(&self, live: Option<&Live<'_>>) -> Option<String> {
+        let user = live
+            .filter(|_| self.process.has_users())
+            .and_then(|l| self.process.session_user(l.handle))
+            .filter(|u| !u.no_users)?;
+        let app = self.process.application();
+        let anonymous = appobj::SessionUser {
+            uuid: Default::default(),
+            name: String::new(),
+            full_name: String::new(),
+            roles: Vec::new(),
+            no_users: true,
+        };
+        let base = app.cmi_roles_for_user(&anonymous);
+        let own = app.cmi_roles_for_user(&user);
+        let c = &app.model().config;
+        let views = |roles: Option<&[brace::Guid]>| -> Vec<bool> {
+            with_access(app, roles, |access| {
+                c.objects
+                    .iter()
+                    .filter(|o| model::is_ref_group_kind(o.kind))
+                    .map(|o| (access.has)(&o.id.to_string(), "View"))
+                    .collect()
+            })
+        };
+        let (a, b) = (views(base.as_deref()), views(own.as_deref()));
+        c.objects
+            .iter()
+            .filter(|o| model::is_ref_group_kind(o.kind))
+            .zip(a.iter().zip(&b))
+            .find(|(_, (x, y))| x != y)
+            .map(|(o, _)| format!("{}.{}", o.kind.as_str(), o.name))
+    }
+
+    fn desktop(&self, live: Option<&Live<'_>>, prefix: &str) -> Result<String, ResponseData> {
+        let window = self.window_of(live);
+        let Ok(w) = &*window else {
+            return Ok(form_host::proto::session::desktop_xml(None, &[], prefix));
+        };
+        let Some(home) = &w.home else {
+            return Ok(form_host::proto::session::desktop_xml(None, &[], prefix));
+        };
+        let objects: Vec<&str> = home
+            .forms
+            .iter()
+            .flat_map(|f| f.objects.iter().map(String::as_str))
+            .collect();
+        let hidden = self.options_hiding(
+            live,
+            objects,
+            "формы начальной страницы с функциональными опциями (startInfo)",
+        )?;
+        let forms: Vec<(&form_host::proto::session::DesktopForm, bool)> = home
+            .forms
+            .iter()
+            .filter(|f| !f.objects.iter().any(|o| hidden.contains(o)))
+            .map(|f| (&f.form, f.visible))
+            .collect();
+        Ok(form_host::proto::session::desktop_xml(
+            Some(&home.state),
+            &forms,
+            prefix,
+        ))
     }
 
     fn window_of(&self, live: Option<&Live<'_>>) -> WinRef<'_> {
@@ -1701,7 +1808,10 @@ clientId=\"\" admin=\"true\"/>"
             }
         };
         let styles = styles::style_entries(&self.process.application().model().config, m.interface);
-        let desktop = &m.desktop;
+        let desktop = match self.desktop(Some(live), "app:") {
+            Ok(d) => d,
+            Err(r) => return r,
+        };
         let error_settings = self.error_processing_settings(&live.shown.name);
         let ext = extensions::start_info(&self.process.application().options().extensions, "ru");
         let has_ext = if ext.has_ext { "true" } else { "false" };
@@ -1805,7 +1915,11 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
     fn commands(&self, req: &RequestData, live: Option<&Live<'_>>, w: &Window) -> ResponseData {
         match query(req, "fragment") {
             Some(f) if f == self.model.config_id => {
-                if let Some(body) = query(req, "categories").and_then(|c| w.main.commands_xml(c)) {
+                let main = match self.main_of(live, w) {
+                    Ok(m) => m,
+                    Err(r) => return r,
+                };
+                if let Some(body) = query(req, "categories").and_then(|c| main.commands_xml(c)) {
                     return cached(xml(body), "private");
                 }
                 let mut r = empty(204);
@@ -1884,39 +1998,140 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
         )
     }
 
-    fn main_options(&self, live: Option<&Live<'_>>, w: &Window) -> Result<(), ResponseData> {
-        let objects: Vec<&str> = w.main.option_objects().collect();
-        if objects.is_empty() {
-            return Ok(());
+    fn main_of(
+        &self,
+        live: Option<&Live<'_>>,
+        w: &Window,
+    ) -> Result<sections::MainSection, ResponseData> {
+        let hidden = self.main_options(live, w)?;
+        if hidden.is_empty() {
+            return Ok(w.main.clone());
         }
-        if let Err(r) = &self.model.hiding_options {
-            return Err(refused(&format!(
-                "главный раздел с командами функциональных опций (cmi/cmiStartData): {r}"
-            )));
+        Ok(w.main.without(&hidden))
+    }
+
+    fn start_data(&self, live: Option<&Live<'_>>, w: &Window) -> Result<String, ResponseData> {
+        let mut start = w.cmi_xml.replace(model::CONFVER_SLOT, &self.model.confver);
+        let hidden = self.main_options(live, w)?;
+        if w.shortcuts.hides(&hidden) {
+            let full = w.shortcuts.xml(&std::collections::HashSet::new());
+            start = start.replacen(full.as_str(), &w.shortcuts.xml(&hidden), 1);
+        }
+        let sections: Vec<String> = w
+            .sections
+            .iter()
+            .map(|s| s.id.to_ascii_lowercase())
+            .collect();
+        let hidden = self.options_hiding(
+            live,
+            sections.iter().map(String::as_str).collect(),
+            "разделы с функциональными опциями (cmi/cmiStartData)",
+        )?;
+        for id in &sections {
+            if !hidden.contains(id) {
+                continue;
+            }
+            for (open, close) in [
+                (format!("<section id=\"{id}\""), "</section>"),
+                (format!("<data><np fragment=\"{id}\""), "</data>"),
+            ] {
+                let Some(at) = start.find(&open) else {
+                    return Err(refused(&format!(
+                        "раздел {id}, скрытый функциональными опциями (cmi/cmiStartData)"
+                    )));
+                };
+                let Some(len) = start[at..].find(close) else {
+                    return Err(refused(&format!(
+                        "раздел {id}, скрытый функциональными опциями (cmi/cmiStartData)"
+                    )));
+                };
+                start.replace_range(at..at + len + close.len(), "");
+            }
+        }
+        let main = self.main_of(live, w)?;
+        let (full, own) = (w.main.panels_xml(), main.panels_xml());
+        if full == own {
+            return Ok(start);
+        }
+        match start.matches(full.as_str()).count() {
+            1 => Ok(start.replacen(full.as_str(), &own, 1)),
+            _ => Err(refused(
+                "главный раздел без команд, скрытых функциональными опциями (cmi/cmiStartData)",
+            )),
+        }
+    }
+
+    fn main_options(
+        &self,
+        live: Option<&Live<'_>>,
+        w: &Window,
+    ) -> Result<std::collections::HashSet<String>, ResponseData> {
+        let objects: Vec<&str> = w
+            .main
+            .option_objects()
+            .chain(w.shortcuts.option_objects())
+            .collect();
+        self.options_hiding(
+            live,
+            objects,
+            "главный раздел с командами функциональных опций (cmi/cmiStartData)",
+        )
+    }
+
+    fn options_hiding(
+        &self,
+        live: Option<&Live<'_>>,
+        objects: Vec<&str>,
+        what: &str,
+    ) -> Result<std::collections::HashSet<String>, ResponseData> {
+        let objects: Vec<&str> = match &self.model.hiding_split {
+            Ok(split) => objects
+                .into_iter()
+                .filter(|id| {
+                    split
+                        .known
+                        .iter()
+                        .flat_map(|(_, o)| o)
+                        .chain(split.unknown.iter().flat_map(|u| &u.objects))
+                        .any(|o| o == id)
+                })
+                .collect(),
+            Err(_) => objects,
+        };
+        if objects.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let unknown = match &self.model.hiding_split {
+            Ok(split) => split
+                .unknown
+                .iter()
+                .find(|u| u.objects.iter().any(|o| objects.contains(&o.as_str())))
+                .map(|u| u.reason.clone()),
+            Err(r) => Some(r.clone()),
+        };
+        if let Some(r) = unknown {
+            return Err(refused(&format!("{what}: {r}")));
         }
         let hidden = match live.map(|l| self.session_options(l)) {
             Some(Ok(o)) => o.hidden,
             Some(Err(r)) => return Err(r),
-            None => {
-                return Err(refused(
-                    "главный раздел с командами функциональных опций вне сеанса (cmi/cmiStartData)",
-                ));
-            }
+            None => return Err(refused(&format!("{what} вне сеанса"))),
         };
-        match objects.iter().find(|id| hidden.contains(**id)) {
-            Some(id) => Err(refused(&format!(
-                "команда главного раздела, скрытая функциональной опцией (объект {id}, cmi/cmiStartData)"
-            ))),
-            None => Ok(()),
-        }
+        Ok(objects
+            .into_iter()
+            .filter(|id| hidden.contains(*id))
+            .map(str::to_owned)
+            .collect())
     }
 
     fn func_menu(&self, req: &RequestData, live: Option<&Live<'_>>, w: &Window) -> ResponseData {
         let body = match query(req, "fragment") {
-            Some(f) if f == self.model.config_id => w.main.func_menu_xml().map_err(|r| {
-                refused(&format!(
-                    "меню функций начальной страницы (cmi/funcMenu): {r}"
-                ))
+            Some(f) if f == self.model.config_id => self.main_of(live, w).and_then(|m| {
+                m.func_menu_xml().map_err(|r| {
+                    refused(&format!(
+                        "меню функций начальной страницы (cmi/funcMenu): {r}"
+                    ))
+                })
             }),
             Some(f) => match section_in(w, f) {
                 Some(s) => self
@@ -2074,8 +2289,8 @@ ibscm=\"{ibscm}\" ibscmr=\"true\" choi=\"{choi}\"/>"
                 hidden: std::collections::HashSet::new(),
             });
         }
-        let hiding: &[(String, Vec<String>)] = match &self.model.hiding_options {
-            Ok(h) => h,
+        let hiding: &[(String, Vec<String>)] = match &self.model.hiding_split {
+            Ok(split) => &split.known,
             Err(_) => &[],
         };
         let names = self.model.options.clone();
@@ -2089,9 +2304,7 @@ ibscm=\"{ibscm}\" ibscmr=\"true\" choi=\"{choi}\"/>"
                         Ok(bsl_vm::Value::Bool(b)) => OptionValue::Bool(b),
                         Ok(v) => OptionValue::Other(ex.present(&v)?.to_string_lossy()),
                         Err(e @ bsl_vm::Exception::Fatal(_)) => return Err(e.into()),
-                        Err(bsl_vm::Exception::Catchable(info)) => {
-                            OptionValue::Unread(crate::service::ws::soap::exception_text(&info))
-                        }
+                        Err(bsl_vm::Exception::Catchable(_)) => OptionValue::Unread,
                     },
                 );
             }
@@ -2108,23 +2321,15 @@ ibscm=\"{ibscm}\" ibscmr=\"true\" choi=\"{choi}\"/>"
             if let Some((_, objects)) = hiding.iter().find(|(n, _)| n == name) {
                 match value {
                     OptionValue::Bool(true) => shown.extend(objects.iter().cloned()),
-                    OptionValue::Bool(false) => hidden.extend(objects.iter().cloned()),
-                    OptionValue::Other(t) => {
-                        return Err(refused(&format!(
-                            "значение функциональной опции {name} не Булево ({t})"
-                        )));
-                    }
-                    OptionValue::Unread(e) => {
-                        return Err(refused(&format!(
-                            "функциональная опция {name} не прочитана ({e})"
-                        )));
+                    OptionValue::Bool(false) | OptionValue::Other(_) | OptionValue::Unread => {
+                        hidden.extend(objects.iter().cloned())
                     }
                 }
             }
             match value {
                 OptionValue::Bool(b) => text.push_str(&format!("{name}={b}\n")),
                 OptionValue::Other(t) => text.push_str(&format!("{name}:{t}\n")),
-                OptionValue::Unread(_) => {}
+                OptionValue::Unread => {}
             }
         }
         hidden.retain(|o| !shown.contains(o));
@@ -2379,7 +2584,26 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
                         .and_then(|id| self.model.section(id))
                         .map(|s| Some((s.name.as_str(), s.shown.as_str()))),
                 };
-                if let Some(section) = section
+                let home = np
+                    .and_then(|np| np.rsplit('/').next())
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&self.model.config_id));
+                let home_section = if home {
+                    Some(Some(("startpage", "Рабочий стол")))
+                } else {
+                    section
+                };
+                let report = of.strip_prefix("0:").is_some_and(|u| {
+                    config.objects.iter().any(|o| {
+                        o.kind == md_model::MdKind::Report
+                            && o.id.to_string().eq_ignore_ascii_case(u)
+                    })
+                });
+                let open_section = if home && !report {
+                    section
+                } else {
+                    home_section
+                };
+                if let Some(section) = open_section
                     && let Some(r) = form_host::proto::cmi::open_handler_body(config, of, section)
                 {
                     return match r {
@@ -2401,15 +2625,7 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
                         )),
                     };
                 }
-                let home = np
-                    .and_then(|np| np.rsplit('/').next())
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&self.model.config_id));
-                let list_section = if home {
-                    Some(Some(("startpage", "Рабочий стол")))
-                } else {
-                    section
-                };
-                if let Some(section) = list_section
+                if let Some(section) = home_section
                     && let Some(r) =
                         form_host::proto::cmi::open_list_handler_body(config, of, section)
                 {
@@ -2622,8 +2838,8 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
                 .flat_map(|w| w.pictures.iter().flatten())
                 .find(|p| p.id.eq_ignore_ascii_case(id))
         }) {
-            Some(p) if p.transparent => refused(&format!(
-                "картинка {} с прозрачностью (pictureCollection/item)",
+            Some(p) if p.without_file => refused(&format!(
+                "картинка {} без файла (pictureCollection/item)",
                 p.name
             )),
             Some(p) => cached(xml(pictures::item_xml(p)), "private"),
@@ -3191,7 +3407,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         let Some(module) = self.model.servers.iter().find(|s| s.id == id) else {
             return refused(&format!("серверный вызов модуля {id}"));
         };
-        let (name, params) = match w::parse_call_request(&req.body) {
+        let (name, params) = match w::parse_call_request_parts(&req.body) {
             Ok(x) => x,
             Err(e) => return exception(400, &e.to_string()),
         };
@@ -3239,7 +3455,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             Ok(m) => m,
             Err(e) => return refused(&format!("серверный вызов команды {module}: {e}")),
         };
-        let (name, params) = match w::parse_call_request(&req.body) {
+        let (name, params) = match w::parse_call_request_parts(&req.body) {
             Ok(x) => x,
             Err(e) => return exception(400, &e.to_string()),
         };
@@ -3272,7 +3488,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         target: appobj::ModuleTarget,
         method_name: &str,
         name: &str,
-        params: Vec<Option<w::Value>>,
+        params: Vec<w::CallParam>,
         by_val: &[bool],
         is_function: bool,
     ) -> ResponseData {
@@ -3297,6 +3513,25 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 let instance = app.module_instance(ex, target)?;
                 let mut args = Vec::with_capacity(params.len());
                 for (i, (p, by_val)) in params.iter().zip(by_val).enumerate() {
+                    let p = match p {
+                        w::CallParam::SpreadsheetDocument(xml) => {
+                            let v = match form_host::proto::spreadsheet_of_call_param(xml) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return Ok(Called::Refused(format!(
+                                        "табличный документ параметра серверного вызова: {e}"
+                                    )));
+                                }
+                            };
+                            args.push(if *by_val {
+                                bsl_vm::Arg::Val(v)
+                            } else {
+                                bsl_vm::Arg::Place(bsl_vm::Place::temp(v))
+                            });
+                            continue;
+                        }
+                        w::CallParam::Value(p) => p,
+                    };
                     let Some(p) = p else {
                         if *by_val {
                             args.push(bsl_vm::Arg::Omitted);
@@ -3383,7 +3618,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                             }
                         }
                     } else {
-                        match values::to_wire(ex, &app.model().config, &ret)? {
+                        match values::to_wire_in(ex, &app.model().config, &ret, &place)? {
                             Ok(v) => CallRet::Wire(v),
                             Err(e) => return Ok(Called::Refused(e)),
                         }
@@ -3396,9 +3631,25 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     back.push(match a {
                         bsl_vm::Arg::Place(p) => {
                             let v = p.temp_value().unwrap_or_default();
-                            match values::to_wire(ex, &app.model().config, &v)? {
-                                Ok(x) => Some(x),
-                                Err(e) => return Ok(Called::Refused(e)),
+                            if form_host::proto::is_spreadsheet_doc(&v) {
+                                match form_host::proto::spreadsheet_param_xml(ex, &v) {
+                                    Ok(Some(xml)) => Some(BackParam::Raw(xml)),
+                                    Ok(None) => {
+                                        return Ok(Called::Refused(
+                                            "табличный документ другого вида".to_owned(),
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        return Ok(Called::Refused(format!(
+                                            "табличный документ параметра вызова: {e:?}"
+                                        )));
+                                    }
+                                }
+                            } else {
+                                match values::to_wire_in(ex, &app.model().config, &v, &place)? {
+                                    Ok(x) => Some(BackParam::Wire(x)),
+                                    Err(e) => return Ok(Called::Refused(e)),
+                                }
                             }
                         }
                         _ => None,
@@ -3425,10 +3676,23 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             });
         match result {
             Ok(Called::Done(ret, back, messages)) => {
-                let built = match ret {
-                    CallRet::None => w::build_call_response(name, None, &back),
-                    CallRet::Wire(v) => w::build_call_response(name, Some(&v), &back),
-                    CallRet::Raw(raw_ret) => build_raw_ret_response(name, &raw_ret, &back),
+                let parts: Vec<Option<w::CallPart<'_>>> = back
+                    .iter()
+                    .map(|b| {
+                        b.as_ref().map(|b| match b {
+                            BackParam::Wire(v) => w::CallPart::Value(v),
+                            BackParam::Raw(x) => w::CallPart::Raw(x),
+                        })
+                    })
+                    .collect();
+                let built = match &ret {
+                    CallRet::None => w::build_call_response_parts(name, None, &parts),
+                    CallRet::Wire(v) => {
+                        w::build_call_response_parts(name, Some(w::CallPart::Value(v)), &parts)
+                    }
+                    CallRet::Raw(raw_ret) => {
+                        w::build_call_response_parts(name, Some(w::CallPart::Raw(raw_ret)), &parts)
+                    }
                 };
                 match built {
                     Ok(body) => {
@@ -3459,6 +3723,45 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     .any(|t| t.category == "Ref" && t.type_id.to_string() == clsid))
             .then(|| format!("ChartOfCharacteristicTypesRef.{}", o.name))
         })
+    }
+
+    fn temp_storage_file(
+        &self,
+        req: &RequestData,
+        path: &str,
+        handle: SessionHandle,
+    ) -> ResponseData {
+        let uuid = path.trim_start_matches("/e1cib/tempstorage/").to_owned();
+        let result = self.process.client_call(&self.context(), handle, |_, ex| {
+            Ok(form_host::proto::files::temp_storage_file(ex, &uuid))
+        });
+        let file = match result {
+            Ok(Ok(f)) => f,
+            Ok(Err(why)) => return refused(&format!("временное хранилище: {why}")),
+            Err(e) => return exception(e.status(), &e.to_string()),
+        };
+        let etag = format!("\"{}\"", file.etag);
+        let mut r = if !file.attachment && header(req, "if-none-match") == Some(etag.as_str()) {
+            empty(304)
+        } else {
+            let mut r = answer(200, Some(file.content_type), file.bytes);
+            let kind = if file.attachment {
+                "attachment"
+            } else {
+                "inline"
+            };
+            r.headers.push((
+                "Content-Disposition".to_owned(),
+                format!("{kind}; filename*=UTF-8''{}", file.file_name),
+            ));
+            r
+        };
+        r.headers.push(("ETag".to_owned(), etag));
+        r.headers.push((
+            "Cache-Control".to_owned(),
+            "private, must-revalidate, max-age=0".to_owned(),
+        ));
+        r
     }
 
     fn data_file(&self, req: &RequestData, handle: SessionHandle) -> ResponseData {
@@ -4217,6 +4520,7 @@ pub fn open_process_at(
                     )
                 },
             )?)),
+            unrestored_modules: base.unrestored_modules().to_vec(),
             templates: Some(Arc::new(BaseTemplates(base.template_reader()))),
             separator_params_fixed: separating.is_some(),
             data_area,
@@ -4318,37 +4622,15 @@ enum CallRet {
     Raw(String),
 }
 
-fn build_raw_ret_response(
-    name: &str,
-    raw_ret: &str,
-    params: &[Option<w::Value>],
-) -> Result<Vec<u8>, w::XmlError> {
-    let base = w::build_call_response(name, None, params)?;
-    let text = String::from_utf8(base)
-        .map_err(|e| w::XmlError::Parse(format!("call response utf-8: {e}")))?;
-    if let Some(prefix) = text.strip_suffix("/>") {
-        return Ok(format!("{prefix}>{raw_ret}</response>").into_bytes());
-    }
-    let Some(resp_at) = text.find("<response ") else {
-        return Err(w::XmlError::Parse("call response: no <response>".into()));
-    };
-    let Some(gt_rel) = text[resp_at..].find('>') else {
-        return Err(w::XmlError::Parse(
-            "call response: unclosed <response>".into(),
-        ));
-    };
-    let split = resp_at + gt_rel + 1;
-    let mut out = String::with_capacity(text.len() + raw_ret.len());
-    out.push_str(&text[..split]);
-    out.push_str(raw_ret);
-    out.push_str(&text[split..]);
-    Ok(out.into_bytes())
+enum BackParam {
+    Wire(w::Value),
+    Raw(String),
 }
 
 enum Called {
     Done(
         CallRet,
-        Vec<Option<w::Value>>,
+        Vec<Option<BackParam>>,
         Vec<form_host::proto::KeptMessage>,
     ),
     Raised(ResponseData),
@@ -4446,7 +4728,7 @@ fn server_type(os: &str) -> &'static str {
 enum OptionValue {
     Bool(bool),
     Other(String),
-    Unread(String),
+    Unread,
 }
 
 fn object_by_id<'o>(objects: &'o [md_model::MdObject], id: &str) -> Option<&'o md_model::MdObject> {

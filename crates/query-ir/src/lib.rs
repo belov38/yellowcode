@@ -46,7 +46,7 @@ pub mod tir;
 pub mod totals;
 pub use sema::{
     AnalyzeMode, AnalyzeOptions, ColumnInfo, CompiledStmt, TempOut, analyze_batch_static,
-    analyze_stmt, find_parameters, query_column_types,
+    analyze_stmt, dcs_format_scales, find_parameters, query_column_types,
 };
 pub mod compile;
 pub use compile::{CompileRefusal, compile_batch, compile_batch_public};

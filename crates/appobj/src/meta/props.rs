@@ -184,6 +184,14 @@ pub(crate) fn obj_get(
                 coll::templates_coll(cx, o)
             };
         }
+        "признакиучета" | "признакиучетасубконто" => {
+            return match obj.filter(|o| {
+                tab.is_none() && model.obj(*o).kind == crate::model::ObjKind::ChartOfAccounts
+            }) {
+                Some(o) => coll::flags_coll(cx, o, f == "признакиучетасубконто"),
+                None => Err(not_implemented(ru).into()),
+            };
+        }
         "графы" => {
             return match obj.filter(|o| {
                 tab.is_none() && model.obj(*o).kind == crate::model::ObjKind::DocumentJournal
@@ -617,10 +625,14 @@ pub(crate) fn convert(
     ru: &str,
     p: &Prop,
 ) -> CallResult<Value> {
-    if p.codec == Codec::StyleValue
-        && let Mv::Xml(e) = &p.value
-    {
-        return crate::style::value(ex, e);
+    if p.codec == Codec::StyleValue {
+        return match &p.value {
+            Mv::Xml(e) => crate::style::value(ex, e),
+            other => {
+                let shape: String = format!("{other:?}").chars().take(200).collect();
+                Err(not_implemented(&format!("{ru}: {shape}")).into())
+            }
+        };
     }
     match &p.value {
         Mv::Bool(b) => Ok(Value::Bool(*b)),

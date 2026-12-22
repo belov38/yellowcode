@@ -217,6 +217,37 @@ pub struct Intercept {
     pub target: String,
 }
 
+impl ExtensionFacts {
+    fn leaves_unchanged(&self, top: &ExtensionTop) -> bool {
+        let same = |kind: &str, object: &str| kind == top.kind && object == top.name;
+        let changed = match &self.structure {
+            Ok(s) => s.changed.iter().any(|(k, n)| same(k, n)),
+            Err(_) => true,
+        };
+        let managed = match &self.managers {
+            Ok(m) => m.iter().any(|m| same(&m.kind, &m.object)),
+            Err(_) => true,
+        };
+        let moduled = match &self.modules {
+            Ok(m) => m.iter().any(|m| same(&m.kind, &m.object)),
+            Err(_) => true,
+        };
+        let formed = self
+            .adopted_forms
+            .iter()
+            .any(|f| same(&f.owner_kind, &f.owner_name));
+        !top.own
+            && !changed
+            && !managed
+            && !moduled
+            && !formed
+            && !self
+                .intercepts
+                .iter()
+                .any(|i| i.module.starts_with(&format!("{}.{}.", top.kind, top.name)))
+    }
+}
+
 impl ExtensionLogic {
     pub fn served_refusal(&self) -> Option<String> {
         const OWN: [&str; 13] = [
@@ -278,7 +309,7 @@ impl ExtensionLogic {
                 let observed = if t.own {
                     OWN.contains(&t.kind.as_str())
                 } else {
-                    BORROWED.contains(&t.kind.as_str())
+                    BORROWED.contains(&t.kind.as_str()) || e.leaves_unchanged(t)
                 };
                 let whose = if t.own { "own" } else { "borrowed" };
                 (!observed).then(|| format!("{name}: its {whose} {} {}", t.kind, t.name))

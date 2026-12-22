@@ -77,6 +77,8 @@ impl Query {
         crate::manager::with_host(ex, &*self.provider, |ex, host| {
             host.prepare_execution(ex)
                 .map_err(|e| errors::batch_error(ex, &text, query_exec::BatchError::Exec(e)))?;
+            host.prepare_text(ex, &text)
+                .map_err(|e| errors::batch_error(ex, &text, query_exec::BatchError::Exec(e)))?;
             let params = Params::new(ex, host, &fields)?;
             let mut destroys_last = false;
             if matches!(manager, Value::Undefined) && mode == RunMode::One {
@@ -129,12 +131,15 @@ impl Query {
                 .into());
             }
             let mut values = Vec::new();
-            for item in outcome {
+            let last = outcome.len().saturating_sub(1);
+            for (i, item) in outcome.into_iter().enumerate() {
+                let text = (mode == RunMode::One && i == last).then_some(text.as_str());
                 values.push(crate::result_obj::adapt(
                     ex,
                     host,
                     item,
                     self.provider.clone(),
+                    text,
                 )?);
             }
             if mode == RunMode::One {

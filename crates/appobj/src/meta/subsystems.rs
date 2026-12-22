@@ -56,8 +56,10 @@ pub(super) fn content(cx: &Arc<MdCtx>, k: usize) -> CallResult<Value> {
     };
     let mut items = Vec::with_capacity(refs.len());
     for r in refs {
-        let path = super::props::resolve_ref(cx, r).ok_or_else(refuse)?;
-        items.push((id_of(cx, path).ok_or_else(refuse)?, path));
+        match super::props::resolve_ref(cx, r) {
+            Some(path) => items.push((id_of(cx, path).ok_or_else(refuse)?, Some(path))),
+            None => items.push((r.id.ok_or_else(refuse)?, None)),
+        }
     }
     items.sort_by_key(|(id, _)| *id);
     let listed = items.len();
@@ -65,8 +67,8 @@ pub(super) fn content(cx: &Arc<MdCtx>, k: usize) -> CallResult<Value> {
     if items.len() != listed {
         return Err(refuse().into());
     }
-    let items = items.into_iter().map(|(_, p)| MdKey::Path(p)).collect();
-    Ok(new_coll(cx, CollTy::Values, items))
+    let items = items.into_iter().map(|(_, p)| p.map(MdKey::Path)).collect();
+    Ok(super::coll::new_coll_of(cx, CollTy::Values, items))
 }
 
 pub(super) fn is_refused(folded: &str) -> bool {

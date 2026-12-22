@@ -729,7 +729,7 @@ pub fn start_info_body(cfg: &Configuration, s: &ServerInfo) -> String {
         &[("fragment", &cfg_id), ("subTheme", &format!("0:{cfg_id}"))],
         "",
     );
-    out.push_str(&desktop_xml(cfg, "app:"));
+    out.push_str(&config_desktop_xml(cfg, "app:"));
     el(&mut out, "app:styleEntries", "");
     el(&mut out, "app:fullConfName", &format!("{name} ({version})"));
     el(&mut out, "app:extensionLicensingText", "");
@@ -1024,7 +1024,7 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
         "3" => &["&наклиенте", "&atclient"],
         _ => &[
             "&наклиентенасерверебезконтекста",
-            "&atclientatserverwithoutcontext",
+            "&atclientatservernocontext",
         ],
     };
     let mut keep = false;
@@ -1059,7 +1059,7 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
                     | "&изменениеиконтроль"
                     | "&before"
                     | "&after"
-                    | "&instead"
+                    | "&around"
                     | "&changeandvalidate"
             );
             if !is_ext_ann {
@@ -1319,19 +1319,53 @@ fn as_served(text: &[u8]) -> Vec<u8> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesktopForm {
     pub side: &'static str,
-    pub id: String,
+    pub cid: String,
+    pub uuid: String,
     pub height: String,
-    pub visible: bool,
+    pub visibility: DesktopVisibility,
 }
 
-pub fn desktop_forms(cfg: &Configuration) -> Vec<DesktopForm> {
-    let Some(part) = cfg.parts.home_page.as_ref() else {
-        return Vec::new();
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DesktopVisibility {
+    pub common: bool,
+    pub roles: Vec<(String, bool)>,
+}
+
+impl DesktopVisibility {
+    pub fn visible(&self, roles: &[String]) -> bool {
+        if roles.is_empty() {
+            return self.common;
+        }
+        roles.iter().any(|r| {
+            self.roles
+                .iter()
+                .find(|(x, _)| x.eq_ignore_ascii_case(r))
+                .map_or(self.common, |(_, v)| *v)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Desktop {
+    pub state: String,
+    pub forms: Vec<DesktopForm>,
+}
+
+fn flag(n: Option<&brace::Node>) -> Option<bool> {
+    match n?.at(1)?.text()? {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn desktop(cfg: &Configuration) -> Option<Desktop> {
+    let l = cfg.parts.home_page.as_ref()?.node.as_list()?;
+    let state = l.get(1)?.text()?.to_owned();
+    let mut out = Desktop {
+        state,
+        forms: Vec::new(),
     };
-    let Some(l) = part.node.as_list() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
     let mut i = 2usize;
     for side in ["left", "right"] {
         let Some(n) = l
@@ -1343,46 +1377,82 @@ pub fn desktop_forms(cfg: &Configuration) -> Vec<DesktopForm> {
         };
         i += 1;
         for it in l.get(i..i + n).unwrap_or_default() {
-            let uuid = it.at(1).and_then(|f| f.at(1)).and_then(|u| u.text());
-            let height = it.at(2).and_then(|h| h.text());
-            let visible = it
-                .at(3)
-                .and_then(|v| v.at(1))
-                .and_then(|v| v.at(1))
-                .and_then(|v| v.at(1))
-                .and_then(|v| v.text())
-                .is_none_or(|v| v == "1");
-            if let (Some(uuid), Some(height)) = (uuid, height) {
-                out.push(DesktopForm {
-                    side,
-                    id: format!("urn:form:md:0:{uuid}"),
-                    height: height.to_string(),
-                    visible,
-                });
-            }
+            let id = it.at(1);
+            let (Some("0"), Some(cid), Some(uuid), Some(height)) = (
+                it.at(0).and_then(|k| k.text()),
+                id.and_then(|f| f.at(0)).and_then(|u| u.text()),
+                id.and_then(|f| f.at(1)).and_then(|u| u.text()),
+                it.at(2).and_then(|h| h.text()),
+            ) else {
+                continue;
+            };
+            let roles_of = it.at(3).and_then(|v| v.at(1));
+            let Some(common) = flag(roles_of.and_then(|v| v.at(1))) else {
+                continue;
+            };
+            let count = roles_of
+                .and_then(|v| v.at(2))
+                .and_then(|c| c.text())
+                .and_then(|c| c.parse::<usize>().ok())
+                .unwrap_or(0);
+            let roles: Option<Vec<(String, bool)>> = (0..count)
+                .map(|k| {
+                    let v = roles_of?;
+                    Some((
+                        v.at(3 + 2 * k)?.text()?.to_ascii_lowercase(),
+                        flag(v.at(4 + 2 * k))?,
+                    ))
+                })
+                .collect();
+            let Some(roles) = roles else {
+                continue;
+            };
+            out.forms.push(DesktopForm {
+                side,
+                cid: format!("{cid}:{uuid}"),
+                uuid: uuid.to_ascii_lowercase(),
+                height: height.to_string(),
+                visibility: DesktopVisibility { common, roles },
+            });
         }
         i += n;
     }
-    out
+    Some(out)
 }
 
-pub fn desktop_xml(cfg: &Configuration, prefix: &str) -> String {
-    let forms = desktop_forms(cfg);
+pub fn desktop_xml(state: Option<&str>, forms: &[(&DesktopForm, bool)], prefix: &str) -> String {
     let mut out = format!(
-        "<{prefix}desktop state=\"1\" availFormCount=\"{}\"",
+        "<{prefix}desktop state=\"{}\" availFormCount=\"{}\"",
+        state.unwrap_or("1"),
         forms.len()
     );
-    if forms.is_empty() {
+    let shown: Vec<&DesktopForm> = forms.iter().filter(|(_, v)| *v).map(|(f, _)| *f).collect();
+    if shown.is_empty() {
         out.push_str("/>");
         return out;
     }
     out.push('>');
-    for f in &forms {
-        out.push_str(&format!(
-            "<{prefix}{} id=\"{}\" height=\"{}\" visible=\"{}\"/>",
-            f.side, f.id, f.height, f.visible
-        ));
+    for side in ["left", "right"] {
+        for f in shown.iter().filter(|f| f.side == side) {
+            out.push_str(&format!(
+                "<{prefix}{side} id=\"urn:form:md:{}\" height=\"{}\" visible=\"true\"/>",
+                f.cid, f.height
+            ));
+        }
     }
     out.push_str(&format!("</{prefix}desktop>"));
     out
+}
+
+pub fn config_desktop_xml(cfg: &Configuration, prefix: &str) -> String {
+    let Some(d) = desktop(cfg) else {
+        return desktop_xml(None, &[], prefix);
+    };
+    let forms: Vec<(&DesktopForm, bool)> = d
+        .forms
+        .iter()
+        .filter(|f| brace::Guid::parse(&f.uuid).is_some_and(|g| cfg.full_name(g).is_some()))
+        .map(|f| (f, f.visibility.visible(&[])))
+        .collect();
+    desktop_xml(Some(&d.state), &forms, prefix)
 }

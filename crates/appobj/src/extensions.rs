@@ -127,6 +127,26 @@ impl Manager {
         }
     }
 
+    fn issues(&self, member: &str) -> CallResult<Value> {
+        if *self.app.extensions() != Presence::Present {
+            return self.none(member);
+        }
+        let refuse =
+            |why: String| -> CallResult<Value> { Err(refusal(&format!("{member}: {why}")).into()) };
+        let all = match installed(&self.app) {
+            Ok(all) => all,
+            Err(why) => return refuse(why),
+        };
+        for e in &all {
+            match &e.info {
+                Ok(i) if i.active => {}
+                Ok(_) => return refuse(format!("расширение «{}» не активно", e.name)),
+                Err(why) => return refuse(format!("расширение «{}»: {why}", e.name)),
+            }
+        }
+        Ok(bsl_stdlib::new_array(Vec::new()))
+    }
+
     fn get(&self, member: &str, source: Source) -> CallResult<Value> {
         if *self.app.extensions() != Presence::Present {
             return self.none(member);
@@ -225,7 +245,7 @@ impl HostObject for Manager {
                 let source = self.check_get(ex, args)?;
                 Manager::get(self, ru, source)
             }
-            Some((true, ru, "GetSessionApplicationIssuesInformation")) => self.none(ru),
+            Some((true, ru, "GetSessionApplicationIssuesInformation")) => self.issues(ru),
             Some((true, ru, _)) => Err(refusal(ru).into()),
             _ => Err(no_field(&m.0.to_string()).into()),
         }

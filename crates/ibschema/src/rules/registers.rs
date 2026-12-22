@@ -8,7 +8,7 @@ use super::fields;
 use super::index::{Tok, indexed, plain_indexed};
 use super::types::{self, Class};
 use super::{Names, TableBuilder, TableRole};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::logical::{Field, KeyKind, Table, TypeCode};
 use crate::names::{StdField, field as f, purpose, role};
 
@@ -305,6 +305,26 @@ pub(crate) fn information(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, Tab
         if recpos {
             let toks = [Tok::Dims, p.clone(), F(f::RECORDER)];
             s.rule(cx, names, "ByDims", true, &toks, None)?;
+            let dim_toks = [Tok::Attr, Tok::OtherDims];
+            for d in key_dims.iter().filter(|d| d.flag("Master")) {
+                if pur != purpose::INFO_RG_SL {
+                    let fields = super::index::fields(&dim_toks, &s.table, Some(d), cx, names)?;
+                    if !s
+                        .table
+                        .indexes
+                        .iter()
+                        .any(|i| i.fields.starts_with(&fields))
+                    {
+                        return Err(Error::Unsupported(format!(
+                            "{}: a master dimension of the slice first of a register by recorder position, not \
+                             observed",
+                            cx.full_name
+                        )));
+                    }
+                    continue;
+                }
+                s.rule_unless_prefix(cx, names, "ByDims{n}", true, &dim_toks, Some(d))?;
+            }
         } else {
             let toks = [Tok::Dims, p.clone()];
             s.rule(cx, names, "ByDims", !sub, &toks, None)?;
@@ -501,6 +521,39 @@ pub(crate) fn accumulation(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, Ta
     Ok(out)
 }
 
+fn dictionary_order<'c>(cx: &'c Ctx, names: &mut Names) -> Result<Vec<(u32, &'c Child)>> {
+    let mut dims = Vec::new();
+    for d in cx.obj.dimensions() {
+        dims.push((names.number(d.id, purpose::FLD)?, d));
+    }
+    let mut stored = Vec::new();
+    for k in 1..=dims.len() {
+        let k32 = u32::try_from(k).unwrap_or(u32::MAX);
+        let pur = purpose::accum_rg_agg_dict(k32);
+        let field = names
+            .get(cx.obj.id, &pur)
+            .and_then(|n| names.stored_table(&format!("{pur}{n}")))
+            .and_then(|t| t.fields.get(1))
+            .and_then(|f| f.name.strip_prefix(purpose::FLD))
+            .and_then(|n| n.parse::<u32>().ok());
+        let Some(n) = field else { break };
+        stored.push(n);
+    }
+    let mut by_number = dims.clone();
+    by_number.sort_by_key(|(n, _)| *n);
+    if stored.len() == dims.len() {
+        let mut ordered = Vec::with_capacity(dims.len());
+        for n in &stored {
+            match dims.iter().find(|(m, _)| m == n) {
+                Some(d) if !ordered.iter().any(|(m, _): &(u32, &Child)| m == n) => ordered.push(*d),
+                _ => return Ok(by_number),
+            }
+        }
+        return Ok(ordered);
+    }
+    Ok(by_number)
+}
+
 fn aggregates(
     cx: &Ctx,
     names: &mut Names,
@@ -584,12 +637,8 @@ fn aggregates(
     o.rule(cx, names, "ByID", true, &[F(f::REG_ID)], None)?;
     out.push(o.finish());
 
-    let mut dims = Vec::new();
-    for d in cx.obj.dimensions() {
-        dims.push((names.number(d.id, purpose::FLD)?, d));
-    }
-    dims.sort_by_key(|(n, _)| *n);
-    for (i, (_, d)) in dims.into_iter().enumerate() {
+    let dims = dictionary_order(cx, names)?;
+    for (i, (_, d)) in dims.iter().enumerate() {
         let k = u32::try_from(i + 1).unwrap_or(u32::MAX);
         let mut t = table(
             cx,
@@ -621,10 +670,14 @@ fn aggregates(
                         )
                     })?;
                 mask |= bit;
-                own.push((names.number(d.id, purpose::FLD)?, d));
+                let k = dims
+                    .iter()
+                    .position(|(_, x)| x.id == d.id)
+                    .unwrap_or(usize::MAX);
+                own.push((k, d));
             }
         }
-        own.sort_by_key(|(n, _)| *n);
+        own.sort_by_key(|(k, _)| *k);
         let mut t = table(
             cx,
             names,

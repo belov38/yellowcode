@@ -75,6 +75,22 @@ fn width_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<u3
     }
 }
 
+fn border_width_arg(ex: &mut Execution, a: Option<&Arg>, style: &str) -> CallResult<u32> {
+    match arg_value(ex, a)? {
+        Value::Undefined => Ok(1),
+        Value::Number(n) => {
+            #[allow(clippy::cast_possible_truncation)]
+            let w = n.trunc_to_i64_saturating() as i32;
+            let max = if style == "WithoutBorder" { 1 } else { 5 };
+            if w > max {
+                return Err(value_mismatch(2).into());
+            }
+            Ok(w.cast_unsigned())
+        }
+        _ => Err(type_mismatch(2).into()),
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct BorderData {
     style: &'static str,
@@ -93,6 +109,11 @@ fn border_type() -> TypeIdx {
     crate::enums::type_by_id("ControlBorderType").unwrap_or(types().border_kind)
 }
 
+pub(crate) fn wire_parts(v: &Value) -> Option<(u32, &'static str)> {
+    let b = v.as_object()?.as_any().downcast_ref::<Border>()?;
+    Some((b.d.width, b.d.style))
+}
+
 pub(super) fn border_ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     if args.is_empty() || args.len() > 2 {
         return Err(ctor_not_implemented(types().border).into());
@@ -101,11 +122,9 @@ pub(super) fn border_ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Va
     let Some(e) = as_enum_value(&v).filter(|e| e.type_idx() == border_type()) else {
         return Err(type_mismatch(1).into());
     };
-    let width = width_arg(ex, args.get(1), 2)?;
-    Ok(new_border(BorderData {
-        style: e.name_en(),
-        width,
-    }))
+    let style = e.name_en();
+    let width = border_width_arg(ex, args.get(1), style)?;
+    Ok(new_border(BorderData { style, width }))
 }
 
 impl HostObject for Border {
@@ -126,7 +145,7 @@ impl HostObject for Border {
         match property_name(t, m) {
             Some("Type") => Ok(enum_val(types().border_kind, "Absolute")),
             Some("BorderType") => Ok(enum_val(border_type(), self.d.style)),
-            Some("Width") => Ok(Value::from(i64::from(self.d.width))),
+            Some("Width") => Ok(Value::from(i64::from(self.d.width.cast_signed()))),
             _ => Err(not_implemented(t, m).into()),
         }
     }

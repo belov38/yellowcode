@@ -18,6 +18,7 @@ mod sections;
 #[doc(hidden)]
 pub mod shared;
 mod std_commands;
+mod stored;
 mod strict338;
 pub(crate) mod upgrade;
 pub(crate) mod variant;
@@ -40,6 +41,7 @@ pub use md_model::forms::{Form, FormAttribute, FormCommand, FormItem, FormParame
 pub(crate) use md_model::forms::{FormShared, FormSource};
 pub(crate) use model::{attribute_types, form_from_decoded};
 use shared::Shared;
+pub use stored::{StoredForm, StoredProp};
 pub use variant::Serialization;
 pub use visible::{encode_input_field_visible, set_input_field_visible};
 
@@ -186,6 +188,17 @@ pub fn form_xml(cfg: &Configuration, id: Guid) -> Option<FormXml> {
 }
 
 pub type FieldMap = (String, Vec<(String, u32)>);
+
+pub fn stored_form(cfg: &Configuration, id: Guid) -> Option<StoredForm> {
+    let source = find_form(cfg, id)?.source.as_ref()?;
+    if let Some(data) = source.entry() {
+        let EntryData::Brace(doc) = data else {
+            return None;
+        };
+        return stored::stored_form_of(&doc.root);
+    }
+    stored::stored_form_of(&brace::parse_doc(source.bytes()?).ok()?.root)
+}
 
 pub fn dl_field_maps(
     cfg: &Configuration,

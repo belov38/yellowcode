@@ -1,5 +1,6 @@
 mod check;
 mod clipboard;
+mod collab;
 mod collections;
 mod composer;
 mod dialogs;
@@ -13,6 +14,7 @@ mod html_dom;
 mod items;
 mod listvalue;
 mod names;
+mod netinfo;
 mod notify;
 mod owner;
 mod planner;
@@ -21,6 +23,7 @@ mod queue;
 mod recipe;
 mod sheet;
 mod sheet_show;
+mod site;
 mod ui;
 mod value_list;
 pub(crate) use ui::client_time_zone;
@@ -288,8 +291,11 @@ pub(crate) struct HostData {
     item_values: Vec<((usize, i64), &'static str, bsl_vm::Value)>,
     planners: Vec<((String, usize), String)>,
     form_unique_keys: std::collections::HashMap<String, bsl_vm::Value>,
+    pub(crate) lists_changed: Vec<(String, String)>,
     form_add_props_override: std::collections::HashMap<(String, u32), bsl_vm::Value>,
     pub(super) notification_handlers: Vec<NotificationHandler>,
+    pub(super) global_notify: Vec<String>,
+    pub(super) global_search_plan: Option<bsl_vm::Value>,
     field_doms: html_dom::FieldDoms,
     help_topics: std::collections::HashMap<String, String>,
     compiled: Vec<(String, Arc<bsl_compiler::CompiledModule>)>,
@@ -651,9 +657,10 @@ fn with_server_methods(text: &str, methods: &[onec_client::ServerMethod]) -> Str
             ("Процедура", "КонецПроцедуры")
         };
         out.push_str(&format!(
-            "\n{directive}\n{open} {}({})\n{close}",
+            "\n{directive}\n{open} {}({}){}\n{close}",
             m.name,
-            params.join(", ")
+            params.join(", "),
+            if m.export { " Экспорт" } else { "" }
         ));
     }
     out
@@ -665,16 +672,20 @@ fn registry(ref_names: &[(String, String)]) -> (Registry, Types, Vec<(String, Ty
     bsl_stdlib::values::register_system_info(&mut reg, Some(Arc::new(platform::system_info)));
     bsl_stdlib::enums::register_client(&mut reg);
     platform::register(&mut reg);
-    bsl_stdlib::collab::register(&mut reg);
+    code_console::register_xml_strings(&mut reg);
+    collab::register(&mut reg);
     super::planner::register(&mut reg, || std::rc::Rc::new(planner::ClientLeaves));
     notify::register(&mut reg);
     user_message::register(&mut reg);
+    gsearch::register(&mut reg);
     dialogs::register(&mut reg);
     windows::register(&mut reg);
     ui::register(&mut reg);
     files::register(&mut reg);
     queue::register(&mut reg);
     listvalue::register(&mut reg);
+    netinfo::register(&mut reg);
+    site::register(&mut reg);
     let mut app = |ru: &str, en: &str| {
         let (shown, shown_en) = SHOWN_TYPES
             .iter()
@@ -696,7 +707,9 @@ fn registry(ref_names: &[(String, String)]) -> (Registry, Types, Vec<(String, Ty
         form,
         main: app("ДанныеФормыКлиента", "ClientFormData"),
         server: app(values::SERVER_VALUE_RU, values::SERVER_VALUE_EN),
-        module: app("ОбщийМодульСервера", "ServerCommonModule"),
+        module: platform_catalog::catalog()
+            .find_type("ОбщийМодуль")
+            .map_or(TypeId::UNDEFINED, TypeId::of_catalog),
         picture: app("КартинкаКлиента", "ClientPicture"),
         app: app("КлиентскоеПриложениеКлиента", "ClientApplicationOfClient"),
         dom: app("ДокументПоляHTMLКлиента", "ClientHTMLFieldDocument"),
@@ -882,6 +895,8 @@ pub(crate) struct ClientState {
     pub(crate) interface_refreshed: bool,
     planners: Vec<((String, usize), String)>,
     notification_handlers: Vec<NotificationHandler>,
+    global_notify: Vec<String>,
+    global_search_plan: Option<bsl_vm::Value>,
     field_doms: html_dom::FieldDoms,
     help_topics: std::collections::HashMap<String, String>,
     clock: Option<Arc<dyn bsl_vm::SessionEnv>>,
@@ -914,6 +929,7 @@ pub(crate) struct ClientState {
     pub(crate) form_exports: std::collections::HashMap<String, Vec<bsl_compiler::AppMethodSig>>,
     pub(crate) form_vars: std::collections::HashMap<String, Vec<ModuleVar>>,
     pub(crate) form_unique_keys: std::collections::HashMap<String, bsl_vm::Value>,
+    pub(crate) lists_changed: Vec<(String, String)>,
     pub(crate) form_add_props_override: std::collections::HashMap<(String, u32), bsl_vm::Value>,
     pub(crate) persist_idle: bool,
     pub(crate) idle_handlers: Vec<queue::PersistedIdle>,
@@ -1891,19 +1907,26 @@ fn run_global_search(
             return Err(refuse(ex, &format!("an application module without {h}")));
         }
     }
-    let plan = gsearch::new_plan();
+    let plan = bsl_vm::Place::temp(bsl_vm::Value::Object(gsearch::kept_plan_copy(ex)));
     let params = inst
         .module()
         .method(gsearch::ON_SEARCH)
         .map_or(0, |(_, m)| m.params.len());
     let mut args: Vec<Arg> = vec![
         Arg::Val(bsl_vm::Value::from(text)),
-        Arg::Val(bsl_vm::Value::Object(plan.clone())),
+        Arg::Place(plan.clone()),
     ];
     args.truncate(params);
     ex.call(&inst, gsearch::ON_SEARCH, &mut args)?;
     queue::drain(ex)?;
-    let items = gsearch::plan_items(&plan);
+    let plan = plan.get(ex)?;
+    let Some(plan) = gsearch::plan_of(&plan) else {
+        return Err(refuse(ex, "a plan that is not ПланГлобальногоПоиска"));
+    };
+    let items = match gsearch::plan_items(plan, text) {
+        Ok(items) => items,
+        Err(why) => return Err(refuse(ex, why)),
+    };
     let found = {
         let mut b = bridge.borrow_mut();
         b.session.global_search(text, &items)
@@ -2344,8 +2367,11 @@ fn exec_handler(
             item_values: Vec::new(),
             planners: std::mem::take(&mut state.planners),
             form_unique_keys: std::mem::take(&mut state.form_unique_keys),
+            lists_changed: std::mem::take(&mut state.lists_changed),
             form_add_props_override: std::mem::take(&mut state.form_add_props_override),
             notification_handlers: std::mem::take(&mut state.notification_handlers),
+            global_notify: std::mem::take(&mut state.global_notify),
+            global_search_plan: state.global_search_plan.take(),
             field_doms: std::mem::take(&mut state.field_doms),
             help_topics: std::mem::take(&mut state.help_topics),
             connection: state.connection.clone(),
@@ -2876,7 +2902,15 @@ fn exec_handler(
             {
                 let bb = bridge.borrow();
                 for (bk, body) in &d.host_form_body {
-                    if let Some((_, _, fid)) = bb.host_forms.iter().find(|(k, _, _)| k == bk) {
+                    let fid = bb
+                        .host_forms
+                        .iter()
+                        .find(|(k, _, _)| k == bk)
+                        .map(|(_, _, fid)| fid.as_str())
+                        .or_else(|| bb.ui.forms.get(bk - 1).map(|f| f.run.instance_id()));
+                    if let Some(fid) = fid {
+                        let fid = fid.to_string();
+                        let fid = &fid;
                         let is_closed = bb.ui.forms.get(bk - 1).is_some_and(|f| f.closed);
                         if is_closed || fid.is_empty() {
                             state.form_vars.remove(fid);
@@ -2901,6 +2935,7 @@ fn exec_handler(
             state.interface_refreshed |= d.interface_refreshed;
             state.planners = d.planners;
             state.form_unique_keys = d.form_unique_keys;
+            state.lists_changed = d.lists_changed;
             state.form_add_props_override = d.form_add_props_override;
             if closed || opening_id.is_empty() {
                 state.form_unique_keys.remove(&opening_id);
@@ -2924,6 +2959,8 @@ fn exec_handler(
                 }
             }
             state.notification_handlers = d.notification_handlers;
+            state.global_notify = d.global_notify;
+            state.global_search_plan = d.global_search_plan;
             state.field_doms = d.field_doms;
             state.help_topics = d.help_topics;
             let same = |a: &bsl_vm::Value, b: &bsl_vm::Value| match (a, b) {
@@ -6509,6 +6546,23 @@ pub(crate) fn row_live(
     let mut fail_after: Option<String> = None;
     let mut auto_edit = false;
     let before = run.current().item;
+    if matches!(
+        action,
+        RowAction::Activate(_) | RowAction::Find(_) | RowAction::Last
+    ) && let Err(e) = reread_changed_list(&mut session, &mut run, table, state)
+    {
+        return (
+            session,
+            Live {
+                run,
+                pending,
+                shown,
+                failed,
+                modified,
+            },
+            Err(e),
+        );
+    }
     let tree = run
         .find_item(table)
         .filter(|i| i.tag == "table")
@@ -6729,6 +6783,19 @@ pub(crate) fn row_live(
         }
         RowAction::Activate(n) => {
             let v85 = session.is_interface_85();
+            if let Err(e) = walk_rows_to(&mut session, &mut run, table, n) {
+                return (
+                    session,
+                    Live {
+                        run,
+                        pending,
+                        shown,
+                        failed,
+                        modified,
+                    },
+                    Err(e),
+                );
+            }
             let path = match tree_of(&run, table) {
                 Some(c) => {
                     let open: Vec<i64> = state
@@ -7347,6 +7414,58 @@ fn sort_column_item<'a>(
     .then_some(cf)
 }
 
+pub(crate) fn sort_available(run: &FormRun, table: &str) -> bool {
+    let Some(tbl) = run.find_item(table).filter(|i| i.tag == "table") else {
+        return true;
+    };
+    if list_table(run, table).is_some() {
+        return true;
+    }
+    let read_only = tbl.read_only
+        || run
+            .snapshot()
+            .item_states
+            .iter()
+            .any(|i| i.name == table && i.read_only);
+    if read_only || !tbl.change_row_order {
+        return false;
+    }
+    let tid = tbl.id;
+    let current = run.current();
+    let Some(cur) = current.table(tid) else {
+        return false;
+    };
+    let Some(field) = cur
+        .column
+        .as_deref()
+        .and_then(|c| sort_column_item(run, tid, c))
+    else {
+        return false;
+    };
+    let prefix = format!(
+        "{}.",
+        tbl.data_path.as_deref().unwrap_or_default().to_lowercase()
+    );
+    let direct = field.data_path.as_deref().is_some_and(|p| {
+        let p = p.to_lowercase();
+        p.strip_prefix(&prefix)
+            .is_some_and(|rel| !rel.is_empty() && !rel.contains('.'))
+    });
+    if !direct {
+        return false;
+    }
+    let multiple = run
+        .view()
+        .layout
+        .as_ref()
+        .is_some_and(|l| l.table_multiple_choice(table));
+    if multiple {
+        !cur.selected.is_empty()
+    } else {
+        cur.row.is_some()
+    }
+}
+
 fn sort_rows(
     session: &mut Session,
     run: &mut FormRun,
@@ -7485,6 +7604,62 @@ fn text_matches(pattern: &str, text: &str) -> bool {
     p.iter().skip(i).all(|c| *c == '*')
 }
 
+fn walk_rows_to(
+    session: &mut Session,
+    run: &mut FormRun,
+    table: &str,
+    n: usize,
+) -> Result<(), String> {
+    let Some(c) = run
+        .find_item(table)
+        .filter(|i| i.tag == "table")
+        .and_then(|i| i.data_path.clone())
+        .and_then(|p| items::collection_of_path(run, &p))
+        .filter(|c| !run.coll_is_tree(*c))
+    else {
+        return Ok(());
+    };
+    let Ok(ids) = run.coll_rows(c, None) else {
+        return Ok(());
+    };
+    for id in ids.into_iter().take(n.saturating_add(1)) {
+        session
+            .coll_receive(run, c, id)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn reread_changed_list(
+    session: &mut Session,
+    run: &mut FormRun,
+    table: &str,
+    state: &mut ClientState,
+) -> Result<(), String> {
+    let Some(item) = run.find_item(table).filter(|i| i.tag == "table").cloned() else {
+        return Ok(());
+    };
+    if !run.has_dynamic_list(item.id) {
+        return Ok(());
+    }
+    let fid = run.instance_id().to_string();
+    let attr = item.data_path.as_deref().map(fold_name);
+    let marked = state
+        .lists_changed
+        .iter()
+        .position(|(f, n)| *f == fid && Some(fold_name(n)) == attr);
+    if marked.is_none() && !run.list_order_unread(item.id) {
+        return Ok(());
+    }
+    if let Some(at) = marked {
+        state.lists_changed.remove(at);
+    }
+    session
+        .form_list_reread(run, item.id)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 fn list_select(
     session: &mut Session,
     run: &mut FormRun,
@@ -7578,6 +7753,8 @@ fn list_select(
             } else {
                 if let Some(last) = rows.last() {
                     let _ = activate_row(session, run, last);
+                } else {
+                    run.current_mut().item = Some(id);
                 }
                 return Err(format!(
                     "{table}: no row {} in the list ({} rows)",

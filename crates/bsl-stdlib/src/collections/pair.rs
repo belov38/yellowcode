@@ -102,6 +102,19 @@ impl HostObject for KeyValue {
         }
     }
 
+    fn property_names(&self, ex: &mut Execution, retained: u64) -> CallResult<Option<Vec<Str>>> {
+        ex.charge(4)?;
+        ex.reserve(retained.saturating_add(4 * std::mem::size_of::<Str>() as u64 + 96))?;
+        let mut names = super::vec_with_capacity(ex, 4)?;
+        names.extend([
+            Str::from("Key"),
+            Str::from("Ключ"),
+            Str::from("Value"),
+            Str::from("Значение"),
+        ]);
+        Ok(Some(names))
+    }
+
     fn set(&self, _ex: &mut Execution, _m: MemberId, _v: Value) -> CallResult<()> {
         Err(HostError::key(msg::PROP_NOT_WRITABLE).raw().into())
     }

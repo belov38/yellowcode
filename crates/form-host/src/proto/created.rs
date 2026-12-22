@@ -72,6 +72,9 @@ fn xml_name(ex: &Execution, t: bsl_vm::TypeId) -> Result<String, QueryError> {
         t if t == crate::names::type_id("ОписаниеТипов") => {
             "v8:TypeDescription".into()
         }
+        t if t == crate::names::type_id("ТаблицаЗначений") => {
+            "uo:FormDataCollection".into()
+        }
         t => match ex.runtime().types().app_type(t) {
             Some(i) => format!("cfg:{}", i.name_en),
             None => {
@@ -244,6 +247,9 @@ fn created_id(
 }
 
 fn step(it: &ItemObject) -> i32 {
+    if it.is_type("ТаблицаФормы") {
+        return 21;
+    }
     if it.is_type("ГруппаФормы") || it.is_type("КнопкаФормы") {
         2
     } else if it.is_type("ДекорацияФормы") {
@@ -370,7 +376,38 @@ pub(crate) fn created_since(
     }
     let root = descr.structure("root");
     let next = root.map_or(0, |r| super::query::first_added_id(&r.fields));
+    let code_columns = form.form.attribute_changes().columns.clone();
     let attribute = |name: &str| -> Option<(String, Option<Value>, bool)> {
+        if let Some((head, col)) = name.split_once('.')
+            && let Some(c) = code_columns
+                .iter()
+                .find(|c| crate::names::same(&c.path, head) && crate::names::same(&c.name, col))
+        {
+            let table = added
+                .iter()
+                .position(|a| crate::names::same(&a.name, head))
+                .map(|k| (next + k as i64).to_string())
+                .or_else(|| {
+                    root?.fields.iter().find_map(|f| {
+                        f.name
+                            .as_deref()
+                            .is_some_and(|n| crate::names::same(n, head))
+                            .then(|| f.id.clone())
+                    })
+                })?;
+            let column = descr
+                .structure(&format!("root.{}.item", c.path))?
+                .fields
+                .iter()
+                .find(|f| {
+                    f.name
+                        .as_deref()
+                        .is_some_and(|n| crate::names::same(n, col))
+                })?
+                .id
+                .clone();
+            return Some((format!("{table} {column}"), Some(c.types.clone()), true));
+        }
         if let Some(k) = added.iter().position(|a| crate::names::same(&a.name, name)) {
             return Some((
                 (next + k as i64).to_string(),
@@ -424,6 +461,9 @@ pub(crate) fn created_since(
         }
         if it.is_type("ДекорацияФормы") {
             return created_decoration(ex, out, it, &id, &pid, &aid);
+        }
+        if it.is_type("ТаблицаФормы") {
+            return created_table(ex, out, it, &id, &pid, &aid, &attribute);
         }
         created_field(ex, out, it, &id, &pid, &aid, &attribute)
     };
@@ -652,9 +692,9 @@ fn val_list_part(ex: &mut Execution, list: &Value, field: &str) -> Result<String
         items.len() - 1
     );
     for (k, (v, shown, checked)) in items.iter().enumerate() {
-        if !shown.is_empty() || *checked {
+        if *checked {
             return Err(QueryError::Unobserved(format!(
-                "an item of the choice list of the field {field} the code added with a presentation or a mark"
+                "an item of the choice list of the field {field} the code added with a mark"
             )));
         }
         let ty = xml_name(ex, v.type_id())?;
@@ -663,8 +703,14 @@ fn val_list_part(ex: &mut Execution, list: &Value, field: &str) -> Result<String
         escape(&ty, &mut out);
         out.push_str("\">");
         escape(&t, &mut out);
+        out.push_str("</v8:value>");
+        if !shown.is_empty() {
+            out.push_str("<v8:presentation>");
+            escape(shown, &mut out);
+            out.push_str("</v8:presentation>");
+        }
         out.push_str(&format!(
-            "</v8:value><v8:id xsi:type=\"xs:decimal\">{k}</v8:id></v8:item>"
+            "<v8:id xsi:type=\"xs:decimal\">{k}</v8:id></v8:item>"
         ));
     }
     out.push_str("</lf:valList>");
@@ -681,7 +727,9 @@ fn resolve_field_path(
 ) -> Result<(), QueryError> {
     if let Some((attr_id, types, true)) = attribute(path) {
         prop_part.push_str("<lf:prop>");
-        leaf(prop_part, "lf:id", &[], &attr_id);
+        for id in attr_id.split(' ') {
+            leaf(prop_part, "lf:id", &[], id);
+        }
         prop_part.push_str("</lf:prop>");
         leaf(name_part, "lf:propName", &[], &path.to_uppercase());
         if let Some(types) = types {
@@ -803,6 +851,112 @@ fn parse_user_settings_tail(tail: &str) -> Option<(usize, &'static str, &'static
     }
 }
 
+const TEXT_DATA: [(&str, &str, &str); 3] = [
+    ("Ширина", "width", "0"),
+    ("РастягиватьПоГоризонтали", "horStretch", ""),
+    ("РастягиватьПоВертикали", "verStretch", ""),
+];
+
+const IMAGE_DATA: [(&str, &str, &str); 4] = [
+    ("Ширина", "width", "0"),
+    ("Высота", "height", "0"),
+    ("РастягиватьПоГоризонтали", "horStretch", "true"),
+    ("РастягиватьПоВертикали", "verStretch", "true"),
+];
+
+const IMAGE_DATA_ELEMENTS: [&str; 2] = ["КартинкаЗначений", "Рамка"];
+
+const CHECK_DATA: [(&str, &str, &str); 1] = [("РастягиватьПоГоризонтали", "horStretch", "")];
+
+const FIELD_ORDER: [&str; 10] = [
+    "org",
+    "kind",
+    "titleLocation",
+    "cellHyper",
+    "cellHyperlinkRepresentation",
+    "cellHyperlinkDisplayVariant",
+    "columnEditMode",
+    "autoCellHeight",
+    "clearEvents",
+    "autoEditMode",
+];
+
+const EDIT_MODES: [(&str, &str, bool); 4] = [
+    ("Непосредственно", "Directly", false),
+    ("Вход", "Enter", false),
+    ("ВходПриВводе", "EnterOnInput", false),
+    ("Авто", "EnterOnInput", true),
+];
+
+fn edit_mode(v: &Value) -> Option<(&'static str, bool)> {
+    EDIT_MODES
+        .iter()
+        .find(|(name, _, _)| {
+            bsl_stdlib::api::system_enum_value("РежимРедактированияКолонки", name)
+                .is_some_and(|e| bsl_vm::ops::equal(&e, v))
+        })
+        .map(|(_, wire, auto)| (*wire, *auto))
+}
+
+enum FieldLine {
+    Org,
+    Kind,
+    Title(String),
+    TitleLocation(&'static str),
+    Path,
+    Actions(Vec<(String, String)>),
+    Choice,
+    List,
+    Data(String),
+    EditMode,
+    AutoCellHeight,
+    Representation,
+    Variant,
+}
+
+fn image_data_element(
+    ex: &mut Execution,
+    it: &ItemObject,
+    p: &str,
+) -> Result<Option<String>, QueryError> {
+    let name = it.name().to_string();
+    let refuse = || {
+        QueryError::Unobserved(format!(
+            "the value of {p} of the field {name} the code added"
+        ))
+    };
+    let Some(v) = it.property(p) else {
+        return Ok(None);
+    };
+    match p {
+        "КартинкаЗначений" => {
+            let (attrs, _, _) = hippo_pic_ref(ex, &v).ok_or_else(refuse)?;
+            Ok(Some(format!("<lf:picValues {attrs}/>")))
+        }
+        "Рамка" => {
+            let Some((
+                "Border",
+                attrs,
+                Some(bsl_stdlib::api::WirePart::Name("http://v8.1c.ru/8.1/data/ui", style)),
+            )) = bsl_stdlib::api::ui_wire_parts(&v)
+            else {
+                return Err(refuse());
+            };
+            let width = attrs
+                .iter()
+                .find_map(|(k, a)| match a {
+                    bsl_stdlib::api::WirePart::Plain(w) if *k == "width" => Some(w.clone()),
+                    _ => None,
+                })
+                .ok_or_else(refuse)?;
+            Ok(Some(format!(
+                "<lf:brd width=\"{width}\"><v8ui:style xsi:type=\"v8ui:ControlBorderType\">{style}</v8ui:style></lf:brd>"
+            )))
+        }
+        _ => Err(refuse()),
+    }
+}
+
 fn created_field(
     ex: &mut Execution,
     out: &mut String,
@@ -815,18 +969,138 @@ fn created_field(
     let name = it.name().to_string();
     let refuse =
         |what: &str| QueryError::Unobserved(format!("{what} of the field {name} the code added"));
-    let kind = match it.property("Вид") {
-        Some(v @ Value::Object(_)) => field_kind(&v)?,
-        _ => "InputField",
-    };
+    let changes = it.changes();
+    let changed = |p: &str| changes.iter().any(|(n, _)| n == p);
+    let mut kind = "LabelField";
+    let mut data_set = false;
+    let mut mode = ("Enter", false);
+    let mut auto_cell = false;
+    let (mut show, mut always) = (false, false);
+    let mut lines: Vec<FieldLine> = vec![FieldLine::Org];
+    let mut k = 0;
+    while k < changes.len() {
+        let (p, v) = &changes[k];
+        k += 1;
+        if let Some(first) = p.strip_prefix(crate::items::ACTION_CHANGE) {
+            let mut run = vec![(first.to_string(), v.clone())];
+            while let Some((p2, v2)) = changes.get(k) {
+                let Some(e) = p2.strip_prefix(crate::items::ACTION_CHANGE) else {
+                    break;
+                };
+                run.push((e.to_string(), v2.clone()));
+                k += 1;
+            }
+            let run = run
+                .into_iter()
+                .map(|(e, v)| match v {
+                    Value::String(s) => (e, s.to_string_lossy()),
+                    _ => (e, String::new()),
+                })
+                .collect();
+            lines.push(FieldLine::Actions(run));
+            continue;
+        }
+        match p.as_str() {
+            "Вид" => {
+                let new = field_kind(v)?;
+                if new != kind {
+                    if data_set {
+                        return Err(refuse("the kind changed after the properties of the data"));
+                    }
+                    kind = new;
+                    lines.push(FieldLine::Kind);
+                }
+            }
+            "Заголовок" => match v {
+                Value::String(s) => lines.push(FieldLine::Title(s.to_string_lossy())),
+                _ => return Err(refuse("a title not a string")),
+            },
+            "ПоложениеЗаголовка" => lines.push(FieldLine::TitleLocation(
+                enum_name(v, "FormItemTitleLocation")
+                    .ok_or_else(|| refuse("the title location"))?,
+            )),
+            "ПутьКДанным" => lines.push(FieldLine::Path),
+            "ПараметрыВыбора" => lines.push(FieldLine::Choice),
+            p if p == crate::items::CHOICE_LIST_CHANGE => lines.push(FieldLine::List),
+            "РежимРедактирования" => {
+                let new = edit_mode(v).ok_or_else(|| refuse("the edit mode"))?;
+                if new != mode {
+                    mode = new;
+                    lines.push(FieldLine::EditMode);
+                }
+            }
+            "АвтоВысотаЯчейки" => {
+                let Value::Bool(b) = v else {
+                    return Err(refuse("the value of АвтоВысотаЯчейки"));
+                };
+                if *b != auto_cell {
+                    auto_cell = *b;
+                    lines.push(FieldLine::AutoCellHeight);
+                }
+            }
+            "ГиперссылкаЯчейки" => {
+                let Value::Bool(b) = v else {
+                    return Err(refuse("the value of ГиперссылкаЯчейки"));
+                };
+                if *b != show {
+                    show = *b;
+                    lines.push(FieldLine::Representation);
+                    if *b {
+                        always = true;
+                        lines.push(FieldLine::Variant);
+                    }
+                }
+            }
+            p => {
+                data_set = true;
+                lines.push(FieldLine::Data(p.to_string()));
+            }
+        }
+    }
+    if !changed("Вид") {
+        kind = "InputField";
+        lines.insert(1, FieldLine::Kind);
+    }
     let (data, clear) = match kind {
         "LabelField" => ("lf:textData", true),
         "CheckBoxField" => ("lf:checkData", false),
+        "PictureField" => ("lf:imageData", true),
         _ => ("lf:inputData", true),
     };
     let input = data == "lf:inputData";
-    let changes = it.changes();
-    let changed = |p: &str| changes.iter().any(|(n, _)| n == p);
+    let attrs_of_kind: Vec<(&str, &str, Option<&str>)> = match kind {
+        "LabelField" => TEXT_DATA
+            .iter()
+            .map(|(p, a, d)| (*p, *a, Some(*d)))
+            .collect(),
+        "PictureField" => IMAGE_DATA
+            .iter()
+            .map(|(p, a, d)| (*p, *a, Some(*d)))
+            .collect(),
+        "CheckBoxField" => CHECK_DATA
+            .iter()
+            .map(|(p, a, d)| (*p, *a, Some(*d)))
+            .collect(),
+        _ => INPUT_DATA.iter().map(|(p, a)| (*p, *a, None)).collect(),
+    };
+    let elements_of_kind: &[&str] = if kind == "PictureField" {
+        &IMAGE_DATA_ELEMENTS
+    } else {
+        &[]
+    };
+    for line in &lines {
+        if let FieldLine::Data(p) = line
+            && !attrs_of_kind.iter().any(|(n, _, _)| n == p)
+            && !elements_of_kind.contains(&p.as_str())
+        {
+            return Err(refuse(&format!("the property {p}")));
+        }
+    }
+    let data_attr = |p: &str| -> Result<String, QueryError> {
+        it.property(p)
+            .and_then(|v| attr_value(&v))
+            .ok_or_else(|| refuse(&format!("the value of {p}")))
+    };
     let path = match it.property("ПутьКДанным") {
         Some(Value::String(s)) => s.to_string_lossy(),
         _ => String::new(),
@@ -857,18 +1131,26 @@ fn created_field(
         None
     };
     let mut data_attrs: Vec<(&str, String)> = Vec::new();
-    for (p, a) in INPUT_DATA {
-        if !changed(p) {
-            continue;
+    for (p, a, default) in &attrs_of_kind {
+        match default {
+            None if changed(p) => data_attrs.push((a, data_attr(p)?)),
+            Some(d) => {
+                if let Some(v) = it.property(p).and_then(|v| attr_value(&v))
+                    && v != *d
+                {
+                    data_attrs.push((a, v));
+                }
+            }
+            None => {}
         }
-        if !input {
-            return Err(refuse(&format!("the property {p}")));
+    }
+    let mut data_elements = String::new();
+    for p in elements_of_kind {
+        if changed(p)
+            && let Some(e) = image_data_element(ex, it, p)?
+        {
+            data_elements.push_str(&e);
         }
-        let v = it
-            .property(p)
-            .and_then(|v| attr_value(&v))
-            .ok_or_else(|| refuse(&format!("the value of {p}")))?;
-        data_attrs.push((a, v));
     }
     let events = it.actions();
     for (e, _) in &events {
@@ -891,24 +1173,67 @@ fn created_field(
         return Err(refuse("the choice list"));
     }
     let choice = choice_params_part(ex, it)?;
+    let variant_on = always || show;
+    let variant = if always { "Always" } else { "Auto" };
+    let field = |attrs: Vec<(&'static str, String)>| -> String {
+        let mut attrs = attrs;
+        if variant_on
+            && !attrs
+                .iter()
+                .any(|(a, _)| *a == "cellHyperlinkDisplayVariant")
+        {
+            attrs.push(("cellHyperlinkDisplayVariant", variant.to_string()));
+        }
+        attrs.sort_by_key(|(a, _)| FIELD_ORDER.iter().position(|o| o == a));
+        let mut s = String::from("<lf:field");
+        for (a, v) in attrs {
+            s.push_str(&format!(" {a}=\""));
+            escape(&v, &mut s);
+            s.push('"');
+        }
+        s.push('>');
+        s
+    };
+    let representation = if show { "Show" } else { "Auto" };
+    let mode_attrs = || {
+        let mut a = vec![("columnEditMode", mode.0.to_string())];
+        if mode.1 {
+            a.push(("autoEditMode", "true".to_string()));
+        }
+        a
+    };
     creation(out, it, CREATED_CLASS, id, pid, aid);
     open(out, "lf:elemcs", &[("type", "3"), ("id", id)], false);
-    let mut attrs = vec![("org", "AddedFromContext"), ("kind", kind)];
+    let mut attrs = vec![
+        ("org", "AddedFromContext".to_string()),
+        ("kind", kind.to_string()),
+        ("clearEvents", "true".to_string()),
+    ];
     if let Some(l) = title_location {
-        attrs.push(("titleLocation", l));
+        attrs.push(("titleLocation", l.to_string()));
     }
-    attrs.push(("clearEvents", "true"));
-    open(out, "lf:field", &attrs, false);
+    if show {
+        attrs.push(("cellHyper", "true".to_string()));
+        attrs.push(("cellHyperlinkRepresentation", representation.to_string()));
+    }
+    if mode.0 != "Enter" {
+        attrs.extend(mode_attrs());
+    }
+    if auto_cell {
+        attrs.push(("autoCellHeight", "true".to_string()));
+    }
+    out.push_str(&field(attrs));
     out.push_str(&prop_part);
     out.push_str(&name_part);
     out.push_str(&tdp_part);
-    let mut title_part = String::new();
     if !title.is_empty() {
-        leaf(&mut title_part, "lf:title", &[], &title);
-        out.push_str(&title_part);
+        leaf(out, "lf:title", &[], &title);
     }
     out.push_str(&events_part(&events, false));
-    let inner = format!("{choice}{}{list}", events_part(&events, true));
+    let inner = format!(
+        "{data_elements}{choice}{}{list}",
+        events_part(&events, true)
+    );
     out.push_str(&format!("<{data}"));
     for (a, v) in &data_attrs {
         out.push_str(&format!(" {a}=\""));
@@ -933,84 +1258,99 @@ fn created_field(
         out.push_str("</lf:field>");
         end(out, "lf:elemcs");
     };
-    again(out, "<lf:field org=\"AddedFromContext\">", &empty);
-    again(out, &format!("<lf:field kind=\"{kind}\">"), &empty);
-    let mut k = 0;
-    while k < changes.len() {
-        let (p, v) = &changes[k];
-        k += 1;
-        if let Some(first) = p.strip_prefix(crate::items::ACTION_CHANGE) {
-            let mut run = vec![(first.to_string(), v.clone())];
-            while let Some((p2, v2)) = changes.get(k) {
-                let Some(e) = p2.strip_prefix(crate::items::ACTION_CHANGE) else {
-                    break;
-                };
-                run.push((e.to_string(), v2.clone()));
-                k += 1;
-            }
-            let run: Vec<(String, String)> = run
-                .into_iter()
-                .map(|(e, v)| match v {
-                    Value::String(s) => (e, s.to_string_lossy()),
-                    _ => (e, String::new()),
-                })
-                .collect();
-            let field_events = events_part(&run, false);
-            let data_events = events_part(&run, true);
-            let data_part = match (clear, data_events.is_empty()) {
-                (true, true) => format!("<{data} clearEvents=\"true\"/>"),
-                (true, false) => format!("<{data} clearEvents=\"true\">{data_events}</{data}>"),
-                (false, _) => empty.clone(),
-            };
-            again(
+    for line in &lines {
+        match line {
+            FieldLine::Org => again(
                 out,
-                &format!("<lf:field clearEvents=\"true\">{field_events}"),
-                &data_part,
-            );
-            continue;
-        }
-        match p.as_str() {
-            "Вид" => {}
-            "Заголовок" => {
-                let t = match v {
-                    Value::String(s) => s.to_string_lossy(),
-                    _ => return Err(refuse("a title not a string")),
-                };
-                let mut part = String::new();
-                leaf(&mut part, "lf:title", &[], &t);
-                again(out, &format!("<lf:field>{part}"), &empty);
+                &field(vec![("org", "AddedFromContext".to_string())]),
+                &empty,
+            ),
+            FieldLine::Kind => again(out, &field(vec![("kind", kind.to_string())]), &empty),
+            FieldLine::Title(t) => {
+                let mut part = field(Vec::new());
+                leaf(&mut part, "lf:title", &[], t);
+                again(out, &part, &empty);
             }
-            "ПоложениеЗаголовка" => {
-                let l = enum_name(v, "FormItemTitleLocation")
-                    .ok_or_else(|| refuse("the title location"))?;
-                again(out, &format!("<lf:field titleLocation=\"{l}\">"), &empty);
+            FieldLine::TitleLocation(l) => {
+                again(out, &field(vec![("titleLocation", l.to_string())]), &empty)
             }
-            "ПутьКДанным" => {
+            FieldLine::Path => {
                 for part in [&prop_part, &tdp_part, &name_part] {
                     if !part.is_empty() {
-                        again(out, &format!("<lf:field>{part}"), &empty);
+                        again(out, &format!("{}{part}", field(Vec::new())), &empty);
                     }
                 }
             }
-            "ПараметрыВыбора" => {
-                if !choice.is_empty() {
-                    again(out, "<lf:field>", &format!("<{data}>{choice}</{data}>"));
-                }
-            }
-            p if p == crate::items::CHOICE_LIST_CHANGE => {
-                if !list.is_empty() {
-                    again(out, "<lf:field>", &format!("<{data}>{list}</{data}>"));
-                }
-            }
-            p => {
-                let Some((_, a)) = INPUT_DATA.iter().find(|(n, _)| *n == p) else {
-                    return Err(refuse(&format!("the property {p}")));
+            FieldLine::Actions(run) => {
+                let field_events = events_part(run, false);
+                let data_events = events_part(run, true);
+                let data_part = match (clear, data_events.is_empty()) {
+                    (true, true) => format!("<{data} clearEvents=\"true\"/>"),
+                    (true, false) => {
+                        format!("<{data} clearEvents=\"true\">{data_events}</{data}>")
+                    }
+                    (false, _) => empty.clone(),
                 };
-                let a_v = attr_value(v).ok_or_else(|| refuse(&format!("the value of {p}")))?;
-                let mut part = format!("<{data} {a}=\"");
-                escape(&a_v, &mut part);
-                part.push_str("\"/>");
-                again(out, "<lf:field>", &part);
+                again(
+                    out,
+                    &format!(
+                        "{}{field_events}",
+                        field(vec![("clearEvents", "true".to_string())])
+                    ),
+                    &data_part,
+                );
+            }
+            FieldLine::Choice => {
+                if !choice.is_empty() {
+                    again(
+                        out,
+                        &field(Vec::new()),
+                        &format!("<{data}>{choice}</{data}>"),
+                    );
+                }
+            }
+            FieldLine::List => {
+                if !list.is_empty() {
+                    again(out, &field(Vec::new()), &format!("<{data}>{list}</{data}>"));
+                }
+            }
+            FieldLine::EditMode => again(out, &field(mode_attrs()), &empty),
+            FieldLine::AutoCellHeight => again(
+                out,
+                &field(vec![("autoCellHeight", auto_cell.to_string())]),
+                &empty,
+            ),
+            FieldLine::Representation => again(
+                out,
+                &field(vec![(
+                    "cellHyperlinkRepresentation",
+                    representation.to_string(),
+                )]),
+                &empty,
+            ),
+            FieldLine::Variant => again(
+                out,
+                &field(vec![("cellHyperlinkDisplayVariant", variant.to_string())]),
+                &empty,
+            ),
+            FieldLine::Data(p) => {
+                let part = if elements_of_kind.contains(&p.as_str()) {
+                    match image_data_element(ex, it, p)? {
+                        Some(e) => format!("<{data}>{e}</{data}>"),
+                        None => empty.clone(),
+                    }
+                } else {
+                    let a = attrs_of_kind
+                        .iter()
+                        .find(|(n, _, _)| n == p)
+                        .map(|(_, a, _)| *a)
+                        .ok_or_else(|| refuse(&format!("the property {p}")))?;
+                    let mut part = format!("<{data} {a}=\"");
+                    escape(&data_attr(p)?, &mut part);
+                    part.push_str("\"/>");
+                    part
+                };
+                again(out, &field(Vec::new()), &part);
             }
         }
     }
@@ -1026,6 +1366,306 @@ fn enum_name(v: &Value, ty: &str) -> Option<&'static str> {
         Some((t, n)) if t == ty => Some(n),
         _ => None,
     }
+}
+
+pub(crate) fn created_field_titles(form: &crate::ServerForm) -> Vec<(String, String)> {
+    let Some(all) = items_of(form) else {
+        return Vec::new();
+    };
+    all.created()
+        .into_iter()
+        .filter(|(it, _)| it.is_type("ПолеФормы"))
+        .filter_map(|(it, _)| {
+            let title = match it.property("Заголовок") {
+                Some(Value::String(t)) if !t.to_string_lossy().is_empty() => t.to_string_lossy(),
+                _ => match it.property("ПутьКДанным") {
+                    Some(Value::String(p)) => p.to_string_lossy().rsplit('.').next()?.to_string(),
+                    _ => return None,
+                },
+            };
+            Some((it.name().to_string(), title))
+        })
+        .collect()
+}
+
+const TABLE_CLASS: &str = "ac6acc42-89af-4e17-aa9a-6ccb93387a95";
+
+const TABLE_EVENTS: [(&str, &str); 2] = [
+    ("Выбор", "1282f000-23b6-4887-87f4-9e8e79db3d32"),
+    (
+        "ПриАктивизацииСтроки",
+        "60edb81d-887b-478e-94ee-7fef2b13393d",
+    ),
+];
+
+struct TableAttr {
+    prop: &'static str,
+    attr: &'static str,
+    default: &'static str,
+}
+
+const TABLE_ATTRS: [TableAttr; 15] = [
+    TableAttr {
+        prop: "Отображение",
+        attr: "repres",
+        default: "",
+    },
+    TableAttr {
+        prop: "ПоложениеКоманднойПанели",
+        attr: "commandBarLocation",
+        default: "Auto",
+    },
+    TableAttr {
+        prop: "ИзменятьСоставСтрок",
+        attr: "changeRowSet",
+        default: "true",
+    },
+    TableAttr {
+        prop: "ИзменятьПорядокСтрок",
+        attr: "changeRowOrder",
+        default: "true",
+    },
+    TableAttr {
+        prop: "Ширина",
+        attr: "width",
+        default: "0",
+    },
+    TableAttr {
+        prop: "Высота",
+        attr: "height",
+        default: "0",
+    },
+    TableAttr {
+        prop: "РежимВыделенияСтроки",
+        attr: "rowSelection",
+        default: "Auto",
+    },
+    TableAttr {
+        prop: "Шапка",
+        attr: "showHeader",
+        default: "true",
+    },
+    TableAttr {
+        prop: "ГоризонтальнаяПолосаПрокрутки",
+        attr: "horScroll",
+        default: "AutoUse",
+    },
+    TableAttr {
+        prop: "ВертикальнаяПолосаПрокрутки",
+        attr: "verScroll",
+        default: "AutoUse",
+    },
+    TableAttr {
+        prop: "ГоризонтальныеЛинии",
+        attr: "showHorLinesBWA",
+        default: "",
+    },
+    TableAttr {
+        prop: "ВертикальныеЛинии",
+        attr: "showVerLinesBWA",
+        default: "",
+    },
+    TableAttr {
+        prop: "АвтоВводНовойСтроки",
+        attr: "autoInsert",
+        default: "false",
+    },
+    TableAttr {
+        prop: "РастягиватьПоГоризонтали",
+        attr: "horStretch",
+        default: "true",
+    },
+    TableAttr {
+        prop: "РастягиватьПоВертикали",
+        attr: "verStretch",
+        default: "true",
+    },
+];
+
+const TABLE_DRAG: [TableAttr; 2] = [
+    TableAttr {
+        prop: "РазрешитьНачалоПеретаскивания",
+        attr: "startDrag",
+        default: "false",
+    },
+    TableAttr {
+        prop: "РазрешитьПеретаскивание",
+        attr: "drag",
+        default: "false",
+    },
+];
+
+fn table_attr_value(v: &Value) -> Option<String> {
+    match v {
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => bsl_stdlib::api::system_enum_names(v).map(|(_, n)| n.to_string()),
+    }
+}
+
+fn created_table(
+    ex: &mut Execution,
+    out: &mut String,
+    it: &ItemObject,
+    id: &str,
+    pid: &str,
+    aid: &str,
+    attribute: &AttributeOf<'_>,
+) -> Result<(), QueryError> {
+    let name = it.name().to_string();
+    let refuse =
+        |what: &str| QueryError::Unobserved(format!("{what} of the table {name} the code added"));
+    let path = match it.property("ПутьКДанным") {
+        Some(Value::String(s)) if !s.to_string_lossy().is_empty() => s.to_string_lossy(),
+        _ => return Err(refuse("a table without a data path")),
+    };
+    let (mut prop_part, mut name_part, mut tdp_part) =
+        (String::new(), String::new(), String::new());
+    resolve_field_path(
+        ex,
+        &path,
+        attribute,
+        &mut prop_part,
+        &mut name_part,
+        &mut tdp_part,
+    )?;
+    if !tdp_part.contains("uo:FormDataCollection") {
+        return Err(refuse("the data path not of a value table"));
+    }
+    let live = |p: &str| -> Option<String> {
+        match it.property(p) {
+            Some(v) if !matches!(v, Value::Undefined) => table_attr_value(&v),
+            _ => match p {
+                "Отображение" => Some("List".to_string()),
+                "АвтоВводНовойСтроки"
+                | "РазрешитьНачалоПеретаскивания"
+                | "РазрешитьПеретаскивание" => Some("true".to_string()),
+                _ => None,
+            },
+        }
+    };
+    let attr_of = |p: &str| {
+        TABLE_ATTRS
+            .iter()
+            .chain(TABLE_DRAG.iter())
+            .find(|a| a.prop == p)
+    };
+    let changes: Vec<(String, Value)> = it
+        .changes()
+        .into_iter()
+        .filter(|(p, _)| !p.starts_with(crate::items::ACTION_CHANGE))
+        .collect();
+    for (p, _) in &changes {
+        if p != "ПутьКДанным" && p != "ЦветРамки" && attr_of(p).is_none() {
+            return Err(refuse(&format!("the property {p}")));
+        }
+    }
+    let changed = |p: &str| changes.iter().any(|(n, _)| n == p);
+    let actions = it.actions();
+    for (e, _) in &actions {
+        if !TABLE_EVENTS.iter().any(|(n, _)| crate::names::same(e, n)) {
+            return Err(refuse(&format!("the handler of {e}")));
+        }
+    }
+    let events: String = TABLE_EVENTS
+        .iter()
+        .filter_map(|(n, guid)| {
+            let (_, action) = actions.iter().find(|(e, _)| crate::names::same(e, n))?;
+            let mut x = format!("<lf:event id=\"{guid}\"><lf:handlers>");
+            leaf(
+                &mut x,
+                "lf:handler",
+                &[("handlerName", action), ("callType", "Before")],
+                "",
+            );
+            x.push_str("</lf:handlers></lf:event>");
+            Some(x)
+        })
+        .collect();
+    let border = if changed("ЦветРамки") {
+        let v = it
+            .property("ЦветРамки")
+            .ok_or_else(|| refuse("the border color"))?;
+        Some(style_color_part(ex, "lf:brdClr", &v).ok_or_else(|| refuse("the border color"))?)
+    } else {
+        None
+    };
+    creation(out, it, TABLE_CLASS, id, pid, aid);
+    let mut attrs: Vec<(&str, String)> = vec![("org", "AddedFromContext".to_string())];
+    let command_bar = live("ПоложениеКоманднойПанели");
+    for a in TABLE_ATTRS.iter().chain(TABLE_DRAG.iter()) {
+        let Some(v) = live(a.prop) else {
+            continue;
+        };
+        if a.prop != "Отображение" && v == a.default {
+            continue;
+        }
+        attrs.push((a.attr, v));
+    }
+    attrs.push(("clearEvents", "true".to_string()));
+    match command_bar.as_deref() {
+        Some("None") => attrs.push(("showCommandBar", "false".to_string())),
+        Some("Top" | "Bottom") => attrs.push(("showCommandBar", "true".to_string())),
+        _ => {}
+    }
+    let attrs_ref: Vec<(&str, &str)> = attrs.iter().map(|(a, v)| (*a, v.as_str())).collect();
+    open(out, "lf:elemcs", &[("type", "3"), ("id", id)], false);
+    open(out, "lf:table", &attrs_ref, false);
+    out.push_str(&prop_part);
+    out.push_str(&name_part);
+    out.push_str(&tdp_part);
+    if let Some(b) = &border {
+        out.push_str(b);
+    }
+    out.push_str(&events);
+    end(out, "lf:table");
+    end(out, "lf:elemcs");
+    let line = |out: &mut String, inner: &str| part(out, "lf:table", id, &[], inner);
+    let attr_line =
+        |out: &mut String, attr: &str, v: &str| part(out, "lf:table", id, &[(attr, v)], "");
+    attr_line(out, "org", "AddedFromContext");
+    let mut last: Option<&str> = None;
+    for (p, _) in &changes {
+        if last == Some(p.as_str()) {
+            continue;
+        }
+        last = Some(p.as_str());
+        match p.as_str() {
+            "ПутьКДанным" => {
+                for x in [&prop_part, &tdp_part, &name_part] {
+                    line(out, x);
+                }
+                line(
+                    out,
+                    "<lf:addProps><lf:prop><lf:id>13</lf:id><lf:val xsi:nil=\"true\"/></lf:prop></lf:addProps>",
+                );
+                line(
+                    out,
+                    "<lf:addProps><lf:prop><lf:id>19</lf:id><lf:val xsi:type=\"xs:string\"/></lf:prop></lf:addProps>",
+                );
+                for p in [
+                    "Отображение",
+                    "АвтоВводНовойСтроки",
+                    "РазрешитьНачалоПеретаскивания",
+                    "РазрешитьПеретаскивание",
+                ] {
+                    let a = attr_of(p).ok_or_else(|| refuse(p))?;
+                    let v = live(p).ok_or_else(|| refuse(p))?;
+                    attr_line(out, a.attr, &v);
+                }
+            }
+            "ЦветРамки" => line(out, border.as_deref().unwrap_or_default()),
+            other => {
+                let a = attr_of(other).ok_or_else(|| refuse(other))?;
+                let v = live(other).ok_or_else(|| refuse(other))?;
+                attr_line(out, a.attr, &v);
+            }
+        }
+    }
+    if !events.is_empty() {
+        part(out, "lf:table", id, &[("clearEvents", "true")], &events);
+    }
+    Ok(())
 }
 
 fn creation(out: &mut String, it: &ItemObject, class: &str, id: &str, pid: &str, aid: &str) {
@@ -1117,6 +1757,27 @@ fn library_pic_parts(ex: &mut Execution, v: &Value) -> Option<(String, bool)> {
     }
 }
 
+pub(crate) enum PictureKind {
+    Empty,
+    Library { name: String },
+    Other,
+}
+
+pub(crate) fn picture_kind(ex: &mut Execution, v: &Value) -> PictureKind {
+    if let Some((name, _)) = library_pic_parts(ex, v) {
+        return PictureKind::Library { name };
+    }
+    let empty = matches!(
+        ex.call_global("ЗначениеВСтрокуВнутр", &mut [Arg::Val(v.clone())]),
+        Ok(Value::String(s)) if s.to_string_lossy().chars().filter(|c| !c.is_whitespace()).collect::<String>().contains("{4,0,{")
+    );
+    if empty {
+        PictureKind::Empty
+    } else {
+        PictureKind::Other
+    }
+}
+
 pub(crate) fn library_pic_ref(ex: &mut Execution, v: &Value) -> Option<String> {
     let (name, _) = library_pic_parts(ex, v)?;
     let mut out = String::from("t=\"false\" ref=\"v8ui:");
@@ -1178,7 +1839,14 @@ fn library_pic(ex: &mut Execution, v: &Value, item: &str) -> Result<String, Quer
 }
 
 fn style_color_part(ex: &mut Execution, tag: &str, v: &Value) -> Option<String> {
-    let name = style_color_name(ex, v)?;
+    let name = style_color_name(ex, v).or_else(|| match bsl_stdlib::api::ui_wire_parts(v) {
+        Some((
+            "Color",
+            _,
+            Some(bsl_stdlib::api::WirePart::Name("http://v8.1c.ru/8.1/data/ui/style", local)),
+        )) => Some(local.to_string()),
+        _ => None,
+    })?;
     let mut c = format!("<{tag} xmlns:d5p1=\"http://v8.1c.ru/8.1/data/ui/style\">d5p1:");
     escape(&name, &mut c);
     c.push_str(&format!("</{tag}>"));
@@ -1240,9 +1908,11 @@ fn created_group(
         .ok_or_else(|| refuse("the kind"))?;
     let mut changes: Vec<GroupChange> = Vec::new();
     let (mut title, mut pic, mut importance) = (None, None, None);
+    let mut tooltip: Option<String> = None;
     let (mut show_title, mut grouping, mut hor_stretch) = (None, None, None);
     let (mut title_color, mut title_font): (Option<String>, Option<String>) = (None, None);
     let mut sub_repres: Option<&str> = None;
+    let mut buttons_repres: Option<&str> = None;
     let mut usual_repres: Option<&str> = None;
     let mut usual_bhv: Option<&str> = None;
     let mut usual_united: Option<&str> = None;
@@ -1266,6 +1936,16 @@ fn created_group(
                 changes.push(("title", Vec::new(), inner.clone()));
                 title = Some(inner);
             }
+            "Подсказка" if kind == "Popup" => {
+                let t = match &v {
+                    Value::String(s) => s.to_string_lossy(),
+                    _ => return Err(refuse("a tooltip not a string")),
+                };
+                let mut inner = String::new();
+                leaf(&mut inner, "lf:tooltip", &[], &t);
+                changes.push(("tooltip", Vec::new(), inner.clone()));
+                tooltip = Some(inner);
+            }
             "Картинка" if kind == "Popup" => {
                 let p = library_pic(ex, &v, name)?;
                 changes.push((
@@ -1284,6 +1964,16 @@ fn created_group(
                     format!("<lf:subMenuData repres=\"{n}\"/>"),
                 ));
                 sub_repres = Some(n);
+            }
+            "Отображение" if kind == "ButtonGroup" => {
+                let n = enum_name(&v, "ButtonGroupRepresentation")
+                    .ok_or_else(|| refuse("the representation"))?;
+                changes.push((
+                    "buttons",
+                    Vec::new(),
+                    format!("<lf:buttonsData><lf:repres>{n}</lf:repres></lf:buttonsData>"),
+                ));
+                buttons_repres = Some(n);
             }
             "Отображение" if kind == "UsualGroup" => {
                 let n = enum_name(&v, "UsualGroupRepresentation")
@@ -1440,6 +2130,9 @@ fn created_group(
     if let Some(t) = &title {
         inner.push_str(t);
     }
+    if let Some(t) = &tooltip {
+        inner.push_str(t);
+    }
     if pic.is_some() || sub_repres.is_some() {
         inner.push_str("<lf:subMenuData");
         if let Some(r) = sub_repres {
@@ -1449,6 +2142,11 @@ fn created_group(
             Some(p) => inner.push_str(&format!(">{p}</lf:subMenuData>")),
             None => inner.push_str("/>"),
         }
+    }
+    if let Some(r) = buttons_repres {
+        inner.push_str(&format!(
+            "<lf:buttonsData><lf:repres>{r}</lf:repres></lf:buttonsData>"
+        ));
     }
     let usual: Vec<(&str, &str)> = [
         ("repres", usual_repres),
@@ -2328,6 +3026,9 @@ fn emit_bar_command(
     if matches!(b.property("Видимость"), Some(Value::Bool(false))) {
         e_attrs.push_str(" visible=\"false\"");
     }
+    if !b.ancestors_visible() {
+        e_attrs.push_str(" groupVisible=\"false\"");
+    }
     if matches!(b.property("Доступность"), Some(Value::Bool(false))) {
         e_attrs.push_str(" enabled=\"false\"");
     }
@@ -2482,7 +3183,8 @@ fn emit_bar_children(
 #[allow(clippy::too_many_arguments)]
 fn emit_described_submenu_creation(
     ex: &mut Execution,
-    popup: &Item,
+    pname_raw: &str,
+    popup: Option<&Item>,
     live: Option<&ItemObject>,
     parent_escaped: &str,
     index: Option<usize>,
@@ -2490,7 +3192,6 @@ fn emit_described_submenu_creation(
     pre: &mut String,
     picmnf: &mut String,
 ) -> Result<(), QueryError> {
-    let pname_raw = popup.name.as_str();
     let refuse = |what: &str| {
         QueryError::Unobserved(format!(
             "the layout of the described submenu {pname_raw} {what}"
@@ -2505,7 +3206,7 @@ fn emit_described_submenu_creation(
         .filter(|s| !s.is_empty());
     let title = live_title
         .or_else(|| {
-            popup
+            popup?
                 .props
                 .title
                 .as_ref()
@@ -2513,7 +3214,7 @@ fn emit_described_submenu_creation(
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| pname_raw.to_string());
+        .unwrap_or_default();
 
     let pic_info: Option<(String, String, bool)> = if let Some(v) =
         live.and_then(|o| o.property("Картинка"))
@@ -2522,7 +3223,7 @@ fn emit_described_submenu_creation(
     {
         Some(info)
     } else {
-        match popup.props.picture.as_ref() {
+        match popup.and_then(|p| p.props.picture.as_ref()) {
             Some(form_model::PictureRef::Std(n)) => {
                 let mut a = String::from("ref=\"v8ui:");
                 escape(n, &mut a);
@@ -2550,7 +3251,7 @@ fn emit_described_submenu_creation(
     let live_repres = live
         .and_then(|o| o.property("Отображение"))
         .and_then(|v| enum_name(&v, "ButtonRepresentation"));
-    let desc_repres = popup.props.representation.as_deref();
+    let desc_repres = popup.and_then(|p| p.props.representation.as_deref());
     let eff = match live_repres {
         Some(r) if r != "Auto" => Some(r),
         _ => desc_repres.filter(|r| *r != "Auto"),
@@ -2563,15 +3264,30 @@ fn emit_described_submenu_creation(
         _ => "",
     };
 
+    let mut e_attrs = String::new();
+    if let Some(o) = live {
+        if matches!(o.property("Видимость"), Some(Value::Bool(false))) {
+            e_attrs.push_str(" visible=\"false\"");
+        }
+        if !o.ancestors_visible() {
+            e_attrs.push_str(" groupVisible=\"false\"");
+        }
+    }
     let idx_attr = index.map_or_else(String::new, |i| format!(" index=\"{i}\""));
     let mut sn = String::new();
     escape(pname_raw, &mut sn);
     pre.push_str(&format!(
         "<hlfl:item name=\"{sn}\" create=\"true\"{idx_attr}><hlfl:parent>{parent_escaped}</hlfl:parent>\
-<hlfl:elem xsi:type=\"hlfl:Submenu\"{repres_attr}>{pic_tag}<hlfl:e formItem=\"{sn}\"><hlfl:title>"
+<hlfl:elem xsi:type=\"hlfl:Submenu\"{repres_attr}>{pic_tag}<hlfl:e formItem=\"{sn}\"{e_attrs}>"
     ));
-    escape(&flatten_eol(&title), pre);
-    pre.push_str("</hlfl:title><hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>");
+    if !title.is_empty() {
+        pre.push_str("<hlfl:title>");
+        escape(&flatten_eol(&title), pre);
+        pre.push_str("</hlfl:title>");
+    }
+    pre.push_str(
+        "<hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>",
+    );
     Ok(())
 }
 
@@ -2684,7 +3400,8 @@ pub(crate) fn created_bar_layout(
             }
             parts.push((usize::MAX, pre, post));
         }
-
+    }
+    {
         let mut popups = Vec::new();
         collect_described_popups(items, None, &mut popups);
         let mut bar_next_idx: std::collections::BTreeMap<String, Option<usize>> =
@@ -2775,7 +3492,8 @@ pub(crate) fn created_bar_layout(
                 }
                 emit_described_submenu_creation(
                     ex,
-                    popup,
+                    &popup.name,
+                    Some(popup),
                     live.as_deref(),
                     &bar_esc,
                     sub_idx,
@@ -2874,6 +3592,83 @@ pub(crate) fn created_bar_layout(
                 continue;
             }
             if !in_form_bar && !in_table_bar && !in_named_bar && body {
+                continue;
+            }
+            let is_popup = it
+                .property("Вид")
+                .and_then(|v| enum_name(&v, "FormGroupType"))
+                == Some("Popup");
+            if is_popup && direct && (in_named_bar || in_form_bar) && body {
+                mark_subtree_handled(name, &created, &mut handled);
+                let bar = root.as_deref().unwrap_or_default();
+                if !laid_out(bar) || !has_surviving_bar_children(name, &created) {
+                    continue;
+                }
+                let mut bar_esc = String::new();
+                escape(bar, &mut bar_esc);
+                let idx = bar_insert_index(layout, items, bar, name);
+                emit_described_submenu_creation(
+                    ex,
+                    name,
+                    None,
+                    Some(it),
+                    &bar_esc,
+                    idx,
+                    pictures,
+                    &mut pre,
+                    &mut picmnf,
+                )?;
+                let mut sm = String::new();
+                escape(name, &mut sm);
+                let mut no_idx = None;
+                emit_bar_children(
+                    ex,
+                    name,
+                    &sm,
+                    &mut no_idx,
+                    true,
+                    is_v85,
+                    &created,
+                    commands,
+                    pictures,
+                    &mut pre,
+                    &mut post,
+                    &mut picmnf,
+                )?;
+                parts.push((usize::MAX, pre, post));
+                continue;
+            }
+            let is_buttons = it
+                .property("Вид")
+                .and_then(|v| enum_name(&v, "FormGroupType"))
+                == Some("ButtonGroup");
+            if is_buttons && direct && (in_named_bar || in_form_bar) && body {
+                mark_subtree_handled(name, &created, &mut handled);
+                let bar = root.as_deref().unwrap_or_default();
+                if !laid_out(bar) || !has_surviving_bar_children(name, &created) {
+                    continue;
+                }
+                let mut bar_esc = String::new();
+                escape(bar, &mut bar_esc);
+                let idx = bar_insert_index(layout, items, bar, name);
+                emit_menu_separator(&mut pre, name, "begin", &bar_esc, idx);
+                let mut next = idx.map(|i| i + 1);
+                emit_bar_children(
+                    ex,
+                    name,
+                    &bar_esc,
+                    &mut next,
+                    false,
+                    is_v85,
+                    &created,
+                    commands,
+                    pictures,
+                    &mut pre,
+                    &mut post,
+                    &mut picmnf,
+                )?;
+                emit_menu_separator(&mut pre, name, "end", &bar_esc, next);
+                parts.push((usize::MAX, pre, post));
                 continue;
             }
             return Err(refuse(
@@ -3184,6 +3979,7 @@ fn created_decoration(
     let mut changes: Vec<Change> = Vec::new();
     let (mut height, mut hor, mut ver, mut hyper, mut color, mut handler) =
         (None, None, None, None, None, None);
+    let mut visible: Option<String> = None;
     let mut tooltip: Option<String> = None;
     for (prop, v) in it.changes() {
         match prop.as_str() {
@@ -3191,6 +3987,17 @@ fn created_decoration(
             "Заголовок" if matches!(v, Value::String(_)) => {
                 changes.push((
                     Vec::new(),
+                    String::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                ));
+            }
+            "Видимость" => {
+                let a = flag(&v, "a visibility not a boolean")?;
+                visible = Some(a.clone());
+                changes.push((
+                    vec![("visible", a)],
                     String::new(),
                     Vec::new(),
                     String::new(),
@@ -3306,6 +4113,9 @@ fn created_decoration(
     };
     creation(out, it, DECORATION_CLASS, id, pid, aid);
     let mut whole: Vec<(&str, &str)> = vec![("org", "AddedFromContext"), ("kind", "Label")];
+    if visible.as_deref() == Some("false") {
+        whole.push(("visible", "false"));
+    }
     for (k, v) in [
         ("height", &height),
         ("horStretch", &hor),

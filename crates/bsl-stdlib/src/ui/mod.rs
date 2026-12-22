@@ -2,9 +2,10 @@ pub(crate) mod color;
 pub(crate) mod fdoc;
 pub(crate) mod font;
 pub(crate) mod formatted;
-mod frame;
+pub(crate) mod frame;
 pub(crate) mod picture;
 mod picture_lib;
+pub mod shortcut;
 mod style;
 
 pub use picture_lib::{PictureNames, picture_library};
@@ -24,6 +25,7 @@ pub(crate) const NS_STYLE: &str = "http://v8.1c.ru/8.1/data/ui/style";
 pub(crate) const NS_SYS_FONT: &str = "http://v8.1c.ru/8.1/data/ui/fonts/system";
 pub(crate) const NS_WEB: &str = "http://v8.1c.ru/8.1/data/ui/colors/web";
 pub(crate) const NS_PALETTE: &str = "http://v8.1c.ru/8.1/data/ui/colors/palette";
+pub(crate) const NS_WIN: &str = "http://v8.1c.ru/8.1/data/ui/colors/windows";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WirePart {
@@ -47,6 +49,8 @@ pub(crate) struct Types {
     pub formatted: TypeIdx,
     pub border: TypeIdx,
     pub line: TypeIdx,
+    pub shortcut: TypeIdx,
+    pub key: TypeIdx,
     pub color_type: TypeIdx,
     pub font_type: TypeIdx,
     pub picture_type: TypeIdx,
@@ -57,6 +61,7 @@ pub(crate) struct Types {
     pub style_fonts: TypeIdx,
     pub windows_fonts: TypeIdx,
     pub palette_colors: Option<TypeIdx>,
+    pub windows_colors: TypeIdx,
 }
 
 #[allow(
@@ -74,6 +79,8 @@ pub(crate) fn types() -> &'static Types {
             formatted: t("FormattedString"),
             border: t("Border"),
             line: t("Line"),
+            shortcut: t("Shortcut"),
+            key: t("Key"),
             color_type: t("ColorType"),
             font_type: t("FontType"),
             picture_type: t("PictureType"),
@@ -84,6 +91,7 @@ pub(crate) fn types() -> &'static Types {
             style_fonts: t("StyleFonts"),
             windows_fonts: t("WindowsFonts"),
             palette_colors: type_by_id("PaletteColors"),
+            windows_colors: t("WindowsColors"),
         }
     })
 }
@@ -101,6 +109,7 @@ pub(crate) fn register(reg: &mut Registry) {
     reg.type_impl(fdoc::type_idx(), ctor(fdoc::ctor));
     reg.type_impl(t.border, ctor(frame::border_ctor));
     reg.type_impl(t.line, ctor(frame::line_ctor));
+    reg.type_impl(t.shortcut, ctor(shortcut::ctor));
     reg.system_enum(t.web_colors, manager(t.web_colors, color::web_member));
     reg.system_enum(
         t.style_colors,
@@ -117,6 +126,10 @@ pub(crate) fn register(reg: &mut Registry) {
     if let Some(palette) = t.palette_colors {
         reg.system_enum(palette, manager(palette, color::palette_member));
     }
+    reg.system_enum(
+        t.windows_colors,
+        manager(t.windows_colors, color::windows_member),
+    );
 }
 
 pub(crate) fn comparison_resources(value: &Value) -> Option<(u64, u64)> {
@@ -155,6 +168,7 @@ pub(crate) fn codecs() -> Vec<(TypeIdx, Arc<dyn ValueCodec>)> {
         (t.formatted, Arc::new(formatted::FormattedCodec)),
         (t.border, Arc::new(frame::BorderCodec)),
         (t.line, Arc::new(frame::LineCodec)),
+        (t.shortcut, Arc::new(shortcut::ShortcutCodec)),
     ]
 }
 
@@ -167,6 +181,7 @@ pub(crate) fn xdto_codecs() -> Vec<(TypeIdx, Arc<dyn XdtoCodec>)> {
         (t.formatted, Arc::new(formatted::FormattedCodec)),
         (t.border, Arc::new(frame::BorderCodec)),
         (t.line, Arc::new(frame::LineCodec)),
+        (t.shortcut, Arc::new(shortcut::ShortcutCodec)),
     ]
 }
 

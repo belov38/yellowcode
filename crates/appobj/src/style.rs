@@ -46,6 +46,11 @@ fn refuse() -> CallError {
     not_implemented("Значение").into()
 }
 
+fn refuse_shape(e: &XmlElem) -> CallError {
+    let attrs: Vec<String> = e.attrs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    not_implemented(&format!("Значение: {}", attrs.join(" "))).into()
+}
+
 pub(crate) fn value(ex: &mut Execution, e: &XmlElem) -> CallResult<Value> {
     let ty = e
         .attrs
@@ -55,8 +60,29 @@ pub(crate) fn value(ex: &mut Execution, e: &XmlElem) -> CallResult<Value> {
     match ty {
         Some("v8ui:Color") => color(ex, e.text.as_deref().unwrap_or_default()),
         Some("v8ui:Font") => font(ex, e),
-        _ => Err(refuse()),
+        Some("v8ui:Border") => border(ex, e),
+        _ => Err(refuse_shape(e)),
     }
+}
+
+fn border(ex: &mut Execution, e: &XmlElem) -> CallResult<Value> {
+    let width = e
+        .attrs
+        .iter()
+        .find(|(k, _)| k == "width")
+        .and_then(|(_, v)| Number::parse(v))
+        .ok_or_else(|| refuse_shape(e))?;
+    let style = e
+        .children
+        .iter()
+        .find(|c| c.name == "v8ui:style")
+        .and_then(|c| c.text.as_deref())
+        .ok_or_else(|| refuse_shape(e))?;
+    let mut args = [
+        Arg::Val(member(ex, "ТипРамкиЭлементаУправления", style)?),
+        Arg::Val(Value::Number(width)),
+    ];
+    Ok(ex.construct_by_name("Рамка", &mut args)?)
 }
 
 fn member(ex: &mut Execution, enumeration: &str, name: &str) -> CallResult<Value> {
@@ -68,6 +94,7 @@ fn member(ex: &mut Execution, enumeration: &str, name: &str) -> CallResult<Value
 }
 
 fn color(ex: &mut Execution, text: &str) -> CallResult<Value> {
+    let refuse = || -> CallError { not_implemented(&format!("Значение: {text}")).into() };
     if text == "auto" {
         return Ok(ex.construct_by_name("Цвет", &mut [])?);
     }
@@ -85,6 +112,7 @@ fn color(ex: &mut Execution, text: &str) -> CallResult<Value> {
         "web" => "WebЦвета",
         "pal" => "ЦветаПалитры",
         "style" => "ЦветаСтиля",
+        "win" => "WindowsЦвета",
         _ => return Err(refuse()),
     };
     member(ex, enumeration, name)
@@ -115,7 +143,12 @@ fn font(ex: &mut Execution, e: &XmlElem) -> CallResult<Value> {
             args.push(Arg::Val(Value::Undefined));
         }
         (Some("Absolute"), None, Some(face)) => args.push(Arg::Val(Value::from(face))),
-        _ => return Err(refuse()),
+        (Some("WindowsFont"), Some(base), None) => {
+            let name = base.strip_prefix("sys:").ok_or_else(|| refuse_shape(e))?;
+            args.push(Arg::Val(member(ex, "WindowsШрифты", name)?));
+            args.push(Arg::Val(Value::Undefined));
+        }
+        _ => return Err(refuse_shape(e)),
     }
     for field in [
         number("height"),

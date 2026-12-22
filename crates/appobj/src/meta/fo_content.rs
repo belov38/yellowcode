@@ -24,7 +24,16 @@ pub(super) fn content(cx: &Arc<MdCtx>, at: usize) -> CallResult<Value> {
         None => Vec::new(),
         Some(md_model::Value::RefList(refs)) => refs
             .iter()
-            .map(|r| super::props::resolve_ref(cx, r))
+            .map(|r| match super::props::resolve_ref(cx, r) {
+                Some(path) => Some(Some(path)),
+                None if r
+                    .id
+                    .is_some_and(|g| r.name.eq_ignore_ascii_case(&g.to_string())) =>
+                {
+                    Some(None)
+                }
+                None => None,
+            })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(refuse)?,
         Some(_) => return Err(refuse().into()),
@@ -47,7 +56,7 @@ fn type_name(cx: &MdCtx, ty: TypeIdx, ex: &Execution) -> bsl_prim::Str {
 
 struct FoContent {
     cx: Arc<MdCtx>,
-    items: Vec<MdPath>,
+    items: Vec<Option<MdPath>>,
     ty: TypeIdx,
     item_ty: TypeIdx,
 }
@@ -67,7 +76,9 @@ impl FoContent {
             .filter(|(key, _)| *key != MdKey::Path(MdPath::Configuration))
             .ok_or_else(|| super::props::type_mismatch(1))?;
         Ok(if Arc::ptr_eq(app, &self.cx.app) {
-            self.items.iter().position(|p| MdKey::Path(*p) == key)
+            self.items
+                .iter()
+                .position(|p| p.is_some_and(|p| MdKey::Path(p) == key))
         } else {
             None
         })
@@ -111,7 +122,7 @@ impl FoContent {
 
 impl HostObject for FoContent {
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
-        visit.bytes(self.items.len() as u64 * std::mem::size_of::<MdPath>() as u64)?;
+        visit.bytes(self.items.len() as u64 * std::mem::size_of::<Option<MdPath>>() as u64)?;
         Ok(true)
     }
     fn type_id(&self) -> TypeId {
@@ -162,7 +173,7 @@ impl HostObject for FoContent {
 
 struct FoItem {
     cx: Arc<MdCtx>,
-    path: MdPath,
+    path: Option<MdPath>,
     ty: TypeIdx,
 }
 
@@ -184,7 +195,10 @@ impl HostObject for FoItem {
             return Err(no_field(&m.0.to_string()).into());
         };
         match fold(ru).as_str() {
-            "объект" => Ok(value_of(&self.cx, ex, MdKey::Path(self.path))),
+            "объект" => Ok(match self.path {
+                Some(path) => value_of(&self.cx, ex, MdKey::Path(path)),
+                None => Value::Undefined,
+            }),
             _ => Err(no_field(ru).into()),
         }
     }

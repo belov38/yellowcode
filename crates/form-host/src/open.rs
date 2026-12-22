@@ -38,7 +38,7 @@ pub struct FormSpec {
     pub name: String,
     config_form: bool,
     command_actions: Vec<(String, String)>,
-    pub(crate) described_appearance: bool,
+    pub(crate) described_appearance: Option<String>,
     saved_data: Vec<String>,
     pub(crate) item_extras: std::collections::HashMap<String, crate::described::Extras>,
     pub module_name: String,
@@ -63,6 +63,16 @@ pub struct FormSpec {
     set_domains: Vec<(String, Option<Domain>)>,
     fill_attrs: Vec<FormFillAttr>,
     auto_fill_check: bool,
+    command_bar_location: Option<String>,
+}
+
+fn form_command_bar_location(described: Option<&str>) -> Option<Value> {
+    let name = match described {
+        None => "Auto",
+        Some(v @ ("Auto" | "Top" | "Bottom" | "None")) => v,
+        Some(_) => return None,
+    };
+    bsl_stdlib::api::system_enum_value("ПоложениеКоманднойПанелиФормы", name)
 }
 
 fn form_fill_attrs(text: &str) -> Vec<FormFillAttr> {
@@ -333,6 +343,7 @@ pub(crate) struct ListSpec {
     pub(crate) text: String,
     pub(crate) manual: bool,
     pub(crate) user_ids: crate::items::ListUserIds,
+    pub(crate) cfg: Option<Arc<md_model::Configuration>>,
 }
 
 fn command_actions(text: &str) -> Vec<(String, String)> {
@@ -404,6 +415,7 @@ fn list_queries(text: &str) -> Vec<ListSpec> {
             name: a.attribute("name").unwrap_or("").to_string(),
             text: child("QueryText"),
             manual: child("ManualQuery") == "true",
+            cfg: None,
             user_ids: crate::items::ListUserIds {
                 filter: part_id("filter"),
                 order: part_id("order"),
@@ -529,6 +541,7 @@ impl FormSpec {
             .unwrap_or(&app.model().config);
         let parts: Vec<&str> = name.split('.').collect();
         let no = || OpenError::NoForm(name.to_string());
+        let mut own_report = None;
         let (id, summary, module_name, xml_path) = match parts.as_slice() {
             [w, n] if matches!(fold_name(w).as_str(), "общаяформа" | "commonform") => {
                 let o = cfg
@@ -555,6 +568,9 @@ impl FormSpec {
                     .find(|o| o.kind == kind && fold_name(&o.name) == fold_name(n))
                     .ok_or_else(no)?;
                 let word = owner_word(kind).ok_or_else(no)?;
+                if kind == MdKind::Report {
+                    own_report = Some(o.name.clone());
+                }
                 let sub = o
                     .forms
                     .iter()
@@ -587,7 +603,7 @@ impl FormSpec {
             .map(|t| crate::proto::adopted::merge_xml(cfg, id, t))
             .ok_or_else(|| OpenError::NoDescription(name.to_string()))?;
         let cached_desc = crate::proto::descr::form_desc(cfg, id);
-        Self::build(
+        let mut spec = Self::build(
             app,
             name,
             module_name,
@@ -596,7 +612,15 @@ impl FormSpec {
             summary,
             true,
             Some(id),
-        )
+        )?;
+        if let Some(report) = own_report {
+            for a in spec.desc.attributes.iter_mut().filter(|a| a.main) {
+                if a.ty.types.len() == 1 && a.ty.types[0] == "cfg:ReportObject" {
+                    a.ty.types[0] = format!("cfg:ReportObject.{report}");
+                }
+            }
+        }
+        Ok(spec)
     }
 
     pub(crate) fn from_text(
@@ -652,7 +676,13 @@ impl FormSpec {
         };
         crate::proto::descr::drop_unavailable_list_buttons(&mut desc);
         let parameter_types = parameter_types(text);
-        let list_queries = list_queries(text);
+        let mut list_queries = list_queries(text);
+        let list_cfg = crate::proto::extmd::active_ext()
+            .as_ref()
+            .map_or_else(|| app.model().config.clone(), |e| e.overlay_cfg.clone());
+        for q in &mut list_queries {
+            q.cfg = Some(list_cfg.clone());
+        }
         let additional_columns = additional_columns(text);
         let planner_settings = planner_settings(text);
         let constants = desc
@@ -796,7 +826,7 @@ impl FormSpec {
             name: name.to_string(),
             config_form,
             command_actions: command_actions(text),
-            described_appearance: crate::proto::appearance::described(text),
+            described_appearance: crate::proto::appearance::described_settings(text),
             saved_data: crate::proto::query::saved_data(text),
             item_extras: crate::described::of_text(text),
             module_name,
@@ -828,6 +858,7 @@ impl FormSpec {
             fill_attrs: form_fill_attrs(text),
             auto_fill_check: crate::proto::elements::form_prop(text, "AutoFillCheck").as_deref()
                 != Some("false"),
+            command_bar_location: crate::proto::elements::form_prop(text, "CommandBarLocation"),
         })
     }
 
@@ -913,11 +944,14 @@ fn report_parameters(
     Ok(vec![
         ("КлючНазначенияИспользования", Value::from("")),
         ("КлючВарианта", Value::Undefined),
+        ("ПредставлениеВарианта", Value::Undefined),
         ("Вариант", Value::Undefined),
         ("ПользовательскиеНастройки", Value::Undefined),
         ("КлючПользовательскихНастроек", Value::Undefined),
+        ("ПредставлениеПользовательскихНастроек", Value::Undefined),
         ("ФиксированныеНастройки", Value::Undefined),
         ("СформироватьПриОткрытии", Value::Undefined),
+        ("СкомпоноватьПриОткрытии", Value::Undefined),
         ("Отбор", filter),
         ("Расшифровка", Value::Undefined),
         ("ТолькоПросмотр", Value::Undefined),
@@ -941,7 +975,11 @@ const REPORT_PROPS: [(&str, &str, &str); 4] = [
     ),
 ];
 
-fn system_enum_value(ex: &mut Execution, ty: &str, name: &str) -> Result<Value, Exception> {
+pub(crate) fn system_enum_value(
+    ex: &mut Execution,
+    ty: &str,
+    name: &str,
+) -> Result<Value, Exception> {
     let types = ex.runtime().types();
     let Some(t) = types.by_name(ty).and_then(|t| types.catalog_type(t)) else {
         return Err(ex.error(bsl_vm::HostError::not_implemented(
@@ -1384,18 +1422,23 @@ fn report_after_create(
                     }
                 }
                 fire(ex, "BeforeLoadVariantAtServer", vec![settings.clone()])?;
-                if !matches!(settings, Value::Undefined) {
+                let settings = if matches!(settings, Value::Undefined) {
+                    settings
+                } else {
                     let comp = match &composer {
                         Some(c) => c.clone(),
                         None => ex.get_member(&attr, "КомпоновщикНастроек")?,
                     };
+                    let settings = dcs_objects::restore_variant_settings(ex, &comp, &settings)
+                        .map_err(|e| ex.call_error(e))?;
                     ex.call_method(
                         &comp,
                         "ЗагрузитьНастройки",
                         &mut [Arg::Val(settings.clone())],
                         false,
                     )?;
-                }
+                    settings
+                };
                 form.set_variant_presentation(ex, presentation)
                     .map_err(|e| ex.call_error(e))?;
                 if let Some(r) = form.report_state().as_mut() {
@@ -1438,6 +1481,8 @@ fn report_after_create(
             Some(c) => c.clone(),
             None => ex.get_member(&attr, "КомпоновщикНастроек")?,
         };
+        let settings = dcs_objects::restore_variant_settings(ex, &comp, &settings)
+            .map_err(|e| ex.call_error(e))?;
         ex.call_method(
             &comp,
             "ЗагрузитьНастройки",
@@ -1683,7 +1728,20 @@ fn new_record_period(ex: &mut Execution, v: &Value, name: &str) -> Result<(), Ex
     ex.set_member(v, "Период", start)
 }
 
-fn type_description(ex: &mut Execution, ty: &TypeDesc) -> Result<Option<Value>, Exception> {
+fn plain_type(t: &str) -> bool {
+    t.starts_with("xs:")
+        || matches!(
+            t,
+            "v8:UUID" | "v8:StandardPeriod" | "v8:StandardBeginningDate"
+        )
+        || t.strip_prefix("cfg:")
+            .is_some_and(|n| n.split_once('.').is_some_and(|(k, _)| k.ends_with("Ref")))
+}
+
+pub(crate) fn type_description(
+    ex: &mut Execution,
+    ty: &TypeDesc,
+) -> Result<Option<Value>, Exception> {
     if ty.types.is_empty() {
         return Ok(None);
     }
@@ -1701,6 +1759,13 @@ fn type_description(ex: &mut Execution, ty: &TypeDesc) -> Result<Option<Value>, 
         };
         let found = if prefix == "cfg" {
             ex.call_global("Тип", &mut [Arg::Val(Value::from(local))])
+        } else if t == "v8:StandardPeriod" || t == "v8:StandardBeginningDate" {
+            let name = if t == "v8:StandardPeriod" {
+                "СтандартныйПериод"
+            } else {
+                "СтандартнаяДатаНачала"
+            };
+            ex.call_global("Тип", &mut [Arg::Val(Value::from(name))])
         } else {
             ex.call_global(
                 "ИзXMLТипа",
@@ -2070,6 +2135,7 @@ fn initial(
             query.map_or("", |q| q.text.as_str()),
             query.is_some_and(|q| q.manual),
             query.map(|q| q.user_ids.clone()).unwrap_or_default(),
+            query.and_then(|q| q.cfg.clone()),
         )),
         K::None | K::Composite => Value::Undefined,
     })
@@ -2310,6 +2376,26 @@ pub fn open_on_server(
                 }
             }
             c.set_column_types(types);
+            for col in &a.columns {
+                if !matches!(col.ty.kind(), form_model::TypeKind::ValueTable) {
+                    continue;
+                }
+                let table = format!("{}.{}", a.name, col.name);
+                let mut nested = Vec::new();
+                for (t, name, types) in &spec.additional_columns {
+                    if *t != table {
+                        continue;
+                    }
+                    let ty = form_model::TypeDesc {
+                        types: types.clone(),
+                        ..Default::default()
+                    };
+                    let d = initial(ex, &ty, &[], None, None, None, None, &[], None)
+                        .unwrap_or_default();
+                    nested.push((name.clone(), d));
+                }
+                c.set_nested(&col.name, nested);
+            }
         }
         if a.main {
             if let form_model::TypeKind::Other(t) = a.ty.kind()
@@ -2398,12 +2484,15 @@ pub fn open_on_server(
         }
         Some(form_model::TypeKind::DynamicList) => {
             let filter = ex.construct_by_name("Структура", &mut [])?;
+            let additional = ex.construct_by_name("Структура", &mut [])?;
             standard.extend([
                 ("РежимВыбора", Value::Bool(false)),
                 ("ЗакрыватьПриВыборе", Value::Bool(true)),
                 ("МножественныйВыбор", Value::Bool(false)),
                 ("ТекущаяСтрока", Value::Undefined),
+                ("ВыборГруппИЭлементов", Value::Undefined),
                 ("Отбор", filter),
+                ("ДополнительныеПараметры", additional),
             ]);
         }
         _ => {}
@@ -2533,9 +2622,12 @@ pub fn open_on_server(
                     _ => None,
                 })
                 .unwrap_or_default(),
-            described_appearance: spec.described_appearance,
+            described_appearance: spec.described_appearance.clone(),
         },
     );
+    if let Some(v) = form_command_bar_location(spec.command_bar_location.as_deref()) {
+        form.set_property("ПоложениеКоманднойПанели", v);
+    }
     {
         let o: Rc<dyn bsl_vm::HostObject> = form.clone();
         all_items.set_form(Rc::downgrade(&o));
@@ -2597,6 +2689,14 @@ pub fn open_on_server(
             .iter()
             .filter(|a| a.ty.number.is_some() && a.ty.types.len() == 1)
             .map(|a| a.name.clone())
+            .collect(),
+    );
+    form.set_plain_types(
+        spec.desc
+            .attributes
+            .iter()
+            .filter(|a| !a.ty.types.is_empty() && a.ty.types.iter().all(|t| plain_type(t)))
+            .map(|a| (a.name.clone(), a.ty.clone()))
             .collect(),
     );
     form.set_string_columns(
@@ -2664,6 +2764,7 @@ pub fn open_on_server(
     let is_record_set_main = main.is_some_and(|m| {
         matches!(m.ty.kind(), form_model::TypeKind::Other(t) if matches!(applied(&t), Some((_, "RecordSet", _))))
     });
+    seed_empty_states(&form, &spec.desc.items);
     let existing = is_record_set_main
         || params
             .key
@@ -2724,6 +2825,31 @@ pub fn open_on_server(
         fill_attrs: spec.fill_attrs.clone(),
         auto_fill_check: spec.auto_fill_check,
     }))
+}
+
+fn seed_empty_states(form: &ServerFormObject, items: &[form_model::Item]) {
+    let Some(all) = form
+        .items()
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<items::ItemsObject>())
+    else {
+        return;
+    };
+    fn walk(all: &items::ItemsObject, items: &[form_model::Item]) {
+        for i in items {
+            if i.kind == form_model::ItemKind::SpreadSheetDocumentField
+                && let (Some(it), Ok(st)) = (
+                    all.by_name(&i.name),
+                    crate::state_presentation::StateObject::from_client(None),
+                )
+            {
+                it.set_state(Some(Value::Object(Rc::new(st))));
+            }
+            walk(all, &i.children);
+            walk(all, &i.parts);
+        }
+    }
+    walk(all, items);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2908,8 +3034,39 @@ impl ServerForm {
         )
     }
 
+    pub(crate) fn compose_fill_check(
+        &self,
+        ex: &mut Execution,
+        report: &Value,
+    ) -> Result<bool, Exception> {
+        let passed = if self.auto_fill_check {
+            let _running = RunningGuard::enter(
+                &self.form,
+                self.instance.clone(),
+                self.ext_instances.clone(),
+            );
+            self.form.check_filling(ex).map_err(|e| ex.call_error(e))?
+        } else {
+            ex.call_method(report, "ПроверитьЗаполнение", &mut [], true)?
+        };
+        Ok(!matches!(passed, Value::Bool(false)))
+    }
+
     pub(crate) fn instance(&self) -> Option<ModuleInstanceRef> {
         self.instance.clone()
+    }
+
+    pub(crate) fn by_val(&self, method: &str) -> Option<Vec<bool>> {
+        let of = |inst: &ModuleInstanceRef| {
+            inst.module()
+                .method(method)
+                .map(|(_, m)| m.params.iter().map(|p| p.by_val).collect())
+        };
+        self.ext_instances
+            .iter()
+            .rev()
+            .find_map(of)
+            .or_else(|| self.instance.as_ref().and_then(of))
     }
 
     pub fn call(
@@ -3795,6 +3952,7 @@ fn described_attributes(spec: &FormSpec) -> Vec<crate::form::DescribedAttribute>
             } else {
                 AttributeChildren::Unseen(a.ty.types.join(", "))
             },
+            ty: a.ty.clone(),
         })
         .collect()
 }

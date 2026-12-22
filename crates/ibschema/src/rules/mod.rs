@@ -1,4 +1,5 @@
 mod accounting;
+mod additional;
 mod calculation;
 mod catalog;
 mod common;
@@ -82,6 +83,7 @@ pub mod testing {
 pub(crate) struct Names<'a> {
     db: &'a mut DbNames,
     allocated: Vec<DbName>,
+    stored: Option<&'a LogicalSchema>,
 }
 
 impl<'a> Names<'a> {
@@ -89,7 +91,12 @@ impl<'a> Names<'a> {
         Names {
             db,
             allocated: Vec::new(),
+            stored: None,
         }
+    }
+
+    pub(crate) fn stored_table(&self, name: &str) -> Option<&'a Table> {
+        self.stored?.tables.iter().find(|t| t.name == name)
     }
 
     pub(crate) fn get(&self, uuid: Uuid16, purpose: &str) -> Option<u32> {
@@ -412,7 +419,24 @@ pub fn build(
     base: &LogicalSchema,
     opts: &RulesOptions,
 ) -> Result<Built> {
-    build_with(cfg, names, base, rules_of, opts.skip_unsupported)
+    build_with(cfg, names, base, rules_of, opts.skip_unsupported, None)
+}
+
+pub fn build_on(
+    cfg: &Configuration,
+    names: &mut DbNames,
+    base: &LogicalSchema,
+    opts: &RulesOptions,
+    stored: &LogicalSchema,
+) -> Result<Built> {
+    build_with(
+        cfg,
+        names,
+        base,
+        rules_of,
+        opts.skip_unsupported,
+        Some(stored),
+    )
 }
 
 fn build_with(
@@ -421,10 +445,12 @@ fn build_with(
     base: &LogicalSchema,
     rules: fn(MdKind) -> Rules,
     skip_unsupported: bool,
+    stored: Option<&LogicalSchema>,
 ) -> Result<Built> {
     let mut schema = service::base_tables(base, names)?;
     let md = Lookup::new(cfg);
     let mut nm = Names::new(names);
+    nm.stored = stored;
     let mut objects = Vec::new();
     let mut tables = Vec::new();
     let mut skipped = Vec::new();
@@ -452,17 +478,19 @@ fn build_with(
             .filter_unresolved
             .iter()
             .find(|r| r.owner == Some(obj.id));
-        let made =
-            match unresolved.map_or_else(|| f(&cx, &mut nm), |r| Err(unresolved_filter_ref(r))) {
-                Ok(made) => made,
-                Err(Error::Unsupported(_)) if skip_unsupported => {
-                    nm.db.rollback_allocations(checkpoint);
-                    nm.allocated.truncate(allocated);
-                    skipped.push(cx.full_name);
-                    continue;
-                }
-                Err(e) => return Err(in_object(&cx.full_name, e)),
-            };
+        let made = match unresolved
+            .map_or_else(|| f(&cx, &mut nm), |r| Err(unresolved_filter_ref(r)))
+            .and_then(|mut made| additional::apply(&cx, &mut made).map(|()| made))
+        {
+            Ok(made) => made,
+            Err(Error::Unsupported(_)) if skip_unsupported => {
+                nm.db.rollback_allocations(checkpoint);
+                nm.allocated.truncate(allocated);
+                skipped.push(cx.full_name);
+                continue;
+            }
+            Err(e) => return Err(in_object(&cx.full_name, e)),
+        };
         let mut roles = Vec::new();
         for (t, role) in made {
             if t.name == purpose::EXT_DATA_SRC_PRMS

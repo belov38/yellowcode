@@ -668,10 +668,11 @@ fn extract_balance_hash_spec(input: &Plan) -> Option<crate::ops::dbeng_hash::Bal
 
     enum Step<'a> {
         Filter(&'a PExpr),
-        Project(&'a [PExpr]),
+        Project,
     }
 
     let mut steps = Vec::new();
+    let mut cond = Vec::new();
     let mut cur = input;
     let (agg_keys, st) = loop {
         match cur {
@@ -679,8 +680,8 @@ fn extract_balance_hash_spec(input: &Plan) -> Option<crate::ops::dbeng_hash::Bal
                 steps.push(Step::Filter(pred));
                 cur = input;
             }
-            Plan::Project { input, exprs } => {
-                steps.push(Step::Project(exprs));
+            Plan::Project { input, .. } => {
+                steps.push(Step::Project);
                 cur = input;
             }
             Plan::Aggregate {
@@ -689,7 +690,12 @@ fn extract_balance_hash_spec(input: &Plan) -> Option<crate::ops::dbeng_hash::Bal
                 sets: None,
                 ..
             } => {
-                let Plan::RegisterRows { step, .. } = &**input else {
+                let mut inner = &**input;
+                while let Plan::Filter { input, pred } = inner {
+                    cond.push(pred.clone());
+                    inner = input;
+                }
+                let Plan::RegisterRows { step, .. } = inner else {
                     return None;
                 };
                 let RegisterRowsKindL::Accumulation(st) = &step.rows else {
@@ -717,13 +723,11 @@ fn extract_balance_hash_spec(input: &Plan) -> Option<crate::ops::dbeng_hash::Bal
     }
 
     steps.reverse();
-    let mut idx = 0usize;
     let nk = key_dims.len();
     let nr = st.resources.len();
 
     let mut selected_resources = Vec::new();
-    if let Some(Step::Filter(pred)) = steps.get(idx) {
-        idx += 1;
+    if let Some(Step::Filter(pred)) = steps.first() {
         walk(pred, &mut |e| {
             if let PExpr::Col(c) = *e
                 && let Some(off) = usize::from(c).checked_sub(nk)
@@ -739,67 +743,736 @@ fn extract_balance_hash_spec(input: &Plan) -> Option<crate::ops::dbeng_hash::Bal
         selected_resources.extend(0..nr);
     }
 
-    let mut col_to_dim: Vec<Option<usize>> = key_dims.iter().copied().map(Some).collect();
-    let mut seen_vt_project = false;
-    let mut outer_filter_touches_dim = false;
-    let mut seen_order: Vec<usize> = Vec::new();
-
-    for step in steps.get(idx..).unwrap_or(&[]) {
-        match step {
-            Step::Filter(pred) => {
-                if seen_vt_project {
-                    walk(pred, &mut |e| {
-                        if let PExpr::Col(c) = *e
-                            && col_to_dim.get(usize::from(c)).copied().flatten().is_some()
-                        {
-                            outer_filter_touches_dim = true;
-                        }
-                    });
-                }
-            }
-            Step::Project(exprs) => {
-                if !seen_vt_project {
-                    seen_vt_project = true;
-                } else {
-                    for expr in *exprs {
-                        walk(expr, &mut |e| {
-                            if let PExpr::Col(c) = *e
-                                && let Some(d) = col_to_dim.get(usize::from(c)).copied().flatten()
-                                && !seen_order.contains(&d)
-                            {
-                                seen_order.push(d);
-                            }
-                        });
-                    }
-                }
-                let next_map: Vec<Option<usize>> = exprs
-                    .iter()
-                    .map(|e| match *e {
-                        PExpr::Col(c) => col_to_dim.get(usize::from(c)).copied().flatten(),
-                        _ => None,
-                    })
-                    .collect();
-                col_to_dim = next_map;
-            }
-        }
-    }
-
-    let dim_order = if key_dims.len() <= 1 {
-        Some(key_dims)
-    } else if outer_filter_touches_dim {
-        None
-    } else if seen_order.len() == key_dims.len() {
-        Some(seen_order)
-    } else if seen_order.is_empty() {
-        Some(key_dims)
-    } else {
-        None
-    };
-
+    let dim_order = Some(key_dims);
     Some(BalanceHashSpec {
         dim_order,
         selected_resources,
+        cond,
     })
+}
+
+fn balance_group_spec(
+    input: &Plan,
+    keys: &[PExpr],
+    having: Option<&PExpr>,
+) -> Option<crate::ops::dbeng_hash::BalanceHashSpec> {
+    use crate::ops::dbeng_hash::BalanceHashSpec;
+    use query_ir::ir::raw_layout as raw;
+    use query_ir::lower::RegisterRowsKindL;
+    use query_ir::schema::VtKind;
+
+    let mut cond = Vec::new();
+    let mut cur = input;
+    let step = loop {
+        match cur {
+            Plan::Filter { input, pred } => {
+                let mut by_period = false;
+                walk(pred, &mut |e| {
+                    if let PExpr::Col(c) = *e
+                        && usize::from(c) < raw::DIMS
+                    {
+                        by_period = true;
+                    }
+                });
+                if by_period {
+                    return None;
+                }
+                cond.push(pred.clone());
+                cur = input;
+            }
+            Plan::RegisterRows { step, .. } => break step,
+            _ => return None,
+        }
+    };
+    if step.kind != VtKind::Balance {
+        return None;
+    }
+    let RegisterRowsKindL::Accumulation(st) = &step.rows else {
+        return None;
+    };
+    if !st.balance_register || st.index_order {
+        return None;
+    }
+    let mut dim_order = Vec::with_capacity(keys.len());
+    for k in keys {
+        let PExpr::Col(c) = *k else {
+            return None;
+        };
+        let d = usize::from(c).checked_sub(raw::DIMS)?;
+        if d >= st.dims.len() || dim_order.contains(&d) {
+            return None;
+        }
+        dim_order.push(d);
+    }
+    let nk = keys.len();
+    let nr = st.resources.len();
+    let mut selected_resources = Vec::new();
+    if let Some(pred) = having {
+        walk(pred, &mut |e| {
+            if let PExpr::Col(c) = *e
+                && let Some(off) = usize::from(c).checked_sub(nk)
+            {
+                let r = off / raw::PER_RESOURCE;
+                if r < nr && !selected_resources.contains(&r) {
+                    selected_resources.push(r);
+                }
+            }
+        });
+    }
+    if selected_resources.is_empty() {
+        selected_resources.extend(0..nr);
+    }
+    Some(BalanceHashSpec {
+        dim_order: Some(dim_order),
+        selected_resources,
+        cond,
+    })
+}
+
+fn vt_group_spec(
+    input: &Plan,
+    keys: &[PExpr],
+    having: Option<&PExpr>,
+) -> Option<crate::ops::dbeng_hash::RegOrder> {
+    use crate::ops::dbeng_hash::RegOrder;
+    balance_group_spec(input, keys, having)
+        .map(RegOrder::Balance)
+        .or_else(|| staged_group_spec(input, keys, having).map(RegOrder::Staged))
+}
+
+fn staged_group_spec(
+    input: &Plan,
+    keys: &[PExpr],
+    having: Option<&PExpr>,
+) -> Option<crate::ops::dbeng_hash::StagedSpec> {
+    use crate::ops::dbeng_hash::StagedSpec;
+    use query_ir::ir::raw_layout as raw;
+    use query_ir::lower::RegisterRowsKindL;
+    use query_ir::schema::VtKind;
+
+    let mut cond = Vec::new();
+    let mut cur = input;
+    let step = loop {
+        match cur {
+            Plan::Filter { input, pred } => {
+                cond.push(pred.clone());
+                cur = input;
+            }
+            Plan::RegisterRows { step, .. } => break step,
+            _ => return None,
+        }
+    };
+    let RegisterRowsKindL::Accumulation(st) = &step.rows else {
+        return None;
+    };
+    match step.kind {
+        VtKind::Turnovers if !st.balance_register => {}
+        VtKind::BalanceAndTurnovers if !st.periodic => {}
+        _ => return None,
+    }
+    let order = vt_key_hashes(st, keys)?;
+    let nk = keys.len();
+    let nr = st.resources.len();
+    let mut components = Vec::new();
+    if let Some(pred) = having {
+        walk(pred, &mut |e| {
+            if let PExpr::Col(c) = *e
+                && let Some(off) = usize::from(c).checked_sub(nk)
+            {
+                let rc = (off / raw::PER_RESOURCE, off % raw::PER_RESOURCE);
+                if rc.0 < nr && !components.contains(&rc) {
+                    components.push(rc);
+                }
+            }
+        });
+    }
+    Some(StagedSpec {
+        keys: keys.to_vec(),
+        order,
+        components,
+        cond,
+    })
+}
+
+fn movements_under(input: &Plan) -> Option<&query_ir::lower::RegisterRowsL> {
+    let mut cur = input;
+    loop {
+        match cur {
+            Plan::Filter { input, .. } | Plan::CheckAccess { input, .. } => cur = input,
+            Plan::NestedLoopJoin { kind, l, .. }
+            | Plan::HashJoin { kind, l, .. }
+            | Plan::IndexJoin { kind, l, .. }
+            | Plan::TempIndexJoin { kind, l, .. }
+                if matches!(kind, JoinKind::Inner | JoinKind::Left) =>
+            {
+                cur = l;
+            }
+            Plan::RegisterRows { step, .. } => return Some(step),
+            _ => return None,
+        }
+    }
+}
+
+fn turnover_group_order(
+    input: &Plan,
+    keys: &[PExpr],
+) -> Option<crate::ops::dbeng_hash::GroupOrderSpec> {
+    use query_ir::lower::RegisterRowsKindL;
+    use query_ir::schema::VtKind;
+
+    let step = movements_under(input)?;
+    if step.kind != VtKind::Turnovers {
+        return None;
+    }
+    let RegisterRowsKindL::Accumulation(st) = &step.rows else {
+        return None;
+    };
+    if !st.balance_register {
+        return None;
+    }
+    vt_key_hashes(st, keys)
+}
+
+fn sorted_table_spec(p: &Plan) -> Option<crate::ops::sorted_table::SortedSpec> {
+    use crate::ops::sorted_table::{FieldPred, SortedSpec};
+    use query_ir::ir::raw_layout as raw;
+    use query_ir::lower::RegisterRowsKindL;
+    use query_ir::schema::VtKind;
+    use query_syntax::ast::CmpOp;
+
+    fn conjuncts<'p>(e: &'p PExpr, out: &mut Vec<&'p PExpr>) {
+        match e {
+            PExpr::And(items) => items.iter().for_each(|x| conjuncts(x, out)),
+            other => out.push(other),
+        }
+    }
+    fn lit(e: &PExpr) -> Option<query_ir::QValue> {
+        match e {
+            PExpr::Lit(v) if !matches!(v, query_ir::QValue::Null) => Some(v.clone()),
+            _ => None,
+        }
+    }
+    fn tested(c: &PExpr) -> Option<(u16, FieldPred)> {
+        match c {
+            PExpr::Compare(op, a, b) => {
+                let (col, v, op) = match (&**a, &**b) {
+                    (PExpr::Col(x), v) => (*x, lit(v)?, *op),
+                    (v, PExpr::Col(x)) => (
+                        *x,
+                        lit(v)?,
+                        match op {
+                            CmpOp::Lt => CmpOp::Gt,
+                            CmpOp::Le => CmpOp::Ge,
+                            CmpOp::Gt => CmpOp::Lt,
+                            CmpOp::Ge => CmpOp::Le,
+                            other => *other,
+                        },
+                    ),
+                    _ => return None,
+                };
+                match op {
+                    CmpOp::Eq => Some((col, FieldPred::In(vec![v]))),
+                    CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
+                        Some((col, FieldPred::Cmp(op, v)))
+                    }
+                    CmpOp::Ne => None,
+                }
+            }
+            PExpr::InList { l, not: false, rhs } => match l.as_slice() {
+                [PExpr::Col(x)] => {
+                    let mut v = Vec::new();
+                    for item in rhs {
+                        match item {
+                            PExpr::Set(s) => match s.values.as_slice() {
+                                [one] if !matches!(one, query_ir::QValue::Null) => {
+                                    v.push(one.clone())
+                                }
+                                _ => return None,
+                            },
+                            other => v.push(lit(other)?),
+                        }
+                    }
+                    (!v.is_empty()).then_some((*x, FieldPred::In(v)))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn bounds(c: &PExpr) -> bool {
+        matches!(
+            c,
+            PExpr::Compare(
+                CmpOp::Eq | CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge,
+                ..
+            ) | PExpr::InList { not: false, .. }
+                | PExpr::Between { not: false, .. }
+                | PExpr::Like { not: false, .. }
+                | PExpr::IsNull { not: false, .. }
+        )
+    }
+
+    let mut preds = Vec::new();
+    let mut cur = p;
+    let mut join: Option<(TableId, &[FieldId], &PExpr)> = None;
+    loop {
+        match cur {
+            Plan::Filter { input, pred } => {
+                conjuncts(pred, &mut preds);
+                cur = input;
+            }
+            Plan::IndexJoin {
+                kind: JoinKind::Inner | JoinKind::Left,
+                l,
+                table,
+                lookup: Lookup::Id(key),
+                fields,
+                ..
+            } if join.is_none() => {
+                join = Some((*table, fields.as_slice(), key));
+                cur = l;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let mut own_preds = Vec::new();
+    while let Plan::Filter { input, pred } = cur {
+        if join.is_some() {
+            conjuncts(pred, &mut own_preds);
+        } else {
+            conjuncts(pred, &mut preds);
+        }
+        cur = input;
+    }
+    let (table, columns, scan_fields): (TableId, Vec<Option<FieldId>>, Vec<FieldId>) = match cur {
+        Plan::Scan { table, fields, .. } if join.is_some() => (
+            *table,
+            fields.iter().copied().map(Some).collect(),
+            fields.clone(),
+        ),
+        Plan::RegisterRows { step, .. } => {
+            let RegisterRowsKindL::Accumulation(st) = &step.rows else {
+                return None;
+            };
+            if step.kind != VtKind::Turnovers || !st.balance_register {
+                return None;
+            }
+            let mut cols = vec![None; step.raw_width()];
+            for (slot, f) in [
+                (raw::PERIOD, st.period),
+                (raw::RECORDER, st.recorder),
+                (raw::LINE, st.line),
+            ] {
+                if let Some(c) = cols.get_mut(slot) {
+                    *c = Some(f);
+                }
+            }
+            for (i, f) in st.dims.iter().enumerate() {
+                if let Some(c) = cols.get_mut(raw::DIMS + i) {
+                    *c = Some(*f);
+                }
+            }
+            (st.movements, cols, Vec::new())
+        }
+        _ => return None,
+    };
+    let lw = columns.len();
+    let mut tests: Vec<(usize, FieldPred)> = Vec::new();
+    let mut cond = Vec::new();
+    let mut cond_fields = Vec::new();
+    for c in preds {
+        let mut own = true;
+        let mut read = Vec::new();
+        walk(c, &mut |x| {
+            if let PExpr::Col(i) = *x {
+                match columns.get(usize::from(i)) {
+                    Some(f) => read.push(*f),
+                    None => own = false,
+                }
+            }
+        });
+        let candidate = tested(c).filter(|(col, pred)| match join {
+            Some(_) => usize::from(*col) >= lw,
+            None => {
+                usize::from(*col) >= raw::DIMS
+                    && matches!(pred, FieldPred::In(v) if v.iter().all(|x| matches!(x, query_ir::QValue::Ref { .. })))
+            }
+        });
+        if let Some((col, pred)) = candidate {
+            tests.push((usize::from(col), pred));
+            continue;
+        }
+        if own {
+            if read.iter().any(Option::is_none) {
+                return None;
+            }
+            if bounds(c) {
+                cond_fields.extend(read.into_iter().flatten());
+            }
+            cond.push(c.clone());
+        }
+    }
+    for c in own_preds {
+        let mut read = Vec::new();
+        walk(c, &mut |x| {
+            if let PExpr::Col(i) = *x {
+                read.push(columns.get(usize::from(i)).copied().flatten());
+            }
+        });
+        if read.iter().any(Option::is_none) {
+            return None;
+        }
+        if bounds(c) {
+            cond_fields.extend(read.into_iter().flatten());
+        }
+        cond.push(c.clone());
+    }
+    let mut tests = tests.into_iter();
+    let (col, pred) = tests.next()?;
+    let (key_col, catalog) = match join {
+        Some((t, cfields, key)) => {
+            if tests.next().is_some() {
+                return None;
+            }
+            let PExpr::Col(k) = *key else {
+                return None;
+            };
+            let f = *cfields.get(col.checked_sub(lw)?)?;
+            (usize::from(k), Some((t, f)))
+        }
+        None => (col, None),
+    };
+    let key_field = (*columns.get(key_col)?)?;
+    let alt = tests
+        .map(|(c, pred)| Some((c, (*columns.get(c)?)?, pred)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(SortedSpec {
+        table,
+        key_field,
+        key_col,
+        catalog,
+        pred,
+        alt,
+        cond,
+        cond_fields,
+        scan_fields,
+    })
+}
+
+fn vt_key_hashes(
+    st: &query_ir::lower::AccumulationRowsL,
+    keys: &[PExpr],
+) -> Option<crate::ops::dbeng_hash::GroupOrderSpec> {
+    use crate::ops::dbeng_hash::{GroupOrderSpec, KeyHash};
+    use query_ir::ir::raw_layout as raw;
+    let mut out = Vec::with_capacity(keys.len());
+    for (pos, k) in keys.iter().enumerate() {
+        let hash = match *k {
+            PExpr::Col(c) => match usize::from(c) {
+                raw::PERIOD => KeyHash::Field(st.period),
+                raw::RECORDER => KeyHash::Field(st.recorder),
+                raw::LINE => KeyHash::Field(st.line),
+                c => KeyHash::Field(*st.dims.get(c.checked_sub(raw::DIMS)?)?),
+            },
+            PExpr::Func {
+                f: Func::BeginOfPeriod,
+                ..
+            } => KeyHash::Date,
+            PExpr::Case {
+                operand: None,
+                ref else_,
+                ..
+            } if matches!(
+                else_.as_deref(),
+                Some(PExpr::Func {
+                    f: Func::BeginOfPeriod,
+                    ..
+                })
+            ) =>
+            {
+                KeyHash::Date
+            }
+            _ => return None,
+        };
+        out.push((pos, hash));
+    }
+    Some(GroupOrderSpec {
+        table: st.movements,
+        keys: out,
+        filtered: Vec::new(),
+    })
+}
+
+fn select_order(exprs: &[PExpr], nk: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(nk);
+    for e in exprs {
+        walk(e, &mut |x| {
+            if let PExpr::Col(c) = *x
+                && usize::from(c) < nk
+                && !out.contains(&usize::from(c))
+            {
+                out.push(usize::from(c));
+            }
+        });
+    }
+    for k in 0..nk {
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+fn key_origin(p: &Plan, c: usize) -> Option<(Option<TableId>, crate::ops::dbeng_hash::KeyHash)> {
+    use crate::ops::dbeng_hash::KeyHash;
+    match p {
+        Plan::Project { input, exprs } => expr_origin(input, exprs.get(c)?),
+        Plan::Filter { input, .. } | Plan::CheckAccess { input, .. } => key_origin(input, c),
+        Plan::Scan { table, fields, .. } => Some((Some(*table), KeyHash::Field(*fields.get(c)?))),
+        Plan::IndexJoin { .. } => {
+            let (fields, _) = joined_scan(p)?;
+            if c >= fields.len() {
+                return None;
+            }
+            let Plan::IndexJoin { l, .. } = p else {
+                return None;
+            };
+            key_origin(l, c)
+        }
+        Plan::Aggregate {
+            input,
+            keys,
+            sets: None,
+            ..
+        } => {
+            let k = keys.get(c)?;
+            if let Some(step) = movements_under(input)
+                && let query_ir::lower::RegisterRowsKindL::Accumulation(st) = &step.rows
+            {
+                let spec = vt_key_hashes(st, std::slice::from_ref(k))?;
+                let (_, h) = spec.keys.into_iter().next()?;
+                return Some((Some(st.movements), h));
+            }
+            expr_origin(input, k)
+        }
+        _ => None,
+    }
+}
+
+fn expr_origin(
+    input: &Plan,
+    e: &PExpr,
+) -> Option<(Option<TableId>, crate::ops::dbeng_hash::KeyHash)> {
+    use crate::ops::dbeng_hash::KeyHash;
+    match e {
+        PExpr::Col(c) => key_origin(input, usize::from(*c)),
+        PExpr::Func {
+            f: Func::BeginOfPeriod,
+            ..
+        } => Some((None, KeyHash::Date)),
+        _ => None,
+    }
+}
+
+fn dbeng_ordered(p: &Plan, filtered: &mut Vec<FieldId>) -> Option<TableIdOrVt> {
+    match p {
+        Plan::Project { input, .. } | Plan::CheckAccess { input, .. } => {
+            dbeng_ordered(input, filtered)
+        }
+        Plan::Filter { .. } if matches!(sorted_table_spec(p), Some(s) if s.catalog.is_some()) => {
+            Some(TableIdOrVt::Table)
+        }
+        Plan::Filter { input, pred } => {
+            let scan = match &**input {
+                Plan::Scan { fields, .. } => Some(fields.as_slice()),
+                other => joined_scan(other).map(|(f, _)| f),
+            };
+            if let Some(fields) = scan {
+                walk(pred, &mut |x| {
+                    if let PExpr::Col(c) = *x
+                        && let Some(f) = fields.get(usize::from(c))
+                        && !filtered.contains(f)
+                    {
+                        filtered.push(*f);
+                    }
+                });
+            }
+            dbeng_ordered(input, filtered)
+        }
+        Plan::Scan { .. } => Some(TableIdOrVt::Table),
+        Plan::IndexJoin { l, .. } => {
+            let (_, key) = joined_scan(p)?;
+            if !filtered.contains(&key) {
+                filtered.push(key);
+            }
+            dbeng_ordered(l, filtered)
+        }
+        Plan::Aggregate {
+            input,
+            keys,
+            sets: None,
+            ..
+        } => {
+            if let Some(step) = movements_under(input)
+                && matches!(
+                    step.rows,
+                    query_ir::lower::RegisterRowsKindL::Accumulation(_)
+                )
+            {
+                return Some(TableIdOrVt::Vt);
+            }
+            let mut inner = Vec::new();
+            dbeng_ordered(input, &mut inner)?;
+            (0..keys.len())
+                .all(|c| key_origin(p, c).is_some())
+                .then_some(TableIdOrVt::Vt)
+        }
+        _ => None,
+    }
+}
+
+fn joined_scan(p: &Plan) -> Option<(&[FieldId], FieldId)> {
+    let Plan::IndexJoin {
+        kind: JoinKind::Inner | JoinKind::Left,
+        l,
+        lookup: Lookup::Id(PExpr::Col(k)),
+        ..
+    } = p
+    else {
+        return None;
+    };
+    let mut side = &**l;
+    while let Plan::Filter { input, .. } = side {
+        side = input;
+    }
+    let Plan::Scan { fields, .. } = side else {
+        return None;
+    };
+    Some((fields.as_slice(), *fields.get(usize::from(*k))?))
+}
+
+enum TableIdOrVt {
+    Table,
+    Vt,
+}
+
+fn outer_group_order(
+    input: &Plan,
+    keys: &[PExpr],
+    select: Option<&[usize]>,
+) -> Option<crate::ops::dbeng_hash::GroupOrderSpec> {
+    let mut filtered = Vec::new();
+    dbeng_ordered(input, &mut filtered)?;
+    let mut table = None;
+    let mut out = Vec::with_capacity(keys.len());
+    let order: Vec<usize> = match select {
+        Some(s) => s.to_vec(),
+        None => (0..keys.len()).collect(),
+    };
+    for pos in order {
+        let (t, h) = expr_origin(input, keys.get(pos)?)?;
+        if let Some(t) = t {
+            if table.is_some_and(|x| x != t) {
+                return None;
+            }
+            table = Some(t);
+        }
+        out.push((pos, h));
+    }
+    Some(crate::ops::dbeng_hash::GroupOrderSpec {
+        table: table?,
+        keys: out,
+        filtered,
+    })
+}
+
+fn tree_sort_keys(input: &Plan, keys: &[(PExpr, bool)]) -> Option<Vec<(PExpr, bool)>> {
+    let Plan::Project { input: p_in, exprs } = input else {
+        return None;
+    };
+    let agg: &Plan = match &**p_in {
+        Plan::Filter { input, .. } => input,
+        other => other,
+    };
+    let Plan::Aggregate {
+        keys: gkeys,
+        sets: None,
+        ..
+    } = agg
+    else {
+        return None;
+    };
+    let mut list: Vec<(usize, bool)> = Vec::new();
+    let mut seen = Vec::new();
+    for (j, e) in exprs.iter().enumerate() {
+        if let PExpr::Col(c) = *e
+            && usize::from(c) < gkeys.len()
+            && !seen.contains(&c)
+        {
+            seen.push(c);
+            list.push((j, false));
+        }
+    }
+    if keys.is_empty() || keys.len() > list.len() {
+        return None;
+    }
+    for (pos, (e, desc)) in keys.iter().enumerate() {
+        let PExpr::Col(c) = *e else {
+            return None;
+        };
+        let j = list
+            .iter()
+            .skip(pos)
+            .position(|(x, _)| *x == usize::from(c))?
+            + pos;
+        if let Some(item) = list.get_mut(j) {
+            item.1 = *desc;
+        }
+        list.swap(j, pos);
+    }
+    list.into_iter()
+        .map(|(j, desc)| Some((PExpr::Col(u16::try_from(j).ok()?), desc)))
+        .collect()
+}
+
+fn build_aggregate<'a>(
+    p: &Plan,
+    balance_hash: Option<&crate::ops::dbeng_hash::RegOrder>,
+    select: Option<Vec<usize>>,
+) -> BoxOp<'a> {
+    let Plan::Aggregate {
+        input,
+        keys,
+        sets,
+        aggs,
+    } = p
+    else {
+        return build_with_balance_hash(p, balance_hash);
+    };
+    let own = match (sets, balance_hash) {
+        (None, None) => vt_group_spec(input, keys, None),
+        _ => None,
+    };
+    let order = if sets.is_none() {
+        turnover_group_order(input, keys).or_else(|| {
+            (movements_under(input).is_none())
+                .then(|| outer_group_order(input, keys, select.as_deref()))
+                .flatten()
+        })
+    } else {
+        None
+    };
+    Box::new(
+        HashAggregate::new(
+            build_with_balance_hash(input, own.as_ref().or(balance_hash)),
+            keys.clone(),
+            sets.clone(),
+            aggs.clone(),
+        )
+        .with_dbeng_order(order),
+    )
 }
 
 pub fn build<'a>(p: &Plan) -> BoxOp<'a> {
@@ -808,7 +1481,7 @@ pub fn build<'a>(p: &Plan) -> BoxOp<'a> {
 
 fn build_with_balance_hash<'a>(
     p: &Plan,
-    balance_hash: Option<&crate::ops::dbeng_hash::BalanceHashSpec>,
+    balance_hash: Option<&crate::ops::dbeng_hash::RegOrder>,
 ) -> BoxOp<'a> {
     match p {
         Plan::Empty => Box::new(Empty::new()),
@@ -839,7 +1512,7 @@ fn build_with_balance_hash<'a>(
                 observation.clone(),
             )
             .with_chart(chart.as_ref().map(|p| build(p)))
-            .with_balance_hash(balance_hash.cloned()),
+            .with_order(balance_hash.cloned()),
         ),
         Plan::TempIndexRange {
             table,
@@ -896,30 +1569,90 @@ fn build_with_balance_hash<'a>(
         Plan::CheckAccess { input, signal } => {
             Box::new(crate::ops::CheckAccess::new(build(input), *signal))
         }
-        Plan::Filter { input, pred } => Box::new(Filter::new(
-            build_with_balance_hash(input, balance_hash),
-            pred.clone(),
-        )),
-        Plan::Project { input, exprs } => Box::new(Project::new(
-            build_with_balance_hash(input, balance_hash),
-            exprs.clone(),
-        )),
-        Plan::Aggregate {
-            input,
-            keys,
-            sets,
-            aggs,
-        } => Box::new(HashAggregate::new(
-            build_with_balance_hash(input, balance_hash),
-            keys.clone(),
-            sets.clone(),
-            aggs.clone(),
-        )),
+        Plan::Filter { input, pred } => {
+            let own = match (&**input, balance_hash) {
+                (
+                    Plan::Aggregate {
+                        input: agg_input,
+                        keys,
+                        sets: None,
+                        ..
+                    },
+                    None,
+                ) => vt_group_spec(agg_input, keys, Some(pred)),
+                _ => None,
+            };
+            let sorted = match (&own, balance_hash) {
+                (None, None) => sorted_table_spec(p).map(crate::ops::dbeng_hash::RegOrder::Sorted),
+                _ => None,
+            };
+            Box::new(Filter::new(
+                build_with_balance_hash(input, own.as_ref().or(sorted.as_ref()).or(balance_hash)),
+                pred.clone(),
+            ))
+        }
+        Plan::Project { input, exprs } => {
+            let inner = match &**input {
+                agg @ Plan::Aggregate { keys, .. } => {
+                    build_aggregate(agg, balance_hash, Some(select_order(exprs, keys.len())))
+                }
+                Plan::Filter { input: f_in, pred } if matches!(&**f_in, Plan::Aggregate { .. }) => {
+                    let nk = match &**f_in {
+                        Plan::Aggregate { keys, .. } => keys.len(),
+                        _ => 0,
+                    };
+                    let own = match (&**f_in, balance_hash) {
+                        (
+                            Plan::Aggregate {
+                                input: agg_input,
+                                keys,
+                                sets: None,
+                                ..
+                            },
+                            None,
+                        ) => vt_group_spec(agg_input, keys, Some(pred)),
+                        _ => None,
+                    };
+                    Box::new(Filter::new(
+                        build_aggregate(
+                            f_in,
+                            own.as_ref().or(balance_hash),
+                            Some(select_order(exprs, nk)),
+                        ),
+                        pred.clone(),
+                    ))
+                }
+                _ => build_with_balance_hash(input, balance_hash),
+            };
+            let op: BoxOp<'a> = Box::new(Project::new(inner, exprs.clone()));
+            match balance_hash
+                .is_none()
+                .then(|| crate::vt_cache::key(p))
+                .flatten()
+            {
+                Some(key) => Box::new(crate::vt_cache::CachedVt::new(key, op)),
+                None => op,
+            }
+        }
+        Plan::Aggregate { .. } => build_aggregate(p, balance_hash, None),
         Plan::Distinct(x) => Box::new(Distinct::new(build(x))),
-        Plan::Sort { input, keys } => Box::new(Sort::new(build(input), keys.clone())),
+        Plan::Sort { input, keys } => Box::new(Sort::new(
+            build(input),
+            tree_sort_keys(input, keys).unwrap_or_else(|| keys.clone()),
+        )),
+        Plan::TopN { input, keys, n } if *n > 0 => Box::new(Limit::new(
+            Box::new(Sort::new(
+                build(input),
+                tree_sort_keys(input, keys).unwrap_or_else(|| keys.clone()),
+            )),
+            *n,
+        )),
         Plan::TopN { input, keys, n } => Box::new(TopN::new(build(input), keys.clone(), *n)),
         Plan::Limit { input, n } => {
-            let spec = (*n > 0).then(|| extract_balance_hash_spec(input)).flatten();
+            let spec = (*n > 0)
+                .then(|| extract_balance_hash_spec(input))
+                .flatten()
+                .map(crate::ops::dbeng_hash::RegOrder::Balance);
             Box::new(Limit::new(
                 build_with_balance_hash(input, spec.as_ref()),
                 *n,
@@ -1045,9 +1778,26 @@ fn build_with_balance_hash<'a>(
                     skip: *skip,
                 },
             };
+            let l = match balance_hash {
+                Some(o @ crate::ops::dbeng_hash::RegOrder::Sorted(spec)) => {
+                    let mut side = &**l;
+                    while let Plan::Filter { input, .. } = side {
+                        side = input;
+                    }
+                    if matches!(side, Plan::RegisterRows { .. }) {
+                        build_with_balance_hash(l, Some(o))
+                    } else {
+                        Box::new(crate::ops::sorted_table::SortedTable::new(
+                            build(l),
+                            spec.clone(),
+                        ))
+                    }
+                }
+                _ => build(l),
+            };
             Box::new(IndexJoin::new(
                 *kind,
-                build(l),
+                l,
                 lookup,
                 fields.clone(),
                 Some(on.clone()),

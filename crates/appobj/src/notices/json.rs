@@ -19,7 +19,9 @@ fn unobserved(what: &str) -> String {
     format!("ОтправитьУведомление: {what} (не наблюдалось)")
 }
 
-pub fn notification_json(key: &str, data: &Value) -> Res<String> {
+pub type TypeName<'a> = &'a dyn Fn(&Value) -> String;
+
+pub fn notification_json(key: &str, data: &Value, ty: TypeName) -> Res<String> {
     let mut out = String::new();
     out.push_str("{\"Value\":{\"#Value\":\"");
     out.push_str(T_KEY_AND_VALUE);
@@ -28,12 +30,12 @@ pub fn notification_json(key: &str, data: &Value) -> Res<String> {
     out.push_str("\",\"Key\":");
     string(&mut out, key)?;
     out.push(',');
-    member(&mut out, "Value", data, 0)?;
+    member(&mut out, "Value", data, 0, ty)?;
     out.push_str("}}}");
     Ok(out)
 }
 
-fn member(out: &mut String, name: &str, v: &Value, depth: usize) -> Res<()> {
+fn member(out: &mut String, name: &str, v: &Value, depth: usize, ty: TypeName) -> Res<()> {
     if depth > MAX_DEPTH {
         return Err(unobserved("данные такой вложенности"));
     }
@@ -42,13 +44,13 @@ fn member(out: &mut String, name: &str, v: &Value, depth: usize) -> Res<()> {
         return Ok(());
     }
     let mut body = String::new();
-    let ty = value(&mut body, v, depth)?;
-    out.push_str(&format!("\"#{name}\":\"{ty}\",\"{name}\":"));
+    let t = value(&mut body, v, depth, ty)?;
+    out.push_str(&format!("\"#{name}\":\"{t}\",\"{name}\":"));
     out.push_str(&body);
     Ok(())
 }
 
-fn value(out: &mut String, v: &Value, depth: usize) -> Res<&'static str> {
+fn value(out: &mut String, v: &Value, depth: usize, ty: TypeName) -> Res<&'static str> {
     match v {
         Value::String(s) => {
             string(out, &text(s)?)?;
@@ -96,7 +98,7 @@ fn value(out: &mut String, v: &Value, depth: usize) -> Res<&'static str> {
             out.push_str("{\"name\":");
             string(out, k)?;
             out.push(',');
-            member(out, "Value", x, depth + 1)?;
+            member(out, "Value", x, depth + 1, ty)?;
             out.push('}');
         }
         out.push_str("]}");
@@ -119,9 +121,9 @@ fn value(out: &mut String, v: &Value, depth: usize) -> Res<&'static str> {
                 return Err(unobserved("ключ соответствия Неопределено"));
             }
             out.push('{');
-            member(out, "Key", k, depth + 1)?;
+            member(out, "Key", k, depth + 1, ty)?;
             out.push(',');
-            member(out, "Value", x, depth + 1)?;
+            member(out, "Value", x, depth + 1, ty)?;
             out.push('}');
         }
         out.push_str("]}");
@@ -149,7 +151,7 @@ fn value(out: &mut String, v: &Value, depth: usize) -> Res<&'static str> {
         out.push_str(&format!("{{\"#Value\":[{types}],\"Value\":[{values}]}}"));
         return Ok(T_ARRAY);
     }
-    Err(unobserved("значение этого типа в данных"))
+    Err(unobserved(&format!("значение типа {} в данных", ty(v))))
 }
 
 fn number(out: &mut String, n: &bsl_prim::Number) -> Res<()> {

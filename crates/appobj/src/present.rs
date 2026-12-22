@@ -226,6 +226,21 @@ fn extension_handler(app: &Application, obj: ObjId) -> std::result::Result<(), S
     Ok(())
 }
 
+pub(crate) fn query_presentation_missing(
+    ex: &mut Execution,
+    app: &Application,
+    r: RefValue,
+) -> CallResult<Option<Str>> {
+    let Some(handler) = handler_of(ex, app, r.obj)? else {
+        return Ok(None);
+    };
+    if handler.present.is_none() {
+        return Ok(None);
+    }
+    let row = read_object_row(ex, app, r)?;
+    run_present(ex, app, r.obj, &row, &handler, true)
+}
+
 fn run_handler(
     ex: &mut Execution,
     app: &Application,
@@ -233,21 +248,36 @@ fn run_handler(
     row: &Rc<ReadRow>,
     h: &Handler,
 ) -> CallResult<Str> {
+    match run_present(ex, app, obj, row, h, false)? {
+        Some(s) => Ok(s),
+        None => standard(ex, app, obj, row),
+    }
+}
+
+fn run_present(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+    row: &Rc<ReadRow>,
+    h: &Handler,
+    missing: bool,
+) -> CallResult<Option<Str>> {
     let inst = app.instance_in_call(ex, h.module).map_err(CallError::Exc)?;
     let info = data_fields(ex, app, obj, &inst, h)?;
     let Some(present) = &h.present else {
-        return if info.standard {
-            standard(ex, app, obj, row)
-        } else {
-            Ok(Str::from("<>"))
-        };
+        return Ok((!info.standard).then(|| Str::from("<>")));
     };
     let names = info.names;
     let def = app.model().obj(obj);
     let mut data: Vec<(&str, Value)> = Vec::with_capacity(names.len());
     for n in &names {
         if let Some(i) = field_index(def, n) {
-            data.push((n.as_str(), row.value(ex, app, obj, i)?));
+            let value = if missing && def.fields.get(i).and_then(|f| f.std) != Some(StdAttr::Ref) {
+                Value::Null
+            } else {
+                row.value(ex, app, obj, i)?
+            };
+            data.push((n.as_str(), value));
         }
     }
     let presentation = Place::temp(Value::from(""));
@@ -261,12 +291,12 @@ fn run_handler(
         .map_err(CallError::Exc)?;
     if matches!(standard.temp_value(), Some(Value::Bool(false))) {
         return match presentation.temp_value() {
-            Some(Value::String(s)) => Ok(s),
-            Some(v) => ex.present(&v).map_err(CallError::Exc),
-            None => Ok(Str::new()),
+            Some(Value::String(s)) => Ok(Some(s)),
+            Some(v) => ex.present(&v).map(Some).map_err(CallError::Exc),
+            None => Ok(Some(Str::new())),
         };
     }
-    self::standard(ex, app, obj, row)
+    Ok(None)
 }
 
 fn data_fields(

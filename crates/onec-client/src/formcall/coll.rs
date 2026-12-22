@@ -547,6 +547,33 @@ pub(super) fn table_of_key(st: &FormState, d: &Described, key: CollKey) -> Optio
     }
 }
 
+impl FormRun {
+    pub(crate) fn set_list_order_read(&mut self, table: i64) {
+        if let Some(l) = self.lists.iter_mut().find(|l| l.table == table) {
+            l.order_unread = false;
+        }
+    }
+}
+
+impl crate::Session {
+    pub fn coll_receive(
+        &mut self,
+        run: &mut FormRun,
+        c: Coll,
+        id: i64,
+    ) -> Result<(), crate::SessionError> {
+        for _ in 0..=run.coll_rows(c, None).map_or(0, |r| r.len()) {
+            let Some(ask) = run.coll_fragment(c, id) else {
+                return Ok(());
+            };
+            let answer = self.fragment(&ask)?;
+            run.coll_complete(c, &ask, &answer)
+                .map_err(|e| crate::SessionError::Form(super::FormError::Refused(e)))?;
+        }
+        Ok(())
+    }
+}
+
 fn row_id(r: &Row) -> Result<i64, String> {
     parse_id(&r.id)
 }
@@ -764,30 +791,28 @@ impl FormRun {
     }
 
     pub fn coll_fragment(&self, c: Coll, id: i64) -> Option<FragmentAsk> {
-        let CollKey::Table((at, None)) = c.0 else {
+        let CollKey::Table(place) = c.0 else {
             return None;
         };
-        let p = self.st.partial(at)?;
+        let p = self.st.partial(place)?;
         let id = id.to_string();
-        if !p.missing().contains(&id) {
-            return None;
-        }
-        let attr = &self.st.attrs[at].attribute.field.id;
-        let path = self
-            .opened
-            .properties
-            .iter()
-            .position(|(x, _)| x == attr)
-            .unwrap_or(at);
+        let i = p.ids.iter().position(|x| *x == id)?;
+        let ids = p.window(i)?;
+        let path = self.coll_uobject_path(c).ok()?;
         Some(FragmentAsk {
             key: self.form.remote_key.clone(),
-            path: path.to_string(),
-            ids: p.missing().to_vec(),
+            path,
+            ids,
         })
     }
 
-    pub fn coll_complete(&mut self, c: Coll, answer: &[u8]) -> Result<(), String> {
-        let CollKey::Table((at, None)) = c.0 else {
+    pub fn coll_complete(
+        &mut self,
+        c: Coll,
+        ask: &FragmentAsk,
+        answer: &[u8],
+    ) -> Result<(), String> {
+        let CollKey::Table(place) = c.0 else {
             return Err(format!("{}: no rows to ask", self.coll_path(c)));
         };
         let columns = self.coll_columns(c);
@@ -801,7 +826,7 @@ impl FormRun {
             .ok_or("getFragment: no uo:collection")?;
         let path = self.coll_path(c);
         self.st
-            .complete_partial(at, collection, &columns, &self.types)
+            .extend_partial(place, collection, &ask.ids, &columns, &self.types)
             .map_err(|e| format!("getFragment of {path}: {e}"))
     }
 
@@ -850,11 +875,10 @@ impl FormRun {
         match c.0 {
             CollKey::Table(place) => match (self.st.rows(place), place) {
                 (Some(rows), _) => rows.rows.iter().map(row_id).collect(),
-                (None, (at, None)) => match self.st.partial(at) {
+                (None, _) => match self.st.partial(place) {
                     Some(p) => p.ids.iter().map(|id| parse_id(id)).collect(),
                     None => Err(not_known(&self.coll_path(c))),
                 },
-                (None, _) => Err(not_known(&self.coll_path(c))),
             },
             CollKey::Tree(place) => {
                 let t = self
@@ -884,8 +908,7 @@ impl FormRun {
                 let id = id.to_string();
                 match (self.st.rows(place), place) {
                     (Some(r), _) => r.rows.iter().any(|x| x.id == id),
-                    (None, (at, None)) => self.st.partial(at).is_some_and(|p| p.ids.contains(&id)),
-                    (None, _) => false,
+                    (None, _) => self.st.partial(place).is_some_and(|p| p.ids.contains(&id)),
                 }
             }
             CollKey::Tree(place) => self
@@ -899,34 +922,36 @@ impl FormRun {
         let columns = self.coll_columns(c);
         match c.0 {
             CollKey::Table(place) => {
-                let rows = match (self.st.rows(place), place) {
-                    (Some(rows), _) => rows,
-                    (None, (at, None)) => {
+                let (i, row) = match (self.st.rows(place), place) {
+                    (Some(rows), _) => {
+                        let i = rows
+                            .rows
+                            .iter()
+                            .position(|r| r.id == id.to_string())
+                            .ok_or_else(|| format!("no row {id}"))?;
+                        (i, rows.rows[i].clone())
+                    }
+                    (None, _) => {
                         let p = self
                             .st
-                            .partial(at)
+                            .partial(place)
                             .ok_or_else(|| not_known(&self.coll_path(c)))?;
-                        if !p.ids.contains(&id.to_string()) {
-                            return Err(format!("no row {id}"));
-                        }
-                        if !p.received.rows.iter().any(|r| r.id == id.to_string()) {
+                        let i = p
+                            .ids
+                            .iter()
+                            .position(|x| *x == id.to_string())
+                            .ok_or_else(|| format!("no row {id}"))?;
+                        let Some(row) = p.row_of(&id.to_string()) else {
                             return Err(not_received(&self.coll_path(c), id));
-                        }
-                        &p.received
+                        };
+                        (i, row)
                     }
-                    (None, (_, Some(_))) => return Err(not_known(&self.coll_path(c))),
                 };
-                let i = rows
-                    .rows
-                    .iter()
-                    .position(|r| r.id == id.to_string())
-                    .ok_or_else(|| format!("no row {id}"))?;
                 if columns.get(col).is_some_and(is_line_number) {
                     let n = i64::try_from(i + 1).map_err(|e| e.to_string())?;
                     return Ok(Cell::Value(Value::Number(Decimal::from_i64(n))));
                 }
-                rows.rows[i]
-                    .cells
+                row.cells
                     .get(col)
                     .cloned()
                     .ok_or_else(|| format!("no column {col}"))

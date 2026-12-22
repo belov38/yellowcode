@@ -136,6 +136,31 @@ pub(super) fn register(reg: &mut Registry) {
     );
     add(
         reg,
+        "ИмяКомпьютера",
+        Arc::new(|ex, _args| {
+            let name = host_data(ex).and_then(|d| {
+                d.bridge
+                    .borrow()
+                    .ui
+                    .answers
+                    .profile
+                    .machine
+                    .computer_name
+                    .clone()
+            });
+            match name {
+                Some(n) => Ok(Value::from(n.as_str())),
+                None => Err(super::stop(
+                    ex,
+                    "ИмяКомпьютера: the profile of the machine of the client gives no name (not implemented)",
+                    false,
+                )
+                .into()),
+            }
+        }),
+    );
+    add(
+        reg,
         "ОбработкаПрерыванияПользователя",
         Arc::new(|_ex, _args| Ok(Value::Undefined)),
     );
@@ -334,8 +359,20 @@ pub(super) fn register(reg: &mut Registry) {
             library,
             &en,
             Arc::new(|ex| {
-                let ty = host_data(ex).map_or(TypeId::UNDEFINED, |d| d.types.picture);
-                Ok(Value::Object(std::rc::Rc::new(Pictures { ty })))
+                let Some(d) = host_data(ex) else {
+                    return Err(HostError::text("Нет свойства", "No property").into());
+                };
+                let ty = d.types.picture;
+                let items = d.bridge.borrow_mut().session.picture_library();
+                match items {
+                    Ok(items) => Ok(Value::Object(std::rc::Rc::new(Pictures { ty, items }))),
+                    Err(e) => Err(super::stop(
+                        ex,
+                        &format!("БиблиотекаКартинок: pictureCollection/info: {e}"),
+                        false,
+                    )
+                    .into()),
+                }
             }),
         );
     }
@@ -454,9 +491,14 @@ impl HostObject for ClientNotifications {
     }
     fn find_member(&self, name: &str) -> Option<MemberId> {
         let n = bsl_prim::fold_name(name);
-        (n == bsl_prim::fold_name("ПодключитьОбработчик")
-            || n == bsl_prim::fold_name("AttachHandler"))
-        .then_some(MemberId(0))
+        if n == bsl_prim::fold_name("ПодключитьОбработчик")
+            || n == bsl_prim::fold_name("AttachHandler")
+        {
+            return Some(MemberId(0));
+        }
+        (n == bsl_prim::fold_name("ОтключитьОбработчик")
+            || n == bsl_prim::fold_name("DetachHandler"))
+        .then_some(MemberId(1))
     }
     fn find_member_guarded(
         &self,
@@ -472,11 +514,12 @@ impl HostObject for ClientNotifications {
             )),
         }
     }
-    fn member_kind(&self, _m: MemberId) -> Option<MemberKind> {
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        let (min, max) = if m.0 == 1 { (1, 1) } else { (2, 2) };
         Some(MemberKind::Method {
             is_function: false,
-            min_args: 2,
-            max_args: Some(2),
+            min_args: min,
+            max_args: Some(max),
         })
     }
     fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<Value> {
@@ -485,11 +528,27 @@ impl HostObject for ClientNotifications {
     fn set(&self, _ex: &mut Execution, _m: MemberId, _v: Value) -> CallResult<()> {
         Err(HostError::text("Нет свойства", "No property").into())
     }
-    fn call(&self, ex: &mut Execution, _m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let key = match args.first() {
             Some(a) => super::values::arg_value(ex, a)?,
             None => Value::Undefined,
         };
+        if m.0 == 1 {
+            let key = match &key {
+                Value::Undefined => None,
+                Value::String(s) => Some(String::from_utf16_lossy(s.units())),
+                _ => return Err(bsl_stdlib::bind::type_mismatch(1).into()),
+            };
+            if let Some(d) = host_data(ex) {
+                match key.as_deref() {
+                    None | Some("") => d.notification_handlers.clear(),
+                    Some(k) => d
+                        .notification_handlers
+                        .retain(|h| h.key.as_deref() != Some(k)),
+                }
+            }
+            return Ok(Value::Undefined);
+        }
         if !matches!(key, Value::Undefined | Value::String(_)) {
             return Err(super::stop(
                 ex,
@@ -651,14 +710,10 @@ enum Gives {
     False,
 }
 
-const MANAGERS: [&ManagerOf; 4] = [
+const MANAGERS: [&ManagerOf; 3] = [
     &ManagerOf {
         name: "ПанельЗадачОС",
         methods: &[("УстановитьКнопки", "SetButtons", Gives::Nothing)],
-    },
-    &ManagerOf {
-        name: "ГлобальныйПоиск",
-        methods: &[("УстановитьОписание", "SetDescription", Gives::Nothing)],
     },
     &ManagerOf {
         name: "АгентКлиентскогоПриложения",
@@ -725,6 +780,7 @@ impl HostObject for Manager {
 
 struct Pictures {
     ty: TypeId,
+    items: std::sync::Arc<[onec_client::picture_lib::LibPicture]>,
 }
 
 impl HostObject for Pictures {
@@ -734,8 +790,9 @@ impl HostObject for Pictures {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn find_member(&self, _name: &str) -> Option<MemberId> {
-        Some(MemberId(0))
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        let i = self.items.iter().position(|p| p.is_named(name))?;
+        u32::try_from(i).ok().map(MemberId)
     }
     fn member_kind(&self, _m: MemberId) -> Option<MemberKind> {
         Some(MemberKind::Property {
@@ -743,9 +800,16 @@ impl HostObject for Pictures {
             writable: false,
         })
     }
-    fn get(&self, ex: &mut Execution, _m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let Some(p) = usize::try_from(m.0).ok().and_then(|i| self.items.get(i)) else {
+            return Err(HostError::text("Нет свойства", "No property").into());
+        };
         let ty = host_data(ex).map_or(TypeId::UNDEFINED, |d| d.types.server);
-        Ok(server_value(ty, None, "Картинка"))
+        Ok(server_value(
+            ty,
+            Some(onec_client::Value::Picture(p.code.clone())),
+            "Картинка",
+        ))
     }
     fn set(&self, _ex: &mut Execution, _m: MemberId, _v: Value) -> CallResult<()> {
         Err(HostError::text("Только чтение", "Read only").into())

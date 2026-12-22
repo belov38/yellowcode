@@ -125,6 +125,47 @@ fn object_property(reg: &mut Registry, en: &str, kind: Kind, interface: Option<A
     );
 }
 
+fn current_interface_variant(reg: &mut Registry, interface: Option<Arc<str>>) {
+    let Some(method) = reg
+        .catalog()
+        .find_global_method("ТекущийВариантИнтерфейсаКлиентскогоПриложения")
+    else {
+        return;
+    };
+    let (ru, en) = (method.info.name_ru.clone(), method.info.name_en.clone());
+    let name = ru.clone();
+    reg.global_fn(
+        &ru,
+        &en,
+        Arc::new(move |ex, args| {
+            let refused = |what: &str| -> bsl_vm::CallError {
+                HostError::not_implemented("Глобальный контекст", &format!("{name}{what}")).into()
+            };
+            if !args.is_empty() {
+                return Err(refused(": параметры"));
+            }
+            let app = call_ctx(ex).map(|c| c.sess.app());
+            let variant = match app {
+                Some(AppKind::ThinClient) => match interface.as_deref() {
+                    Some("Version8_5" | "Version8_5EnableTaxi") => "Version8_5",
+                    Some("Taxi" | "TaxiEnableVersion8_2") => "Taxi",
+                    Some("Version8_2" | "Version8_2EnableTaxi") | None => "Version8_2",
+                    Some(other) => {
+                        return Err(refused(&format!(
+                            " (режим совместимости интерфейса {other})"
+                        )));
+                    }
+                },
+                Some(AppKind::HttpService | AppKind::Cli) => "Version8_2",
+                Some(AppKind::BackgroundJob) => return Err(refused(" (фоновое задание)")),
+                None => return Err(refused("")),
+            };
+            bsl_stdlib::api::system_enum_value("ClientApplicationInterfaceVariant", variant)
+                .ok_or_else(|| refused(""))
+        }),
+    );
+}
+
 fn constant_function(reg: &mut Registry, en: &str, value: fn() -> Value) {
     let Some(method) = reg.catalog().find_global_method(en) else {
         return;
@@ -164,6 +205,7 @@ pub(crate) fn register(app: &crate::Application, reg: &mut Registry) {
         "GetClientDisplaysInformation",
         Arc::new(|_, _| Ok(Value::Undefined)),
     );
+    current_interface_variant(reg, interface.clone());
     object_property(reg, "ClientApplication", Kind::ClientApplication, interface);
     object_property(reg, "BinaryDataStorage", Kind::BinaryDataStorage, None);
     object_property(

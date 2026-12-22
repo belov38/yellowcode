@@ -9,6 +9,8 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
+mod restore;
+
 pub(crate) struct Node {
     me: Weak<Node>,
     ty: TypeIdx,
@@ -212,6 +214,50 @@ pub fn new_list_composer(ids: &[(&str, &str)]) -> Value {
     composer
 }
 
+const LIST_PARAMS: &str = "\u{1}listParams";
+
+struct ListParams(Rc<Vec<String>>);
+
+impl HostObject for ListParams {
+    fn type_id(&self) -> bsl_vm::TypeId {
+        bsl_vm::TypeId::UNDEFINED
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, _: MemberId) -> CallResult<Value> {
+        Err(HostError::not_implemented(COMPOSER, "параметры запроса списка").into())
+    }
+    fn set(&self, _: &mut Execution, _: MemberId, _: Value) -> CallResult<()> {
+        Err(HostError::not_implemented(COMPOSER, "параметры запроса списка").into())
+    }
+    fn call(&self, _: &mut Execution, _: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        Err(HostError::not_implemented(COMPOSER, "параметры запроса списка").into())
+    }
+}
+
+fn list_param_names(v: &Value) -> Option<Rc<Vec<String>>> {
+    let o = v.as_object()?;
+    o.as_any().downcast_ref::<ListParams>().map(|p| p.0.clone())
+}
+
+pub fn set_list_parameters(composer: &Value, names: Vec<String>) {
+    if let Some(n) = node_of(composer) {
+        n.put(
+            LIST_PARAMS,
+            Value::Object(Rc::new(ListParams(Rc::new(names)))),
+        );
+    }
+}
+
+const FIELDS_HOST: &str = "\u{1}fieldsHost";
+
+pub fn set_fields_host(composer: &Value, host: Rc<dyn crate::host_fields::FieldsHost>) {
+    if let (Some(n), Some(h)) = (node_of(composer), crate::host_fields::HostHolder::new(host)) {
+        n.put(FIELDS_HOST, Value::Object(Rc::new(h)));
+    }
+}
+
 pub fn new_filter() -> Value {
     build("DataCompositionFilter", None).map_or(Value::Undefined, Value::Object)
 }
@@ -304,6 +350,15 @@ impl Node {
         let mut root = None;
         while let Some(n) = cur {
             let parent = n.parent.borrow().upgrade();
+            if let Some(p) = &parent
+                && p.spec.id == COMPOSER_ID
+            {
+                for (part, flag) in DIRTY_PARTS {
+                    if p.child(part).is_some_and(|c| Rc::ptr_eq(&c, &n)) {
+                        p.put(flag, Value::Bool(true));
+                    }
+                }
+            }
             root = Some(n);
             cur = parent;
         }
@@ -473,6 +528,31 @@ impl Node {
         })
     }
 
+    fn host_root(&self) -> Option<Value> {
+        let settings = self.parent.borrow().upgrade()?;
+        let field_use = [
+            ("SelectionAvailableFields", 0u8),
+            ("FilterAvailableFields", 2),
+        ]
+        .into_iter()
+        .find(|(p, _)| {
+            settings
+                .child(p)
+                .is_some_and(|c| std::ptr::eq(Rc::as_ptr(&c), self))
+        })
+        .map(|(_, u)| u)?;
+        let mut cur = settings.parent.borrow().upgrade();
+        while let Some(n) = cur {
+            if let Some(Value::Object(o)) = n.get_prop(FIELDS_HOST)
+                && let Some(h) = o.as_any().downcast_ref::<crate::host_fields::HostHolder>()
+            {
+                return h.root(field_use);
+            }
+            cur = n.parent.borrow().upgrade();
+        }
+        None
+    }
+
     fn available_empty(&self) -> bool {
         self.parent
             .borrow()
@@ -628,6 +708,9 @@ impl HostObject for Node {
             return Ok(nested.into_value());
         }
         if en == "Items" && self.spec.id == AVAILABLE_FIELDS && !self.available_empty() {
+            if let Some(root) = self.host_root() {
+                return Ok(root);
+            }
             return Err(refuse("ДоступныеПоля: доступные поля по схеме").into());
         }
         if en == "FilterAvailableFields" && self.spec.id == "DataCompositionFilter" {
@@ -649,6 +732,7 @@ impl HostObject for Node {
                     | "DataCompositionTableGroupOutputParameterValues"
                     | "DataCompositionChartOutputParameterValues"
                     | "DataCompositionChartGroupOutputParameterValues"
+                    | "DataCompositionAppearance"
             )
         {
             return Ok(crate::avail::output_available_parameters(
@@ -660,8 +744,19 @@ impl HostObject for Node {
             if let Some(schema) = settings.as_ref().and_then(|s| s.source_schema()) {
                 return Ok(crate::avail::available_parameters(&schema));
             }
-            if settings.is_some_and(|s| s.get_prop(AVAILABLE_EMPTY).is_some()) {
+            if settings
+                .as_ref()
+                .is_some_and(|s| s.get_prop(AVAILABLE_EMPTY).is_some())
+            {
                 return Ok(Value::Undefined);
+            }
+            let composer = settings.and_then(|s| s.parent.borrow().upgrade());
+            if let Some(names) = composer
+                .as_ref()
+                .and_then(|c| c.get_prop(LIST_PARAMS))
+                .and_then(|v| list_param_names(&v))
+            {
+                return Ok(crate::avail::list_available_parameters(names));
             }
             return Err(
                 refuse("ДоступныеПараметры: настройки без источника доступных настроек").into(),
@@ -793,6 +888,41 @@ impl HostObject for Node {
                         _ => crate::field::path_of(&v, crate::field::Kind::Parameter),
                     };
                     let found = name.and_then(|name| param_in(&self.items(), &name));
+                    return Ok(found.unwrap_or(Value::Undefined));
+                }
+                "Find" if self.spec.id == USER_ITEMS => {
+                    if args.is_empty() {
+                        return Err(HostError::key("bsl:IDS_RTE_PARAMS_NOTENOUGH").into());
+                    }
+                    let want = match arg_value(ex, args.first())? {
+                        Value::String(w) => w.to_string_lossy(),
+                        Value::Undefined | Value::Null => String::new(),
+                        v @ (Value::Bool(_) | Value::Number(_) | Value::Date(_)) => {
+                            match ex.call_global("Строка", &mut [Arg::Val(v)])? {
+                                Value::String(w) => w.to_string_lossy(),
+                                _ => String::new(),
+                            }
+                        }
+                        _ => {
+                            return Err(HostError::not_implemented(
+                                type_name(self.ty),
+                                "Найти: идентификатор не строкой, числом, датой или булевым",
+                            )
+                            .into());
+                        }
+                    };
+                    let want = bsl_prim::fold_name(&want);
+                    let found = self
+                        .items
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|it| {
+                            node_of(it)
+                                .and_then(user_id)
+                                .is_some_and(|id| bsl_prim::fold_name(&id) == want)
+                        })
+                        .cloned();
                     return Ok(found.unwrap_or(Value::Undefined));
                 }
                 "Find" if self.spec.find.is_some() => {
@@ -974,6 +1104,55 @@ impl HostObject for Node {
                 self.put("Settings", Value::Object(copy));
                 self.put("UserSettings", Value::Undefined);
                 self.put(LOADED, Value::Bool(true));
+                self.put(DIRTY_SETTINGS, Value::Bool(true));
+                self.put(DIRTY_USER, Value::Bool(true));
+                self.notify();
+                Ok(Value::Undefined)
+            }
+            "Refresh" => {
+                let mode = match args.first() {
+                    None | Some(Arg::Omitted) => "Full",
+                    Some(a) => {
+                        let v = arg_value(ex, Some(a))?;
+                        match v.as_object().and_then(|o| {
+                            o.as_any()
+                                .downcast_ref::<bsl_stdlib::enums::EnumValue>()
+                                .filter(|e| {
+                                    platform_catalog::catalog().type_info(e.type_idx()).name_en
+                                        == "DataCompositionSettingsRefreshMethod"
+                                })
+                                .map(|e| e.name_en())
+                        }) {
+                            Some(m) => m,
+                            None => return Err(type_mismatch(1).into()),
+                        }
+                    }
+                };
+                let schema = self
+                    .get_prop(SOURCE_PROP)
+                    .and_then(|v| rc_of(&v))
+                    .and_then(|src| src.child(SCHEMA_PROP));
+                let (Some(schema), Some(settings)) = (schema, self.child("Settings")) else {
+                    return Ok(Value::Undefined);
+                };
+                let compat = ex.env().compat();
+                let from_8_3_13 = !crate::compose::before(compat, (8, 3, 13));
+                let restore_mode = match mode {
+                    "CheckAvailability" => restore::Mode::Remove,
+                    _ => restore::Mode::Disable,
+                };
+                let user_too = restore_mode != restore::Mode::Disable || from_8_3_13;
+                let probe = settings.deep_copy(None);
+                let user_item = restore::restore(ex, &probe, &schema, restore_mode)?.user_item;
+                if user_too && user_item {
+                    return Err(refuse(
+                        "Восстановить: элемент с пользовательской настройкой над недоступным полем",
+                    )
+                    .into());
+                }
+                if restore::restore(ex, &settings, &schema, restore_mode)?.changed {
+                    self.put(DIRTY_SETTINGS, Value::Bool(true));
+                }
                 self.notify();
                 Ok(Value::Undefined)
             }
@@ -984,6 +1163,7 @@ impl HostObject for Node {
                     .ok_or_else(|| type_mismatch(1))?;
                 let copy = src.deep_copy(Some(&me));
                 self.put("FixedSettings", Value::Object(copy));
+                self.put(DIRTY_FIXED, Value::Bool(true));
                 self.notify();
                 Ok(Value::Undefined)
             }
@@ -1030,6 +1210,7 @@ impl HostObject for Node {
                 }
                 self.put("UserSettings", Value::Undefined);
                 self.put(SOURCE_PROP, v);
+                self.put(DIRTY_SOURCE, Value::Bool(true));
                 Ok(Value::Undefined)
             }
             "LoadUserSettings" => {
@@ -1219,19 +1400,41 @@ impl HostObject for Node {
                 .is_none_or(|n| bsl_vm::ops::equal(&n, &Value::from(0)))
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
-        if self.spec.items.is_some()
-            || self.user.get()
-            || matches!(
-                self.spec.id,
-                "DataCompositionSettings"
-                    | "DataCompositionUserSettings"
-                    | "DataCompositionSettingsComposer"
-                    | "DataCompositionSchema"
-            )
-        {
+        if self.spec.items.is_some() || self.user.get() {
             return Ok(Some(Str::from(type_name(self.ty))));
         }
-        Ok(Some(Str::from("")))
+        if matches!(
+            self.spec.id,
+            "DataCompositionFilter"
+                | "DataCompositionOrder"
+                | "DataCompositionSelectedFields"
+                | "DataCompositionGroupFields"
+                | "DataCompositionConditionalAppearance"
+                | "DataCompositionAppearanceFields"
+                | "DataCompositionAppearance"
+                | "DataCompositionEditParameters"
+                | "DataCompositionDataParameterValues"
+                | "DataCompositionOutputParameterValues"
+                | "DataCompositionTableOutputParameterValues"
+                | "DataCompositionTableGroupOutputParameterValues"
+                | "DataCompositionChartOutputParameterValues"
+                | "DataCompositionChartGroupOutputParameterValues"
+                | "DataCompositionTemplateParameterValues"
+        ) {
+            return Ok(Some(Str::from("")));
+        }
+        if self.spec.id == "DataCompositionTypeLink" {
+            let path = self
+                .get_prop("Field")
+                .and_then(|f| crate::field::path_of(&f, crate::field::Kind::Field))
+                .unwrap_or_default();
+            let item = match self.get_prop("LinkItem") {
+                Some(Value::Number(n)) if n != bsl_prim::Number::from_i64(0) => format!(", {n}"),
+                _ => String::new(),
+            };
+            return Ok(Some(Str::from(format!("{path}{item}").as_str())));
+        }
+        Ok(Some(Str::from(type_name(self.ty))))
     }
 }
 
@@ -1371,6 +1574,17 @@ const PARAM_NOT_FOUND: (&str, &str) = (
     "Parameter with this name not found",
 );
 pub(crate) const SCHEMA_PROP: &str = "#schema";
+const ADDRESS_PROP: &str = "#address";
+const COMPOSER_ID: &str = "DataCompositionSettingsComposer";
+const DIRTY_SETTINGS: &str = "#dirty_settings";
+const DIRTY_USER: &str = "#dirty_user";
+const DIRTY_FIXED: &str = "#dirty_fixed";
+const DIRTY_SOURCE: &str = "#dirty_source";
+const DIRTY_PARTS: [(&str, &str); 3] = [
+    ("Settings", DIRTY_SETTINGS),
+    ("UserSettings", DIRTY_USER),
+    ("FixedSettings", DIRTY_FIXED),
+];
 
 fn refuse(why: &str) -> HostError {
     HostError::not_implemented(COMPOSER, why)
@@ -1389,9 +1603,11 @@ pub(crate) fn construct_source(ex: &mut Execution, args: &mut [Arg]) -> CallResu
     if matches!(schema, Value::Undefined) {
         return Err(HostError::text(WRONG_SOURCE.0, WRONG_SOURCE.1).into());
     }
+    let mut address = None;
     if let Value::String(s) = &schema
         && s.to_string_lossy().starts_with("e1cib/tempstorage/")
     {
+        address = Some(schema.clone());
         schema = ex
             .call_global(
                 "ПолучитьИзВременногоХранилища",
@@ -1410,6 +1626,9 @@ pub(crate) fn construct_source(ex: &mut Execution, args: &mut [Arg]) -> CallResu
     let v = Value::Object(o);
     if let Some(n) = node_of(&v) {
         n.put(SCHEMA_PROP, schema);
+        if let Some(a) = address {
+            n.put(ADDRESS_PROP, a);
+        }
     }
     Ok(v)
 }
@@ -1796,6 +2015,22 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
                 }
                 item
             }
+            "DataCompositionConditionalAppearanceItem" => {
+                let item = build("DataCompositionConditionalAppearanceItem", Some(&coll))
+                    .and_then(|o| rc_of_obj(&o))
+                    .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                item.put(
+                    "UserSettingID",
+                    s.get_prop("UserSettingID").unwrap_or(Value::Undefined),
+                );
+                if let Some(u) = s.get_prop("Use") {
+                    item.put("Use", u);
+                }
+                if let Some(a) = s.child("Appearance") {
+                    item.put("Appearance", Value::Object(a.deep_copy(Some(&item))));
+                }
+                item
+            }
             "DataCompositionSettingStructureItemCollection"
             | "DataCompositionTableStructureItemCollection"
             | "DataCompositionChartStructureItemCollection" => {
@@ -1919,6 +2154,30 @@ pub fn is_settings(v: &Value) -> bool {
     rc_of(v).is_some_and(|n| n.spec.id == "DataCompositionSettings")
 }
 
+pub fn restore_variant_settings(
+    ex: &mut Execution,
+    composer: &Value,
+    settings: &Value,
+) -> CallResult<Value> {
+    let Some(comp) = rc_of(composer).filter(|n| n.spec.id == "DataCompositionSettingsComposer")
+    else {
+        return Ok(settings.clone());
+    };
+    let Some(s) = rc_of(settings).filter(|n| n.spec.id == "DataCompositionSettings") else {
+        return Ok(settings.clone());
+    };
+    let Some(schema) = comp
+        .get_prop(SOURCE_PROP)
+        .and_then(|v| rc_of(&v))
+        .and_then(|src| src.child(SCHEMA_PROP))
+    else {
+        return Ok(settings.clone());
+    };
+    let copy = s.deep_copy(None);
+    restore::restore(ex, &copy, &schema, restore::Mode::Remove)?;
+    Ok(Value::Object(copy))
+}
+
 pub fn is_user_settings(v: &Value) -> bool {
     rc_of(v).is_some_and(|n| n.spec.id == "DataCompositionUserSettings")
 }
@@ -1941,6 +2200,44 @@ pub fn composer_notifications(composer: &Value) -> u32 {
     node_of(composer)
         .filter(|n| n.spec.id == "DataCompositionSettingsComposer")
         .map_or(0, |n| n.notifications.get())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposerChanges {
+    pub settings: bool,
+    pub user_settings: bool,
+    pub fixed_settings: bool,
+    pub source: Option<Option<String>>,
+    pub user_settings_empty: bool,
+}
+
+pub fn composer_changes(composer: &Value) -> Option<ComposerChanges> {
+    let n = node_of(composer).filter(|n| n.spec.id == COMPOSER_ID)?;
+    let flag = |f: &str| matches!(n.get_prop(f), Some(Value::Bool(true)));
+    let source = flag(DIRTY_SOURCE).then(|| {
+        n.get_prop(SOURCE_PROP)
+            .and_then(|s| rc_of(&s))
+            .and_then(|s| s.get_prop(ADDRESS_PROP))
+            .and_then(|a| match a {
+                Value::String(s) => Some(s.to_string_lossy()),
+                _ => None,
+            })
+    });
+    Some(ComposerChanges {
+        settings: flag(DIRTY_SETTINGS),
+        user_settings: flag(DIRTY_USER),
+        fixed_settings: flag(DIRTY_FIXED),
+        source,
+        user_settings_empty: matches!(n.get_prop("UserSettings"), None | Some(Value::Undefined)),
+    })
+}
+
+pub fn reset_composer_changes(composer: &Value) {
+    if let Some(n) = node_of(composer).filter(|n| n.spec.id == COMPOSER_ID) {
+        for f in [DIRTY_SETTINGS, DIRTY_USER, DIRTY_FIXED, DIRTY_SOURCE] {
+            n.props.borrow_mut().retain(|(k, _)| *k != f);
+        }
+    }
 }
 
 pub fn reset_composer_notifications(composer: &Value) {
@@ -1984,6 +2281,20 @@ fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
                 | "DataCompositionTable" => {
                     if let Some(v) = u.get_prop("Use") {
                         t.put("Use", v);
+                    }
+                    continue;
+                }
+                "DataCompositionConditionalAppearanceItem" => {
+                    if let Some(v) = u.get_prop("Use") {
+                        t.put("Use", v);
+                    }
+                    let shown = match t.get_prop("Presentation") {
+                        None | Some(Value::Undefined) => false,
+                        Some(Value::String(p)) => !p.is_empty(),
+                        Some(_) => true,
+                    };
+                    if !shown && let Some(a) = u.child("Appearance") {
+                        t.put("Appearance", Value::Object(a.deep_copy(Some(t))));
                     }
                     continue;
                 }
@@ -2075,6 +2386,9 @@ impl Node {
             "DataCompositionFilterItem" => {
                 matches!(en, "LeftValue" | "Parent" | "Presentation" | "Application")
             }
+            "DataCompositionConditionalAppearanceItem" => {
+                matches!(en, "Fields" | "Filter" | "Presentation") || en.starts_with("UseIn")
+            }
             _ => false,
         };
         if forbidden {
@@ -2083,6 +2397,11 @@ impl Node {
         match en {
             "Use" | "RightValue" | "Value" | "UserSettingID" | "ViewMode" => Ok(()),
             "ComparisonType" | "Parameter" if !write => Ok(()),
+            "Appearance"
+                if !write && self.spec.id == "DataCompositionConditionalAppearanceItem" =>
+            {
+                Ok(())
+            }
             _ => Err(HostError::not_implemented(
                 type_name(self.ty),
                 &format!("{en}: элемент пользовательских настроек"),

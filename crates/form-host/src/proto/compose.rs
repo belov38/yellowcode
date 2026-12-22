@@ -310,6 +310,9 @@ fn run(
             return Ok(None);
         }
     }
+    if !o.form.compose_fill_check(ex, &report).map_err(code)? {
+        return Ok(None);
+    }
     let handled =
         appobj::objects::report_handles(&report, appobj::objects::ReportEvent::OnComposeResult)
             || appobj::objects::report_handles(

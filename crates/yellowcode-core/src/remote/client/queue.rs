@@ -570,6 +570,91 @@ pub(super) fn register(reg: &mut Registry) {
         "ОтключитьОбработчикОжидания",
         Arc::new(|ex, args| detach(ex, IdleOwner::Global, args)),
     );
+    add(
+        reg,
+        "ПодключитьОбработчикОповещения",
+        Arc::new(attach_notify),
+    );
+    add(
+        reg,
+        "ОтключитьОбработчикОповещения",
+        Arc::new(detach_notify),
+    );
+}
+
+fn value_mismatch_1() -> bsl_vm::CallError {
+    let mut e = HostError::key(bsl_stdlib::bind::msg::VALUE_MISMATCH);
+    e.msg = bsl_vm::error::MsgRef::Key(bsl_vm::error::MsgKey {
+        key: bsl_stdlib::bind::msg::VALUE_MISMATCH,
+        args: vec!["1".to_string()],
+        suffix: String::new(),
+    });
+    e.into()
+}
+
+fn notify_handler_name(
+    ex: &mut Execution,
+    args: &[Arg],
+    what: &str,
+) -> Result<String, bsl_vm::CallError> {
+    match args.first().map(|a| arg_value(ex, a)).transpose()? {
+        Some(Value::String(s)) => Ok(s.to_string_lossy()),
+        _ => Err(super::stop(
+            ex,
+            &format!("{what}: a name that is not a string (not implemented)"),
+            false,
+        )
+        .into()),
+    }
+}
+
+fn attach_notify(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    let name = notify_handler_name(ex, args, "ПодключитьОбработчикОповещения")?;
+    let key = fold_name(&name).to_string();
+    if let Some(d) = host_data(ex) {
+        d.global_notify.retain(|n| *fold_name(n) != *key);
+    }
+    let found = global_instance(ex, &name)?.is_some_and(|i| {
+        i.module()
+            .method(&name)
+            .is_some_and(|(_, m)| !m.callable_only && m.params.len() == 3)
+    });
+    if !found {
+        return Err(value_mismatch_1());
+    }
+    if let Some(d) = host_data(ex) {
+        d.global_notify.push(name);
+    }
+    Ok(Value::Undefined)
+}
+
+fn detach_notify(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    let name = notify_handler_name(ex, args, "ОтключитьОбработчикОповещения")?;
+    let key = fold_name(&name).to_string();
+    if let Some(d) = host_data(ex) {
+        d.global_notify.retain(|n| *fold_name(n) != *key);
+    }
+    Ok(Value::Undefined)
+}
+
+pub(crate) fn run_global_notify(ex: &mut Execution, values: [Value; 3]) -> Result<(), Exception> {
+    let names = host_data(ex)
+        .map(|d| d.global_notify.clone())
+        .unwrap_or_default();
+    for name in names {
+        let Some(inst) = global_instance(ex, &name)? else {
+            continue;
+        };
+        let mut a = values.clone().map(Arg::Val);
+        if ex.call(&inst, &name, &mut a).is_err() {
+            let t = format!(
+                "{name}: an exception of a global notification handler is shown by 1C in an error window, not made \
+                 on this client (not implemented)"
+            );
+            return Err(super::stop(ex, &t, false));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn run_global_procedure(ex: &mut Execution, name: &str) -> Result<(), Exception> {

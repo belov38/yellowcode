@@ -513,6 +513,7 @@ dcscore:IDS_PRESENTATION_SELECTION	Выбранные поля
 dcscore:IDS_COLUMN_TITLE_DESC	Заголовок
 mngbase:IDS_REPORT_SETTINGS_FORM_PAGE_HEADER_GROUP_FIELDS	Группируемые поля
 # the text the test manager reads of an action of a control of an unfit kind (`replay/observe.rs`)
+testbase:IDS_TESTBASE_ERROR_DESCR_DISABLED	Недоступный пользователю элемент управления не может выполнять интерактивные действия. 
 testbase:IDS_TESTBASE_ERROR_DESCR_IMCOMPATIBLE_CONTROL_TYPE	Неподходящий тип элемента управления для вызванного действия.
 mngbase:IDS_GRIDCMD_EDITLIST	Редактировать список
 mngbase:IDS_GRIDCMD_EDITLISTDESCR	Редактировать список

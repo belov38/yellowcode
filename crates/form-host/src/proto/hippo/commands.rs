@@ -82,18 +82,12 @@ fn write(cols: &[&str]) -> Result<String, String> {
         out.push_str(&format!("<hlfl:tooltip>{}</hlfl:tooltip>", esc(text(t)?)));
     }
     if let Some(s) = none(shortcut) {
-        let parts: Vec<&str> = s.split('+').collect();
-        let (key, mods) = parts.split_last().ok_or("an empty shortcut")?;
-        out.push_str("<hlfl:shortCut");
-        for m in mods {
-            if !matches!(*m, "Alt" | "Ctrl" | "Shift") {
-                return Err(format!("the modifier {m}"));
-            }
-            out.push_str(&format!(" {m}=\"true\""));
-        }
-        out.push_str(&format!(
-            "><Key xmlns=\"http://v8.1c.ru/8.1/data/ui\" xsi:type=\"xs:string\">{}</Key></hlfl:shortCut>",
-            esc(key)
+        let (code, mods) =
+            bsl_stdlib::shortcut::parse_text(s).ok_or_else(|| format!("the shortcut {s}"))?;
+        out.push_str(&bsl_stdlib::shortcut::shortcut_xml(
+            "hlfl:shortCut",
+            code,
+            mods,
         ));
     }
     if let Some(p) = none(picture) {

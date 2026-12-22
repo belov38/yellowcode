@@ -183,6 +183,20 @@ impl HostObject for CollMgr {
             ("MasterNode", ObjKind::ExchangePlan) if !self.may_have_master_node() => {
                 Ok(Value::Undefined)
             }
+            ("MasterNode", ObjKind::ExchangePlan) => match self.app.master_node_file() {
+                Ok(None) => Ok(Value::Undefined),
+                Ok(Some(bytes)) if master_node_is_nil(&bytes) => Ok(Value::Undefined),
+                Ok(Some(_)) => Err(HostError::not_implemented(
+                    platform.type_info(self.tidx).name_ru.as_str(),
+                    &format!("{ru}: главный узел записан (master.inf)"),
+                )
+                .into()),
+                Err(why) => Err(HostError::not_implemented(
+                    platform.type_info(self.tidx).name_ru.as_str(),
+                    &format!("{ru}: {why}"),
+                )
+                .into()),
+            },
             _ => {
                 let type_name = platform.type_info(self.tidx).name_ru.as_str();
                 Err(HostError::not_implemented(type_name, ru).into())
@@ -239,4 +253,26 @@ impl HostObject for CollMgr {
                 .is_some_and(|o| o.kind == self.kind),
         )
     }
+
+    fn boost_hash(&self) -> Option<i32> {
+        platform_catalog::catalog()
+            .types()
+            .get(usize::from(self.tidx.0))?
+            .guid
+            .map(|g| bsl_prim::boost_hash::uuid(&g))
+    }
+}
+
+fn master_node_is_nil(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let Some(inner) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) else {
+        return false;
+    };
+    let Some((code, id)) = inner.trim().split_once(':') else {
+        return false;
+    };
+    code.trim().parse::<i64>().is_ok()
+        && id.trim().len() == 32
+        && id.trim().chars().all(|c| c == '0')
 }

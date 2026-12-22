@@ -34,6 +34,7 @@ mod handlers;
 mod items;
 mod layout;
 mod list_settings;
+mod report_prms;
 mod state;
 mod user_settings;
 pub use coll::{Coll, FragmentAsk};
@@ -103,6 +104,7 @@ pub struct ServerMethod {
     pub params: u32,
     pub required: u32,
     pub place: MethodPlace,
+    pub export: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +242,7 @@ pub struct FormView {
     pub names: Vec<String>,
     pub title: Option<String>,
     pub title_by_code: bool,
+    pub url_given: bool,
     pub no_auto_title: bool,
     pub auto_save_settings: bool,
     pub settings_data_modified: bool,
@@ -386,6 +389,7 @@ pub fn read_methods(body: &[u8]) -> Result<(Vec<ServerMethod>, Option<ModuleId>)
         params: m.params,
         required: m.required(),
         place,
+        export: m.export,
     };
     let mut methods: Vec<ServerMethod> = ids
         .server_methods
@@ -408,6 +412,7 @@ pub fn read_all_methods(body: &[u8]) -> Result<(Vec<ServerMethod>, Vec<FormModul
         params: m.params,
         required: m.required(),
         place,
+        export: m.export,
     };
     let mut methods = Vec::new();
     for ids in &all {
@@ -625,6 +630,7 @@ pub struct DcsAvailableSettings {
 
 struct Opened {
     fid: String,
+    url_given: bool,
     title: Option<String>,
     title_by_code: bool,
     form_title: Option<(String, bool)>,
@@ -697,8 +703,18 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
         })
         .collect();
     let dcs_available = parse_dcs_available_settings(root);
+    let url_given = ws_children(root, "elchs").any(|e| {
+        e.descendants().any(|n| {
+            n.is_element()
+                && n.tag_name().namespace() == Some(NS_LF)
+                && n.tag_name().name() == "formURL"
+                && n.parent_element()
+                    .is_some_and(|m| m.tag_name().name() == "main")
+        })
+    });
     Ok(Opened {
         fid,
+        url_given,
         title,
         title_by_code,
         form_title: None,
@@ -1223,6 +1239,39 @@ fn form_value(
     let v = field_value(input, field, types)?;
     let x = value_xml(&v, implied.is_none()).map_err(|e| e.to_string())?;
     Ok((FormValue::Cell(Cell::Value(v)), x))
+}
+
+fn settings_have_chart(raw: &str) -> Option<bool> {
+    let wrapped = format!(
+        "<r xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+         xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
+         xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+         xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" \
+         xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" \
+         xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
+         xmlns:hlfl=\"http://v8.1c.ru/8.3/managed-application/logform/hippo\">{raw}</r>"
+    );
+    let doc = Document::parse(&wrapped).ok()?;
+    let kind = |n: &roxmltree::Node| {
+        n.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+            .map(|t| t.rsplit(':').next().unwrap_or(t).to_string())
+    };
+    fn items<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> impl Iterator<Item = roxmltree::Node<'a, 'i>> {
+        n.children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "item")
+    }
+    fn any_chart(n: roxmltree::Node, kind: &dyn Fn(&roxmltree::Node) -> Option<String>) -> bool {
+        items(n).any(|i| match kind(&i).as_deref() {
+            Some("StructureItemChart") => true,
+            Some("StructureItemGroup") => any_chart(i, kind),
+            _ => false,
+        })
+    }
+    Some(
+        doc.descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "settings")
+            .is_some_and(|s| any_chart(s, &kind)),
+    )
 }
 
 fn composer_of_main<'a>(
@@ -2148,6 +2197,7 @@ fn method_of(
                     params: params.len() as u32,
                     required: 0,
                     place: MethodPlace::Server,
+                    export: false,
                 },
                 None => {
                     let names: Vec<&str> = methods.iter().map(|m| m.name.as_str()).collect();
@@ -2365,10 +2415,11 @@ pub enum FormEvent {
     NotificationProcessing,
     BeforeWrite,
     AfterWrite,
+    OnSettingsChange,
 }
 
 impl FormEvent {
-    const IDS: [(&'static str, FormEvent); 7] = [
+    const IDS: [(&'static str, FormEvent); 8] = [
         ("3ccc650e-f631-4cae-8e33-3eaac610b5f9", FormEvent::OnOpen),
         (
             "52dbb775-1631-4fd5-8c55-1615b5881dac",
@@ -2390,6 +2441,10 @@ impl FormEvent {
         (
             "047d4d09-961c-4bdc-8519-eef10674c35b",
             FormEvent::AfterWrite,
+        ),
+        (
+            "58a9c022-69bc-495e-aab1-32be2210fb79",
+            FormEvent::OnSettingsChange,
         ),
     ];
 
@@ -2535,6 +2590,7 @@ impl FormRun {
             form: OpenedForm::none(),
             opened: Opened {
                 fid: String::new(),
+                url_given: false,
                 title: None,
                 title_by_code: false,
                 form_title: None,
@@ -2588,6 +2644,134 @@ impl FormRun {
             .map(|(_, v)| v)
     }
 
+    pub fn result_view_mode(&self) -> Option<&str> {
+        match self.main_add_prop(items::MAIN_PROP_RESULT_VIEW_MODE)? {
+            Value::SysEnum(_, name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn is_main_report_form(&self) -> bool {
+        matches!(
+            self.main_add_prop(items::MAIN_PROP_REPORT_FORM_TYPE),
+            Some(Value::String(s)) if s == "Main"
+        )
+    }
+
+    pub fn report_has_chart(&self) -> Option<bool> {
+        let head = self
+            .st
+            .attrs
+            .iter()
+            .find(|a| a.main)?
+            .attribute
+            .field
+            .display_name();
+        let (_, _, raw) = composer_of_main(head, &self.st, &self.d)?;
+        settings_have_chart(raw)
+    }
+
+    pub fn report_form_open(&self, kind: u8, compat: u32) -> Result<(String, Vec<String>), String> {
+        let main = self
+            .st
+            .attrs
+            .iter()
+            .find(|a| a.main)
+            .ok_or("the report form has no main attribute")?;
+        let AttrValue::Object { fields, .. } = &main.value else {
+            return Err("the main attribute of the report form is no report".into());
+        };
+        let mut composer = None;
+        let mut type_id = None;
+        for (f, c) in fields {
+            match (f.name.as_deref(), c) {
+                (Some("SettingsComposer"), Cell::Raw(raw)) => composer = Some(raw.as_str()),
+                (Some("ReportObjectTypeID"), Cell::Value(Value::Uuid(u))) => {
+                    type_id = Some(u.to_string())
+                }
+                (Some("ReportObjectTypeID"), Cell::Value(Value::String(u))) => {
+                    type_id = Some(u.clone())
+                }
+                (Some("ReportObjectTypeID"), Cell::Raw(u)) => type_id = Some(u.clone()),
+                _ => {
+                    return Err(format!(
+                        "the attribute {} of a report in the parameters of its forms is not implemented",
+                        f.display_name()
+                    ));
+                }
+            }
+        }
+        let composer = composer.ok_or("the report has no settings composer")?;
+        if !self.form.fop.is_empty() {
+            return Err(
+                "the parameters of the functional options of a report form in the parameters of its forms are not \
+                 implemented"
+                    .into(),
+            );
+        }
+        let report = match self.main_add_prop(22) {
+            Some(Value::String(s))
+                if !s.is_empty() && s != "00000000-0000-0000-0000-000000000000" =>
+            {
+                s.clone()
+            }
+            _ => return Err("the report form gives no id of its report (property 22)".into()),
+        };
+        let md = match kind {
+            0 => 9,
+            4 => 12,
+            1 => 8,
+            _ => return Err(format!("a form of a report of the kind {kind}")),
+        };
+        let mut prms: Vec<(&str, String)> = Vec::new();
+        let variant = report_prms::settings_val(composer, "settings", "Settings")?
+            .ok_or("the composer of the report has no settings")?;
+        prms.push(("Вариант", variant));
+        if kind != 4
+            && let Some(us) = report_prms::settings_val(composer, "userSettings", "UserSettings")?
+        {
+            prms.push(("ПользовательскиеНастройки", us));
+        }
+        for (name, id) in [
+            ("КлючВарианта", 13),
+            ("ПредставлениеВарианта", 18),
+            ("КлючПользовательскихНастроек", 15),
+            ("ПредставлениеПользовательскихНастроек", 19),
+        ] {
+            prms.push((name, report_prms::plain_val(self.main_add_prop(id))?));
+        }
+        if kind != 1 && compat > 80302 {
+            let type_id = type_id.ok_or(
+                "the report has no type id: the source of the available settings of its forms is not implemented",
+            )?;
+            prms.push((
+                "ИсточникДоступныхНастроек",
+                report_prms::source_val(&type_id, self.instance_id()),
+            ));
+        }
+        prms.sort_by_key(|(n, _)| n.to_lowercase());
+        Ok((
+            format!("urn:form:md:{md}:{report}"),
+            prms.into_iter()
+                .map(|(n, v)| format!("<prm><name>{n}</name>{v}</prm>"))
+                .collect(),
+        ))
+    }
+
+    pub fn variant_modified(&self) -> bool {
+        matches!(
+            self.main_add_prop(items::MAIN_PROP_VARIANT_MODIFIED),
+            Some(Value::Bool(true))
+        )
+    }
+
+    pub fn user_settings_modified(&self) -> bool {
+        matches!(
+            self.main_add_prop(items::MAIN_PROP_USER_SETTINGS_MODIFIED),
+            Some(Value::Bool(true))
+        )
+    }
+
     pub fn set_main_add_prop(&mut self, id: u32, value: Value) {
         let current = self.main_add_prop(id).cloned().or_else(|| {
             matches!(
@@ -2632,7 +2816,13 @@ impl FormRun {
     }
 
     pub fn detached_like(&self) -> FormRun {
-        FormRun::detached(&self.conf, &self.defs)
+        let mut run = FormRun::detached(&self.conf, &self.defs);
+        run.types = self.types.clone();
+        run
+    }
+
+    pub(crate) fn set_types(&mut self, types: Vec<MdType>) {
+        self.types = types;
     }
 
     pub(crate) fn sheet_answers(&self) -> &[Vec<u8>] {
@@ -3300,7 +3490,18 @@ impl<R: RandomSource> Session<R> {
         params: &[(String, Value)],
         raw: &[(String, String)],
     ) -> Result<Opening, SessionError> {
-        let req = report::query_request_values_raw(key, params, raw)?;
+        self.form_open_with_url(from, key, params, raw, None)
+    }
+
+    pub fn form_open_with_url(
+        &mut self,
+        from: &FormRun,
+        key: &str,
+        params: &[(String, Value)],
+        raw: &[(String, String)],
+        url: Option<&str>,
+    ) -> Result<Opening, SessionError> {
+        let req = report::query_request_values_url(key, params, raw, url)?;
         self.form_open_request(from, &req)
     }
 
@@ -3488,6 +3689,7 @@ impl<R: RandomSource> Session<R> {
             params: 3,
             required: 3,
             place: MethodPlace::Server,
+            export: false,
         };
         let shown = [
             Value::Structure(crate::value::Structure::new()),
@@ -3650,6 +3852,12 @@ impl<R: RandomSource> Session<R> {
 
     pub fn form_events(&mut self, run: &mut FormRun) -> Result<(), SessionError> {
         if run.events.is_some() {
+            return Ok(());
+        }
+        if run.form.id.is_empty() {
+            run.events = Some(Vec::new());
+            run.event_chains = Some(Vec::new());
+            run.all_event_chains = Some(Vec::new());
             return Ok(());
         }
         let conf = self.config_version()?;
@@ -3920,6 +4128,7 @@ impl<R: RandomSource> Session<R> {
             names: form.names.clone(),
             title: opened.title.clone(),
             title_by_code: opened.title_by_code,
+            url_given: opened.url_given,
             read_only: opened.read_only,
             attributes: st.attrs.clone(),
             methods,
@@ -3945,15 +4154,7 @@ impl<R: RandomSource> Session<R> {
             .collect();
         let main_add_props = Document::parse(&text)
             .ok()
-            .map(|doc| {
-                items::form_add_prop_values(
-                    doc.root_element(),
-                    &[
-                        items::MAIN_PROP_VARIANT_MODIFIED,
-                        items::MAIN_PROP_USER_SETTINGS_MODIFIED,
-                    ],
-                )
-            })
+            .map(|doc| items::form_add_prop_values(doc.root_element(), items::MAIN_PROPS_READ))
             .unwrap_or_default();
         let opening_layout = text.contains("<hippo").then(|| text.to_string());
         Ok(FormRun {
@@ -4006,6 +4207,7 @@ impl<R: RandomSource> Session<R> {
             params: 6,
             required: 6,
             place: MethodPlace::ServerWithoutContext,
+            export: false,
         };
         let version = run
             .st
@@ -4088,6 +4290,7 @@ impl<R: RandomSource> Session<R> {
             params: count,
             required: count,
             place: MethodPlace::Server,
+            export: false,
         };
         let mut mode = crate::value::Structure::new();
         let mut shown = Vec::new();
@@ -4121,6 +4324,7 @@ impl<R: RandomSource> Session<R> {
             params: 4,
             required: 4,
             place: MethodPlace::Server,
+            export: false,
         };
         let shown = [
             Value::String(name.clone()),
@@ -4168,6 +4372,7 @@ impl<R: RandomSource> Session<R> {
             params: 0,
             required: 0,
             place: MethodPlace::Server,
+            export: false,
         };
         self.call_with(run, change, &method, &[], Some(""), None, false)
     }
@@ -4184,6 +4389,7 @@ impl<R: RandomSource> Session<R> {
             params: params.len() as u32,
             required: params.len() as u32,
             place: MethodPlace::Server,
+            export: false,
         };
         self.call_with(run, change, &method, &params, None, None, false)
     }
@@ -4276,7 +4482,7 @@ impl<R: RandomSource> Session<R> {
                         && matches!(c.outcome, CallOutcome::Done { .. })
                 });
                 let modified = run.view.modified;
-                let dd = run.st.dd.as_ref().map(|d| d.text_of(modified, locked));
+                let dd = run.dd_text(modified, locked);
                 let changes = format!("{elchs}{pchs}");
                 let body = match raw {
                     Some(raw) => report::call_request_dd_xml(
@@ -4389,6 +4595,7 @@ impl<R: RandomSource> Session<R> {
                         run.current_mut().item = Some(group);
                     }
                     run.answer_items(&text, warnings);
+                    run.keep_tree_roots();
                     if let Some(k) = Document::parse(&text)
                         .ok()
                         .and_then(|d| items::form_variant_key(d.root_element()))
@@ -4396,13 +4603,8 @@ impl<R: RandomSource> Session<R> {
                         run.view.variant_key = Some(k);
                     }
                     if let Ok(doc) = Document::parse(&text) {
-                        let props = items::form_add_prop_values(
-                            doc.root_element(),
-                            &[
-                                items::MAIN_PROP_VARIANT_MODIFIED,
-                                items::MAIN_PROP_USER_SETTINGS_MODIFIED,
-                            ],
-                        );
+                        let props =
+                            items::form_add_prop_values(doc.root_element(), items::MAIN_PROPS_READ);
                         run.apply_server_main_add_props(props);
                     }
                     if let Some(t) = Document::parse(&text)

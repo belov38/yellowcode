@@ -139,7 +139,10 @@ pub(crate) fn decode(
             let n = count(l.get(1)?)?;
             let refs = slice(l, 2, n)
                 .iter()
-                .map(|it| md_object_ref(ctx, it.as_list()?.get(2)?.as_list()?.get(1)?))
+                .map(|it| {
+                    let r = it.as_list()?.get(2)?.as_list()?.get(1)?;
+                    md_object_ref(ctx, r).or_else(|| dangling_ref(r))
+                })
                 .collect::<Option<Vec<_>>>()?;
             Some(Value::RefList(refs))
         }

@@ -209,6 +209,17 @@ impl Execution {
                 if let Some(v) = default {
                     return v.to_value(self);
                 }
+                if let Some(f) = self.runtime().registry().app_ctor()
+                    && let Some(r) = f(self, t, args)
+                {
+                    return match r {
+                        Ok(value) => Ok(value),
+                        Err(CallError::Exc(error)) => Err(error),
+                        Err(error @ CallError::Host(_)) => {
+                            self.finish(Err(error), CallKind::Vm, "")
+                        }
+                    };
+                }
                 None
             }
             None => types.catalog_type(t),
@@ -283,11 +294,13 @@ impl Execution {
                 }),
             )) if access == Access::Get => Err(self.vm_error(NOT_READABLE, Some(name))),
             Some((
-                _,
+                m,
                 Some(MemberKind::Property {
                     writable: false, ..
                 }),
-            )) if access == Access::Set => Err(self.vm_error(NOT_WRITABLE, Some(name))),
+            )) if access == Access::Set && !o.writes_read_only(m) => {
+                Err(self.vm_error(NOT_WRITABLE, Some(name)))
+            }
             Some((m, _)) => Ok(m),
         }
     }

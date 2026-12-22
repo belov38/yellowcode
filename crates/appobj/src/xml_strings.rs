@@ -22,7 +22,7 @@ const REMOVE_ID: u32 = 2;
 
 const HASH: i32 = 0x786d_0000;
 
-pub(crate) fn register(reg: &mut Registry) {
+pub fn register(reg: &mut Registry) {
     let catalog = reg.catalog();
     let (Some(ty), Some(property)) = (
         catalog.find_type(MANAGER),

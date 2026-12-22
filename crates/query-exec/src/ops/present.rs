@@ -14,6 +14,10 @@ pub(crate) trait Presenter {
     fn lang(&self) -> Lang;
     fn type_name(&self, atom: RefAtom) -> String;
     fn host_presentation(&self, input: &PresentationInput) -> Result<QStr, ExecError>;
+    fn host_presentation_of_missing(
+        &self,
+        input: &PresentationInput,
+    ) -> Result<Option<QStr>, ExecError>;
 }
 
 pub(crate) struct HostPresenter<'a>(pub &'a dyn ExecHost);
@@ -29,6 +33,16 @@ impl Presenter for HostPresenter<'_> {
 
     fn host_presentation(&self, input: &PresentationInput) -> Result<QStr, ExecError> {
         self.0.presentation(input).map_err(ExecError::Host)
+    }
+
+    fn host_presentation_of_missing(
+        &self,
+        input: &PresentationInput,
+    ) -> Result<Option<QStr>, ExecError> {
+        self.0
+            .presentation_of_missing(input)
+            .transpose()
+            .map_err(ExecError::Host)
     }
 }
 
@@ -91,9 +105,6 @@ pub(crate) fn eval_inline(v: &QValue, cx: &Cx<'_>) -> Result<QValue, ExecError> 
             QValue::String(QStr(crate::eval::text_of_charged(v, &cx.mem)?.into()))
         }
         QValue::Ref { table, id } => {
-            if *id == [0; 16] {
-                return Ok(string(""));
-            }
             let key = (*table, *id);
             if let Some(hit) = cache_cell
                 .try_borrow()
@@ -195,15 +206,25 @@ fn inline_reference(
     presenter: &dyn Presenter,
     cx: &Cx<'_>,
 ) -> Result<QValue, ExecError> {
-    let Some(target) = cx.present_targets.iter().find(|t| t.number == table) else {
-        return Ok(string(&not_found(presenter.lang(), table, id)));
-    };
-    if target.route_point {
+    let target = cx.present_targets.iter().find(|t| t.number == table);
+    if target.is_some_and(|t| t.route_point) {
         return Ok(string("<>"));
     }
+    let missing = |own: String| -> Result<QValue, ExecError> {
+        cx.mem.grow(FIXED_PRESENT)?;
+        let presented = presenter.host_presentation_of_missing(&missing_input(v, target));
+        cx.mem.shrink(FIXED_PRESENT);
+        Ok(string_or(presented?, own))
+    };
+    if *id == [0; 16] {
+        return missing(String::new());
+    }
+    let Some(target) = target else {
+        return missing(not_found(presenter.lang(), table, id));
+    };
     let wanted: Vec<ibschema::storage::FieldId> = target.fields.iter().map(|(_, f)| *f).collect();
     let Some(row) = cx.src.get_by_id_fields(target.storage, v, &wanted)? else {
-        return Ok(string(&not_found(presenter.lang(), table, id)));
+        return missing(not_found(presenter.lang(), table, id));
     };
     let fields: Vec<(query_ir::schema::StdRole, QValue)> = target
         .fields
@@ -228,6 +249,22 @@ fn inline_reference(
 }
 
 const FIXED_PRESENT: u64 = 256;
+
+fn missing_input(v: &QValue, target: Option<&PresentTarget>) -> PresentationInput {
+    PresentationInput {
+        reference: v.clone(),
+        table: target.and_then(|t| t.table),
+        found: false,
+        fields: Vec::new(),
+    }
+}
+
+fn string_or(handler: Option<QStr>, own: String) -> QValue {
+    match handler {
+        Some(s) => QValue::String(s),
+        None => string(&own),
+    }
+}
 
 pub fn not_found(lang: Lang, table: u32, id: &[u8; 16]) -> String {
     let head = match lang {
@@ -358,9 +395,6 @@ impl Step<'_> {
                 QValue::String(QStr(crate::eval::text_of_charged(v, mem)?.into()))
             }
             QValue::Ref { table, id } => {
-                if *id == [0; 16] {
-                    return Ok(string(""));
-                }
                 let key = (*table, *id);
                 if let Some(s) = self.cache.get(&key) {
                     return Ok(s.clone());
@@ -426,18 +460,29 @@ impl Step<'_> {
         id: &[u8; 16],
         mem: &MemBudget<'_>,
     ) -> Result<QValue, ExecError> {
-        let Some(target) = self.target(table).cloned() else {
-            mem.grow(block(64))?;
-            return Ok(string(&not_found(self.lang, table, id)));
-        };
-        if target.route_point {
+        let target = self.target(table).cloned();
+        if target.as_ref().is_some_and(|t| t.route_point) {
             return Ok(string("<>"));
         }
+        let missing = |own: String| -> Result<QValue, ExecError> {
+            mem.grow(block(64) + FIXED_PRESENT)?;
+            let presented = self
+                .host
+                .presentation_of_missing(&missing_input(v, target.as_ref()))
+                .transpose()
+                .map_err(ExecError::Host)?;
+            Ok(string_or(presented, own))
+        };
+        if *id == [0; 16] {
+            return missing(String::new());
+        }
+        let Some(target) = target.clone() else {
+            return missing(not_found(self.lang, table, id));
+        };
         let wanted: Vec<ibschema::storage::FieldId> =
             target.fields.iter().map(|(_, f)| *f).collect();
         let Some(row) = self.src.get_by_id_fields(target.storage, v, &wanted)? else {
-            mem.grow(block(64))?;
-            return Ok(string(&not_found(self.lang, table, id)));
+            return missing(not_found(self.lang, table, id));
         };
         let fields: Vec<(query_ir::schema::StdRole, QValue)> = target
             .fields

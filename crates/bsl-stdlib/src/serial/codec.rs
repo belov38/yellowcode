@@ -430,7 +430,7 @@ impl InternalReader {
         data: &[Node],
     ) -> Result<Value, Exception> {
         let g = *g;
-        if let Some(idx) = catalog().find_type_by_guid(&g) {
+        if let Some(idx) = super::kind::platform_type_by_guid(&g) {
             return match codec_of(idx) {
                 Some(c) => c.internal_read(ex, data, self),
                 None => Ok(Value::Undefined),

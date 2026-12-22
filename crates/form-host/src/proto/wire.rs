@@ -217,6 +217,19 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
             xml(200, session::start_info_body(cfg, &st.info))
         }
         ("GET", "/e1cib/metadata/splash", _) => not_found(&req.path),
+        ("GET", "/e1cib/pictureCollection/info", _) => {
+            use yellowcode_core::service::pictures;
+            match pictures::pictures(cfg)
+                .and_then(|p| pictures::info_xml(&p, session::compat_code(cfg)))
+            {
+                Ok(body) => xml(200, body),
+                Err(r) => text(
+                    501,
+                    format!("not implemented in the replica: pictureCollection/info: {r}")
+                        .into_bytes(),
+                ),
+            }
+        }
         ("GET", "/e1cib/modules/defs", _) if query(&req.path, "id").is_none() => {
             xml(200, session::defs_body(cfg))
         }

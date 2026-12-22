@@ -467,7 +467,17 @@ impl Out<'_> {
                 return Err(args_error(msg::XDTO_UNKNOWN_PROPERTY, vec![name.clone()]).into());
             }
         }
-        self.attributes(ctx, &eps, props, attr_names)?;
+        if ty.ns == crate::ui::NS_UI && ty.name == "Picture" {
+            let mut ordered: Vec<EProp> = Vec::with_capacity(eps.len());
+            for (name, _) in props {
+                if let Some(ep) = eps.iter().find(|p| &p.prop.name == name) {
+                    ordered.push(ep.clone());
+                }
+            }
+            self.attributes(ctx, &ordered, props, attr_names)?;
+        } else {
+            self.attributes(ctx, &eps, props, attr_names)?;
+        }
         Ok(eps)
     }
 

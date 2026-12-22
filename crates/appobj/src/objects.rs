@@ -188,6 +188,16 @@ fn report_handler(
     Some((module, name, declared))
 }
 
+pub fn instance_value(v: &Value) -> Value {
+    if let Value::Object(o) = v
+        && let Some(c) = o.as_any().downcast_ref::<ObjectCtx>()
+        && let Some(inst) = c.inst.upgrade()
+    {
+        return Value::Object(inst);
+    }
+    v.clone()
+}
+
 pub fn report_handles(report: &Value, event: ReportEvent) -> bool {
     report_handler(report, event).is_some()
 }

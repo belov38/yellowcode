@@ -106,6 +106,7 @@ pub enum ValueError {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     Undefined,
+    Omitted,
     Null,
     Bool(bool),
     Number(Decimal),
@@ -127,7 +128,10 @@ pub enum Value {
         attrs: Vec<(String, UiPart)>,
         text: Option<UiPart>,
     },
+    ErrorInfo(Option<String>),
 }
+
+pub const NS_LOGFORM_EXCEPTION: &str = "http://v8.1c.ru/8.2/managed-application/logformexception";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum UiPart {
@@ -155,6 +159,7 @@ pub enum Kind {
     Picture,
     SysEnum,
     Ui,
+    ErrorInfo,
 }
 
 impl Kind {
@@ -169,6 +174,7 @@ impl Kind {
                 | Kind::ValueList
                 | Kind::Picture
                 | Kind::Ui
+                | Kind::ErrorInfo
         )
     }
 }
@@ -176,7 +182,7 @@ impl Kind {
 impl Value {
     pub fn kind(&self) -> Kind {
         match self {
-            Value::Undefined => Kind::Undefined,
+            Value::Undefined | Value::Omitted => Kind::Undefined,
             Value::Null => Kind::Null,
             Value::Bool(_) => Kind::Bool,
             Value::Number(_) => Kind::Number,
@@ -194,13 +200,14 @@ impl Value {
             Value::Picture(_) => Kind::Picture,
             Value::SysEnum(..) => Kind::SysEnum,
             Value::Ui { .. } => Kind::Ui,
+            Value::ErrorInfo(_) => Kind::ErrorInfo,
         }
     }
 
     pub fn type_name(&self) -> Option<TypeName> {
         let core = TypeName::core;
         Some(match self {
-            Value::Undefined => return None,
+            Value::Undefined | Value::Omitted => return None,
             Value::Null => core("Null"),
             Value::Bool(_) => TypeName::xs("boolean"),
             Value::Number(_) => TypeName::xs("decimal"),
@@ -221,12 +228,13 @@ impl Value {
             Value::Picture(_) => TypeName::new(crate::tabular::NS_UI, "Picture"),
             Value::SysEnum(t, _) => t.clone(),
             Value::Ui { local, .. } => TypeName::new(crate::tabular::NS_UI, local),
+            Value::ErrorInfo(_) => TypeName::new(NS_LOGFORM_EXCEPTION, "BSLExceptionValue"),
         })
     }
 
     pub fn lexical(&self) -> Option<String> {
         match self {
-            Value::Undefined | Value::Null => None,
+            Value::Undefined | Value::Omitted | Value::Null => None,
             Value::Array(_)
             | Value::Structure(_)
             | Value::Map(_)
@@ -234,7 +242,8 @@ impl Value {
             | Value::ValueTree(_)
             | Value::ValueList(_)
             | Value::Picture(_)
-            | Value::Ui { .. } => None,
+            | Value::Ui { .. }
+            | Value::ErrorInfo(_) => None,
             Value::Ref(r) => Some(r.uuid().to_string()),
             Value::EnumRef(e) => Some(e.name().to_string()),
             Value::SysEnum(_, name) => Some(name.clone()),
@@ -255,7 +264,8 @@ impl Value {
             | Kind::ValueTree
             | Kind::ValueList
             | Kind::Picture
-            | Kind::Ui => {
+            | Kind::Ui
+            | Kind::ErrorInfo => {
                 return Err(ValueError::NotPrimitive(kind));
             }
             Kind::Ref | Kind::EnumRef | Kind::SysEnum => return Err(ValueError::NeedsType(kind)),

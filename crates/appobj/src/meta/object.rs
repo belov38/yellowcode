@@ -169,6 +169,15 @@ pub(crate) fn info<'a>(cx: &'a MdCtx, p: MdPath) -> Option<Info<'a>> {
                 props: &column.props,
             })
         }
+        MdPath::Flag(o, i) => {
+            let flag = super::children::flag(cx, o, i)?;
+            Some(Info {
+                name: &flag.name,
+                synonym: Some(&flag.synonym),
+                comment: &flag.comment,
+                props: &flag.props,
+            })
+        }
         MdPath::HttpUrlTemplate(..) | MdPath::HttpMethod(..) => {
             let child = super::http::child(cx, p)?;
             Some(Info {
@@ -372,11 +381,21 @@ fn words(cx: &MdCtx, p: MdPath) -> Vec<String> {
             w.push(name_of(cx, p));
             w
         }
-        MdPath::Command(o, _) | MdPath::Template(o, _) | MdPath::Column(o, _) => {
+        MdPath::Command(o, _)
+        | MdPath::Template(o, _)
+        | MdPath::Column(o, _)
+        | MdPath::Flag(o, _) => {
             let mut w = words(cx, MdPath::Object(o));
             w.push(match p {
                 MdPath::Command(..) => pick("Команда", "Command"),
                 MdPath::Column(..) => pick("Графа", "Column"),
+                MdPath::Flag(o, i)
+                    if flag_tag(cx, o, i)
+                        == Some(md_model::ChildTag::ExtDimensionAccountingFlag) =>
+                {
+                    pick("ПризнакУчетаСубконто", "ExtDimensionAccountingFlag")
+                }
+                MdPath::Flag(..) => pick("ПризнакУчета", "AccountingFlag"),
                 _ => pick("Макет", "Template"),
             });
             w.push(name_of(cx, p));
@@ -470,6 +489,7 @@ fn parent_of(cx: &MdCtx, p: MdPath) -> MdPath {
         | MdPath::Form(o, _)
         | MdPath::Command(o, _)
         | MdPath::Column(o, _)
+        | MdPath::Flag(o, _)
         | MdPath::Template(o, _) => MdPath::Object(o),
         MdPath::Field(o, Some(t), _) => MdPath::Tabular(o, t),
         MdPath::WebOperation(s, _) => MdPath::Other(s),
@@ -494,6 +514,10 @@ pub(crate) fn type_idx(cx: &MdCtx, p: MdPath) -> Option<TypeIdx> {
         MdPath::Form(..) => "Form",
         MdPath::Command(..) => "Command",
         MdPath::Column(..) => "Graph",
+        MdPath::Flag(o, i) => match flag_tag(cx, o, i)? {
+            md_model::ChildTag::ExtDimensionAccountingFlag => "ExtDimensionAccountingFlag",
+            _ => "AccountingFlag",
+        },
         MdPath::Template(..) => "Template",
         MdPath::HttpUrlTemplate(..) => "HTTPServiceURLTemplate",
         MdPath::HttpMethod(..) => "HttpServiceMethod",
@@ -1055,4 +1079,8 @@ impl HostObject for MdStd {
 
 pub(crate) fn number(n: usize) -> Value {
     Value::Number(Number::from_i64(i64::try_from(n).unwrap_or(i64::MAX)))
+}
+
+fn flag_tag(cx: &MdCtx, o: crate::model::ObjId, i: usize) -> Option<md_model::ChildTag> {
+    super::children::flag(cx, o, i).map(|c| c.tag)
 }

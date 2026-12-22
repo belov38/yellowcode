@@ -24,10 +24,14 @@ pub(crate) enum CollTy {
 pub(crate) struct MdColl {
     pub cx: Arc<MdCtx>,
     pub ty: CollTy,
-    pub items: Vec<MdKey>,
+    pub items: Vec<Option<MdKey>>,
 }
 
 pub(crate) fn new_coll(cx: &Arc<MdCtx>, ty: CollTy, items: Vec<MdKey>) -> Value {
+    new_coll_of(cx, ty, items.into_iter().map(Some).collect())
+}
+
+pub(crate) fn new_coll_of(cx: &Arc<MdCtx>, ty: CollTy, items: Vec<Option<MdKey>>) -> Value {
     let o: ObjRef = Rc::new(MdColl {
         cx: cx.clone(),
         ty,
@@ -158,6 +162,30 @@ pub(crate) fn columns_coll(cx: &Arc<MdCtx>, obj: ObjId) -> CallResult<Value> {
     Ok(new_coll(cx, CollTy::Objects, items))
 }
 
+pub(crate) fn flags_coll(cx: &Arc<MdCtx>, obj: ObjId, ext: bool) -> CallResult<Value> {
+    let what = if ext {
+        "ПризнакиУчетаСубконто"
+    } else {
+        "ПризнакиУчета"
+    };
+    let tag = if ext {
+        md_model::ChildTag::ExtDimensionAccountingFlag
+    } else {
+        md_model::ChildTag::AccountingFlag
+    };
+    let source = super::children::owner(cx, obj).ok_or_else(|| super::not_implemented(what))?;
+    let mut items = Vec::new();
+    for (i, child) in source.children.iter().enumerate() {
+        if child.tag == tag {
+            if super::children::flag(cx, obj, i).is_none() {
+                return Err(super::not_implemented(what).into());
+            }
+            items.push(MdKey::Path(MdPath::Flag(obj, i)));
+        }
+    }
+    Ok(new_coll(cx, CollTy::Objects, items))
+}
+
 pub(crate) fn templates_coll(cx: &Arc<MdCtx>, obj: ObjId) -> CallResult<Value> {
     let source = super::children::owner(cx, obj).ok_or_else(|| super::not_implemented("Макеты"))?;
     let mut items = Vec::new();
@@ -190,10 +218,13 @@ impl MdColl {
         }
     }
 
-    fn name_of(&self, k: MdKey) -> String {
+    fn name_of(&self, k: Option<MdKey>) -> String {
         match k {
-            MdKey::Path(p) => info(&self.cx, p).map_or_else(String::new, |i| i.name.to_string()),
-            MdKey::Std(o, t, i) => {
+            None => String::new(),
+            Some(MdKey::Path(p)) => {
+                info(&self.cx, p).map_or_else(String::new, |i| i.name.to_string())
+            }
+            Some(MdKey::Std(o, t, i)) => {
                 super::object::field(&self.cx, o, t, i).map_or_else(String::new, |f| f.name.clone())
             }
         }
@@ -204,19 +235,21 @@ impl MdColl {
         self.items.iter().position(|k| {
             fold(&self.name_of(*k)) == f
                 || match k {
-                    MdKey::Std(o, t, i) => super::object::field(&self.cx, *o, *t, *i)
+                    Some(MdKey::Std(o, t, i)) => super::object::field(&self.cx, *o, *t, *i)
                         .and_then(|fd| fd.std)
                         .is_some_and(|a| {
                             let (ru, en) = a.names();
                             fold(ru) == f || fold(en) == f
                         }),
-                    MdKey::Path(_) => false,
+                    Some(MdKey::Path(_)) | None => false,
                 }
         })
     }
 
     fn item(&self, ex: &mut Execution, i: usize) -> Option<Value> {
-        self.items.get(i).map(|k| value_of(&self.cx, ex, *k))
+        self.items
+            .get(i)
+            .map(|k| k.map_or(Value::Undefined, |k| value_of(&self.cx, ex, k)))
     }
 
     fn call_method(&self, ex: &mut Execution, ru: &str, args: &mut [Arg]) -> CallResult<Value> {
@@ -245,7 +278,7 @@ impl MdColl {
                 let v = arg_value(ex, args, 0)?;
                 let (k, app) = key_with_app(&v).ok_or_else(|| super::props::type_mismatch(1))?;
                 let pos = if Arc::ptr_eq(app, &self.cx.app) {
-                    self.items.iter().position(|x| *x == k)
+                    self.items.iter().position(|x| *x == Some(k))
                 } else {
                     None
                 };
@@ -258,7 +291,7 @@ impl MdColl {
                 let v = arg_value(ex, args, 0)?;
                 let (k, app) = key_with_app(&v).ok_or_else(|| super::props::type_mismatch(1))?;
                 Ok(Value::Bool(
-                    Arc::ptr_eq(app, &self.cx.app) && self.items.contains(&k),
+                    Arc::ptr_eq(app, &self.cx.app) && self.items.contains(&Some(k)),
                 ))
             }
             _ => Err(no_field(ru).into()),

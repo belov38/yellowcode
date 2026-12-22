@@ -587,8 +587,8 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                         | query_syntax::ast::OrderDir::HierarchyDesc
                 )
             });
-            let paired_hierarchy = matches!(order, [leading, suffix]
-                if self.query_depth == 1
+            let paired_hierarchy = matches!(order, [leading, suffixes @ ..] if !suffixes.is_empty()
+                && self.query_depth == 1
                 && !self.temp_out
                 && self.single_part
                 && !auto
@@ -597,12 +597,13 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                     query_syntax::ast::OrderDir::Hierarchy
                         | query_syntax::ast::OrderDir::HierarchyDesc
                 )
-                && matches!(
-                    suffix.dir,
-                    query_syntax::ast::OrderDir::Asc | query_syntax::ast::OrderDir::Desc
-                )
-                && suffix.expr.ty.refs.is_empty()
-                && suffix.expr.ty.others.is_empty()
+                && suffixes.iter().all(|suffix| {
+                    matches!(
+                        suffix.dir,
+                        query_syntax::ast::OrderDir::Asc | query_syntax::ast::OrderDir::Desc
+                    ) && suffix.expr.ty.refs.is_empty()
+                        && suffix.expr.ty.others.is_empty()
+                })
                 && order.iter().all(|key| {
                     matches!(
                         &key.expr.kind,

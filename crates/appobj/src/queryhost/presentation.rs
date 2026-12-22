@@ -1,5 +1,5 @@
 use crate::Application;
-use crate::model::ObjKind;
+use crate::model::{ObjKind, StdAttr};
 use crate::values::refs::RefValue;
 use bsl_vm::Execution;
 use ibschema::values::RefId;
@@ -83,7 +83,7 @@ pub(super) fn with_handler(
         return None;
     };
     let obj = app.model().obj_of_ref_number(*table)?;
-    if app.model().obj(obj).kind != ObjKind::Catalog || !crate::present::has_handler(ex, app, obj) {
+    if !served(app, obj) || !crate::present::has_handler(ex, app, obj) {
         return None;
     }
     let r = RefValue {
@@ -94,4 +94,46 @@ pub(super) fn with_handler(
         crate::present::query_presentation(ex, app, r)
             .map(|s| QStr::from_str(&s.to_string_lossy())),
     )
+}
+
+fn served(app: &Application, obj: crate::model::ObjId) -> bool {
+    let def = app.model().obj(obj);
+    match def.kind {
+        ObjKind::Enum | ObjKind::Task => false,
+        ObjKind::Document | ObjKind::BusinessProcess => {
+            def.fields.iter().any(|f| f.std == Some(StdAttr::Number))
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn missing(
+    app: &Application,
+    ex: &mut Execution,
+    p: &PresentationInput,
+) -> Option<Result<Option<QStr>, PresentationFailure>> {
+    let QValue::Ref { table, id } = &p.reference else {
+        return None;
+    };
+    let obj = app.model().obj_of_ref_number(*table)?;
+    if app.model().obj(obj).kind == ObjKind::Enum || !crate::present::has_handler(ex, app, obj) {
+        return None;
+    }
+    if !served(app, obj) {
+        return Some(Err(PresentationFailure::Refused));
+    }
+    let r = RefValue {
+        obj,
+        id: RefId(*id),
+    };
+    Some(
+        crate::present::query_presentation_missing(ex, app, r)
+            .map(|s| s.map(|s| QStr::from_str(&s.to_string_lossy())))
+            .map_err(PresentationFailure::Call),
+    )
+}
+
+pub(super) enum PresentationFailure {
+    Refused,
+    Call(bsl_vm::CallError),
 }

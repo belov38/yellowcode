@@ -341,11 +341,9 @@ impl WriteTxn for ScopedTxn<dyn WriteTxn> {
         &mut self,
         table: &str,
         name: &str,
-        _data: &[u8],
-        _modified: ibschema::DateTime,
+        data: &[u8],
+        modified: ibschema::DateTime,
     ) -> StoreResult<()> {
-        Err(StoreError::Unsupported(format!(
-            "system file {table}/{name}: a base with data separation"
-        )))
+        self.inner.rewrite_system_file(table, name, data, modified)
     }
 }

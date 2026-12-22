@@ -122,6 +122,7 @@ pub(crate) fn start_scheduled(
         module: module.to_owned(),
         method: name.to_owned(),
         args: Vec::new(),
+        parent_temp: None,
     };
     if let Err(e) = host.start(start) {
         record.finish(

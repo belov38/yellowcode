@@ -403,6 +403,7 @@ pub struct QuerySchema {
     schedules: HashMap<QTableId, schedule::Facts>,
     bases: HashMap<QTableId, calculation_base::BaseFacts>,
     data_separators: Vec<DataSeparator>,
+    compat: u32,
 }
 
 static EMPTY_TABLE: QTable = QTable {
@@ -777,6 +778,10 @@ impl QuerySchema {
         &self.data_separators
     }
 
+    pub fn compatibility_code(&self) -> u32 {
+        self.compat
+    }
+
     pub fn is_data_separator(&self, md: Guid) -> bool {
         self.data_separators.iter().any(|s| s.id == md)
     }
@@ -956,6 +961,7 @@ impl<'a> Builder<'a> {
             meta: self.meta,
             diagnostics: self.diagnostics,
             data_separators: self.data_separators,
+            compat: self.cfg.compatibility_mode().0,
         })
     }
 }

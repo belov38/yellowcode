@@ -111,6 +111,22 @@ fn entry_bytes(row: &Row, key: &SKey, cx: &Cx<'_>) -> Result<u64, ExecError> {
     Ok(rb + kb)
 }
 
+fn apply_permutation<T>(v: &mut [T], perm: &mut [usize]) {
+    for i in 0..perm.len() {
+        let mut cur = i;
+        while let Some(&next) = perm.get(cur) {
+            if let Some(p) = perm.get_mut(cur) {
+                *p = cur;
+            }
+            if next == i || next == cur {
+                break;
+            }
+            v.swap(cur, next);
+            cur = next;
+        }
+    }
+}
+
 pub struct Sort<'a> {
     input: BoxOp<'a>,
     keys: Vec<(PExpr, bool)>,
@@ -141,9 +157,15 @@ impl<'a> Sort<'a> {
             buf.push((k, row, n));
             release(old, cx, &mut self.held);
         }
-        let scratch = vec_block(buf.len(), entry);
+        let scratch = vec_block(buf.len(), std::mem::size_of::<usize>());
         cx.mem.grow(scratch)?;
-        buf.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut perm: Vec<usize> = (0..buf.len()).collect();
+        super::msvc_sort::msvc_sort(&mut perm, &mut |x, y| match (buf.get(x), buf.get(y)) {
+            (Some(a), Some(b)) => a.0.cmp(&b.0) == Ordering::Less,
+            _ => false,
+        });
+        apply_permutation(&mut buf, &mut perm);
+        drop(perm);
         cx.mem.shrink(scratch);
         let out_elem = std::mem::size_of::<(Row, u64)>();
         let out_bytes = vec_block(buf.len(), out_elem);

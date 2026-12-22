@@ -1586,6 +1586,49 @@ pub(crate) fn navigation_goto_commands(
         .collect()
 }
 
+pub(crate) fn navigator_cfg_groups(
+    cfg: &Configuration,
+    ref_obj: Option<&MdObject>,
+    cmd_denied: &std::collections::HashSet<brace::Guid>,
+    decorate: &dyn Fn(&mut AutoItem, &str),
+) -> Vec<AutoItem> {
+    let mut out = Vec::new();
+    for g in cfg.objects.iter().filter(|g| {
+        g.kind == MdKind::CommandGroup
+            && matches!(g.prop("Category"), Some(Value::Text(c)) if c == "FormNavigationPanel")
+    }) {
+        let key = format!("CommandGroup.{}", g.name);
+        let children = ref_obj
+            .map(|o| param_commands(cfg, o, "", &key, cmd_denied))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                let mut b = c.item;
+                b.name.push_str("Navigator");
+                b.command = Some(c.comp_id);
+                b.title = String::new();
+                b.auto_cmds = true;
+                decorate(&mut b, &c.cmd_ref);
+                b
+            })
+            .collect();
+        let mut menu = AutoItem::group(
+            format!("{}Navigator", g.name),
+            "Popup",
+            &synonym(g),
+            children,
+        );
+        menu.cmd_groups = Some(format!("0:{}", g.id).into());
+        menu.picture_ref = group_picture(g);
+        menu.own_tooltip = match g.prop("ToolTip") {
+            Some(Value::LStr(l)) => Some(ru_or(l, "")).filter(|t| !t.is_empty()),
+            _ => None,
+        };
+        out.push(menu);
+    }
+    out
+}
+
 pub(crate) fn list_command_title(o: &MdObject) -> String {
     ru(o.prop("ListPresentation"))
         .filter(|t| !t.trim().is_empty())
@@ -1604,14 +1647,7 @@ pub(super) fn refs(o: &MdObject, prop: &str) -> Vec<String> {
 }
 
 fn full_name_en(o: &MdObject) -> String {
-    let word = match o.kind {
-        MdKind::Catalog => "Catalog",
-        MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
-        MdKind::Document => "Document",
-        MdKind::DocumentJournal => "DocumentJournal",
-        _ => "",
-    };
-    format!("{word}.{}", o.name)
+    format!("{}.{}", o.kind.as_str(), o.name)
 }
 
 fn object_name_en(o: &MdObject) -> String {
@@ -1660,11 +1696,16 @@ fn important(
     cfg: &Configuration,
     o: &MdObject,
     rights: &super::rights::FormRights,
+    added: &[AddedCommand],
 ) -> Vec<AutoItem> {
-    param_commands(cfg, o, "Форма", IMPORTANT_GROUP, &rights.cmd_denied)
-        .into_iter()
-        .map(|c| c.item)
-        .collect()
+    by_form_entries(
+        param_commands(cfg, o, "Форма", IMPORTANT_GROUP, &rights.cmd_denied),
+        added,
+        IMPORTANT_GROUP,
+    )
+    .into_iter()
+    .map(|c| c.item)
+    .collect()
 }
 
 fn kind_word(o: &MdObject) -> &'static str {
@@ -1731,10 +1772,26 @@ fn based_on(
         "FormCommandBarCreateBasedOn",
         cmd_denied,
     ));
-    let mut placed: Vec<&AddedCommand> = added
-        .iter()
-        .filter(|a| a.group == "FormCommandBarCreateBasedOn")
-        .collect();
+    let ordered = by_form_entries(rest, added, "FormCommandBarCreateBasedOn");
+    let children = ordered.into_iter().map(|c| c.item).collect();
+    AutoItem::group(
+        format!("{prefix}СоздатьНаОсновании"),
+        "Popup",
+        "Создать на основании",
+        children,
+    )
+    .based_on_menu()
+}
+
+fn by_form_entries(mut rest: Vec<ParamCmd>, added: &[AddedCommand], group: &str) -> Vec<ParamCmd> {
+    let mut placed: Vec<&AddedCommand> = Vec::new();
+    for a in added.iter().filter(|a| a.group == group) {
+        if let Some(k) = placed.iter().position(|p| p.index == a.index) {
+            let lost = placed.remove(k);
+            rest.retain(|c| c.cmd_ref != lost.command);
+        }
+        placed.push(a);
+    }
     placed.sort_by_key(|a| a.index);
     let mut ordered = Vec::new();
     for a in placed {
@@ -1745,14 +1802,16 @@ fn based_on(
     }
     rest.sort_by_cached_key(|c| (nocase_utf16(&c.item.title), c.comp_id.clone()));
     ordered.extend(rest);
-    let children = ordered.into_iter().map(|c| c.item).collect();
-    AutoItem::group(
-        format!("{prefix}СоздатьНаОсновании"),
-        "Popup",
-        "Создать на основании",
-        children,
-    )
-    .based_on_menu()
+    for c in &mut ordered {
+        if let Some(v) = added
+            .iter()
+            .filter(|a| a.command == c.cmd_ref && (a.group.is_empty() || a.group == group))
+            .find_map(|a| a.visible)
+        {
+            c.item.user_hidden = !v;
+        }
+    }
+    ordered
 }
 
 pub(crate) fn based_on_refs(o: &MdObject) -> Vec<String> {
@@ -1810,6 +1869,8 @@ pub(crate) struct AddedCommand {
     pub index: usize,
     pub title: String,
     pub form_id: Option<String>,
+    pub auto: bool,
+    pub visible: Option<bool>,
 }
 
 fn group_menus(
@@ -1826,13 +1887,18 @@ fn group_menus(
         .map(|g| {
             let key = format!("CommandGroup.{}", g.name);
             let mut children: Vec<AutoItem> = match owner {
-                Some(o) => param_commands(cfg, o, p, &key, &rights.cmd_denied)
-                    .into_iter()
-                    .map(|c| c.item)
-                    .collect(),
+                Some(o) => by_form_entries(
+                    param_commands(cfg, o, p, &key, &rights.cmd_denied),
+                    added,
+                    &key,
+                )
+                .into_iter()
+                .map(|c| c.item)
+                .collect(),
                 None => Vec::new(),
             };
-            let mut own: Vec<&AddedCommand> = added.iter().filter(|a| a.group == key).collect();
+            let mut own: Vec<&AddedCommand> =
+                added.iter().filter(|a| a.group == key && !a.auto).collect();
             own.sort_by_key(|a| a.index);
             for a in own {
                 let Some(name) = a.command.strip_prefix("Form.Command.") else {
@@ -1998,7 +2064,7 @@ pub(crate) fn object_form_bar(
     } else if matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes) {
         out.push(AutoItem::hidden(format!("{p}ИсторияИзменений")));
     }
-    let mut important = important(cfg, o, rights);
+    let mut important = important(cfg, o, rights, added);
     important.extend(common_important(cfg, added, rights));
     out.extend(menus_and_tail(
         important,
@@ -2112,7 +2178,7 @@ fn common_important(
 ) -> Vec<AutoItem> {
     let mut own: Vec<&AddedCommand> = added
         .iter()
-        .filter(|a| a.group == IMPORTANT_GROUP && a.command.starts_with(COMMON_COMMAND))
+        .filter(|a| a.group == IMPORTANT_GROUP && a.command.starts_with(COMMON_COMMAND) && !a.auto)
         .collect();
     own.sort_by_key(|a| a.index);
     own.iter()
@@ -2453,7 +2519,7 @@ pub(crate) fn list_form_bar(
     out.push(b("ВывестиСписок", "Вывести список..."));
     let owner = ref_type_prefix(o.kind).is_some().then_some(o);
     out.extend(menus_and_tail(
-        important(cfg, o, rights),
+        important(cfg, o, rights, added),
         based_on(
             cfg,
             o,
@@ -2590,7 +2656,7 @@ pub(crate) fn list_form_bar_85(
     let (imp, based, groups) = if full_global {
         let owner = o.filter(|o| ref_type_prefix(o.kind).is_some());
         let imp = match o {
-            Some(o) => important(cfg, o, rights),
+            Some(o) => important(cfg, o, rights, added),
             None => Vec::new(),
         };
         let based = match o {
@@ -2608,7 +2674,7 @@ pub(crate) fn list_form_bar_85(
     } else {
         let mut imp_own: Vec<&AddedCommand> = added
             .iter()
-            .filter(|a| a.group == IMPORTANT_GROUP)
+            .filter(|a| a.group == IMPORTANT_GROUP && !a.auto)
             .collect();
         imp_own.sort_by_key(|a| a.index);
         let mut imp = Vec::new();
@@ -2685,6 +2751,19 @@ pub(crate) fn without_explicit_commands(
         }
     }
     out
+}
+
+pub(crate) fn without_explicit_globals(items: &mut Vec<AutoItem>, explicit: &[String]) {
+    items.retain(|a| {
+        a.is_group()
+            || !a
+                .command
+                .as_deref()
+                .is_some_and(|c| explicit.iter().any(|e| e == c))
+    });
+    for a in items.iter_mut() {
+        without_explicit_globals(&mut a.children, explicit);
+    }
 }
 
 pub(crate) fn without_global_menus(items: Vec<AutoItem>) -> Vec<AutoItem> {
@@ -2783,25 +2862,26 @@ pub(crate) fn with_save_values(items: &mut Vec<AutoItem>, list: bool) {
     else {
         return;
     };
+    items.splice(at..at, save_values_buttons());
+}
+
+fn save_values_buttons() -> [AutoItem; 2] {
     let b = |n: &str, t: &str, c: &str| AutoItem {
         command: Some(format!("0:{c}")),
         ..AutoItem::button(format!("Форма{n}"), t)
     };
-    items.splice(
-        at..at,
-        [
-            b(
-                "СохранитьЗначения",
-                "Сохранить значения...",
-                "239f0103-8de9-4fdf-b485-eb5531da7e51",
-            ),
-            b(
-                "ВосстановитьЗначения",
-                "Восстановить значения...",
-                "71e0226e-ebb2-4e33-8745-0a94a01bbf15",
-            ),
-        ],
-    );
+    [
+        b(
+            "СохранитьЗначения",
+            "Сохранить значения...",
+            "239f0103-8de9-4fdf-b485-eb5531da7e51",
+        ),
+        b(
+            "ВосстановитьЗначения",
+            "Восстановить значения...",
+            "71e0226e-ebb2-4e33-8745-0a94a01bbf15",
+        ),
+    ]
 }
 
 fn menus_and_tail(
@@ -2839,6 +2919,7 @@ pub(crate) fn processor_form_bar(
     own: bool,
     added: &[AddedCommand],
     rights: &super::rights::FormRights,
+    save_values: bool,
 ) -> Vec<AutoItem> {
     let mut out = menus_and_tail(
         Vec::new(),
@@ -2846,6 +2927,9 @@ pub(crate) fn processor_form_bar(
         group_menus(cfg, None, added, rights),
         own,
     );
+    if save_values {
+        out.splice(0..0, save_values_buttons());
+    }
     commands(&mut out, Main::Processor);
     out
 }
@@ -3312,6 +3396,10 @@ pub(crate) struct TableItems {
     pub force_bar_fill: bool,
     pub excluded: Vec<&'static str>,
     pub refused: Option<String>,
+    pub source_bar: Vec<AutoItem>,
+    pub source_group: Option<String>,
+    pub menu_groups: Vec<(String, Vec<AutoItem>)>,
+    pub menu_globals: Vec<(String, Vec<AutoItem>)>,
 }
 
 impl TableItems {
@@ -3430,6 +3518,7 @@ fn list_table_bar(
     excluded: &[String],
     keep: bool,
     autoform: bool,
+    multi_row: bool,
 ) -> Option<Vec<AutoItem>> {
     let is_excluded = |command: &str| {
         excluded
@@ -3515,11 +3604,10 @@ fn list_table_bar(
             if register { "DeleteRecord" } else { "Delete" },
         ));
     }
-    let refresh = b("Обновить", "Refresh");
-    if !(keep && refresh.as_ref().is_some_and(|a| a.hidden)) {
-        out.push(refresh);
+    out.push(b("Обновить", "Refresh"));
+    if multi_row {
+        out.push(Some(AutoItem::hidden(format!("{name}ОбновитьСкрытая"))));
     }
-    out.push(Some(AutoItem::hidden(format!("{name}ОбновитьСкрытая"))));
     if (catalog || coa) && hierarchical {
         out.push(g(
             "РежимПросмотра",
@@ -3595,6 +3683,20 @@ fn item_names(items: &[AutoItem]) -> Vec<String> {
     out
 }
 
+pub(crate) fn each_item(a: &AutoItem, f: &mut dyn FnMut(&AutoItem)) {
+    f(a);
+    for c in &a.children {
+        each_item(c, f);
+    }
+}
+
+pub(crate) fn each_item_mut(a: &mut AutoItem, f: &mut dyn FnMut(&mut AutoItem)) {
+    f(a);
+    for c in &mut a.children {
+        each_item_mut(c, f);
+    }
+}
+
 fn numbered(items: &mut [AutoItem], taken: &[String]) {
     for a in items {
         if taken.contains(&a.name) {
@@ -3619,6 +3721,7 @@ fn list_table_items(
     based_on_denied: &std::collections::HashSet<brace::Guid>,
     cmd_denied: &std::collections::HashSet<brace::Guid>,
     autoform: bool,
+    multi_row: bool,
 ) -> TableItems {
     let is_excluded = |command: &str| {
         excluded
@@ -3797,7 +3900,9 @@ fn list_table_items(
     ];
     let mut search: Vec<AutoItem> = search.into_iter().flatten().collect();
     let mut bar = if bar_fill {
-        list_table_bar(cfg, o, name, id, choice, excluded, keep, autoform)
+        list_table_bar(
+            cfg, o, name, id, choice, excluded, keep, autoform, multi_row,
+        )
     } else {
         None
     };
@@ -3816,6 +3921,10 @@ fn list_table_items(
         bar: bar.unwrap_or_default(),
         search_control: search,
         refused: None,
+        source_bar: Vec::new(),
+        menu_groups: Vec::new(),
+        menu_globals: Vec::new(),
+        source_group: None,
     }
 }
 
@@ -4536,6 +4645,10 @@ fn list_table_items_85(
         bar: bar_out,
         search_control: search.into_iter().flatten().collect(),
         refused: None,
+        source_bar: Vec::new(),
+        menu_groups: Vec::new(),
+        menu_globals: Vec::new(),
+        source_group: None,
     }
 }
 
@@ -4619,6 +4732,8 @@ pub(crate) struct TableShape {
     pub bar_cmd_denied: std::collections::HashSet<brace::Guid>,
     pub taken_names: std::collections::HashSet<String>,
     pub sc_low: bool,
+    pub source_own: Option<Vec<String>>,
+    pub menu_groups: Vec<String>,
 }
 
 const TABLE_COMMANDS: &[(&str, &str)] = &[
@@ -4807,6 +4922,17 @@ fn record_set_items(
 
 pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> TableItems {
     let mut items = table_items_of(cfg, name, id, s);
+    let named_85 = s.v85
+        && matches!(
+            s.data,
+            TableData::Section
+                | TableData::ValueTable
+                | TableData::ValueTree
+                | TableData::ValueList
+        );
+    if !s.platform && !named_85 && !matches!(s.data, TableData::DynamicList { .. }) {
+        unique_names(&mut items, &s.taken_names);
+    }
     let prefixes = [name.to_string(), format!("{name}КонтекстноеМеню")];
     if !s.denied.is_empty() {
         drop_denied(&mut items.context_menu, &prefixes, &s.denied);
@@ -4880,6 +5006,50 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
     items
 }
 
+fn uniquify(list: &mut [AutoItem], taken: &mut std::collections::HashSet<String>) {
+    for a in list {
+        if !a.name.is_empty() {
+            let base = a
+                .name
+                .trim_end_matches(|c: char| c.is_ascii_digit())
+                .to_string();
+            let mut cand = base.clone();
+            let mut n = 0usize;
+            while !taken.insert(bsl_prim::fold_name(&cand)) {
+                n += 1;
+                cand = format!("{base}{n}");
+            }
+            a.name = cand;
+        }
+        uniquify(&mut a.children, taken);
+    }
+}
+
+fn unique_names(items: &mut TableItems, taken: &std::collections::HashSet<String>) {
+    fn walk(list: &mut [AutoItem], taken: &mut std::collections::HashSet<String>) {
+        for a in list {
+            if !a.name.is_empty() {
+                let base = a
+                    .name
+                    .trim_end_matches(|c: char| c.is_ascii_digit())
+                    .to_string();
+                let mut cand = base.clone();
+                let mut n = 0usize;
+                while !taken.insert(bsl_prim::fold_name(&cand)) {
+                    n += 1;
+                    cand = format!("{base}{n}");
+                }
+                a.name = cand;
+            }
+            walk(&mut a.children, taken);
+        }
+    }
+    let mut taken = taken.clone();
+    walk(&mut items.context_menu, &mut taken);
+    walk(&mut items.bar, &mut taken);
+    walk(&mut items.search_control, &mut taken);
+}
+
 fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> TableItems {
     if let TableData::DynamicList { object, main } = s.data {
         let o = object.and_then(|i| cfg.objects.get(i));
@@ -4902,9 +5072,66 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
                 &s.based_on_denied,
                 &s.cmd_denied,
                 s.autoform,
+                !s.single_row,
             );
+            if !s.menu_groups.is_empty() {
+                if s.menu {
+                    items.refused = Some(format!(
+                        "a group with the command source Item.{name} in a context menu that fills itself"
+                    ));
+                }
+                let commands: Vec<String> = s
+                    .menu_own
+                    .iter()
+                    .filter_map(|m| LIST_COMMANDS.iter().find(|(n, _)| n == m))
+                    .map(|(_, u)| format!("{id}:{u}"))
+                    .collect();
+                fn keep(items: &mut Vec<AutoItem>, commands: &[String]) {
+                    items.retain(|a| a.cmd_groups.as_deref() != Some(BASED_ON_GROUPS));
+                    items.retain(|a| !a.command.as_ref().is_some_and(|c| commands.contains(c)));
+                    for a in items.iter_mut() {
+                        keep(&mut a.children, commands);
+                    }
+                    items.retain(|a| a.command.is_some() || !a.children.is_empty());
+                }
+                let mut menu = items.context_menu.clone();
+                keep(&mut menu, &commands);
+                let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for g in &s.menu_groups {
+                    let mut copy = menu.clone();
+                    uniquify(&mut copy, &mut taken);
+                    items.menu_groups.push((g.clone(), copy));
+                }
+            }
             if !s.menu {
                 items.context_menu.clear();
+            }
+            drop_own_commands(&mut items.context_menu, id, &s.menu_own);
+            if let Some(own) = &s.source_own {
+                let mut b = list_table_bar(
+                    cfg,
+                    o,
+                    name,
+                    id,
+                    s.choice,
+                    &s.excluded,
+                    true,
+                    s.autoform,
+                    !s.single_row,
+                )
+                .unwrap_or_default();
+                numbered(&mut b, &item_names(&items.search_control));
+                let commands: Vec<String> = own
+                    .iter()
+                    .filter_map(|m| LIST_COMMANDS.iter().find(|(n, _)| n == m))
+                    .map(|(_, u)| format!("{id}:{u}"))
+                    .collect();
+                b.retain(|a| !a.command.as_ref().is_some_and(|c| commands.contains(c)));
+                if s.delete_right == Some(false) {
+                    let delete = format!("{name}Удалить");
+                    b.retain(|a| a.name != delete);
+                }
+                items.source_bar = b;
             }
             if s.delete_right == Some(false) {
                 let delete = format!("{name}Удалить");
@@ -4915,9 +5142,7 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
     }
     let b = |suffix: &str, title: &str, command: &str| -> Option<AutoItem> {
         if s.excluded.iter().any(|e| e == command) {
-            return s
-                .platform
-                .then(|| AutoItem::hidden(format!("{name}{suffix}")));
+            return Some(AutoItem::hidden(format!("{name}{suffix}")));
         }
         let uuid = TABLE_COMMANDS
             .iter()
@@ -5072,16 +5297,8 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
     menu.push(copying);
     let mut out = TableItems::default();
     if s.menu {
-        let own = |a: &AutoItem| {
-            a.command.as_deref().is_some_and(|c| {
-                s.menu_own.iter().any(|m| {
-                    TABLE_COMMANDS
-                        .iter()
-                        .any(|(n, u)| n == m && c == format!("{id}:{u}"))
-                })
-            })
-        };
-        out.context_menu = menu.into_iter().flatten().filter(|a| !own(a)).collect();
+        out.context_menu = menu.into_iter().flatten().collect();
+        drop_own_commands(&mut out.context_menu, id, &s.menu_own);
     }
     if s.bar && section {
         out.bar = [
@@ -5267,7 +5484,27 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
             control.into_iter().flatten().collect()
         };
     }
+    drop_own_commands(&mut out.bar, id, &s.bar_own);
+    drop_own_commands(&mut out.search_control, id, &s.sc_own);
     out
+}
+
+fn drop_own_commands(items: &mut Vec<AutoItem>, id: i32, own: &[String]) {
+    if own.is_empty() {
+        return;
+    }
+    let commands: Vec<String> = own
+        .iter()
+        .filter_map(|m| TABLE_COMMANDS.iter().find(|(n, _)| n == m))
+        .map(|(_, u)| format!("{id}:{u}"))
+        .collect();
+    fn walk(items: &mut Vec<AutoItem>, commands: &[String]) {
+        items.retain(|a| !a.command.as_ref().is_some_and(|c| commands.contains(c)));
+        for a in items.iter_mut() {
+            walk(&mut a.children, commands);
+        }
+    }
+    walk(items, &commands);
 }
 
 type GroupMaker<'a> = &'a dyn Fn(&str, &str, Vec<Option<AutoItem>>) -> Option<AutoItem>;

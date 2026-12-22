@@ -261,19 +261,47 @@ const FORM_METHOD: u32 = u32::MAX - 100;
 const EXPORT_BASE: u32 = 1 << 24;
 
 fn export_of(ex: &mut Execution, form: usize, name: &str) -> Option<MemberId> {
-    let inst = super::host_data(ex)?
-        .forms
-        .iter()
-        .find(|(k, _)| *k == form)
-        .map(|(_, inst)| inst.clone())?;
+    let inst = form_instance(ex, form)?;
     let (i, m) = inst.module().method(name)?;
-    if !m.export || m.callable_only {
+    if !m.export {
         return None;
     }
     let function = u32::from(matches!(m.kind, bsl_syntax::ast::MethodKind::Function));
     i.checked_mul(2)
         .and_then(|x| x.checked_add(EXPORT_BASE + function))
         .map(MemberId)
+}
+
+const EXPORT_VAR_BASE: u32 = 1 << 23;
+
+fn export_var_of(ex: &mut Execution, form: usize, name: &str) -> Option<MemberId> {
+    let inst = form_instance(ex, form)?;
+    let folded = fold_name(name);
+    let i = inst
+        .module()
+        .vars
+        .iter()
+        .position(|v| v.export && *v.name.folded == *folded)?;
+    u32::try_from(i)
+        .ok()
+        .and_then(|i| i.checked_add(EXPORT_VAR_BASE))
+        .filter(|m| *m < EXPORT_BASE)
+        .map(MemberId)
+}
+
+fn form_instance(ex: &mut Execution, form: usize) -> Option<bsl_vm::ModuleInstanceRef> {
+    super::host_data(ex)?
+        .forms
+        .iter()
+        .find(|(k, _)| *k == form)
+        .map(|(_, inst)| inst.clone())
+}
+
+fn export_var_place(ex: &mut Execution, form: usize, m: MemberId) -> Option<bsl_vm::Place> {
+    let i = usize::try_from(m.0.checked_sub(EXPORT_VAR_BASE)?).ok()?;
+    let inst = form_instance(ex, form)?;
+    let name = inst.module().vars.get(i)?.name.name.to_string();
+    inst.export_var(&name)
 }
 
 fn form_method_of(m: MemberId) -> Option<usize> {
@@ -373,12 +401,19 @@ impl HostObject for FormObject {
         match self
             .find_member(name)
             .or_else(|| export_of(ex, self.form, name))
+            .or_else(|| export_var_of(ex, self.form, name))
         {
             Some(m) => Ok(Some(m)),
             None => Err(unsupported(ex, &format!("ЭтаФорма.{name}"))),
         }
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if (EXPORT_VAR_BASE..EXPORT_BASE).contains(&m.0) {
+            return Some(MemberKind::Property {
+                readable: true,
+                writable: true,
+            });
+        }
         if (EXPORT_BASE..FORM_METHOD - 100).contains(&m.0) {
             return Some(MemberKind::Method {
                 is_function: m.0 & 1 == 1,
@@ -434,6 +469,13 @@ impl HostObject for FormObject {
             }
             FORM_CURRENT => return items::current_item(ex, &self.bridge, self.types, self.form),
             FORM_URL => {
+                let given = self
+                    .bridge
+                    .upgrade()
+                    .and_then(|b| b.borrow().run_at(self.form).map(|r| r.view().url_given));
+                if given == Some(false) {
+                    return Ok(VmValue::from(""));
+                }
                 return Err(super::refused(
                     ex,
                     "ФормаКлиентскогоПриложения",
@@ -442,6 +484,15 @@ impl HostObject for FormObject {
                 .into());
             }
             _ => {}
+        }
+        if (EXPORT_VAR_BASE..EXPORT_BASE).contains(&m.0) {
+            let Some(place) = export_var_place(ex, self.form, m) else {
+                return Err(CallError::Exc(unsupported(
+                    ex,
+                    "ЭтаФорма (an export variable)",
+                )));
+            };
+            return Ok(place.get(ex)?);
         }
         if m.0 >= super::windows::MEMBER_BASE {
             return super::windows::get(ex, self.form, m);
@@ -583,6 +634,15 @@ impl HostObject for FormObject {
                 super::refused(ex, "ФормаКлиентскогоПриложения", "НавигационнаяСсылка").into(),
             );
         }
+        if (EXPORT_VAR_BASE..EXPORT_BASE).contains(&m.0) {
+            let Some(place) = export_var_place(ex, self.form, m) else {
+                return Err(CallError::Exc(unsupported(
+                    ex,
+                    "ЭтаФорма (an export variable)",
+                )));
+            };
+            return Ok(place.set(ex, v)?);
+        }
         if m.0 >= super::windows::MEMBER_BASE {
             return super::windows::set(ex, self.form, m, v);
         }
@@ -634,13 +694,17 @@ impl HostObject for FormObject {
                     .find(|(k, _)| *k == self.form)
                     .map(|(_, inst)| inst.clone())
             });
-            let name = inst.as_ref().and_then(|inst| {
+            let method = inst.as_ref().and_then(|inst| {
                 inst.module()
                     .methods
                     .get(i)
-                    .map(|x| x.name.name.to_string())
+                    .map(|x| (x.name.name.to_string(), x.callable_only))
             });
-            if let (Some(inst), Some(name)) = (inst, name) {
+            if let (Some(inst), Some((name, other_part))) = (inst, method) {
+                if other_part {
+                    let app = ex.runtime().app().clone();
+                    return Ok(app.call_other_part(ex, Some(&inst), &name, args)?);
+                }
                 return Ok(ex.call(&inst, &name, args)?);
             }
             return Err(CallError::Exc(unsupported(
@@ -693,31 +757,7 @@ pub(super) struct MainObject {
 }
 
 impl MainObject {
-    fn field(&self, k: usize) -> Option<(String, FormField, Option<Cell>, bool)> {
-        let bridge = self.bridge.upgrade()?;
-        let b = bridge.borrow();
-        let a = b.run_at(self.form)?.attributes().get(self.attr)?;
-        let AttrValue::Object { fields, tables } = &a.value else {
-            return None;
-        };
-        let head = a.attribute.field.display_name().to_string();
-        if let Some((f, c)) = fields.get(k) {
-            return Some((head, f.clone(), Some(c.clone()), false));
-        }
-        tables
-            .get(k - fields.len())
-            .map(|(t, _, _)| (head, t.clone(), None, true))
-    }
-}
-
-impl HostObject for MainObject {
-    fn type_id(&self) -> TypeId {
-        self.types.main
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn find_member(&self, name: &str) -> Option<MemberId> {
+    fn field_member(&self, name: &str) -> Option<MemberId> {
         let bridge = self.bridge.upgrade()?;
         let b = bridge.borrow();
         let AttrValue::Object { fields, tables } =
@@ -736,6 +776,40 @@ impl HostObject for MainObject {
             })?;
         u32::try_from(k).ok().map(MemberId)
     }
+
+    fn field(&self, k: usize) -> Option<(String, FormField, Option<Cell>, bool)> {
+        let bridge = self.bridge.upgrade()?;
+        let b = bridge.borrow();
+        let a = b.run_at(self.form)?.attributes().get(self.attr)?;
+        let AttrValue::Object { fields, tables } = &a.value else {
+            return None;
+        };
+        let head = a.attribute.field.display_name().to_string();
+        if let Some((f, c)) = fields.get(k) {
+            return Some((head, f.clone(), Some(c.clone()), false));
+        }
+        tables
+            .get(k - fields.len())
+            .map(|(t, _, _)| (head, t.clone(), None, true))
+    }
+}
+
+const MAIN_PROPERTY: MemberId = MemberId(u32::MAX - 10);
+
+impl HostObject for MainObject {
+    fn type_id(&self) -> TypeId {
+        self.types.main
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        let field = self.field_member(name);
+        if field.is_none() && matches!(&*fold_name(name), "свойство" | "property") {
+            return Some(MAIN_PROPERTY);
+        }
+        field
+    }
     fn lacks_property(&self, name: &str) -> bool {
         let Some(bridge) = self.bridge.upgrade() else {
             return false;
@@ -746,7 +820,7 @@ impl HostObject for MainObject {
             .and_then(|r| r.attributes().get(self.attr))
             .is_some_and(|a| matches!(a.value, AttrValue::Object { .. }));
         drop(b);
-        known && self.find_member(name).is_none()
+        known && self.field_member(name).is_none()
     }
     fn find_member_guarded(
         &self,
@@ -759,6 +833,13 @@ impl HostObject for MainObject {
         }
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if m == MAIN_PROPERTY {
+            return Some(MemberKind::Method {
+                is_function: true,
+                min_args: 1,
+                max_args: Some(2),
+            });
+        }
         let (readable, writable) = self
             .field(m.0 as usize)
             .and_then(|(_, f, _, table)| {
@@ -866,8 +947,40 @@ impl HostObject for MainObject {
         assign(&bridge, self.form, path, adjust_field_value(&f, v));
         Ok(())
     }
-    fn call(&self, ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
-        Err(CallError::Exc(unsupported(ex, "Объект (a method)")))
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        if m != MAIN_PROPERTY {
+            return Err(CallError::Exc(unsupported(ex, "Объект (a method)")));
+        }
+        let name = match args.first() {
+            Some(Arg::Val(v)) => v.clone(),
+            Some(Arg::Place(p)) => p.get(ex)?,
+            _ => VmValue::Undefined,
+        };
+        let VmValue::String(name) = name else {
+            return Err(HostError::text(
+                "Неверный тип параметра (1)",
+                "Invalid parameter type (1)",
+            )
+            .into());
+        };
+        let found = self.field_member(&name.to_string_lossy());
+        let out = match args.get(1) {
+            Some(Arg::Place(p)) => Some(p.clone()),
+            _ => None,
+        };
+        match (found, out) {
+            (Some(f), Some(p)) => {
+                let v = self.get(ex, f)?;
+                p.set(ex, v)?;
+                Ok(VmValue::Bool(true))
+            }
+            (Some(_), None) => Ok(VmValue::Bool(true)),
+            (None, None) => Ok(VmValue::Bool(false)),
+            (None, Some(_)) => Err(CallError::Exc(unsupported(
+                ex,
+                "Объект.Свойство (the value of a name the data has not)",
+            ))),
+        }
     }
 }
 

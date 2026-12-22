@@ -11,6 +11,7 @@ pub(crate) mod dbeng_hash;
 pub mod expr;
 pub mod hier;
 pub mod join;
+pub(crate) mod msvc_sort;
 pub mod nested;
 pub mod present;
 pub mod register;
@@ -18,6 +19,7 @@ pub mod running;
 pub mod setops;
 pub mod slice;
 pub mod sort;
+pub(crate) mod sorted_table;
 pub mod subq;
 pub mod temp;
 

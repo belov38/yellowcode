@@ -415,8 +415,33 @@ fn decode(ex: &mut Execution, blob: &[u8]) -> CallResult<Value> {
     } else if c.entries().len() != 1 {
         return Err(undecoded());
     }
+    if brace::parse(&text).is_err()
+        && let Some(open) = open_lists(&text)
+    {
+        text.push_str(&"}".repeat(open));
+    }
     let units: Vec<u16> = text.encode_utf16().collect();
     bsl_stdlib::serial::internal::value_from_internal(ex, &units).map_err(|_| undecoded())
+}
+
+fn open_lists(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (in_string, c) {
+            (true, '"') if chars.peek() == Some(&'"') => {
+                chars.next();
+            }
+            (true, '"') => in_string = false,
+            (true, _) => {}
+            (false, '"') => in_string = true,
+            (false, '{') => depth += 1,
+            (false, '}') => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    (depth > 0 && !in_string).then_some(depth)
 }
 
 struct Record {
@@ -804,12 +829,11 @@ impl Storage {
         found.sort_by_key(Record::order);
         let mut rows = Vec::with_capacity(found.len());
         for r in found {
-            let value = r.value(ex)?;
             let changed = date_value(r.changed.as_ref());
             rows.push(select::Row {
                 object: Value::from(r.object.as_str()),
                 settings: Value::from(r.keys.settings.as_str()),
-                value,
+                value: select::Stored::new(r.data),
                 user: Value::from(r.keys.user.as_str()),
                 presentation: Value::from(r.presentation.as_str()),
                 changed,

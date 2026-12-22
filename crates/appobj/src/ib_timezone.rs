@@ -174,6 +174,23 @@ fn separation_mode(app: &Arc<Application>, ex: &mut Execution) -> CallResult<Sep
     }
 }
 
+pub(crate) fn generic_values(values: &[Value]) -> Vec<u8> {
+    let mut w = brace::binary::Writer::new(Vec::new());
+    for v in values {
+        let _ = write_binary_generic_value(&mut w, v);
+    }
+    w.finish().unwrap_or_default()
+}
+
+pub(crate) fn upper_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02X}");
+    }
+    out
+}
+
 pub(crate) fn calc_area_filename(entries: &[Option<Value>]) -> String {
     let mut w = brace::binary::Writer::new(Vec::new());
     for entry in entries {
@@ -198,7 +215,7 @@ pub(crate) fn calc_area_filename(entries: &[Option<Value>]) -> String {
     out
 }
 
-fn write_binary_generic_value(
+pub(crate) fn write_binary_generic_value(
     w: &mut brace::binary::Writer<Vec<u8>>,
     v: &Value,
 ) -> std::io::Result<()> {
@@ -256,7 +273,7 @@ fn write_binary_generic_value(
     }
 }
 
-fn md5(input: &[u8]) -> [u8; 16] {
+pub(crate) fn md5(input: &[u8]) -> [u8; 16] {
     const K: [u32; 64] = [
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
         0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,

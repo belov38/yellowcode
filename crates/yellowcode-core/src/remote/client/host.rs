@@ -192,6 +192,10 @@ impl ClientHost {
 fn params_of(ex: &mut Execution, args: &[Arg], what: &str) -> Result<Vec<Value>, Exception> {
     let mut out = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
+        if matches!(a, Arg::Omitted) {
+            out.push(Value::Omitted);
+            continue;
+        }
         let v = arg_value(ex, a)?;
         match from_vm(ex, &v) {
             Ok(v) => out.push(v),
@@ -534,15 +538,19 @@ impl HostObject for ServerModuleValue {
         Err(HostError::text("Нет свойства", "No property").into())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
-        let Some(name) = self
+        let Some((name, declared)) = self
             .members()
             .ok()
-            .and_then(|x| x.get(m.0 as usize).map(|x| x.name.clone()))
+            .and_then(|x| x.get(m.0 as usize).map(|x| (x.name.clone(), x.params)))
         else {
             return Err(HostError::text("Метод не найден", "No method").into());
         };
         let what = format!("{}.{name}", self.module.code);
-        let params = params_of(ex, args, &what)?;
+        let mut params = params_of(ex, args, &what)?;
+        let declared = usize::try_from(declared).unwrap_or(0);
+        if params.len() < declared {
+            params.resize(declared, Value::Omitted);
+        }
         flush_messages(ex);
         let ty = ClientHost::server_type(ex);
         let session_reuse = self.module.reuse == bsl_compiler::Reuse::DuringSession;

@@ -480,13 +480,14 @@ impl Infobase {
                 Some(mut cfg) => {
                     let warn = opts.schema_check == SchemaCheck::Warn;
                     let base = present_service_tables(&seed().schema, &dbnames);
-                    let built = rules::build(
+                    let built = rules::build_on(
                         &cfg,
                         &mut dbnames.clone(),
                         &base,
                         &RulesOptions {
                             skip_unsupported: warn,
                         },
+                        &schema,
                     )?;
                     let actual = Arc::clone(&schema);
                     let mut diff = check_schema(&built, &actual);
@@ -593,13 +594,14 @@ impl Infobase {
                         None => {
                             let built = match main_built {
                                 Some(b) => b,
-                                None => rules::build(
+                                None => rules::build_on(
                                     &cfg,
                                     &mut dbnames.clone(),
                                     &base,
                                     &RulesOptions {
                                         skip_unsupported: warn,
                                     },
+                                    &schema,
                                 )?,
                             };
                             let mut left_out = Vec::new();
@@ -872,13 +874,14 @@ impl Infobase {
                             error => Error::Seed(error),
                         })?;
                     let base = present_service_tables(&seed.schema, &dbnames);
-                    let built = rules::build(
+                    let built = rules::build_on(
                         &cfg,
                         &mut (*dbnames).clone(),
                         &base,
                         &RulesOptions {
                             skip_unsupported: warn,
                         },
+                        &schema,
                     )?;
                     let mut diff = check_schema(&built, &schema);
                     if !diff.is_empty() && !warn {
@@ -1015,13 +1018,14 @@ impl Infobase {
                                 Some(b) => b,
                                 None => {
                                     grow(rules_bytes, false)?;
-                                    rules::build(
+                                    rules::build_on(
                                         &cfg,
                                         &mut (*dbnames).clone(),
                                         &base,
                                         &RulesOptions {
                                             skip_unsupported: warn,
                                         },
+                                        &schema,
                                     )?
                                 }
                             };

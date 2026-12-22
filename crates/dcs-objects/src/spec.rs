@@ -125,6 +125,7 @@ pub(crate) const CONSTRUCTIBLE: &[&str] = &[
     "DataCompositionSettings",
     "DataCompositionSettingsComposer",
     "DataCompositionSchema",
+    "DataCompositionUserSettings",
 ];
 
 const PARAM_METHODS: &[&str] = &[
@@ -1214,6 +1215,7 @@ static SPECS: &[Spec] = &[
             "GetSettings",
             "Initialize",
             "LoadUserSettings",
+            "Refresh",
         ],
         ..obj(
             "DataCompositionSettingsComposer",

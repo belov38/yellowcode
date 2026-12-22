@@ -589,7 +589,7 @@ pub fn storage_and_config(
     };
     let mut names = DbNames::parse(&ib.dbnames_text()?)?;
     let jobs = rules::scheduled_job_links(&cfg, &names);
-    let built = rules::build(&cfg, &mut names, base, &RulesOptions::default())?;
+    let built = rules::build_on(&cfg, &mut names, base, &RulesOptions::default(), &dbschema)?;
     verify_built(&built, &dbschema)?;
     let mut map = StorageMap::new(dbschema, &built)?;
     map.set_scheduled_jobs(jobs);
@@ -621,7 +621,7 @@ pub fn storage_and_config_lenient(
     };
     let base = present_service_tables(base, &names);
     let jobs = rules::scheduled_job_links(&cfg, &names);
-    let built = rules::build(&cfg, &mut names, &base, &opts)?;
+    let built = rules::build_on(&cfg, &mut names, &base, &opts, &dbschema)?;
     let mut notes = check_schema(&built, &dbschema);
     let (mut map, left_out) = StorageMap::new_lenient(dbschema, &built)?;
     map.set_scheduled_jobs(jobs);

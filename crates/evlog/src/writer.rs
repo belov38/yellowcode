@@ -10,6 +10,10 @@ use crate::{BslDate, Error, Event, TxStatus, TxnToken, Uuid16};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Period {
+    Year,
+    Quarter,
+    Month,
+    Week { first_day: u32 },
     Day,
     Hour,
     None,
@@ -24,15 +28,34 @@ const SEP: &[u8] = b",\r\n";
 
 pub fn lgp_name(t: BslDate, p: Period) -> String {
     let d = t.parts();
+    let (mut year, mut month, mut day) = (d.year, d.month, d.day);
     let (h, m, s) = match p {
+        Period::Year => {
+            (month, day) = (1, 1);
+            (0, 0, 0)
+        }
+        Period::Quarter => {
+            (month, day) = ((month - 1) / 3 * 3 + 1, 1);
+            (0, 0, 0)
+        }
+        Period::Month => {
+            day = 1;
+            (0, 0, 0)
+        }
+        Period::Week { first_day } => {
+            let back = (t.day_of_week() + 7 - first_day.clamp(1, 7)) % 7;
+            let secs = t.whole_seconds() - t.whole_seconds() % 86_400 - i64::from(back) * 86_400;
+            let start = BslDate::from_ticks(secs.max(0) * BslDate::TICKS_PER_SECOND)
+                .unwrap_or(BslDate::EMPTY)
+                .parts();
+            (year, month, day) = (start.year, start.month, start.day);
+            (0, 0, 0)
+        }
         Period::Day => (0, 0, 0),
         Period::Hour => (d.hour, 0, 0),
         Period::None => (d.hour, d.minute, d.second),
     };
-    format!(
-        "{:04}{:02}{:02}{:02}{:02}{:02}.lgp",
-        d.year, d.month, d.day, h, m, s
-    )
+    format!("{year:04}{month:02}{day:02}{h:02}{m:02}{s:02}.lgp")
 }
 
 fn single_lgp(dir: &Path) -> Result<Option<String>, Error> {
@@ -132,7 +155,7 @@ impl Writer {
         let lgf = OpenOptions::new().append(true).open(&path)?;
         let single = match o.period {
             Period::None => single_lgp(dir)?,
-            Period::Day | Period::Hour => None,
+            _ => None,
         };
         Ok(Writer {
             dir: dir.to_owned(),

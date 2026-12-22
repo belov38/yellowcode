@@ -12,6 +12,12 @@ use yellowcode_core::service::thin::{Digest, Sha1, Sha256};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal(pub String);
 
+impl From<super::pictures::Refusal> for Refusal {
+    fn from(r: super::pictures::Refusal) -> Self {
+        Refusal(r.0)
+    }
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -25,7 +31,7 @@ const OBJECT_PROPERTY: &str = "a637f77f-3840-441d-a1c3-699c8c5cb7e0";
 const MANAGER_PROPERTY: &str = "d1b64a2c-8078-4982-8190-8f81aefda192";
 const SECURITY_INFO: &str = "77u/eyIiLDAsMSwNCnswLCwiIiwiIn0NCn0=";
 
-const REF_GROUPS: [(MdKind, &str, &str, &str); 7] = [
+const REF_GROUPS: [(MdKind, &str, &str, &str); 8] = [
     (
         MdKind::Catalog,
         "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
@@ -37,6 +43,12 @@ const REF_GROUPS: [(MdKind, &str, &str, &str); 7] = [
         "0a52f9de-73ea-4507-81e8-66217bead73a",
         "ExchangePlanRef",
         "ПланОбменаСсылка",
+    ),
+    (
+        MdKind::ChartOfCalculationTypes,
+        "593cd424-0877-470d-91f9-b90a982059b4",
+        "ChartOfCalculationTypesRef",
+        "ПланВидовРасчетаСсылка",
     ),
     (
         MdKind::Document,
@@ -69,6 +81,10 @@ const REF_GROUPS: [(MdKind, &str, &str, &str); 7] = [
         "ЗадачаСсылка",
     ),
 ];
+pub(crate) fn is_ref_group_kind(kind: MdKind) -> bool {
+    REF_GROUPS.iter().any(|(k, _, _, _)| *k == kind)
+}
+
 const ROUTE_POINTS: (&str, &str, &str) = (
     "11e5f865-1501-40c6-b4d4-022095a296a5",
     "BusinessProcessRoutePointRef",
@@ -126,7 +142,7 @@ const TAIL_SETS: [(&str, &str, Option<MdKind>); 10] = [
         Some(MdKind::ChartOfCalculationTypes),
     ),
 ];
-const UNSERVED: [MdKind; 2] = [MdKind::ChartOfCalculationTypes, MdKind::CalculationRegister];
+const UNSERVED: [MdKind; 1] = [MdKind::CalculationRegister];
 
 pub struct ClientModule {
     pub id: String,
@@ -145,9 +161,64 @@ pub struct Window {
     pub picture_variants: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     pub cmi_xml: String,
     pub main: sections::MainSection,
+    pub shortcuts: sections::Shortcuts,
     pub main_picture: Option<(Vec<u8>, String)>,
     pub main_picture_zip: bool,
+    pub main_picture_svg: bool,
     pub main_unserved: Option<String>,
+    pub home: Option<HomePage>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HomePage {
+    pub state: String,
+    pub forms: Vec<HomeForm>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HomeForm {
+    pub form: form_host::proto::session::DesktopForm,
+    pub visible: bool,
+    pub objects: Vec<String>,
+}
+
+fn home_page(c: &Configuration, access: &sections::Access<'_>) -> Option<HomePage> {
+    let d = form_host::proto::session::desktop(c)?;
+    let roles = access.roles.unwrap_or(&[]);
+    let forms = d
+        .forms
+        .into_iter()
+        .filter_map(|f| {
+            let id = brace::Guid::parse(&f.uuid)?;
+            let standard = !f.cid.starts_with("0:");
+            let objects: Vec<brace::Guid> = c.objects.iter().find_map(|o| {
+                if standard {
+                    (o.id == id).then(|| vec![o.id])
+                } else if o.id == id && o.kind == MdKind::CommonForm {
+                    Some(vec![o.id])
+                } else {
+                    o.forms.iter().any(|x| x.id == id).then(|| vec![id, o.id])
+                }
+            })?;
+            let holder = objects.last()?.to_string();
+            if !(access.has)(&holder, "View") {
+                return None;
+            }
+            let visible = f.visibility.visible(roles);
+            Some(HomeForm {
+                form: f,
+                visible,
+                objects: objects
+                    .iter()
+                    .map(|g| g.to_string().to_ascii_lowercase())
+                    .collect(),
+            })
+        })
+        .collect();
+    Some(HomePage {
+        state: d.state,
+        forms,
+    })
 }
 
 pub const CONFVER_SLOT: &str = "\u{1}confver\u{1}";
@@ -180,11 +251,10 @@ pub struct Model {
     pub type_misc: HashMap<String, TypeMiscMeta>,
     pub window: Result<Window, Refusal>,
     pub lang: String,
-    pub desktop: String,
-    pub desktop_plain: String,
     pub splash: Result<Option<Splash>, Refusal>,
     pub panels: Result<Option<String>, Refusal>,
     pub hiding_options: Result<Vec<(String, Vec<String>)>, Refusal>,
+    pub(crate) hiding_split: Result<sections::HidingSplit, Refusal>,
     pub options: Vec<String>,
     pub interface: Interface,
     pub modality: u8,
@@ -338,8 +408,10 @@ impl Model {
         }
         .unwrap_or_else(|| name.clone());
         let compat = compat(c)?;
-        let types_xml =
-            unserved(c).and_then(|()| types_xml(c, storage, &lang, compat, &ext.own_data_ids));
+        let types_xml = unserved(c).and_then(|()| {
+            let view = |o: &MdObject| (access.has)(&o.id.to_string(), "View");
+            types_xml(c, storage, &lang, compat, &ext.own_data_ids, &view)
+        });
         let any_ref_xml = unserved(c).and_then(|()| any_ref_xml(c));
         let ref_set_types = ref_set_types(c);
         let characteristic_types = characteristic_types(c);
@@ -353,6 +425,7 @@ impl Model {
             unserved(c).and_then(|()| window(c, &config_id, &lang, interface, compat, access));
         let splash = splash(c, &lang);
         let hiding_options = sections::hiding_options(c);
+        let hiding_split = sections::hiding_options_split(c);
         let panels = panels(c, &window);
         let options = c
             .of_kind(MdKind::FunctionalOption)
@@ -372,7 +445,10 @@ impl Model {
         let type_misc = type_misc_index(c);
         let mut h = Sha256::new();
         let (cmi, pictures_xml) = match &window {
-            Ok(w) => (Ok(w.cmi_xml.clone()), w.pictures_xml.clone()),
+            Ok(w) => (
+                Ok(format!("{}{:?}", w.cmi_xml, w.shortcuts)),
+                w.pictures_xml.clone(),
+            ),
             Err(r) => (Err(r.clone()), Err(r.clone())),
         };
         let defs = Ok(defs_xml.clone());
@@ -434,8 +510,6 @@ impl Model {
             *to = from;
         }
         Ok(Model {
-            desktop: form_host::proto::session::desktop_xml(c, "app:"),
-            desktop_plain: form_host::proto::session::desktop_xml(c, ""),
             confver: format!("{}00000000", hex(&confver_bytes)),
             confver_bytes,
             langs,
@@ -479,6 +553,7 @@ impl Model {
             splash,
             panels,
             hiding_options,
+            hiding_split,
             options,
             interface,
             modality,
@@ -588,11 +663,17 @@ pub(crate) fn window(
 ) -> Result<Window, Refusal> {
     let settings = sections::configuration_settings(c.parts.command_interface.as_ref())?;
     let main = sections::main_section(c, lang, c.parts.main_section.as_ref(), access)?;
-    let (main_picture, main_picture_zip, main_unserved) = match main_section_picture(c) {
-        Ok(Some((p, zip))) => (Some(p), zip, None),
-        Ok(None) => (None, false, None),
-        Err(r) => (None, false, Some(r.0)),
-    };
+    let (main_picture, main_picture_zip, main_picture_svg, main_unserved) =
+        match main_section_picture(c) {
+            Ok(Some((p, kind))) => (
+                Some(p),
+                kind == MainPicture::Zip,
+                kind == MainPicture::Svg,
+                None,
+            ),
+            Ok(None) => (None, false, false, None),
+            Err(r) => (None, false, false, Some(r.0)),
+        };
     if !matches!(
         interface,
         Interface::Taxi
@@ -610,7 +691,7 @@ pub(crate) fn window(
         )));
     }
     let sections = sections::sections(c, lang, &settings, access)?;
-    let pictures = pictures::pictures(c);
+    let pictures = pictures::pictures(c).map_err(Refusal::from);
     for s in &sections {
         if let Some(p) = &s.picture
             && !s.picture_std
@@ -625,26 +706,21 @@ pub(crate) fn window(
     let pictures_xml = pictures
         .as_ref()
         .map_err(Refusal::clone)
-        .and_then(|p| pictures::info_xml(p, compat));
+        .and_then(|p| pictures::info_xml(p, compat).map_err(Refusal::from));
     let picture_variants = std::sync::Arc::new(
         pictures
             .as_ref()
-            .map(|ps| {
-                ps.iter()
-                    .filter(|p| !p.transparent)
-                    .map(|p| (p.name.clone(), pictures::variants_xml(p)))
-                    .collect()
-            })
+            .map(|ps| pictures::variants_by_name(ps))
             .unwrap_or_default(),
     );
-    let shortcuts = sections::shortcuts_xml(c, lang)?;
+    let shortcuts = sections::shortcuts(c, lang, access)?;
     let cmi_xml = cmi_xml(
         config_id,
         &sections,
         &main,
         main_picture.is_some() || main_unserved.is_some(),
         interface,
-        &shortcuts,
+        &shortcuts.xml(&std::collections::HashSet::new()),
     );
     let main_picture = main_picture.map(|png| {
         let version = version_of(&png);
@@ -657,21 +733,45 @@ pub(crate) fn window(
         picture_variants,
         cmi_xml,
         main,
+        shortcuts,
         main_picture,
         main_picture_zip,
+        main_picture_svg,
         main_unserved,
+        home: home_page(c, access),
     })
 }
 
-fn main_section_picture(c: &Configuration) -> Result<Option<(Vec<u8>, bool)>, Refusal> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainPicture {
+    Png,
+    Zip,
+    Svg,
+}
+
+fn main_section_picture(c: &Configuration) -> Result<Option<(Vec<u8>, MainPicture)>, Refusal> {
     if let Some(p) = c.config_picture("MainSectionPicture")
-        && p.ext == "zip"
         && !p.load_transparent
         && p.transparent_pixel.is_none()
     {
-        return Ok(Some((p.data.clone(), true)));
+        if p.ext == "zip" {
+            return Ok(Some((p.data.clone(), MainPicture::Zip)));
+        }
+        if p.ext == "svg" {
+            let text = String::from_utf8_lossy(&p.data).to_lowercase();
+            if ["<script", "<set", "<foreignobject"]
+                .iter()
+                .any(|t| text.contains(t))
+            {
+                return Err(Refusal(
+                    "the SVG picture MainSectionPicture of the configuration with script, set or foreignObject"
+                        .to_string(),
+                ));
+            }
+            return Ok(Some((p.data.clone(), MainPicture::Svg)));
+        }
     }
-    Ok(config_png(c, "MainSectionPicture")?.map(|png| (png, false)))
+    Ok(config_png(c, "MainSectionPicture")?.map(|png| (png, MainPicture::Png)))
 }
 
 type PictureAnswer = (Vec<u8>, &'static str, String);
@@ -933,12 +1033,15 @@ fn dimension_type(
         ))
     };
     let t = c.expand_type(d.type_desc().ok_or_else(refused)?);
+    if t.types.len() > 1 {
+        return Ok(String::new());
+    }
     let mut types = Vec::new();
     for one in &t.types {
         let name = one.name.legacy_qname().ok_or_else(refused)?;
         if !one.set {
             types.push(name);
-        } else if name == "cfg:AnyIBRef" && t.types.len() == 1 {
+        } else if name == "cfg:AnyIBRef" {
             return Ok(format!(" type=\"{}\"", any_ib_ref(compat)));
         } else {
             types.extend(set_members(c, &name).ok_or_else(refused)?);
@@ -1543,13 +1646,15 @@ fn recorder_type(c: &Configuration, o: &MdObject, full: &str, compat: u32) -> St
     }
 }
 
-fn types_xml(
+pub(crate) fn types_xml(
     c: &Configuration,
     storage: &StorageMap,
     lang: &str,
     compat: u32,
     own_ext_ids: &std::collections::HashSet<String>,
+    view: &dyn Fn(&MdObject) -> bool,
 ) -> Result<String, Refusal> {
+    let access = |o: &MdObject| if view(o) { "" } else { " hasAccess=\"false\"" };
     let ext_attr = |o: &MdObject| {
         if own_ext_ids.contains(&o.id.to_string()) {
             " extension=\"true\""
@@ -1571,16 +1676,18 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
     } else {
         r.push_str("<app:enums clsid=\"474c3bf6-08b5-4ddc-a2ad-989cedf11583\" name=\"cfg:EnumRef\" en=\"EnumRef\" ru=\"ПеречислениеСсылка\">");
         for o in enums {
-            if o.enum_values().next().is_none() {
-                return Err(Refusal(format!("Enum.{} without values", o.name)));
-            }
             r.push_str(&format!(
-                "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\"{}>",
+                "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\"{}",
                 type_of(o, "Ref")?.type_id,
                 table_of(o, storage, false)?,
                 esc(&o.name),
                 ext_attr(o),
             ));
+            if o.enum_values().next().is_none() {
+                r.push_str("/>");
+                continue;
+            }
+            r.push('>');
             for v in o.enum_values() {
                 r.push_str(&format!(
                     "<app:val uuid=\"{}\" code=\"{}\" color=\"auto\"/>",
@@ -1610,10 +1717,11 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
             ));
             for o in &objects {
                 r.push_str(&format!(
-                    "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\" bppoint=\"true\"/>",
+                    "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\" bppoint=\"true\"{}/>",
                     type_of(o, "RoutePointRef")?.type_id,
                     route_points_table(o, storage)?,
-                    esc(&o.name)
+                    esc(&o.name),
+                    access(o),
                 ));
             }
             r.push_str("</app:refs>");
@@ -1623,11 +1731,12 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
         ));
         for o in objects {
             r.push_str(&format!(
-                "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\"{}/>",
+                "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\"{}{}/>",
                 type_of(o, "Ref")?.type_id,
                 table_of(o, storage, true)?,
                 esc(&o.name),
                 ext_attr(o),
+                access(o),
             ));
         }
         r.push_str("</app:refs>");
@@ -1679,9 +1788,7 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
                 Some(m) => return Err(Refusal(format!("{full} of the write mode {m}"))),
             };
             let seps = separators_of(c, &full)?;
-            if o.dimensions().next().is_none() && seps.is_empty() {
-                return Err(Refusal(format!("{full} without dimensions")));
-            }
+            let empty = o.dimensions().next().is_none() && seps.is_empty();
             let periodicity = text(o.prop("InformationRegisterPeriodicity"));
             let period = if periodicity.is_some_and(|p| p != "Nonperiodical") {
                 " period=\"true\""
@@ -1694,11 +1801,15 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
                 ""
             };
             r.push_str(&format!(
-                "<app:type clsid=\"{}\" code=\"{}\"{recorder}{period} present=\"{}\"{time}>",
+                "<app:type clsid=\"{}\" code=\"{}\"{recorder}{period} present=\"{}\"{time}{}>",
                 type_of(o, "RecordKey")?.type_id,
                 esc(&o.name),
-                esc(&record_presentation(o, lang)?)
+                esc(&record_presentation(o, lang)?),
+                if empty { "/" } else { "" }
             ));
+            if empty {
+                continue;
+            }
             for d in o.dimensions() {
                 r.push_str(&format!(
                     "<app:dim name=\"{}\"{}/>",
@@ -2027,9 +2138,10 @@ fn cmi_xml(
             })
             .unwrap_or_default();
         items.push_str(&format!(
-            "<section id=\"{}\" name=\"Подсистема.{}\" include=\"true\"><text>{shown}</text><tooltip>{tooltip}</tooltip>{pic}</section>",
+            "<section id=\"{}\" name=\"Подсистема.{}\" include=\"true\"{}><text>{shown}</text><tooltip>{tooltip}</tooltip>{pic}</section>",
             s.id,
-            esc(&s.name)
+            esc(&s.name),
+            sections::one_command_attr(s.one_command)
         ));
         urls.push_str(&format!(
             "<data><np fragment=\"{id}\" subTheme=\"0:{id}\"/><url>e1cib/navigationpoint/{}</url>\

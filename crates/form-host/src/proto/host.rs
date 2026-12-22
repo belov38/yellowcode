@@ -1144,9 +1144,30 @@ impl FormSession {
             }
             ("POST", "/e1cib/logForm", Some("queryLayouter")) => {
                 let what = "logForm?cmd=queryLayouter";
+                let read = super::customize::read(&String::from_utf8_lossy(body), "");
+                if let Ok((req, None)) = &read {
+                    let Some(o) = self
+                        .forms
+                        .iter()
+                        .find(|f| f.fid.eq_ignore_ascii_case(&req.fid))
+                    else {
+                        return xml(400, unknown_form_body(BASE));
+                    };
+                    let ex = match exs.execution(app) {
+                        Ok(ex) => ex,
+                        Err(e) => return text(500, e.into_bytes()),
+                    };
+                    return match super::relayout::query_layouter(
+                        ex,
+                        o,
+                        &String::from_utf8_lossy(body),
+                    ) {
+                        Ok(b) => xml(200, b),
+                        Err(e) => failed(e, what, "Отказ"),
+                    };
+                }
                 self.customization_changes += 1;
-                let (req, custom) = match super::customize::read(&String::from_utf8_lossy(body), "")
-                {
+                let (req, custom) = match read {
                     Ok((r, Some(c))) => (r, c),
                     Ok((_, None)) => return not_implemented(&format!("{what} without the items")),
                     Err(e) => return not_implemented(&format!("{what}: {e}")),

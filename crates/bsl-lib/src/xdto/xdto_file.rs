@@ -323,7 +323,7 @@ fn parse_package(e: &XmlElement, scope: &mut Scope, ctx: &mut Ctx) -> Result<(),
     ctx.pkg.ns = ns.to_string();
     ctx.pkg.element_qualified = match e.attr("elementFormQualified") {
         Some(v) => parse_bool("elementFormQualified", v)?,
-        None => false,
+        None => true,
     };
     ctx.pkg.attribute_qualified = match e.attr("attributeFormQualified") {
         Some(v) => parse_bool("attributeFormQualified", v)?,

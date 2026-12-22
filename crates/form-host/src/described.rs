@@ -27,6 +27,7 @@ pub(crate) struct Extras {
     pub(crate) location: Option<String>,
     pub(crate) picture: Option<String>,
     pub(crate) importance: Option<String>,
+    pub(crate) default_button: bool,
 }
 
 pub(crate) fn of_text(text: &str) -> HashMap<String, Extras> {
@@ -63,6 +64,7 @@ pub(crate) fn of_text(text: &str) -> HashMap<String, Extras> {
                         .and_then(|r| r.text())
                         .map(|t| t.trim().to_string());
                 }
+                "DefaultButton" => e.default_button = c.text().is_some_and(|t| t.trim() == "true"),
                 "BackColor" => e.back_color = true,
                 "TextColor" => e.text_color = true,
                 _ => {}

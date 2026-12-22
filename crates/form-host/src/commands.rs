@@ -64,6 +64,10 @@ fn props(
             "Картинка".to_string(),
             ex.construct_by_name("Картинка", &mut [])?,
         ));
+        out.push((
+            "СочетаниеКлавиш".to_string(),
+            bsl_stdlib::shortcut::value_of(0, 0),
+        ));
     }
     Ok(out)
 }
@@ -257,6 +261,10 @@ impl HostObject for FormCommand {
                     "ИспользуемаяТаблица: не таблица формы",
                 )
                 .into());
+            }
+        } else if name == "СочетаниеКлавиш" {
+            if bsl_stdlib::shortcut::parts(&v).is_none() {
+                return Err(HostError::text("Несоответствие типов", "Type mismatch").into());
             }
         } else if name != "Действие" && v.type_id() != old.type_id() {
             return Err(HostError::not_implemented(

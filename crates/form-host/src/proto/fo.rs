@@ -89,6 +89,7 @@ pub(crate) fn common_on(
     let text = super::descr::form_xml_text(cfg, id)?;
     let commands = super::elements::added_commands(&text)
         .into_iter()
+        .filter(|a| !a.auto)
         .map(|a| a.command)
         .filter(|c| c.starts_with(super::autoitems::COMMON_COMMAND));
     for c in commands {
@@ -110,7 +111,11 @@ pub(crate) fn hidden(
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let options = options(cfg);
-    if options.is_empty() {
+    let any_option = cfg
+        .objects
+        .iter()
+        .any(|o| o.kind == MdKind::FunctionalOption);
+    if !any_option {
         return out;
     }
     if let Some(g) = super::generated::of_urn(cfg, form_id) {
@@ -164,6 +169,52 @@ pub(crate) fn hidden(
                 .collect();
             if all_off_cached(ex, &mut cache, &names) {
                 hidden_attrs.insert(bsl_prim::fold_name(name));
+            }
+        }
+    }
+    let mut off_commands: BTreeSet<String> = BTreeSet::new();
+    if form_text.contains("FunctionalOptions")
+        && let Ok(doc) = Document::parse(&form_text)
+    {
+        for cmd in doc.descendants().filter(|n| {
+            n.tag_name().name() == "Command"
+                && n.parent_element()
+                    .is_some_and(|p| p.tag_name().name() == "Commands")
+        }) {
+            let Some(name) = cmd.attribute("name") else {
+                continue;
+            };
+            let Some(fo_node) = cmd
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "FunctionalOptions")
+            else {
+                continue;
+            };
+            let names: Vec<String> = fo_node
+                .children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "Item")
+                .filter_map(|c| c.text().map(str::trim))
+                .filter(|t| !t.is_empty())
+                .map(|t| t.strip_prefix("FunctionalOption.").unwrap_or(t).to_string())
+                .collect();
+            if all_off_cached(ex, &mut cache, &names) {
+                off_commands.insert(bsl_prim::fold_name(name));
+            }
+        }
+    }
+    if !off_commands.is_empty() {
+        let mut stack: Vec<&form_model::Item> = desc
+            .items
+            .iter()
+            .chain(desc.auto_command_bar.iter())
+            .collect();
+        while let Some(it) = stack.pop() {
+            stack.extend(it.children.iter());
+            if let Some(c) = it.props.command_name.as_deref()
+                && let Some(name) = c.strip_prefix("Form.Command.")
+                && off_commands.contains(&bsl_prim::fold_name(name))
+            {
+                out.insert(it.name.clone());
             }
         }
     }
@@ -624,6 +675,7 @@ pub(crate) fn hidden_commands(
                         &format!("{}.{}.Command.{}", owner.kind.as_str(), owner.name, c.name),
                     );
                     all_off_names(ex, &mut cache, &cov)
+                        || all_off_names(ex, &mut cache, &of_object(cfg, owner.kind, &owner.name))
                         || param_all_off(ex, &mut cache, c.prop("CommandParameterType"))
                 } else {
                     false

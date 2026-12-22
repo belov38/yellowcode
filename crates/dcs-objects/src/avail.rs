@@ -7,7 +7,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Use {
     Selection,
     Filter,
@@ -85,6 +85,7 @@ fn shape(ex: &mut Execution, set: &Node) -> CallResult<query::DcsQueryShape> {
         return Ok(query::DcsQueryShape {
             columns: Vec::new(),
             params: Vec::new(),
+            off: Vec::new(),
         });
     }
     shape_of(ex, &text(set, "Name"), &text(set, "Query"))
@@ -508,6 +509,193 @@ fn parameter_type(
     }
 }
 
+pub(crate) fn off_by_options(
+    ex: &mut Execution,
+    schema: &Rc<Node>,
+    path: &str,
+) -> CallResult<bool> {
+    let Some(first) = path.split('.').next().filter(|s| !s.trim().is_empty()) else {
+        return Ok(false);
+    };
+    let key = fold(first);
+    let calculated = schema
+        .child("CalculatedFields")
+        .map(|c| c.items_rc())
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| fold(&text(c, "DataPath")) == key);
+    if let Some(c) = calculated {
+        let mut any = false;
+        for name in expression_names(&text(&c, "Expression")) {
+            match set_field_off(ex, schema, &name)? {
+                Some(false) => return Ok(false),
+                Some(true) => any = true,
+                None => {}
+            }
+        }
+        return Ok(any);
+    }
+    Ok(set_field_off(ex, schema, first)?.unwrap_or(false))
+}
+
+fn expression_names(expr: &str) -> Vec<String> {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    while let Some(&c) = chars.get(i) {
+        if c == '"' {
+            i += 1;
+            while let Some(&d) = chars.get(i) {
+                i += 1;
+                if d == '"' {
+                    if chars.get(i) == Some(&'"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '&' {
+            i += 1;
+            while chars.get(i).is_some_and(|d| word(*d) || *d == '.') {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        let name: String = if c == '[' {
+            let end = chars
+                .iter()
+                .skip(start)
+                .position(|d| *d == ']')
+                .map_or(chars.len(), |k| start + k);
+            i = (end + 1).min(chars.len());
+            chars.iter().take(end).skip(start + 1).collect()
+        } else if word(c) && !c.is_ascii_digit() {
+            while chars.get(i).is_some_and(|d| word(*d)) {
+                i += 1;
+            }
+            chars.iter().take(i).skip(start).collect()
+        } else {
+            i += 1;
+            continue;
+        };
+        while chars.get(i) == Some(&'.') {
+            i += 1;
+            while chars.get(i).is_some_and(|d| word(*d)) {
+                i += 1;
+            }
+        }
+        let mut k = i;
+        while chars.get(k).is_some_and(|d| d.is_whitespace()) {
+            k += 1;
+        }
+        if chars.get(k) == Some(&'(') {
+            continue;
+        }
+        let name = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !name.is_empty() {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn set_field_off(ex: &mut Execution, schema: &Rc<Node>, first: &str) -> CallResult<Option<bool>> {
+    let key = fold(first);
+    for special in [
+        "ПараметрыДанных",
+        "DataParameters",
+        "СистемныеПоля",
+        "SystemFields",
+        "ПользовательскиеПоля",
+        "UserFields",
+    ] {
+        if key == fold(special) {
+            return Ok(None);
+        }
+    }
+    let calculated = schema
+        .child("CalculatedFields")
+        .map(|c| c.items_rc())
+        .unwrap_or_default()
+        .into_iter()
+        .any(|c| fold(&text(&c, "DataPath")) == key);
+    if calculated {
+        return Ok(None);
+    }
+    let sets = query_sets(schema)?;
+    let mut columns = Vec::new();
+    let mut declared = false;
+    for (i, set) in sets.iter().enumerate() {
+        for f in set
+            .child("Fields")
+            .map(|c| c.items_rc())
+            .unwrap_or_default()
+        {
+            if fold(&text(&f, "DataPath")) != key {
+                continue;
+            }
+            declared = true;
+            if !is_query(set) {
+                return Ok(Some(false));
+            }
+            let column = text(&f, "Field");
+            if column.is_empty() {
+                return Ok(Some(false));
+            }
+            columns.push((i, column));
+        }
+    }
+    if !declared {
+        for (i, set) in sets.iter().enumerate() {
+            if !is_query(set) || !flag(set, "AutoFillAvailableFields") {
+                continue;
+            }
+            let shape = shape(ex, set)?;
+            if let Some((n, _)) = shape.columns.iter().find(|(n, _)| fold(n) == key) {
+                columns.push((i, n.clone()));
+                break;
+            }
+        }
+    }
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(columns_off(ex, &sets, &columns)?))
+}
+
+fn columns_off(
+    ex: &mut Execution,
+    sets: &[Rc<Node>],
+    columns: &[(usize, String)],
+) -> CallResult<bool> {
+    for (i, column) in columns {
+        let Some(set) = sets.get(*i) else {
+            return Ok(false);
+        };
+        let shape = shape(ex, set)?;
+        let off = shape
+            .columns
+            .iter()
+            .position(|(n, _)| fold(n) == fold(column))
+            .and_then(|k| shape.off.get(k).copied())
+            .unwrap_or(false);
+        if !off {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn query_parameter(ex: &mut Execution, schema: &Node, name: &str) -> CallResult<Option<Value>> {
     for set in query_sets(schema)? {
         let shape = shape(ex, &set)?;
@@ -691,6 +879,20 @@ fn top_field(
             },
         )
     };
+    if let Origin::Set {
+        columns,
+        object: false,
+        ..
+    } = &origin
+        && !columns.is_empty()
+        && columns_off(ex, &sets, columns).unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    if matches!(origin, Origin::Calculated(_)) && off_by_options(ex, schema, &path).unwrap_or(false)
+    {
+        return Ok(None);
+    }
     let Some(mut f) = AvailField::new(use_, path, title, origin, schema) else {
         return Ok(None);
     };
@@ -1291,6 +1493,7 @@ fn system_field(
 enum AvailParamsKind {
     Schema(Rc<Node>),
     Output(&'static [&'static str]),
+    List(Rc<Vec<String>>),
 }
 
 pub(crate) struct AvailParams {
@@ -1305,6 +1508,91 @@ pub(crate) fn available_parameters(schema: &Rc<Node>) -> Value {
             kind: AvailParamsKind::Schema(schema.clone()),
         })),
         None => Value::Undefined,
+    }
+}
+
+pub(crate) fn list_available_parameters(names: Rc<Vec<String>>) -> Value {
+    match platform_catalog::catalog().find_type("DataCompositionAvailableParameters") {
+        Some(ty) => Value::Object(Rc::new(AvailParams {
+            ty,
+            kind: AvailParamsKind::List(names),
+        })),
+        None => Value::Undefined,
+    }
+}
+
+fn list_parameter(names: &[String], name: &str) -> Value {
+    let Some(ty) = platform_catalog::catalog().find_type("DataCompositionAvailableParameter")
+    else {
+        return Value::Undefined;
+    };
+    match names.iter().find(|n| fold(n) == fold(name)) {
+        Some(n) => Value::Object(Rc::new(ListAvailParam {
+            ty,
+            name: n.clone(),
+        })),
+        None => Value::Undefined,
+    }
+}
+
+struct ListAvailParam {
+    ty: TypeIdx,
+    name: String,
+}
+
+impl HostObject for ListAvailParam {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        match catalog_member(self.ty, m, false) {
+            "Parameter" => Ok(crate::field::new_parameter(&self.name)),
+            other => Err(refuse_in(
+                PARAMS,
+                &format!("{other} (параметр динамического списка)"),
+            )),
+        }
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(refuse_in(PARAMS, catalog_member(self.ty, m, false)))
+    }
+    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        Err(refuse_in(PARAMS, catalog_member(self.ty, m, true)))
+    }
+}
+
+struct ListAvailItems {
+    ty: TypeIdx,
+    names: Rc<Vec<String>>,
+}
+
+impl HostObject for ListAvailItems {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        Err(refuse_in(PARAMS, catalog_member(self.ty, m, false)))
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(refuse_in(PARAMS, catalog_member(self.ty, m, false)))
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        match catalog_member(self.ty, m, true) {
+            "Find" => match bsl_stdlib::bind::arg_value(ex, args.first())? {
+                Value::String(s) => Ok(list_parameter(&self.names, &s.to_string_lossy())),
+                _ => Err(refuse_in(PARAMS, "Элементы.Найти: не строка")),
+            },
+            "Count" => Ok(Value::from(
+                i64::try_from(self.names.len()).unwrap_or(i64::MAX),
+            )),
+            other => Err(refuse_in(PARAMS, &format!("Элементы.{other}"))),
+        }
     }
 }
 
@@ -1340,7 +1628,17 @@ impl HostObject for AvailParams {
         Ok(Some(bsl_prim::Str::from(name)))
     }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
-        Err(refuse_in(PARAMS, catalog_member(self.ty, m, false)))
+        let en = catalog_member(self.ty, m, false);
+        if let (AvailParamsKind::List(names), "Items") = (&self.kind, en)
+            && let Some(ty) =
+                platform_catalog::catalog().find_type("DataCompositionAvailableParameterCollection")
+        {
+            return Ok(Value::Object(Rc::new(ListAvailItems {
+                ty,
+                names: names.clone(),
+            })));
+        }
+        Err(refuse_in(PARAMS, en))
     }
     fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
         Err(refuse_in(PARAMS, catalog_member(self.ty, m, false)))
@@ -1354,7 +1652,7 @@ impl HostObject for AvailParams {
                         AvailParamsKind::Output(_) => {
                             Err(bsl_stdlib::bind::type_mismatch(1).into())
                         }
-                        AvailParamsKind::Schema(_) => Err(refuse_in(
+                        AvailParamsKind::Schema(_) | AvailParamsKind::List(_) => Err(refuse_in(
                             PARAMS,
                             "НайтиПараметр: не параметр компоновки данных",
                         )),
@@ -1368,6 +1666,12 @@ impl HostObject for AvailParams {
                         find_parameter(ex, schema, &name)
                     }
                     AvailParamsKind::Output(predefined) => find_output_parameter(predefined, &name),
+                    AvailParamsKind::List(names) => {
+                        if name.contains('.') {
+                            return Ok(Value::Undefined);
+                        }
+                        Ok(list_parameter(names, &name))
+                    }
                 }
             }
             other => Err(refuse_in(PARAMS, other)),

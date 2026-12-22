@@ -1293,28 +1293,28 @@ pub(crate) fn list_roots(body: &[u8]) -> Vec<(i64, String)> {
 }
 
 fn ref_type_from_objname(root: Node) -> Option<TypeName> {
-    for c in root.children().filter(|c| is(*c, NS_WS, "objname")) {
-        let Some(text) = c.text() else { continue };
-        let Some((kind, name)) = text.split_once('.') else {
-            continue;
-        };
-        let ref_kind = match kind {
-            "Catalog" => "CatalogRef",
-            "Document" => "DocumentRef",
-            "ChartOfCharacteristicTypes" => "ChartOfCharacteristicTypesRef",
-            "ChartOfAccounts" => "ChartOfAccountsRef",
-            "ChartOfCalculationTypes" => "ChartOfCalculationTypesRef",
-            "BusinessProcess" => "BusinessProcessRef",
-            "Task" => "TaskRef",
-            "ExchangePlan" => "ExchangePlanRef",
-            _ => continue,
-        };
-        return Some(TypeName::new(
-            crate::value::NS_CONFIG,
-            &format!("{ref_kind}.{name}"),
-        ));
-    }
-    None
+    root.children()
+        .filter(|c| is(*c, NS_WS, "objname"))
+        .find_map(|c| ref_type_of_objname(c.text()?))
+}
+
+pub(crate) fn ref_type_of_objname(text: &str) -> Option<TypeName> {
+    let (kind, name) = text.split_once('.')?;
+    let ref_kind = match kind {
+        "Catalog" => "CatalogRef",
+        "Document" => "DocumentRef",
+        "ChartOfCharacteristicTypes" => "ChartOfCharacteristicTypesRef",
+        "ChartOfAccounts" => "ChartOfAccountsRef",
+        "ChartOfCalculationTypes" => "ChartOfCalculationTypesRef",
+        "BusinessProcess" => "BusinessProcessRef",
+        "Task" => "TaskRef",
+        "ExchangePlan" => "ExchangePlanRef",
+        _ => return None,
+    };
+    Some(TypeName::new(
+        crate::value::NS_CONFIG,
+        &format!("{ref_kind}.{name}"),
+    ))
 }
 
 pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows> {
@@ -1562,6 +1562,7 @@ pub enum Position {
         parent: Option<Ref>,
     },
     CancelFlat(Ref),
+    Changed,
     RefreshTop,
     AtRecord(RecordKey),
     Applied(Ref),
@@ -1713,6 +1714,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
     }
     let source = match &q.position {
         Position::Shown
+        | Position::Changed
         | Position::LastRow(_)
         | Position::Ordered(..)
         | Position::FirstRow
@@ -1758,6 +1760,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         Position::After(After::Group(_)) => a.push_str(" showTree=\"true\" level=\"-1\""),
         Position::After(After::Record(_))
         | Position::Shown
+        | Position::Changed
         | Position::FirstRow
         | Position::LastRow(_)
         | Position::RefreshTop => a.push_str(" level=\"-1\""),
@@ -1775,6 +1778,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             | Position::GroupedAt(_)
             | Position::AtRecord(_)
             | Position::RefreshTop
+            | Position::Changed
             | Position::Ordered(..)
     );
     match (&q.settings, &f.descr.digest) {
@@ -1877,6 +1881,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         | Position::FirstRow
         | Position::LastRow(_)
         | Position::RefreshTop
+        | Position::Changed
         | Position::Shown
         | Position::Parent(_)
         | Position::InGroup(..)
@@ -2904,6 +2909,58 @@ impl<R: RandomSource> Session<R> {
             run.replace_list_portion(table, &portion);
         }
         set_first_list_row(run, table, from_end);
+        Ok(true)
+    }
+
+    pub fn form_list_reread(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+    ) -> Result<bool, SessionError> {
+        let current = run.current().table(table).cloned();
+        if current
+            .as_ref()
+            .is_some_and(|t| t.row.is_some() || t.record.is_some() || t.group.is_some())
+        {
+            return Err(SessionError::Form(crate::formcall::FormError::Refused(
+                format!(
+                    "{}: the rows of a list its settings changed on the client are read again around its current row \
+                 (not observed)",
+                    run.item(table).map_or("the table", |i| i.name.as_str())
+                ),
+            )));
+        }
+        let kept = run.list_form(table);
+        let shown = kept.is_none();
+        let Some(form) = kept.or_else(|| run.shown_list_form(table)) else {
+            return Ok(false);
+        };
+        let types = run.list_type_index();
+        let pending = run.take_list_pending_settings(form.data_path);
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: false,
+            page: 42,
+            position: Position::Changed,
+            settings: pending.as_deref().map(|s| (s, form.changes_version)),
+            period: form.period.as_ref(),
+            refresh: true,
+            choice_mode: run.table_choice_mode(table),
+        };
+        let req = crate::body::zstd_compress(&dlist_query(&q));
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step("dlist", "POST", "/e1cib/dlist?cmd=query", &h, &req, &[200])?;
+        let decoded = Self::decoded(&resp)?;
+        let portion = parse_dlist_described(&decoded, &types)?;
+        if shown {
+            if let Some(list) = list_of_portion(table, &portion) {
+                run.add_list(list);
+            }
+        } else {
+            run.replace_list_portion(table, &portion);
+        }
+        run.set_list_order_read(table);
         Ok(true)
     }
 

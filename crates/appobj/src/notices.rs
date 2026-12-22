@@ -141,7 +141,24 @@ impl Manager {
                 Some(numbers)
             }
         };
-        let body = notification_json(&key, &data).map_err(|what| self.refuse(&what))?;
+        let variant = ex.script_variant();
+        let runtime = ex.runtime();
+        let ty = |v: &Value| {
+            let name = runtime.types().name(v.type_id(), variant).to_string();
+            let mut text = name;
+            let mut e = bsl_vm::error_info_of(v);
+            while let Some(info) = e {
+                text.push_str(&format!(
+                    " «{}» ({}, line {})",
+                    info.description.to_string_lossy(),
+                    info.module_name.to_string_lossy(),
+                    info.line
+                ));
+                e = info.cause.clone();
+            }
+            text
+        };
+        let body = notification_json(&key, &data, &ty).map_err(|what| self.refuse(&what))?;
         let missing = self.app.notices.send(to.as_deref(), &body);
         if !missing.is_empty() {
             eprintln!(

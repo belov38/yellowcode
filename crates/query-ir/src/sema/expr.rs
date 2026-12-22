@@ -1623,10 +1623,14 @@ impl<'scope> Analyzer<'scope> {
                 let at = ast_arg.map_or(name.start, root_at);
                 self.wrong_param(mem::Argument::Func(f), at)
             })?;
-        let recipe = if let (Func::Min | Func::Max, Some(a)) = (f, arg.as_ref()) {
-            rules::TypeResult::WithoutNull(&a.ty)
-        } else {
-            recipe
+        let field_scale = self.opts.dcs_scale
+            && matches!(f, Func::Sum | Func::Avg)
+            && matches!(ast_arg.map(|a| &a.kind), Some(ast::ExprKind::Path(_)))
+            && checked.as_deref().is_some_and(|t| t.only_number());
+        let recipe = match (f, arg.as_ref()) {
+            (Func::Min | Func::Max, Some(a)) => rules::TypeResult::WithoutNull(&a.ty),
+            (_, Some(a)) if field_scale => rules::TypeResult::WithoutNull(&a.ty),
+            _ => recipe,
         };
         let res = self.scalar_type(mem::type_result(self.memory, recipe)?);
         drop(checked);

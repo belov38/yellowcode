@@ -309,6 +309,7 @@ mngcore:IDS_FS_PARENT_SEANCE_NOT_FOUND_OR_EXPIRED_URL	Недействитель
 mngcore:IDS_FS_UNSERIALIZABLE_VALUE	Переданное значение не может быть помещено во временное хранилище	The transferred value cannot be located in the temporary storage
 mngcore:IDS_JSON_INVALID_PROPERTY_NAME	Недопустимое имя свойства: '%s' для чтения JSON в объект %s	Invalid property name %s is encountered when reading JSON data to a %s object
 mngcore:IDS_JSON_UNSUPPORTED_VALUE_TYPE	Значение содержит данные недопустимых типов.	Value contains data of invalid types.
+moxel:IDS_DISP_E_GROUPNOTSTARTED	Группа не начата	Group not started
 xdto:IDS_XDTOEXCEPTION_ABSTRACTTYPE_NAMED	Попытка создания объекта абстрактного типа '%s'	Attempt to create abstract type object '%s'
 xdto:IDS_XDTOEXCEPTION_OUTOFBOUNDS	Индекс выходит за границы диапазона	Index exceeds range limits
 xdto:IDS_XDTOEXCEPTION_SERIALIZATION	Ошибка преобразования данных XDTO	Error converting XDTO data

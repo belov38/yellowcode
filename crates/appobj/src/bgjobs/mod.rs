@@ -252,8 +252,12 @@ impl Manager {
         let params = self.params(ex, args, member)?;
         let key = self.text_arg(ex, args, 2, member, "Ключ")?;
         let description = self.text_arg(ex, args, 3, member, "Наименование")?;
-        let (user, parent) = match call_ctx(ex) {
-            Some(c) => (c.sess.user().clone(), c.sess.number()),
+        let (user, parent, parent_temp) = match call_ctx(ex) {
+            Some(c) => (
+                c.sess.user().clone(),
+                c.sess.number(),
+                c.sess.temp.job_side(),
+            ),
             None => return Err(crate::session_info::outside_call().into()),
         };
         let begin = run::local_now(ex).ok_or_else(|| self.refuse("ТекущаяДата"))?;
@@ -276,6 +280,7 @@ impl Manager {
             module: target.module,
             method: target.method,
             args: params,
+            parent_temp: Some(parent_temp),
         };
         if let Err(e) = host.start(start) {
             record.finish(
@@ -364,7 +369,7 @@ impl Manager {
             {
                 return Err(HostError::text(NOT_SERIALIZABLE, NOT_SERIALIZABLE).into());
             }
-            match SharedValue::from_value_in(ex, item)? {
+            match crate::transfer::shared_copy(ex, item)? {
                 Some(s) => out.push(s),
                 None => {
                     let name = platform_type(ex, item)
@@ -392,11 +397,10 @@ impl Manager {
         match arg_value(ex, args, i)? {
             Value::String(s) => Ok(s.to_string_lossy()),
             Value::Undefined => Ok(String::new()),
-            v @ Value::Number(_) => match ex.call_global("Строка", &mut [Arg::Val(v)])? {
+            v => match ex.call_global("Строка", &mut [Arg::Val(v)])? {
                 Value::String(s) => Ok(s.to_string_lossy()),
                 _ => Err(self.refuse(&format!("{member}: {what}")).into()),
             },
-            _ => Err(self.refuse(&format!("{member}: {what} не Строка")).into()),
         }
     }
 

@@ -2,17 +2,18 @@ use std::mem::size_of;
 
 use bsl_prim::{BslDate, Number};
 use ibschema::columns::{ColRole, ColType, Column, Part};
-use ibschema::storage::{FieldId, TableInfo};
+use ibschema::storage::{FieldId, TableId, TableInfo};
 use ibschema::values::{RefId, Uuid16, type_code};
 use query_ir::{ExecError, QValue};
 
 use super::MemBudget;
 use crate::key::Key;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BalanceHashSpec {
     pub dim_order: Option<Vec<usize>>,
     pub selected_resources: Vec<usize>,
+    pub cond: Vec<query_ir::PExpr>,
 }
 
 const INITIAL_BUCKETS: usize = 1024;
@@ -433,4 +434,74 @@ impl<V> DbengHashTable<V> {
         mem.shrink(bytes);
         out
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KeyHash {
+    Field(FieldId),
+    Date,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GroupOrderSpec {
+    pub table: TableId,
+    pub keys: Vec<(usize, KeyHash)>,
+    pub filtered: Vec<FieldId>,
+}
+
+impl GroupOrderSpec {
+    pub(crate) fn supported(&self, table: &TableInfo) -> bool {
+        let leads = |f: &FieldId| {
+            table
+                .indexes
+                .iter()
+                .any(|x| !x.absent && x.fields.get(x.prefix) == Some(f))
+        };
+        !self.filtered.iter().any(leads)
+            && self.keys.iter().all(|(_, k)| match k {
+                KeyHash::Field(f) => field_hash_supported(table, *f),
+                KeyHash::Date => true,
+            })
+    }
+
+    pub(crate) fn hash(&self, table: &TableInfo, row: &[QValue]) -> Option<u32> {
+        let mut h = 0u32;
+        for (pos, k) in &self.keys {
+            let v = row.get(*pos)?;
+            h = match k {
+                KeyHash::Field(f) => hash_field(h, table, *f, v)?,
+                KeyHash::Date => match v {
+                    QValue::Date(d) => mix(h, hv_date(*d)),
+                    _ => return None,
+                },
+            };
+        }
+        Some(h)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StagedSpec {
+    pub keys: Vec<query_ir::PExpr>,
+    pub order: GroupOrderSpec,
+    pub components: Vec<(usize, usize)>,
+    pub cond: Vec<query_ir::PExpr>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RegOrder {
+    Balance(BalanceHashSpec),
+    Staged(StagedSpec),
+    Sorted(super::sorted_table::SortedSpec),
+}
+
+pub(crate) fn list_order(hashes: &[u32], mem: &MemBudget<'_>) -> Result<Vec<usize>, ExecError> {
+    let mut ht = DbengHashTable::new(mem)?;
+    for (i, h) in hashes.iter().enumerate() {
+        if let Err(e) = ht.insert_new(*h, Vec::new(), i, 0, mem) {
+            ht.free(mem);
+            return Err(e);
+        }
+    }
+    Ok(ht.into_values_ordered(mem))
 }

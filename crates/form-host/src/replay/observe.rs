@@ -1986,6 +1986,18 @@ fn total_text(view: &FormView, path: &str) -> Option<String> {
 }
 
 fn collection_text(view: &FormView, path: &str) -> Option<String> {
+    if !path.contains('.')
+        && view.attributes.iter().any(|a| {
+            matches!(a.value, AttrValue::Rows { .. })
+                && a.attribute
+                    .field
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| crate::names::same(n, path))
+        })
+    {
+        return Some("ДанныеФормыКоллекция".to_string());
+    }
     let (first, table) = path.split_once('.')?;
     if table.contains('.') {
         return None;
@@ -2252,6 +2264,13 @@ fn user_setting_text(view: &FormView, path: &str) -> Option<String> {
         "VALUE" => {
             const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
             if let Some(r) = child("right") {
+                let by_list = matches!(
+                    child("comparisonType").and_then(|c| c.text()),
+                    Some("InList" | "NotInList" | "InListByHierarchy" | "NotInListByHierarchy")
+                );
+                if by_list && r.text() == Some("00000000-0000-0000-0000-000000000000") {
+                    return Some("<Пустое значение>".into());
+                }
                 if r.text() == Some("00000000-0000-0000-0000-000000000000")
                     || r.attribute((XSI, "nil")) == Some("true")
                 {
@@ -2982,6 +3001,20 @@ fn in_hidden_group(cx: &Cx<'_>, it: &FormItem) -> bool {
     false
 }
 
+fn any_ancestor_hidden(cx: &Cx<'_>, it: &FormItem) -> bool {
+    let mut parent = it.parent;
+    while let Some(id) = parent {
+        let Some(p) = cx.items.iter().find(|i| i.id == id) else {
+            return false;
+        };
+        if !p.visible || p.user_visible == Some(false) {
+            return true;
+        }
+        parent = p.parent;
+    }
+    false
+}
+
 fn bar_or_table_read_only(cx: &Cx<'_>, it: &FormItem) -> bool {
     let mut parent = it.parent;
     while let Some(id) = parent {
@@ -3032,6 +3065,21 @@ pub(crate) fn hidden_for_input(app: &Application, view: &FormView) -> Vec<i64> {
         .filter_map(|n| view.item_states.iter().find(|it| it.name == n))
         .map(|it| it.id)
         .collect()
+}
+
+fn second_in_cell(cx: &Cx<'_>, it: &FormItem) -> bool {
+    let Some(parent) = it.parent.and_then(|p| cx.items.iter().find(|i| i.id == p)) else {
+        return false;
+    };
+    if parent.grouping.as_deref() != Some("InCell") {
+        return false;
+    }
+    let text = |i: &FormItem| matches!(i.kind.as_deref(), Some("LabelField" | "InputField"));
+    let first = cx
+        .items
+        .iter()
+        .find(|i| i.parent == Some(parent.id) && i.tag == "field" && i.visible && text(i));
+    text(it) && first.is_some_and(|f| f.id != it.id)
 }
 
 fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
@@ -3109,6 +3157,12 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
             return J::Null;
         };
         if it.kind.as_deref() == Some("PictureField") {
+            continue;
+        }
+        if layout.is_some_and(|l| l.has_typed_elems() && !l.has_form_item(&it.name)) {
+            continue;
+        }
+        if second_in_cell(cx, it) {
             continue;
         }
         let is_first_col = first_visible_col;
@@ -3585,8 +3639,23 @@ fn off_layout(cx: &Cx<'_>, it: &FormItem) -> bool {
                 "button" if matches!(it.kind.as_deref(), Some("UsualButton" | "Hyperlink")) => {
                     !l.has_form_item(&it.name)
                 }
+                "group" if it.kind.as_deref() == Some("Page") => {
+                    l.has_typed_elems() && !l.has_form_item(&it.name)
+                }
                 _ => false,
             })
+        || dead_page(cx, it)
+}
+
+fn dead_page(cx: &Cx<'_>, it: &FormItem) -> bool {
+    it.tag == "group"
+        && it.kind.as_deref() == Some("Page")
+        && !it.created
+        && cx
+            .items
+            .iter()
+            .any(|c| c.parent == Some(it.id) && !c.predefined)
+        && shown_children(cx, it).next().is_none()
 }
 
 fn view_mode_table_off_layout(cx: &Cx<'_>, it: &FormItem) -> bool {
@@ -3984,7 +4053,16 @@ fn group_has_element(cx: &Cx<'_>, d: &Item) -> bool {
         return v;
     }
     if live_fixed_width {
-        return true;
+        let own = item.and_then(|g| g.width).unwrap_or(0);
+        let filled = item.is_some_and(|g| {
+            shown_children(cx, g).any(|c| {
+                c.tag == "group"
+                    && c.kind.as_deref() == Some("UsualGroup")
+                    && c.hor_stretch == Some(false)
+                    && c.width.is_some_and(|w| w >= own)
+            })
+        });
+        return !filled;
     }
     !v85 && horizontal && item.is_some_and(|g| child_rows(cx, g).filter(|r| *r >= 2).count() >= 2)
 }
@@ -4827,10 +4905,31 @@ fn walk_live(
             continue;
         }
         if it.tag == "addition" {
-            let string = kind == "Отображение строки поиска" && !platform_form(cx);
+            let live = match cx.view.layout.as_ref() {
+                Some(l) if l.has_typed_elems() => {
+                    l.has_form_item(&it.name)
+                        && it.visible
+                        && !in_hidden_group(cx, it)
+                        && !any_ancestor_hidden(cx, it)
+                        && !in_collapsed(cx, it)
+                }
+                _ => !platform_form(cx),
+            };
+            let string = kind == "Отображение строки поиска" && live;
+            let title = it
+                .title
+                .clone()
+                .or_else(|| {
+                    cx.view
+                        .layout
+                        .as_ref()
+                        .and_then(|l| l.titles.get(&it.name))
+                        .cloned()
+                })
+                .unwrap_or_else(|| it.name.clone());
             out.push(json!({
                 "d": depth, "t": t, "name": it.name, "kind": kind,
-                "title": it.title.clone().unwrap_or_else(|| it.name.clone()),
+                "title": title,
                 "visible": false,
                 "enabled": if string { J::Null } else { json!(false) },
                 "readonly": if string { J::Null } else { json!(true) },
@@ -4856,8 +4955,14 @@ fn walk_live(
             it.tag.as_str(),
             "searchStringRepresentationRef" | "viewStatusRepresentationRef" | "searchControlRef"
         );
-        let in_off_layout_table =
-            in_table && table_of(cx, it).is_some_and(|(table, _)| off_layout(cx, table));
+        let in_off_layout_table = in_table
+            && table_of(cx, it).is_some_and(|(table, _)| {
+                off_layout(cx, table)
+                    || !table.visible
+                    || in_hidden_group(cx, table)
+                    || any_ancestor_hidden(cx, table)
+                    || in_collapsed(cx, table)
+            });
         let off_column = item_off_layout
             && in_table
             && it.tag == "field"
@@ -4891,10 +4996,12 @@ fn walk_live(
         let bar_group = matches!(it.kind.as_deref(), Some("Popup" | "ButtonGroup"))
             && under_bar_or_table(cx, it);
         let hidden_own_page = it.kind.as_deref() == Some("Page") && !it.visible;
+        let bar_button = t == "button" && under_bar_or_table(cx, it);
         let hidden = ((!it.visible || folded)
             && !in_table
             && !plain_platform_group
             && !bar_group
+            && !bar_button
             && !matches!(
                 kind,
                 "Кнопка командной панели" | "Гиперссылка командной панели" | "Страница"
@@ -5005,6 +5112,7 @@ fn walk_live(
         let show_title_off = it.kind.as_deref() == Some("UsualGroup")
             && (it.show_title == Some(false)
                 || d_item.is_some_and(|d| d.props.show_title == Some(false)));
+        let hidden_usual_group = in_hidden && it.kind.as_deref() == Some("UsualGroup");
         let vis = if show_title_off && !off {
             it.visible
         } else {
@@ -5012,6 +5120,7 @@ fn walk_live(
                 && !veiled
                 && !user_hidden_group
                 && !bar_off
+                && !hidden_usual_group
                 && it.visible
                 && shown_page(cx, it)
         };
@@ -5167,7 +5276,21 @@ fn walk_live(
             );
         }
         if t == "table" {
-            let row = row_of(cx, it, out.get(at + 1..).unwrap_or_default());
+            let disabled = out
+                .get(at)
+                .is_some_and(|o| o["visible"] == json!(true) && o["enabled"] == json!(false));
+            let row = if disabled {
+                let text =
+                    crate::proto::platform_text("testbase:IDS_TESTBASE_ERROR_DESCR_DISABLED")
+                        .unwrap_or_default();
+                let title = out
+                    .get(at)
+                    .and_then(|o| o["title"].as_str())
+                    .unwrap_or_default();
+                json!(format!("error: {text}({title})"))
+            } else {
+                row_of(cx, it, out.get(at + 1..).unwrap_or_default())
+            };
             if let Some(J::Object(o)) = out.get_mut(at) {
                 o.insert("row".into(), row);
             }

@@ -90,6 +90,7 @@ const ID_PREFIX: &str = "urn:module:md:";
 const ID_PREFIX_EXTENSION: &str = "urn:module:extnmd:";
 const ID_PREFIX_PROCESSOR: &str = "urn:module:extmd:";
 const ID_PREFIX_SYSTEM_FORM: &str = "urn:module:sysform:";
+const ID_PREFIX_SYSTEM: &str = "urn:module:system:";
 const ID_EXTENSION: &str = ";extension='";
 const ID_URL: &str = ";url='";
 const ID_PROPERTY: &str = "@property='";
@@ -101,7 +102,10 @@ impl ModuleId {
         let bad = || ModulesError::BadId(raw.to_string());
         let (rest, of_extension, of_processor) = if let Some(r) = raw.strip_prefix(ID_PREFIX) {
             (r, false, false)
-        } else if let Some(r) = raw.strip_prefix(ID_PREFIX_SYSTEM_FORM) {
+        } else if let Some(r) = raw
+            .strip_prefix(ID_PREFIX_SYSTEM_FORM)
+            .or_else(|| raw.strip_prefix(ID_PREFIX_SYSTEM))
+        {
             (r, false, false)
         } else if let Some(r) = raw.strip_prefix(ID_PREFIX_PROCESSOR) {
             (r, false, true)
@@ -559,10 +563,12 @@ fn module_ids(n: Node) -> Result<FormModuleIds, ModulesError> {
         answer: FORM,
         field: format!("{TAG} {field}"),
     };
-    let module_name = name
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| missing("moduleName"))?;
     let context = context.ok_or_else(|| missing("contextModuleId"))?;
+    let module_name = match name.filter(|t| !t.is_empty()) {
+        Some(n) => n,
+        None if context.to_string().starts_with(ID_PREFIX_SYSTEM) => String::new(),
+        None => return Err(missing("moduleName").into()),
+    };
     check_part(&context, "3", "contextModuleId")?;
     if let Some(wo) = &wo {
         check_part(wo, "4", "woContextModuleId")?;

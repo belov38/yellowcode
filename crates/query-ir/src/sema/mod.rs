@@ -10,7 +10,7 @@ pub(crate) mod select;
 pub mod stats;
 pub(crate) mod vt;
 
-pub use batch::{analyze_batch_static, find_parameters};
+pub use batch::{analyze_batch_static, dcs_format_scales, find_parameters};
 
 pub fn query_column_types(q: &tir::Query) -> Vec<crate::types::QType> {
     select::column_types(q)
@@ -64,6 +64,7 @@ pub(crate) struct ManagedAnalyzeOptions<'a> {
 pub(crate) struct AnalyzerOptions {
     pub mode: AnalyzeMode,
     pub inter: bool,
+    pub dcs_scale: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -256,6 +257,7 @@ impl<'a> Analyzer<'a> {
             opts: AnalyzerOptions {
                 mode: opts.mode,
                 inter: opts.inter,
+                dcs_scale: false,
             },
             levels: crate::managed::ScratchVec::default(),
             frames: crate::managed::ScratchVec::default(),

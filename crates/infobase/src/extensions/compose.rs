@@ -507,13 +507,14 @@ impl PreparedCompose {
         let schema = merged_schema(schema, extension)?;
         let (rollback, templates) = self.additions.apply_in_place(main)?;
         let built_res: Result<Built, String> = (|| {
-            let built = rules::build(
+            let built = rules::build_on(
                 main,
                 &mut names,
                 base,
                 &RulesOptions {
                     skip_unsupported: false,
                 },
+                &schema,
             )
             .map_err(|e| format!("the rules of the model with the extensions: {e}"))?;
             if !built.allocated.is_empty() {
@@ -667,13 +668,14 @@ impl<'l> PreparedMeteredCompose<'l> {
         let built_res: Result<Built, ComposeError> = (|| {
             let rules_bytes = model::PER_RULES_BYTE.saturating_mul(merged_len);
             guard.grow(rules_bytes)?;
-            let built = rules::build(
+            let built = rules::build_on(
                 main,
                 &mut names,
                 base,
                 &RulesOptions {
                     skip_unsupported: false,
                 },
+                &charged_schema,
             )
             .map_err(|e| from_err("the rules of the model with the extensions", e))?;
             if !built.allocated.is_empty() {

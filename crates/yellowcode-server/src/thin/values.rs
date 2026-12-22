@@ -38,7 +38,16 @@ fn type_name(ex: &mut Execution, v: &Value) -> String {
 }
 
 pub fn to_wire(ex: &mut Execution, cfg: &Configuration, v: &Value) -> Converted<w::Value> {
-    to_wire_at(ex, cfg, v, 0)
+    to_wire_at(ex, cfg, v, 0, None)
+}
+
+pub fn to_wire_in(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    v: &Value,
+    place: &super::raised::Place<'_>,
+) -> Converted<w::Value> {
+    to_wire_at(ex, cfg, v, 0, Some(place))
 }
 
 fn to_wire_at(
@@ -46,6 +55,7 @@ fn to_wire_at(
     cfg: &Configuration,
     v: &Value,
     depth: usize,
+    place: Option<&super::raised::Place<'_>>,
 ) -> Converted<w::Value> {
     Ok(Ok(match v {
         Value::Undefined => w::Value::Undefined,
@@ -73,7 +83,7 @@ fn to_wire_at(
             }
         }
         Value::Type(_) => return Ok(Err("a value of the type Тип".into())),
-        Value::Object(_) => return object_to_wire(ex, cfg, v, depth),
+        Value::Object(_) => return object_to_wire(ex, cfg, v, depth, place),
     }))
 }
 
@@ -82,7 +92,14 @@ fn object_to_wire(
     cfg: &Configuration,
     v: &Value,
     depth: usize,
+    place: Option<&super::raised::Place<'_>>,
 ) -> Converted<w::Value> {
+    if let (Some(info), Some(place)) = (bsl_vm::error_info_of(v), place) {
+        return Ok(match super::raised::value(&info, place) {
+            Ok(x) => Ok(w::Value::ErrorInfo(Some(x))),
+            Err(e) => Err(format!("a value of the type Информация об ошибке: {e}")),
+        });
+    }
     let collection = bsl_stdlib::array_items(v).is_some()
         || bsl_stdlib::structure_fields(v).is_some()
         || bsl_stdlib::map_pairs(v).is_some()
@@ -97,7 +114,7 @@ fn object_to_wire(
     if let Some(items) = bsl_stdlib::value_list_items(v) {
         let mut out = w::WireValueList::default();
         for (val, pres, check) in items {
-            let wire_val = match to_wire_at(ex, cfg, &val, depth)? {
+            let wire_val = match to_wire_at(ex, cfg, &val, depth, place)? {
                 Ok(x) => x,
                 Err(e) => return Ok(Err(e)),
             };
@@ -113,7 +130,7 @@ fn object_to_wire(
     if let Some(items) = bsl_stdlib::array_items(v) {
         let mut out = Vec::with_capacity(items.len());
         for item in &items {
-            match to_wire_at(ex, cfg, item, depth)? {
+            match to_wire_at(ex, cfg, item, depth, place)? {
                 Ok(x) => out.push(x),
                 Err(e) => return Ok(Err(e)),
             }
@@ -131,7 +148,7 @@ fn object_to_wire(
             w::Structure::new()
         };
         for (key, item) in &fields {
-            let item = match to_wire_at(ex, cfg, item, depth)? {
+            let item = match to_wire_at(ex, cfg, item, depth, place)? {
                 Ok(x) => x,
                 Err(e) => return Ok(Err(e)),
             };
@@ -149,8 +166,8 @@ fn object_to_wire(
         };
         for (key, item) in &pairs {
             let (key, item) = match (
-                to_wire_at(ex, cfg, key, depth)?,
-                to_wire_at(ex, cfg, item, depth)?,
+                to_wire_at(ex, cfg, key, depth, place)?,
+                to_wire_at(ex, cfg, item, depth, place)?,
             ) {
                 (Ok(k), Ok(i)) => (k, i),
                 (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),

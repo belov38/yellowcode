@@ -127,6 +127,7 @@ enum ListMember {
     Delete,
     SortByPresentation,
     FillChecks,
+    LoadValues,
 }
 
 const LIST_MEMBERS: &[(&str, &str, ListMember)] = &[
@@ -142,6 +143,7 @@ const LIST_MEMBERS: &[(&str, &str, ListMember)] = &[
         ListMember::SortByPresentation,
     ),
     ("заполнитьпометки", "fillchecks", ListMember::FillChecks),
+    ("загрузитьзначения", "loadvalues", ListMember::LoadValues),
 ];
 
 fn mark_checks(bridge: &Shared, o: &Origin) {
@@ -246,6 +248,44 @@ impl ListObject {
         }
         out.set_last_id(old.last_id()).map_err(|e| e.to_string())?;
         Ok(out)
+    }
+
+    fn load_values(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<VmValue> {
+        let v = match args.first() {
+            Some(a) => arg_value(ex, a).map_err(CallError::Exc)?,
+            None => VmValue::Undefined,
+        };
+        if bsl_stdlib::is_fixed_array(&v) {
+            return Err(refuse(ex, "ЗагрузитьЗначения: a fixed array"));
+        }
+        let Some(values) = bsl_stdlib::array_items(&v) else {
+            return Err(bsl_stdlib::bind::type_mismatch(1).into());
+        };
+        if !self.list.borrow().value_type.is_empty() {
+            return Err(refuse(
+                ex,
+                "ЗагрузитьЗначения: a list with its own ТипЗначения",
+            ));
+        }
+        if values.is_empty() && self.list.borrow().items().is_empty() {
+            return Ok(VmValue::Undefined);
+        }
+        let mut items = Vec::with_capacity(values.len());
+        for value in &values {
+            let value =
+                from_vm(ex, value).map_err(|e| refuse(ex, &format!("ЗагрузитьЗначения: {e}")))?;
+            items.push(ListItem::new(value));
+        }
+        let mut l = self
+            .rebuilt(Vec::new())
+            .map_err(|e| refuse(ex, &format!("ЗагрузитьЗначения: {e}")))?;
+        for item in items {
+            l.push(item)
+                .map_err(|e| HostError::text(&e.to_string(), &e.to_string()))?;
+        }
+        *self.list.borrow_mut() = l;
+        self.changed()?;
+        Ok(VmValue::Undefined)
     }
 
     fn add(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<VmValue> {
@@ -398,6 +438,7 @@ impl HostObject for ListObject {
             ListMember::Delete => (false, 1, 1),
             ListMember::SortByPresentation => (false, 0, 1),
             ListMember::FillChecks => (false, 1, 1),
+            ListMember::LoadValues => (false, 1, 1),
         };
         Some(MemberKind::Method {
             is_function,
@@ -470,6 +511,7 @@ impl HostObject for ListObject {
             ListMember::Delete => self.delete(ex, args),
             ListMember::SortByPresentation => self.sort_by_presentation(ex, args),
             ListMember::FillChecks => self.fill_checks(ex, args),
+            ListMember::LoadValues => self.load_values(ex, args),
         }
     }
     fn index_get(&self, ex: &mut Execution, key: &VmValue) -> CallResult<VmValue> {

@@ -31,6 +31,7 @@ pub struct AppOpen {
 #[derive(Clone)]
 pub struct AppOptions {
     pub read_only_scope: Option<crate::ReadOnlyScope>,
+    pub unrestored_modules: Vec<String>,
     pub data_area: Option<crate::DataArea>,
     pub lock_timeout: Duration,
     pub compile_cache: Option<Arc<CompileCache>>,
@@ -53,6 +54,7 @@ pub struct AppOptions {
     pub machine: ServerMachine,
     pub server_name: String,
     pub separator_params_fixed: bool,
+    pub unstored_objects: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,6 +101,7 @@ impl Default for AppOptions {
     fn default() -> AppOptions {
         AppOptions {
             read_only_scope: None,
+            unrestored_modules: Vec::new(),
             data_area: None,
             lock_timeout: Duration::from_secs(20),
             compile_cache: None,
@@ -121,6 +124,7 @@ impl Default for AppOptions {
             machine: ServerMachine::default(),
             server_name: String::new(),
             separator_params_fixed: false,
+            unstored_objects: Vec::new(),
         }
     }
 }
@@ -326,6 +330,7 @@ pub struct Application {
     me: Weak<Application>,
     md: Mutex<Weak<crate::meta::MdCtx>>,
     write_epoch: AtomicU64,
+    vt_cache: Arc<query_exec::vt_cache::VtCache>,
     exclusive: Arc<crate::exclusive::ExclusiveState>,
     session_lock: Arc<crate::session_lock::SessionLockState>,
     auth_settings: Arc<crate::auth_settings::AuthState>,
@@ -383,7 +388,7 @@ impl Application {
                 why,
             });
         }
-        model.bind(o.store.storage())?;
+        model.bind_leaving(o.store.storage(), &o.options.unstored_objects)?;
         let compat = compat_of(&model)?;
         let rights = RightsMatrix::build(&model.config);
         let model = Arc::new(model);
@@ -398,6 +403,7 @@ impl Application {
         );
         let cache = o.options.compile_cache.clone().unwrap_or_default();
         let modules = Modules::new(names.clone(), cache, compat)
+            .with_unrestored(&model, &o.options.unrestored_modules)
             .with_extensions(&model, &o.options.extensions);
         let uuid1 = Uuid1Gen::new(o.options.uuid_node, Arc::new(SystemClock));
         let auth_settings = Arc::new(crate::auth_settings::AuthState::of_file(
@@ -426,6 +432,7 @@ impl Application {
             me: me.clone(),
             md: Mutex::new(Weak::new()),
             write_epoch: AtomicU64::new(0),
+            vt_cache: Default::default(),
             event_usages: Default::default(),
             exclusive: Default::default(),
             session_lock: Default::default(),
@@ -454,6 +461,10 @@ impl Application {
 
     pub fn write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn vt_cache(&self) -> &Arc<query_exec::vt_cache::VtCache> {
+        &self.vt_cache
     }
 
     pub fn bump_write_epoch(&self) {
@@ -651,6 +662,15 @@ impl Application {
         &self.auth_settings
     }
 
+    pub(crate) fn master_node_file(&self) -> std::result::Result<Option<Vec<u8>>, String> {
+        let source = self
+            .options
+            .params_source
+            .as_ref()
+            .ok_or_else(|| "PARAMS базы не читаются".to_string())?;
+        source.read("master.inf")
+    }
+
     pub(crate) fn ib_timezone(&self) -> &Arc<crate::ib_timezone::IbTimeZoneState> {
         &self.ib_timezone
     }
@@ -729,8 +749,13 @@ impl Application {
         let machine = self.options.machine.clone();
         bsl_stdlib::values::register_system_info(
             reg,
-            Some(Arc::new(move |_, name| match name {
+            Some(Arc::new(move |ex, name| match name {
                 "AppVariant" | "UserAgentInformation" => Some(bsl_vm::Value::from("")),
+                "ClientID" => Some(bsl_stdlib::values::new_uuid(
+                    crate::session::call_ctx(ex)
+                        .and_then(|c| c.sess.client_id)
+                        .unwrap_or([0; 16]),
+                )),
                 "PlatformType" => {
                     bsl_stdlib::api::system_enum_value("ТипПлатформы", &platform_type)
                 }
@@ -791,6 +816,7 @@ impl Application {
         crate::misc_globals::register(self, reg);
         crate::client_env::register(self, reg);
         crate::client_types::register(reg);
+        crate::client_iface::register(self, reg);
         crate::separation_mode::register(self, reg);
         crate::txn_globals::register(self, reg);
         crate::event_log::register(self, reg);
@@ -813,6 +839,7 @@ impl Application {
         crate::picture_lib::register(self, reg);
         crate::templates::register(self, reg);
         crate::addin::register(self, reg);
+        crate::new_object::register(self, reg);
         query::register(reg, query);
         dcs_objects::register(reg);
         sheet_doc::register(reg);
@@ -945,15 +972,26 @@ impl Application {
         start: SessionStart,
         hooks: &mut dyn SessionHooks,
     ) -> std::result::Result<SessionState, SessionError> {
+        self.start_session_of(ex, start, None, hooks)
+    }
+
+    pub(crate) fn start_session_of(
+        &self,
+        ex: &mut Execution,
+        start: SessionStart,
+        job: Option<Arc<crate::bgjobs::record::JobRecord>>,
+        hooks: &mut dyn SessionHooks,
+    ) -> std::result::Result<SessionState, SessionError> {
         let record = crate::exclusive::LiveSessionRecord {
             number: start.number,
             app: start.app,
             user: start.user.clone(),
             started_at: start.started_at,
-            job: None,
+            job: job.clone(),
             computer: start.computer.clone(),
         };
         let mut state = SessionState::new(start, self.model.session_params.len());
+        state.job = job;
         let presence = crate::exclusive::SessionPresence::new(&self.exclusive, record);
         if presence.blocked() {
             return Err(SessionError::Hook(
@@ -1090,6 +1128,18 @@ impl Application {
         ex: &mut Execution,
         m: ModuleRef,
     ) -> std::result::Result<bsl_vm::ModuleContext, Exception> {
+        if let (Some(storage), Some(app)) = (
+            self.modules
+                .name_of(m)
+                .and_then(|n| n.strip_prefix("ХранилищеНастроек."))
+                .and_then(|n| n.strip_suffix(".МодульМенеджера")),
+            self.arc(),
+        ) {
+            return Ok(match crate::settings_cfg::manager(&app, storage) {
+                Some(Value::Object(o)) => bsl_vm::ModuleContext::Object(o),
+                _ => bsl_vm::ModuleContext::None,
+            });
+        }
         let (Some(obj), Some(app)) = (self.modules.manager_of(m), self.arc()) else {
             return Ok(bsl_vm::ModuleContext::None);
         };

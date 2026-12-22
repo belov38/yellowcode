@@ -308,10 +308,23 @@ pub(crate) fn opening_elchs(
         .find(|o| o.kind == MdKind::Report && o.name == report)
         .ok_or_else(|| refuse(format!("no report {report}")))?;
     let mut out = String::new();
+    let described = |id: u32| super::elements::stored_report_prop(cfg, form_id, id);
+    let described_str = |id: u32| match described(id) {
+        Some(mdconf::forms::StoredProp::Str(s)) => Some(s),
+        _ => None,
+    };
     main_prop(&mut out, 22, &string(&o.id.to_string()));
     main_prop(&mut out, 8, &string(&format!("urn:form:md:14:{}", cfg.id)));
+    for (id, md) in [(9, 13), (10, 16), (11, 15)] {
+        let instance = format!("urn:form:md:{md}:{}", cfg.id);
+        if described_str(id).is_some_and(|d| d != instance) {
+            main_prop(&mut out, id, &string(&instance));
+        }
+    }
     let full_name = format!("Отчет.{report}");
-    if super::elements::description_report_name(cfg, desc, form_id) != full_name {
+    let described_name = described_str(12)
+        .unwrap_or_else(|| super::elements::description_report_name(cfg, desc, form_id));
+    if described_name != full_name {
         main_prop(&mut out, 12, &string(&full_name));
     }
     if let Some(k) = purpose {
@@ -345,10 +358,10 @@ pub(crate) fn opening_elchs(
         }
         Some(v) => {
             if let Some((name, presentation)) = current.or_else(|| v.first().cloned()) {
-                if name != "Основной" {
+                if name != described_str(13).as_deref().unwrap_or("Основной") {
                     main_prop(&mut out, 13, &string(&name));
                 }
-                if presentation != "Основной" {
+                if presentation != described_str(18).as_deref().unwrap_or("Основной") {
                     main_prop(&mut out, 18, &string(&presentation));
                 }
             }
@@ -359,7 +372,10 @@ pub(crate) fn opening_elchs(
     if let Some(u) = user.filter(|u| !u.from_parameter) {
         main_prop(&mut out, 15, &string(&u.key));
     }
-    let default = [("Основной".to_string(), "Основной".to_string())];
+    let default = match described(17) {
+        Some(mdconf::forms::StoredProp::StrList(items)) => items,
+        _ => vec![("Основной".to_string(), "Основной".to_string())],
+    };
     if let Some(v) = variants
         .as_ref()
         .filter(|v| !v.is_empty() && v[..] != default[..])
@@ -1282,6 +1298,16 @@ pub(crate) fn load_variant_elchs(
     let composer = ex
         .get_member(attr.2, "КомпоновщикНастроек")
         .map_err(|e| refuse(format!("the composer: {}", crate::proto::exc_text(&e))))?;
+    let settings = match dcs_objects::restore_variant_settings(ex, &composer, &settings) {
+        Ok(s) => s,
+        Err(e) => {
+            let e = ex.call_error(e);
+            return Err(refuse(format!(
+                "the variant: {}",
+                crate::proto::exc_text(&e)
+            )));
+        }
+    };
     ex.call_method(
         &composer,
         "ЗагрузитьНастройки",

@@ -38,6 +38,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("ПроверитьЗаполнение", "CheckFilling"),
     ("SaveDocument", "SaveDocument"),
     ("Прочитать", "Read"),
+    ("ПолучитьРежимОтображенияРезультата", "GetResultViewMode"),
     ("ВладелецФормы", "FormOwner"),
     ("КлючУникальности", "UniqueKey"),
     ("РежимОткрытияОкна", "WindowOpeningMode"),
@@ -64,7 +65,7 @@ const MEMBERS: &[(&str, &str)] = &[
 const ADD_PROP_VARIANT_MODIFIED: u32 = 14;
 const ADD_PROP_USER_SETTINGS_MODIFIED: u32 = 16;
 
-const FIRST_PROPERTY: usize = 13;
+const FIRST_PROPERTY: usize = 14;
 
 pub(super) const MEMBER_BASE: u32 = 1 << 20;
 
@@ -81,7 +82,11 @@ pub(super) fn member_for_form(run: &onec_client::FormRun, name: &str) -> Option<
     let m = member(name)?;
     let class = run.opened_form().class.as_deref();
     match name_of(m) {
-        "ВариантМодифицирован" if class != Some("report") => None,
+        "ВариантМодифицирован" | "ПолучитьРежимОтображенияРезультата"
+            if class != Some("report") =>
+        {
+            None
+        }
         "ПользовательскиеНастройкиМодифицированы"
             if !matches!(class, Some("report" | "settingsComposer")) =>
         {
@@ -128,6 +133,7 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
         "ВыбратьИзМенюАсинх" => (true, 1, 2),
         "ОтобразитьИзменениеДанных" => (false, 1, 2),
         "ПроверитьЗаполнение" => (true, 0, 0),
+        "ПолучитьРежимОтображенияРезультата" => (true, 0, 0),
         "SaveDocument" => (true, 0, 1),
         _ => (false, 0, 0),
     };
@@ -315,9 +321,10 @@ fn run_event(
         FormEvent::OnOpen | FormEvent::BeforeWrite => (Some(0), None),
         FormEvent::BeforeClose => (Some(0), Some(3)),
         FormEvent::ChoiceProcessing => (None, Some(2)),
-        FormEvent::OnClose | FormEvent::AfterWrite | FormEvent::NotificationProcessing => {
-            (None, None)
-        }
+        FormEvent::OnClose
+        | FormEvent::AfterWrite
+        | FormEvent::NotificationProcessing
+        | FormEvent::OnSettingsChange => (None, None),
     };
     super::call_form_chain(ex, k, &chain, args, cancel_idx, std_idx)?;
     Ok(true)
@@ -556,13 +563,30 @@ fn open_form(ex: &mut Execution, args: &mut [Arg], how: Open) -> CallResult<VmVa
         }
         return Ok(vm(ex, k).map_or(VmValue::Undefined, |f| f.object.clone()));
     }
+    let url = match how {
+        Open::Modal => None,
+        Open::Get | Open::Show => match arg(ex, args, 5)? {
+            VmValue::Undefined => None,
+            VmValue::String(s) => Some(s.to_string_lossy()),
+            _ => {
+                return Err(super::stop(
+                    ex,
+                    "ОткрытьФорму: a navigation link that is not a string is not observed: not implemented on this \
+                     client",
+                    false,
+                )
+                .into());
+            }
+        },
+    };
     let (params, raw) = params_of(ex, &params)?;
     super::flush_messages(ex);
     let b = bridge(ex)?;
     let opened = {
         let mut bb = b.borrow_mut();
         let bb = &mut *bb;
-        bb.session.form_open_with_raw(&bb.run, &name, &params, &raw)
+        bb.session
+            .form_open_with_url(&bb.run, &name, &params, &raw, url.as_deref())
     };
     let run = match opened {
         Ok(Opening::Opened(run)) => *run,
@@ -736,8 +760,10 @@ fn instantiate(
         return Err(HostError::text("Нет формы", "No form").into());
     };
     let inst = ex.instantiate(&compiled, ModuleContext::Form(obj.clone()))?;
+    let body = inst.var_values();
     if let Some(d) = host_data(ex) {
         d.forms.push((k, inst));
+        d.host_form_body.push((k, body));
     }
     super::instantiate_ext_forms(ex, k, &ext_compiled, obj)?;
     Ok(k)
@@ -1046,7 +1072,7 @@ fn notify_forms(ex: &mut Execution, args: &mut [Arg]) -> CallResult<VmValue> {
     let shown = ex.present(&event)?.to_string_lossy();
     journal(ex, "notified", 0, Some(shown));
     let count = bridge(ex)?.borrow().ui.forms.len();
-    for k in 0..=count {
+    for k in (0..=count).rev() {
         if !is_open(&bridge(ex)?.borrow(), k) {
             continue;
         }
@@ -1057,6 +1083,7 @@ fn notify_forms(ex: &mut Execution, args: &mut [Arg]) -> CallResult<VmValue> {
         ];
         run_event(ex, k, FormEvent::NotificationProcessing, &mut a)?;
     }
+    super::queue::run_global_notify(ex, [event, param, source])?;
     Ok(VmValue::Undefined)
 }
 
@@ -1364,12 +1391,38 @@ pub(super) fn call(
         "ОбновитьОтображениеДанных" => Ok(VmValue::Undefined),
         "ОтобразитьИзменениеДанных" => show_data_change(ex, args),
         "ПроверитьЗаполнение" => fill_check(ex, k),
+        "ПолучитьРежимОтображенияРезультата" => {
+            result_view_mode(ex, k)
+        }
         other => {
             let t = format!(
                 "{other}: this method of the form of the run is not implemented on this client"
             );
             Err(stop(ex, &t, false).into())
         }
+    }
+}
+
+fn result_view_mode(ex: &mut Execution, k: usize) -> CallResult<VmValue> {
+    let name = {
+        let b = bridge(ex)?;
+        let bb = b.borrow();
+        bb.run_at(k)
+            .and_then(|r| r.result_view_mode().map(str::to_string))
+    };
+    let value = name.and_then(|n| {
+        platform_catalog::catalog()
+            .find_type("ReportResultViewMode")
+            .and_then(|t| bsl_stdlib::enums::enum_value(t, &n))
+    });
+    match value {
+        Some(v) => Ok(v),
+        None => Err(stop(
+            ex,
+            "ПолучитьРежимОтображенияРезультата: the server did not give the result view mode of this form (not implemented)",
+            false,
+        )
+        .into()),
     }
 }
 
@@ -1479,6 +1532,7 @@ fn set_fo_params(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<(
         params: u32::try_from(params.len()).unwrap_or(u32::MAX),
         required: 0,
         place: onec_client::MethodPlace::Server,
+        export: false,
     };
     let b = bridge(ex)?;
     let outcome = {
@@ -1531,6 +1585,7 @@ fn fill_check(ex: &mut Execution, k: usize) -> CallResult<VmValue> {
         params: 0,
         required: 0,
         place: onec_client::MethodPlace::Server,
+        export: false,
     };
     let b = bridge(ex)?;
     let outcome = {
@@ -1885,6 +1940,7 @@ const WINDOW_TITLE: MemberId = MemberId(1);
 const WINDOW_MAIN: MemberId = MemberId(2);
 const WINDOW_HOME: MemberId = MemberId(3);
 const WINDOW_CONTENT: MemberId = MemberId(4);
+const WINDOW_GET_CONTENT: MemberId = MemberId(5);
 
 fn window_refused(ex: &mut Execution, what: &str) -> bsl_vm::CallError {
     bsl_vm::CallError::Exc(super::stop(
@@ -1916,6 +1972,7 @@ impl bsl_vm::HostObject for FormWindow {
             "основное" | "ismain" => Ok(Some(WINDOW_MAIN)),
             "начальнаястраница" | "homepage" => Ok(Some(WINDOW_HOME)),
             "содержимое" | "content" => Ok(Some(WINDOW_CONTENT)),
+            "получитьсодержимое" | "getcontent" => Ok(Some(WINDOW_GET_CONTENT)),
             _ => Err(super::stop(
                 ex,
                 &format!(
@@ -1926,7 +1983,7 @@ impl bsl_vm::HostObject for FormWindow {
         }
     }
     fn member_kind(&self, m: MemberId) -> Option<bsl_vm::MemberKind> {
-        Some(if m == WINDOW_LINK {
+        Some(if m == WINDOW_LINK || m == WINDOW_GET_CONTENT {
             bsl_vm::MemberKind::Method {
                 is_function: true,
                 min_args: 0,
@@ -1957,7 +2014,13 @@ impl bsl_vm::HostObject for FormWindow {
     fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
         Err(bsl_vm::HostError::text("Нет свойства", "No property").into())
     }
-    fn call(&self, ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+    fn call(&self, ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        if m == WINDOW_GET_CONTENT {
+            return match &self.content {
+                Some(c) => Ok(c.first().cloned().unwrap_or(VmValue::Undefined)),
+                None => Err(window_refused(ex, "ПолучитьСодержимое")),
+            };
+        }
         match self.link() {
             Some(l) => Ok(VmValue::from(l.as_str())),
             None => Err(bsl_vm::CallError::Exc(super::stop(

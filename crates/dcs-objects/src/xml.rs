@@ -1320,7 +1320,12 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             None
         };
         if key == "DataCompositionSchemaTotalField" && name == "group" {
-            node.assign(TOTAL_GROUPS, Value::Bool(true));
+            let mut v = match node.prop_value(TOTAL_GROUPS) {
+                Some(Value::String(s)) => s.to_string_lossy() + "\n",
+                _ => String::new(),
+            };
+            v.push_str(c.text().trim());
+            node.assign(TOTAL_GROUPS, Value::from(v.as_str()));
             continue;
         }
         if key == "DataCompositionSchema" && name == "dataSetLink" {

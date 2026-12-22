@@ -364,6 +364,7 @@ pub struct Session<R: RandomSource = OsRandom> {
     home_page: bool,
     desktop_avail_form_count: u32,
     interface_variant: Option<String>,
+    allow_save_user_data: bool,
     message_templates: Vec<MessageTemplate>,
     stray_messages: Vec<crate::write::UserMessage>,
     info: Option<LoginInfo>,
@@ -380,9 +381,11 @@ pub struct Session<R: RandomSource = OsRandom> {
     logging_in: bool,
     timed_out: bool,
     started: Option<Prologue>,
+    pub(crate) closes: Option<crate::forms::DeferredClose>,
     start_sent: bool,
     pub(crate) next_form_params: Vec<String>,
     last_exception: Option<xml::ExceptionInfo>,
+    pub(crate) picture_lib: Option<std::sync::Arc<[crate::picture_lib::LibPicture]>>,
 }
 
 #[derive(Clone)]
@@ -423,6 +426,7 @@ fn with_vrs(headers: &[(String, String)], vrs: Option<&str>) -> Vec<(String, Str
     h
 }
 
+#[derive(Clone)]
 pub(crate) struct Prologue {
     pub(crate) conf: String,
     types: Option<Vec<u8>>,
@@ -449,6 +453,7 @@ impl<R: RandomSource> Session<R> {
             home_page: false,
             desktop_avail_form_count: 0,
             interface_variant: None,
+            allow_save_user_data: false,
             message_templates: Vec::new(),
             stray_messages: Vec::new(),
             info: None,
@@ -465,9 +470,11 @@ impl<R: RandomSource> Session<R> {
             logging_in: false,
             timed_out: false,
             started: None,
+            closes: None,
             start_sent: false,
             next_form_params: Vec::new(),
             last_exception: None,
+            picture_lib: None,
         }
     }
 
@@ -561,7 +568,18 @@ impl<R: RandomSource> Session<R> {
         if !matches!(name, "messages" | "logForm/synchException") {
             self.last_exception = None;
         }
-        let resp = self.step_raw(name, method, path, headers, body, accept)?;
+        let with_pfc = self
+            .closes
+            .as_ref()
+            .and_then(|c| c.carried(path, headers, body));
+        let body = with_pfc.as_deref().unwrap_or(body);
+        let resp = self.step_raw(name, method, path, headers, body, accept);
+        if with_pfc.is_some()
+            && let Some(c) = self.closes.as_mut()
+        {
+            c.clear();
+        }
+        let resp = resp?;
         if !accept.contains(&resp.status) {
             let decoded =
                 body::decode(&resp.body, resp.header("content-encoding")).unwrap_or_default();
@@ -1017,8 +1035,8 @@ impl<R: RandomSource> Session<R> {
     }
 
     pub(crate) fn prologue(&mut self, with_types: bool) -> Result<Prologue, SessionError> {
-        if let Some(p) = self.started.take() {
-            return Ok(p);
+        if let Some(p) = &self.started {
+            return Ok(p.clone());
         }
         let info = self
             .info
@@ -1049,6 +1067,8 @@ impl<R: RandomSource> Session<R> {
         self.home_page = desktop_has_forms(&start_info);
         self.desktop_avail_form_count = desktop_avail_form_count(&start_info);
         self.interface_variant = interface_variant_of(&start_info);
+        self.allow_save_user_data =
+            root_attr_of(&start_info, "allowSaveUserData").as_deref() == Some("true");
         self.message_templates = message_templates(&start_info);
 
         let sysver = self.version.clone();
@@ -1512,6 +1532,10 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         self.interface_variant.as_deref()
     }
 
+    pub fn allows_save_user_data(&self) -> bool {
+        self.allow_save_user_data
+    }
+
     pub fn is_interface_85(&self) -> bool {
         self.interface_variant
             .as_deref()
@@ -1595,7 +1619,10 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
     pub fn client_start(&mut self) -> Result<crate::formcall::FormRun, SessionError> {
         let pro = self.prologue(true)?;
         self.start_sent = true;
-        let run = crate::formcall::FormRun::detached(&pro.conf, &pro.defs);
+        let mut run = crate::formcall::FormRun::detached(&pro.conf, &pro.defs);
+        if let Ok(types) = self.session_types("the reference types of the client code") {
+            run.set_types(types);
+        }
         self.started = Some(pro);
         Ok(run)
     }
@@ -3510,6 +3537,7 @@ pub(crate) fn command_server_methods(mtd: roxmltree::Node) -> Vec<crate::formcal
                 params,
                 required: params,
                 place: crate::formcall::MethodPlace::Server,
+                export: false,
             })
         })
         .collect()
@@ -3599,6 +3627,12 @@ fn desktop_avail_form_count(body: &[u8]) -> u32 {
         .and_then(|d| d.attribute("availFormCount"))
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0)
+}
+
+fn root_attr_of(body: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
+    let doc = roxmltree::Document::parse(&text).ok()?;
+    doc.root_element().attribute(name).map(str::to_string)
 }
 
 fn interface_variant_of(body: &[u8]) -> Option<String> {

@@ -74,7 +74,19 @@ pub(crate) fn ui(table: &str, key: &str) -> Option<&'static str> {
         .and_then(|value| value.as_str())
 }
 pub(crate) fn merged(table: &str, key: &str) -> Option<&'static str> {
-    mxl(table, key).or_else(|| ui(table, key))
+    mxl(table, key)
+        .or_else(|| ui(table, key))
+        .or_else(|| forms_ui(table, key))
+}
+fn forms_ui(table: &str, key: &str) -> Option<&'static str> {
+    if !["style_colors", "win_colors"].contains(&table) {
+        return None;
+    }
+    mdschema::static_schema()
+        .table("ui_tables.json")
+        .and_then(|tables| tables.get(table))
+        .and_then(|values| values.get(key))
+        .and_then(|value| value.as_str())
 }
 
 impl Lookup for md_model::external::ExternalDocument {

@@ -27,6 +27,78 @@ fn not_found() -> HostError {
     e
 }
 
+fn by_separation(
+    app: &Application,
+    ex: &mut Execution,
+    option: &MdObject,
+) -> CallResult<Option<Value>> {
+    use crate::separation_mode::{conditionally_off, session_param_of};
+    let Some(storage) = constant_of(app, option)
+        .or_else(|| register_of(app, option).map(|(r, _)| r))
+        .or_else(|| attribute_of(app, option).map(|(c, _)| c))
+    else {
+        return Ok(None);
+    };
+    let separators: Vec<ibschema::values::Uuid16> = app
+        .model()
+        .storage_of(storage)
+        .and_then(|st| app.store().storage().try_table(st.main))
+        .map(|ti| ti.separators.iter().map(|s| s.common_attribute).collect())
+        .unwrap_or_default();
+    if separators.is_empty() {
+        return Ok(None);
+    }
+    if app.options().area().is_some() {
+        return Ok(None);
+    }
+    let Some(arc) = app.arc() else {
+        return Ok(None);
+    };
+    let mut unused_independent = false;
+    for (id, ca) in crate::fo_version::separators_of_configuration(app) {
+        if !separators.contains(&id)
+            || crate::recordset::text(&ca, "SeparatedDataUse") != Some("Independently")
+        {
+            continue;
+        }
+        if conditionally_off(app, ex, &ca)? {
+            continue;
+        }
+        let Some(param) = session_param_of(&ca, "DataSeparationUse") else {
+            return Ok(None);
+        };
+        let used = matches!(
+            crate::session::read_session_param(&arc, ex, &param)?,
+            Some(Value::Bool(true))
+        );
+        if !used {
+            unused_independent = true;
+        }
+    }
+    if !unused_independent {
+        return Ok(None);
+    }
+    let boolean = if let Some(c) = constant_of(app, option) {
+        is_boolean(app, c)
+    } else if let Some((reg, resource)) = register_of(app, option) {
+        app.model()
+            .obj(reg)
+            .fields
+            .iter()
+            .find(|f| f.name == resource)
+            .is_some_and(|f| f.types.single() == Some(&TypeAtom::Bool))
+    } else if let Some((catalog, field)) = attribute_of(app, option) {
+        boolean_attribute(app, catalog, field).is_some()
+    } else {
+        false
+    };
+    if boolean {
+        Ok(Some(Value::Bool(true)))
+    } else {
+        Err(refused("хранилище с неиспользуемым разделителем, опция не Булево").into())
+    }
+}
+
 fn constant_of(app: &Application, option: &MdObject) -> Option<ObjId> {
     let Some(MdValue::Ref(place)) = option.prop("Location") else {
         return None;
@@ -52,6 +124,9 @@ fn functional_option(app: &Application, ex: &mut Execution, args: &mut [Arg]) ->
         .ok_or_else(not_found)?;
     let mut parameters = matches!(args.get(1), Some(Arg::Val(_) | Arg::Place(_)));
     call_ctx(ex).ok_or_else(outside_call)?;
+    if let Some(v) = by_separation(app, ex, option)? {
+        return Ok(v);
+    }
     if parameters && constant_of(app, option).is_some() {
         let given = arg_value(ex, args, 1)?;
         let is = |name: &str| {
@@ -157,44 +232,14 @@ fn any_element(
     let Some(attribute) = boolean_attribute(app, catalog, field) else {
         return Err(refused("реквизит не Булево").into());
     };
-    if !parameter_uses(app, catalog, None) {
-        return Err(refused("реквизит справочника без параметра функциональных опций").into());
-    }
     admit_catalog(ex, app, catalog)?;
-    let std_name = |attr: StdAttr| {
-        app.model()
-            .obj(catalog)
-            .fields
-            .iter()
-            .any(|f| f.std == Some(attr))
-            .then(|| attr.names().0)
-    };
-    let folder = std_name(StdAttr::IsFolder);
-    let mark = std_name(StdAttr::DeletionMark);
     let selection = select(ex, app, catalog, SelectSpec::default())?;
-    let (mut seen, mut any) = (false, false);
+    let mut any = false;
     while matches!(
         ex.call_method(&selection, "Следующий", &mut [], true)?,
         Value::Bool(true)
     ) {
-        seen = true;
-        if let Some(name) = folder
-            && matches!(ex.get_member(&selection, name)?, Value::Bool(true))
-        {
-            return Err(refused("без параметров: группа справочника").into());
-        }
-        if let Some(name) = mark
-            && matches!(ex.get_member(&selection, name)?, Value::Bool(true))
-        {
-            return Err(refused("без параметров: элемент помечен на удаление").into());
-        }
-        match ex.get_member(&selection, &attribute)? {
-            Value::Bool(b) => any |= b,
-            _ => return Err(refused("реквизит не Булево").into()),
-        }
-    }
-    if !seen {
-        return Err(refused("без параметров: справочник пуст").into());
+        any |= matches!(ex.get_member(&selection, &attribute)?, Value::Bool(true));
     }
     Ok(Value::Bool(any))
 }
@@ -233,25 +278,32 @@ fn attribute_value(
     let plain = platform_catalog::catalog()
         .find_type("Структура")
         .is_some_and(|t| given.type_id() == bsl_vm::TypeId::of_catalog(t));
-    let pairs = bsl_stdlib::structure_fields(given).filter(|_| plain);
-    let Some([(key, value)]) = pairs.as_deref() else {
+    let Some(pairs) = bsl_stdlib::structure_fields(given).filter(|_| plain) else {
         return Err(refused("параметры функциональной опции").into());
     };
-    if !parameter_uses(app, catalog, Some(key)) {
-        return Err(refused("параметры функциональной опции").into());
-    }
-    let def = app.model().obj(catalog);
-    let Some(r) = crate::values::refs::as_ref(value).filter(|r| r.obj == catalog) else {
-        return Err(refused(&format!("параметр {key} не ссылка Catalog.{}", def.name)).into());
+    let chosen = pairs.into_iter().find(|(key, value)| {
+        crate::values::refs::as_ref(value).is_some() && parameter_uses(app, catalog, Some(key))
+    });
+    let Some((_, value)) = chosen else {
+        return any_element(app, ex, catalog, field);
     };
-    if r.is_empty() {
+    let Some(r) = crate::values::refs::as_ref(&value) else {
+        return any_element(app, ex, catalog, field);
+    };
+    if r.is_empty() || r.obj != catalog {
         return Ok(Value::Bool(false));
     }
-    let Some(name) = boolean_attribute(app, catalog, field) else {
-        return Err(refused("реквизит не Булево").into());
+    let Some(name) = app
+        .model()
+        .obj(catalog)
+        .fields
+        .get(field)
+        .map(|f| f.name.clone())
+    else {
+        return Err(refused("реквизит не найден").into());
     };
     admit_catalog(ex, app, catalog)?;
-    ex.get_member(value, &name).map_err(Into::into)
+    ex.get_member(&value, &name).map_err(Into::into)
 }
 
 fn register_of(app: &Application, option: &MdObject) -> Option<(ObjId, String)> {
@@ -319,13 +371,13 @@ fn register_value(
 ) -> CallResult<Value> {
     let model = app.model();
     let def = model.obj(reg);
-    if !matches!(
+    if def.behavior.write_mode == Some(InfoRegWriteMode::RecorderSubordinate) {
+        return Err(refused("регистр подчинённый регистратору").into());
+    }
+    let periodic = !matches!(
         def.behavior.periodicity,
         None | Some(Periodicity::Nonperiodical)
-    ) || def.behavior.write_mode == Some(InfoRegWriteMode::RecorderSubordinate)
-    {
-        return Err(refused("регистр периодический или подчинённый регистратору").into());
-    }
+    );
     let Some(field) = def.fields.iter().find(|f| f.name == resource) else {
         return Err(refused("ресурс не найден").into());
     };
@@ -350,6 +402,11 @@ fn register_value(
             for (key, value) in bsl_stdlib::structure_fields(&v).unwrap_or_default() {
                 if let Some((_, dim)) = params.iter().find(|(p, _)| *p == fold_name(&key)) {
                     filter.push((dim.clone(), value));
+                } else if periodic
+                    && !is_option_parameter(app, &key)
+                    && ["период", "period"].contains(&fold_name(&key).as_str())
+                {
+                    return Err(refused("период среза в параметрах").into());
                 }
             }
         }
@@ -370,6 +427,9 @@ fn register_value(
     }
     if data_read(ex, app, def.md)? == DataRead::Denied {
         return Err(refused("регистр без права Чтение").into());
+    }
+    if periodic {
+        return slice_value(app, ex, reg, resource, &filter);
     }
     let selection = select(ex, app, reg, SelectSpec::default())?;
     let mut any = false;
@@ -397,6 +457,108 @@ fn register_value(
         }
     }
     Ok(Value::Bool(any))
+}
+
+fn slice_value(
+    app: &Application,
+    ex: &mut Execution,
+    reg: ObjId,
+    resource: &str,
+    filter: &[(String, Value)],
+) -> CallResult<Value> {
+    let model = app.model();
+    let def = model.obj(reg);
+    let dims: Vec<String> = def
+        .fields
+        .iter()
+        .filter(|f| f.role == FieldRole::Dimension)
+        .map(|f| f.name.clone())
+        .collect();
+    let period = def
+        .fields
+        .iter()
+        .find(|f| f.std == Some(StdAttr::Period))
+        .map(|f| f.name.clone())
+        .ok_or_else(|| refused("регистр без периода"))?;
+    let exact = dims
+        .iter()
+        .all(|d| filter.iter().any(|(f, _)| fold_name(f) == fold_name(d)));
+    let all_records = !exact && app.modules().compat() < bsl_prim::CompatMode::Version(8, 3, 13);
+    let mut last: Vec<(Vec<Value>, Value, Value)> = Vec::new();
+    let mut any = false;
+    let selection = select(ex, app, reg, SelectSpec::default())?;
+    while matches!(
+        ex.call_method(&selection, "Следующий", &mut [], true)?,
+        Value::Bool(true)
+    ) {
+        let mut matches = true;
+        for (dim, value) in filter {
+            let got = ex.get_member(&selection, dim)?;
+            if !bsl_vm::ops::equal(&got, value) {
+                matches = false;
+                break;
+            }
+        }
+        if !matches {
+            continue;
+        }
+        let value = ex.get_member(&selection, resource)?;
+        if all_records {
+            match value {
+                Value::Bool(b) => any |= b,
+                _ => return Err(refused("ресурс не Булево").into()),
+            }
+            continue;
+        }
+        let key: Vec<Value> = dims
+            .iter()
+            .map(|d| ex.get_member(&selection, d))
+            .collect::<Result<_, _>>()?;
+        let at = ex.get_member(&selection, &period)?;
+        let known = last
+            .iter()
+            .position(|(k, _, _)| k.iter().zip(&key).all(|(a, b)| bsl_vm::ops::equal(a, b)));
+        match known {
+            Some(i) => {
+                let later = match last.get(i) {
+                    Some((_, before, _)) => {
+                        bsl_vm::ops::compare(ex, bsl_vm::ops::CmpOp::Gt, &at, before)?
+                    }
+                    None => false,
+                };
+                if later && let Some(entry) = last.get_mut(i) {
+                    entry.1 = at;
+                    entry.2 = value;
+                }
+            }
+            None => last.push((key, at, value)),
+        }
+    }
+    if all_records {
+        return Ok(Value::Bool(any));
+    }
+    if exact {
+        return Ok(last
+            .into_iter()
+            .next()
+            .map_or(Value::Bool(false), |(_, _, v)| v));
+    }
+    let mut any = false;
+    for (_, _, value) in last {
+        match value {
+            Value::Bool(b) => any |= b,
+            _ => return Err(refused("ресурс не Булево").into()),
+        }
+    }
+    Ok(Value::Bool(any))
+}
+
+fn is_option_parameter(app: &Application, name: &str) -> bool {
+    let folded = fold_name(name);
+    app.model()
+        .config
+        .of_kind(MdKind::FunctionalOptionsParameter)
+        .any(|p| fold_name(&p.name) == folded)
 }
 
 fn is_boolean(app: &Application, constant: ObjId) -> bool {

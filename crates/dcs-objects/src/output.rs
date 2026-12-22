@@ -59,7 +59,7 @@ pub(crate) fn shown(ex: &mut Execution, v: &Value) -> CallResult<String> {
     let variant = ex.get_member(v, "Вариант")?;
     if !matches!(
         crate::compose::enum_name(&variant),
-        Some("Custom" | "ThisYear" | "ThisMonth")
+        Some("Custom" | "ThisYear" | "ThisMonth" | "LastMonth" | "ThisQuarter" | "Yesterday")
     ) {
         return Err(refuse(OUTPUT, "Вывести: вариант периода"));
     }
@@ -123,6 +123,14 @@ impl HostObject for Output {
                 let Some(t) = template_of(&template) else {
                     return Err(refuse(OUTPUT, "Вывести: макет"));
                 };
+                let titled = t.plan.pivot.is_some()
+                    || t.plan.hier.is_none() && (t.plan.group.is_some() || t.plan.detail.is_some());
+                if t.plan.title.is_some() && t.plan.records.is_none() && !titled {
+                    return Err(refuse(
+                        OUTPUT,
+                        "Вывести: заголовок настроек над этим результатом",
+                    ));
+                }
                 match (
                     &t.plan.records,
                     &computed.records,
@@ -152,7 +160,15 @@ impl HostObject for Output {
                             lines.push(("Отбор:", f));
                         }
                         let details = crate::details::of(&computed.details);
-                        crate::pivot::write(ex, &doc, p, c, &lines, details)?;
+                        crate::pivot::write(
+                            ex,
+                            &doc,
+                            p,
+                            c,
+                            &lines,
+                            t.plan.title.as_deref(),
+                            details,
+                        )?;
                     }
                     _ if t.plan.hier.is_some() => {
                         let (Some(h), Some(c)) = (&t.plan.hier, &computed.hier) else {
@@ -188,7 +204,7 @@ impl HostObject for Output {
                             ));
                         }
                         let details = crate::details::of(&computed.details);
-                        crate::detail::write(&doc, d, c, details)?;
+                        crate::detail::write(ex, &doc, d, c, t.plan.title.as_deref(), details)?;
                     }
                     (_, _, Some(table), Some(c)) => {
                         if !t.plan.data_params.is_empty() {
@@ -638,6 +654,172 @@ pub(crate) fn info_block_font(
     Ok(())
 }
 
+fn title_width(text: &str) -> u32 {
+    let w = crate::widths::text_width(crate::widths::Face::Arial10Bold, text);
+    (w * 18).div_ceil(10).min(480)
+}
+
+pub(crate) fn head_block(
+    ex: &mut Execution,
+    sheet: &mut sheet_doc::model::Sheet,
+    title: Option<&str>,
+    lines: &[(&str, String)],
+    font: Option<&crate::appearance::Font>,
+    default_set: bool,
+) -> CallResult<u32> {
+    use sheet_doc::model::{Cell, ColumnSet, Format, FormatItem, Row};
+    let Some(title) = title else {
+        if lines.is_empty() {
+            return Ok(0);
+        }
+        info_block_font(ex, sheet, lines, font)?;
+        if !default_set {
+            if let Some(i) = sheet.columns.iter().position(|c| c.id.is_none()) {
+                sheet.columns.remove(i);
+            }
+        }
+        return Ok(2 + lines.len() as u32);
+    };
+    let old = before_8_3_14(ex.env().compat());
+    let raw = |n: &str, v: &str| (n.to_string(), FormatItem::Raw(format!("<{n}>{v}</{n}>")));
+    let fmt = |items| Rc::new(Format { items });
+    let tall = fmt(vec![raw("height", "40")]);
+    let top = fmt(vec![raw("verticalAlignment", "Top")]);
+    let big = crate::appearance::Font {
+        height: 18,
+        bold: true,
+        ..crate::appearance::Font::default()
+    };
+    let title_fmt = fmt(vec![
+        ("font".to_string(), FormatItem::Font(big.xml())),
+        raw("verticalAlignment", "Top"),
+    ]);
+    let label = match font {
+        Some(f) => fmt(vec![
+            ("font".to_string(), FormatItem::Font(f.xml())),
+            raw("verticalAlignment", "Top"),
+        ]),
+        None => top.clone(),
+    };
+    let width = |t: &str| match font {
+        Some(f) if f.height >= 10 => crate::widths::text_width(crate::widths::Face::Arial10, t),
+        _ => crate::widths::text_width(crate::widths::Face::Arial8, t).saturating_sub(1),
+    };
+    let cell = |f: &Rc<Format>, t: Option<&str>| Cell {
+        fmt: Some(f.clone()),
+        text: t
+            .map(|t| vec![(String::new(), t.to_string())])
+            .unwrap_or_default(),
+        ..Cell::default()
+    };
+    let row = |id: Option<&String>, tall_row: bool, cells: Vec<Cell>| {
+        let mut r = Row {
+            columns_id: id.cloned(),
+            fmt: tall_row.then(|| tall.clone()),
+            ..Row::default()
+        };
+        for (i, c) in cells.into_iter().enumerate() {
+            r.cells.insert(u32::try_from(i).unwrap_or(u32::MAX), c);
+        }
+        r
+    };
+    if default_set {
+        sheet.columns.push(ColumnSet {
+            size: 1,
+            ..ColumnSet::default()
+        });
+    }
+    sheet
+        .rows
+        .insert(0, row(None, true, vec![cell(&top, Some(""))]));
+    let title_id = crate::table::columns_id(ex)?;
+    sheet.rows.insert(
+        1,
+        row(Some(&title_id), false, vec![cell(&title_fmt, Some(title))]),
+    );
+    let mut title_set = ColumnSet {
+        id: Some(title_id.clone()),
+        size: 1,
+        ..ColumnSet::default()
+    };
+    if !title.is_empty() {
+        title_set
+            .items
+            .insert(0, crate::table::width_format(title_width(title)));
+    }
+    sheet.columns.push(title_set);
+    let own_gap =
+        |ex: &mut Execution, sheet: &mut sheet_doc::model::Sheet, at: u32| -> CallResult<()> {
+            let id = crate::table::columns_id(ex)?;
+            sheet
+                .rows
+                .insert(at, row(Some(&id), true, vec![cell(&top, Some(""))]));
+            sheet.columns.push(ColumnSet {
+                id: Some(id),
+                size: 1,
+                ..ColumnSet::default()
+            });
+            Ok(())
+        };
+    if lines.is_empty() {
+        if old {
+            sheet.rows.insert(
+                2,
+                row(Some(&title_id), true, vec![cell(&title_fmt, Some(""))]),
+            );
+        } else {
+            own_gap(ex, sheet, 2)?;
+        }
+        return Ok(3);
+    }
+    own_gap(ex, sheet, 2)?;
+    let block_id = crate::table::columns_id(ex)?;
+    let n = lines.len() as u32;
+    for (i, (head, text)) in lines.iter().enumerate() {
+        sheet.rows.insert(
+            3 + i as u32,
+            row(
+                Some(&block_id),
+                false,
+                vec![cell(&label, Some(head)), cell(&label, Some(text))],
+            ),
+        );
+    }
+    let mut block = ColumnSet {
+        id: Some(block_id.clone()),
+        size: 2,
+        ..ColumnSet::default()
+    };
+    let widest = |f: &dyn Fn(&(&str, String)) -> u32| lines.iter().map(f).max().unwrap_or(0);
+    block
+        .items
+        .insert(0, crate::table::width_format(widest(&|l| width(l.0))));
+    block
+        .items
+        .insert(1, crate::table::width_format(widest(&|l| width(&l.1))));
+    sheet.columns.push(block);
+    if old {
+        sheet.rows.insert(
+            3 + n,
+            row(
+                Some(&block_id),
+                true,
+                vec![cell(&label, Some("")), cell(&label, None)],
+            ),
+        );
+    } else {
+        own_gap(ex, sheet, 3 + n)?;
+    }
+    Ok(4 + n)
+}
+
+fn before_8_3_14(c: bsl_prim::CompatMode) -> bool {
+    match c {
+        bsl_prim::CompatMode::Version(a, b, d) => (a, b, d) < (8, 3, 14),
+        _ => false,
+    }
+}
+
 fn chart_layout(
     ex: &mut Execution,
     doc: &Value,
@@ -730,7 +912,7 @@ fn chart_layout(
         begin_col_offset: 8,
         end_col: 5,
         end_col_offset: 0,
-        fmt: drawing,
+        fmt: Some(drawing),
     });
     if !lines.is_empty() {
         sheet

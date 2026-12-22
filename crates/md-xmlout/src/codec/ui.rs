@@ -30,7 +30,7 @@ fn flag(n: &Node) -> Option<&'static str> {
 }
 
 fn bold(n: &Node) -> Option<&'static str> {
-    Some(if int(n)? >= 700 { "true" } else { "false" })
+    Some(if int(n)? > 400 { "true" } else { "false" })
 }
 
 pub fn height(n: &Node) -> Option<String> {
@@ -48,9 +48,12 @@ fn push(a: &mut Attrs, k: &str, v: impl Into<String>) {
 
 pub fn font_attrs(v: &Node, s: &Schema) -> Option<Attrs> {
     let l = v.as_list()?;
-    if l.first()?.text()? != "8" {
-        return None;
-    }
+    let version = match l.first()?.text()? {
+        "6" => 6,
+        "7" => 7,
+        "8" => 8,
+        _ => return None,
+    };
     let kind = l.get(1)?.text()?;
     let mask = int(l.get(2)?)?;
     let mut a: Attrs = Vec::new();
@@ -67,10 +70,18 @@ pub fn font_attrs(v: &Node, s: &Schema) -> Option<Attrs> {
         push(&mut a, "underline", flag(f.get(6)?)?);
         push(&mut a, "strikeout", flag(f.get(7)?)?);
         push(&mut a, "kind", "Absolute");
-        push(&mut a, "scale", f.get(15)?.text()?);
+        if version >= 7 {
+            push(&mut a, "scale", f.get(15)?.text()?);
+        } else {
+            push(&mut a, "scale", "100");
+        }
         return Some(a);
     }
-    if !matches!(kind, "1" | "2" | "3") {
+    if !matches!(kind, "1" | "2" | "3")
+        || mask & 0xC0 != 0
+        || (version < 7 && mask & 512 != 0)
+        || (version < 8 && mask & 256 != 0)
+    {
         return None;
     }
     let mut i = 3;

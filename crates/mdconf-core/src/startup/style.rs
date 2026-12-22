@@ -24,7 +24,7 @@ fn flag(node: &Node) -> Option<&'static str> {
     Some(if node.text()? == "1" { "true" } else { "false" })
 }
 fn bold(node: &Node) -> Option<&'static str> {
-    Some(if int(node)? >= 700 { "true" } else { "false" })
+    Some(if int(node)? > 400 { "true" } else { "false" })
 }
 impl ManagedValueContext<'_> {
     pub(super) fn validate_style_item(&self, kind: &str, node: &Node) -> Result<bool, BudgetError> {
@@ -97,52 +97,58 @@ impl ManagedValueContext<'_> {
     }
     fn style_font(&self, tag: &str, node: &Node) -> Result<Option<Xml>, BudgetError> {
         let list = present!(node.as_list());
-        if list.first().and_then(Node::text) != Some("8") {
-            return Ok(None);
-        }
+        let version = match list.first().and_then(Node::text) {
+            Some("6") => 6,
+            Some("7") => 7,
+            Some("8") => 8,
+            _ => return Ok(None),
+        };
         let kind = present!(list.get(1).and_then(Node::text));
         let mask = present!(list.get(2).and_then(int));
         if kind == "0" {
             let f = present!(list.get(3..));
             let height = present!(self.height(present!(f.first()))?);
-            return Ok(Some(
-                Xml::new(self.memory_budget(), tag, 9, 0)?
-                    .attr(self.memory_budget(), "xsi:type", "v8ui:Font")?
-                    .attr(
-                        self.memory_budget(),
-                        "faceName",
-                        f.get(13).and_then(Node::text).unwrap_or(""),
-                    )?
-                    .attr(self.memory_budget(), "height", height.as_str())?
-                    .attr(
-                        self.memory_budget(),
-                        "bold",
-                        present!(f.get(4).and_then(bold)),
-                    )?
-                    .attr(
-                        self.memory_budget(),
-                        "italic",
-                        present!(f.get(5).and_then(flag)),
-                    )?
-                    .attr(
-                        self.memory_budget(),
-                        "underline",
-                        present!(f.get(6).and_then(flag)),
-                    )?
-                    .attr(
-                        self.memory_budget(),
-                        "strikeout",
-                        present!(f.get(7).and_then(flag)),
-                    )?
-                    .attr(self.memory_budget(), "kind", "Absolute")?
-                    .attr(
-                        self.memory_budget(),
-                        "scale",
-                        present!(f.get(15).and_then(Node::text)),
-                    )?,
-            ));
+            let root = Xml::new(self.memory_budget(), tag, 9, 0)?
+                .attr(self.memory_budget(), "xsi:type", "v8ui:Font")?
+                .attr(
+                    self.memory_budget(),
+                    "faceName",
+                    f.get(13).and_then(Node::text).unwrap_or(""),
+                )?
+                .attr(self.memory_budget(), "height", height.as_str())?
+                .attr(
+                    self.memory_budget(),
+                    "bold",
+                    present!(f.get(4).and_then(bold)),
+                )?
+                .attr(
+                    self.memory_budget(),
+                    "italic",
+                    present!(f.get(5).and_then(flag)),
+                )?
+                .attr(
+                    self.memory_budget(),
+                    "underline",
+                    present!(f.get(6).and_then(flag)),
+                )?
+                .attr(
+                    self.memory_budget(),
+                    "strikeout",
+                    present!(f.get(7).and_then(flag)),
+                )?
+                .attr(self.memory_budget(), "kind", "Absolute")?;
+            let scale = if version >= 7 {
+                present!(f.get(15).and_then(Node::text))
+            } else {
+                "100"
+            };
+            return Ok(Some(root.attr(self.memory_budget(), "scale", scale)?));
         }
-        if !matches!(kind, "1" | "2" | "3") {
+        if !matches!(kind, "1" | "2" | "3")
+            || mask & 0xC0 != 0
+            || (version < 7 && mask & 512 != 0)
+            || (version < 8 && mask & 256 != 0)
+        {
             return Ok(None);
         }
         let mut at = 3;

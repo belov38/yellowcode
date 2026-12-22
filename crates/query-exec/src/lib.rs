@@ -36,6 +36,7 @@ pub mod store;
 pub mod stream;
 pub mod temp;
 pub mod totals;
+pub mod vt_cache;
 pub mod walk;
 
 mod accounting_inputs;

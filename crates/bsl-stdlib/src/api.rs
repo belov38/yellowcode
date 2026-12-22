@@ -60,7 +60,18 @@ pub fn ui_wire_parts(v: &Value) -> Option<UiWireParts> {
     if let Some(attrs) = crate::ui::font::wire_attrs(v) {
         return Some(("Font", attrs, None));
     }
+    if let Some((width, style)) = crate::ui::frame::wire_parts(v) {
+        return Some((
+            "Border",
+            vec![("width", WirePart::Plain(width.to_string()))],
+            Some(WirePart::Name(crate::ui::NS_UI, style)),
+        ));
+    }
     crate::ui::color::wire_text(v).map(|t| ("Color", Vec::new(), Some(t)))
+}
+
+pub fn ui_font_from_wire(attrs: &[(&str, &str)]) -> Option<Value> {
+    crate::ui::font::font_of_wire(attrs)
 }
 
 pub fn validate_time_zone(units: &[u16]) -> Result<(), bsl_vm::HostError> {

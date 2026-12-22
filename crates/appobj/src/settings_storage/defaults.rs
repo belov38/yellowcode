@@ -186,11 +186,10 @@ impl Storage {
         found.sort_by_key(|a| fold_name(&a.0));
         let mut rows = Vec::with_capacity(found.len());
         for (key, data, changed) in found {
-            let value = Self::decoded(ex, &data)?;
             rows.push(select::Row {
                 object: Value::from(key.as_str()),
                 settings: Value::Undefined,
-                value,
+                value: select::Stored::new(data),
                 user: Value::Undefined,
                 presentation: Value::Undefined,
                 changed: super::date_value(changed.as_ref()),

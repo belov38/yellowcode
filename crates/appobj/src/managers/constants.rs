@@ -649,6 +649,13 @@ impl HostObject for ValueManager {
                 let e: ObjRef = self.exchange()?;
                 Ok(Value::Object(e))
             }
+            Some((false, "ЭтотОбъект")) => {
+                let me: ObjRef = self
+                    .me
+                    .upgrade()
+                    .ok_or_else(|| internal("the value manager is gone"))?;
+                Ok(Value::Object(me))
+            }
             Some((false, "ДополнительныеСвойства")) => {
                 if let Some(v) = self.extra.borrow().clone() {
                     return Ok(v);

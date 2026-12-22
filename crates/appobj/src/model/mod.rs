@@ -808,6 +808,17 @@ impl AppModel {
                         .iter()
                         .position(|c| c.tag == ChildTag::Column && fold_name(&c.name) == nn)
                         .map(|i| MdPath::Column(id, i))
+                } else if let Some(tag) = flag_tag(w).filter(|_| o.kind == ObjKind::ChartOfAccounts)
+                {
+                    let nn = fold_name(n);
+                    self.config
+                        .objects
+                        .iter()
+                        .find(|m| m.id == o.md)?
+                        .children
+                        .iter()
+                        .position(|c| c.tag == tag && fold_name(&c.name) == nn)
+                        .map(|i| MdPath::Flag(id, i))
                 } else if matches!(fold_name(w).as_str(), "макет" | "template") {
                     let nn = fold_name(n);
                     self.config
@@ -838,5 +849,15 @@ impl AppModel {
             }
             _ => None,
         }
+    }
+}
+
+fn flag_tag(word: &str) -> Option<ChildTag> {
+    match fold_name(word).as_str() {
+        "признакучета" | "accountingflag" => Some(ChildTag::AccountingFlag),
+        "признакучетасубконто" | "extdimensionaccountingflag" => {
+            Some(ChildTag::ExtDimensionAccountingFlag)
+        }
+        _ => None,
     }
 }

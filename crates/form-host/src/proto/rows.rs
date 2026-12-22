@@ -415,6 +415,7 @@ enum Cell {
     AccountingRecordType,
     Type,
     TypeDesc,
+    Uuid,
     Picture,
     DocType {
         clsids: Vec<String>,
@@ -599,13 +600,124 @@ impl OnGet {
     }
 }
 
+fn with_defined_types(
+    cfg: &Configuration,
+    td: &md_model::TypeDescription,
+) -> Option<md_model::TypeDescription> {
+    let names: Vec<String> = td.types.iter().map(|t| t.name.to_string()).collect();
+    if !names.iter().any(|n| n.starts_with("cfg:DefinedType."))
+        || names.iter().any(|n| n.starts_with("cfg:Characteristic."))
+    {
+        return None;
+    }
+    Some(cfg.expand_type(td))
+}
+
+fn ref_set_clsids(cfg: &Configuration, local: &str) -> Option<Vec<String>> {
+    let kind_cat = match local {
+        "AnyRef" => None,
+        "CatalogRef" => Some((MdKind::Catalog, "Ref")),
+        "DocumentRef" => Some((MdKind::Document, "Ref")),
+        "EnumRef" => Some((MdKind::Enum, "Ref")),
+        "ChartOfCharacteristicTypesRef" => Some((MdKind::ChartOfCharacteristicTypes, "Ref")),
+        "ChartOfAccountsRef" => Some((MdKind::ChartOfAccounts, "Ref")),
+        "ChartOfCalculationTypesRef" => Some((MdKind::ChartOfCalculationTypes, "Ref")),
+        "ExchangePlanRef" => Some((MdKind::ExchangePlan, "Ref")),
+        "BusinessProcessRef" => Some((MdKind::BusinessProcess, "Ref")),
+        "BusinessProcessRoutePointRef" => Some((MdKind::BusinessProcess, "RoutePointRef")),
+        "TaskRef" => Some((MdKind::Task, "Ref")),
+        _ => return None,
+    };
+    Some(match kind_cat {
+        None => cfg
+            .objects
+            .iter()
+            .filter_map(|o| generated(o, "Ref"))
+            .collect(),
+        Some((mk, cat)) => cfg
+            .objects
+            .iter()
+            .filter(|o| o.kind == mk)
+            .filter_map(|o| generated(o, cat))
+            .collect(),
+    })
+}
+
+fn ref_set_class(local: &str) -> Option<&'static str> {
+    Some(match local {
+        "AnyRef" | "AnyIBRef" => CLSID_ANY_REF,
+        "CatalogRef" => "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
+        "DocumentRef" => "38bfd075-3e63-4aaa-a93e-94521380d579",
+        "EnumRef" => "474c3bf6-08b5-4ddc-a2ad-989cedf11583",
+        "ChartOfCharacteristicTypesRef" => "99892482-ed55-4fb5-a7f7-20888820a758",
+        "ExchangePlanRef" => "0a52f9de-73ea-4507-81e8-66217bead73a",
+        "ChartOfAccountsRef" => "ac606d60-0209-4159-8e4c-794bc091ce38",
+        "ChartOfCalculationTypesRef" => "593cd424-0877-470d-91f9-b90a982059b4",
+        "BusinessProcessRef" => "214fa4d8-6ba4-4748-a5e1-6332b5887780",
+        "BusinessProcessRoutePointRef" => "11e5f865-1501-40c6-b4d4-022095a296a5",
+        "TaskRef" => "6291e9b3-8df5-44e1-b6b2-d9fe008016c0",
+        _ => return None,
+    })
+}
+
+fn defined_type_class(cfg: &Configuration, name: &str) -> Option<String> {
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == MdKind::DefinedType && o.name == name)?;
+    generated(o, "DefinedType")
+}
+
+fn pattern_entry_class(n: &BinNode) -> Option<String> {
+    let BinNode::List(items) = n else {
+        return None;
+    };
+    let code = match items.first() {
+        Some(BinNode::Atom(a)) => a.as_int()?,
+        _ => return None,
+    };
+    let fixed = match code {
+        CODE_BOOL => CLSID_BOOL,
+        CODE_STR => CLSID_STRING,
+        CODE_NUM => CLSID_NUMBER,
+        CODE_DATE => CLSID_DATE,
+        CODE_BINARY => CLSID_BINARY,
+        CODE_TYPE => CLSID_TYPE,
+        CODE_NULL => CLSID_NULL,
+        CODE_REF => {
+            return match items.get(1) {
+                Some(BinNode::Atom(a)) => a.as_guid().map(|g| g.to_string().to_lowercase()),
+                _ => None,
+            };
+        }
+        _ => return None,
+    };
+    Some(fixed.to_string())
+}
+
 fn pattern_of_type(
     cfg: &Configuration,
     td: &md_model::TypeDescription,
 ) -> Result<Vec<BinNode>, QueryError> {
     let mut out = Vec::new();
+    let mut sets = false;
     for t in &td.types {
         let name = t.name.to_string();
+        let set =
+            match name.strip_prefix("cfg:") {
+                Some(local) => match local.strip_prefix("DefinedType.") {
+                    Some(n) => Some(defined_type_class(cfg, n).ok_or_else(|| {
+                        unobserved(format!("the type {name} of a field of a list"))
+                    })?),
+                    None => ref_set_class(local).map(str::to_string),
+                },
+                None => None,
+            };
+        if let Some(class) = set {
+            out.push(BinNode::List(vec![int(CODE_REF), guid(&class)?]));
+            sets = true;
+            continue;
+        }
         let p = match name.as_str() {
             "xs:boolean" => vec![int(CODE_BOOL)],
             "xs:string" => {
@@ -669,6 +781,17 @@ fn pattern_of_type(
     }
     if out.is_empty() {
         return Err(unobserved("a field without a type in a list"));
+    }
+    if sets {
+        let mut keyed = Vec::with_capacity(out.len());
+        for n in out {
+            let key = pattern_entry_class(&n)
+                .ok_or_else(|| unobserved("an entry of a pattern of a list without its class"))?;
+            keyed.push((key, n));
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.dedup_by(|a, b| a.0 == b.0);
+        out = keyed.into_iter().map(|(_, n)| n).collect();
     }
     Ok(out)
 }
@@ -756,6 +879,9 @@ fn cell_of_type(cfg: &Configuration, td: &md_model::TypeDescription) -> Result<C
         };
         return composite_cell(cfg, types);
     }
+    if let Some(expanded) = with_defined_types(cfg, td) {
+        return cell_of_type(cfg, &expanded);
+    }
     if td.types.len() > 1 {
         return composite_cell(cfg, td);
     }
@@ -770,42 +896,12 @@ fn composite_cell(cfg: &Configuration, td: &md_model::TypeDescription) -> Result
             match n.as_str() {
                 "xs:boolean" | "xs:string" | "xs:decimal" | "xs:dateTime" | "v8:Type"
                 | "v8:Null" | "v8:UUID" | "v8:ValueStorage" => {}
-                "cfg:AnyRef" => {
-                    for o in &cfg.objects {
-                        if let Some(id) = generated(o, "Ref") {
-                            clsids.push(id);
-                        }
-                    }
-                }
                 n if n.starts_with("cfg:") && !n[4..].contains('.') => {
-                    let kind_cat = match &n[4..] {
-                        "CatalogRef" => Some((MdKind::Catalog, "Ref")),
-                        "DocumentRef" => Some((MdKind::Document, "Ref")),
-                        "EnumRef" => Some((MdKind::Enum, "Ref")),
-                        "ChartOfCharacteristicTypesRef" => {
-                            Some((MdKind::ChartOfCharacteristicTypes, "Ref"))
-                        }
-                        "ChartOfAccountsRef" => Some((MdKind::ChartOfAccounts, "Ref")),
-                        "ChartOfCalculationTypesRef" => {
-                            Some((MdKind::ChartOfCalculationTypes, "Ref"))
-                        }
-                        "ExchangePlanRef" => Some((MdKind::ExchangePlan, "Ref")),
-                        "BusinessProcessRef" => Some((MdKind::BusinessProcess, "Ref")),
-                        "BusinessProcessRoutePointRef" => {
-                            Some((MdKind::BusinessProcess, "RoutePointRef"))
-                        }
-                        "TaskRef" => Some((MdKind::Task, "Ref")),
-                        _ => None,
-                    };
-                    if let Some((mk, cat)) = kind_cat {
-                        for o in cfg.objects.iter().filter(|o| o.kind == mk) {
-                            if let Some(id) = generated(o, cat) {
-                                clsids.push(id);
-                            }
-                        }
-                    } else {
-                        return Err(unobserved(format!("the type {n} of a field of a list")));
-                    }
+                    clsids.extend(
+                        ref_set_clsids(cfg, &n[4..]).ok_or_else(|| {
+                            unobserved(format!("the type {n} of a field of a list"))
+                        })?,
+                    );
                 }
                 n if n.starts_with("cfg:") => {
                     clsids.push(
@@ -832,6 +928,7 @@ fn single_cell(cfg: &Configuration, td: &md_model::TypeDescription) -> Result<Ce
         "xs:decimal" => Cell::Num,
         "xs:dateTime" => Cell::Date,
         "v8:Type" => Cell::Type,
+        "v8:UUID" => Cell::Uuid,
         n if n.starts_with("cfg:") => Cell::Ref {
             clsid: ref_clsid(cfg, &n[4..]).ok_or_else(|| unobserved(format!("the type {n}")))?,
         },
@@ -4178,8 +4275,9 @@ fn exec_list_table_with(
     } else {
         ""
     };
+    let prelude = t.own.as_ref().map_or("", |o| o.prelude.as_str());
     let text = format!(
-        "ВЫБРАТЬ {allowed}{top_clause}{} ИЗ {} КАК Т{where_clause}{order}",
+        "{prelude}ВЫБРАТЬ {allowed}{top_clause}{} ИЗ {} КАК Т{where_clause}{order}",
         cols.join(", "),
         s.from,
     );
@@ -4237,8 +4335,10 @@ fn lookup_anchor_key(
     } else {
         ""
     };
+    let prelude = t.own.as_ref().map_or("", |o| o.prelude.as_str());
     let text = format!(
-        "ВЫБРАТЬ {allowed}ПЕРВЫЕ 1 Т.{ord_col} КАК К0, Т.{key_col} КАК К1 ИЗ {} КАК Т{where_clause}",
+        "{prelude}ВЫБРАТЬ {allowed}ПЕРВЫЕ 1 Т.{ord_col} КАК К0, Т.{key_col} КАК К1 ИЗ {} КАК Т{where_clause} \
+         УПОРЯДОЧИТЬ ПО К0, К1",
         s.from
     );
     let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
@@ -4541,6 +4641,27 @@ fn value_clsid(
     .ok_or_else(|| unobserved("a value of a type the field does not take in a list"))
 }
 
+fn uuid_text(ex: &mut Execution, v: &Value) -> Result<Option<String>, QueryError> {
+    if !matches!(v, Value::Object(_)) {
+        return Ok(None);
+    }
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let x = ex
+        .call_global("XMLТипЗнч", &mut [Arg::Val(v.clone())])
+        .map_err(code)?;
+    if !matches!(ex.get_member(&x, "ИмяТипа").map_err(code)?, Value::String(n) if n.to_string_lossy() == "UUID")
+    {
+        return Ok(None);
+    }
+    match ex
+        .call_global("Строка", &mut [Arg::Val(v.clone())])
+        .map_err(code)?
+    {
+        Value::String(s) => Ok(Some(s.to_string_lossy())),
+        _ => Ok(None),
+    }
+}
+
 fn type_value_clsid(
     ex: &mut Execution,
     cfg: &Configuration,
@@ -4629,6 +4750,11 @@ fn plain_cell(
             }
             _ => return Err(unobserved("a non-Type value in a Type cell of a list")),
         },
+        Cell::Uuid => {
+            let u = uuid_text(ex, v)?
+                .ok_or_else(|| unobserved("a value other than a uuid in a uuid field of a list"))?;
+            vec![int(CODE_REF), guid(CLSID_UUID)?, guid(&u)?]
+        }
         Cell::TypeDesc => {
             let mut p = vec![text("Pattern")];
             p.extend(type_patterns(ex, cfg, v)?);
@@ -4666,6 +4792,7 @@ fn plain_cell(
                 Value::Number(_) => plain_cell(ex, cfg, s, &Cell::Num, v),
                 Value::Date(_) => plain_cell(ex, cfg, s, &Cell::Date, v),
                 Value::Type(_) => plain_cell(ex, cfg, s, &Cell::Type, v),
+                _ if uuid_text(ex, v)?.is_some() => plain_cell(ex, cfg, s, &Cell::Uuid, v),
                 _ => {
                     let clsid = value_clsid(ex, cfg, clsids, v)?;
                     plain_cell(ex, cfg, s, &Cell::Ref { clsid }, v)
@@ -5347,6 +5474,7 @@ pub(crate) struct ListRef {
     pub(crate) main: String,
     pub(crate) own_query: Option<String>,
     pub(crate) cond: Vec<String>,
+    pub(crate) probe_values: Vec<(String, Value)>,
     pub(crate) used: Vec<ListField>,
     pub(crate) hidden: Vec<u32>,
     pub(crate) picture: bool,
@@ -5379,6 +5507,7 @@ fn list_table<'c>(
         let attr = super::dlist::ListAttr {
             table_own: true,
             query_text: Some(q.clone()),
+            code_values: l.probe_values.clone(),
             ..Default::default()
         };
         super::dlist::with_own_query(ex, &mut t, &attr)?;
@@ -6311,12 +6440,19 @@ fn cell_appearance(
             continue;
         }
         let v = col(row, &a.left).cloned().unwrap_or(Value::Undefined);
-        let right = match &a.right {
-            AppearanceRight::DesignTime(path) => design_time_value(ex, path)?,
-            AppearanceRight::Bool(b) => Value::Bool(*b),
-            AppearanceRight::Text(t) => Value::from(t.as_str()),
+        let takes = match &a.right {
+            AppearanceRight::DesignTime(path) => {
+                bsl_vm::ops::equal(&v, &design_time_value(ex, path)?)
+            }
+            AppearanceRight::Bool(b) => bsl_vm::ops::equal(&v, &Value::Bool(*b)),
+            AppearanceRight::Text(t) => bsl_vm::ops::equal(&v, &Value::from(t.as_str())),
+            AppearanceRight::Xml(t, x) => {
+                super::dlist::enum_ref_xml(ex, &v)?.is_some_and(|(vt, vx)| vt == *t && vx == *x)
+            }
+            AppearanceRight::List(list) => super::dlist::enum_ref_xml(ex, &v)?
+                .is_some_and(|(vt, vx)| list.iter().any(|(t, x)| *t == vt && *x == vx)),
         };
-        if bsl_vm::ops::equal(&v, &right) {
+        if takes {
             if found.is_some() {
                 return Err(unobserved(
                     "two items of the conditional appearance of one cell",
@@ -8835,10 +8971,16 @@ fn field_type(
 
 fn with_user_order(cfg: &Configuration, t: &super::dlist::MainTable, l: &ListRef, s: &mut Shape) {
     let user = l.user_order.borrow();
-    if user.is_empty() {
+    let items = if user.is_empty() {
+        form_order(cfg, t, l)
+    } else {
+        user.clone()
+    };
+    drop(user);
+    if items.is_empty() {
         return;
     }
-    let clause = user_order_clause(cfg, t, &user, &s.order);
+    let clause = user_order_clause(cfg, t, &items, &s.order);
     let has_folders = s.with_parent
         && t.object.kind != MdKind::ChartOfAccounts
         && text_prop(t.object, "HierarchyType") != Some("HierarchyOfItems");
@@ -8847,6 +8989,31 @@ fn with_user_order(cfg: &Configuration, t: &super::dlist::MainTable, l: &ListRef
     } else {
         clause
     };
+}
+
+fn form_order(
+    cfg: &Configuration,
+    t: &super::dlist::MainTable,
+    l: &ListRef,
+) -> Vec<(String, bool)> {
+    if t.own.is_none() || t.object.kind != MdKind::Document {
+        return Vec::new();
+    }
+    let Some(form_text) = super::descr::form_xml_text(cfg, l.form) else {
+        return Vec::new();
+    };
+    let attr = super::dlist::list_attr(&form_text, &l.attr);
+    if attr
+        .order_items
+        .iter()
+        .any(|(ty, _, dir)| ty != "OrderItemField" || !(dir == "Asc" || dir == "Desc"))
+    {
+        return Vec::new();
+    }
+    attr.order_items
+        .iter()
+        .map(|(_, field, dir)| (field.clone(), dir == "Desc"))
+        .collect()
 }
 
 fn user_order_clause(
@@ -12005,9 +12172,14 @@ fn dlist_answer_of(
     if ask.after.is_some() && s.key_column.is_none() && (scroll || scroll_up(ask)) {
         return dlist_register_scrolled(ex, cfg, &s, &t, &all, ask);
     }
-    if from_end_ask(ask) && !s.with_parent {
-        let from = all.len().saturating_sub(portion_limit(ask.page));
-        let rows: Vec<Row> = all[from..].iter().rev().cloned().collect();
+    let root_asked = ask.parent.as_deref().is_none_or(|p| p == EMPTY_UUID);
+    if from_end_ask(ask) && (!s.with_parent || root_asked) {
+        let level: Vec<&Row> = all
+            .iter()
+            .filter(|r| !s.with_parent || r.parent.is_none())
+            .collect();
+        let from = level.len().saturating_sub(portion_limit(ask.page));
+        let rows: Vec<Row> = level[from..].iter().rev().map(|r| (*r).clone()).collect();
         return rows_before_answer(ex, cfg, &s, &t, &rows, false, ask);
     }
     if scroll_up(ask) && !s.with_parent {
@@ -12748,19 +12920,28 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
                 Cell::Bool,
             ),
         ];
-        let mut rest: Vec<&str> = vec![l.description.as_str()];
+        let mut rest: Vec<(&str, u32)> = vec![(l.description.as_str(), id_of(&l.description))];
         let mut others: Vec<&str> = l
             .shown
             .iter()
             .map(String::as_str)
-            .filter(|c| *c != "Ссылка" && *c != l.description)
+            .filter(|c| *c != "Ссылка" && *c != l.description && !l.hidden.iter().any(|h| h == c))
             .collect();
         others.sort_by_key(|n| bsl_prim::fold_name(n).replace('ё', "е"));
-        rest.extend(others);
-        for c in rest {
+        rest.extend(others.into_iter().map(|c| (c, id_of(c))));
+        let mut always: Vec<(&str, u32)> = l
+            .always
+            .iter()
+            .enumerate()
+            .map(|(k, c)| (c.as_str(), always_id(k)))
+            .filter(|(c, _)| *c != "Ссылка" && *c != l.description)
+            .collect();
+        always.sort_by_key(|(_, id)| *id);
+        rest.extend(always);
+        for (c, id) in rest {
             let td = col_type(c)?;
             fields.push(RowField {
-                id: id_of(c),
+                id,
                 en: c.to_string(),
                 ru: c.to_string(),
                 pattern: pattern_of_type(cfg, td)?,
@@ -13109,7 +13290,9 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         parent.service = false;
         parent.id = always_id(k);
     }
-    fields.push(parent);
+    if !l.list_view || !parent.service {
+        fields.push(parent);
+    }
     let mut folder = service(
         std_name("IsFolder", "ЭтоГруппа"),
         "ЭтоГруппа",
@@ -13129,8 +13312,16 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         .iter()
         .map(String::as_str)
         .filter(|c| *c != "Ссылка" && *c != l.description)
-        .filter(|c| l.aliased || !l.hidden.iter().any(|h| h == c))
+        .filter(|c| !(l.folder_selected && !l.items_hierarchy && *c == "ЭтоГруппа"))
+        .filter(|c| !l.hidden.iter().any(|h| h == c))
         .collect();
+    if let Some(pf) = l.picture_field.as_deref()
+        && l.aliased
+        && !rest.contains(&pf)
+        && l.names.iter().any(|n| n == pf)
+    {
+        rest.push(pf);
+    }
     rest.sort_by_key(|n| bsl_prim::fold_name(n).replace('ё', "е"));
     let description_always = (!l.aliased && !l.shown.contains(&l.description))
         .then(|| l.always.iter().position(|f| f == "Description"))
@@ -13141,7 +13332,18 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
     } else if let Some(k) = description_always {
         ids_of.push((&l.description, always_id(k)));
     }
-    ids_of.extend(rest.into_iter().map(|c| (c, id_of(c))));
+    let used_ids = l.ids();
+    let id_any = |c: &str| -> u32 {
+        let own = id_of(c);
+        if own != 0 {
+            return own;
+        }
+        used_ids
+            .iter()
+            .find(|(n, _)| n == c)
+            .map_or(0, |(_, id)| *id)
+    };
+    ids_of.extend(rest.into_iter().map(|c| (c, id_any(c))));
     let mut always: Vec<(&str, u32)> = Vec::new();
     for (k, c) in l.always.iter().enumerate() {
         let column = l.aliased
@@ -13207,7 +13409,10 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
                 .column
                 .clone()
                 .filter(|c| !f.service && c != "Ссылка")
-                .filter(|c| l.shown.contains(c) && !l.hidden.contains(c));
+                .filter(|c| {
+                    (l.shown.contains(c) && !l.hidden.contains(c))
+                        || l.picture_field.as_deref() == Some(c.as_str())
+                });
             let (en, ru) = (f.en.clone(), f.ru.clone());
             with.push(f);
             if let Some(column) = column {
@@ -13235,7 +13440,9 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
     if !l.items_hierarchy {
         part_attrs.push(("folder", "ЭтоГруппа".to_string()));
     }
-    part_attrs.push(("parent", "Родитель".to_string()));
+    if !l.list_view {
+        part_attrs.push(("parent", "Родитель".to_string()));
+    }
     if l.picture {
         part_attrs.push(("image", "StandardRowPicture".to_string()));
     }
@@ -13251,7 +13458,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         request_namespaces: Vec::new(),
         key_column: Some("Ссылка".to_string()),
         hierarchical: true,
-        with_parent: true,
+        with_parent: !l.list_view,
         catalog: true,
         select,
         from: String::new(),

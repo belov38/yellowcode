@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-const NOT_HERE: [&str; 7] = [
+const NOT_HERE: [&str; 8] = [
     "ErrorCategory",
     "Chars",
     "WebColors",
@@ -18,6 +18,7 @@ const NOT_HERE: [&str; 7] = [
     "StyleFonts",
     "WindowsFonts",
     "PaletteColors",
+    "WindowsColors",
 ];
 
 pub(crate) fn register(reg: &mut Registry) {

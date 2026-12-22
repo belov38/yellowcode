@@ -16,6 +16,7 @@ pub struct JobStart {
     pub(crate) module: String,
     pub(crate) method: String,
     pub(crate) args: Vec<SharedValue>,
+    pub(crate) parent_temp: Option<Arc<std::sync::Mutex<crate::temp_storage::JobSide>>>,
 }
 
 impl JobStart {
@@ -45,6 +46,7 @@ pub fn run_job(
     hooks: &mut dyn SessionHooks,
 ) {
     let record = job.record.clone();
+    let method = format!("{}.{}", job.module, job.method);
     let result = catch_unwind(AssertUnwindSafe(|| run_body(app, ex, job, number, hooks)));
     let (state, error) = match result {
         Ok(end) => end,
@@ -53,6 +55,21 @@ pub fn run_job(
             Some(SentError::text("Внутренняя ошибка реплики")),
         ),
     };
+    if state == JobState::Failed {
+        let mut why = String::new();
+        let mut e = error.as_ref();
+        while let Some(x) = e {
+            if !why.is_empty() {
+                why.push_str(" <- ");
+            }
+            why.push_str(&x.description);
+            if !x.module_name.is_empty() {
+                why.push_str(&format!(" ({}, line {})", x.module_name, x.line));
+            }
+            e = x.cause.as_deref();
+        }
+        eprintln!("yellowcode: the background job {method} failed: {why}");
+    }
     let end = local_now(ex).unwrap_or(BslDate::EMPTY);
     if record.finish(state, end, error) {
         app.bg_jobs.notify();
@@ -73,13 +90,12 @@ fn run_body(
         computer: String::new(),
         started_at: ex.env().now_utc(),
     };
-    let mut state = match app.start_session(ex, start, hooks) {
+    let mut state = match app.start_session_of(ex, start, Some(job.record.clone()), hooks) {
         Ok(s) => s,
         Err(e) => return (JobState::Failed, Some(SentError::text(&e.to_string()))),
     };
-    state.job = Some(job.record.clone());
-    if let Some(p) = &state.presence {
-        p.set_job(job.record.clone());
+    if let Some(side) = &job.parent_temp {
+        state.temp.set_parent(side.clone());
     }
     app.begin_call(
         ex,

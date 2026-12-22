@@ -29,6 +29,23 @@ impl Format {
         Some(e.text().unwrap_or_default().to_owned())
     }
 
+    pub fn color_text(&self, name: &str) -> Option<Option<String>> {
+        let xml = wrap(self.raw(name)?);
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let e = doc.root_element().first_element_child()?;
+        let text = e.text().unwrap_or_default().trim();
+        if text.starts_with('#') || text == "auto" {
+            return Some(Some(text.to_owned()));
+        }
+        let Some((prefix, local)) = text.split_once(':') else {
+            return Some(None);
+        };
+        Some(
+            e.lookup_namespace_uri(Some(prefix))
+                .map(|uri| format!("{{{uri}}}{local}")),
+        )
+    }
+
     pub fn fill_type(&self) -> String {
         self.text("fillType").unwrap_or_else(|| "Text".into())
     }
@@ -331,6 +348,14 @@ impl Area {
         }
     }
 
+    pub fn rows_in_order(&self) -> Area {
+        let mut a = self.clone();
+        if a.kind == Kind::Rows && a.top > a.bottom {
+            std::mem::swap(&mut a.top, &mut a.bottom);
+        }
+        a
+    }
+
     pub fn rows(top: u32, bottom: u32) -> Area {
         Area {
             kind: Kind::Rows,
@@ -525,6 +550,21 @@ pub struct Sheet {
     pub content_rows: Option<u32>,
     pub row_contents: Option<Rc<BTreeMap<u32, Option<String>>>>,
     pub pictures: Vec<PictureDrawing>,
+    pub row_groups: Vec<RowGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowGroup {
+    pub start: u32,
+    pub end: u32,
+    pub level: u32,
+    pub title: Option<(String, String)>,
+    pub collapsed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupRefusal {
+    PartialOverlap,
 }
 
 #[derive(Clone, Debug)]
@@ -536,7 +576,18 @@ pub struct PictureDrawing {
     pub picture_size: String,
     pub z_order: u32,
     pub picture_index: u32,
-    pub picture: Option<(std::sync::Arc<[u8]>, bool)>,
+    pub picture: Option<SheetPicture>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetPicture {
+    pub data: std::sync::Arc<[u8]>,
+    pub transparent: bool,
+    pub pixel: (i32, i32),
+}
+
+impl SheetPicture {
+    pub const NO_PIXEL: (i32, i32) = (-1, -1);
 }
 
 #[derive(Clone, Debug)]
@@ -549,7 +600,7 @@ pub struct DrawingPlace {
     pub begin_col_offset: u32,
     pub end_col: u32,
     pub end_col_offset: u32,
-    pub fmt: Rc<Format>,
+    pub fmt: Option<Rc<Format>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -630,6 +681,22 @@ impl Sheet {
                 .as_ref()
                 .is_some_and(|n| bsl_prim::fold_name(n) == key)
         })
+    }
+
+    pub fn find_drawing(&self, name: &str) -> Option<&PictureDrawing> {
+        let key = bsl_prim::fold_name(name);
+        self.pictures
+            .iter()
+            .find(|d| {
+                d.name
+                    .as_ref()
+                    .is_some_and(|n| bsl_prim::fold_name(n) == key)
+            })
+            .or_else(|| {
+                self.pictures
+                    .iter()
+                    .find(|d| bsl_prim::fold_name(&format!("D{}", d.id)) == key)
+            })
     }
 
     pub fn find_named(&self, name: &str) -> Option<&Named> {
@@ -775,6 +842,8 @@ impl Sheet {
         } else {
             out.columns = self.columns.clone();
         }
+        let width = self.columns.iter().map(|c| c.size).max().unwrap_or(0);
+        let cut = (!a.has_columns() && width > 0).then_some(width);
         for (r, row) in &self.rows {
             if !a.row_in(*r) {
                 continue;
@@ -789,7 +858,7 @@ impl Sheet {
                 cells: BTreeMap::new(),
             };
             for (c, cell) in &row.cells {
-                if a.col_in(*c) {
+                if a.col_in(*c) && cut.is_none_or(|w| *c < w) {
                     nr.cells.insert(c - dc, cell.clone());
                 }
             }
@@ -817,10 +886,17 @@ impl Sheet {
         }
         for d in &self.pictures {
             let p = &d.place;
-            let rows = !a.has_rows() || (a.row_in(p.begin_row) && a.row_in(p.end_row));
-            let cols = !a.has_columns() || (a.col_in(p.begin_col) && a.col_in(p.end_col));
+            let rows = !a.has_rows()
+                || (a.row_in(p.begin_row)
+                    && (a.row_in(p.end_row)
+                        || (p.end_row == a.bottom + 1 && p.end_row_offset == 0)));
+            let cols = !a.has_columns()
+                || (a.col_in(p.begin_col)
+                    && (a.col_in(p.end_col)
+                        || (p.end_col == a.right + 1 && p.end_col_offset == 0)));
             if rows && cols {
                 let mut d = d.clone();
+                d.id = u32::try_from(out.pictures.len() + 1).unwrap_or(u32::MAX);
                 d.place.begin_row -= dr;
                 d.place.end_row -= dr;
                 d.place.begin_col -= dc;
@@ -957,6 +1033,46 @@ impl Sheet {
         let w = src.width().max(1);
         self.height = self.height.max(top + h);
         Area::rect(top, left, top + h - 1, left + w - 1)
+    }
+
+    pub fn group_rows(&mut self, start: u32, end: u32) -> Result<Option<usize>, GroupRefusal> {
+        if self
+            .row_groups
+            .iter()
+            .any(|g| g.start == start && g.end == end)
+        {
+            return Ok(None);
+        }
+        let mut level = 0u32;
+        for g in &self.row_groups {
+            let inside = start <= g.start && g.end <= end;
+            let around = g.start <= start && end <= g.end;
+            let crosses = g.start <= end && start <= g.end;
+            if around {
+                level += 1;
+            } else if crosses && !inside {
+                return Err(GroupRefusal::PartialOverlap);
+            }
+        }
+        for g in &mut self.row_groups {
+            if start <= g.start && g.end <= end {
+                g.level += 1;
+            }
+        }
+        let at = self
+            .row_groups
+            .partition_point(|g| (g.start, g.level) < (start, level));
+        self.row_groups.insert(
+            at,
+            RowGroup {
+                start,
+                end,
+                level,
+                title: None,
+                collapsed: false,
+            },
+        );
+        Ok(Some(at))
     }
 
     pub fn clear(&mut self) {

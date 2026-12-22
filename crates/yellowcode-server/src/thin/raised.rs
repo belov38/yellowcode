@@ -47,7 +47,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"",
         attr(place.origin),
         attr(place.sysver)
     );
-    runtime(info, place, true, &mut body)?;
+    runtime(info, place, ANSWER, true, &mut body)?;
     body.push_str("</exception>");
     Ok(ResponseData {
         status: 400,
@@ -56,9 +56,37 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"",
     })
 }
 
+#[derive(Clone, Copy)]
+struct Dialect {
+    bsl: &'static str,
+    core: &'static str,
+}
+
+const ANSWER: Dialect = Dialect {
+    bsl: "d1p1",
+    core: "",
+};
+
+const VALUE: Dialect = Dialect {
+    bsl: "d3p1",
+    core: "v8:",
+};
+
+pub fn value(info: &ErrorInfo, place: &Place<'_>) -> Result<String, String> {
+    plain(info)?;
+    let mut out = format!(
+        "<lfexc:exception xmlns:{}=\"http://v8.1c.ru/8.2/bsl\"",
+        VALUE.bsl
+    );
+    runtime(info, place, VALUE, true, &mut out)?;
+    out.push_str("</lfexc:exception>");
+    Ok(out)
+}
+
 fn runtime(
     info: &ErrorInfo,
     place: &Place<'_>,
+    d: Dialect,
     root: bool,
     out: &mut String,
 ) -> Result<(), String> {
@@ -74,23 +102,24 @@ fn runtime(
     let bits = bits(own)?;
     let text = info.description.to_string_lossy();
     let line = info.line;
-    let core = if root {
+    let core = if root && d.core.is_empty() {
         format!(" xmlns=\"{CORE}\"")
     } else {
         String::new()
     };
+    let (b, c) = (d.bsl, d.core);
     out.push_str(&format!(
-        " xsi:type=\"d1p1:RuntimeException\" clsid=\"{RUNTIME}\" reason=\"{reason}\" module=\"{}\" line=\"{line}\">\
-<descr{core}>{}</descr>",
+        " xsi:type=\"{b}:RuntimeException\" clsid=\"{RUNTIME}\" reason=\"{reason}\" module=\"{}\" line=\"{line}\">\
+<{c}descr{core}>{}</{c}descr>",
         attr(&module),
         text_of(&format!("{{{module}({line})}}: {text}"))
     ));
     if let Some(cause) = info.cause.as_deref() {
-        inner(cause, own, place, out)?;
+        inner(cause, own, place, d, out)?;
     }
-    module_id(&module, place, out)?;
+    module_id(&module, place, d, out)?;
     out.push_str(&format!(
-        "<d1p1:source>{}</d1p1:source><d1p1:message>{}</d1p1:message>",
+        "<{b}:source>{}</{b}:source><{b}:message>{}</{b}:message>",
         text_of(&info.source_line.to_string_lossy()),
         text_of(&text)
     ));
@@ -111,29 +140,30 @@ fn runtime(
     };
     for (m, l, src) in &frames {
         out.push_str(&format!(
-            "<d1p1:stackTraceElement module=\"{}\" line=\"{l}\">",
+            "<{b}:stackTraceElement module=\"{}\" line=\"{l}\">",
             attr(m)
         ));
-        module_id(m, place, out)?;
+        module_id(m, place, d, out)?;
         out.push_str(&format!(
-            "<d1p1:source>{}</d1p1:source></d1p1:stackTraceElement>",
+            "<{b}:source>{}</{b}:source></{b}:stackTraceElement>",
             text_of(src)
         ));
     }
     out.push_str(&format!(
-        "<category{core}>{bits}</category><uiHelperUUID{core}>{RUNTIME_HELPER}</uiHelperUUID><creationStack{core}/>"
+        "<{c}category{core}>{bits}</{c}category><{c}uiHelperUUID{core}>{RUNTIME_HELPER}</{c}uiHelperUUID>\
+<{c}creationStack{core}/>"
     ));
     let code = info.code.to_string_lossy();
     if code.is_empty() {
-        out.push_str("<d1p1:code/>");
+        out.push_str(&format!("<{b}:code/>"));
     } else {
-        out.push_str(&format!("<d1p1:code>{}</d1p1:code>", text_of(&code)));
+        out.push_str(&format!("<{b}:code>{}</{b}:code>", text_of(&code)));
     }
     match &info.additional {
-        Value::Undefined => out.push_str("<d1p1:additionalInfo/>"),
-        Value::String(s) if s.is_empty() => out.push_str("<d1p1:additionalInfo/>"),
+        Value::Undefined => out.push_str(&format!("<{b}:additionalInfo/>")),
+        Value::String(s) if s.is_empty() => out.push_str(&format!("<{b}:additionalInfo/>")),
         Value::String(s) => out.push_str(&format!(
-            "<d1p1:additionalInfo>{}</d1p1:additionalInfo>",
+            "<{b}:additionalInfo>{}</{b}:additionalInfo>",
             text_of(&s.to_string_lossy())
         )),
         _ => {
@@ -149,12 +179,18 @@ fn inner(
     cause: &ErrorInfo,
     outer: CategorySet,
     place: &Place<'_>,
+    d: Dialect,
     out: &mut String,
 ) -> Result<(), String> {
-    out.push_str(&format!("<inner xmlns=\"{CORE}\""));
+    let c = d.core;
+    if c.is_empty() {
+        out.push_str(&format!("<inner xmlns=\"{CORE}\""));
+    } else {
+        out.push_str(&format!("<{c}inner"));
+    }
     if !cause.module_name.is_empty() || cause.line != 0 {
-        runtime(cause, place, false, out)?;
-        out.push_str("</inner>");
+        runtime(cause, place, d, false, out)?;
+        out.push_str(&format!("</{c}inner>"));
         return Ok(());
     }
     let helper = EXCEPTION_HELPER;
@@ -171,21 +207,22 @@ fn inner(
     let text = cause.description.to_string_lossy();
     let bits = bits(own)?;
     out.push_str(&format!(
-        " xsi:type=\"Exception\" clsid=\"{EXCEPTION}\"><descr>{}</descr><data>{}</data><category>{bits}</category>\
-<uiHelperUUID>{helper}</uiHelperUUID><creationStack/></inner>",
+        " xsi:type=\"{c}Exception\" clsid=\"{EXCEPTION}\"><{c}descr>{}</{c}descr><{c}data>{}</{c}data>\
+<{c}category>{bits}</{c}category><{c}uiHelperUUID>{helper}</{c}uiHelperUUID><{c}creationStack/></{c}inner>",
         text_of(&text),
         data(EXCEPTION, &text, &bits, helper)
     ));
     Ok(())
 }
 
-fn module_id(module: &str, place: &Place<'_>, out: &mut String) -> Result<(), String> {
+fn module_id(module: &str, place: &Place<'_>, d: Dialect, out: &mut String) -> Result<(), String> {
     if module.is_empty() {
         return Ok(());
     }
+    let b = d.bsl;
     match (place.module_id)(module) {
         Some(id) => {
-            out.push_str(&format!("<d1p1:moduleId>{}</d1p1:moduleId>", text_of(&id)));
+            out.push_str(&format!("<{b}:moduleId>{}</{b}:moduleId>", text_of(&id)));
             Ok(())
         }
         None => Err(format!(

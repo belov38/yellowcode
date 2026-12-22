@@ -85,13 +85,13 @@ fn same_separator(cell: &FieldValue, want: &FieldValue) -> bool {
     }
 }
 
-fn separator_unused(table: &TableInfo, at: usize) -> Result<FieldValue, String> {
+fn separator_unused(table: &TableInfo, at: usize, use_on: bool) -> Result<FieldValue, String> {
     let f = table
         .fields
         .get(at)
         .ok_or_else(|| format!("UsersWorkHistory lacks column {at}"))?;
     if f.name.starts_with("DataSeparationUse") {
-        return Ok(FieldValue::Bool(false));
+        return Ok(FieldValue::Bool(use_on));
     }
     let cols: Vec<_> = table
         .columns
@@ -294,6 +294,8 @@ fn history_table(app: &Application) -> Result<Option<(TableId, TableInfo, Column
     };
     let table = storage.table(id).clone();
     let mut cols = Columns::of(&table)?;
+    let options = app.options();
+    let cond_off = options.data_area.is_some() && options.separator_params_fixed;
     let known = [
         Some(cols.id),
         Some(cols.user_id),
@@ -309,9 +311,10 @@ fn history_table(app: &Application) -> Result<Option<(TableId, TableInfo, Column
                 .get(*at)
                 .is_some_and(ibschema::fields::is_version)
     }) {
-        cols.separators.push((at, separator_unused(&table, at)?));
+        cols.separators
+            .push((at, separator_unused(&table, at, cond_off)?));
     }
-    if !cols.separators.is_empty() && app.options().data_area.is_some() {
+    if !cols.separators.is_empty() && app.options().data_area.is_some() && !cond_off {
         return Err("история работы пользователя в области данных".to_owned());
     }
     Ok(Some((id, table, cols)))

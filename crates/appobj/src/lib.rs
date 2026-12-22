@@ -16,11 +16,15 @@ pub mod app;
 mod auth_settings;
 mod bgjobs;
 mod client_env;
+mod client_iface;
 mod client_types;
+pub mod iface_layout;
+mod new_object;
 mod notices;
 mod odata;
 mod password_policies;
 mod templates;
+mod transfer;
 pub use templates::TemplateSource;
 pub type TemplateId = brace::Guid;
 pub use md_model::templates::Template as ConfigTemplate;
@@ -52,6 +56,10 @@ mod home_page;
 mod host;
 mod ib_timezone;
 pub use ib_timezone::ParamsSource;
+
+pub fn md5(input: &[u8]) -> [u8; 16] {
+    ib_timezone::md5(input)
+}
 mod intercepts;
 mod journal;
 mod kind_managers;
@@ -131,3 +139,4 @@ pub use settings_storage::{
     user_settings_version,
 };
 pub use user_message::{TakenMessage, take_messages};
+pub use xml_strings::register as register_xml_strings;

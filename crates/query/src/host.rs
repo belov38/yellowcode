@@ -10,6 +10,9 @@ pub trait QueryHost: BindHost {
     fn prepare_execution(&self, _: &mut Execution) -> Result<(), query_ir::ExecError> {
         Ok(())
     }
+    fn prepare_text(&self, _: &mut Execution, _text: &str) -> Result<(), query_ir::ExecError> {
+        Ok(())
+    }
     fn admit_batch(
         &self,
         _: &query_syntax::ast::Batch,
@@ -28,6 +31,13 @@ pub trait QueryHost: BindHost {
     fn check_txn(&self) -> Result<(), HostError>;
     fn runtime_failed(&self);
     fn presentation(&self, ex: &mut Execution, p: &PresentationInput) -> Result<QStr, HostError>;
+    fn presentation_of_missing(
+        &self,
+        _: &mut Execution,
+        _: &PresentationInput,
+    ) -> Option<Result<QStr, HostError>> {
+        None
+    }
     fn lock_for_update(&self, tables: &[TableId]) -> Result<(), HostError>;
     fn lock_for_read(&self, tables: &[TableId]) -> Result<(), HostError>;
     fn lang(&self) -> Lang;
@@ -38,6 +48,9 @@ pub trait QueryHost: BindHost {
     fn from_value(&self, ex: &mut Execution, v: &Value) -> Result<Option<QValue>, VmHostError>;
     fn take_exception(&self) -> Option<bsl_vm::Exception> {
         None
+    }
+    fn source_fields_off(&self, _: &mut Execution, fields: &[crate::SourceField]) -> Vec<bool> {
+        vec![false; fields.len()]
     }
 }
 
@@ -124,6 +137,17 @@ impl ExecHost for VmExecHost<'_> {
             error
         })?;
         self.host.presentation(&mut ex, p)
+    }
+    fn presentation_of_missing(&self, p: &PresentationInput) -> Option<Result<QStr, HostError>> {
+        let mut ex = match self.ex.try_borrow_mut() {
+            Ok(ex) => ex,
+            Err(_) => {
+                let mut error = HostError::new("internal: reentrant query presentation");
+                error.payload = Some(Arc::new(PresentationBorrowConflict));
+                return Some(Err(error));
+            }
+        };
+        self.host.presentation_of_missing(&mut ex, p)
     }
     fn lock_for_update(&self, t: &[TableId]) -> Result<(), HostError> {
         self.host.lock_for_update(t)

@@ -147,13 +147,18 @@ impl LogSettings {
         SplitPeriod::from_code(self.period)
     }
 
-    pub fn split(&self) -> Option<Period> {
-        match self.split_period()? {
-            SplitPeriod::Day => Some(Period::Day),
-            SplitPeriod::Hour => Some(Period::Hour),
-            SplitPeriod::None => Some(Period::None),
-            _ => None,
-        }
+    pub fn split(&self, first_day_of_week: u32) -> Option<Period> {
+        Some(match self.split_period()? {
+            SplitPeriod::Year => Period::Year,
+            SplitPeriod::Quarter => Period::Quarter,
+            SplitPeriod::Month => Period::Month,
+            SplitPeriod::Week => Period::Week {
+                first_day: first_day_of_week,
+            },
+            SplitPeriod::Day => Period::Day,
+            SplitPeriod::Hour => Period::Hour,
+            SplitPeriod::None => Period::None,
+        })
     }
 
     pub fn with_period(self, code: u32) -> LogSettings {

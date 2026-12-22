@@ -9,11 +9,13 @@
 )]
 #![forbid(unsafe_code)]
 
+pub mod changes;
 pub mod form_xml;
 pub mod model;
 mod moxel_read;
 mod obj;
 mod serial;
+mod shared;
 pub mod xml;
 pub mod xml_out;
 
@@ -154,6 +156,14 @@ pub fn to_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception
 }
 
 pub fn to_call_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception> {
+    to_call_xml_as(ex, v, "m:ret")
+}
+
+pub fn to_call_param_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception> {
+    to_call_xml_as(ex, v, "m:param")
+}
+
+fn to_call_xml_as(ex: &mut Execution, v: &Value, tag: &str) -> Result<Option<String>, Exception> {
     let Some(doc) = obj::doc_of(v) else {
         return Ok(None);
     };
@@ -189,7 +199,7 @@ pub fn to_call_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exce
             "картинки документа вместе с параметром картинки (результат вызова)",
         ));
     }
-    let mut pictures: Vec<(Option<std::sync::Arc<[u8]>>, bool)> = Vec::new();
+    let mut pictures: Vec<TablePicture> = Vec::new();
     for row in sheet.rows.values_mut() {
         for cell in row.cells.values_mut() {
             if let Err(what) = put_picture(ex, cell, &mut pictures)? {
@@ -232,34 +242,34 @@ pub fn to_call_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exce
         }
     }
     for i in 0..sheet.pictures.len() {
-        let Some((data, transparent)) = sheet.pictures.get(i).and_then(|d| d.picture.clone())
-        else {
+        let Some(p) = sheet.pictures.get(i).and_then(|d| d.picture.clone()) else {
             return Err(refuse(
                 ex,
                 "рисунок без картинки из данных (результат вызова)",
             ));
         };
-        let index = table_index(ex, &mut pictures, (Some(data), transparent))?;
+        let index = table_index(ex, &mut pictures, (Some(p.data), p.transparent, p.pixel))?;
         if let Some(d) = sheet.pictures.get_mut(i) {
             d.picture_index = u32::try_from(index + 1).unwrap_or(u32::MAX);
         }
     }
-    let total = pictures.iter().fold(0u64, |t, (data, _)| {
+    let total = pictures.iter().fold(0u64, |t, (data, _, _)| {
         t.saturating_add(data.as_ref().map_or(0, |b| b.len() as u64))
             .saturating_add(64)
     });
     ex.reserve(total.saturating_mul(8))?;
     let mut table = Vec::with_capacity(pictures.len());
-    for (i, (data, transparent)) in pictures.iter().enumerate() {
+    for (i, (data, transparent, pixel)) in pictures.iter().enumerate() {
+        let attrs = picture_attrs(*transparent, *pixel);
         let raw = match data {
             Some(b) => {
                 ex.charge(b.len() as u64 / 64 + 1)?;
                 format!(
-                    "<picture><index>{i}</index><picture t=\"{transparent}\">{}</picture></picture>",
+                    "<picture><index>{i}</index><picture{attrs}>{}</picture></picture>",
                     wrapped_base64(b)
                 )
             }
-            None => format!("<picture><index>{i}</index><picture t=\"{transparent}\"/></picture>"),
+            None => format!("<picture><index>{i}</index><picture{attrs}/></picture>"),
         };
         table.push(("picture".to_owned(), raw));
     }
@@ -268,9 +278,13 @@ pub fn to_call_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exce
         .named
         .sort_by_cached_key(|n| bsl_prim::fold_name(&n.name).to_string());
     let view = doc.view_settings();
-    let xml = xml_out::write_call(&sheet, &|_, _| None, view.as_deref());
+    let old_rows = match ex.env().compat() {
+        bsl_prim::CompatMode::Version(a, b, c) => (a, b, c) < (8, 3, 14),
+        bsl_prim::CompatMode::DontUse => false,
+    };
+    let xml = xml_out::write_call(&sheet, &|_, _| None, view.as_deref(), old_rows);
     ex.reserve((xml.len() as u64).saturating_mul(4))?;
-    form_xml::write_ret(&xml)
+    form_xml::write_ret(&xml, tag)
         .map(Some)
         .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)))
 }
@@ -278,17 +292,21 @@ pub fn to_call_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exce
 fn put_picture(
     ex: &mut Execution,
     cell: &mut model::Cell,
-    pictures: &mut Vec<(Option<std::sync::Arc<[u8]>>, bool)>,
+    pictures: &mut Vec<TablePicture>,
 ) -> Result<Result<(), String>, Exception> {
     let Some(p) = cell.picture_parameter.clone() else {
         return Ok(Ok(()));
     };
-    let Some(picture) = cell.value_of(&p).and_then(bsl_stdlib::picture_bytes) else {
+    let Some(picture) = cell.value_of(&p).and_then(bsl_stdlib::picture_parts) else {
         return Ok(Err(format!(
             "параметр картинки {p} без картинки из данных (результат вызова)"
         )));
     };
-    let index = table_index(ex, pictures, picture)?;
+    let index = table_index(
+        ex,
+        pictures,
+        (picture.data, picture.transparent, picture.pixel),
+    )?;
     let item = (
         "picIndex".to_owned(),
         model::FormatItem::Raw(format!("<picIndex>{}</picIndex>", index + 1)),
@@ -309,15 +327,31 @@ fn put_picture(
     Ok(Ok(()))
 }
 
+type TablePicture = (Option<std::sync::Arc<[u8]>>, bool, (i32, i32));
+
+pub(crate) fn picture_attrs(transparent: bool, pixel: (i32, i32)) -> String {
+    if !transparent {
+        return " t=\"false\"".to_owned();
+    }
+    let mut out = String::new();
+    if pixel.0 != -1 {
+        out.push_str(&format!(" tx=\"{}\"", pixel.0));
+    }
+    if pixel.1 != -1 {
+        out.push_str(&format!(" ty=\"{}\"", pixel.1));
+    }
+    out
+}
+
 fn table_index(
     ex: &mut Execution,
-    pictures: &mut Vec<(Option<std::sync::Arc<[u8]>>, bool)>,
-    picture: (Option<std::sync::Arc<[u8]>>, bool),
+    pictures: &mut Vec<TablePicture>,
+    picture: TablePicture,
 ) -> Result<usize, Exception> {
     let mut found = None;
     for (i, x) in pictures.iter().enumerate() {
         ex.charge(1)?;
-        if x.1 != picture.1 {
+        if x.1 != picture.1 || (picture.1 && x.2 != picture.2) {
             continue;
         }
         let same = match (&x.0, &picture.0) {
@@ -362,23 +396,32 @@ pub fn wrapped_base64(bytes: &[u8]) -> String {
 }
 
 fn as_output_text(cell: &mut model::Cell, text: String) {
-    let filled = cell.fill_type() != "Text";
+    let fill = cell.fill_type();
+    let substituted = match fill.as_str() {
+        "Text" => false,
+        "Parameter" => cell.parameter.as_deref().is_some_and(|p| !p.is_empty()),
+        _ => true,
+    };
+    let had_text = cell.empty_text || !cell.text.is_empty();
     cell.shown = None;
     cell.parameter = None;
     cell.formatted.clear();
-    cell.empty_text = filled && text.is_empty();
+    cell.empty_text = (substituted || (fill == "Text" && had_text)) && text.is_empty();
     cell.text = if text.is_empty() {
         Vec::new()
     } else {
         vec![("#".to_owned(), text)]
     };
+    let dropped = |n: &str, i: &model::FormatItem| {
+        n == "fillType" && !matches!(i, model::FormatItem::Raw(x) if x.contains(">Text<"))
+    };
     if let Some(f) = &cell.fmt
-        && f.items.iter().any(|(n, _)| n == "fillType")
+        && f.items.iter().any(|(n, i)| dropped(n, i))
     {
         let items: Vec<_> = f
             .items
             .iter()
-            .filter(|(n, _)| n != "fillType")
+            .filter(|(n, i)| !dropped(n, i))
             .cloned()
             .collect();
         if items.is_empty() {

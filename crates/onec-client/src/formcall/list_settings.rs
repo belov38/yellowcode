@@ -697,12 +697,16 @@ pub fn user_settings_of(raw: &str) -> Result<String, String> {
     let (_, composer) = element(raw, "dl:SettingsComposer")
         .ok_or("the value of the dynamic list has no settings composer")?;
     let inner = element(composer, "dcsset:userSettings").map_or("", |(_, t)| t);
-    if let Some(p) = UNBOUND_PREFIXES.iter().find(|p| inner.contains(**p)) {
-        return Err(format!(
-            "the user settings of the list use the prefix {p} (its binding in the request of the list: not observed)"
-        ));
-    }
     Ok(inner.to_string())
+}
+
+pub fn unbound_in_list_request(us: &str) -> Result<(), String> {
+    match UNBOUND_PREFIXES.iter().find(|p| us.contains(**p)) {
+        Some(p) => Err(format!(
+            "the user settings of the list use the prefix {p} (its binding in the request of the list: not observed)"
+        )),
+        None => Ok(()),
+    }
 }
 
 fn user_setting_items(s: &str) -> Vec<(std::ops::Range<usize>, String)> {
@@ -896,6 +900,7 @@ impl<R: RandomSource> Session<R> {
             params: 0,
             required: 0,
             place: super::MethodPlace::Server,
+            export: false,
         };
         let pchs = composer_pchs(run.st.desc, run.st.sin, run.st.seq, &us);
         self.call_with_pchs(
@@ -942,6 +947,7 @@ impl<R: RandomSource> Session<R> {
                 )));
             }
         };
+        unbound_in_list_request(user_settings).map_err(refused)?;
         let types = run.list_type_index();
         let settings = format!("<dcsset:userSettings>{user_settings}</dcsset:userSettings>");
         let q = crate::dlist::DlistQuery {
@@ -973,6 +979,7 @@ impl<R: RandomSource> Session<R> {
                 params: 0,
                 required: 0,
                 place: super::MethodPlace::Server,
+                export: false,
             };
             self.call_with_pchs(
                 run,
@@ -992,6 +999,7 @@ impl<R: RandomSource> Session<R> {
             params: 0,
             required: 0,
             place: super::MethodPlace::Server,
+            export: false,
         };
         let raw = format!(
             "<m:pfc><m:id>{}</m:id></m:pfc>",
@@ -1079,6 +1087,7 @@ impl<R: RandomSource> Session<R> {
             params: 0,
             required: 0,
             place: super::MethodPlace::Server,
+            export: false,
         };
         let Some(current) = current else {
             let pchs = changed_pchs(run.st.desc, run.st.sin, run.st.seq, &user, version)
@@ -1097,6 +1106,7 @@ impl<R: RandomSource> Session<R> {
                 Some(pchs),
             );
         };
+        unbound_in_list_request(&user).map_err(refused)?;
         let types = run.list_type_index();
         let settings = format!("<dcsset:userSettings>{user}</dcsset:userSettings>");
         let q = crate::dlist::DlistQuery {

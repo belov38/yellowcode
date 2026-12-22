@@ -23,6 +23,7 @@ fn refuse(member: &str, why: &str) -> HostError {
 enum Given {
     Name(String),
     Template(ObjId, usize),
+    Common(usize),
     Invalid,
 }
 
@@ -60,6 +61,7 @@ fn template_arg(
         (MdKey::Path(MdPath::Template(..)), None) => Ok(Given::Invalid),
         (MdKey::Path(MdPath::Object(o)), Some(owner)) if o == owner => Ok(Given::Invalid),
         (MdKey::Path(MdPath::Other(i)), Some(_)) if common_template(i) => Ok(Given::Invalid),
+        (MdKey::Path(MdPath::Other(i)), None) if common_template(i) => Ok(Given::Common(i)),
         _ => unobserved(),
     }
 }
@@ -109,7 +111,7 @@ pub(crate) fn get(
             .filter(|t| t.kind == SubKind::Template)
             .map(|t| t.id)
             .ok_or_else(no_template)?,
-        Given::Invalid => return Err(no_template().into()),
+        Given::Invalid | Given::Common(_) => return Err(no_template().into()),
     };
     body(ex, app, id, false, MEMBER)
 }
@@ -141,6 +143,13 @@ fn get_common(ex: &mut Execution, app: &Application, args: &mut [Arg]) -> CallRe
     const MEMBER: &str = "ПолучитьОбщийМакет";
     let name = match template_arg(ex, app, None, args.first(), MEMBER)? {
         Given::Name(name) => name,
+        Given::Common(i) => app
+            .model()
+            .config
+            .objects
+            .get(i)
+            .map(|o| o.name.clone())
+            .ok_or_else(no_template)?,
         Given::Template(..) | Given::Invalid => return Err(no_template().into()),
     };
     let key = fold_name(&name);

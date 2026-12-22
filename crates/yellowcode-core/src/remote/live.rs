@@ -26,7 +26,16 @@ const LIST_VIEW_HIERARCHICAL: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
 const LIST_SETTINGS: &str = "0:1c00edb8-a826-4855-9bde-94dbc5f620e5";
 const HELP: &str = "0:39bb0fe9-771d-4dd5-8a6e-2d16984523af";
 const REPORT_STANDARD_SETTINGS: &str = "0:c8f1bd8c-b4d1-46d5-97b3-929b5606b6c3";
+const REPORT_COMPACT_VIEW_MODE: &str = "0:45bea91e-d9e5-4756-b5e6-375ab84b6903";
+const REPORT_CLEAR_CHART_APPEARANCE: &str = "0:77fe7401-0b78-44e2-be82-9a5b2b760070";
 const LOAD_SETTINGS: &str = "0:952c2984-9955-415a-8235-5c710aabe732";
+const REPORT_SAVE_SETTINGS: &str = "0:7910bb04-ddcc-4e5d-89f0-104c6ad0f187";
+const REPORT_LOAD_SETTINGS: &str = "0:b0c9afb6-320c-4e36-be21-8f6d48116415";
+const REPORT_SAVE_VARIANT: &str = "0:9bffcf73-7b1d-4a8d-bf23-5e051af3ee29";
+const REPORT_LOAD_VARIANT: &str = "0:b08b7a35-583a-4756-b814-0436ff9139c0";
+const REPORT_SETTINGS: &str = "0:0fb774df-ec1c-4e23-9ed1-e089974f74bf";
+const REPORT_CHANGE_VARIANT: &str = "0:fb9d7977-258a-440a-9b59-0a650c86f6a2";
+pub const REPORT_NEW_WINDOW: &str = "0:03df6ee5-883c-4cc6-b319-d886d1a9b2c8";
 const SAVE_SETTINGS: &str = "0:d5c3842d-7252-4370-9174-756a6cc553e5";
 const GET_URL: &str = "0:9885f4b6-d830-435f-a0e3-6b70ffe0f85c";
 const OBJECT_DATA_HISTORY: &str = "0:174e58ce-82ad-4787-b956-9367937f7971";
@@ -118,6 +127,8 @@ pub struct LiveForms {
     created: Vec<usize>,
     selecting: bool,
     search_history: Vec<(String, String, String)>,
+    report_std_settings: Vec<String>,
+    report_storage_forms: Vec<usize>,
     view_modes: Vec<(usize, String, onec_client::dlist::ListViewMode)>,
     command_events: Vec<onec_client::ClientEvent>,
     command_outcome: Option<onec_client::ClientOutcome>,
@@ -165,6 +176,8 @@ impl LiveForms {
             created: Vec::new(),
             selecting: false,
             search_history: Vec::new(),
+            report_std_settings: Vec::new(),
+            report_storage_forms: Vec::new(),
             view_modes: Vec::new(),
             command_events: Vec::new(),
             command_outcome: None,
@@ -423,7 +436,8 @@ impl LiveForms {
             self.state.set_input_filter(f);
         }
         self.state.keep_opened = true;
-        let session = self.take().map_err(|e| e.to_string())?;
+        let mut session = self.take().map_err(|e| e.to_string())?;
+        session.defer_form_closes();
         let (session, events, r) = start_live(session, &self.opts, &mut self.state);
         self.session = Some(session);
         self.state.keep_opened = false;
@@ -523,6 +537,7 @@ impl LiveForms {
         target: &FormTarget,
         params: &[(String, onec_client::Value)],
     ) -> Result<Opened, SessionError> {
+        self.idle_tick();
         let session = self.take()?;
         self.note_windows(None);
         let (session, live) = open_live(session, target, params, &self.opts, &mut self.state);
@@ -631,12 +646,19 @@ impl LiveForms {
         self.open_with(&target, &params).map_err(|e| e.to_string())
     }
 
+    fn idle_tick(&mut self) {
+        if let Some(s) = self.session.as_mut() {
+            let _ = s.forms_close_tick(std::time::Instant::now());
+        }
+    }
+
     fn with_live(
         &mut self,
         k: usize,
         f: impl FnOnce(Session, Live) -> (Session, Live, Result<(), String>),
     ) -> Result<(), String> {
         self.note_windows(Some(k));
+        self.idle_tick();
         let live = self
             .forms
             .get_mut(k)
@@ -992,6 +1014,17 @@ impl LiveForms {
 
     fn closed_by_code(&mut self, k: usize) {
         self.left.retain(|x| *x != k);
+        if self.report_storage_forms.contains(&k)
+            && let FormOwner::Form(owner) = self.owner(k)
+            && let Some(l) = self.forms.get_mut(owner).and_then(Option::as_mut)
+        {
+            l.run.view_mut().warnings.push(
+                "a choice in the form of the settings or variants of the report: what the report does with it is \
+                 not implemented"
+                    .into(),
+            );
+        }
+        self.report_storage_forms.retain(|x| *x != k);
         let Some(mut live) = self.forms.get_mut(k).and_then(Option::take) else {
             return;
         };
@@ -1503,17 +1536,13 @@ impl LiveForms {
                     .filter(|i| i.tag == "table")
                     .map(|i| i.id)
                     .ok_or_else(|| format!("{table}: no table"))?;
-                let cur = match l.run.current().table(tid).map(|t| (t.row.clone(), t.record.clone())) {
-                    Some((Some(onec_client::Value::Ref(r)), _)) => Some(Ok(r)),
-                    Some((None, Some(key))) => Some(Err(key)),
-                    Some((Some(_), _)) => {
-                        return Err(format!(
-                            "«Установить стандартные настройки» of the list {table} whose current row is no reference \
-                             is not implemented (not observed)"
-                        ));
-                    }
-                    _ => None,
-                };
+                let cur = standard_settings_read(
+                    table,
+                    l.run
+                        .current()
+                        .table(tid)
+                        .map(|t| (t.row.clone(), t.record.clone())),
+                )?;
                 for name in ["standardSettings", "deleteCurrentUserSettings"] {
                     let method = onec_client::ServerMethod {
                         name: format!("item::{table}::{name}"),
@@ -1521,6 +1550,7 @@ impl LiveForms {
                         params: 0,
                         required: 0,
                         place: onec_client::MethodPlace::Server,
+                        export: false,
                     };
                     let at = s
                         .form_method_call(
@@ -1721,6 +1751,27 @@ impl LiveForms {
                     source_table: None,
                 }))
             }
+            REPORT_SETTINGS | REPORT_CHANGE_VARIANT => {
+                let (form, raw) =
+                    self.report_form_target(k, if command == REPORT_SETTINGS { 0 } else { 4 })?;
+                Ok(Some(PlatformTarget {
+                    target: form,
+                    params: Vec::new(),
+                    raw,
+                    modal: true,
+                    source_table: None,
+                }))
+            }
+            REPORT_SAVE_SETTINGS | REPORT_LOAD_SETTINGS | REPORT_SAVE_VARIANT
+            | REPORT_LOAD_VARIANT => {
+                let run = &self
+                    .forms
+                    .get(k)
+                    .and_then(Option::as_ref)
+                    .ok_or("the form is closed")?
+                    .run;
+                report_storage_target(run, &command).map(Some)
+            }
             GET_URL => {
                 let table = self
                     .main_list_table(k)
@@ -1772,6 +1823,45 @@ impl LiveForms {
             }
             _ => Ok(None),
         }
+    }
+
+    pub fn report_form_target(&self, k: usize, kind: u8) -> Result<(String, Vec<String>), String> {
+        let run = &self
+            .forms
+            .get(k)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| format!("no opened form {k}"))?
+            .run;
+        let compat = self
+            .session
+            .as_ref()
+            .and_then(|s| s.login_info())
+            .and_then(|i| i.compatibility_mode)
+            .unwrap_or(0);
+        run.report_form_open(kind, compat)
+    }
+
+    pub fn note_report_storage_form(&mut self, k: usize) {
+        if !self.report_storage_forms.contains(&k) {
+            self.report_storage_forms.push(k);
+        }
+    }
+
+    pub fn is_report_storage_command(&self, k: usize, item: &str) -> bool {
+        self.forms
+            .get(k)
+            .and_then(Option::as_ref)
+            .and_then(|l| l.run.find_item(item))
+            .and_then(|i| i.command.as_deref())
+            .is_some_and(|c| {
+                matches!(
+                    c,
+                    REPORT_SAVE_SETTINGS
+                        | REPORT_LOAD_SETTINGS
+                        | REPORT_SAVE_VARIANT
+                        | REPORT_LOAD_VARIANT
+                )
+            })
     }
 
     pub fn table_platform_target(
@@ -2191,6 +2281,7 @@ impl LiveForms {
                 params: 0,
                 required: 0,
                 place: onec_client::MethodPlace::Server,
+                export: false,
             };
             let r = s
                 .form_method_call(
@@ -2207,7 +2298,194 @@ impl LiveForms {
                     other => Err(format!("controller::standardSettings: {other:?}")),
                 });
             (s, l, r)
+        })?;
+        if let Some(fid) = self
+            .forms
+            .get(k)
+            .and_then(Option::as_ref)
+            .map(|l| l.run.instance_id().to_string())
+            && !self.report_std_settings.contains(&fid)
+        {
+            self.report_std_settings.push(fid);
+        }
+        Ok(())
+    }
+
+    pub fn report_compact_view_mode(&mut self, k: usize) -> Result<(), String> {
+        self.with_live(k, |mut s, mut l| {
+            let method = onec_client::ServerMethod {
+                name: "controller::compactViewMode".into(),
+                function: false,
+                params: 0,
+                required: 0,
+                place: onec_client::MethodPlace::Server,
+                export: false,
+            };
+            let r = s
+                .form_method_call(
+                    &mut l.run,
+                    &onec_client::ObjectChange::default(),
+                    &method,
+                    &[],
+                    None,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|at| match l.run.view().calls.get(at).map(|c| &c.outcome) {
+                    Some(onec_client::CallOutcome::Done { .. }) => Ok(()),
+                    other => Err(format!("controller::compactViewMode: {other:?}")),
+                });
+            if r.is_ok() {
+                l.run.set_main_add_prop(16, onec_client::Value::Bool(true));
+            }
+            (s, l, r)
         })
+    }
+
+    fn report_save_on_close(&mut self, k: usize) -> Result<(), String> {
+        let Some(live) = self.forms.get(k).and_then(Option::as_ref) else {
+            return Ok(());
+        };
+        if !live.run.is_main_report_form() {
+            return Ok(());
+        }
+        let fid = live.run.instance_id().to_string();
+        let Some(session) = self.session.as_ref() else {
+            return Ok(());
+        };
+        if !session.allows_save_user_data() {
+            return Ok(());
+        }
+        if live.run.variant_modified() {
+            return Err(
+                "the close of a report form with its variant modified (the question of saving the variant) is not \
+                 implemented"
+                    .into(),
+            );
+        }
+        if !live.run.user_settings_modified() {
+            return Ok(());
+        }
+        let compat = session
+            .login_info()
+            .and_then(|i| i.compatibility_mode)
+            .unwrap_or(0);
+        let delete = self.report_std_settings.contains(&fid) && compat >= 80312;
+        let name = if delete {
+            "controller::deleteCurrentUserSettings"
+        } else {
+            "controller::saveCurrentSelectedSettings"
+        };
+        self.with_live(k, |mut s, mut l| {
+            let method = onec_client::ServerMethod {
+                name: name.into(),
+                function: false,
+                params: 0,
+                required: 0,
+                place: onec_client::MethodPlace::Server,
+                export: false,
+            };
+            let r = s
+                .form_method_call(
+                    &mut l.run,
+                    &onec_client::ObjectChange::default(),
+                    &method,
+                    &[],
+                    None,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|at| match l.run.view().calls.get(at).map(|c| &c.outcome) {
+                    Some(onec_client::CallOutcome::Done { .. }) => Ok(()),
+                    other => Err(format!("{name}: {other:?}")),
+                });
+            (s, l, r)
+        })?;
+        self.report_std_settings.retain(|f| *f != fid);
+        Ok(())
+    }
+
+    pub fn report_clear_chart_appearance(&mut self, k: usize) -> Result<(), String> {
+        {
+            let run = &self
+                .forms
+                .get(k)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| format!("no opened form {k}"))?
+                .run;
+            if run.report_has_chart() == Some(false) {
+                return Err(
+                    "the item «Очистить оформление диаграмм» is not available: no chart in the settings".into(),
+                );
+            }
+            if run
+                .handler_of(onec_client::FormEvent::OnSettingsChange)
+                .is_some()
+            {
+                return Err("«Очистить оформление диаграмм»: the handler ПриИзмененииНастроек of the form after \
+                            clearChartsSavedAppearance is not implemented"
+                    .into());
+            }
+            if run
+                .view()
+                .calls
+                .iter()
+                .any(|c| c.method == "controller::composeResult")
+            {
+                return Err("«Очистить оформление диаграмм» of a formed report: the result marked irrelevant or \
+                            formed again is not implemented"
+                    .into());
+            }
+        }
+        self.with_live(k, |mut s, mut l| {
+            let method = onec_client::ServerMethod {
+                name: "controller::clearChartsSavedAppearance".into(),
+                function: false,
+                params: 0,
+                required: 0,
+                place: onec_client::MethodPlace::Server,
+                export: false,
+            };
+            let r = s
+                .form_method_call(
+                    &mut l.run,
+                    &onec_client::ObjectChange::default(),
+                    &method,
+                    &[],
+                    None,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|at| match l.run.view().calls.get(at).map(|c| &c.outcome) {
+                    Some(onec_client::CallOutcome::Done { .. }) => Ok(()),
+                    other => Err(format!("controller::clearChartsSavedAppearance: {other:?}")),
+                });
+            (s, l, r)
+        })
+    }
+
+    pub fn report_result_size(&self, k: usize) -> Result<(u32, u32), String> {
+        let run = &self
+            .forms
+            .get(k)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| format!("no opened form {k}"))?
+            .run;
+        let mut fields = run
+            .items()
+            .iter()
+            .filter(|i| i.kind.as_deref() == Some("SpreadsheetDocumentField"));
+        let (Some(field), None) = (fields.next(), fields.next()) else {
+            return Err("the report form has not one spreadsheet document field".into());
+        };
+        let path = field
+            .data_path
+            .as_deref()
+            .ok_or("the spreadsheet document field of the report form has no data path")?;
+        let at = run
+            .sheet_attribute(path)
+            .ok_or_else(|| format!("{path}: the document of the result is not known"))?;
+        run.sheet_size(at)
     }
 
     pub fn compose_report(&mut self, k: usize) -> Result<(), String> {
@@ -2281,6 +2559,12 @@ impl LiveForms {
         }
         if id == REPORT_STANDARD_SETTINGS {
             return self.report_standard_settings(k);
+        }
+        if id == REPORT_COMPACT_VIEW_MODE {
+            return self.report_compact_view_mode(k);
+        }
+        if id == REPORT_CLEAR_CHART_APPEARANCE {
+            return self.report_clear_chart_appearance(k);
         }
         if id == SEARCH_BY_CURRENT_VALUE || id == CANCEL_SEARCH {
             self.with_live(k, |mut s, mut l| {
@@ -3199,6 +3483,16 @@ impl LiveForms {
 
     pub fn row(&mut self, k: usize, table: &str, action: RowAction) -> Result<(), String> {
         if let RowAction::Sort { asc } = action {
+            let available = self
+                .forms
+                .get(k)
+                .and_then(Option::as_ref)
+                .is_none_or(|l| super::client::sort_available(&l.run, table));
+            if !available {
+                return Err(format!(
+                    "the sort of {table}: the item is not available (no current row or column to sort by)"
+                ));
+            }
             self.end_row_edit(k, if asc { "SortListAsc" } else { "SortListDesc" })?;
             let still_editing = self.forms.get(k).and_then(Option::as_ref).is_some_and(|l| {
                 l.run
@@ -3452,6 +3746,7 @@ impl LiveForms {
         self.state = state;
         r?;
         if closed {
+            self.report_save_on_close(k)?;
             self.notify_closed(k, result, false)?;
         }
         Ok(closed)
@@ -3473,7 +3768,7 @@ impl LiveForms {
             runs.push(super::client::run_for_close(live.run, &live.pending));
         }
         if let (false, Some(s)) = (runs.is_empty(), self.session.as_mut()) {
-            let _ = s.forms_close_at_once(runs);
+            let _ = s.forms_close_deferring(runs);
         }
     }
 }
@@ -3490,6 +3785,63 @@ impl Drop for LiveForms {
             let _ = s.forms_close_at_once(runs);
         }
     }
+}
+
+fn report_storage_target(
+    run: &onec_client::FormRun,
+    command: &str,
+) -> Result<PlatformTarget, String> {
+    use onec_client::Value;
+    let (prop, settings, load) = match command {
+        REPORT_SAVE_SETTINGS => (8, true, false),
+        REPORT_LOAD_SETTINGS => (9, true, true),
+        REPORT_SAVE_VARIANT => (10, false, false),
+        _ => (11, false, true),
+    };
+    let text = |id: u32| match run.main_add_prop(id) {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let form = text(prop).ok_or_else(|| {
+        format!("the report form gives no form of its settings or variants (property {prop})")
+    })?;
+    let object = text(12).ok_or("the report form gives no key of its report (property 12)")?;
+    let variant = text(13);
+    let val = |v: Option<&Value>| -> Result<String, String> {
+        match v {
+            None | Some(Value::Undefined | Value::Null) => Ok("<val xsi:nil=\"true\"/>".into()),
+            Some(v) => onec_client::xml::value_element("val", v).map_err(|e| e.to_string()),
+        }
+    };
+    let prm = |name: &str, v: String| format!("<prm><name>{name}</name>{v}</prm>");
+    let (key, current) = if settings {
+        let variant = variant.ok_or("the report form gives no key of its variant (property 13)")?;
+        (
+            format!("{object}/{variant}"),
+            run.main_add_prop(15).cloned(),
+        )
+    } else {
+        (object, variant.map(Value::String))
+    };
+    let mut raw = vec![
+        prm("КлючОбъекта", val(Some(&Value::String(key)))?),
+        prm("КлючТекущихНастроек", val(current.as_ref())?),
+    ];
+    if load {
+        let standard = if settings {
+            None
+        } else {
+            run.main_add_prop(17).cloned()
+        };
+        raw.push(prm("СтандартныеНастройки", val(standard.as_ref())?));
+    }
+    Ok(PlatformTarget {
+        target: form,
+        params: Vec::new(),
+        raw,
+        modal: true,
+        source_table: None,
+    })
 }
 
 fn command_bar_of(items: &[onec_client::FormItem], item: &str) -> Option<i64> {
@@ -3834,6 +4186,27 @@ fn search_text(
                 cell.en
             ));
         }
+    })
+}
+
+fn standard_settings_read(
+    table: &str,
+    current: Option<(
+        Option<onec_client::Value>,
+        Option<onec_client::dlist::RecordKey>,
+    )>,
+) -> Result<Option<Result<onec_client::Ref, onec_client::dlist::RecordKey>>, String> {
+    Ok(match current {
+        Some((Some(onec_client::Value::Ref(r)), _)) => Some(Ok(r)),
+        Some((None, Some(key))) => Some(Err(key)),
+        Some((Some(onec_client::Value::Undefined), _)) => None,
+        Some((Some(_), _)) => {
+            return Err(format!(
+                "«Установить стандартные настройки» of the list {table} whose current row is no reference \
+                 is not implemented (not observed)"
+            ));
+        }
+        _ => None,
     })
 }
 

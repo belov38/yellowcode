@@ -12,6 +12,7 @@
 mod aggregate;
 mod appearance;
 mod avail;
+mod calc;
 mod charts;
 mod compose;
 mod detail;
@@ -20,6 +21,7 @@ mod field;
 mod grid;
 mod group;
 mod hier;
+mod host_fields;
 mod id;
 mod node;
 mod output;
@@ -38,10 +40,13 @@ mod xml;
 pub use charts::{ChartScales, chart_scales};
 pub use details::{CellDetails, FieldKind, FieldValue, cell_details};
 pub use field::{BALANCE_PERIODS, field_path, new_field, new_parameter};
+pub use host_fields::{FieldsHost, HostField};
 pub use node::{
-    apply_user_settings_xml, clear_fixed_settings, clear_user_settings, composer_notifications,
-    is_settings, is_user_settings, new_conditional_appearance, new_filter, new_list_composer,
-    new_settings, reset_composer_notifications, settings_with_appearance,
+    ComposerChanges, apply_user_settings_xml, clear_fixed_settings, clear_user_settings,
+    composer_changes, composer_notifications, is_settings, is_user_settings,
+    new_conditional_appearance, new_filter, new_list_composer, new_settings,
+    reset_composer_changes, reset_composer_notifications, restore_variant_settings,
+    set_fields_host, set_list_parameters, settings_with_appearance,
 };
 pub use quick::{QuickKind, QuickSetting, quick_settings};
 pub use xml::{
@@ -51,6 +56,15 @@ pub use xml::{
 
 pub fn details_number(v: &bsl_vm::Value) -> Option<u32> {
     details::number(v)
+}
+
+pub fn enum_lexical(v: &bsl_vm::Value) -> Option<&'static str> {
+    let e = bsl_stdlib::enums::as_enum_value(v)?;
+    platform_catalog::catalog()
+        .type_info(e.type_idx())
+        .name_en
+        .starts_with("DataComposition")
+        .then(|| e.name_en())
 }
 
 pub fn id_text(v: &bsl_vm::Value) -> Option<String> {

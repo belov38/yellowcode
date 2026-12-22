@@ -104,35 +104,16 @@ fn unordered_balance_rows(r: &Rel, lower: &Lower<'_>) -> bool {
     }
 }
 
-fn balance_top_in_index_order(r: &Rel, lower: &Lower<'_>) -> Option<SrcId> {
+fn balance_top_in_index_order(r: &Rel) -> Option<SrcId> {
     match r {
         Rel::RegisterVt(v) => {
-            if v.kind != crate::schema::VtKind::Balance
-                || v.bounds.iter().any(Option::is_some)
-                || v.cond.is_some()
-            {
+            if v.kind != crate::schema::VtKind::Balance {
                 return None;
             }
-            let shape = super::vt::vt_shape(lower.schema, v.table);
-            let fields = &lower.schema.table(v.table).fields;
-            lower
-                .vt_used
-                .get(v.src.0 as usize)
-                .is_some_and(|used| {
-                    shape
-                        .dims
-                        .iter()
-                        .filter(|f| {
-                            fields
-                                .get(usize::from(f.0))
-                                .is_some_and(|x| x.role == crate::schema::FieldRole::Dimension)
-                        })
-                        .all(|field| used.contains(field))
-                })
-                .then_some(v.src)
+            Some(v.src)
         }
         Rel::Subquery { input, .. } | Rel::Project { input, .. } | Rel::Filter { input, .. } => {
-            balance_top_in_index_order(input, lower)
+            balance_top_in_index_order(input)
         }
         _ => None,
     }
@@ -595,7 +576,7 @@ impl<'a> Lower<'a> {
             Rel::Top { input, n } => {
                 let mut index_order = None;
                 if *n > 0 && unordered_balance_rows(input, self) {
-                    index_order = balance_top_in_index_order(input, self);
+                    index_order = balance_top_in_index_order(input);
                     if index_order.is_none() {
                         return later(
                             "Q5c-BalanceTopUnordered: ПЕРВЫЕ без порядка над Остатки",

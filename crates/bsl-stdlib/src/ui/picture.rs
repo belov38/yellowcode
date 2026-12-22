@@ -1,4 +1,4 @@
-use super::{NS_UI, SharedOf, data_bool, enum_val, prop, prop_text, types};
+use super::{NS_UI, SharedOf, data_bool, data_decimal, enum_val, prop, prop_text, types};
 use crate::bind::{arg_str, arg_value, key_error, msg, type_mismatch};
 use crate::collections::{
     ctor_not_implemented, method_name, not_implemented, property_name, property_ru,
@@ -21,7 +21,9 @@ use std::sync::Arc;
 pub(crate) struct Picture {
     data: Option<Arc<[u8]>>,
     transparent: bool,
+    pixel: (i32, i32),
     library: Option<LibraryRef>,
+    library_name: Option<Arc<str>>,
     library_source: Option<Arc<super::picture_lib::LibrarySource>>,
 }
 
@@ -38,11 +40,37 @@ pub(crate) enum LibraryRef {
 }
 
 pub fn picture_bytes(value: &Value) -> Option<(Option<Arc<[u8]>>, bool)> {
+    picture_parts(value).map(|p| (p.data, p.transparent))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureParts {
+    pub data: Option<Arc<[u8]>>,
+    pub transparent: bool,
+    pub pixel: (i32, i32),
+}
+
+pub fn picture_parts(value: &Value) -> Option<PictureParts> {
     let p = value.as_object()?.as_any().downcast_ref::<Picture>()?;
     if p.library.is_some() {
         return None;
     }
-    Some((p.data.clone(), p.transparent))
+    Some(PictureParts {
+        data: p.data.clone(),
+        transparent: p.transparent,
+        pixel: p.pixel,
+    })
+}
+
+pub fn picture_of_parts(parts: PictureParts) -> Value {
+    Value::Object(Rc::new(Picture {
+        data: parts.data,
+        transparent: parts.transparent,
+        pixel: parts.pixel,
+        library: None,
+        library_name: None,
+        library_source: None,
+    }))
 }
 
 pub(super) fn comparison_resources(value: &Value) -> Option<(u64, u64)> {
@@ -56,17 +84,34 @@ pub(super) fn comparison_resources(value: &Value) -> Option<(u64, u64)> {
 type PictureData = (
     Option<Arc<[u8]>>,
     bool,
+    (i32, i32),
     Option<LibraryRef>,
     Option<Arc<super::picture_lib::LibrarySource>>,
+    Option<Arc<str>>,
 );
+
+const NO_PIXEL: (i32, i32) = (-1, -1);
 
 fn new_picture(data: Option<Arc<[u8]>>, transparent: bool) -> Value {
     Value::Object(Rc::new(Picture {
         data,
         transparent,
+        pixel: NO_PIXEL,
         library: None,
+        library_name: None,
         library_source: None,
     }))
+}
+
+pub(crate) fn is_empty_picture(v: &Value) -> bool {
+    v.as_object()
+        .and_then(|o| o.as_any().downcast_ref::<Picture>())
+        .is_some_and(|p| p.library.is_none() && p.data.is_none())
+}
+
+pub(crate) fn is_picture(v: &Value) -> bool {
+    v.as_object()
+        .is_some_and(|o| o.as_any().downcast_ref::<Picture>().is_some())
 }
 
 pub(super) fn library_ref(v: &Value) -> Option<LibraryRef> {
@@ -75,12 +120,15 @@ pub(super) fn library_ref(v: &Value) -> Option<LibraryRef> {
 
 pub(super) fn library_picture(
     r: LibraryRef,
+    name: Option<Arc<str>>,
     source: Option<Arc<super::picture_lib::LibrarySource>>,
 ) -> Value {
     Value::Object(Rc::new(Picture {
         data: None,
         transparent: false,
+        pixel: NO_PIXEL,
         library: Some(r),
+        library_name: name,
         library_source: source,
     }))
 }
@@ -248,7 +296,16 @@ impl HostObject for Picture {
 
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
         let o = other.as_any().downcast_ref::<Picture>()?;
-        Some(self.library == o.library && self.transparent == o.transparent && self.data == o.data)
+        if self.library.is_none() && o.library.is_none() && self.data.is_none() && o.data.is_none()
+        {
+            return Some(true);
+        }
+        Some(
+            self.library == o.library
+                && self.transparent == o.transparent
+                && (!self.transparent || self.pixel == o.pixel)
+                && self.data == o.data,
+        )
     }
 
     fn boost_hash(&self) -> Option<i32> {
@@ -267,15 +324,19 @@ impl HostObject for Picture {
         let data: PictureData = (
             self.data.clone(),
             self.transparent,
+            self.pixel,
             self.library,
             self.library_source.clone(),
+            self.library_name.clone(),
         );
         Some(SharedValue::Object(Arc::new(SharedOf::new(data, |d| {
             Value::Object(Rc::new(Picture {
                 data: d.0.clone(),
                 transparent: d.1,
-                library: d.2,
-                library_source: d.3.clone(),
+                pixel: d.2,
+                library: d.3,
+                library_name: d.5.clone(),
+                library_source: d.4.clone(),
             }))
         }))))
     }
@@ -315,9 +376,9 @@ impl ValueCodec for PictureCodec {
                     LibraryRef::Id(id) => Node::List(vec![int(i64::from(*id))]),
                 },
                 Node::str(""),
-                int(-1),
-                int(-1),
-                int(0),
+                int(i64::from(p.pixel.0)),
+                int(i64::from(p.pixel.1)),
+                int(i64::from(p.transparent)),
                 int(0),
                 Node::str(""),
             ];
@@ -350,8 +411,8 @@ impl ValueCodec for PictureCodec {
                     int(3),
                     Node::List(vec![int(0)]),
                     Node::str(""),
-                    int(-1),
-                    int(-1),
+                    int(i64::from(p.pixel.0)),
+                    int(i64::from(p.pixel.1)),
                     int(i64::from(p.transparent)),
                     Node::List(vec![Node::List(vec![data])]),
                     int(0),
@@ -375,6 +436,20 @@ impl ValueCodec for PictureCodec {
             Some(0) => Ok(new_picture(None, false)),
             Some(3) => {
                 let transparent = b.get(6).and_then(Node::as_i64) == Some(1);
+                let coord = |i: usize| {
+                    b.get(i)
+                        .and_then(Node::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(-1)
+                };
+                let pixel = (coord(4), coord(5));
+                let made = |data: Vec<u8>| {
+                    picture_of_parts(PictureParts {
+                        data: Some(Arc::from(data)),
+                        transparent,
+                        pixel,
+                    })
+                };
                 let atom = b
                     .get(7)
                     .and_then(Node::as_list)
@@ -388,18 +463,16 @@ impl ValueCodec for PictureCodec {
                 if atom.starts_with("#base64:") {
                     ex.reserve((atom.len() as u64).saturating_mul(2))?;
                     return match Node::atom(atom).base64() {
-                        Some(bytes) => Ok(new_picture(Some(Arc::from(bytes)), transparent)),
+                        Some(bytes) => Ok(made(bytes)),
                         None => Err(r.format_error(ex)),
                     };
                 }
                 match atom.parse::<usize>().ok().and_then(|n| r.stream(n)) {
                     Some(bytes) => {
                         ex.reserve(bytes.len() as u64)?;
-                        Ok(new_picture(Some(Arc::from(bytes)), transparent))
+                        Ok(made(bytes.to_vec()))
                     }
-                    None if r.is_storage() && atom.parse::<usize>().is_ok() => {
-                        Ok(new_picture(Some(Arc::from(Vec::new())), transparent))
-                    }
+                    None if r.is_storage() && atom.parse::<usize>().is_ok() => Ok(made(Vec::new())),
                     None => Err(r.format_error(ex)),
                 }
             }
@@ -413,6 +486,55 @@ fn ui_picture() -> QName {
     QName::new(NS_UI, "Picture")
 }
 
+fn library_of_xdto(
+    ex: &mut Execution,
+    r: &str,
+    transparent: bool,
+    pixel: (i32, i32),
+) -> Result<Value, Exception> {
+    let r = r.trim();
+    let (prefix, local) = match r.strip_prefix('{') {
+        Some(rest) => ("", rest.split_once('}').map_or(rest, |(_, l)| l)),
+        None => r.rsplit_once(':').unwrap_or(("", r)),
+    };
+    let name_like = |t: &str| {
+        t.chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+            && t.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    let prefix_ok = prefix.is_empty()
+        || name_like(&prefix.replace(['-', '.'], "_")) && !prefix.starts_with(['-', '.']);
+    if !prefix_ok || !name_like(local) {
+        return Err(ex.error(not_implemented_member("XDTO (ref не именем)")));
+    }
+    let library = ex.global_property("БиблиотекаКартинок")?;
+    let found = match library.as_object() {
+        Some(o) => match o.find_member(local) {
+            Some(m) => Some(o.get(ex, m).map_err(|e| ex.call_error(e))?),
+            None => None,
+        },
+        None => return Err(ex.error(not_implemented_member("XDTO (ref)"))),
+    };
+    let Some(found) = found else {
+        return Ok(new_picture(None, false));
+    };
+    let Some(p) = found
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<Picture>())
+    else {
+        return Err(ex.error(not_implemented_member("XDTO (ref)")));
+    };
+    Ok(Value::Object(Rc::new(Picture {
+        data: None,
+        transparent,
+        pixel,
+        library: p.library,
+        library_name: p.library_name.clone(),
+        library_source: p.library_source.clone(),
+    })))
+}
+
 impl XdtoCodec for PictureCodec {
     fn to_xdto(
         &self,
@@ -423,10 +545,34 @@ impl XdtoCodec for PictureCodec {
         let Some(p) = picture_of(v) else {
             return Err(s.mismatch(ex));
         };
-        if p.library.is_some() {
-            return Err(ex.error(not_implemented_member("XDTO")));
+        let library_name = match (&p.library, &p.library_name) {
+            (Some(_), Some(name)) => Some(name.clone()),
+            (Some(_), None) => return Err(ex.error(not_implemented_member("XDTO"))),
+            (None, _) => None,
+        };
+        let mut props = Vec::new();
+        if !p.transparent {
+            props.push(("t".to_string(), vec![data_bool(false)]));
+        } else {
+            for (name, v) in [("tx", p.pixel.0), ("ty", p.pixel.1)] {
+                if v != -1 {
+                    props.push((
+                        name.to_string(),
+                        vec![data_decimal(bsl_prim::Number::from_i64(i64::from(v)))],
+                    ));
+                }
+            }
         }
-        let mut props = vec![("t".to_string(), vec![data_bool(p.transparent)])];
+        if let Some(name) = library_name {
+            s.account(ex, name.len() as u64)?;
+            props.push((
+                "ref".to_string(),
+                vec![super::data_text(
+                    QName::new(NS_UI, "PictureRef"),
+                    &QName::new(NS_UI, &name).clark(),
+                )],
+            ));
+        }
         if let Some(b) = &p.data {
             let len = (b.len() as u64).div_ceil(3).saturating_mul(4);
             ex.reserve(len.saturating_mul(3))?;
@@ -456,7 +602,22 @@ impl XdtoCodec for PictureCodec {
         let XdtoData::Object { props, .. } = d else {
             return Err(s.lexical_error(ex, "", &ui_picture()));
         };
-        let transparent = prop_text(props, "t").is_some_and(|t| t == "true" || t == "1");
+        let transparent = prop_text(props, "t").is_none_or(|t| t == "true" || t == "1");
+        let coord = |name: &str| {
+            prop_text(props, name)
+                .and_then(|t| t.trim().parse::<i32>().ok())
+                .unwrap_or(-1)
+        };
+        let pixel = (coord("tx"), coord("ty"));
+        if prop(props, "gx").is_some() || prop(props, "gy").is_some() {
+            return Err(ex.error(not_implemented_member("XDTO (gx, gy)")));
+        }
+        if prop(props, "url").is_some() {
+            return Err(ex.error(not_implemented_member("XDTO (url)")));
+        }
+        if let Some(r) = prop_text(props, "ref") {
+            return library_of_xdto(ex, r, transparent, pixel);
+        }
         let bytes = match prop(props, "__content") {
             Some(XdtoData::Value { lexical, value, .. }) => {
                 if let Some(b) = binary_data_bytes(value) {
@@ -477,7 +638,11 @@ impl XdtoCodec for PictureCodec {
         Ok(if bytes.is_empty() {
             new_picture(None, false)
         } else {
-            new_picture(Some(Arc::from(bytes)), transparent)
+            picture_of_parts(PictureParts {
+                data: Some(Arc::from(bytes)),
+                transparent,
+                pixel,
+            })
         })
     }
 

@@ -1089,6 +1089,7 @@ fn enum_xdto_maps() -> &'static EnumXdtoMaps {
                     | "StyleFonts"
                     | "WindowsFonts"
                     | "PaletteColors"
+                    | "WindowsColors"
             ) {
                 continue;
             }

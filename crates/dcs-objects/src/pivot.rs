@@ -70,22 +70,12 @@ fn field_title(f: &SetField) -> String {
     if let Some((_, t)) = crate::BALANCE_PERIODS.iter().find(|(p, _)| *p == f.path) {
         return (*t).to_string();
     }
-    for (suffix, t) in [
-        ("НачальныйОстаток", "Начальный остаток"),
-        ("КонечныйОстаток", "Конечный остаток"),
-    ] {
-        if let Some(base) = f.path.strip_suffix(suffix)
-            && !base.is_empty()
-        {
-            return format!("{} {t}", crate::quick::title_of_name(base));
-        }
-    }
     title_of(f)
 }
 
 fn group_output(ex: &mut Execution, g: &Value) -> CallResult<Option<&'static str>> {
     let mut totals = None;
-    crate::compose::no_title(ex, g, false)?;
+    crate::compose::no_title(ex, g)?;
     for p in elements(ex, g, "ПараметрыВывода")? {
         if !used(ex, &p)? {
             continue;
@@ -777,6 +767,7 @@ pub(crate) fn write(
     t: &PivotPlan,
     c: &Computed,
     lines: &[(&str, String)],
+    title: Option<&str>,
     details: Option<&crate::details::DetailsData>,
 ) -> CallResult<()> {
     let id = || -> Option<u32> { details.map(crate::details::DetailsData::new_number) };
@@ -872,16 +863,16 @@ pub(crate) fn write(
         default_format: Some(width_format(72)),
         ..Sheet::default()
     };
-    let (top, table_id) = match lines {
-        [_, ..] => {
+    let (top, table_id) = match (lines, title) {
+        ([], None) => (0u32, None),
+        _ => {
             let font = crate::appearance::Font {
                 height: 10,
                 ..crate::appearance::Font::default()
             };
-            crate::output::info_block_font(ex, &mut sheet, lines, Some(&font))?;
-            (2 + lines.len() as u32, Some(columns_id(ex)?))
+            let top = crate::output::head_block(ex, &mut sheet, title, lines, Some(&font), true)?;
+            (top, Some(columns_id(ex)?))
         }
-        [] => (0u32, None),
     };
     let width = 1 + ncols * nres;
     let mut texts: Vec<Vec<(String, bool, bool)>> = vec![Vec::new(); width];

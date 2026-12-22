@@ -26,6 +26,17 @@ pub(crate) fn sheet(v: &Value) -> Option<Value> {
         .and_then(|d| d.sheet.borrow().clone())
 }
 
+pub(crate) fn made_sheet(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Exception> {
+    let Value::Object(o) = v else { return Ok(None) };
+    let Some(d) = o.as_any().downcast_ref::<Opaque>() else {
+        return Ok(None);
+    };
+    if !d.is_sheet() {
+        return Ok(None);
+    }
+    d.sheet_doc(ex).map(|o| Some(Value::Object(o)))
+}
+
 const DOCUMENT_METHODS: [(&str, &str); 4] = [
     ("УстановитьHTML", "SetHTML"),
     ("ПолучитьHTML", "GetHTML"),

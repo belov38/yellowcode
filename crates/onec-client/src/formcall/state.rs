@@ -75,9 +75,15 @@ impl Rows {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Partial {
-    pub(super) received: Rows,
     pub(super) ids: Vec<String>,
+    slots: Vec<Option<(Vec<Cell>, Vec<String>)>>,
+    last_id: i64,
+    fetches: u32,
 }
+
+const WINDOW_ROWS: usize = 35;
+
+const WINDOWS: u32 = 3;
 
 impl Partial {
     pub(super) fn read(
@@ -98,8 +104,9 @@ impl Partial {
         if count != ids.len() {
             return Err(format!("{} ids for count {count}", ids.len()));
         }
-        let mut received = Rows::default();
-        for c in uo_children(n) {
+        let mut slots = vec![None; ids.len()];
+        let mut given = 0;
+        for c in uo_children(n).filter(|c| c.tag_name().name() != "column") {
             if c.tag_name().name() != "item" {
                 return Err(format!(
                     "uo:{} in a partial full value",
@@ -108,33 +115,66 @@ impl Partial {
             }
             let index = op_index(c, "index")?;
             let id = attr(c, "id").ok_or("uo:item without its id")?;
-            if index != received.rows.len() || ids.get(index) != Some(&id) {
+            if index != given || ids.get(index) != Some(&id) {
                 return Err(format!(
                     "uo:item {index} with the id {id} out of the order of ids"
                 ));
             }
-            let (cells, raw) = row_cells(c, columns, types)?;
-            received.rows.push(Row { id, cells, raw });
+            slots[index] = Some(row_cells(c, columns, types)?);
+            given += 1;
         }
-        if received.rows.len() >= ids.len() {
+        if given >= ids.len() {
             return Err("a full value with all its rows".to_string());
         }
-        if let Some(last) = n.attribute("lastId") {
-            received.last_id = last.parse().map_err(|_| format!("bad lastId {last:?}"))?;
+        let last_id = match n.attribute("lastId") {
+            Some(last) => last.parse().map_err(|_| format!("bad lastId {last:?}"))?,
+            None => Rows::default().last_id,
+        };
+        Ok(Partial {
+            ids,
+            slots,
+            last_id,
+            fetches: 0,
+        })
+    }
+
+    pub(super) fn row_of(&self, id: &str) -> Option<Row> {
+        let i = self.ids.iter().position(|x| x == id)?;
+        let (cells, raw) = self.slots[i].clone()?;
+        Some(Row {
+            id: id.to_string(),
+            cells,
+            raw,
+        })
+    }
+
+    pub(super) fn window(&self, i: usize) -> Option<Vec<String>> {
+        if self.slots.get(i)?.is_some() {
+            return None;
         }
-        Ok(Partial { received, ids })
+        let mut at: Vec<usize> = if self.fetches < WINDOWS {
+            std::iter::once(i)
+                .chain((i + 1..self.slots.len()).filter(|&j| self.slots[j].is_none()))
+                .chain((0..i).rev().filter(|&j| self.slots[j].is_none()))
+                .take(WINDOW_ROWS)
+                .collect()
+        } else {
+            (0..self.slots.len())
+                .filter(|&j| self.slots[j].is_none())
+                .collect()
+        };
+        let num = |j: &usize| self.ids[*j].parse::<i64>().unwrap_or(i64::MAX);
+        at.sort_by_key(num);
+        Some(at.into_iter().map(|j| self.ids[j].clone()).collect())
     }
 
-    pub(super) fn missing(&self) -> &[String] {
-        &self.ids[self.received.rows.len()..]
-    }
-
-    pub(super) fn complete(
-        &self,
+    pub(super) fn extend(
+        &mut self,
         fragment: Node,
+        asked: &[String],
         columns: &[FormField],
         types: &[MdType],
-    ) -> Result<Rows, String> {
+    ) -> Result<Option<Rows>, String> {
         let mut got = std::collections::HashMap::new();
         for item in uo_children(fragment).filter(|c| c.tag_name().name() == "item") {
             let id = attr(item, "id").ok_or("uo:item without its id")?;
@@ -143,21 +183,48 @@ impl Partial {
                 return Err(format!("the row {id} twice in the fragment"));
             }
         }
-        let mut rows = self.received.clone();
-        for id in self.missing() {
-            let (cells, raw) = got
+        let mut places = Vec::new();
+        for id in asked {
+            let i = self
+                .ids
+                .iter()
+                .position(|x| x == id)
+                .filter(|&i| self.slots[i].is_none())
+                .ok_or_else(|| format!("the row {id} asked is not one not given"))?;
+            let row = got
                 .remove(id)
                 .ok_or_else(|| format!("the fragment has no row {id}"))?;
-            rows.rows.push(Row {
-                id: id.clone(),
-                cells,
-                raw,
-            });
+            places.push((i, row));
         }
         if let Some(id) = got.keys().next() {
             return Err(format!("the fragment has the row {id} not asked"));
         }
-        Ok(rows)
+        for (i, row) in places {
+            self.slots[i] = Some(row);
+        }
+        if self.fetches < WINDOWS {
+            self.fetches += 1;
+        }
+        if self.slots.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        let rows = self
+            .ids
+            .iter()
+            .zip(&self.slots)
+            .filter_map(|(id, s)| {
+                s.clone().map(|(cells, raw)| Row {
+                    id: id.clone(),
+                    cells,
+                    raw,
+                })
+            })
+            .collect();
+        Ok(Some(Rows {
+            rows,
+            last_id: self.last_id,
+            ..Rows::default()
+        }))
     }
 }
 
@@ -215,7 +282,7 @@ pub(super) struct FormState {
     pub(super) kinds: Vec<Kind>,
     pub(super) tables: Vec<(Place, Option<Rows>)>,
     pub(super) trees: Vec<(usize, Option<Tree>)>,
-    pub(super) partial: Vec<(usize, Partial)>,
+    pub(super) partial: Vec<(Place, Partial)>,
     pub(super) sheet_areas: Vec<(usize, Vec<NamedArea>)>,
     pub(super) sheet_docs: Vec<(usize, crate::spreadsheet::SheetChanges)>,
     pub(super) sheet_trees: Vec<(usize, crate::spreadsheet_common::SheetTree)>,
@@ -454,7 +521,7 @@ fn full_value(
     types: &[MdType],
     tables: &mut Vec<(Place, Option<Rows>)>,
     trees: &mut Vec<(usize, Option<Tree>)>,
-    partial: &mut Vec<(usize, Partial)>,
+    partial: &mut Vec<(Place, Partial)>,
 ) -> AttrValue {
     match (k, &data.data) {
         (Kind::Tree(columns), _) => {
@@ -475,12 +542,19 @@ fn full_value(
             };
             for (opt_x, slot) in slot_nodes.iter().zip(&d.layout) {
                 if let Slot::Table(ti) = slot {
+                    let columns = &d.tables[*ti].columns;
                     let rows = match opt_x {
                         Some(x) => {
                             let mut rows = Rows::default();
-                            apply_rows(&mut rows, *x, &d.tables[*ti].columns, types)
-                                .is_ok()
-                                .then_some(rows)
+                            match apply_rows(&mut rows, *x, columns, types) {
+                                Ok(()) => Some(rows),
+                                Err(_) => {
+                                    if let Ok(p) = Partial::read(*x, columns, types) {
+                                        partial.push(((place, Some(*ti)), p));
+                                    }
+                                    None
+                                }
+                            }
                         }
                         None => Some(Rows::default()),
                     };
@@ -521,7 +595,7 @@ fn full_value(
                 Err(_) => {
                     tables.push(((place, None), None));
                     if let Ok(p) = Partial::read(n, columns, types) {
-                        partial.push((place, p));
+                        partial.push(((place, None), p));
                     }
                     AttrValue::Other(raw_of(n))
                 }
@@ -633,36 +707,49 @@ impl FormState {
             .and_then(|(_, r)| r.as_ref())
     }
 
-    pub(super) fn partial(&self, place: usize) -> Option<&Partial> {
+    pub(super) fn partial(&self, place: Place) -> Option<&Partial> {
         self.partial
             .iter()
             .find(|(p, _)| *p == place)
             .map(|(_, x)| x)
     }
 
-    pub(super) fn complete_partial(
+    pub(super) fn extend_partial(
         &mut self,
-        place: usize,
+        place: Place,
         fragment: Node,
+        asked: &[String],
         columns: &[FormField],
         types: &[MdType],
     ) -> Result<(), String> {
         let p = self
-            .partial(place)
-            .ok_or_else(|| format!("no partial full value at {place}"))?;
-        let rows = p.complete(fragment, columns, types)?;
+            .partial
+            .iter()
+            .find(|(p, _)| *p == place)
+            .map(|(_, p)| p)
+            .ok_or_else(|| format!("no partial full value at {place:?}"))?;
+        let mut p = p.clone();
+        let done = p.extend(fragment, asked, columns, types)?;
+        let Some(rows) = done else {
+            if let Some((_, x)) = self.partial.iter_mut().find(|(x, _)| *x == place) {
+                *x = p;
+            }
+            return Ok(());
+        };
         let cells = rows.cells();
         let entry = self
             .tables
             .iter_mut()
-            .find(|(p, _)| *p == (place, None))
-            .ok_or_else(|| format!("no table at {place}"))?;
+            .find(|(p, _)| *p == place)
+            .ok_or_else(|| format!("no table at {place:?}"))?;
         entry.1 = Some(rows);
         self.partial.retain(|(p, _)| *p != place);
-        self.attrs[place].value = AttrValue::Rows {
-            columns: columns.to_vec(),
-            rows: cells,
-        };
+        if place.1.is_none() {
+            self.attrs[place.0].value = AttrValue::Rows {
+                columns: columns.to_vec(),
+                rows: cells,
+            };
+        }
         Ok(())
     }
 
@@ -948,9 +1035,7 @@ impl FormState {
         warnings: &mut Vec<String>,
         name: &str,
     ) -> Option<Vec<Vec<Cell>>> {
-        if place.1.is_none() {
-            self.partial.retain(|(p, _)| *p != place.0);
-        }
+        self.partial.retain(|(p, _)| *p != place);
         let entry = self.tables.iter_mut().find(|(p, _)| *p == place)?;
         let rows = entry.1.as_mut()?;
         match apply_rows(rows, n, columns, types) {

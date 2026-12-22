@@ -47,6 +47,7 @@ enum Req {
     PresentLang,
     TypeName(RefAtom),
     HostPresentation(PresentationInput),
+    HostPresentationOfMissing(PresentationInput),
 }
 
 enum BatchTail {
@@ -64,6 +65,7 @@ enum Resp {
     Lang(Lang),
     Text(String),
     Presented(Result<QStr, ExecError>),
+    PresentedMissing(Result<Option<QStr>, ExecError>),
 }
 
 fn gone() -> ExecError {
@@ -86,6 +88,7 @@ struct Proxy<'m> {
     map: &'m StorageMap,
     tx: Sender<Req>,
     rx: Receiver<Resp>,
+    vt_cache: Option<crate::vt_cache::VtCacheView>,
 }
 
 impl Proxy<'_> {
@@ -181,6 +184,10 @@ impl Drop for ProxyIter<'_, '_> {
 impl DataSource for Proxy<'_> {
     fn map(&self) -> &StorageMap {
         self.map
+    }
+
+    fn vt_cache(&self) -> Option<crate::vt_cache::VtCacheView> {
+        self.vt_cache.clone()
     }
 
     fn scan(&self, t: TableId) -> Result<RowIter<'_>, ExecError> {
@@ -303,6 +310,16 @@ impl Presenter for Proxy<'_> {
     fn host_presentation(&self, input: &PresentationInput) -> Result<QStr, ExecError> {
         match self.call(Req::HostPresentation(input.clone()))? {
             Resp::Presented(r) => r,
+            _ => Err(protocol()),
+        }
+    }
+
+    fn host_presentation_of_missing(
+        &self,
+        input: &PresentationInput,
+    ) -> Result<Option<QStr>, ExecError> {
+        match self.call(Req::HostPresentationOfMissing(input.clone()))? {
+            Resp::PresentedMissing(r) => r,
             _ => Err(protocol()),
         }
     }
@@ -436,6 +453,10 @@ fn serve(
                     stage: "Q3",
                 }),
             }),
+            Req::HostPresentationOfMissing(input) => Resp::PresentedMissing(match presenter {
+                Some(p) => p.host_presentation_of_missing(&input),
+                None => Ok(None),
+            }),
         };
         if tx.send(resp).is_err() {
             break;
@@ -457,6 +478,7 @@ pub(crate) fn with_source_and_presenter<R: Send>(
         return Ok(f(src, presenter));
     }
     let map = src.map();
+    let vt_cache = src.vt_cache();
     let has_presenter = presenter.is_some();
     let (req_tx, req_rx) = channel::<Req>();
     let (resp_tx, resp_rx) = channel::<Resp>();
@@ -473,6 +495,7 @@ pub(crate) fn with_source_and_presenter<R: Send>(
                     map,
                     tx: req_tx,
                     rx: resp_rx,
+                    vt_cache,
                 };
                 if let Some(f) = job_ref.take() {
                     let proxy_presenter = has_presenter.then_some(&proxy as &dyn Presenter);

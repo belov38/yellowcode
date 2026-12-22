@@ -16,6 +16,8 @@ pub type GlobalProp = Arc<dyn Fn(&mut Execution) -> CallResult<Value> + Send + S
 pub type CtorFn = Arc<dyn Fn(&mut Execution, &mut [Arg]) -> CallResult<Value> + Send + Sync>;
 pub type AddInCtor =
     Arc<dyn Fn(&mut Execution, &str, &mut [Arg]) -> Option<CallResult<Value>> + Send + Sync>;
+pub type AppCtor =
+    Arc<dyn Fn(&mut Execution, TypeId, &mut [Arg]) -> Option<CallResult<Value>> + Send + Sync>;
 pub type Presenter = Arc<dyn Fn(&mut Execution, &Value) -> Result<Str, Exception> + Send + Sync>;
 
 pub struct TypeImpl {
@@ -44,6 +46,7 @@ pub struct Registry {
     pub(crate) app_aliases: Vec<(String, TypeId)>,
     pub(crate) presenter: Option<Presenter>,
     addin_ctor: Option<AddInCtor>,
+    app_ctor: Option<AppCtor>,
     data: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
@@ -73,6 +76,7 @@ impl Registry {
             app_aliases: Vec::new(),
             presenter: None,
             addin_ctor: None,
+            app_ctor: None,
             data: HashMap::new(),
         }
     }
@@ -216,6 +220,14 @@ impl Registry {
 
     pub(crate) fn addin_ctor(&self) -> Option<AddInCtor> {
         self.addin_ctor.clone()
+    }
+
+    pub fn set_app_ctor(&mut self, f: AppCtor) {
+        self.app_ctor = Some(f);
+    }
+
+    pub(crate) fn app_ctor(&self) -> Option<AppCtor> {
+        self.app_ctor.clone()
     }
 
     pub fn set_presenter(&mut self, p: Presenter) {

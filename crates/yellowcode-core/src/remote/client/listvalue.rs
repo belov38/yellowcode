@@ -302,11 +302,33 @@ pub(super) fn sync_list_filters(ex: &mut Execution, bridge: &super::Shared) {
             }
         };
         if let Some((xml, ver)) = pending {
-            let mut bb = bridge.borrow_mut();
-            if bb.run_at(form).is_some() {
-                bb.frm_mut(form).set_list_settings(attr_idx, xml, ver);
+            let marked = {
+                let mut bb = bridge.borrow_mut();
+                if bb.run_at(form).is_some() {
+                    bb.frm_mut(form).set_list_settings(attr_idx, xml, ver);
+                    let run = bb.frm(form);
+                    run.attributes().get(attr_idx).map(|a| {
+                        (
+                            run.instance_id().to_string(),
+                            a.attribute.field.display_name().to_string(),
+                        )
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some((fid, name)) = marked {
+                mark_list_changed(ex, fid, name);
             }
         }
+    }
+}
+
+fn mark_list_changed(ex: &mut Execution, fid: String, name: String) {
+    if let Some(d) = super::host_data(ex)
+        && !d.lists_changed.iter().any(|(f, n)| *f == fid && *n == name)
+    {
+        d.lists_changed.push((fid, name));
     }
 }
 
@@ -407,8 +429,11 @@ pub(super) fn param_changes(
                 continue;
             };
             bb.frm_mut(k).set_list_attr_version(attr_idx, sent.1);
-            name
+            let fid = bb.frm(k).instance_id().to_string();
+            (name, fid)
         };
+        let (name, fid) = name;
+        mark_list_changed(ex, fid, name.clone());
         state_rc.borrow_mut().changed = false;
         out.push(onec_client::Assign {
             name,

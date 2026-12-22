@@ -82,6 +82,7 @@ fa51b106-eae6-44c7-8054-76cbb3100603	tablebar	Picture	both	sticky	mngbase:IDS_GR
 # the demo base, wire of ibsrv 2026-12-06): the default button of the bar, a button of the context menu.
 8e2b82cf-d1ea-46b2-afdf-a8d64e66ea2b	bar	Text	both	default	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELD	mngbase:IDS_GRIDCMD_CHOOSEDESCR	-	v8res://core/_arrowSelect.zip	-
 8969c93a-23e5-4bef-941d-aaef315858d2	menu	Text	both	-	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELD	mngbase:IDS_GRIDCMD_CHOOSEDESCR	-	v8res://core/_arrowSelect.zip	-
+8969c93a-23e5-4bef-941d-aaef315858d2	bar	Text	both	-	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELD	mngbase:IDS_GRIDCMD_CHOOSEDESCR	-	v8res://core/_arrowSelect.zip	-
 # Taken from the records of 1cv8c against ibsrv 8.5.1.1529 on the demo base (2026-12-04..08): the commands with one look
 # over every form of the records.
 03df6ee5-883c-4cc6-b319-d886d1a9b2c8	bar	Text	submenu	unimportant	basic:IDS_PICTURE_REPORTNEWWINDOW_DESCR	basic:IDS_REPORTFORM_COMMAND_NEWWINDOW_COMMENT	-	v8res://basic/_windowPlus.zip	-
@@ -193,6 +194,9 @@ c0519548-2a9a-44de-a25e-faf01e089d4d	menu/coll	Text	both	-	mngbase:IDS_GRIDCMD_F
 # of `ХранимыеФайлы` of the demo base, ibsrv 8.5.1.1529).
 c0519548-2a9a-44de-a25e-faf01e089d4d	menu/nowhere	Text	both	-	mngbase:IDS_FIELDCMD_MOXELFIND	mngbase:IDS_GRIDCMD_FIND_FILTERDESCR	Ctrl+F	v8res://core/_search1.zip	-
 44ad3ec9-f3c2-4913-9224-5f9fb6418743	menu/nowhere	Text	both	-	mngbase:IDS_GRIDCMD_CLEAR_FIND_FILTER	mngbase:IDS_GRIDCMD_CLEAR_FIND_FILTERDESCR	Ctrl+Q	v8res://core/_searchClose.zip	-
+# `Найти` in the command bar of a value table or a tabular section in a mode of compatibility before 8.3.16, of a value list
+# or a value tree (re-desk answers/327 §2.4; a form with two value tables in compatibility 8.3.11, ibsrv 8.5.1.1529).
+c0519548-2a9a-44de-a25e-faf01e089d4d	tablebar/nowhere	Text	submenu	unimportant	mngbase:IDS_FIELDCMD_MOXELFIND	mngbase:IDS_GRIDCMD_FIND_FILTERDESCR	Ctrl+F	v8res://core/_search1.zip	-
 bdefa701-6685-453e-a02a-3683d0cc16d3	bar/nowhere	Text	both	-	mngbase:IDS_FIELDCMD_MOXELFIND	mngbase:IDS_GRIDCMD_FIND_FILTERDESCR	Ctrl+F	v8res://core/_search1.zip	-
 96e0bc70-f8ff-4732-8119-060923203629	bar/nowhere	Text	both	-	mngbase:IDS_GRIDCMD_CLEAR_FIND_FILTER	mngbase:IDS_GRIDCMD_CLEAR_FIND_FILTERDESCR	Ctrl+Q	v8res://core/_searchClose.zip	-
 # The deletion of a record of an information register in the bar of its list (LIVE-REG `reg.cap1`, 3 lists).
@@ -489,3 +493,4 @@ fd8f031f-c168-4e1b-8b0c-15eb3057e688	groupbar	Text	submenu	unimportant	mngbase:I
 9ef79140-3de6-436a-8dda-610bb963f5db	menu	Text	submenu	unimportant	mngbase:IDS_GRIDCMD_FINISHEDIT	mngbase:IDS_GRIDCMD_FINISHEDITDESCR	Shift+F2	v8res://core/_floppyOK.zip	-
 2bbe4e12-06d2-409b-a972-eea585125d83	menu	Picture	submenu	unimportant	mngbase:IDS_GRIDCMD_SORTBYINCREASE	mngbase:IDS_GRIDCMD_SORTBYINCREASEDESCR	-	v8res://core/_letterSortAscending.zip	-
 58b2a785-23f6-4b0e-a324-9a1323285595	menu	Picture	submenu	unimportant	mngbase:IDS_GRIDCMD_SORTBYDECREASE	mngbase:IDS_GRIDCMD_SORTBYDECREASEDESCR	-	v8res://core/_letterSortDescending.zip	-
+39bb0fe9-771d-4dd5-8a6e-2d16984523af	menu/explicit	-	both	-	mngbase:IDS_HELP	mngbase:IDS_OPENHELP	F1	v8res://core/_circleInfo.zip	-

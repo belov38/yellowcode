@@ -116,10 +116,11 @@ pub struct ServerFormObject {
     items: Value,
     params: Value,
     props: RefCell<Vec<(String, Value)>>,
-    described_appearance: bool,
+    described_appearance: Option<String>,
     dates: RefCell<Vec<(String, form_model::DateParts)>>,
     only_dates: RefCell<Vec<String>>,
     only_numbers: RefCell<Vec<String>>,
+    plain_types: RefCell<Vec<(String, form_model::TypeDesc)>>,
     string_columns: RefCell<Vec<(String, Vec<String>)>>,
     composite_columns: RefCell<Vec<(String, data::TypedColumns)>>,
     changed: RefCell<AttributeChanges>,
@@ -145,6 +146,7 @@ pub(crate) struct DescribedAttribute {
     pub(crate) title: String,
     pub(crate) saved: bool,
     pub(crate) children: AttributeChildren,
+    pub(crate) ty: form_model::TypeDesc,
 }
 
 #[derive(Clone)]
@@ -201,7 +203,7 @@ pub(crate) struct FormParts<'a> {
     pub(crate) children: Value,
     pub(crate) commands: Value,
     pub(crate) purpose: String,
-    pub(crate) described_appearance: bool,
+    pub(crate) described_appearance: Option<String>,
 }
 
 impl ServerFormObject {
@@ -349,6 +351,35 @@ impl ServerFormObject {
         *self.only_numbers.borrow_mut() = names;
     }
 
+    pub(crate) fn set_plain_types(&self, types: Vec<(String, form_model::TypeDesc)>) {
+        *self.plain_types.borrow_mut() = types;
+    }
+
+    fn cast_plain(&self, ex: &mut Execution, name: &str, v: Value) -> CallResult<Value> {
+        let ty = self
+            .plain_types
+            .borrow()
+            .iter()
+            .find(|(n, _)| same(n, name))
+            .map(|(_, t)| t.clone());
+        let Some(ty) = ty else {
+            return Ok(v);
+        };
+        let Some(td) = crate::open::type_description(ex, &ty)? else {
+            return Ok(v);
+        };
+        if !matches!(v, Value::Undefined) {
+            let t = ex.call_global("ТипЗнч", &mut [Arg::Val(v.clone())])?;
+            if matches!(
+                ex.call_method(&td, "СодержитТип", &mut [Arg::Val(t)], true)?,
+                Value::Bool(true)
+            ) {
+                return Ok(v);
+            }
+        }
+        Ok(ex.call_method(&td, "ПривестиЗначение", &mut [Arg::Val(v)], true)?)
+    }
+
     pub(crate) fn set_string_columns(&self, columns: Vec<(String, Vec<String>)>) {
         *self.string_columns.borrow_mut() = columns;
     }
@@ -418,6 +449,7 @@ impl ServerFormObject {
             dates: RefCell::new(Vec::new()),
             only_dates: RefCell::new(Vec::new()),
             only_numbers: RefCell::new(Vec::new()),
+            plain_types: RefCell::new(Vec::new()),
             string_columns: RefCell::new(Vec::new()),
             composite_columns: RefCell::new(Vec::new()),
             changed: RefCell::new(AttributeChanges {
@@ -454,15 +486,17 @@ impl ServerFormObject {
         let unseen = |what: &str| -> bsl_vm::CallError {
             HostError::not_implemented(FORM, &format!("ПолучитьРеквизиты: {what}")).into()
         };
-        let mut out: Vec<(String, String, String, bool)> = Vec::new();
+        let mut out: Vec<(String, String, String, bool, AttributeType)> = Vec::new();
         if path.is_empty() {
             let described = self.described_attrs.borrow();
             let changed = self.changed.borrow();
             for name in self.attribute_names() {
                 if let Some(d) = described.iter().find(|d| same(&d.name, &name)) {
-                    out.push((name, String::new(), d.title.clone(), d.saved));
+                    let ty = AttributeType::Described(d.ty.clone());
+                    out.push((name, String::new(), d.title.clone(), d.saved, ty));
                 } else if let Some(a) = changed.added.iter().find(|a| same(&a.name, &name)) {
-                    out.push((name, String::new(), a.title.clone(), a.stored));
+                    let ty = AttributeType::Given(a.types.clone());
+                    out.push((name, String::new(), a.title.clone(), a.stored, ty));
                 } else {
                     return Err(unseen(&format!("реквизит {name} без описания")));
                 }
@@ -506,7 +540,8 @@ impl ServerFormObject {
                 (AttributeChildren::Leaf, None) => {}
                 (AttributeChildren::Columns(cols), None) => {
                     for (name, title, _) in cols {
-                        out.push((name.clone(), path.to_string(), title.clone(), false));
+                        let ty = AttributeType::Unknown;
+                        out.push((name.clone(), path.to_string(), title.clone(), false, ty));
                     }
                 }
                 (AttributeChildren::Columns(cols), Some(c)) => {
@@ -523,12 +558,13 @@ impl ServerFormObject {
             }
         }
         let list = ex.construct_by_name("Массив", &mut [])?;
-        for (name, path, title, saved) in out {
+        for (name, path, title, saved, ty) in out {
             let a = Value::Object(Rc::new(AttributeInfo {
                 name,
                 path,
                 title,
                 saved,
+                ty,
                 set: RefCell::new(Vec::new()),
             }) as bsl_vm::ObjRef);
             ex.call_method(&list, "Добавить", &mut [Arg::Val(a)], false)?;
@@ -608,6 +644,10 @@ impl ServerFormObject {
     ) {
         *self.form_events.borrow_mut() = events;
         *self.form_ext_events.borrow_mut() = ext_events;
+    }
+
+    pub(crate) fn check_filling(&self, ex: &mut Execution) -> CallResult<Value> {
+        self.check_filling_on_server(ex, &[])
     }
 
     fn check_filling_on_server(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
@@ -781,7 +821,10 @@ impl ServerFormObject {
                 .into());
             }
             let types = a.types();
-            let value = default_of(ex, &types)?;
+            let mut value = default_of(ex, &types)?;
+            if data::is_value_table(&value) {
+                value = data::to_form(ex, &value)?;
+            }
             self.attrs.borrow_mut().push((name.clone(), value));
             self.changed.borrow_mut().added.push(AddedAttribute {
                 name,
@@ -823,14 +866,7 @@ impl ServerFormObject {
     fn add_column(&self, ex: &mut Execution, a: &crate::attribute::RecordObject) -> CallResult<()> {
         let path = a.path();
         let name = a.name();
-        if path.contains('.')
-            || self
-                .changed
-                .borrow()
-                .added
-                .iter()
-                .any(|x| same(&x.name, &path))
-        {
+        if path.contains('.') {
             return Err(
                 HostError::not_implemented("ИзменитьРеквизиты", &format!("{path}.{name}")).into(),
             );
@@ -927,13 +963,6 @@ impl ServerFormObject {
         }
     }
 
-    pub(crate) fn picture_changed(&self) -> Option<String> {
-        self.items
-            .as_object()
-            .and_then(|o| o.as_any().downcast_ref::<crate::items::ItemsObject>())
-            .and_then(|i| i.picture_changed())
-    }
-
     pub(crate) fn items_reordered(&self) -> bool {
         self.items
             .as_object()
@@ -951,14 +980,6 @@ impl ServerFormObject {
         }
     }
 
-    pub(crate) fn last_added_command(&self) -> Option<String> {
-        self.prop("Команды")
-            .as_ref()
-            .and_then(|v| v.as_object())
-            .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>())
-            .and_then(|c| c.added_numbered().last().map(|(_, x)| x.name().to_string()))
-    }
-
     pub(crate) fn added_commands_count(&self) -> usize {
         self.prop("Команды")
             .as_ref()
@@ -969,6 +990,14 @@ impl ServerFormObject {
 
     pub(crate) fn property(&self, name: &str) -> Option<Value> {
         self.prop(name)
+    }
+
+    pub(crate) fn set_property(&self, name: &str, v: Value) {
+        let mut props = self.props.borrow_mut();
+        match props.iter_mut().find(|(n, _)| same(n, name)) {
+            Some(slot) => slot.1 = v,
+            None => props.push((name.to_string(), v)),
+        }
     }
 
     fn prop(&self, name: &str) -> Option<Value> {
@@ -1008,6 +1037,42 @@ fn default_of(ex: &mut Execution, types: &Value) -> Result<Value, CallError> {
 }
 
 impl ServerFormObject {
+    pub(crate) fn value_to_attribute(
+        &self,
+        ex: &mut Execution,
+        v: &Value,
+        name: &str,
+    ) -> CallResult<()> {
+        let name = name.to_string();
+        let old = self.attribute(&name).ok_or_else(|| no_attribute(&name))?;
+        if !data::fill_form(ex, v, &old)? {
+            let made = data::to_form(ex, v)?;
+            self.put_attr(&name, made);
+        }
+        let strings = self
+            .string_columns
+            .borrow()
+            .iter()
+            .find(|(n, _)| same(n, &name))
+            .map(|(_, c)| c.clone());
+        if let (Some(columns), Some(now)) = (strings, self.attribute(&name)) {
+            data::strings_of_columns(ex, &now, &columns)?;
+        }
+        let composite = self
+            .composite_columns
+            .borrow()
+            .iter()
+            .find(|(n, _)| same(n, &name))
+            .map(|(_, c)| c.clone());
+        if let (Some(columns), Some(now)) = (composite, self.attribute(&name)) {
+            data::fit_composite_columns(ex, &now, &columns)?;
+        }
+        if !self.filled_by_code(&name) {
+            self.by_code.borrow_mut().push(name);
+        }
+        Ok(())
+    }
+
     fn path_to_value(
         &self,
         ex: &mut Execution,
@@ -1095,7 +1160,7 @@ impl HostObject for ServerFormObject {
             writable: true,
         })
     }
-    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         if let Some(name) = report_extension(m) {
             return self.report_get(name);
         }
@@ -1115,12 +1180,10 @@ impl HostObject for ServerFormObject {
                 if let Some(v) = self.prop(APPEARANCE) {
                     return Ok(v);
                 }
-                if self.described_appearance {
-                    return Err(HostError::not_implemented(
-                        FORM,
-                        "УсловноеОформление (оформление описания)",
-                    )
-                    .into());
+                if let Some(text) = &self.described_appearance {
+                    let v = described_appearance(ex, text)?;
+                    self.put_prop(APPEARANCE, v.clone());
+                    return Ok(v);
                 }
                 let v = dcs_objects::new_conditional_appearance();
                 self.put_prop(APPEARANCE, v.clone());
@@ -1138,21 +1201,23 @@ impl HostObject for ServerFormObject {
             return self.report_set(ex, name, v);
         }
         if let Some(i) = own_index(m) {
-            let mut a = self.attrs.borrow_mut();
-            let v = match (a.get(i), v) {
-                (Some((name, _)), Value::Date(d)) => Value::Date(self.fit_date(name, d)),
-                (Some((name, _)), Value::Undefined)
+            let name = self.attrs.borrow().get(i).map(|x| x.0.clone());
+            let v = match (name.as_deref(), v) {
+                (Some(name), Value::Date(d)) => Value::Date(self.fit_date(name, d)),
+                (Some(name), Value::Undefined)
                     if self.only_dates.borrow().iter().any(|n| same(n, name)) =>
                 {
                     Value::Date(bsl_prim::BslDate::EMPTY)
                 }
-                (Some((name, _)), Value::Bool(b))
+                (Some(name), Value::Bool(b))
                     if self.only_numbers.borrow().iter().any(|n| same(n, name)) =>
                 {
                     Value::Number(bsl_prim::Number::from_i64(i64::from(b)))
                 }
-                (_, v) => v,
+                (Some(name), v) => self.cast_plain(ex, name, v)?,
+                (None, v) => v,
             };
+            let mut a = self.attrs.borrow_mut();
             let old = a.get_mut(i).map(|x| std::mem::replace(&mut x.1, v));
             drop(a);
             drop(old);
@@ -1175,6 +1240,24 @@ impl HostObject for ServerFormObject {
                 }
             };
         }
+        let v = if name == PURPOSE_KEY || name == WINDOW_KEY {
+            match v {
+                Value::String(_) => v,
+                Value::Undefined | Value::Null => Value::from(""),
+                Value::Bool(_) | Value::Number(_) | Value::Date(_) => {
+                    ex.call_global("Строка", &mut [Arg::Val(v)])?
+                }
+                _ => {
+                    return Err(HostError::not_implemented(
+                        FORM,
+                        &format!("{name}: значение не строкой, числом, датой или булевым"),
+                    )
+                    .into());
+                }
+            }
+        } else {
+            v
+        };
         let mut props = self.props.borrow_mut();
         let old = match props.iter_mut().find(|(n, _)| same(n, name)) {
             Some(p) => Some(std::mem::replace(&mut p.1, v)),
@@ -1225,32 +1308,7 @@ impl HostObject for ServerFormObject {
             "ЗначениеВРеквизитФормы" => {
                 let v = args::value(ex, args, 0)?;
                 let name = args::text(ex, args, 1)?;
-                let old = self.attribute(&name).ok_or_else(|| no_attribute(&name))?;
-                if !data::fill_form(ex, &v, &old)? {
-                    let made = data::to_form(ex, &v)?;
-                    self.put_attr(&name, made);
-                }
-                let strings = self
-                    .string_columns
-                    .borrow()
-                    .iter()
-                    .find(|(n, _)| same(n, &name))
-                    .map(|(_, c)| c.clone());
-                if let (Some(columns), Some(now)) = (strings, self.attribute(&name)) {
-                    data::strings_of_columns(ex, &now, &columns)?;
-                }
-                let composite = self
-                    .composite_columns
-                    .borrow()
-                    .iter()
-                    .find(|(n, _)| same(n, &name))
-                    .map(|(_, c)| c.clone());
-                if let (Some(columns), Some(now)) = (composite, self.attribute(&name)) {
-                    data::fit_composite_columns(ex, &now, &columns)?;
-                }
-                if !self.filled_by_code(&name) {
-                    self.by_code.borrow_mut().push(name);
-                }
+                self.value_to_attribute(ex, &v, &name)?;
                 Ok(Value::Undefined)
             }
             "УстановитьПараметрыФункциональныхОпцийФормы" =>
@@ -1307,11 +1365,18 @@ fn bad_first_param() -> HostError {
     e
 }
 
+enum AttributeType {
+    Described(form_model::TypeDesc),
+    Given(Value),
+    Unknown,
+}
+
 struct AttributeInfo {
     name: String,
     path: String,
     title: String,
     saved: bool,
+    ty: AttributeType,
     set: RefCell<Vec<(&'static str, Value)>>,
 }
 
@@ -1324,7 +1389,7 @@ impl HostObject for AttributeInfo {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
-    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let t = type_idx("РеквизитФормы");
         let name = member_ru(t, m).unwrap_or("");
         if let Some((_, v)) = self.set.borrow().iter().find(|(n, _)| *n == name) {
@@ -1335,6 +1400,21 @@ impl HostObject for AttributeInfo {
             "Путь" => Ok(Value::from(self.path.as_str())),
             "Заголовок" => Ok(Value::from(self.title.as_str())),
             "СохраняемыеДанные" => Ok(Value::Bool(self.saved)),
+            "ТипЗначения" => match &self.ty {
+                AttributeType::Described(ty) if ty.types.is_empty() => {
+                    Ok(ex.construct_by_name("ОписаниеТипов", &mut [])?)
+                }
+                AttributeType::Described(ty) => match crate::open::type_description(ex, ty)? {
+                    Some(v) => Ok(v),
+                    None => Err(HostError::not_implemented(
+                        "РеквизитФормы",
+                        &format!("ТипЗначения: тип {}", ty.types.join(", ")),
+                    )
+                    .into()),
+                },
+                AttributeType::Given(v) => Ok(v.clone()),
+                AttributeType::Unknown => Err(refuse(t, m).into()),
+            },
             _ => Err(refuse(t, m).into()),
         }
     }
@@ -1399,4 +1479,36 @@ fn items_in_use(ex: &mut Execution, items: &Value, nested: &str) -> CallResult<b
         }
     }
     Ok(false)
+}
+
+fn described_appearance(ex: &mut Execution, text: &str) -> CallResult<Value> {
+    let refused = |e: &str| -> bsl_vm::CallError {
+        HostError::not_implemented(
+            FORM,
+            &format!("УсловноеОформление (оформление описания: {e})"),
+        )
+        .into()
+    };
+    let read = |ex: &mut Execution| -> Result<Value, bsl_vm::CallError> {
+        let r = ex.construct_by_name("ЧтениеXML", &mut [])?;
+        ex.call_method(
+            &r,
+            "УстановитьСтроку",
+            &mut [Arg::Val(Value::from(text))],
+            false,
+        )?;
+        ex.call_method(&r, "ПерейтиКСодержимому", &mut [], true)?;
+        let ser = ex.global_property("СериализаторXDTO")?;
+        let settings = ex.call_method(&ser, "ПрочитатьXML", &mut [Arg::Val(r)], true)?;
+        ex.get_member(&settings, "УсловноеОформление")
+            .map_err(bsl_vm::CallError::Exc)
+    };
+    match read(ex) {
+        Ok(v) => Ok(v),
+        Err(bsl_vm::CallError::Exc(x)) => Err(refused(&crate::proto::exc_text(&x))),
+        Err(bsl_vm::CallError::Host(h)) => {
+            let x = ex.error(h);
+            Err(refused(&crate::proto::exc_text(&x)))
+        }
+    }
 }

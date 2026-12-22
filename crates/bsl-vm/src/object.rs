@@ -113,6 +113,10 @@ pub trait HostObject: Any {
         None
     }
 
+    fn writes_read_only(&self, _m: MemberId) -> bool {
+        false
+    }
+
     fn lacks_property(&self, _name: &str) -> bool {
         false
     }

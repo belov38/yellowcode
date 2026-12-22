@@ -254,7 +254,8 @@ impl HostObject for Processor {
 }
 
 pub(crate) fn execute(ex: &mut Execution, plan: &Plan) -> CallResult<Value> {
-    let q = ex.construct_by_name("Запрос", &mut [Arg::Val(Value::from(plan.query.as_str()))])?;
+    let text = plan.exec.as_deref().unwrap_or(&plan.query);
+    let q = ex.construct_by_name("Запрос", &mut [Arg::Val(Value::from(text))])?;
     for (name, v) in &plan.params {
         ex.call_method(
             &q,

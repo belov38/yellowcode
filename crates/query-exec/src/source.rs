@@ -45,6 +45,9 @@ pub trait DataSource {
     ) -> Result<RowIter<'_>, ExecError>;
     fn get_by_id(&self, t: TableId, id: &QValue) -> Result<Option<Row>, ExecError>;
     fn row_count_estimate(&self, t: TableId) -> u64;
+    fn vt_cache(&self) -> Option<crate::vt_cache::VtCacheView> {
+        None
+    }
     fn scan_fields(&self, t: TableId, fields: &[FieldId]) -> Result<RowIter<'_>, ExecError> {
         let _ = fields;
         self.scan(t)

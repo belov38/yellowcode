@@ -766,6 +766,7 @@ pub struct HashAggregate<'a> {
     aggs: Vec<AggL>,
     out: Option<std::vec::IntoIter<Row>>,
     held: u64,
+    order: Option<super::dbeng_hash::GroupOrderSpec>,
 }
 
 impl<'a> HashAggregate<'a> {
@@ -782,7 +783,41 @@ impl<'a> HashAggregate<'a> {
             aggs,
             out: None,
             held: 0,
+            order: None,
         }
+    }
+
+    pub(crate) fn with_dbeng_order(
+        mut self,
+        order: Option<super::dbeng_hash::GroupOrderSpec>,
+    ) -> Self {
+        self.order = order;
+        self
+    }
+
+    fn dbeng_order(&self, rows: Vec<Row>, cx: &Cx<'a>) -> Result<Vec<Row>, ExecError> {
+        let Some(spec) = self.order.as_ref() else {
+            return Ok(rows);
+        };
+        let Some(info) = cx.src.map().try_table(spec.table) else {
+            return Ok(rows);
+        };
+        if !spec.supported(info) {
+            return Ok(rows);
+        }
+        let mut hashes = Vec::with_capacity(rows.len());
+        for r in &rows {
+            match spec.hash(info, r) {
+                Some(h) => hashes.push(h),
+                None => return Ok(rows),
+            }
+        }
+        let order = super::dbeng_hash::list_order(&hashes, &cx.mem)?;
+        let mut slots: Vec<Option<Row>> = rows.into_iter().map(Some).collect();
+        Ok(order
+            .into_iter()
+            .filter_map(|i| slots.get_mut(i).and_then(Option::take))
+            .collect())
     }
 
     fn run(&mut self, cx: &mut Cx<'a>) -> Result<Vec<Row>, ExecError> {
@@ -795,7 +830,7 @@ impl<'a> HashAggregate<'a> {
         )?;
         let (rows, held) = build.finish(self.keys.len())?;
         self.held = held;
-        Ok(rows)
+        self.dbeng_order(rows, cx)
     }
 }
 

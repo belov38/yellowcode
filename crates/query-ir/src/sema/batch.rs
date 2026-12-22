@@ -69,6 +69,64 @@ pub fn analyze_batch_static(
     })
 }
 
+pub fn dcs_format_scales(
+    batch: &ast::Batch,
+    text: &str,
+    schema: &QuerySchema,
+) -> Result<Vec<(String, u32)>, CompileError> {
+    let plain = analyze_batch_static(batch, text, schema, &crate::temp::NoTempTables)?;
+    with_deep_stack(batch.max_depth, || {
+        let mut overlay = Overlay {
+            base: &crate::temp::NoTempTables,
+            added: TempMap::new(),
+            dropped: HashSet::new(),
+        };
+        let mut last = None;
+        for i in 0..batch.stmts.len() {
+            let opts = AnalyzeOptions {
+                temp_tables: &overlay,
+                params: &NoParams,
+                mode: AnalyzeMode::Static,
+                inter: false,
+            };
+            let st = {
+                let mut analyzer = super::Analyzer::new(batch, text, schema, opts);
+                analyzer.opts.dcs_scale = true;
+                analyzer.stmt(i)?
+            };
+            overlay.apply(&st);
+            last = Some(st);
+        }
+        let (Some(st), Some(base)) = (last, plain.last()) else {
+            return Ok(Vec::new());
+        };
+        let direct = |i: usize| match &st.typed.kind {
+            crate::tir::StmtKind::Query(q) => q.parts.iter().all(|p| {
+                p.items.get(i).is_some_and(|it| {
+                    matches!(
+                        it.expr.kind,
+                        crate::tir::TKind::Agg { .. } | crate::tir::TKind::Field { .. }
+                    )
+                })
+            }),
+            crate::tir::StmtKind::Drop(_) => false,
+        };
+        Ok(st
+            .columns
+            .iter()
+            .zip(base.columns.iter())
+            .enumerate()
+            .filter(|(i, (c, b))| c.ty != b.ty && direct(*i))
+            .map(|(_, (c, _))| {
+                (
+                    c.name.clone(),
+                    c.ty.number.map_or(0, |n| u32::from(n.scale)),
+                )
+            })
+            .collect())
+    })
+}
+
 pub fn find_parameters(
     batch: &ast::Batch,
     text: &str,

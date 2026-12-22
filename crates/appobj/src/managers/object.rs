@@ -237,6 +237,9 @@ impl ObjMgr {
             Err(crate::modules::ModuleError::InvalidRef(r)) => {
                 return Err(format!("internal: invalid module reference {}", r.0));
             }
+            Err(crate::modules::ModuleError::Unrestored(name)) => {
+                return Err(format!("{name}: текст модуля не восстановлен из образа"));
+            }
         };
         let Some((i, _)) = compiled.method(name).filter(|(_, code)| code.export) else {
             return Ok(None);
@@ -719,5 +722,15 @@ impl HostObject for ObjMgr {
                 .downcast_ref::<ObjMgr>()
                 .is_some_and(|o| o.obj == self.obj),
         )
+    }
+
+    fn boost_hash(&self) -> Option<i32> {
+        self.app
+            .model()
+            .obj(self.obj)
+            .generated
+            .iter()
+            .find(|g| g.category == "Manager")
+            .map(|g| bsl_prim::boost_hash::uuid(g.type_id.as_bytes()))
     }
 }

@@ -9,6 +9,7 @@ mod image;
 mod listing;
 mod ops;
 mod restore;
+mod scsu;
 
 pub use error::{ImageError, ListingError, RestoreError};
 pub use image::{

@@ -17,7 +17,13 @@ pub fn write_prop(w: &mut XmlWriter, tag: &str, codec: Codec, v: &Value) {
             } else {
                 ("xr:Item", &[("xsi:type", "xr:MDObjectRef")])
             };
-            write_list(w, tag, items.iter().map(|r| r.name.as_str()), item, attrs);
+            let fo = codec == Codec::FoContent;
+            let names: Vec<&str> = items
+                .iter()
+                .filter(|r| !(fo && kept_by_uuid(r)))
+                .map(|r| r.name.as_str())
+                .collect();
+            write_list(w, tag, names.into_iter(), item, attrs);
         }
         Value::FieldList(f) => write_list(w, tag, f.iter().map(String::as_str), "xr:Field", &[]),
         Value::StandardAttributes(sa) => {
@@ -33,6 +39,10 @@ pub fn write_prop(w: &mut XmlWriter, tag: &str, codec: Codec, v: &Value) {
         }
         Value::Xml(e) => w.elem_as(tag, e),
     }
+}
+
+fn kept_by_uuid(r: &md_model::MdRef) -> bool {
+    r.id.is_some_and(|g| r.name.eq_ignore_ascii_case(&g.to_string()))
 }
 
 fn write_lstr(w: &mut XmlWriter, tag: &str, ls: &LocalString) {

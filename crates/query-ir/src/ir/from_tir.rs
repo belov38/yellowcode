@@ -945,15 +945,17 @@ impl<'a> Builder<'a> {
             let h_at = order
                 .iter()
                 .position(|k| matches!(k.dir, OrderDir::Hierarchy | OrderDir::HierarchyDesc));
-            let paired_hierarchy = matches!(order, [_, suffix]
-                if h_at == Some(0)
+            let paired_hierarchy = matches!(order, [_, suffixes @ ..] if !suffixes.is_empty()
+                && h_at == Some(0)
                 && self.query_depth == 1
                 && !self.temp_out
                 && self.single_part
                 && !auto
-                && matches!(suffix.dir, OrderDir::Asc | OrderDir::Desc)
-                && suffix.expr.ty.refs.is_empty()
-                && suffix.expr.ty.others.is_empty()
+                && suffixes.iter().all(|suffix| {
+                    matches!(suffix.dir, OrderDir::Asc | OrderDir::Desc)
+                        && suffix.expr.ty.refs.is_empty()
+                        && suffix.expr.ty.others.is_empty()
+                })
                 && order.iter().all(|key| {
                     matches!(
                         &key.expr.kind,

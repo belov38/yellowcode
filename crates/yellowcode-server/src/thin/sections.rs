@@ -12,6 +12,39 @@ enum Group {
     Create,
     Reports,
     Tools,
+    Config(u16, bool),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CfgGroup {
+    id: String,
+    text: String,
+    tooltip: Option<String>,
+    unseen: Option<String>,
+}
+
+fn cfg_groups(ix: &Index<'_>, lang: &str) -> std::sync::Arc<Vec<CfgGroup>> {
+    std::sync::Arc::new(
+        ix.cfg_groups
+            .iter()
+            .map(|g| {
+                let full = format!("CommandGroup.{}", g.name);
+                let unseen = if is_set(g.prop("Picture"), lang) {
+                    Some(format!("the picture of {full}"))
+                } else {
+                    text(g.prop("Representation"))
+                        .filter(|r| *r != "Auto")
+                        .map(|r| format!("the representation {r} of {full}"))
+                };
+                CfgGroup {
+                    id: g.id.to_string(),
+                    text: local(&g.synonym, lang).unwrap_or_else(|| g.name.clone()),
+                    tooltip: local_prop(g, "ToolTip", lang),
+                    unseen,
+                }
+            })
+            .collect(),
+    )
 }
 
 const IMPORTANT_GROUP: &str = "1af6d528-0b86-4fba-ab95-bd7475db03ba";
@@ -75,8 +108,8 @@ fn strip_menu_text(menu: &str, raw_text: &str, group_title: &str) -> String {
     if stripped.len() == raw_text.len() {
         return menu.to_owned();
     }
-    let from = format!("<text>{}</text>", esc(raw_text));
-    let to = format!("<text>{}</text>", esc(stripped));
+    let from = format!("<text>{}</text>", super::wire::esc_text(raw_text));
+    let to = format!("<text>{}</text>", super::wire::esc_text(stripped));
     menu.replacen(&from, &to, 1)
 }
 
@@ -160,7 +193,23 @@ impl Group {
     }
 
     fn is_panel(self) -> bool {
-        matches!(self, Group::Create | Group::Reports | Group::Tools)
+        matches!(
+            self,
+            Group::Create | Group::Reports | Group::Tools | Group::Config(_, true)
+        )
+    }
+
+    fn of_cfg(ix: &Index<'_>, name_or_id: &str) -> Option<Group> {
+        let at = ix.cfg_groups.iter().position(|g| {
+            g.id.to_string().eq_ignore_ascii_case(name_or_id)
+                || format!("CommandGroup.{}", g.name) == name_or_id
+        })?;
+        let panel = match text(ix.cfg_groups.get(at)?.prop("Category"))? {
+            "NavigationPanel" => false,
+            "ActionsPanel" => true,
+            _ => return None,
+        };
+        Some(Group::Config(u16::try_from(at).ok()?, panel))
     }
 }
 
@@ -196,6 +245,14 @@ struct Node {
     search: Vec<Command>,
     children: Vec<Node>,
     by_roles: bool,
+    one_command: bool,
+    cfg_groups: std::sync::Arc<Vec<CfgGroup>>,
+}
+
+impl Node {
+    fn hidden_by(&self, hidden: &HashSet<String>) -> bool {
+        hidden.contains(&self.id.to_ascii_lowercase())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -212,6 +269,15 @@ pub struct Section {
     is_v85: bool,
     lang: String,
     root: Result<Node, Refusal>,
+    pub one_command: bool,
+}
+
+pub(crate) fn one_command_attr(on: bool) -> &'static str {
+    if on {
+        " oneCommandSubsystem=\"true\""
+    } else {
+        ""
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,6 +287,21 @@ struct PictureRef {
     std: bool,
     tx: Option<i32>,
     ty: Option<i32>,
+}
+
+const MENU_PREFIX: &str = "d@p1";
+
+fn func_menu_picture(command: &str, depth: usize, taxi: bool) -> String {
+    let prefix = format!("d{depth}p1");
+    let out = command.replace(MENU_PREFIX, &prefix);
+    if taxi {
+        out.replace(
+            &format!("<pic xmlns:{prefix}="),
+            &format!("<picture xmlns:{prefix}="),
+        )
+    } else {
+        out
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,7 +332,7 @@ xmlns:d2p1=\"http://v8.1c.ru/8.1/data/ui\"{attrs} ref=\"d2p1:{name}\"/>"
             ),
             PicContext::Commands => format!("<cmi:pic{attrs} ref=\"v8ui:{name}\"/>"),
             PicContext::FuncMenuCommand => format!(
-                "<pic xmlns:d4p1=\"http://v8.1c.ru/8.1/data/ui\"{attrs} ref=\"d4p1:{name}\"/>"
+                "<pic xmlns:{MENU_PREFIX}=\"http://v8.1c.ru/8.1/data/ui\"{attrs} ref=\"{MENU_PREFIX}:{name}\"/>"
             ),
         }
     }
@@ -302,6 +383,9 @@ impl Section {
         cats: u8,
     ) -> Result<Option<String>, String> {
         let root = self.root.as_ref().map_err(|r| r.0.clone())?;
+        if self.is_v85 && has_cfg_groups(root) {
+            return Err("команды групп конфигурации в интерфейсе 8.5 (не наблюдалось)".into());
+        }
         let body = if self.is_v85 {
             node_body_cats_v85(root, hidden, cats)?
         } else {
@@ -324,6 +408,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
 
     pub fn func_menu_xml(&self, hidden: &HashSet<String>) -> Result<Option<String>, String> {
         if self.is_v85 {
+            if self.root.as_ref().is_ok_and(has_cfg_groups) {
+                return Err("команды групп конфигурации в меню функций (не наблюдалось)".into());
+            }
             if self.navigator_xml(hidden)?.is_none() {
                 return Ok(Some(empty_func_menu()));
             }
@@ -373,75 +460,118 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             return Ok(None);
         }
         let root = self.root.as_ref().map_err(|r| r.0.clone())?;
-        let shown = |c: &&Command, g: Group| c.group == g && c.visible && !c.hidden_by(hidden);
-        let mut nav = Vec::new();
-        for (group, important) in [(Group::Important, true), (Group::Navigator, false)] {
-            nav.extend(
-                root.commands
-                    .iter()
-                    .filter(|c| shown(c, group))
-                    .map(|c| menu_item(&c.menu, important)),
-            );
-        }
-        let mut blocks = Vec::new();
-        for child in &root.children {
-            let mut cmds = Vec::new();
-            for (group, important) in [(Group::Important, true), (Group::Navigator, false)] {
-                cmds.extend(
-                    child
-                        .commands
-                        .iter()
-                        .filter(|c| shown(c, group))
-                        .map(|c| menu_item(&c.menu, important)),
-                );
+        let commands = |node: &Node, group: Group, important: bool, title: &str| -> Vec<MenuItem> {
+            node.commands
+                .iter()
+                .filter(|c| c.group == group && c.visible && !c.hidden_by(hidden))
+                .map(|c| MenuItem::Command {
+                    xml: strip_menu_text(&c.menu, &c.text, title),
+                    important,
+                })
+                .collect()
+        };
+        let group = |id: &str,
+                     kind: &'static str,
+                     text: &str,
+                     picture: Option<&'static str>,
+                     items: Vec<MenuItem>| {
+            (!items.is_empty()).then(|| MenuItem::Group {
+                id: id.to_owned(),
+                kind,
+                text: text.to_owned(),
+                picture,
+                items,
+            })
+        };
+        let cfg = |node: &Node, g: Group| -> Result<Option<(String, String)>, String> {
+            let Group::Config(at, _) = g else {
+                return Ok(None);
+            };
+            let c = node
+                .cfg_groups
+                .get(usize::from(at))
+                .ok_or_else(|| format!("the command group {at} of the configuration"))?;
+            if let Some(u) = &c.unseen {
+                return Err(u.clone());
             }
-            if cmds.is_empty() {
-                continue;
+            Ok(Some((c.id.clone(), c.text.clone())))
+        };
+        fn nested(
+            node: &Node,
+            hidden: &HashSet<String>,
+            commands: &dyn Fn(&Node, Group, bool, &str) -> Vec<MenuItem>,
+        ) -> Option<MenuItem> {
+            let mut items = commands(node, Group::Important, true, "");
+            items.extend(commands(node, Group::Navigator, false, ""));
+            for g in cfg_groups_of(node, false) {
+                items.extend(commands(node, g, false, ""));
             }
-            if !child.children.is_empty() {
-                return Err(format!(
-                    "{} with nested sections in the menu of functions",
-                    child.path
-                ));
+            for child in node.children.iter().filter(|n| !n.hidden_by(hidden)) {
+                items.extend(nested(child, hidden, commands));
             }
-            blocks.push(MenuGroup {
-                id: child.id.clone(),
+            (!items.is_empty()).then(|| MenuItem::Group {
+                id: node.id.clone(),
                 kind: "Section",
-                text: child.shown.clone(),
+                text: node.shown.clone(),
                 picture: None,
-                commands: cmds,
-            });
+                items,
+            })
+        }
+        let mut nav = commands(root, Group::Important, true, "");
+        nav.extend(commands(root, Group::Navigator, false, ""));
+        for g in cfg_groups_of(root, false) {
+            if let Some((id, text)) = cfg(root, g)? {
+                if text.is_empty() {
+                    nav.extend(commands(root, g, false, ""));
+                } else {
+                    nav.extend(group(
+                        &id,
+                        "Group",
+                        &text,
+                        None,
+                        commands(root, g, false, ""),
+                    ));
+                }
+            }
+        }
+        for child in root.children.iter().filter(|n| !n.hidden_by(hidden)) {
+            nav.extend(nested(child, hidden, &commands));
+        }
+        {
+            let (id, text, picture, _, _) = Group::SeeAlso.spec();
+            let text = texts::line(text, 0);
+            nav.extend(group(
+                id,
+                "SeeAlso",
+                text,
+                Some(picture),
+                commands(root, Group::SeeAlso, false, ""),
+            ));
         }
         let mut actions = Vec::new();
-        for group in [Group::SeeAlso, Group::Create, Group::Reports, Group::Tools] {
-            let cmds: Vec<String> = root
-                .commands
-                .iter()
-                .filter(|c| shown(c, group))
-                .map(|c| menu_item(&c.menu, false))
-                .collect();
-            if cmds.is_empty() {
-                continue;
-            }
-            let (id, text, picture, _, _) = group.spec();
-            let g = MenuGroup {
-                id: id.to_owned(),
-                kind: if group == Group::SeeAlso {
-                    "SeeAlso"
-                } else {
-                    "Group"
-                },
-                text: texts::line(text, 0).to_owned(),
-                picture: Some(picture),
-                commands: cmds,
-            };
-            if group == Group::SeeAlso {
-                blocks.push(g);
-            } else {
-                actions.push(g);
+        for g in [Group::Create, Group::Reports, Group::Tools] {
+            let (id, text, picture, _, _) = g.spec();
+            let text = texts::line(text, 0);
+            actions.extend(group(
+                id,
+                "Group",
+                text,
+                Some(picture),
+                commands(root, g, false, text),
+            ));
+        }
+        for g in cfg_groups_of(root, true) {
+            if let Some((id, text)) = cfg(root, g)? {
+                actions.extend(group(
+                    &id,
+                    "Group",
+                    &text,
+                    None,
+                    commands(root, g, false, &text),
+                ));
             }
         }
-        func_menu(nav, blocks, actions).map(Some)
+        Ok(Some(func_menu(nav, actions)))
     }
 }
 
@@ -456,6 +586,9 @@ pub struct SearchEntry {
 impl Section {
     pub fn search_entries(&self, hidden: &HashSet<String>) -> Result<Vec<SearchEntry>, String> {
         let root = self.root.as_ref().map_err(|r| r.0.clone())?;
+        if has_cfg_groups(root) {
+            return Err("команды групп конфигурации в поиске (не наблюдалось)".into());
+        }
         let mut out = Vec::new();
         let entry = |c: &Command, section: &str, group: Option<Group>| SearchEntry {
             text: c.text.clone(),
@@ -497,12 +630,13 @@ impl Section {
         navigation(root, &mut out);
         fn walk_children(
             children: &[Node],
+            hidden: &HashSet<String>,
             is_v85: bool,
             navigation: &impl Fn(&Node, &mut Vec<SearchEntry>),
             actions: &impl Fn(&Node, &mut Vec<SearchEntry>),
             out: &mut Vec<SearchEntry>,
         ) -> Result<(), String> {
-            for child in children {
+            for child in children.iter().filter(|n| !n.hidden_by(hidden)) {
                 if !is_v85 && !child.children.is_empty() {
                     return Err(format!(
                         "{} with nested sections in the global search",
@@ -512,12 +646,19 @@ impl Section {
                 navigation(child, out);
                 actions(child, out);
                 if is_v85 {
-                    walk_children(&child.children, true, navigation, actions, out)?;
+                    walk_children(&child.children, hidden, true, navigation, actions, out)?;
                 }
             }
             Ok(())
         }
-        walk_children(&root.children, self.is_v85, &navigation, &actions, &mut out)?;
+        walk_children(
+            &root.children,
+            hidden,
+            self.is_v85,
+            &navigation,
+            &actions,
+            &mut out,
+        )?;
         out.extend(
             root.search
                 .iter()
@@ -658,27 +799,71 @@ fn mark(text: &str, words: &[String]) -> (String, bool) {
     (out, found.iter().all(|f| *f))
 }
 
-struct MenuGroup {
-    id: String,
-    kind: &'static str,
-    text: String,
-    picture: Option<&'static str>,
-    commands: Vec<String>,
+enum MenuItem {
+    Command {
+        xml: String,
+        important: bool,
+    },
+    Group {
+        id: String,
+        kind: &'static str,
+        text: String,
+        picture: Option<&'static str>,
+        items: Vec<MenuItem>,
+    },
 }
 
-impl MenuGroup {
-    fn xml(&self) -> String {
-        let picture = self
-            .picture
-            .map(|u| format!("<picture tx=\"0\" ty=\"0\" url=\"{u}\"/>"))
-            .unwrap_or_default();
-        format!(
-            "<group><id xsi:type=\"v8:UUID\">{}</id><type>{}</type><text>{}</text>{picture}{}</group>",
-            self.id,
-            self.kind,
-            esc(&self.text),
-            self.commands.concat()
+impl MenuItem {
+    fn is_command(&self) -> bool {
+        matches!(self, MenuItem::Command { .. })
+    }
+
+    fn is_important(&self) -> bool {
+        matches!(
+            self,
+            MenuItem::Command {
+                important: true,
+                ..
+            }
         )
+    }
+
+    fn weight(&self) -> i64 {
+        match self {
+            MenuItem::Command { .. } => 1,
+            MenuItem::Group { items, .. } => 2 + items.iter().map(MenuItem::weight).sum::<i64>(),
+        }
+    }
+
+    fn xml(&self, out: &mut String, depth: usize) {
+        match self {
+            MenuItem::Command { xml, important } => {
+                out.push_str(&func_menu_picture(
+                    &menu_item(xml, *important),
+                    depth + 1,
+                    true,
+                ));
+            }
+            MenuItem::Group {
+                id,
+                kind,
+                text,
+                picture,
+                items,
+            } => {
+                let picture = picture
+                    .map(|u| format!("<picture tx=\"0\" ty=\"0\" url=\"{u}\"/>"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "<group><id xsi:type=\"v8:UUID\">{id}</id><type>{kind}</type><text>{}</text>{picture}",
+                    esc(text)
+                ));
+                for i in items {
+                    i.xml(out, depth + 1);
+                }
+                out.push_str("</group>");
+            }
+        }
     }
 }
 
@@ -779,6 +964,7 @@ fn func_menu_v85(
     if body.is_empty() {
         return empty_func_menu();
     }
+    let body = func_menu_picture(&body, 4, false);
     format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
@@ -786,79 +972,90 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     )
 }
 
-fn func_menu(
-    nav: Vec<String>,
-    blocks: Vec<MenuGroup>,
-    actions: Vec<MenuGroup>,
-) -> Result<String, String> {
-    if actions.len() > 2 {
-        return Err(format!(
-            "{} groups of the actions panel in the menu of functions",
-            actions.len()
-        ));
-    }
-    if nav.is_empty() && blocks.is_empty() && actions.is_empty() {
-        return Ok("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
-xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
-xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"
-            .into());
-    }
-    if nav.is_empty() {
-        return Err("a menu of functions without commands of navigation".into());
-    }
-    let n = nav.len();
-    let nav2 = 2 * n
-        + blocks
-            .iter()
-            .map(|b| 5 + 2 * b.commands.len())
-            .sum::<usize>();
-    let mut c = 0;
-    let mut best = usize::MAX;
-    for k in 0..=n {
-        let m = (2 * k).max(nav2 - 2 * k);
-        if m < best {
-            best = m;
-            c = k;
+fn menu_break(items: &[MenuItem]) -> (usize, i64, i64) {
+    let n = items.len();
+    let mut a = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    for (i, x) in items.iter().enumerate() {
+        a.push(x.weight());
+        let mut gap = 0;
+        if !x.is_command() && i != 0 {
+            gap += 1;
         }
+        if i > 0 && items.get(i - 1).is_some_and(MenuItem::is_important) && !x.is_important() {
+            gap += 1;
+        }
+        b.push(gap);
     }
-    let actions_height = actions.iter().map(|a| a.commands.len()).sum::<usize>() + 2;
-    let split = c >= 2 && (actions.is_empty() || 8 * actions_height <= 3 * nav2);
-    let column = |new: bool, inside: String| {
-        let mark = if new {
-            "<newColumn>true</newColumn>"
-        } else {
-            ""
-        };
-        format!(
-            "<group xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{mark}{inside}</group>"
-        )
-    };
-    let actions_column = |inside: String| {
-        format!(
-            "<group xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"><type>Actions</type><newColumn>true</newColumn>{inside}</group>"
-        )
-    };
-    let blocks_xml: String = blocks.iter().map(MenuGroup::xml).collect();
+    let at = |v: &[i64], i: usize| v.get(i).copied().unwrap_or(0);
+    let total: i64 = a.iter().sum::<i64>() + b.iter().sum::<i64>();
+    let (mut split, mut left, mut right) = (n, total, 0);
+    let mut diff = total.abs();
+    while split >= 2 {
+        let k = split - 1;
+        let left2 = left - at(&a, k) - at(&b, k);
+        let right2 = right + at(&a, k) + if split < n { at(&b, split) } else { 0 };
+        let diff2 = (left2 - right2).abs();
+        let bad = items.get(k).is_some_and(|x| !x.is_command())
+            && split < n
+            && items.get(split).is_some_and(MenuItem::is_command);
+        if !(bad || diff2 <= diff) {
+            break;
+        }
+        (split, left, right, diff) = (k, left2, right2, diff2);
+    }
+    if left < 2 || right == 1 {
+        (split, left) = (n, total);
+    }
+    (split, left, total)
+}
+
+fn func_menu(nav: Vec<MenuItem>, actions: Vec<MenuItem>) -> String {
+    let (mut ns, nl, nt) = menu_break(&nav);
+    let (mut acts, al, at) = menu_break(&actions);
     let mut body = String::new();
-    if split {
-        let (first, second) = nav.split_at(c);
-        body.push_str(&column(false, first.concat()));
-        body.push_str(&column(true, format!("{}{blocks_xml}", second.concat())));
-        if !actions.is_empty() {
-            let inside: String = actions.iter().map(MenuGroup::xml).collect();
-            body.push_str(&actions_column(inside));
+    const NS: &str = "<group xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">";
+    const NEW: &str = "<newColumn>true</newColumn>";
+    let items = |list: &[MenuItem]| {
+        let mut out = String::new();
+        for i in list {
+            i.xml(&mut out, 3);
         }
-    } else {
-        body.push_str(&column(false, format!("{}{blocks_xml}", nav.concat())));
-        for a in &actions {
-            body.push_str(&actions_column(a.xml()));
+        out
+    };
+    if !nav.is_empty() {
+        if (nt - al).abs() < (at - nl).abs() {
+            ns = nav.len();
+        } else {
+            acts = actions.len();
+        }
+        let (first, second) = nav.split_at(ns);
+        body.push_str(&format!("{NS}{}</group>", items(first)));
+        if !second.is_empty() {
+            body.push_str(&format!("{NS}{NEW}{}</group>", items(second)));
         }
     }
-    Ok(format!(
-        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+    if !actions.is_empty() {
+        let (first, second) = actions.split_at(acts);
+        let new = if nav.is_empty() { "" } else { NEW };
+        body.push_str(&format!(
+            "{NS}<type>Actions</type>{new}{}</group>",
+            items(first)
+        ));
+        if !second.is_empty() {
+            body.push_str(&format!(
+                "{NS}<type>Actions</type>{NEW}{}</group>",
+                items(second)
+            ));
+        }
+    }
+    let head = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
-xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{body}</response>"
-    ))
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"";
+    if body.is_empty() {
+        return format!("{head}/>");
+    }
+    format!("{head}>{body}</response>")
 }
 
 const NO_TOOLTIP: &str =
@@ -889,6 +1086,9 @@ id=\"{id}\" nameInt=\"{}\" nameRus=\"{}\" md=\"{}\" url=\"{}\"><text xmlns=\"htt
 }
 
 fn group_xml(node: &Node, hidden: &HashSet<String>, group: Group) -> Result<String, String> {
+    if let Group::Config(at, panel) = group {
+        return cfg_group_xml(node, hidden, at, panel);
+    }
     let (id, text, picture, cat, order) = group.spec();
     let mut commands = String::new();
     for c in node
@@ -910,6 +1110,67 @@ fn group_xml(node: &Node, hidden: &HashSet<String>, group: Group) -> Result<Stri
         esc(texts::line(text, 0)),
         esc(texts::line(text, 1))
     ))
+}
+
+fn cfg_group_xml(
+    node: &Node,
+    hidden: &HashSet<String>,
+    at: u16,
+    panel: bool,
+) -> Result<String, String> {
+    let group = Group::Config(at, panel);
+    let mut commands = String::new();
+    for c in node
+        .commands
+        .iter()
+        .filter(|c| c.group == group && c.visible && !c.hidden_by(hidden))
+    {
+        if let Some(u) = &c.unseen {
+            return Err(u.clone());
+        }
+        commands.push_str(&c.xml);
+    }
+    if commands.is_empty() {
+        return Ok(String::new());
+    }
+    let g = node
+        .cfg_groups
+        .get(usize::from(at))
+        .ok_or_else(|| format!("the command group {at} of the configuration"))?;
+    if let Some(u) = &g.unseen {
+        return Err(u.clone());
+    }
+    let cat = if panel { "panel" } else { "navigator" };
+    let tooltip = g
+        .tooltip
+        .as_ref()
+        .map(|t| format!("<cmi:tooltip>{}</cmi:tooltip>", super::wire::esc_text(t)))
+        .unwrap_or_default();
+    Ok(format!(
+        "<cmi:group id=\"{}\" cat=\"{cat}\" order=\"{}\"><cmi:text>{}</cmi:text>{tooltip}{commands}</cmi:group>",
+        g.id,
+        1000 + u32::from(at),
+        super::wire::esc_text(&g.text)
+    ))
+}
+
+fn cfg_groups_of(node: &Node, panel: bool) -> Vec<Group> {
+    let mut out: Vec<Group> = node
+        .commands
+        .iter()
+        .filter(|c| c.visible && matches!(c.group, Group::Config(_, p) if p == panel))
+        .map(|c| c.group)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn has_cfg_groups(node: &Node) -> bool {
+    node.commands
+        .iter()
+        .any(|c| c.visible && matches!(c.group, Group::Config(..)))
+        || node.children.iter().any(has_cfg_groups)
 }
 
 fn merged_ordinary_group_xml(
@@ -965,10 +1226,11 @@ fn collect_flat_sections_xml(
         if !cmds.is_empty() {
             let shown = esc(&child.shown);
             out.push_str(&format!(
-                "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"><cmi:text>{shown}</cmi:text>\
+                "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"{}><cmi:text>{shown}</cmi:text>\
 <cmi:tooltip>{shown}</cmi:tooltip>{cmds}</cmi:section>",
                 child.id,
-                esc(&child.path)
+                esc(&child.path),
+                one_command_attr(child.one_command)
             ));
         }
         collect_flat_sections_xml(&child.children, hidden, out)?;
@@ -987,10 +1249,11 @@ fn node_body_nav_v85(
         if let Some(body) = node_body_nav_v85(child, hidden, Some(&child.shown))? {
             let shown = esc(&child.shown);
             out.push_str(&format!(
-                "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"><cmi:text>{shown}</cmi:text>\
+                "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"{}><cmi:text>{shown}</cmi:text>\
 <cmi:tooltip>{shown}</cmi:tooltip>{body}</cmi:section>",
                 child.id,
-                esc(&child.path)
+                esc(&child.path),
+                one_command_attr(child.one_command)
             ));
         }
     }
@@ -1032,21 +1295,21 @@ fn node_body_cats(
     if cats & 1 != 0 {
         out.push_str(&group_xml(node, hidden, Group::Important)?);
         out.push_str(&group_xml(node, hidden, Group::Navigator)?);
-        let own = !out.is_empty();
+        for g in cfg_groups_of(node, false) {
+            out.push_str(&group_xml(node, hidden, g)?);
+        }
         for child in &node.children {
+            if child.hidden_by(hidden) {
+                continue;
+            }
             if let Some(body) = node_body_cats(child, hidden, false, 1)? {
-                if !own {
-                    return Err(format!(
-                        "{} без видимых своих команд над вложенными",
-                        node.path
-                    ));
-                }
                 let shown = esc(&child.shown);
                 out.push_str(&format!(
-                    "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"><cmi:text>{shown}</cmi:text>\
+                    "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"{}><cmi:text>{shown}</cmi:text>\
 <cmi:tooltip>{shown}</cmi:tooltip>{body}</cmi:section>",
                     child.id,
-                    esc(&child.path)
+                    esc(&child.path),
+                    one_command_attr(child.one_command)
                 ));
             }
         }
@@ -1057,6 +1320,9 @@ fn node_body_cats(
     if top && cats & 4 != 0 {
         for group in [Group::Create, Group::Reports, Group::Tools] {
             out.push_str(&group_xml(node, hidden, group)?);
+        }
+        for g in cfg_groups_of(node, true) {
+            out.push_str(&group_xml(node, hidden, g)?);
         }
     }
     Ok((!out.is_empty()).then_some(out))
@@ -1093,7 +1359,7 @@ fn command_xml_with_pic(
     picture: Option<&PictureRef>,
 ) -> String {
     let tooltip = tooltip
-        .map(|t| format!("<{p}tooltip>{}</{p}tooltip>", esc(t)))
+        .map(|t| format!("<{p}tooltip>{}</{p}tooltip>", super::wire::esc_text(t)))
         .unwrap_or_default();
     let pic = picture
         .map(|pic| {
@@ -1111,7 +1377,7 @@ fn command_xml_with_pic(
         esc(name_rus),
         esc(md),
         esc(name_rus),
-        esc(text)
+        super::wire::esc_text(text)
     )
 }
 
@@ -1135,7 +1401,7 @@ fn menu_command(
     picture: Option<&PictureRef>,
 ) -> String {
     let tooltip = tooltip
-        .map(|t| format!("<tooltip>{}</tooltip>", esc(t)))
+        .map(|t| format!("<tooltip>{}</tooltip>", super::wire::esc_text(t)))
         .unwrap_or_default();
     let pic = picture
         .map(|pic| pic.xml(PicContext::FuncMenuCommand))
@@ -1143,7 +1409,7 @@ fn menu_command(
     format!(
         "<id>{id}</id><url>e1cib/command/{}</url><text>{}</text>{tooltip}{pic}",
         esc(name_rus),
-        esc(text)
+        super::wire::esc_text(text)
     )
 }
 
@@ -1504,14 +1770,14 @@ fn commands_of(
             ));
         }
     }
-    if o.kind == MdKind::CommonCommand {
+    if o.kind == MdKind::CommonCommand
+        && !is_set(o.prop("CommandParameterType"), lang)
+        && !text(o.prop("Group")).is_some_and(|g| is_form_group(ix, g))
+    {
         let group = text(o.prop("Group"));
         let group = group
-            .and_then(Group::of)
+            .and_then(|g| Group::of(g).or_else(|| Group::of_cfg(ix, g)))
             .ok_or_else(|| Refusal(format!("the group {} of {full}", group.unwrap_or("(none)"))))?;
-        if is_set(o.prop("CommandParameterType"), lang) {
-            return Err(Refusal(format!("CommandParameterType of {full}")));
-        }
         let (pic, pic_err) =
             match parse_picture_prop(o.prop("Picture"), &format!("Picture of {full}")) {
                 Ok(p) => (p, None),
@@ -1548,7 +1814,8 @@ fn commands_of(
             continue;
         }
         let name = format!("{full}.Command.{}", cmd.name);
-        let group = text(cmd.prop("Group")).and_then(Group::of);
+        let group =
+            text(cmd.prop("Group")).and_then(|g| Group::of(g).or_else(|| Group::of_cfg(ix, g)));
         let representation = text(cmd.prop("Representation")).unwrap_or("Auto");
         let (pic, pic_err) =
             match parse_picture_prop(cmd.prop("Picture"), &format!("Picture of {name}")) {
@@ -1602,7 +1869,7 @@ struct Index<'c> {
     by_id: HashMap<String, &'c MdObject>,
     by_name: HashMap<String, &'c MdObject>,
     content_missed: bool,
-    is_v85: bool,
+    cfg_groups: Vec<&'c MdObject>,
 }
 
 fn is_form_group(ix: &Index<'_>, g: &str) -> bool {
@@ -1632,7 +1899,7 @@ impl<'c> Index<'c> {
             by_id,
             by_name,
             content_missed,
-            is_v85: is_v85(c),
+            cfg_groups: c.of_kind(MdKind::CommandGroup).collect(),
         }
     }
 }
@@ -1748,12 +2015,6 @@ fn node(
     lifted: &mut Vec<Command>,
     access: &Access<'_>,
 ) -> Result<Option<Node>, Refusal> {
-    if flag(s, "UseOneCommand") {
-        return Err(Refusal(format!(
-            "UseOneCommand of the subsystem {}",
-            s.name
-        )));
-    }
     if nested {
         if explanation(s, lang).is_some() {
             return Err(Refusal(format!(
@@ -1761,9 +2022,7 @@ fn node(
             )));
         }
         if !flag(s, "IncludeInCommandInterface") {
-            return Err(Refusal(format!(
-                "the nested subsystem {path} out of the command interface"
-            )));
+            return Ok(None);
         }
         if picture(s)?.is_some() {
             return Err(Refusal(format!(
@@ -1798,7 +2057,7 @@ fn node(
     };
     let by_roles = apply(ix, &settings, &mut commands, path, access)?;
     let mut search = commands.clone();
-    order(&settings, &mut search);
+    order(ix, &settings, &mut search);
     let mut children_lifted = Vec::new();
     let mut nested_ones: Vec<&MdObject> = s.subsystems.iter().collect();
     nested_ones.sort_by(|a, b| by_name(a, b));
@@ -1843,21 +2102,25 @@ fn node(
         }
     }
     if nested {
-        order(&settings, &mut commands);
+        order(ix, &settings, &mut commands);
         let mut own = Vec::new();
         for c in commands {
             if !c.visible {
                 continue;
             }
             match c.group {
-                Group::Important | Group::Navigator => own.push(c),
-                Group::SeeAlso | Group::Create | Group::Reports | Group::Tools => lifted.push(c),
+                Group::Important | Group::Navigator | Group::Config(_, false) => own.push(c),
+                Group::SeeAlso
+                | Group::Create
+                | Group::Reports
+                | Group::Tools
+                | Group::Config(_, true) => lifted.push(c),
             }
         }
         commands = own;
         lifted.append(&mut children_lifted);
     } else {
-        order(&settings, &mut commands);
+        order(ix, &settings, &mut commands);
         for c in children_lifted {
             if !commands
                 .iter()
@@ -1870,16 +2133,6 @@ fn node(
     }
     if !commands.iter().any(|c| c.visible) && children.is_empty() {
         return Ok(None);
-    }
-    if !ix.is_v85
-        && !commands
-            .iter()
-            .any(|c| c.visible && matches!(c.group, Group::Important | Group::Navigator))
-        && !children.is_empty()
-    {
-        return Err(Refusal(format!(
-            "the subsystem {path} without commands of its own above its nested subsystems"
-        )));
     }
     if !nested {
         for c in children
@@ -1900,6 +2153,8 @@ fn node(
         search,
         by_roles: by_roles || children.iter().any(|c| c.by_roles),
         children,
+        one_command: flag(s, "UseOneCommand"),
+        cfg_groups: cfg_groups(ix, lang),
     }))
 }
 
@@ -1928,7 +2183,7 @@ fn apply(
         else {
             continue;
         };
-        if let Some(g) = Group::of(group) {
+        if let Some(g) = Group::of(group).or_else(|| Group::of_cfg(ix, group)) {
             c.group = g;
         } else if ix
             .by_id
@@ -1944,12 +2199,12 @@ fn apply(
     Ok(by_roles)
 }
 
-fn order(settings: &Settings, commands: &mut [Command]) {
+fn order(ix: &Index<'_>, settings: &Settings, commands: &mut [Command]) {
     let position = |c: &Command| {
         settings
             .order
             .iter()
-            .filter(|(g, _)| Group::of(g) == Some(c.group))
+            .filter(|(g, _)| Group::of(g).or_else(|| Group::of_cfg(ix, g)) == Some(c.group))
             .position(|(_, r)| c.reference == (r.index.clone(), r.id.clone()))
     };
     commands.sort_by(|a, b| match (position(a), position(b)) {
@@ -2040,13 +2295,35 @@ pub(crate) fn sections(
             is_v85: v85,
             lang: lang.to_owned(),
             root: root.map_err(|r| Refusal(format!("the section {}: {}", s.name, r.0))),
+            one_command: flag(s, "UseOneCommand"),
         });
     }
     Ok(out)
 }
 
 pub(crate) fn hiding_options(c: &Configuration) -> Result<Vec<(String, Vec<String>)>, Refusal> {
+    let split = hiding_options_split(c)?;
+    match split.unknown.into_iter().next() {
+        Some(u) => Err(u.reason),
+        None => Ok(split.known),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UnknownHiding {
+    pub objects: Vec<String>,
+    pub reason: Refusal,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HidingSplit {
+    pub known: Vec<(String, Vec<String>)>,
+    pub unknown: Vec<UnknownHiding>,
+}
+
+pub(crate) fn hiding_options_split(c: &Configuration) -> Result<HidingSplit, Refusal> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let unknown: Vec<UnknownHiding> = Vec::new();
     for option in c.of_kind(MdKind::FunctionalOption) {
         let names: Vec<&str> = match option.prop("Content") {
             Some(Value::RefList(r)) => r.iter().map(|x| x.name.as_str()).collect(),
@@ -2060,8 +2337,28 @@ pub(crate) fn hiding_options(c: &Configuration) -> Result<Vec<(String, Vec<Strin
         };
         let mut objects = Vec::new();
         let mut commands = Vec::new();
+        let mut subsystems = false;
         for name in &names {
             let parts: Vec<&str> = name.split('.').collect();
+            if let ["Subsystem", top, rest @ ..] = parts.as_slice()
+                && !rest.is_empty()
+                && rest.len() % 2 == 0
+                && rest.iter().step_by(2).all(|k| *k == "Subsystem")
+            {
+                let mut at = c.find(MdKind::Subsystem, top);
+                for nested in rest.iter().skip(1).step_by(2) {
+                    at = at.and_then(|s| s.subsystems.iter().find(|x| x.name == *nested));
+                }
+                let found = at.ok_or_else(|| {
+                    Refusal(format!(
+                        "the content {name} of the functional option {}",
+                        option.name
+                    ))
+                })?;
+                objects.push(found.id.to_string());
+                subsystems = true;
+                continue;
+            }
             let (kind, object, command) = match parts.as_slice() {
                 [kind, object] => (*kind, *object, None),
                 [kind, object, "Command", command] => (*kind, *object, Some(*command)),
@@ -2103,12 +2400,13 @@ pub(crate) fn hiding_options(c: &Configuration) -> Result<Vec<(String, Vec<Strin
                     })
                 })
         };
-        let form_commands = names.iter().filter(|n| n.split('.').count() == 2).all(|n| {
-            n.strip_prefix("CommonCommand.").is_some_and(|cmd| {
-                c.find(MdKind::CommonCommand, cmd)
-                    .is_some_and(|o| text(o.prop("Group")).is_some_and(form_group))
-            })
-        });
+        let form_commands = !subsystems
+            && names.iter().filter(|n| n.split('.').count() == 2).all(|n| {
+                n.strip_prefix("CommonCommand.").is_some_and(|cmd| {
+                    c.find(MdKind::CommonCommand, cmd)
+                        .is_some_and(|o| text(o.prop("Group")).is_some_and(form_group))
+                })
+            });
         if form_commands {
             continue;
         }
@@ -2117,15 +2415,12 @@ pub(crate) fn hiding_options(c: &Configuration) -> Result<Vec<(String, Vec<Strin
         {
             continue;
         }
-        if !kept_in_boolean_constant(c, option) {
-            return Err(Refusal(format!(
-                "the functional option {} of objects not kept in a Boolean constant",
-                option.name
-            )));
-        }
         out.push((option.name.clone(), objects));
     }
-    Ok(out)
+    Ok(HidingSplit {
+        known: out,
+        unknown,
+    })
 }
 
 fn kept_in_boolean_constant(c: &Configuration, option: &MdObject) -> bool {
@@ -2200,12 +2495,66 @@ fn tree<'n, N>(
 }
 
 const CAI_PANEL: &str = "8b252cb5-d895-4c40-8ccb-581ce795fb80";
+const CAI_GROUP: &str = "f1d2a809-46ac-46ab-8b37-b2135ac5b323";
 
-const OBSERVED_PANELS: [&str; 3] = [
+const OBSERVED_PANELS: [&str; 4] = [
     "b553047f-c9aa-4157-978d-448ecad24248",
     "cbab57f2-a0f3-4f0a-89ea-4cb19570ab75",
     "b2735bd3-d822-4430-ba59-c9e869693b24",
+    "8e10648b-f52d-4ec2-b4dd-87de33778d95",
 ];
+
+enum CaiItem {
+    Panel(String),
+    Group(Vec<CaiItem>),
+}
+
+fn cai_items(body: &Tree, bad: &dyn Fn(&str) -> Refusal) -> Result<Vec<CaiItem>, Refusal> {
+    let count: usize = body
+        .at(1)
+        .and_then(Tree::text)
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| bad("a side"))?;
+    let mut out = Vec::new();
+    for k in 0..count {
+        let class = body.at(2 + 2 * k).and_then(Tree::text).unwrap_or_default();
+        let item = body.at(3 + 2 * k).ok_or_else(|| bad("an element"))?;
+        if class.eq_ignore_ascii_case(CAI_PANEL) {
+            let uuid = item
+                .at(2)
+                .and_then(Tree::text)
+                .ok_or_else(|| bad("a panel"))?
+                .to_ascii_lowercase();
+            if !OBSERVED_PANELS.contains(&uuid.as_str()) {
+                return Err(bad(&format!("the panel {uuid}")));
+            }
+            out.push(CaiItem::Panel(uuid));
+        } else if class.eq_ignore_ascii_case(CAI_GROUP) {
+            let inner = item.at(3).ok_or_else(|| bad("a group of panels"))?;
+            out.push(CaiItem::Group(cai_items(inner, bad)?));
+        } else {
+            return Err(bad(&format!("an element of the class {class}")));
+        }
+    }
+    Ok(out)
+}
+
+fn write_cai_item(out: &mut String, wrap: &str, item: &CaiItem) {
+    out.push_str(&format!("<app:{wrap}>"));
+    match item {
+        CaiItem::Panel(uuid) => out.push_str(&format!(
+            "<app:panel><app:uuid>{uuid}</app:uuid></app:panel>"
+        )),
+        CaiItem::Group(items) => {
+            out.push_str("<app:group>");
+            for i in items {
+                write_cai_item(out, "group", i);
+            }
+            out.push_str("</app:group>");
+        }
+    }
+    out.push_str(&format!("</app:{wrap}>"));
+}
 
 pub(crate) fn client_panels(c: &Configuration) -> Result<Option<String>, Refusal> {
     let Some(part) = c.parts.client_interface.as_ref() else {
@@ -2223,37 +2572,21 @@ pub(crate) fn client_panels(c: &Configuration) -> Result<Option<String>, Refusal
         return Err(bad("the version"));
     }
     let mut i = 1;
-    let mut top: Option<Vec<String>> = None;
+    let mut sides: [Vec<CaiItem>; 4] = Default::default();
     while let Some(side @ Tree::List(_)) = items.get(i) {
         i += 1;
         let name = side.at(1).and_then(Tree::text).unwrap_or_default();
         let body = side.at(2).ok_or_else(|| bad("a side"))?;
-        let count: usize = body
-            .at(1)
-            .and_then(Tree::text)
-            .and_then(|t| t.parse().ok())
-            .ok_or_else(|| bad("a side"))?;
-        let mut panels = Vec::new();
-        for k in 0..count {
-            let class = body.at(2 + 2 * k).and_then(Tree::text).unwrap_or_default();
-            if !class.eq_ignore_ascii_case(CAI_PANEL) {
-                return Err(bad("a group of panels"));
-            }
-            let uuid = body
-                .at(3 + 2 * k)
-                .and_then(|p| p.at(2))
-                .and_then(Tree::text)
-                .ok_or_else(|| bad("a panel"))?;
-            let uuid = uuid.to_ascii_lowercase();
-            if !OBSERVED_PANELS.contains(&uuid.as_str()) {
-                return Err(bad(&format!("the panel {uuid}")));
-            }
-            panels.push(uuid);
-        }
-        match name {
-            "1" => top = Some(panels),
-            _ if panels.is_empty() => {}
-            _ => return Err(bad("a panel out of the top side")),
+        let at = match name {
+            "1" => 0,
+            "3" => 1,
+            "4" => 2,
+            "2" => 3,
+            _ => return Err(bad(&format!("the side {name}"))),
+        };
+        let parsed = cai_items(body, &bad)?;
+        if let Some(slot) = sides.get_mut(at) {
+            *slot = parsed;
         }
     }
     let mut defs = Vec::new();
@@ -2270,10 +2603,10 @@ pub(crate) fn client_panels(c: &Configuration) -> Result<Option<String>, Refusal
         i += 2;
     }
     let mut out = String::from("<app:panels>");
-    for uuid in top.unwrap_or_default() {
-        out.push_str(&format!(
-            "<app:top><app:panel><app:uuid>{uuid}</app:uuid></app:panel></app:top>"
-        ));
+    for (side, name) in sides.iter().zip(["top", "left", "right", "bottom"]) {
+        for item in side {
+            write_cai_item(&mut out, name, item);
+        }
     }
     for id in defs {
         out.push_str(&format!("<app:panelDef id=\"{id}\"/>"));
@@ -2503,7 +2836,7 @@ struct RootCommand {
     md: String,
     text: String,
     tooltip: Option<String>,
-    option_object: Option<String>,
+    option_objects: Vec<String>,
 }
 
 impl PanelGroup {
@@ -2552,11 +2885,22 @@ impl MainSection {
         self.groups.is_empty()
     }
 
+    pub fn without(&self, hidden: &HashSet<String>) -> MainSection {
+        let mut out = self.clone();
+        out.groups.retain_mut(|g| {
+            let before = g.commands.len();
+            g.commands
+                .retain(|c| !c.option_objects.iter().any(|o| hidden.contains(o)));
+            before == 0 || !g.commands.is_empty()
+        });
+        out
+    }
+
     pub fn option_objects(&self) -> impl Iterator<Item = &str> {
         self.groups
             .iter()
             .flat_map(|g| &g.commands)
-            .filter_map(|c| c.option_object.as_deref())
+            .flat_map(|c| c.option_objects.iter().map(String::as_str))
     }
 
     pub fn nav_command_name(
@@ -2572,11 +2916,7 @@ impl MainSection {
             .iter()
             .flat_map(|g| &g.commands)
             .find(|c| c.id.eq_ignore_ascii_case(&wanted))?;
-        if use_fo
-            && c.option_object
-                .as_deref()
-                .is_some_and(|o| hidden.contains(o))
-        {
+        if use_fo && c.option_objects.iter().any(|o| hidden.contains(o)) {
             return None;
         }
         if !c.name_rus.is_empty() {
@@ -2598,11 +2938,7 @@ impl MainSection {
         let c = self.groups.iter().flat_map(|g| &g.commands).find(|c| {
             super::model::fold(&c.name_rus) == wanted || super::model::fold(&c.name_int) == wanted
         })?;
-        if use_fo
-            && c.option_object
-                .as_deref()
-                .is_some_and(|o| hidden.contains(o))
-        {
+        if use_fo && c.option_objects.iter().any(|o| hidden.contains(o)) {
             return None;
         }
         Some(c.id.clone())
@@ -2676,32 +3012,54 @@ impl MainSection {
                 nav, see_also, custom_nav, actions, &self.lang,
             ));
         }
-        let mut nav = Vec::new();
+        let mut imp = Vec::new();
+        let mut ord = Vec::new();
+        let mut see_also = None;
         let mut actions = Vec::new();
         for g in &self.groups {
-            let cmds: Vec<String> = g
+            let panel = g.cat != "navigator";
+            let important = g.id.eq_ignore_ascii_case(IMPORTANT_GROUP);
+            let cmds: Vec<MenuItem> = g
                 .commands
                 .iter()
                 .map(|c| {
-                    menu_item(
-                        &menu_command(&c.id, &c.name_rus, &c.text, c.tooltip.as_deref(), None),
-                        false,
-                    )
+                    let text = if panel {
+                        strip_action_suffix(&c.text, &g.text)
+                    } else {
+                        &c.text
+                    };
+                    MenuItem::Command {
+                        xml: menu_command(&c.id, &c.name_rus, text, c.tooltip.as_deref(), None),
+                        important,
+                    }
                 })
                 .collect();
-            if g.cat == "navigator" {
-                nav.extend(cmds);
-            } else {
-                actions.push(MenuGroup {
-                    id: g.id.clone(),
-                    kind: "Group",
-                    text: g.text.clone(),
-                    picture: g.picture,
-                    commands: cmds,
-                });
+            let group = |kind: &'static str, items: Vec<MenuItem>| MenuItem::Group {
+                id: g.id.clone(),
+                kind,
+                text: g.text.clone(),
+                picture: g.picture,
+                items,
+            };
+            if panel {
+                if !cmds.is_empty() {
+                    actions.push(group("Group", cmds));
+                }
+            } else if important {
+                imp.extend(cmds);
+            } else if g.id.eq_ignore_ascii_case(SEE_ALSO_GROUP) {
+                if !cmds.is_empty() {
+                    see_also = Some(group("SeeAlso", cmds));
+                }
+            } else if g.id.eq_ignore_ascii_case(NAVIGATOR_GROUP) || g.text.is_empty() {
+                ord.extend(cmds);
+            } else if !cmds.is_empty() {
+                ord.push(group("Group", cmds));
             }
         }
-        func_menu(nav, Vec::new(), actions)
+        imp.append(&mut ord);
+        imp.extend(see_also);
+        Ok(func_menu(imp, actions))
     }
 
     pub fn search_entries(&self, shown: &str) -> Vec<SearchEntry> {
@@ -2757,6 +3115,47 @@ fn kind_word(kind: MdKind) -> Option<&'static str> {
     })
 }
 
+fn common_form_open(
+    ix: &Index<'_>,
+    r: &CmdRef,
+    lang: &str,
+    optional: &HashSet<String>,
+) -> Option<Result<RootCommand, Refusal>> {
+    let o = ix
+        .by_id
+        .get(&r.id)
+        .filter(|o| o.kind == MdKind::CommonForm)?;
+    let full = format!("CommonForm.{}", o.name);
+    if text(o.prop("FormType")) == Some("Ordinary")
+        || matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false)))
+    {
+        return Some(Err(Refusal(format!("{full} has no command Открыть"))));
+    }
+    let extended = local_prop(o, "ExtendedPresentation", lang);
+    let synonym = local(&o.synonym, lang);
+    let shown = extended
+        .clone()
+        .or_else(|| synonym.clone())
+        .unwrap_or_else(|| o.name.clone());
+    let tooltip = explanation(o, lang)
+        .or(extended)
+        .or(synonym)
+        .unwrap_or_else(|| o.name.clone());
+    Some(Ok(RootCommand {
+        id: format!("100:{}", o.id),
+        name_int: format!("{full}.Open"),
+        name_rus: format!("ОбщаяФорма.{}.Открыть", o.name),
+        md: o.name.clone(),
+        text: shown,
+        tooltip: Some(tooltip),
+        option_objects: optional
+            .contains(&full)
+            .then(|| o.id.to_string())
+            .into_iter()
+            .collect(),
+    }))
+}
+
 fn root_command(
     c: &Configuration,
     ix: &Index<'_>,
@@ -2770,17 +3169,19 @@ fn root_command(
             r.index, r.id
         ))
     };
+    if r.index == "100" {
+        return common_form_open(ix, r, lang, optional).ok_or_else(unknown)?;
+    }
     if r.index != "0" {
         return Err(unknown());
     }
     if let Some(o) = ix.by_id.get(&r.id) {
         let full = format!("{}.{}", o.kind.as_str(), o.name);
-        let option_object = optional.contains(&full).then(|| o.id.to_string());
-        if option_object.is_some() && list_words(o.kind).is_none() {
-            return Err(Refusal(format!(
-                "{full} of a functional option in the main section"
-            )));
-        }
+        let option_objects: Vec<String> = optional
+            .contains(&full)
+            .then(|| o.id.to_string())
+            .into_iter()
+            .collect();
         if let Some((en, ru)) = list_words(o.kind) {
             for p in ["ExtendedListPresentation", "ExtendedPresentation"] {
                 if is_set(o.prop(p), lang) {
@@ -2804,7 +3205,7 @@ fn root_command(
                 md: o.name.clone(),
                 text: shown,
                 tooltip: Some(tooltip),
-                option_object,
+                option_objects,
             });
         }
         let open = match o.kind {
@@ -2813,11 +3214,6 @@ fn root_command(
             _ => None,
         };
         if let Some((en, ru)) = open {
-            if option_object.is_some() {
-                return Err(Refusal(format!(
-                    "{full} of a functional option in the main section"
-                )));
-            }
             if is_set(o.prop("ExtendedPresentation"), lang) {
                 return Err(Refusal(format!("ExtendedPresentation of {full}")));
             }
@@ -2833,15 +3229,19 @@ fn root_command(
                 md: o.name.clone(),
                 text: shown,
                 tooltip: Some(tooltip),
-                option_object: None,
+                option_objects,
             });
         }
         if o.kind == MdKind::CommonCommand {
             let props: Vec<(&str, Option<&Value>)> =
-                ["ToolTip", "Picture", "CommandParameterType", "Shortcut"]
+                ["Picture", "CommandParameterType", "Shortcut"]
                     .into_iter()
                     .map(|p| (p, o.prop(p)))
                     .collect();
+            let tooltip = match o.prop("ToolTip") {
+                Some(Value::LStr(t)) => local(t, lang),
+                _ => None,
+            };
             return own_command(&full, &props, text(o.prop("Representation")), lang).map(|()| {
                 RootCommand {
                     id: format!("0:{}", o.id),
@@ -2849,8 +3249,8 @@ fn root_command(
                     name_rus: format!("ОбщаяКоманда.{}", o.name),
                     md: o.name.clone(),
                     text: local(&o.synonym, lang).unwrap_or_else(|| o.name.clone()),
-                    tooltip: None,
-                    option_object: None,
+                    tooltip,
+                    option_objects,
                 }
             });
         }
@@ -2866,26 +3266,31 @@ fn root_command(
         };
         let owner = format!("{}.{}", o.kind.as_str(), o.name);
         let full = format!("{owner}.Command.{}", cmd.name);
-        if optional.contains(&owner) || optional.contains(&full) {
-            return Err(Refusal(format!(
-                "{full} of a functional option in the main section"
-            )));
-        }
+        let option_objects: Vec<String> = [
+            optional.contains(&owner).then(|| o.id.to_string()),
+            optional.contains(&full).then(|| cmd.id.to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let ru = kind_word(o.kind).ok_or_else(|| Refusal(format!("{full} in the main section")))?;
-        let props: Vec<(&str, Option<&Value>)> =
-            ["ToolTip", "Picture", "CommandParameterType", "Shortcut"]
-                .into_iter()
-                .map(|p| (p, cmd.prop(p)))
-                .collect();
+        let props: Vec<(&str, Option<&Value>)> = ["Picture", "CommandParameterType", "Shortcut"]
+            .into_iter()
+            .map(|p| (p, cmd.prop(p)))
+            .collect();
         own_command(&full, &props, text(cmd.prop("Representation")), lang)?;
+        let tooltip = match cmd.prop("ToolTip") {
+            Some(Value::LStr(t)) => local(t, lang),
+            _ => None,
+        };
         return Ok(RootCommand {
             id: format!("0:{}", cmd.id),
             name_int: full.clone(),
             name_rus: format!("{ru}.{}.Команда.{}", o.name, cmd.name),
             md: o.name.clone(),
             text: local(&cmd.synonym, lang).unwrap_or_else(|| cmd.name.clone()),
-            tooltip: None,
-            option_object: None,
+            tooltip,
+            option_objects,
         });
     }
     Err(unknown())
@@ -2940,13 +3345,14 @@ fn panel_group(
     };
     own_command(
         &full,
-        &[
-            ("ToolTip", g.prop("ToolTip")),
-            ("Picture", g.prop("Picture")),
-        ],
+        &[("Picture", g.prop("Picture"))],
         text(g.prop("Representation")),
         lang,
     )?;
+    let tooltip = match g.prop("ToolTip") {
+        Some(Value::LStr(t)) => local(t, lang),
+        _ => None,
+    };
     let idx = c
         .of_kind(MdKind::CommandGroup)
         .position(|cg| cg.id == g.id)
@@ -2956,7 +3362,7 @@ fn panel_group(
         cat,
         order: 1000 + idx,
         text: local(&g.synonym, lang).unwrap_or_else(|| g.name.clone()),
-        tooltip: None,
+        tooltip,
         picture: None,
         commands: Vec::new(),
     })
@@ -3112,7 +3518,15 @@ pub(crate) fn main_section(
         }
     }
     for g in &s.groups_order {
-        if !groups.iter().any(|x| &x.id == g) {
+        if groups.iter().any(|x| &x.id == g) {
+            continue;
+        }
+        let mut placed = s
+            .placement
+            .iter()
+            .filter(|(_, group, _)| group == g)
+            .peekable();
+        if placed.peek().is_none() || !placed.all(|(r, _, _)| hidden.contains(&r)) {
             return Err(Refusal(format!(
                 "the order of the group {g} without its commands in {what}"
             )));
@@ -3161,7 +3575,89 @@ pub(crate) fn main_section(
     })
 }
 
-pub(crate) fn shortcuts_xml(c: &Configuration, lang: &str) -> Result<String, Refusal> {
+#[derive(Clone, Debug)]
+pub(crate) struct Shortcut {
+    xml: String,
+    options: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Shortcuts(Vec<Shortcut>);
+
+impl Shortcuts {
+    pub fn xml(&self, hidden: &HashSet<String>) -> String {
+        let body: String = self
+            .0
+            .iter()
+            .filter(|s| !s.options.iter().any(|o| hidden.contains(o)))
+            .map(|s| s.xml.as_str())
+            .collect();
+        if body.is_empty() {
+            "<commandsWithShortCuts xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"/>"
+                .to_owned()
+        } else {
+            format!(
+                "<commandsWithShortCuts xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{body}</commandsWithShortCuts>"
+            )
+        }
+    }
+
+    pub fn hides(&self, hidden: &HashSet<String>) -> bool {
+        self.0
+            .iter()
+            .any(|s| s.options.iter().any(|o| hidden.contains(o)))
+    }
+
+    pub fn option_objects(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .flat_map(|s| s.options.iter().map(String::as_str))
+    }
+}
+
+fn group_category(c: &Configuration, group: Option<&str>) -> Option<u32> {
+    let group = group?;
+    for (prefix, cat) in [
+        ("NavigationPanel", 1),
+        ("FormNavigationPanel", 2),
+        ("ActionsPanel", 4),
+        ("FormCommandBar", 8),
+    ] {
+        if group.starts_with(prefix) && !group.contains('.') {
+            return Some(cat);
+        }
+    }
+    let name = group.strip_prefix("CommandGroup.").unwrap_or(group);
+    let g = c
+        .of_kind(MdKind::CommandGroup)
+        .find(|g| g.name == name || g.id.to_string().eq_ignore_ascii_case(name))?;
+    match text(g.prop("Category")) {
+        Some("NavigationPanel") => Some(1),
+        Some("FormNavigationPanel") => Some(2),
+        Some("ActionsPanel") => Some(4),
+        Some("FormCommandBar") => Some(8),
+        _ => None,
+    }
+}
+
+fn shortcut_xml(text: &str) -> Option<String> {
+    let (code, mods) = bsl_stdlib::shortcut::parse_text(text)?;
+    Some(bsl_stdlib::shortcut::shortcut_xml("shortCut", code, mods))
+}
+
+type ShortcutSource<'c> = (
+    brace::Guid,
+    String,
+    Option<&'c Value>,
+    Option<&'c Value>,
+    Option<&'c Value>,
+);
+
+pub(crate) fn shortcuts(
+    c: &Configuration,
+    lang: &str,
+    access: &Access<'_>,
+) -> Result<Shortcuts, Refusal> {
     fn walk<'c>(s: &'c MdObject, out: &mut Vec<&'c MdObject>) {
         if out.iter().any(|o| o.id == s.id) {
             return;
@@ -3175,74 +3671,81 @@ pub(crate) fn shortcuts_xml(c: &Configuration, lang: &str) -> Result<String, Ref
     for s in c.of_kind(MdKind::Subsystem) {
         walk(s, &mut subsystems);
     }
-    let mut infos = Vec::new();
+    let optional = optional_names(c);
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for o in &c.objects {
         let full = format!("{}.{}", o.kind.as_str(), o.name);
-        for cmd in o.commands() {
-            if !is_set(cmd.prop("Shortcut"), lang) || is_set(cmd.prop("CommandParameterType"), lang)
-            {
+        let mut list: Vec<ShortcutSource<'_>> = Vec::new();
+        if o.kind == MdKind::CommonCommand {
+            list.push((
+                o.id,
+                full.clone(),
+                o.prop("Shortcut"),
+                o.prop("CommandParameterType"),
+                o.prop("Group"),
+            ));
+        } else {
+            for cmd in o.commands() {
+                list.push((
+                    cmd.id,
+                    format!("{full}.Command.{}", cmd.name),
+                    cmd.prop("Shortcut"),
+                    cmd.prop("CommandParameterType"),
+                    cmd.prop("Group"),
+                ));
+            }
+        }
+        for (id, name, shortcut, parameter, group) in list {
+            if !is_set(shortcut, lang) || is_set(parameter, lang) {
                 continue;
             }
-            if o.kind == MdKind::CommonCommand {
-                return Err(Refusal(format!(
-                    "the shortcut of the common command {}",
-                    o.name
-                )));
+            let key = format!("0:{id}");
+            if !seen.insert(key.clone()) || !(access.has)(&id.to_string(), "View") {
+                continue;
             }
-            let name = format!("{full}.Command.{}", cmd.name);
-            if text(cmd.prop("Group")) != Some("ActionsPanelTools") {
-                return Err(Refusal(format!(
-                    "the shortcut of {name} in the group {}",
-                    text(cmd.prop("Group")).unwrap_or("(none)")
-                )));
+            let text_of = text(shortcut).unwrap_or_default();
+            let short = shortcut_xml(text_of)
+                .ok_or_else(|| Refusal(format!("the shortcut {text_of} of {name}")))?;
+            let mut fragments = String::new();
+            match group_category(c, text(group)) {
+                Some(cat @ (1 | 4)) => {
+                    let mut holders: Vec<String> = subsystems
+                        .iter()
+                        .filter(|s| {
+                            matches!(s.prop("Content"), Some(Value::RefList(r))
+                                if r.iter().any(|x| x.id == Some(o.id) || x.name == full))
+                        })
+                        .map(|s| s.id.to_string().to_ascii_lowercase())
+                        .collect();
+                    holders.sort();
+                    holders.dedup();
+                    if holders.is_empty() {
+                        holders.push("00000000-0000-0000-0000-000000000000".to_owned());
+                    }
+                    for h in holders {
+                        fragments.push_str(&format!(
+                            "<fragments><subsystem>{h}</subsystem><panel>{cat}</panel></fragments>"
+                        ));
+                    }
+                }
+                Some(cat) => fragments.push_str(&format!(
+                    "<fragments><subsystem>00000000-0000-0000-0000-000000000000</subsystem><panel>{cat}</panel></fragments>"
+                )),
+                None => {}
             }
-            let shortcut = text(cmd.prop("Shortcut")).unwrap_or_default();
-            let modifiers = [
-                ("Ctrl+Shift+", "Ctrl=\"true\" Shift=\"true\""),
-                ("Ctrl+Alt+", "Alt=\"true\" Ctrl=\"true\""),
-            ];
-            let found = modifiers.iter().find_map(|(prefix, attrs)| {
-                shortcut
-                    .strip_prefix(prefix)
-                    .filter(|k| k.len() == 1 && k.bytes().all(|b| b.is_ascii_uppercase()))
-                    .map(|k| (k, attrs))
+            let mut options = Vec::new();
+            if optional.contains(&full) {
+                options.push(o.id.to_string());
+            }
+            if o.kind != MdKind::CommonCommand && optional.contains(&name) {
+                options.push(id.to_string());
+            }
+            out.push(Shortcut {
+                xml: format!("<info><commandId>{key}</commandId>{short}{fragments}</info>"),
+                options,
             });
-            let Some((key, attrs)) = found else {
-                return Err(Refusal(format!("the shortcut {shortcut} of {name}")));
-            };
-            let holders: Vec<&MdObject> = subsystems
-                .iter()
-                .copied()
-                .filter(|s| {
-                    matches!(s.prop("Content"), Some(Value::RefList(r))
-                        if r.iter().any(|x| x.id == Some(o.id) || x.name == full))
-                })
-                .collect();
-            let [holder] = holders.as_slice() else {
-                return Err(Refusal(format!(
-                    "the shortcut of {name}: the object in {} subsystems",
-                    holders.len()
-                )));
-            };
-            infos.push(format!(
-                "<info><commandId>0:{}</commandId><shortCut {attrs}><Key \
-xmlns=\"http://v8.1c.ru/8.1/data/ui\" xsi:type=\"xs:string\">{key}</Key></shortCut><fragments><subsystem>{}</subsystem>\
-<panel>4</panel></fragments></info>",
-                cmd.id, holder.id
-            ));
         }
     }
-    match infos.as_slice() {
-        [] => Ok(
-            "<commandsWithShortCuts xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"/>"
-                .to_owned(),
-        ),
-        [one] => Ok(format!(
-            "<commandsWithShortCuts xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{one}</commandsWithShortCuts>"
-        )),
-        _ => Err(Refusal(format!(
-            "{} commands of objects with a shortcut",
-            infos.len()
-        ))),
-    }
+    Ok(Shortcuts(out))
 }

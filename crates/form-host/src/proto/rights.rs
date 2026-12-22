@@ -91,6 +91,7 @@ pub(crate) struct FormRights {
     pub user_shown_items: BTreeSet<String>,
     pub readonly_items: HashSet<String>,
     pub cleared_aux_paths: HashSet<(String, String)>,
+    pub choice_off: BTreeSet<String>,
     pub field_imode: HashMap<(String, String), FieldIMode>,
 }
 
@@ -121,6 +122,7 @@ impl FormRights {
             || !self.user_shown_items.is_empty()
             || !self.readonly_items.is_empty()
             || !self.cleared_aux_paths.is_empty()
+            || !self.choice_off.is_empty()
     }
 
     pub(crate) fn field_imode_of(
@@ -230,6 +232,7 @@ enum AttrSource {
     Object(usize),
     DynamicList(usize),
     Ref(usize),
+    ConstantsSet,
 }
 
 pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &str) -> FormRights {
@@ -428,6 +431,25 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
     };
 
     if restricted {
+        for (attr_name, attr_view, attr_edit, source) in attrs.values() {
+            if !matches!(source, Some(AttrSource::ConstantsSet)) {
+                continue;
+            }
+            let struct_name = format!("root.{attr_name}");
+            for c in cfg.objects.iter().filter(|o| o.kind == MdKind::Constant) {
+                let cv = *attr_view && md_view(ex, c.kind, RightTarget::Object(c.id));
+                let ce = cv && *attr_edit && md_edit(ex, c.kind, RightTarget::Object(c.id));
+                if !cv {
+                    out.field_imode
+                        .insert((struct_name.clone(), fold_name(&c.name)), FieldIMode::None);
+                } else if !ce {
+                    out.field_imode.insert(
+                        (struct_name.clone(), fold_name(&c.name)),
+                        FieldIMode::ReadOnly,
+                    );
+                }
+            }
+        }
         for (attr_name, attr_view, attr_edit, source) in attrs.values() {
             let Some(AttrSource::Object(obj_idx)) = *source else {
                 continue;
@@ -766,6 +788,29 @@ fn eval_data_path(
     let Some(src) = *source else {
         return (can_view, can_edit, false);
     };
+    if matches!(src, AttrSource::ConstantsSet) {
+        let Some(c) = segs.get(1).and_then(|n| {
+            let f = fold_name(n);
+            cfg.objects
+                .iter()
+                .find(|o| o.kind == MdKind::Constant && fold_name(&o.name) == f)
+        }) else {
+            return (can_view, can_edit, false);
+        };
+        if let Some(vr) = view_r
+            && vr.is_applicable(c.kind)
+            && !app.session_md_right(ex, RightTarget::Object(c.id), Right(vr))
+        {
+            return (false, false, false);
+        }
+        if let Some(er) = edit_r
+            && er.is_applicable(c.kind)
+            && !app.session_md_right(ex, RightTarget::Object(c.id), Right(er))
+        {
+            can_edit = false;
+        }
+        return (can_view, can_edit, false);
+    }
     let mut cur_obj: Option<&MdObject> = match src {
         AttrSource::Object(i) => {
             let o = &cfg.objects[i];
@@ -806,6 +851,7 @@ fn eval_data_path(
             }
             Some(o)
         }
+        AttrSource::ConstantsSet => None,
     };
 
     let mut i = 1;
@@ -1187,6 +1233,9 @@ fn attr_source(cfg: &Configuration, attr_node: roxmltree::Node<'_, '_>) -> Optio
         return None;
     }
     let t = types[0];
+    if t == "cfg:ConstantsSet" {
+        return Some(AttrSource::ConstantsSet);
+    }
     if t == "cfg:DynamicList" {
         let main_table = attr_node
             .children()

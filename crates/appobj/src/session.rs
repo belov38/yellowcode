@@ -126,6 +126,7 @@ pub struct SessionState {
     pub(crate) edit_locks: Option<crate::object_locks::SessionLocks>,
     pub(crate) addins: Vec<(String, crate::addin::AddIn)>,
     pub(crate) client_speed: ClientConnectionSpeed,
+    pub(crate) client_id: Option<[u8; 16]>,
 }
 
 impl std::fmt::Debug for SessionState {
@@ -155,6 +156,7 @@ impl SessionState {
             edit_locks: None,
             addins: Vec::new(),
             client_speed: ClientConnectionSpeed::Normal,
+            client_id: None,
         }
     }
 
@@ -195,6 +197,10 @@ impl SessionState {
 
     pub fn started_at(&self) -> bsl_prim::BslDate {
         self.started_at
+    }
+
+    pub fn set_client_id(&mut self, id: Option<[u8; 16]>) {
+        self.client_id = id;
     }
 
     pub fn set_client_connection_speed(&mut self, speed: ClientConnectionSpeed) {
@@ -696,6 +702,15 @@ impl HostObject for SessionParams {
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
         Some(other.as_any().is::<SessionParams>())
     }
+
+    fn boost_hash(&self) -> Option<i32> {
+        let c = platform_catalog::catalog();
+        let t = c.find_type("ПараметрыСеанса")?;
+        c.types()
+            .get(usize::from(t.0))?
+            .guid
+            .map(|g| bsl_prim::boost_hash::uuid(&g))
+    }
 }
 
 pub(crate) fn session_params_value(app: &Arc<Application>, ty: TypeId) -> Value {
@@ -703,6 +718,21 @@ pub(crate) fn session_params_value(app: &Arc<Application>, ty: TypeId) -> Value 
         app: app.clone(),
         ty,
     }))
+}
+
+pub(crate) fn session_param_if_set(
+    app: &Arc<Application>,
+    ex: &mut Execution,
+    name: &str,
+) -> CallResult<Option<Value>> {
+    let Some((i, _)) = app.model().session_param(name) else {
+        return Ok(None);
+    };
+    let sp = SessionParams {
+        app: app.clone(),
+        ty: TypeId(0),
+    };
+    sp.slot(ex, i)
 }
 
 pub(crate) fn read_session_param(

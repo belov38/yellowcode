@@ -284,7 +284,101 @@ fn parse_dotted_path(expr: &[String]) -> Option<Vec<String>> {
     (parts.len() >= 2).then_some(parts)
 }
 
-fn parse_select_list(mut slice: &[String]) -> Result<Vec<(String, ColExpr)>, QueryError> {
+type SourceName<'a> = (&'a str, bool);
+
+fn source_names<'a>(sources: &'a [Source<'_>]) -> Vec<SourceName<'a>> {
+    sources
+        .iter()
+        .map(|s| {
+            let tabular = s
+                .table
+                .as_deref()
+                .is_some_and(|t| child(s.object, ChildTag::TabularSection, t).is_some());
+            (s.alias.as_str(), tabular)
+        })
+        .collect()
+}
+
+fn path_name(parts: &[String], srcs: &[SourceName]) -> String {
+    let source = srcs.iter().find(|(a, _)| is(a, &parts[0]));
+    let mut rest = if parts.len() > 1 && source.is_some() {
+        &parts[1..]
+    } else {
+        parts
+    };
+    if source.is_some_and(|(_, tabular)| *tabular)
+        && rest.len() > 1
+        && (is(&rest[0], "Ссылка") || is(&rest[0], "Ref"))
+    {
+        rest = &rest[1..];
+    }
+    rest.concat()
+}
+
+#[derive(Default)]
+struct ColNames {
+    seen: Vec<String>,
+    unnamed: u32,
+}
+
+impl ColNames {
+    fn taken(&self, name: &str) -> bool {
+        self.seen.iter().any(|n| is(n, name))
+    }
+
+    fn derived(&mut self, name: &str) -> String {
+        let mut cand = name.to_string();
+        let mut n = 0u32;
+        while self.taken(&cand) {
+            n += 1;
+            cand = format!("{name}{n}");
+        }
+        self.seen.push(cand.clone());
+        cand
+    }
+
+    fn unnamed(&mut self) -> String {
+        loop {
+            self.unnamed += 1;
+            let cand = format!("Поле{}", self.unnamed);
+            if !self.taken(&cand) {
+                self.seen.push(cand.clone());
+                return cand;
+            }
+        }
+    }
+}
+
+fn aggregate_path(expr: &[String]) -> Option<Vec<String>> {
+    const AGGREGATES: [&str; 10] = [
+        "СУММА",
+        "КОЛИЧЕСТВО",
+        "МАКСИМУМ",
+        "МИНИМУМ",
+        "СРЕДНЕЕ",
+        "SUM",
+        "COUNT",
+        "MAX",
+        "MIN",
+        "AVG",
+    ];
+    let [f, open, inner @ .., close] = expr else {
+        return None;
+    };
+    if !AGGREGATES.iter().any(|a| is(a, f)) || open != "(" || close != ")" {
+        return None;
+    }
+    let inner = match inner {
+        [d, rest @ ..] if is(d, "РАЗЛИЧНЫЕ") || is(d, "DISTINCT") => rest,
+        _ => inner,
+    };
+    parse_dotted_path(inner)
+}
+
+fn parse_select_list(
+    mut slice: &[String],
+    srcs: &[SourceName],
+) -> Result<Vec<(String, ColExpr)>, QueryError> {
     loop {
         match slice.first().map(String::as_str) {
             Some(w)
@@ -301,19 +395,49 @@ fn parse_select_list(mut slice: &[String]) -> Result<Vec<(String, ColExpr)>, Que
             _ => break,
         }
     }
+    let items: Vec<(&[String], Option<&String>)> = split_top_level_commas(slice)
+        .into_iter()
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            if item.len() >= 3
+                && (is(&item[item.len() - 2], "КАК") || is(&item[item.len() - 2], "AS"))
+            {
+                (&item[..item.len() - 2], Some(&item[item.len() - 1]))
+            } else {
+                (item, None)
+            }
+        })
+        .collect();
+    let mut names = ColNames::default();
+    names
+        .seen
+        .extend(items.iter().filter_map(|(_, a)| a.map(String::clone)));
     let mut out = Vec::new();
-    for item in split_top_level_commas(slice) {
-        if item.is_empty() {
+    for (expr_slice, alias) in items {
+        let path = parse_dotted_path(expr_slice);
+        let name = match (alias, &path, expr_slice) {
+            (Some(a), _, _) => a.clone(),
+            (None, Some(parts), _) => names.derived(&path_name(parts, srcs)),
+            (None, None, [w]) if w.starts_with('&') && w.len() > 1 => names.derived(&w[1..]),
+            (None, None, [w]) if w.chars().all(|c| c.is_alphanumeric() || c == '_') => {
+                names.derived(w)
+            }
+            (None, None, _) => match aggregate_path(expr_slice) {
+                Some(parts) => names.derived(&path_name(&parts, srcs)),
+                None => names.unnamed(),
+            },
+        };
+        if let Some(parts) = path {
+            out.push((name, ColExpr::Path(parts)));
             continue;
         }
-        let (expr_slice, name) = if item.len() >= 3
-            && (is(&item[item.len() - 2], "КАК") || is(&item[item.len() - 2], "AS"))
+        if expr_slice.len() >= 5
+            && expr_slice[expr_slice.len() - 1] == ")"
+            && let Some(open_at) = expr_slice.iter().position(|w| w == "(")
+            && open_at >= 2
+            && expr_slice[open_at - 1] == "."
+            && let Some(parts) = parse_dotted_path(&expr_slice[..open_at - 1])
         {
-            (&item[..item.len() - 2], item[item.len() - 1].clone())
-        } else {
-            (item, item.last().cloned().unwrap_or_default())
-        };
-        if let Some(parts) = parse_dotted_path(expr_slice) {
             out.push((name, ColExpr::Path(parts)));
             continue;
         }
@@ -334,7 +458,7 @@ fn parse_select_list(mut slice: &[String]) -> Result<Vec<(String, ColExpr)>, Que
     Ok(out)
 }
 
-fn columns(t: &[String]) -> Result<Vec<(String, ColExpr)>, QueryError> {
+fn columns(t: &[String], srcs: &[SourceName]) -> Result<Vec<(String, ColExpr)>, QueryError> {
     let start = t
         .iter()
         .position(|w| is(w, "ВЫБРАТЬ") || is(w, "SELECT"))
@@ -353,10 +477,10 @@ fn columns(t: &[String]) -> Result<Vec<(String, ColExpr)>, QueryError> {
         }
     }
     let end = end.ok_or_else(|| unobserved("a query without ИЗ"))?;
-    parse_select_list(&t[start + 1..end])
+    parse_select_list(&t[start + 1..end], srcs)
 }
 
-fn subquery_columns(t: &[String]) -> Vec<(String, ColExpr)> {
+fn subquery_columns(t: &[String], srcs: &[SourceName]) -> Vec<(String, ColExpr)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 1 < t.len() {
@@ -381,7 +505,7 @@ fn subquery_columns(t: &[String]) -> Vec<(String, ColExpr)> {
                 }
             }
             if let Some(end) = iz_pos
-                && let Ok(cols) = parse_select_list(&t[start..end])
+                && let Ok(cols) = parse_select_list(&t[start..end], srcs)
             {
                 out.extend(cols);
             }
@@ -677,15 +801,86 @@ fn compat_before_8_3_8(cfg: &Configuration) -> bool {
     !d.is_empty() && d.as_slice() < [8, 3, 8].as_slice()
 }
 
+fn schema_param_types(
+    cfg: &Configuration,
+    params: &[roxmltree::Node],
+) -> Option<Vec<(String, ETy)>> {
+    if compat_before_8_3_8(cfg) {
+        return None;
+    }
+    let types = params
+        .iter()
+        .filter_map(|p| {
+            let name = kid_text(*p, "name");
+            let vt = kid(*p, "valueType")?;
+            let mut acc: Option<ETy> = None;
+            for ty in vt
+                .children()
+                .filter(|c| c.tag_name().name() == "Type")
+                .filter_map(|c| c.text())
+            {
+                let local = ty.split_once(':').map_or(ty, |(_, l)| l);
+                let one = match local {
+                    "decimal" => {
+                        let q = kid(vt, "NumberQualifiers");
+                        let n = |tag: &str| {
+                            q.map(|q| kid_text(q, tag))
+                                .and_then(|t| t.parse::<u32>().ok())
+                                .unwrap_or(0)
+                        };
+                        let nonnegative =
+                            q.is_some_and(|q| kid_text(q, "AllowedSign") == "Nonnegative");
+                        ETy::num(n("Digits"), n("FractionDigits"), nonnegative)
+                    }
+                    "string" => {
+                        let q = kid(vt, "StringQualifiers");
+                        let len = q
+                            .map(|q| kid_text(q, "Length"))
+                            .and_then(|t| t.parse::<u32>().ok())
+                            .unwrap_or(0);
+                        ETy::string(
+                            len,
+                            q.is_some_and(|q| kid_text(q, "AllowedLength") == "Fixed"),
+                        )
+                    }
+                    "dateTime" => ETy::date(
+                        match kid(vt, "DateQualifiers").map(|q| kid_text(q, "DateFractions")) {
+                            Some("Date") => 1,
+                            Some("Time") => 2,
+                            _ => 3,
+                        },
+                    ),
+                    "boolean" => ETy::boolean(),
+                    l if l.contains("Ref.") => ETy {
+                        refs: vec![l.to_string()],
+                        ..ETy::default()
+                    },
+                    other => ETy::unknown(format!("the parameter {name} of the type {other}")),
+                };
+                match &mut acc {
+                    None => acc = Some(one),
+                    Some(a) if one.unknown.is_some() => *a = one,
+                    Some(a) if a.unknown.is_none() => a.merge(&one),
+                    Some(_) => {}
+                }
+            }
+            acc.map(|t| (name.to_string(), t))
+        })
+        .collect();
+    Some(types)
+}
+
 fn expr_kind(
     cfg: &Configuration,
     sources: &[Source<'_>],
+    params: Option<&[(String, ETy)]>,
     toks: &[String],
     column: &str,
 ) -> Result<Kind, QueryError> {
     let mut p = ExprParser {
         cfg,
         sources,
+        params,
         t: toks,
         i: 0,
         old_division: compat_before_8_3_8(cfg),
@@ -703,6 +898,7 @@ fn expr_kind(
 struct ExprParser<'a, 'c> {
     cfg: &'c Configuration,
     sources: &'a [Source<'c>],
+    params: Option<&'a [(String, ETy)]>,
     t: &'a [String],
     i: usize,
     old_division: bool,
@@ -926,6 +1122,7 @@ impl<'a, 'c> ExprParser<'a, 'c> {
         let mut p = ExprParser {
             cfg: self.cfg,
             sources: self.sources,
+            params: self.params,
             t: toks,
             i: 0,
             old_division: self.old_division,
@@ -964,9 +1161,18 @@ impl<'a, 'c> ExprParser<'a, 'c> {
             self.i += 1;
             return ETy::num(0, 0, false);
         }
-        if w.starts_with('&') {
+        if let Some(name) = w.strip_prefix('&') {
             self.i += 1;
-            return ETy::unknown(format!("the parameter {w}"));
+            let Some(params) = self.params else {
+                return ETy::unknown(format!(
+                    "the parameter {w} at the compatibility before 8.3.8"
+                ));
+            };
+            return params
+                .iter()
+                .find(|(n, _)| is(n, name))
+                .map(|(_, t)| t.clone())
+                .unwrap_or_default();
         }
         if w == "(" {
             if self
@@ -1033,6 +1239,12 @@ impl<'a, 'c> ExprParser<'a, 'c> {
     }
 
     fn case(&mut self) -> ETy {
+        if !self.at("КОГДА", "WHEN") {
+            let operand = self.or();
+            if let Some(u) = operand.unknown {
+                return ETy::unknown(u);
+            }
+        }
         let mut thens = Vec::new();
         while self.eat("КОГДА", "WHEN") {
             self.or();
@@ -2114,6 +2326,12 @@ fn object_path<'c>(
         });
     }
 
+    if rest.is_empty()
+        && let Some(ts) = child(o, ChildTag::TabularSection, name)
+    {
+        return Ok(simple(Kind::Table, child_synonym(ts), false));
+    }
+
     Err(unobserved(format!("the field {name} of {}", o.name)))
 }
 
@@ -2539,6 +2757,54 @@ pub(crate) fn child_fields(
     let sort = order_type == "1";
     let mut out = String::new();
     collect_report_child_fields(cfg, schema, field_use, parent, level_count, sort, &mut out)?;
+    Ok(answer(&out))
+}
+
+pub(crate) fn list_query_level(
+    cfg: &Configuration,
+    query: &str,
+    params: &[String],
+    field_use: u8,
+    parent: &str,
+) -> Result<String, QueryError> {
+    let mut schema = String::from(
+        "<DataCompositionSchema xmlns=\"http://v8.1c.ru/8.1/data-composition-system/schema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dataSet xsi:type=\"DataSetQuery\"><name>DynamicListDataSet</name>\
+<query>",
+    );
+    super::xml::escape(query, &mut schema);
+    schema.push_str("</query>");
+    let toks = tokens(query);
+    let srcs = sources(cfg, &toks)?;
+    let names = source_names(&srcs);
+    for (name, _) in columns(&toks, &names)? {
+        schema.push_str("<field xsi:type=\"DataSetFieldField\"><dataPath>");
+        super::xml::escape(&name, &mut schema);
+        schema.push_str("</dataPath><field>");
+        super::xml::escape(&name, &mut schema);
+        schema.push_str("</field></field>");
+    }
+    schema.push_str("<autoFillFields>true</autoFillFields></dataSet>");
+    for p in params {
+        schema.push_str("<parameter><name>");
+        super::xml::escape(p, &mut schema);
+        schema.push_str("</name></parameter>");
+    }
+    schema.push_str("</DataCompositionSchema>");
+    if parent.eq_ignore_ascii_case("SystemFields") || parent == "СистемныеПоля" {
+        return Ok(answer(""));
+    }
+    let mut out = String::new();
+    collect_report_child_fields(cfg, schema.as_bytes(), field_use, parent, 1, true, &mut out)?;
+    let system = "<item><dataPathInt>SystemFields</dataPathInt><dataPathRus>СистемныеПоля</dataPathRus>\
+<title>Системные поля</title><isFolder>true</isFolder></item>";
+    let mut out = out.replace(system, "");
+    if field_use == 0 {
+        out = out
+            .split_inclusive("</item>")
+            .filter(|it| !it.contains("<isTable>true</isTable>"))
+            .collect();
+    }
     Ok(answer(&out))
 }
 
@@ -3172,11 +3438,18 @@ pub(crate) fn source_title(cfg: &Configuration, schema: &[u8], path: &str) -> Op
     }
     let toks = tokens(kid_text(set, "query"));
     let sources = sources(cfg, &toks).ok()?;
-    let columns = columns(&toks).ok()?;
+    let columns = columns(&toks, &source_names(&sources)).ok()?;
     let (_, expr) = columns.iter().find(|(n, _)| is(n, kid_text(f, "field")))?;
     let ColExpr::Path(parts) = expr else {
         return None;
     };
+    let names = source_names(&sources);
+    if let Some(source) = sources.iter().find(|s| is(&s.alias, &parts[0]))
+        && is(kid_text(f, "field"), &path_name(parts, &names))
+        && let Some(t) = chain_title(cfg, source, parts)
+    {
+        return Some(t);
+    }
     let [alias, attr] = parts.as_slice() else {
         return None;
     };
@@ -3207,6 +3480,38 @@ pub(crate) fn filter_field(
     }))
 }
 
+fn chain_title(cfg: &Configuration, source: &Source<'_>, parts: &[String]) -> Option<String> {
+    if matches!(
+        source.object.kind,
+        MdKind::AccumulationRegister
+            | MdKind::InformationRegister
+            | MdKind::AccountingRegister
+            | MdKind::CalculationRegister
+    ) {
+        return None;
+    }
+    let rest = parts.get(1..)?;
+    let ts = match source.table.as_deref() {
+        Some(t) => Some(child(source.object, ChildTag::TabularSection, t)?),
+        None => None,
+    };
+    let skip = usize::from(
+        ts.is_some() && rest.len() > 1 && (is(&rest[0], "Ссылка") || is(&rest[0], "Ref")),
+    );
+    if rest.len() - skip < 2 {
+        return None;
+    }
+    let mut titles = Vec::new();
+    for end in skip + 1..=rest.len() {
+        let resolved = match ts {
+            Some(ts) => tabular_section_path(cfg, source.object, ts, &rest[..end]).ok()?,
+            None => object_path(cfg, source.object, &rest[..end]).ok()?,
+        };
+        titles.push(resolved.title?);
+    }
+    Some(titles.join("."))
+}
+
 fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool), QueryError> {
     filter_fields_ordered(cfg, schema, true)
 }
@@ -3233,8 +3538,9 @@ fn filter_fields_ordered(
     }
     let toks = tokens(kid_text(*set, "query"));
     let sources = sources(cfg, &toks)?;
-    let columns = columns(&toks)?;
-    let sub_columns = subquery_columns(&toks);
+    let names = source_names(&sources);
+    let columns = columns(&toks, &names)?;
+    let sub_columns = subquery_columns(&toks, &names);
     let totals: Vec<(String, String)> = root
         .children()
         .filter(|c| c.tag_name().name() == "totalField")
@@ -3250,6 +3556,7 @@ fn filter_fields_ordered(
         .filter(|c| c.tag_name().name() == "parameter")
         .collect();
     let with_params = params.iter().any(|p| param_available_as_field(*p));
+    let param_types = schema_param_types(cfg, &params);
     let mut fields = Vec::new();
     for f in set.children().filter(|c| c.tag_name().name() == "field") {
         if f.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
@@ -3342,7 +3649,7 @@ fn filter_fields_ordered(
         };
         let parts = match expr {
             ColExpr::Expr(toks) => {
-                let kind = expr_kind(cfg, &sources, toks, &path)?;
+                let kind = expr_kind(cfg, &sources, param_types.as_deref(), toks, &path)?;
                 let resource = totals
                     .iter()
                     .any(|(p, e)| is(p, &path) && is(e, &format!("Сумма({path})")));
@@ -3382,7 +3689,13 @@ fn filter_fields_ordered(
             .ok_or_else(|| unobserved(format!("the source {} of {path}", parts[0])))?;
         let mut own_title = own_title;
         let mut links = Vec::new();
-        let auto_alias = parts.last().is_some_and(|last| is(field, last));
+        let implicit = is(field, &path_name(parts, &names));
+        let auto_alias = implicit || parts.last().is_some_and(|last| is(field, last));
+        let chain = if implicit && own_title.is_none() {
+            chain_title(cfg, source, parts)
+        } else {
+            None
+        };
         let mut merged_edit: Option<(bool, Option<String>)> = None;
         let is_register = matches!(
             source.object.kind,
@@ -3484,7 +3797,7 @@ fn filter_fields_ordered(
         fields.push(Field {
             int: path.clone(),
             rus: None,
-            title: own_title.unwrap_or_else(|| title_of_name(&path)),
+            title: chain.or(own_title).unwrap_or_else(|| title_of_name(&path)),
             kind,
             predefined_name: false,
             quick,

@@ -108,13 +108,10 @@ fn list<'a>(name: &'static str, n: &'a Node, role: &str) -> Result<&'a [Node], I
 fn counted<'a>(name: &'static str, n: &'a Node, skip: usize) -> Result<&'a [Node], ImageError> {
     let items = list(name, n, "section")?;
     let count = items.get(1).ok_or_else(|| err(name, "no count"))?;
-    let count = index(name, count, "count")?;
+    index(name, count, "count")?;
     let body = items
         .get(2 + skip..)
         .ok_or_else(|| err(name, "truncated header"))?;
-    if body.len() != count {
-        return Err(err(name, format!("count {count}, found {}", body.len())));
-    }
     Ok(body)
 }
 
@@ -137,10 +134,7 @@ fn parse_cmd(n: &Node) -> Result<(Vec<Instr>, Option<usize>), ImageError> {
         Some(usize::try_from(entry).map_err(|_| err(NAME, "entry out of range"))?)
     };
     let body = &items[3..];
-    if body.len() != count {
-        return Err(err(NAME, format!("count {count}, found {}", body.len())));
-    }
-    let mut cmd = Vec::with_capacity(count);
+    let mut cmd = Vec::with_capacity(count.min(body.len()));
     for i in body {
         let pair = list(NAME, i, "instruction")?;
         let [op, arg] = pair else {
@@ -339,6 +333,13 @@ fn parse_procs(n: &Node) -> Result<Vec<ProcImage>, ImageError> {
 
 pub fn parse_image(bytes: &[u8]) -> Result<ModuleImage, ImageError> {
     const NAME: &str = "image";
+    let decoded;
+    let bytes = if bytes.starts_with(&crate::scsu::SIGNATURE) {
+        decoded = crate::scsu::decode(bytes).map_err(|e| err(NAME, e))?;
+        decoded.as_bytes()
+    } else {
+        bytes
+    };
     let root = brace::parse_bytes(bytes)?;
     let items = list(NAME, &root, "frame")?;
     let (version, sections) = items
@@ -363,13 +364,17 @@ pub fn parse_image(bytes: &[u8]) -> Result<ModuleImage, ImageError> {
             return Err(err(NAME, format!("repeated section {name}")));
         }
         seen.push(name);
-        match name {
-            "Cmd" => cmd = Some(parse_cmd(s)?),
-            "Const" => image.consts = parse_consts(s)?,
-            "Var" => image.module_vars = parse_vars(s)?,
-            "Proc" => image.procs = parse_procs(s)?,
-            "Lbl" => image.labels = parse_labels(s)?,
-            other => return Err(err(NAME, format!("unknown section {other:?}"))),
+        let is = |known: &str| name.eq_ignore_ascii_case(known);
+        if is("Cmd") {
+            cmd = Some(parse_cmd(s)?);
+        } else if is("Const") {
+            image.consts = parse_consts(s)?;
+        } else if is("Var") {
+            image.module_vars = parse_vars(s)?;
+        } else if is("Proc") {
+            image.procs = parse_procs(s)?;
+        } else if is("Lbl") {
+            image.labels = parse_labels(s)?;
         }
     }
     let (instrs, entry) = cmd.ok_or_else(|| err(NAME, "no Cmd section"))?;

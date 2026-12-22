@@ -1,6 +1,6 @@
 use super::style::{self, item_text, web_text};
 use super::{
-    NS_PALETTE, NS_STYLE, NS_UI, NS_WEB, SharedOf, WirePart, data_text, enum_presentation,
+    NS_PALETTE, NS_STYLE, NS_UI, NS_WEB, NS_WIN, SharedOf, WirePart, data_text, enum_presentation,
     enum_val, types,
 };
 use crate::bind::{arg_number, msg, value_mismatch};
@@ -32,6 +32,7 @@ pub(crate) enum ColorKind {
     },
     Item(u32),
     Palette(u8),
+    Windows(i32),
     Auto,
 }
 
@@ -53,6 +54,123 @@ const PALETTE_IDS: &[(&str, u8)] = &[
     ("Pink", 10),
     ("Gray", 15),
 ];
+
+const WIN_COLORS: &[(i32, &str, &str, &str)] = &[
+    (0, "ScrollBar", "Полоса прокрутки", "Scrollbar"),
+    (1, "Desktop", "Рабочий стол", "Desktop"),
+    (
+        2,
+        "ActiveTitleBar",
+        "Заголовок активного окна",
+        "Active window title",
+    ),
+    (
+        3,
+        "InactiveTitleBar",
+        "Заголовок неактивного окна",
+        "Inactive window title",
+    ),
+    (4, "MenuBar", "Строка меню", "Menu bar"),
+    (5, "WindowBackground", "Фон окна", "Window background"),
+    (
+        6,
+        "WindowFrame",
+        "Граница активного окна",
+        "Active window border",
+    ),
+    (7, "MenuItemText", "Текст пункта меню", "Menu item text"),
+    (8, "WindowText", "Текст окна", "Window text"),
+    (
+        9,
+        "ActiveTitleBarText",
+        "Текст заголовка активного окна",
+        "Active window title text",
+    ),
+    (
+        10,
+        "ActiveBorder",
+        "Граница активного окна",
+        "Active window border",
+    ),
+    (
+        11,
+        "InactiveBorder",
+        "Граница неактивного окна",
+        "Inactive window border",
+    ),
+    (
+        12,
+        "ApplicationWorkspace",
+        "Рабочая область приложения",
+        "Application workspace",
+    ),
+    (13, "Highlight", "Подсвеченный", "Highlighted"),
+    (
+        14,
+        "HighlightText",
+        "Текст подсвеченный",
+        "Highlighted text",
+    ),
+    (15, "ButtonFace", "Кнопка", "Button"),
+    (16, "ButtonShadow", "Тень кнопки", "Button shadow"),
+    (17, "DisabledText", "Текст недоступный", "Disabled text"),
+    (18, "ButtonText", "Текст кнопки", "Button text"),
+    (
+        19,
+        "InactiveTitleBarText",
+        "Текст заголовка неактивного окна",
+        "Inactive window title text",
+    ),
+    (
+        20,
+        "ButtonHighlight",
+        "Кнопка подсвеченная",
+        "Highlighted button",
+    ),
+    (
+        21,
+        "ButtonDarkShadow",
+        "Тень кнопки темная",
+        "Dark button shadow",
+    ),
+    (
+        22,
+        "ButtonLightShadow",
+        "Тень кнопки светлая",
+        "Light button shadow",
+    ),
+    (23, "ToolTipText", "Текст подсказки", "Tooltip text"),
+    (24, "ToolTip", "Подсказка", "Tooltip"),
+    (26, "HotLight", "Hotlight", "Hotlight"),
+    (
+        27,
+        "GradientActiveCaption",
+        "Заголовок активного окна (градиент)",
+        "Active window title (gradient)",
+    ),
+    (
+        28,
+        "GradientInactiveCaption",
+        "Заголовок неактивного окна (градиент)",
+        "Inactive window title (gradient)",
+    ),
+    (
+        -1,
+        "MiddleGradientActiveCaption",
+        "Заголовок активного окна (градиент средний)",
+        "Active window title (medium gradient)",
+    ),
+    (
+        -2,
+        "MiddleGradientInactiveCaption",
+        "Заголовок неактивного окна (градиент средний)",
+        "Inactive window title (medium gradient)",
+    ),
+];
+
+fn win_color(id: i32) -> Option<&'static (i32, &'static str, &'static str, &'static str)> {
+    WIN_COLORS.iter().find(|(i, ..)| *i == id)
+}
 
 fn palette_id(name: &str) -> Option<u8> {
     PALETTE_IDS
@@ -306,6 +424,45 @@ fn static_name(t: platform_catalog::TypeIdx, name: &str) -> Option<&'static str>
         .find(|n| *n == name)
 }
 
+fn lexical_kind(ex: &mut Execution, t: &str) -> Option<ColorKind> {
+    if let Some(hex) = t.strip_prefix('#')
+        && hex.len() == 6
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let n = u32::from_str_radix(hex, 16).unwrap_or(0);
+        Some(ColorKind::Abs((n >> 16) as u8, (n >> 8) as u8, n as u8))
+    } else if t == "auto" {
+        Some(ColorKind::Auto)
+    } else if let Some((ns, local)) = t.strip_prefix('{').and_then(|r| r.split_once('}')) {
+        match ns {
+            NS_WEB => static_name(types().web_colors, local).map(ColorKind::Web),
+            NS_WIN => WIN_COLORS
+                .iter()
+                .find(|(_, en, ..)| en.eq_ignore_ascii_case(local))
+                .map(|(id, ..)| ColorKind::Windows(*id)),
+            NS_STYLE => {
+                if let Some(item) = style::item_by_name(ex, style::StyleItemKind::Color, local) {
+                    Some(ColorKind::Item(item))
+                } else if style::item_by_name(ex, style::StyleItemKind::Font, local).is_some() {
+                    None
+                } else {
+                    builtin_style_color(local).map(|n| ColorKind::Style {
+                        name: Some(n),
+                        id: style_color_id(n),
+                    })
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+pub fn color_of_lexical(ex: &mut Execution, text: &str) -> Option<Value> {
+    lexical_kind(ex, text.trim()).map(new_color)
+}
+
 pub(crate) fn new_color(kind: ColorKind) -> Value {
     Value::Object(Rc::new(Color { kind }))
 }
@@ -329,6 +486,14 @@ pub(crate) fn style_member(t: platform_catalog::TypeIdx, i: usize) -> Option<Val
 pub(crate) fn palette_member(t: platform_catalog::TypeIdx, i: usize) -> Option<Value> {
     let name = names_of(t).get(i)?.name_en.as_str();
     palette_id(name).map(|id| new_color(ColorKind::Palette(id)))
+}
+
+pub(crate) fn windows_member(t: platform_catalog::TypeIdx, i: usize) -> Option<Value> {
+    let name = names_of(t).get(i)?.name_en.as_str();
+    WIN_COLORS
+        .iter()
+        .find(|(_, en, ..)| en.eq_ignore_ascii_case(name))
+        .map(|(id, ..)| new_color(ColorKind::Windows(*id)))
 }
 
 pub(super) fn item_color(k: u32) -> Value {
@@ -368,6 +533,7 @@ impl Color {
             ColorKind::Web(_) => "WebColor",
             ColorKind::Style { .. } | ColorKind::Item(_) => "StyleItem",
             ColorKind::Palette(_) => "PaletteColor",
+            ColorKind::Windows(_) => "WindowsColor",
             ColorKind::Auto => "AutoColor",
         }
     }
@@ -442,6 +608,20 @@ impl HostObject for Color {
                     .and_then(|v| enum_presentation(t, &v.name_ru, &v.name_en, lang))
             }),
             ColorKind::Item(k) => item_text(ex, None, Some(*k)).map(text),
+            ColorKind::Windows(id) => win_color(*id).map(|(_, _, ru, en)| {
+                Str::from(if ex.lang() == platform_catalog::messages::Lang::En {
+                    *en
+                } else {
+                    *ru
+                })
+            }),
+            ColorKind::Auto => Some(Str::from(
+                if ex.lang() == platform_catalog::messages::Lang::En {
+                    "Auto"
+                } else {
+                    "Авто"
+                },
+            )),
             _ => None,
         })
     }
@@ -460,6 +640,7 @@ impl HostObject for Color {
             ),
             ColorKind::Item(k) => boost_hash::ordinal(k.wrapping_add(1)),
             ColorKind::Palette(id) => boost_hash::ordinal(u32::from(*id)),
+            ColorKind::Windows(id) => boost_hash::ordinal(id.unsigned_abs()),
             ColorKind::Auto => boost_hash::ordinal(0),
         })
     }
@@ -517,6 +698,7 @@ impl ValueCodec for ColorCodec {
                 None => return Err(unsupported(ex)),
             },
             ColorKind::Palette(id) => (4, one(i64::from(id)), 5),
+            ColorKind::Windows(id) => (1, one(i64::from(id)), 1),
             ColorKind::Auto => (4, one(0), 4),
         };
         w.account(ex, 48)?;
@@ -568,6 +750,9 @@ impl ValueCodec for ColorCodec {
                 .and_then(Node::text)
                 .and_then(|uuid| style::item_by_uuid(ex, uuid))
                 .map(ColorKind::Item),
+            1 if value >= i64::from(i32::MIN) && value <= i64::from(i32::MAX) => {
+                win_color(value as i32).map(|(id, ..)| ColorKind::Windows(*id))
+            }
             4 if body.get(3).and_then(Node::as_i64) == Some(5) => PALETTE_IDS
                 .iter()
                 .find(|(_, id)| i64::from(*id) == value)
@@ -616,36 +801,7 @@ impl XdtoCodec for ColorCodec {
         let XdtoData::Value { lexical, .. } = d else {
             return Err(s.lexical_error(ex, "", &color_type()));
         };
-        let t = lexical.trim();
-        let kind = if let Some(hex) = t.strip_prefix('#')
-            && hex.len() == 6
-            && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            let n = u32::from_str_radix(hex, 16).unwrap_or(0);
-            Some(ColorKind::Abs((n >> 16) as u8, (n >> 8) as u8, n as u8))
-        } else if t == "auto" {
-            Some(ColorKind::Auto)
-        } else if let Some((ns, local)) = t.strip_prefix('{').and_then(|r| r.split_once('}')) {
-            match ns {
-                NS_WEB => static_name(types().web_colors, local).map(ColorKind::Web),
-                NS_STYLE => {
-                    if let Some(item) = style::item_by_name(ex, style::StyleItemKind::Color, local)
-                    {
-                        Some(ColorKind::Item(item))
-                    } else if style::item_by_name(ex, style::StyleItemKind::Font, local).is_some() {
-                        None
-                    } else {
-                        builtin_style_color(local).map(|n| ColorKind::Style {
-                            name: Some(n),
-                            id: style_color_id(n),
-                        })
-                    }
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let kind = lexical_kind(ex, lexical.trim());
         match kind {
             Some(k) => Ok(new_color(k)),
             None => Err(s.lexical_error(ex, lexical, &color_type())),
@@ -668,6 +824,7 @@ fn text_of(kind: ColorKind, palette: bool) -> Option<WirePart> {
         ColorKind::Palette(id) if palette => {
             WirePart::Name(NS_PALETTE, PALETTE_IDS.iter().find(|(_, i)| *i == id)?.0)
         }
+        ColorKind::Windows(id) => WirePart::Name(NS_WIN, win_color(id)?.1),
         ColorKind::Palette(_) | ColorKind::Item(_) => return None,
     })
 }

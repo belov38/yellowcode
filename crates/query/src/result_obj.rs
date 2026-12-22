@@ -19,6 +19,8 @@ pub(crate) struct ResultData {
     totals: Vec<Vec<Value>>,
     pub provider: Option<Arc<dyn QueryHostProvider>>,
     pub type_code_columns: Vec<bool>,
+    dcs_text: Option<String>,
+    dcs_scales: std::cell::OnceCell<Option<Vec<(String, u32)>>>,
 }
 pub(crate) fn new(
     ex: &mut Execution,
@@ -46,6 +48,7 @@ pub(crate) fn new(
             totals: None,
         }),
         None,
+        None,
     )
 }
 pub(crate) fn materialized(
@@ -53,6 +56,7 @@ pub(crate) fn materialized(
     host: &dyn crate::QueryHost,
     result: Arc<QueryResult>,
     provider: Option<Arc<dyn QueryHostProvider>>,
+    dcs_text: Option<&str>,
 ) -> CallResult<Value> {
     let cols = &result.columns;
     let total_rows = result.totals.as_ref().map_or(0, |t| t.totals.len());
@@ -85,6 +89,13 @@ pub(crate) fn materialized(
     for (i, name) in names.iter().enumerate() {
         folded_names.entry(fold_name(name)).or_insert(i);
     }
+    let dcs_text = match dcs_text {
+        Some(t) if dcs_scale_compat(host.schema().compatibility_code()) => {
+            ex.reserve(t.len() as u64)?;
+            Some(t.to_string())
+        }
+        _ => None,
+    };
     let type_code_columns = cols
         .iter()
         .map(|c| c.ty.clone().without_null() == query_ir::QType::other(query_ir::Other::Type))
@@ -99,6 +110,8 @@ pub(crate) fn materialized(
         result,
         provider,
         type_code_columns,
+        dcs_text,
+        dcs_scales: std::cell::OnceCell::new(),
     }))
 }
 pub(crate) fn adapt(
@@ -106,6 +119,7 @@ pub(crate) fn adapt(
     host: &dyn crate::QueryHost,
     out: query_exec::StmtOutcome,
     provider: Arc<dyn QueryHostProvider>,
+    text: Option<&str>,
 ) -> CallResult<Value> {
     let result = match out {
         query_exec::StmtOutcome::Dropped => return Ok(Value::Undefined),
@@ -119,7 +133,41 @@ pub(crate) fn adapt(
             totals: None,
         }),
     };
-    materialized(ex, host, result, Some(provider))
+    materialized(ex, host, result, Some(provider), text)
+}
+
+fn dcs_scale_compat(code: u32) -> bool {
+    (80300..80316).contains(&code)
+}
+
+pub fn dcs_format_scale(ex: &mut Execution, result: &Value, name: &str) -> Option<CallResult<u32>> {
+    let obj = result.as_object()?;
+    let data = &obj.as_any().downcast_ref::<ResultObject>()?.data;
+    let text = data.dcs_text.as_deref()?;
+    if data.dcs_scales.get().is_none() {
+        let provider = data.provider.clone()?;
+        let scales = crate::manager::with_host(ex, &*provider, |_, host| {
+            let schema = host.schema();
+            Ok(
+                query_ir::compile_batch(text, query_syntax::ParseMode::Query, schema)
+                    .ok()
+                    .and_then(|b| query_ir::dcs_format_scales(&b, text, schema).ok()),
+            )
+        });
+        match scales {
+            Ok(s) => {
+                let _ = data.dcs_scales.set(s);
+            }
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    let folded = fold_name(name);
+    data.dcs_scales
+        .get()?
+        .as_ref()?
+        .iter()
+        .find(|(n, _)| fold_name(n) == folded)
+        .map(|(_, s)| Ok(*s))
 }
 impl ResultData {
     pub fn cell(&self, row: RowRef, col: usize) -> CallResult<Value> {

@@ -52,13 +52,6 @@ impl ExclusiveState {
             .collect()
     }
 
-    fn set_job(&self, id: u64, job: Arc<crate::bgjobs::record::JobRecord>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, record)) = inner.sessions.iter_mut().find(|(k, _)| *k == id) {
-            record.job = Some(job);
-        }
-    }
-
     fn holder(&self) -> Option<u64> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).holder
     }
@@ -107,10 +100,6 @@ impl SessionPresence {
             state: state.clone(),
             id,
         }
-    }
-
-    pub(crate) fn set_job(&self, job: Arc<crate::bgjobs::record::JobRecord>) {
-        self.state.set_job(self.id, job);
     }
 
     fn holds(&self) -> bool {

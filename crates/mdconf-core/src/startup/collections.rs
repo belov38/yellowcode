@@ -57,8 +57,7 @@ impl ManagedValueContext<'_> {
                     };
                     let reference = match self.object_ref(item)? {
                         Some(reference) => reference,
-                        None if codec == Codec::MdList => present!(self.dangling_ref(item)?),
-                        None => return Ok(None),
+                        None => present!(self.dangling_ref(item)?),
                     };
                     refs = append(refs, reference)?;
                 }

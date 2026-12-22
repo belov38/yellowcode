@@ -2454,6 +2454,17 @@ pub(crate) fn child_fields(
     Ok(answer(&out))
 }
 
+pub(crate) fn list_level(
+    cfg: &Configuration,
+    t: &MainTable,
+    field_use: u8,
+    parent: &str,
+) -> Result<String, QueryError> {
+    let mut out = String::new();
+    collect_list_child_fields(cfg, t, field_use, parent, 1, true, &mut out)?;
+    Ok(answer(&out))
+}
+
 pub(super) fn field_use_kind(field_use: u8) -> FieldUse {
     match field_use {
         1 => FieldUse::Selection,

@@ -15,6 +15,11 @@ xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8
 xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" \
 xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\">";
 
+const CALL_SETTINGS_ROOT: &str = "<settings xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" \
+xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
+xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
+xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\">";
+
 const SESSION_LANG: &str = "ru";
 
 const APPEARANCE_PARAM_RU: &[(&str, &str)] = &[
@@ -61,7 +66,7 @@ pub(crate) fn opening_part(
         return String::new();
     };
     match described_node(&doc) {
-        Some(ca) => part_of(ca, d, offset, lists, true),
+        Some(ca) => part_of(ca, d, offset, lists, true, SETTINGS_ROOT),
         None => String::new(),
     }
 }
@@ -78,9 +83,21 @@ fn described_node<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Option<roxmltree:
         .filter(|ca| ca.children().any(|n| n.is_element()))
 }
 
-pub(crate) fn described(form_text: &str) -> bool {
-    roxmltree::Document::parse(form_text.trim_start_matches('\u{feff}'))
-        .is_ok_and(|doc| described_node(&doc).is_some())
+pub(crate) fn described_settings(form_text: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(form_text.trim_start_matches('\u{feff}')).ok()?;
+    let ca = described_node(&doc)?;
+    let mut out = format!(
+        "<Settings xmlns=\"{NS_SET}\" xmlns:dcscor=\"{NS_COR}\" xmlns:v8=\"{NS_V8}\" xmlns:v8ui=\"{NS_V8UI}\" \
+xmlns:cfg=\"{NS_CFG}\" xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" \
+xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
+xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" \
+xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\" xsi:type=\"Settings\"><conditionalAppearance>"
+    );
+    for c in ca.children().filter(|n| n.is_element()) {
+        write_node(&mut out, c, NodeCtx::CondAppearance);
+    }
+    out.push_str("</conditionalAppearance></Settings>");
+    Some(out)
 }
 
 pub(crate) fn code_part(
@@ -88,6 +105,27 @@ pub(crate) fn code_part(
     appearance: &bsl_vm::Value,
     d: &Descr,
     offset: i64,
+    lists: ListFieldPath,
+) -> Result<String, bsl_vm::CallError> {
+    code_part_under(ex, appearance, d, offset, lists, SETTINGS_ROOT)
+}
+
+pub(crate) fn code_part_of_call(
+    ex: &mut bsl_vm::Execution,
+    appearance: &bsl_vm::Value,
+    d: &Descr,
+    offset: i64,
+) -> Result<String, bsl_vm::CallError> {
+    code_part_under(ex, appearance, d, offset, &|_| None, CALL_SETTINGS_ROOT)
+}
+
+fn code_part_under(
+    ex: &mut bsl_vm::Execution,
+    appearance: &bsl_vm::Value,
+    d: &Descr,
+    offset: i64,
+    lists: ListFieldPath,
+    root: &str,
 ) -> Result<String, bsl_vm::CallError> {
     let Some(settings) = dcs_objects::settings_with_appearance(appearance) else {
         return Ok(String::new());
@@ -118,7 +156,7 @@ pub(crate) fn code_part(
     if !ca.children().any(|n| n.has_tag_name((NS_SET, "item"))) {
         return Ok(String::new());
     }
-    Ok(part_of(ca, d, offset, &|_| None, false))
+    Ok(part_of(ca, d, offset, lists, false, root))
 }
 
 fn part_of(
@@ -127,6 +165,7 @@ fn part_of(
     offset: i64,
     lists: ListFieldPath,
     gate_settings_on_fmi: bool,
+    root: &str,
 ) -> String {
     let mut out = String::new();
     let mut seen: Vec<String> = Vec::new();
@@ -151,7 +190,7 @@ fn part_of(
         out.push_str("</fmi>");
     }
     if !gate_settings_on_fmi || !seen.is_empty() {
-        out.push_str(SETTINGS_ROOT);
+        out.push_str(root);
         out.push_str(&format!("<conditionalAppearance xmlns=\"{NS_SET}\">"));
         for c in ca.children().filter(|n| n.is_element()) {
             write_node(&mut out, c, NodeCtx::CondAppearance);

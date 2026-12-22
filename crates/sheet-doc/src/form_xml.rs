@@ -118,17 +118,17 @@ pub(crate) fn write_compose_changes(
     Ok(out)
 }
 
-const RET_OPEN: &str = "<m:ret xmlns:mxl=\"http://v8.1c.ru/8.2/data/spreadsheet\" \
+const RET_ATTRS: &str = " xmlns:mxl=\"http://v8.1c.ru/8.2/data/spreadsheet\" \
 xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
 xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xsi:type=\"mxl:SpreadsheetDocument\">";
 
-pub(crate) fn write_ret(doc_xml: &str) -> Result<String, String> {
+pub(crate) fn write_ret(doc_xml: &str, tag: &str) -> Result<String, String> {
     let d = Document::parse(doc_xml).map_err(|e| e.to_string())?;
-    let mut out = String::from(RET_OPEN);
+    let mut out = format!("<{tag}{RET_ATTRS}");
     for c in d.root_element().children().filter(Node::is_element) {
         element(&mut out, c, 3, &HashMap::new(), Some("mxl"))?;
     }
-    out.push_str("</m:ret>");
+    out.push_str(&format!("</{tag}>"));
     Ok(out)
 }
 
@@ -210,6 +210,8 @@ fn element(
         }
         let p = if uri == "http://v8.1c.ru/8.1/data-composition-system/details" {
             "dcsdet".to_string()
+        } else if uri == "http://v8.1c.ru/8.1/data/ui/fonts/system" {
+            "sys".to_string()
         } else {
             format!("d{depth}p{}", decls.len() + 1)
         };

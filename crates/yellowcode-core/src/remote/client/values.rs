@@ -27,6 +27,7 @@ fn not_here(ex: &mut Execution, what: &str, member: &str) -> Exception {
 }
 
 const IS_EMPTY: u32 = 0;
+const REF_UUID: u32 = 1;
 
 const MAX_DEPTH: usize = 64;
 
@@ -99,6 +100,11 @@ impl HostObject for ServerValue {
         if matches!(self.value, Some(Value::Ref(_))) && (n == "пустая" || n == "isempty") {
             return Ok(Some(MemberId(IS_EMPTY)));
         }
+        if matches!(self.value, Some(Value::Ref(_)))
+            && (n == "уникальныйидентификатор" || n == "uuid")
+        {
+            return Ok(Some(MemberId(REF_UUID)));
+        }
         Err(not_here(ex, &self.what, name))
     }
     fn get(&self, ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
@@ -110,12 +116,27 @@ impl HostObject for ServerValue {
     fn call(&self, ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
         match (&self.value, m.0) {
             (Some(Value::Ref(r)), IS_EMPTY) => Ok(VmValue::Bool(r.is_empty())),
+            (Some(Value::Ref(r)), REF_UUID) => {
+                let units: Vec<u16> = r.uuid().to_string().encode_utf16().collect();
+                match bsl_stdlib::values::parse_uuid(&units) {
+                    Some(u) => Ok(bsl_stdlib::values::new_uuid(u)),
+                    None => Err(CallError::Exc(not_here(
+                        ex,
+                        &self.what,
+                        "УникальныйИдентификатор",
+                    ))),
+                }
+            }
             _ => Err(CallError::Exc(not_here(ex, &self.what, "?"))),
         }
     }
     fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
         if let Some(Value::Ref(r)) = &self.value
-            && !r.is_empty()
+            && r.is_empty()
+        {
+            return Ok(Some(Str::from("")));
+        }
+        if let Some(Value::Ref(r)) = &self.value
             && let Some(t) = presented(ex, r)
         {
             return Ok(Some(Str::from(t.as_str())));
@@ -426,6 +447,23 @@ fn from_vm_at(ex: &mut Execution, v: &VmValue, depth: usize) -> Result<Value, St
             }
             if let Some(b) = bsl_stdlib::values::uuid_bytes(v) {
                 return Ok(Value::Uuid(onec_client::Uuid::from_bytes(b)));
+            }
+            if let Some((local, attrs, text)) = bsl_stdlib::api::ui_wire_parts(v) {
+                let part = |p: bsl_stdlib::api::WirePart| match p {
+                    bsl_stdlib::api::WirePart::Plain(t) => onec_client::UiPart::Plain(t),
+                    bsl_stdlib::api::WirePart::Name(ns, local) => onec_client::UiPart::Name {
+                        ns: ns.to_string(),
+                        local: local.to_string(),
+                    },
+                };
+                return Ok(Value::Ui {
+                    local: local.to_string(),
+                    attrs: attrs
+                        .into_iter()
+                        .map(|(k, p)| (k.to_string(), part(p)))
+                        .collect(),
+                    text: text.map(part),
+                });
             }
             if let Some((ty, name)) = bsl_stdlib::api::system_enum_names(v) {
                 return match ty {

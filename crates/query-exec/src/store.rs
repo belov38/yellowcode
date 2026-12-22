@@ -22,6 +22,7 @@ pub struct StoreSource<'a> {
     txn: &'a dyn ReadTxn,
     map: &'a StorageMap,
     areas: RefCell<HashMap<TableId, Option<Areas>>>,
+    vt_cache: Option<crate::vt_cache::VtCacheView>,
 }
 
 type Areas = Arc<Vec<Vec<QValue>>>;
@@ -32,7 +33,13 @@ impl<'a> StoreSource<'a> {
             txn,
             map,
             areas: RefCell::new(HashMap::new()),
+            vt_cache: None,
         }
+    }
+
+    pub fn with_vt_cache(mut self, view: Option<crate::vt_cache::VtCacheView>) -> StoreSource<'a> {
+        self.vt_cache = view;
+        self
     }
 }
 
@@ -124,6 +131,10 @@ impl<'a> StoreSource<'a> {
 impl DataSource for StoreSource<'_> {
     fn map(&self) -> &StorageMap {
         self.map
+    }
+
+    fn vt_cache(&self) -> Option<crate::vt_cache::VtCacheView> {
+        self.vt_cache.clone()
     }
 
     fn scan(&self, t: TableId) -> Result<RowIter<'_>, ExecError> {

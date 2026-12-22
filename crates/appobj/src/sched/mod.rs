@@ -81,6 +81,7 @@ struct Filter {
     id: Option<Uuid16>,
     key: Option<String>,
     description: Option<String>,
+    user: Option<String>,
     nothing: bool,
 }
 
@@ -92,6 +93,7 @@ impl Filter {
             && self.predefined.is_none_or(|p| p == r.predefined)
             && self.id.is_none_or(|i| i == r.id)
             && self.key.as_ref().is_none_or(|k| *k == r.key)
+            && self.user.as_ref().is_none_or(|u| *u == r.user_name)
             && self
                 .description
                 .as_ref()
@@ -207,11 +209,10 @@ impl Manager {
         if matches!(v, Value::Undefined) {
             return Ok(f);
         }
-        if bsl_stdlib::array_items(v).is_some() {
+        if bsl_stdlib::is_fixed_structure(v) {
             return Err(type_mismatch(1).into());
         }
-        let fields = bsl_stdlib::structure_fields(v)
-            .ok_or_else(|| self.refuse(&format!("{member}: Отбор не Структура")))?;
+        let fields = bsl_stdlib::structure_fields(v).ok_or_else(|| type_mismatch(1))?;
         for (key, value) in fields {
             let bad = || self.refuse(&format!("{member}: Отбор.{key}: значение"));
             match fold_name(&key).as_str() {
@@ -257,6 +258,10 @@ impl Manager {
                     Value::String(s) => f.description = Some(s.to_string_lossy()),
                     _ => return Err(bad().into()),
                 },
+                "пользователь" | "user" => match value {
+                    Value::String(s) => f.user = Some(s.to_string_lossy()),
+                    _ => return Err(type_mismatch(1).into()),
+                },
                 _ => {}
             }
         }
@@ -279,14 +284,8 @@ impl Manager {
                 .into());
         }
         let mut rows: Vec<JobRow> = all.into_iter().filter(|r| f.keeps(r)).collect();
-        if rows.len() > 1 {
-            if let Some(why) = unseen_place(&rows) {
-                return Err(self.refuse(&format!("{member}: {why}")).into());
-            }
-            let cfg = &self.app.model().config;
-            let at = |r: &JobRow| (cfg.objects.iter().position(|o| o.id == r.md), !r.predefined);
-            rows.sort_by_key(at);
-        }
+        let cfg = &self.app.model().config;
+        rows.sort_by_key(|r| cfg.objects.iter().position(|o| o.id == r.md));
         Ok(bsl_stdlib::new_array(
             rows.into_iter().map(|r| self.value(r)).collect(),
         ))
@@ -353,30 +352,6 @@ impl Manager {
         };
         Ok(Job::new_value(&self.app, self.job, self.sched, origin))
     }
-}
-
-fn unseen_place(rows: &[JobRow]) -> Option<&'static str> {
-    for r in rows.iter().filter(|r| !r.predefined) {
-        let same = |p: bool| {
-            rows.iter()
-                .filter(|o| o.md == r.md && o.predefined == p)
-                .count()
-        };
-        if same(false) > 1 {
-            return Some("порядок двух непредопределенных заданий одного объекта");
-        }
-        match same(true) {
-            1 => {}
-            0 if rows.iter().all(|o| o.md == r.md) => {}
-            0 => {
-                return Some(
-                    "порядок непредопределенного задания без предопределенного среди заданий других объектов",
-                );
-            }
-            _ => return Some("порядок непредопределенного задания при двух предопределенных"),
-        }
-    }
-    None
 }
 
 pub(crate) enum Read {

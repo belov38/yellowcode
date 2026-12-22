@@ -239,6 +239,7 @@ fn read_pictures(
         root.children()
             .filter(move |n| n.is_element() && n.tag_name().name() == name)
     };
+    let table: Vec<Node> = elements("picture").collect();
     let mut out = Vec::new();
     for d in elements("drawing") {
         let fields: Vec<Node> = d.children().filter(Node::is_element).collect();
@@ -255,18 +256,21 @@ fn read_pictures(
             |name: &str| child(d, name).ok_or_else(|| bad(format!("drawing without {name}")));
         let at = |name: &str, max: u32| -> Result<u32, XmlError> { index(field(name)?, name, max) };
         let picture_index = at("pictureIndex", u32::MAX)?;
-        let empty = elements("picture").any(|p| {
-            child(p, "index").map(text_of) == Some(picture_index.saturating_sub(1).to_string())
-                && child(p, "picture").is_some_and(|x| {
-                    x.children().next().is_none() && x.attributes().next().is_none()
-                })
-        });
-        let Some(fmt) = format(field("formatIndex")?, "drawing format")? else {
+        let key = picture_index.checked_sub(1).map(|k| k.to_string());
+        let Some(entry) = table
+            .iter()
+            .copied()
+            .find(|p| key.is_some() && child(*p, "index").map(text_of) == key)
+        else {
             return Ok(None);
         };
-        if picture_index == 0 || !empty {
+        let Some(picture) = child(entry, "picture").map(table_picture) else {
             return Ok(None);
-        }
+        };
+        let Ok(picture) = picture else {
+            return Ok(None);
+        };
+        let fmt = format(field("formatIndex")?, "drawing format")?;
         out.push(crate::model::PictureDrawing {
             id: at("id", u32::MAX)?,
             name: None,
@@ -285,7 +289,7 @@ fn read_pictures(
             picture_size: text_of(field("pictureSize")?),
             z_order: at("zOrder", u32::MAX)?,
             picture_index,
-            picture: None,
+            picture,
         });
     }
     if out.is_empty() {
@@ -307,6 +311,46 @@ fn read_pictures(
         }
     }
     Ok(Some(out))
+}
+
+fn table_picture(p: Node) -> Result<Option<crate::model::SheetPicture>, ()> {
+    let text: String = p
+        .children()
+        .filter(|n| n.is_text())
+        .filter_map(|n| n.text())
+        .collect();
+    if p.children().any(|n| n.is_element()) {
+        return Err(());
+    }
+    let mut transparent = true;
+    let mut pixel = crate::model::SheetPicture::NO_PIXEL;
+    for a in p.attributes() {
+        match a.name() {
+            "t" => transparent = !matches!(a.value().trim(), "false" | "0"),
+            "tx" => pixel.0 = a.value().parse().map_err(|_| ())?,
+            "ty" => pixel.1 = a.value().parse().map_err(|_| ())?,
+            _ => return Err(()),
+        }
+    }
+    let plain: Vec<u16> = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .encode_utf16()
+        .collect();
+    if plain.is_empty() {
+        return if p.attributes().next().is_none() {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    }
+    let data = bsl_lib::b64::base64_value(&plain).ok_or(())?;
+    Ok(Some(crate::model::SheetPicture {
+        data: std::sync::Arc::from(data),
+        transparent,
+        pixel,
+    }))
 }
 
 fn read_row(text: &str, row: Node, format: &FormatOf) -> Result<Row, XmlError> {

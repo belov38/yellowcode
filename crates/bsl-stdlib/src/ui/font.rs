@@ -949,7 +949,13 @@ impl XdtoCodec for FontCodec {
         let Some(f) = v.as_any().downcast_ref::<Font>() else {
             return Err(s.mismatch(ex));
         };
-        let Some(fields) = fields(&f.data) else {
+        let item_name = f
+            .data
+            .style
+            .as_ref()
+            .and_then(|s| s.item)
+            .and_then(|k| style::item_name(ex, k));
+        let Some(fields) = fields(&f.data, item_name) else {
             return Err(s.fail(HostError::not_implemented("Шрифт", "Сериализация")));
         };
         let props = fields
@@ -957,7 +963,7 @@ impl XdtoCodec for FontCodec {
             .map(|(name, field)| {
                 let data = match field {
                     Field::Ref(ns, local) => {
-                        data_text(ui("StyleRef"), &QName::new(ns, local).clark())
+                        data_text(ui("StyleRef"), &QName::new(ns, &local).clark())
                     }
                     Field::Face(t) => data_text(QName::new(crate::xdto::XS, "string"), &t),
                     Field::Number(n) => data_decimal(n),
@@ -987,84 +993,10 @@ impl XdtoCodec for FontCodec {
             return Ok(new_font(FontData::auto()));
         }
         let text = |n: &str| prop_text(props, n);
-        let flag = |n: &str| text(n).map(|t| t == "true" || t == "1");
-        let mut out = FontData::auto();
-        out.kind = FontKind::Absolute;
-
-        if let Some(r) = text("ref") {
-            let parsed = r.strip_prefix('{').and_then(|x| x.split_once('}'));
-            match parsed {
-                Some((NS_STYLE, local)) => {
-                    let name = catalog()
-                        .type_info(types().style_fonts)
-                        .values
-                        .iter()
-                        .map(|v| v.name_en.as_str())
-                        .find(|n| *n == local);
-                    match name {
-                        Some(n) => {
-                            out.kind = FontKind::Style;
-                            out.style = Some(style_of(n));
-                        }
-                        None => return Err(s.lexical_error(ex, r, &ui("StyleRef"))),
-                    }
-                }
-                Some((NS_SYS_FONT, local)) => match win_font_by_name(local) {
-                    Some(spec) => {
-                        out.kind = FontKind::Windows;
-                        out.windows = Some(spec.id);
-                    }
-                    None => return Err(s.lexical_error(ex, r, &ui("StyleRef"))),
-                },
-                _ => return Err(s.lexical_error(ex, r, &ui("StyleRef"))),
-            }
+        match font_of_attrs(&text, prop(props, "ref").is_some()) {
+            Ok(out) => Ok(new_font(out)),
+            Err((lexical, local)) => Err(s.lexical_error(ex, &lexical, &ui(local))),
         }
-
-        if let Some(kind) = text("kind") {
-            out.kind = match kind {
-                "Absolute" => FontKind::Absolute,
-                "WindowsFont" => FontKind::Windows,
-                "StyleItem" => FontKind::Style,
-                "AutoFont" => FontKind::Auto,
-                other => return Err(s.lexical_error(ex, other, &ui("FontType"))),
-            };
-        }
-        if out.kind == FontKind::Style && out.style.is_none() {
-            return Err(s.lexical_error(ex, text("ref").unwrap_or(""), &ui("StyleRef")));
-        }
-        if out.kind == FontKind::Windows && out.windows.is_none() {
-            if prop(props, "ref").is_none() {
-                out.windows = Some(0);
-            } else {
-                return Err(s.lexical_error(ex, text("ref").unwrap_or(""), &ui("StyleRef")));
-            }
-        }
-
-        out.face = text("faceName").map(str::to_string);
-        for (slot, name) in [
-            (&mut out.bold, "bold"),
-            (&mut out.italic, "italic"),
-            (&mut out.underline, "underline"),
-            (&mut out.strike, "strikeout"),
-        ] {
-            *slot = flag(name);
-        }
-        if let Some(h) = text("height") {
-            match Number::parse(h) {
-                Some(n) => out.size = Some(to_tenths(&n)),
-                None => return Err(s.lexical_error(ex, h, &ui("Font"))),
-            }
-        }
-        if let Some(sc) = text("scale") {
-            match Number::parse(sc) {
-                Some(n) => {
-                    out.scale = n.trunc_to_i64_saturating();
-                    out.scale_override = true;
-                }
-                None => return Err(s.lexical_error(ex, sc, &ui("Font"))),
-            }
-        }
-        Ok(new_font(out))
     }
 
     fn xdto_type(&self) -> QName {
@@ -1072,8 +1004,102 @@ impl XdtoCodec for FontCodec {
     }
 }
 
+fn font_of_attrs<'a>(
+    text: &dyn Fn(&str) -> Option<&'a str>,
+    has_ref: bool,
+) -> Result<FontData, (String, &'static str)> {
+    let flag = |n: &str| text(n).map(|t| t == "true" || t == "1");
+    let mut out = FontData::auto();
+    out.kind = FontKind::Absolute;
+
+    if let Some(r) = text("ref") {
+        let parsed = r.strip_prefix('{').and_then(|x| x.split_once('}'));
+        match parsed {
+            Some((NS_STYLE, local)) => {
+                let name = catalog()
+                    .type_info(types().style_fonts)
+                    .values
+                    .iter()
+                    .map(|v| v.name_en.as_str())
+                    .find(|n| *n == local);
+                match name {
+                    Some(n) => {
+                        out.kind = FontKind::Style;
+                        out.style = Some(style_of(n));
+                    }
+                    None => return Err((r.to_string(), "StyleRef")),
+                }
+            }
+            Some((NS_SYS_FONT, local)) => match win_font_by_name(local) {
+                Some(spec) => {
+                    out.kind = FontKind::Windows;
+                    out.windows = Some(spec.id);
+                }
+                None => return Err((r.to_string(), "StyleRef")),
+            },
+            _ => return Err((r.to_string(), "StyleRef")),
+        }
+    }
+
+    if let Some(kind) = text("kind") {
+        out.kind = match kind {
+            "Absolute" => FontKind::Absolute,
+            "WindowsFont" => FontKind::Windows,
+            "StyleItem" => FontKind::Style,
+            "AutoFont" => FontKind::Auto,
+            other => return Err((other.to_string(), "FontType")),
+        };
+    }
+    if out.kind == FontKind::Style && out.style.is_none() {
+        return Err((text("ref").unwrap_or("").to_string(), "StyleRef"));
+    }
+    if out.kind == FontKind::Windows && out.windows.is_none() {
+        if !has_ref {
+            out.windows = Some(0);
+        } else {
+            return Err((text("ref").unwrap_or("").to_string(), "StyleRef"));
+        }
+    }
+
+    out.face = text("faceName").map(str::to_string);
+    for (slot, name) in [
+        (&mut out.bold, "bold"),
+        (&mut out.italic, "italic"),
+        (&mut out.underline, "underline"),
+        (&mut out.strike, "strikeout"),
+    ] {
+        *slot = flag(name);
+    }
+    if let Some(h) = text("height") {
+        match Number::parse(h) {
+            Some(n) => out.size = Some(to_tenths(&n)),
+            None => return Err((h.to_string(), "Font")),
+        }
+    }
+    if let Some(sc) = text("scale") {
+        match Number::parse(sc) {
+            Some(n) => {
+                out.scale = n.trunc_to_i64_saturating();
+                out.scale_override = true;
+            }
+            None => return Err((sc.to_string(), "Font")),
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn font_of_wire(attrs: &[(&str, &str)]) -> Option<Value> {
+    if attrs.is_empty() {
+        return Some(new_font(FontData::auto()));
+    }
+    let text = |n: &str| attrs.iter().find(|(k, _)| *k == n).map(|(_, v)| *v);
+    font_of_attrs(&text, text("ref").is_some())
+        .ok()
+        .map(new_font)
+}
+
 enum Field {
-    Ref(&'static str, &'static str),
+    Ref(&'static str, std::borrow::Cow<'static, str>),
     Face(String),
     Number(Number),
     Flag(bool),
@@ -1088,19 +1114,23 @@ fn xdto_height(h: i64) -> Number {
     }
 }
 
-fn fields(d: &FontData) -> Option<Vec<(&'static str, Field)>> {
+fn fields(d: &FontData, item_name: Option<String>) -> Option<Vec<(&'static str, Field)>> {
     let mut out = Vec::new();
     let abs = d.kind == FontKind::Absolute;
     match d.kind {
         FontKind::Windows => {
             let spec = win_font_by_id(d.windows?)?;
-            out.push(("ref", Field::Ref(NS_SYS_FONT, spec.en)));
+            out.push(("ref", Field::Ref(NS_SYS_FONT, spec.en.into())));
         }
         FontKind::Style => {
-            let name = d
-                .style
-                .as_ref()
-                .and_then(|s| s.name.or_else(|| s.id.and_then(style_font_name)))?;
+            let style = d.style.as_ref()?;
+            let name = match style.item {
+                Some(_) => item_name?.into(),
+                None => style
+                    .name
+                    .or_else(|| style.id.and_then(style_font_name))?
+                    .into(),
+            };
             out.push(("ref", Field::Ref(NS_STYLE, name)));
         }
         FontKind::Absolute | FontKind::Auto => {}
@@ -1129,20 +1159,19 @@ fn fields(d: &FontData) -> Option<Vec<(&'static str, Field)>> {
 }
 
 pub(crate) fn wire_attrs(v: &Value) -> Option<Vec<(&'static str, WirePart)>> {
-    let fields = fields(font_data(v)?)?;
-    Some(
-        fields
-            .into_iter()
-            .map(|(name, field)| {
-                let part = match field {
-                    Field::Ref(ns, local) => WirePart::Name(ns, local),
-                    Field::Face(t) => WirePart::Plain(t),
-                    Field::Number(n) => WirePart::Plain(n.to_string()),
-                    Field::Flag(b) => WirePart::Plain(b.to_string()),
-                    Field::Kind(k) => WirePart::Plain(k.to_string()),
-                };
-                (name, part)
-            })
-            .collect(),
-    )
+    let fields = fields(font_data(v)?, None)?;
+    fields
+        .into_iter()
+        .map(|(name, field)| {
+            let part = match field {
+                Field::Ref(ns, std::borrow::Cow::Borrowed(local)) => WirePart::Name(ns, local),
+                Field::Ref(_, std::borrow::Cow::Owned(_)) => return None,
+                Field::Face(t) => WirePart::Plain(t),
+                Field::Number(n) => WirePart::Plain(n.to_string()),
+                Field::Flag(b) => WirePart::Plain(b.to_string()),
+                Field::Kind(k) => WirePart::Plain(k.to_string()),
+            };
+            Some((name, part))
+        })
+        .collect()
 }

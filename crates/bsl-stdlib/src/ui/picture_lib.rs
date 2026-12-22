@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 const PLATFORM: u32 = 1 << 31;
 
-type Entry = (String, [u8; 16]);
+type Entry = (String, [u8; 16], Arc<str>);
 
 type PlatformEntry = (String, LibraryRef);
 
@@ -61,7 +61,7 @@ impl PictureNames {
         PictureNames(
             pictures
                 .into_iter()
-                .map(|(name, g)| (fold_name(&name), g))
+                .map(|(name, g)| (fold_name(&name), g, Arc::from(name.as_str())))
                 .collect(),
             Arc::from([]),
             None,
@@ -265,7 +265,7 @@ impl Library {
         let v = catalog().type_info(self.t).values.get(k as usize)?;
         let named = |n: &str| {
             let f = fold_name(n);
-            self.names.iter().any(|(c, _)| *c == f)
+            self.names.iter().any(|(c, _, _)| *c == f)
         };
         if named(&v.name_ru) || named(&v.name_en) {
             return None;
@@ -304,7 +304,7 @@ impl HostObject for Library {
             return u32::try_from(k).ok().map(|k| MemberId(PLATFORM | k));
         }
         let folded = fold_name(name);
-        let i = self.names.iter().position(|(f, _)| *f == folded)?;
+        let i = self.names.iter().position(|(f, _, _)| *f == folded)?;
         u32::try_from(i)
             .ok()
             .filter(|i| i & PLATFORM == 0)
@@ -321,7 +321,14 @@ impl HostObject for Library {
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         if m.0 & PLATFORM != 0 {
             if let Some(g) = self.platform_guid(m.0 & !PLATFORM) {
-                return Ok(library_picture(g, None));
+                let en = catalog()
+                    .type_info(self.t)
+                    .values
+                    .get((m.0 & !PLATFORM) as usize)
+                    .map(|v| v.name_en.clone())
+                    .filter(|n| !n.is_empty())
+                    .map(|n| Arc::from(n.as_str()));
+                return Ok(library_picture(g, en, None));
             }
             let name = self.platform_name(m.0 & !PLATFORM);
             return Err(
@@ -329,7 +336,11 @@ impl HostObject for Library {
             );
         }
         match self.names.get(m.0 as usize) {
-            Some((_, g)) => Ok(library_picture(LibraryRef::Guid(*g), self.data.clone())),
+            Some((_, g, name)) => Ok(library_picture(
+                LibraryRef::Guid(*g),
+                Some(name.clone()),
+                self.data.clone(),
+            )),
             None => Err(HostError::not_implemented(
                 &catalog().type_info(self.t).name_ru,
                 &m.0.to_string(),

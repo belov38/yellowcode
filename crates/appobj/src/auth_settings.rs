@@ -21,8 +21,6 @@ const AUTOSAVE: &str = "НастройкиАвтоматическогоСохр
 const DISCLOSE: &str = "НастройкиПроверкиРаскрытияПароля";
 const ACTION: &str = "ДействиеПриНесоответствииПароляТребованиямПриАутентификации";
 
-const VERSION: u32 = 20;
-
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Params {
     min_length: Option<u32>,
@@ -37,55 +35,127 @@ struct Params {
     action: Option<u8>,
     idle_warning: Option<u32>,
     idle_end: Option<u32>,
-    additional: bool,
+    more: More,
 }
 
-const OBSERVED_15: &str = r#"{0,"",3,8,3,30,"","","",0,465,1,"","","","",160,0,0,0,432000,1,0,0,"",1,1,600,0,2,"/AccessToken",""}"#;
-const OBSERVED_28: &str = r#"{3,6,3,60,"","","",0,465,1,"","","","",600,0,2,"",""}"#;
+#[derive(Clone, Debug, PartialEq)]
+struct More {
+    allow_save: bool,
+    save_default: bool,
+    lifetime: u32,
+    std_list: bool,
+    given_list: bool,
+    service: bool,
+    address: String,
+    timeout: u32,
+    ignore_errors: bool,
+}
 
-fn u32_at(fields: &[Node], i: usize) -> Option<u32> {
-    fields.get(i).and_then(Node::as_u32)
+impl Default for More {
+    fn default() -> Self {
+        Self {
+            allow_save: false,
+            save_default: false,
+            lifetime: 432_000,
+            std_list: true,
+            given_list: false,
+            service: false,
+            address: String::new(),
+            timeout: 1,
+            ignore_errors: true,
+        }
+    }
+}
+
+impl More {
+    fn of(f15: Option<&Node>) -> More {
+        let parsed = || -> Option<More> {
+            let l = f15?.as_list()?;
+            if l.len() < 17 || matches!(l.len(), 19 | 20 | 22..=26 | 29..=31) {
+                return None;
+            }
+            let mut m = More::default();
+            if l.len() >= 21 {
+                m.allow_save = l.get(18)?.as_bool()?;
+                m.save_default = l.get(19)?.as_bool()?;
+                m.lifetime = l.get(20)?.as_u32()?;
+            }
+            if l.len() >= 27 {
+                m.std_list = l.get(21)?.as_bool()?;
+                m.given_list = l.get(22)?.as_bool()?;
+                m.service = l.get(23)?.as_bool()?;
+                m.address = l.get(24)?.as_str()?.to_string();
+                m.timeout = l.get(25)?.as_u32()?;
+                m.ignore_errors = l.get(26)?.as_bool()?;
+            }
+            Some(m)
+        };
+        parsed().unwrap_or_default()
+    }
 }
 
 impl Params {
+    fn defaults() -> Params {
+        Params {
+            min_length: Some(0),
+            complexity: Some(false),
+            lock_attempts: Some(Number::from_u64(5)),
+            lock_duration: Some(Number::from_u64(30)),
+            min_term: Some(0),
+            max_term: Some(0),
+            repeats: Some(0),
+            warn_term: Some(432_000),
+            disclosure: Some(false),
+            action: Some(2),
+            idle_warning: Some(0),
+            idle_end: Some(0),
+            more: More::default(),
+        }
+    }
+
     fn parse(data: &[u8]) -> Option<Params> {
         let text = std::str::from_utf8(data).ok()?;
         let tree = brace::parse(text.trim_start_matches('\u{feff}')).ok()?;
         let f = tree.as_list()?;
-        if u32_at(f, 0) != Some(VERSION) {
-            return None;
+        let flag = |i: usize| f.get(i).is_none_or(|n| n.as_bool().is_some());
+        if f.len() < 4 || matches!(f.len(), 6 | 13) || !flag(17) || !flag(23) {
+            return Some(Params::defaults());
         }
-        let number = |i: usize| u32_at(f, i).map(|v| Number::from_u64(u64::from(v)));
-        let additional = {
-            let mut own = f.get(15).cloned();
-            if let Some(slot) = own.as_mut().and_then(|n| n.get_mut(&[9])) {
-                *slot = Node::int(0);
-            }
-            own == brace::parse(OBSERVED_15).ok()
-                && f.get(28).cloned() == brace::parse(OBSERVED_28).ok()
+        let d = Params::defaults();
+        let field = |i: usize, default: Option<u32>| match f.get(i) {
+            Some(n) => n.as_u32(),
+            None => default,
         };
+        let number = |i: usize, default: Option<Number>| match f.get(i) {
+            Some(n) => n.as_u32().map(|v| Number::from_u64(u64::from(v))),
+            None => default,
+        };
+        let more = More::of(f.get(15));
         Some(Params {
-            min_length: u32_at(f, 1),
-            complexity: match u32_at(f, 2) {
+            min_length: field(1, d.min_length),
+            complexity: match field(2, Some(0)) {
                 Some(0) => Some(false),
                 Some(3) => Some(true),
                 _ => None,
             },
-            lock_attempts: number(12),
-            lock_duration: number(13),
-            min_term: u32_at(f, 18),
-            max_term: u32_at(f, 19),
-            repeats: u32_at(f, 20),
-            warn_term: u32_at(f, 21),
-            disclosure: f.get(23).and_then(Node::as_bool),
-            action: match u32_at(f, 24) {
+            lock_attempts: number(12, d.lock_attempts),
+            lock_duration: number(13, d.lock_duration),
+            min_term: field(18, d.min_term),
+            max_term: field(19, d.max_term),
+            repeats: field(20, d.repeats),
+            warn_term: field(21, d.warn_term),
+            disclosure: match f.get(23) {
+                Some(n) => n.as_bool(),
+                None => d.disclosure,
+            },
+            action: match field(24, Some(2)) {
                 Some(0) => Some(0),
                 Some(2) => Some(2),
                 _ => None,
             },
-            idle_warning: u32_at(f, 25),
-            idle_end: u32_at(f, 26),
-            additional,
+            idle_warning: field(25, d.idle_warning),
+            idle_end: field(26, d.idle_end),
+            more,
         })
     }
 }
@@ -490,60 +560,63 @@ impl HostObject for MoreManager {
 
     fn call(&self, ex: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         let name = member_name(catalog(), self.ty, m);
-        let (ty, owner, values) = match name {
-            Some((true, "ПолучитьНастройкиАвтоматическогоСохраненияАутентификации", _)) => {
-                (
-                    self.autosave,
-                    AUTOSAVE,
-                    vec![
-                        ("ВремяЖизниСохраненнойАутентификации", num(432_000)),
-                        ("РазрешитьСохранение", Value::Bool(false)),
-                        ("СохранятьПоУмолчанию", Value::Bool(false)),
-                    ],
-                )
-            }
-            Some((true, "ПолучитьНастройкиПроверкиРаскрытияПароля", _)) => {
-                (
-                    self.disclose,
-                    DISCLOSE,
-                    vec![
-                        (
-                            "АдресСервисаПроверкиРаскрытияПароля",
-                            Value::String(Str::from("")),
-                        ),
-                        (
-                            "ИгнорироватьОшибкиСервисаПроверкиРаскрытияПароля",
-                            Value::Bool(true),
-                        ),
-                        (
-                            "ИспользоватьЗаданныйСписокПроверкиРаскрытияПароля",
-                            Value::Bool(false),
-                        ),
-                        (
-                            "ИспользоватьСервисПроверкиРаскрытияПароля",
-                            Value::Bool(false),
-                        ),
-                        (
-                            "ИспользоватьСтандартныйСписокПроверкиРаскрытияПароля",
-                            Value::Bool(true),
-                        ),
-                        ("ТаймаутЗапросаСервисаПроверкиРаскрытияПароля", num(1)),
-                    ],
-                )
-            }
+        let what = match name {
+            Some((
+                true,
+                w @ ("ПолучитьНастройкиАвтоматическогоСохраненияАутентификации"
+                | "ПолучитьНастройкиПроверкиРаскрытияПароля"),
+                _,
+            )) => w,
             Some((_, ru, _)) => return Err(refuse(MORE_MANAGER, ru).into()),
             None => return Err(refuse(MORE_MANAGER, &m.0.to_string()).into()),
         };
-        let what = name.map_or("", |n| n.1);
         admit(ex, &format!("ДополнительныеНастройкиАутентификации.{what}"))?;
         let p = params(&self.state, MORE_MANAGER, what)?;
-        if !p.additional {
-            return Err(refuse(
-                MORE_MANAGER,
-                &format!("{what}: значение, которое не наблюдалось"),
+        let more = &p.more;
+        let (ty, owner, values) = if what
+            == "ПолучитьНастройкиАвтоматическогоСохраненияАутентификации"
+        {
+            (
+                self.autosave,
+                AUTOSAVE,
+                vec![
+                    ("ВремяЖизниСохраненнойАутентификации", num(more.lifetime)),
+                    ("РазрешитьСохранение", Value::Bool(more.allow_save)),
+                    ("СохранятьПоУмолчанию", Value::Bool(more.save_default)),
+                ],
             )
-            .into());
-        }
+        } else {
+            (
+                self.disclose,
+                DISCLOSE,
+                vec![
+                    (
+                        "АдресСервисаПроверкиРаскрытияПароля",
+                        Value::String(Str::from(more.address.as_str())),
+                    ),
+                    (
+                        "ИгнорироватьОшибкиСервисаПроверкиРаскрытияПароля",
+                        Value::Bool(more.ignore_errors),
+                    ),
+                    (
+                        "ИспользоватьЗаданныйСписокПроверкиРаскрытияПароля",
+                        Value::Bool(more.given_list),
+                    ),
+                    (
+                        "ИспользоватьСервисПроверкиРаскрытияПароля",
+                        Value::Bool(more.service),
+                    ),
+                    (
+                        "ИспользоватьСтандартныйСписокПроверкиРаскрытияПароля",
+                        Value::Bool(more.std_list),
+                    ),
+                    (
+                        "ТаймаутЗапросаСервисаПроверкиРаскрытияПароля",
+                        num(more.timeout),
+                    ),
+                ],
+            )
+        };
         Ok(Value::Object(Rc::new(Fixed { ty, owner, values })))
     }
 }

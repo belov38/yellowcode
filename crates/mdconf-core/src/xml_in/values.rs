@@ -399,7 +399,10 @@ fn expected(codec: Codec, tag: &str, v: &Value, indent_depth: Option<usize>) -> 
     Some(match v {
         Value::RefList(items) if codec == Codec::FoContent => {
             let mut e = XmlElem::new(tag);
-            for r in items {
+            for r in items.iter().filter(|r| {
+                !r.id
+                    .is_some_and(|g| r.name.eq_ignore_ascii_case(&g.to_string()))
+            }) {
                 e = e.child(XmlElem::leaf("xr:Object", &r.name));
             }
             e

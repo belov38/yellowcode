@@ -17,13 +17,13 @@ pub(super) struct Plan {
     pub period: evlog::Period,
 }
 
-pub(super) fn plan(settings: Option<&LogSettings>) -> Result<Plan, String> {
+pub(super) fn plan(settings: Option<&LogSettings>, first_day_of_week: u32) -> Result<Plan, String> {
     let level = settings.map_or(0, |s| s.level);
     let period = match settings {
         None => evlog::Period::Day,
-        Some(s) => s.split().ok_or_else(|| {
+        Some(s) => s.split(first_day_of_week).ok_or_else(|| {
             format!(
-                "the event log of the base is split by the period of code {} (a day, an hour or none is served)",
+                "the event log of the base is split by the period of code {}, unknown to the replica",
                 s.period
             )
         })?,
@@ -45,6 +45,15 @@ pub(super) fn plan(settings: Option<&LogSettings>) -> Result<Plan, String> {
     })
 }
 
+fn first_day_of_week(name: &str) -> Result<u32, String> {
+    match name {
+        "ru_RU" => Ok(1),
+        _ => Err(format!(
+            "the first day of the week of the locale {name} of the base for its event log"
+        )),
+    }
+}
+
 pub(super) fn open_sink(base: &FileBase) -> Result<(Arc<dyn EventSink>, u32), String> {
     let settings = match base.params_file("log.inf")? {
         Some(bytes) => Some(
@@ -53,7 +62,7 @@ pub(super) fn open_sink(base: &FileBase) -> Result<(Arc<dyn EventSink>, u32), St
         ),
         None => None,
     };
-    let plan = plan(settings.as_ref())?;
+    let plan = plan(settings.as_ref(), first_day_of_week(&base.locale())?)?;
     if !plan.write {
         return Ok((Arc::new(evlog::NullSink), plan.level));
     }

@@ -31,8 +31,8 @@ HTTP-сервисы и веб-сервисы: Basic-аутентификация
   # Другой адрес и имя базы, которое увидит клиент
   yellowcode server base-copy --listen 127.0.0.1:8400 --alias Склад
 
-  # С восстановлением модулей без исходников
-  yellowcode server base-copy --restore-modules
+  # Не восстанавливать модули без исходного текста (обращение к ним — отказ)
+  yellowcode server base-copy --no-restore-modules
 
   # Тонкий клиент 1С: база без пользователей
   1cv8c ENTERPRISE /WS\"http://127.0.0.1:8314\"
@@ -49,10 +49,11 @@ HTTP-сервисы и веб-сервисы: Basic-аутентификация
   curl -b cookies http://127.0.0.1:8314/hs/api/status
   curl -b cookies -H \"IBSession: finish\" http://127.0.0.1:8314/hs/api/status
 
-Конфигурация, поставленная без исходных текстов модулей: с --restore-modules сервер исполняет модули без текста по
-текстам, восстановленным из их образов. Такой текст доказан только сверкой (статус equal отчёта --roundtrip-report);
-о модулях со статусом не equal и не empty и о модулях, текст которых из образа не восстановился (они не исполняются), сервер
-пишет предупреждения в stderr при открытии базы.
+Конфигурация, поставленная без исходных текстов модулей: сервер исполняет модули без текста по текстам, восстановленным
+из их образов, и при открытии базы пишет в stderr предупреждение со списком таких модулей. Такой текст доказан только
+сверкой (статус equal отчёта --roundtrip-report); о модулях со статусом не equal и не empty сервер пишет отдельные
+предупреждения. Модули, текст которых из образа не восстановился, перечисляются там же; обращение к такому модулю —
+отказ с его именем. С --no-restore-modules модули без текста не восстанавливаются, обращение к ним — такой же отказ.
 
 Журнал запросов (метод, адрес без параметров, код ответа, без тел и паролей) — в stderr. С --failure-bodies запросы и
 ответы с кодом 400 и выше пишутся целиком в файлы на диске (только локально, последние 200). Если клиент ждёт на окне
@@ -78,13 +79,19 @@ pub(crate) struct Args {
     connections: usize,
     #[arg(
         long,
-        help = "Модули, поставленные без исходного текста, исполнять по текстам, восстановленным из образов"
+        conflicts_with = "no_restore_modules",
+        help = "Модули, поставленные без исходного текста, исполнять по текстам, восстановленным из образов (так и по умолчанию)"
     )]
     restore_modules: bool,
     #[arg(
         long,
+        help = "Не восстанавливать модули, поставленные без исходного текста: обращение к такому модулю — отказ с его именем"
+    )]
+    no_restore_modules: bool,
+    #[arg(
+        long,
         value_name = "FILE",
-        requires = "restore_modules",
+        conflicts_with = "no_restore_modules",
         help = crate::config::module::REPORT_HELP
     )]
     roundtrip_report: Option<PathBuf>,
@@ -101,16 +108,17 @@ yellowcode-failures рядом с базой), файл на ответ, пос�
 
 pub(crate) fn run(args: Args, err: &mut dyn Write) -> yellowcode_core::Result<()> {
     use yellowcode_core::plain::restored::{ReplicaRestorer, RoundtripReport};
-    let restore_modules = if args.restore_modules {
+    let restore_modules = if args.no_restore_modules {
+        ReplicaRestorer::refusing()
+    } else {
         let report = args
             .roundtrip_report
             .as_deref()
             .map(RoundtripReport::read)
             .transpose()?;
-        Some(std::sync::Arc::new(ReplicaRestorer::new(report)))
-    } else {
-        None
+        ReplicaRestorer::new(report)
     };
+    let restore_modules = Some(std::sync::Arc::new(restore_modules));
     let failure_bodies = args.failure_bodies.map(|dir| {
         dir.unwrap_or_else(|| {
             let home = if args.base.is_dir() {

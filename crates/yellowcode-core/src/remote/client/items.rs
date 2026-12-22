@@ -260,6 +260,34 @@ impl HostObject for ItemsObject {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn lacks_property(&self, name: &str) -> bool {
+        let n = fold_name(name);
+        if matches!(
+            &*n,
+            "найти"
+                | "find"
+                | "количество"
+                | "count"
+                | "добавить"
+                | "add"
+                | "удалить"
+                | "delete"
+                | "переместить"
+                | "move"
+                | "вставить"
+                | "insert"
+        ) {
+            return false;
+        }
+        let Some(b) = self.bridge.upgrade() else {
+            return false;
+        };
+        let b = b.borrow();
+        !b.frm(self.form)
+            .items()
+            .iter()
+            .any(|i| fold_name(&i.name) == n)
+    }
     fn find_member_guarded(
         &self,
         ex: &mut Execution,
@@ -560,6 +588,49 @@ pub(super) struct ItemObject {
 impl ItemObject {
     pub(super) fn form_index(&self) -> usize {
         self.form
+    }
+
+    fn activation(&self, ex: &mut Execution, item: &FormItem, event_en: &str) -> CallResult<()> {
+        let b = shared(&self.bridge)?;
+        let handlers: Vec<onec_client::EventHandler> = b
+            .borrow()
+            .frm(self.form)
+            .view()
+            .handlers
+            .iter()
+            .filter(|h| {
+                h.item.as_deref() == Some(item.name.as_str()) && h.event_en == Some(event_en)
+            })
+            .cloned()
+            .collect();
+        let Some(h) = handlers.first() else {
+            return Ok(());
+        };
+        if handlers.len() > 1
+            || h.call_type.is_some()
+            || h.place != onec_client::HandlerPlace::Client
+        {
+            return Err(self.refuse(
+                ex,
+                &format!(
+                    "{event_en}: the handler {} (an extension or not on the client)",
+                    h.handler
+                ),
+            ));
+        }
+        let chain = onec_client::FormEventChain {
+            slots: vec![onec_client::EventHandlerSlot {
+                handlers: vec![(h.handler.clone(), onec_client::HandlerCallType::Before)],
+            }],
+        };
+        let mut args = [Arg::Val(item_value(
+            &self.bridge,
+            self.form,
+            self.types,
+            self.id,
+        ))];
+        super::call_form_chain(ex, self.form, &chain, &mut args, None, None)?;
+        Ok(())
     }
 
     fn item(&self) -> CallResult<FormItem> {
@@ -1378,6 +1449,21 @@ impl HostObject for ItemObject {
                 match v {
                     Some(Local::Server(v)) => Ok(row_value(ex, &v, t)),
                     Some(Local::Client(v)) => Ok(v),
+                    None if name == "Редактирование" && item.sheet_edit.is_some() => {
+                        Ok(VmValue::Bool(item.sheet_edit.unwrap_or_default()))
+                    }
+                    None if name == "Шрифт" && item.font.is_some() => {
+                        let attrs: Vec<(&str, &str)> = item
+                            .font
+                            .iter()
+                            .flatten()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
+                        match bsl_stdlib::api::ui_font_from_wire(&attrs) {
+                            Some(v) => Ok(v),
+                            None => Err(self.refuse(ex, "Шрифт (a font the server gave that this client does not read)")),
+                        }
+                    }
                     None => Err(self.refuse(
                         ex,
                         &format!("{name} (the value the server gave is not read; set by the code it stays on the client)"),
@@ -1572,13 +1658,27 @@ impl HostObject for ItemObject {
                     Value::Undefined => None,
                     r => Some(r),
                 };
+                let collection = self.collection(b.borrow().frm(self.form), &item).is_some();
                 let first = first_column(b.borrow().frm(self.form), self.id);
-                let mut bb = b.borrow_mut();
-                let t = bb.frm_mut(self.form).current_mut().table_mut(self.id);
-                t.selected = row.iter().cloned().collect();
-                t.row = row;
-                if t.column.is_none() {
-                    t.column = first;
+                let (row_moved, field_set) = {
+                    let mut bb = b.borrow_mut();
+                    let t = bb.frm_mut(self.form).current_mut().table_mut(self.id);
+                    if collection && (row.is_none() || row == t.row) {
+                        return Ok(());
+                    }
+                    t.selected = row.iter().cloned().collect();
+                    t.row = row;
+                    let field_set = t.column.is_none() && first.is_some();
+                    if t.column.is_none() {
+                        t.column = first;
+                    }
+                    (collection, collection && field_set)
+                };
+                if row_moved {
+                    self.activation(ex, &item, "OnActivateRow")?;
+                }
+                if field_set {
+                    self.activation(ex, &item, "OnActivateField")?;
                 }
                 Ok(())
             }
@@ -1590,12 +1690,18 @@ impl HostObject for ItemObject {
                     )
                     .into());
                 };
+                let collection = self.collection(b.borrow().frm(self.form), &item).is_some();
                 let name = b.borrow().frm(self.form).item(col).map(|c| c.name.clone());
-                b.borrow_mut()
-                    .frm_mut(self.form)
-                    .current_mut()
-                    .table_mut(self.id)
-                    .column = name;
+                let changed = {
+                    let mut bb = b.borrow_mut();
+                    let t = bb.frm_mut(self.form).current_mut().table_mut(self.id);
+                    let changed = t.column != name;
+                    t.column = name;
+                    changed
+                };
+                if collection && changed {
+                    self.activation(ex, &item, "OnActivateField")?;
+                }
                 Ok(())
             }
             Member::Representation if item.tag == "table" => {
@@ -2701,6 +2807,18 @@ pub(super) fn apply_selection(
             .data_path
             .as_deref()
             .and_then(|p| collection_of_path(run, p));
+        if let Some(c) = coll.filter(|c| !run.coll_is_tree(*c)) {
+            for r in &s.rows {
+                if let SelectedRow::Number(path) = r
+                    && let [n] = path.as_slice()
+                    && let Some(id) = n
+                        .checked_sub(1)
+                        .and_then(|i| run.coll_rows(c, None).ok()?.get(i).copied())
+                {
+                    session.coll_receive(run, c, id)?;
+                }
+            }
+        }
         let values = s
             .rows
             .iter()

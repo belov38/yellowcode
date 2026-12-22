@@ -326,6 +326,21 @@ impl HostObject for DataObject {
         })
     }
 
+    fn property_names(&self, ex: &mut Execution, retained: u64) -> CallResult<Option<Vec<Str>>> {
+        let n = self.eps.len() as u64;
+        let bytes = self.eps.iter().fold(0u64, |acc, ep| {
+            acc.saturating_add((ep.prop.name.len() as u64).saturating_mul(2))
+        });
+        ex.charge(n)?;
+        let live = retained
+            .saturating_add(bytes)
+            .saturating_add(n.saturating_mul(std::mem::size_of::<Str>() as u64));
+        ex.reserve(live)?;
+        let mut names = crate::collections::vec_with_capacity(ex, n)?;
+        names.extend(self.eps.iter().map(|ep| Str::from(ep.prop.name.as_str())));
+        Ok(Some(names))
+    }
+
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         match m.0.checked_sub(PROP_BASE) {
             Some(i) if (i as usize) < self.eps.len() => self.get_prop(ex, i as usize),
@@ -396,6 +411,10 @@ impl HostObject for DataObject {
 }
 
 impl HostObject for DataValue {
+    fn property_names(&self, _ex: &mut Execution, _retained: u64) -> CallResult<Option<Vec<Str>>> {
+        Err(super::unsupported("ЗаполнитьЗначенияСвойств из значения XDTO").into())
+    }
+
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(types().value)
     }
@@ -484,6 +503,10 @@ impl DataList {
 }
 
 impl HostObject for DataList {
+    fn property_names(&self, _ex: &mut Execution, _retained: u64) -> CallResult<Option<Vec<Str>>> {
+        Err(super::unsupported("ЗаполнитьЗначенияСвойств из списка XDTO").into())
+    }
+
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(types().list)
     }

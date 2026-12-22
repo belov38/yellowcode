@@ -47,6 +47,10 @@ impl Tables {
         self.formats.len()
     }
 
+    fn format_of(&mut self, f: Option<&Rc<Format>>) -> usize {
+        f.map_or(0, |f| self.format(f))
+    }
+
     fn write_format(&self, out: &mut String, f: &Format) {
         out.push_str("<format>");
         for (name, item) in &f.items {
@@ -102,7 +106,7 @@ fn wire_tables(sheet: &Sheet) -> Tables {
             }
         }
         for d in &sheet.drawing_places {
-            t.format(&d.fmt);
+            t.format_of(d.fmt.as_ref());
         }
         return t;
     }
@@ -303,15 +307,26 @@ fn write_cells(
     }
 }
 
-pub(crate) fn write_call(sheet: &Sheet, shown: Shown, view: Option<&str>) -> String {
-    write_with(sheet, shown, None, Some(view.unwrap_or_default()))
+pub(crate) fn write_call(
+    sheet: &Sheet,
+    shown: Shown,
+    view: Option<&str>,
+    old_rows: bool,
+) -> String {
+    write_with(sheet, shown, None, Some(view.unwrap_or_default()), old_rows)
 }
 
 pub(crate) fn write_mode(sheet: &Sheet, shown: Shown, wire: Option<&Wire>) -> String {
-    write_with(sheet, shown, wire, None)
+    write_with(sheet, shown, wire, None, false)
 }
 
-fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&str>) -> String {
+fn write_with(
+    sheet: &Sheet,
+    shown: Shown,
+    wire: Option<&Wire>,
+    call: Option<&str>,
+    old_rows: bool,
+) -> String {
     let view = call;
     let call = call.is_some();
     let mut t = if wire.is_some() {
@@ -401,6 +416,35 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
                 continue;
             }
         }
+        if call && old_rows && !sheet.composed && row.cells.is_empty() {
+            if row.fmt.is_none() && row.columns_id.is_none() {
+                continue;
+            }
+            let mut to = *r;
+            while let Some((n, next)) = rows.get(k)
+                && **n == to + 1
+                && next.cells.is_empty()
+                && next.columns_id == row.columns_id
+                && same_format(&row.fmt, &next.fmt)
+            {
+                to += 1;
+                k += 1;
+            }
+            let _ = write!(body, "<rowsItem><index>{r}</index>");
+            if to > *r {
+                let _ = write!(body, "<indexTo>{to}</indexTo>");
+            }
+            body.push_str("<row>");
+            if let Some(id) = &row.columns_id {
+                let _ = write!(body, "<columnsID>{}</columnsID>", esc(id));
+            }
+            if let Some(f) = &row.fmt {
+                let n = t.format(f);
+                let _ = write!(body, "<formatIndex>{n}</formatIndex>");
+            }
+            body.push_str("<empty>true</empty></row></rowsItem>");
+            continue;
+        }
         if sheet.composed && row.cells.is_empty() {
             let same = |a: &crate::model::Row, b: &crate::model::Row| {
                 b.cells.is_empty()
@@ -459,7 +503,7 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
     };
     others("drawing", &mut body);
     for d in &sheet.pictures {
-        let n = t.format(&d.place.fmt);
+        let n = t.format_of(d.place.fmt.as_ref());
         let p = &d.place;
         let _ = write!(
             body,
@@ -489,7 +533,7 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
             let Some(object) = (w.objects)(i) else {
                 continue;
             };
-            let n = t.format(&d.fmt);
+            let n = t.format_of(d.fmt.as_ref());
             let _ = write!(
                 body,
                 "<drawing><drawingType>Chart</drawingType><id>{}</id><formatIndex>{n}</formatIndex>\
@@ -517,6 +561,9 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         let _ = write!(body, "<defaultFormatIndex>{n}</defaultFormatIndex>");
     }
     let _ = write!(body, "<height>{}</height>", sheet.height);
+    if let Some(max) = sheet.row_groups.iter().map(|g| g.level).max() {
+        let _ = write!(body, "<vgLevels>{}</vgLevels>", max + 1);
+    }
     if sheet.composed && sheet.whole {
         others("vgLevels", &mut body);
         let _ = write!(body, "<vgRows>{}</vgRows>", sheet.height);
@@ -530,14 +577,32 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         others("vgLevels", &mut body);
         others("vg", &mut body);
     }
+    for g in &sheet.row_groups {
+        let _ = write!(body, "<vg><b>{}</b>", g.start);
+        if g.end != g.start {
+            let _ = write!(body, "<e>{}</e>", g.end);
+        }
+        if let Some((lang, text)) = &g.title {
+            let _ = write!(
+                body,
+                "<t><v8:item><v8:lang>{}</v8:lang><v8:content>{}</v8:content></v8:item></t>",
+                esc(lang),
+                esc(text)
+            );
+        }
+        if g.collapsed {
+            body.push_str("<o>false</o>");
+        }
+        body.push_str("</vg>");
+    }
     for m in &sheet.merges {
         let at = |v: Option<u32>| v.map_or(-1, i64::from);
         let _ = write!(body, "<merge><r>{}</r><c>{}</c>", at(m.row), at(m.col));
-        if m.width > 0 {
-            let _ = write!(body, "<w>{}</w>", m.width);
-        }
         if m.height > 0 {
             let _ = write!(body, "<h>{}</h>", m.height);
+        }
+        if m.width > 0 {
+            let _ = write!(body, "<w>{}</w>", m.width);
         }
         body.push_str("</merge>");
     }
@@ -612,11 +677,12 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         for d in &sheet.pictures {
             let i = d.picture_index.saturating_sub(1);
             match &d.picture {
-                Some((data, transparent)) => {
+                Some(p) => {
                     let _ = write!(
                         body,
-                        "<picture><index>{i}</index><picture t=\"{transparent}\">{}</picture></picture>",
-                        crate::wrapped_base64(data)
+                        "<picture><index>{i}</index><picture{}>{}</picture></picture>",
+                        crate::picture_attrs(p.transparent, p.pixel),
+                        crate::wrapped_base64(&p.data)
                     );
                 }
                 None => {

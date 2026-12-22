@@ -50,6 +50,8 @@ pub struct ClientMachine {
     pub os_version: Option<String>,
     pub processor: Option<String>,
     pub ram_mb: Option<u64>,
+    pub computer_name: Option<String>,
+    pub network_adapters: Option<Vec<super::netinfo::NetworkAdapter>>,
 }
 
 impl ClientMachine {

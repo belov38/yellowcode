@@ -32,11 +32,36 @@ pub fn run(mut config: Config, err: &mut dyn Write) -> Result<(), String> {
         .clone()
         .map(|r| r as Arc<dyn mdconf::ModuleRestorer>);
     yellowcode_core::platform::warm_catalog_in_background();
-    let base = codec::FileBase::open_restoring(&config.base, restorer)?;
+    let mut base = codec::FileBase::open_restoring(&config.base, restorer)?;
     if let Some(restorer) = &config.restore_modules {
+        let restored = restorer.restored();
+        if !restored.is_empty() {
+            writeln!(
+                err,
+                "yellowcode: warning: {} modules of the configuration are stored without their source text and run from texts restored from their images (--no-restore-modules to refuse them):",
+                restored.len()
+            )
+            .map_err(|e| e.to_string())?;
+            for path in &restored {
+                writeln!(err, "yellowcode: warning:   {path}").map_err(|e| e.to_string())?;
+            }
+        }
+        let unrestored = restorer.unrestored();
+        if !unrestored.is_empty() {
+            writeln!(
+                err,
+                "yellowcode: warning: {} modules of the configuration are stored without their source text and have no text; a use of one is refused by its name:",
+                unrestored.len()
+            )
+            .map_err(|e| e.to_string())?;
+            for path in &unrestored {
+                writeln!(err, "yellowcode: warning:   {path}").map_err(|e| e.to_string())?;
+            }
+        }
         for line in restorer.warnings() {
             writeln!(err, "yellowcode: warning: {line}").map_err(|e| e.to_string())?;
         }
+        base.set_unrestored_modules(unrestored);
     }
     let alias = config.alias.clone().unwrap_or_else(|| {
         let p = if config.base.is_dir() {

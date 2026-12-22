@@ -195,8 +195,37 @@ fn get_safe_mode_disabled(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value
     Ok(Value::Bool(flag && !ex.effective_flags().safe_mode))
 }
 
+fn external_resources_mode(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
+    let code = match ex
+        .env()
+        .ib_regional_settings()
+        .as_ref()
+        .and_then(|s| s.values.get("LocaleCode"))
+    {
+        Some(bsl_vm::SharedValue::String(code)) => String::from_utf16_lossy(code),
+        _ => ex.env().ib_locale().to_string(),
+    };
+    Ok(Value::from(external_mode_of(&code)))
+}
+
+fn external_mode_of(code: &str) -> &'static str {
+    let mut parts = code.split(['_', '-']);
+    let language = parts.next().unwrap_or_default();
+    let country = parts.next().unwrap_or_default();
+    if language.eq_ignore_ascii_case("uk") || country.eq_ignore_ascii_case("UA") {
+        "A"
+    } else {
+        "D"
+    }
+}
+
 pub(crate) fn register(app: &Application, reg: &mut Registry) {
     reg.global_fn("ТекущийРежимЗапуска", "CurrentRunMode", Arc::new(run_mode));
+    reg.global_fn(
+        "ПолучитьРежимВнешнихРесурсов",
+        "GetExternalResourcesMode",
+        Arc::new(external_resources_mode),
+    );
     reg.global_fn(
         "ПолучитьСкоростьКлиентскогоСоединения",
         "GetClientConnectionSpeed",

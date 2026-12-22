@@ -26,6 +26,22 @@ pub(super) fn from_bytes(bytes: &[u8]) -> Option<Vec<Value>> {
     rest.iter().map(read).collect()
 }
 
+pub(super) fn from_container(bytes: &[u8]) -> Option<Vec<Value>> {
+    let c = v8cont::Container::open(bytes).ok()?;
+    let data = c.read_data(c.find("$Stream$")?).ok()?;
+    let text = std::str::from_utf8(&data).ok()?;
+    let node = brace::parse(
+        text.trim_start_matches('\u{feff}')
+            .trim_end_matches('\0')
+            .trim(),
+    )
+    .ok()?;
+    match node.as_list()? {
+        [count] if count.text() == Some("0") => Some(Vec::new()),
+        _ => None,
+    }
+}
+
 fn atom(a: Atom) -> BinNode {
     BinNode::Atom(a)
 }

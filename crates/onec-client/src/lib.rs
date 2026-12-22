@@ -29,6 +29,7 @@ pub mod modules;
 pub mod native;
 pub mod navcmd;
 pub mod object;
+pub mod picture_lib;
 pub mod recipe;
 pub mod record;
 pub mod refs;

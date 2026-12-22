@@ -243,63 +243,63 @@ fn general_type_set_spec(q: &str) -> Option<(&'static str, Option<&'static str>)
         "cfg:AnyRef" | "cfg:AnyIBRef" | "ent:AnyRef" | "ent:AnyIBRef" => {
             ("280f5f0e-9c8a-49cc-bf6d-4d296cc17a63", None)
         }
-        "cfg:CatalogRef" => ("e2cb8e3e-31d7-4ebb-8cd2-3187c9586dce", Some("CatalogRef.")),
+        "cfg:CatalogRef" => ("e61ef7b8-f3e1-4f4b-8ac7-676e90524997", Some("CatalogRef.")),
         "cfg:CatalogObject" => (
-            "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
+            "e2cb8e3e-31d7-4ebb-8cd2-3187c9586dce",
             Some("CatalogObject."),
         ),
-        "cfg:DocumentRef" => ("f72bc2d7-45ee-4e28-84f8-87e13876a85b", Some("DocumentRef.")),
+        "cfg:DocumentRef" => ("38bfd075-3e63-4aaa-a93e-94521380d579", Some("DocumentRef.")),
         "cfg:DocumentObject" => (
-            "38bfd075-3e63-4aaa-a93e-94521380d579",
+            "f72bc2d7-45ee-4e28-84f8-87e13876a85b",
             Some("DocumentObject."),
         ),
         "cfg:EnumRef" => ("474c3bf6-08b5-4ddc-a2ad-989cedf11583", Some("EnumRef.")),
         "cfg:ChartOfCharacteristicTypesRef" => (
-            "8f03014d-120b-4706-a0d8-d914e8fb56f3",
+            "99892482-ed55-4fb5-a7f7-20888820a758",
             Some("ChartOfCharacteristicTypesRef."),
         ),
         "cfg:ChartOfCharacteristicTypesObject" => (
-            "99892482-ed55-4fb5-a7f7-20888820a758",
+            "8f03014d-120b-4706-a0d8-d914e8fb56f3",
             Some("ChartOfCharacteristicTypesObject."),
         ),
         "cfg:ChartOfAccountsRef" => (
-            "71b5c8fd-60d6-4b3f-abd6-99e41a45d05c",
+            "ac606d60-0209-4159-8e4c-794bc091ce38",
             Some("ChartOfAccountsRef."),
         ),
         "cfg:ChartOfAccountsObject" => (
-            "ac606d60-0209-4159-8e4c-794bc091ce38",
+            "71b5c8fd-60d6-4b3f-abd6-99e41a45d05c",
             Some("ChartOfAccountsObject."),
         ),
         "cfg:ChartOfCalculationTypesRef" => (
-            "58624d2c-d2af-4161-bd55-e2c2e2f2c0e6",
+            "593cd424-0877-470d-91f9-b90a982059b4",
             Some("ChartOfCalculationTypesRef."),
         ),
         "cfg:ChartOfCalculationTypesObject" => (
-            "593cd424-0877-470d-91f9-b90a982059b4",
+            "58624d2c-d2af-4161-bd55-e2c2e2f2c0e6",
             Some("ChartOfCalculationTypesObject."),
         ),
         "cfg:ExchangePlanRef" => (
-            "b07cb0a1-1ca9-4efd-8824-140e7c7fe683",
+            "0a52f9de-73ea-4507-81e8-66217bead73a",
             Some("ExchangePlanRef."),
         ),
         "cfg:ExchangePlanObject" => (
-            "0a52f9de-73ea-4507-81e8-66217bead73a",
+            "b07cb0a1-1ca9-4efd-8824-140e7c7fe683",
             Some("ExchangePlanObject."),
         ),
         "cfg:BusinessProcessRef" => (
-            "1ea9fa7c-007b-4d21-8e10-1c311e80703f",
+            "214fa4d8-6ba4-4748-a5e1-6332b5887780",
             Some("BusinessProcessRef."),
         ),
         "cfg:BusinessProcessObject" => (
-            "214fa4d8-6ba4-4748-a5e1-6332b5887780",
+            "1ea9fa7c-007b-4d21-8e10-1c311e80703f",
             Some("BusinessProcessObject."),
         ),
         "cfg:BusinessProcessRoutePointRef" => (
             "11e5f865-1501-40c6-b4d4-022095a296a5",
             Some("BusinessProcessRoutePointRef."),
         ),
-        "cfg:TaskRef" => ("f2e2c026-7780-42d0-8008-4d5ba4a2432e", Some("TaskRef.")),
-        "cfg:TaskObject" => ("6291e9b3-8df5-44e1-b6b2-d9fe008016c0", Some("TaskObject.")),
+        "cfg:TaskRef" => ("6291e9b3-8df5-44e1-b6b2-d9fe008016c0", Some("TaskRef.")),
+        "cfg:TaskObject" => ("f2e2c026-7780-42d0-8008-4d5ba4a2432e", Some("TaskObject.")),
         "cfg:ConstantValueManager" => (
             "cc48cafe-e438-41a6-a8fc-b4e5abc0f313",
             Some("ConstantValueManager."),
@@ -1987,7 +1987,28 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                     let col_ty = match classify_form_table_or_tree(cfg, &c.ty.types) {
                         TableOrTreeKind::CompositeExcluded => continue,
                         TableOrTreeKind::Monotype { is_tree: col_tree } => {
-                            push_empty_collection(&mut d, format!("{path}.{}", c.name), col_tree)
+                            let nested = format!("{item}.{}", c.name);
+                            let kind = push_empty_collection(&mut d, nested.clone(), col_tree);
+                            let table = format!("{}.{}", a.name, c.name);
+                            let nested_item = format!("{nested}.item");
+                            for (t, column, column_id, ty) in additional_columns(&text) {
+                                if t != table {
+                                    continue;
+                                }
+                                let ty = form_type(cfg, &ty)?;
+                                if let Some(st) =
+                                    d.structures.iter_mut().find(|s| s.name == nested_item)
+                                {
+                                    st.fields.push(Field {
+                                        id: format!("{column_id}:{ADDED_COLUMN}"),
+                                        name: Some(column),
+                                        name_ru: None,
+                                        read_only: false,
+                                        ty: FieldKind::Value(ty),
+                                    });
+                                }
+                            }
+                            kind
                         }
                         TableOrTreeKind::Other => FieldKind::Value(form_type(cfg, &c.ty)?),
                     };
@@ -2361,9 +2382,78 @@ impl<K: Eq + std::hash::Hash, V: Clone> ConfigCache<K, V> {
 pub(crate) fn mdconf_form_xml_cached(cfg: &Configuration, id: brace::Guid) -> Option<Arc<str>> {
     static CACHE: ConfigCache<brace::Guid, Option<Arc<str>>> = ConfigCache::new();
     CACHE.get_or_insert_with(cfg, id, || {
-        mdconf::forms::form_xml(cfg, id)
-            .map(|(text, _, _)| Arc::from(text.trim_start_matches('\u{feff}')))
+        mdconf::forms::form_xml(cfg, id).map(|(text, _, _)| {
+            let text = text.trim_start_matches('\u{feff}');
+            match stored_form(cfg, id) {
+                Some(stored) => Arc::from(with_stored_composer_paths(text, &stored.paths)),
+                None => Arc::from(text),
+            }
+        })
     })
+}
+
+pub(crate) fn with_stored_composer_paths(
+    text: &str,
+    stored: &[(i64, String, Vec<String>)],
+) -> String {
+    let named: Vec<(String, String)> = stored
+        .iter()
+        .filter_map(|(item, attr, steps)| {
+            let [composer, settings, part, rest @ ..] = steps.as_slice() else {
+                return None;
+            };
+            if composer != REPORT_COMPOSER || part != "1" {
+                return None;
+            }
+            let settings = match settings.as_str() {
+                "0" => "Settings",
+                "2" => "FixedSettings",
+                _ => return None,
+            };
+            let column = match rest {
+                [] => String::new(),
+                [n] => format!(".{}", super::elements::filter_column_name(n.parse().ok()?)?),
+                _ => return None,
+            };
+            Some((
+                item.to_string(),
+                format!("{attr}.SettingsComposer.{settings}.Filter{column}"),
+            ))
+        })
+        .collect();
+    if named.is_empty() {
+        return text.to_string();
+    }
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return text.to_string();
+    };
+    let mut inserts: Vec<(usize, &str)> = doc
+        .descendants()
+        .filter(|n| {
+            n.is_element()
+                && (n.tag_name().name().ends_with("Field") || n.tag_name().name() == "Table")
+        })
+        .filter(|n| {
+            !n.children()
+                .any(|c| c.is_element() && c.tag_name().name() == "DataPath")
+        })
+        .filter_map(|n| {
+            let id = n.attribute("id")?;
+            let (_, path) = named.iter().find(|(i, _)| i == id)?;
+            let start = n.range().start;
+            let end = start + text.get(start..)?.find('>')? + 1;
+            (!text.get(start..end)?.ends_with("/>")).then_some((end, path.as_str()))
+        })
+        .collect();
+    inserts.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+    let mut out = text.to_string();
+    for (at, path) in inserts {
+        let mut el = String::from("<DataPath>");
+        super::xml::escape(path, &mut el);
+        el.push_str("</DataPath>");
+        out.insert_str(at, &el);
+    }
+    out
 }
 
 pub(crate) fn stored_field_map(
@@ -2386,6 +2476,17 @@ pub(crate) fn stored_field_map(
             .find(|(a, _)| crate::names::same(a, attr))
             .map(|(_, f)| f.clone())),
     }
+}
+
+pub(crate) fn stored_form(
+    cfg: &Configuration,
+    id: brace::Guid,
+) -> Option<Arc<mdconf::forms::StoredForm>> {
+    static CACHE: ConfigCache<brace::Guid, Option<Arc<mdconf::forms::StoredForm>>> =
+        ConfigCache::new();
+    CACHE.get_or_insert_with(cfg, id, || {
+        mdconf::forms::stored_form(cfg, id).map(Arc::new)
+    })
 }
 
 pub(crate) fn stored_navigator_ext_tooltip(cfg: &Configuration, id: brace::Guid) -> Option<String> {

@@ -24,6 +24,9 @@ pub trait ExecHost: BindHost {
     fn check_txn(&self) -> Result<(), HostError>;
     fn runtime_failed(&self);
     fn presentation(&self, p: &PresentationInput) -> Result<QStr, HostError>;
+    fn presentation_of_missing(&self, _: &PresentationInput) -> Option<Result<QStr, HostError>> {
+        None
+    }
     fn lock_for_update(&self, tables: &[TableId]) -> Result<(), HostError>;
     fn lock_for_read(&self, tables: &[TableId]) -> Result<(), HostError>;
     fn lang(&self) -> Lang;

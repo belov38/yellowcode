@@ -4,6 +4,7 @@
 )]
 
 mod args;
+mod assign;
 mod attribute;
 mod chart;
 mod commands;
@@ -21,6 +22,7 @@ mod open;
 pub mod proto;
 pub mod replay;
 pub mod scenario;
+mod state_presentation;
 
 pub use form::{AddedAttribute, AttributeChanges, ServerFormObject};
 pub use open::{

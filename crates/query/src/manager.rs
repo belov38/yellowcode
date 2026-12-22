@@ -239,6 +239,7 @@ impl Table {
                         totals: None,
                     }),
                     None,
+                    None,
                 )
             } else {
                 columns::columns(ex, host, &cols, true)

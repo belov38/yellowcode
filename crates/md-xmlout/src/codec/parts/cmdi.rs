@@ -250,7 +250,10 @@ pub fn convert_homepage(cfg: &Configuration, t: &Node) -> R<String> {
         w.open(cn, &[]);
         for it in items {
             let fu = txt(at(at(it, 1)?, 1)?)?;
-            let fname = cx.name(fu).ok_or("form")?;
+            if Guid::parse(fu).is_none() {
+                return Err("form");
+            }
+            let fname = cx.name(fu).unwrap_or(fu);
             w.open("Item", &[]);
             w.leaf("Form", Some(fname), &[]);
             w.leaf("Height", Some(txt(at(it, 2)?)?), &[]);

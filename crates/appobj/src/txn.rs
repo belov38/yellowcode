@@ -141,6 +141,7 @@ pub struct CallTxn {
     control: Cell<Option<LockControl>>,
     refused_commit: RefCell<Option<String>>,
     options_changed: Cell<bool>,
+    option_keys: RefCell<Vec<Vec<ibschema::values::Uuid16>>>,
     serial: Cell<u64>,
     log: RefCell<Option<TxnLog>>,
     log_serial: Cell<u64>,
@@ -458,10 +459,18 @@ impl CallTxn {
         }
     }
 
-    pub(crate) fn options_changed(&self) {
+    pub(crate) fn options_changed_in(&self, key: Vec<ibschema::values::Uuid16>) {
         if self.depth.get() > 0 {
             self.options_changed.set(true);
+            let mut keys = self.option_keys.borrow_mut();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
         }
+    }
+
+    pub(crate) fn option_keys(&self) -> Vec<Vec<ibschema::values::Uuid16>> {
+        self.option_keys.borrow().clone()
     }
 
     pub(crate) fn options_pending(&self) -> bool {
@@ -470,6 +479,7 @@ impl CallTxn {
 
     pub(crate) fn options_written(&self) {
         self.options_changed.set(false);
+        self.option_keys.borrow_mut().clear();
     }
 
     pub fn check(&self) -> Result<(), TxnError> {
@@ -574,6 +584,7 @@ impl CallTxn {
         self.id.set(0);
         self.control.set(None);
         self.options_changed.set(false);
+        self.option_keys.borrow_mut().clear();
         self.serial.set(0);
     }
 

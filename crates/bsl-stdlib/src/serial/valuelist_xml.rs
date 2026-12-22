@@ -3,7 +3,7 @@ use crate::typedesc::{TypeDescription, new_type_description};
 use crate::xdto::{XdtoCtx, XdtoData};
 use bsl_lib::xdto::QName;
 use bsl_prim::Str;
-use bsl_vm::{Exception, Execution, HostError, Value};
+use bsl_vm::{Exception, Execution, Value};
 
 const CORE: &str = "http://v8.1c.ru/8.1/data/core";
 const XS: &str = "http://www.w3.org/2001/XMLSchema";
@@ -158,7 +158,17 @@ pub(crate) fn read_data(
 ) -> Result<Value, Exception> {
     preflight(ex, ctx, data)?;
     let props = object(data, "ValueListType").ok_or_else(|| ctx.mismatch(ex))?;
-    if !shape(props, &["valueType", "lastId", "item"]) {
+    let (list_fields, item_fields): (&[&str], &[&str]) = match mode {
+        RestoreMode::Xml => (
+            &["valueType", "availableValues", "lastId", "item"],
+            &["value", "presentation", "checkState", "picture", "id"],
+        ),
+        RestoreMode::Json => (
+            &["valueType", "lastId", "item"],
+            &["value", "presentation", "checkState", "id"],
+        ),
+    };
+    if !shape(props, list_fields) {
         return Err(ctx.mismatch(ex));
     }
     let policy_data = single(props, "valueType").ok_or_else(|| ctx.mismatch(ex))?;
@@ -180,8 +190,7 @@ pub(crate) fn read_data(
     let mut ids = crate::collections::vec_with_capacity(ex, items.len() as u64)?;
     for item in items {
         let p = object(item, "ValueListItemType").ok_or_else(|| ctx.mismatch(ex))?;
-        if !shape(p, &["value", "presentation", "checkState", "id"]) || single(p, "value").is_none()
-        {
+        if !shape(p, item_fields) || single(p, "value").is_none() {
             return Err(ctx.mismatch(ex));
         }
         if let Some(presentation) = single(p, "presentation")
@@ -281,6 +290,19 @@ pub(crate) fn read_data(
                 _ => return Err(ctx.mismatch(ex)),
             };
             let check = single(p, "checkState").and_then(|d| integer(d, &["decimal"])) == Some(1);
+            let picture = match single(p, "picture") {
+                Some(d) => {
+                    ctx.enter(ex, false)?;
+                    let v = ctx.from_data(ex, d);
+                    ctx.leave();
+                    let v = v?;
+                    if !crate::ui::picture::is_picture(&v) {
+                        return Err(ctx.mismatch(ex));
+                    }
+                    v
+                }
+                None => Value::Undefined,
+            };
             let id = match ids[index] {
                 Some(id) => id as u64,
                 None => index as u64,
@@ -295,12 +317,33 @@ pub(crate) fn read_data(
                 let retained = ex.measure_retained_lenient(scratch, |visit| {
                     visit.value(&Value::Object(list.clone()))?;
                     visit.value(&value)?;
+                    visit.value(&picture)?;
                     visit.string(&presentation)
                 })?;
                 ctx.replace_read_live(ex, held, retained)?;
                 held = retained;
             }
-            list.serial_push(id, value, presentation, check);
+            list.serial_push_with_picture(id, value, presentation, check, picture);
+        }
+        if let Some(d) = single(props, "availableValues") {
+            ctx.enter(ex, false)?;
+            let available = ctx.from_data(ex, d);
+            ctx.leave();
+            let available = available?;
+            if !available
+                .as_object()
+                .is_some_and(|o| o.as_any().downcast_ref::<ValueList>().is_some())
+            {
+                return Err(ctx.mismatch(ex));
+            }
+            let scratch = ctx.read_scratch(held);
+            let retained = ex.measure_retained_lenient(scratch, |visit| {
+                visit.value(&Value::Object(list.clone()))?;
+                visit.value(&available)
+            })?;
+            ctx.replace_read_live(ex, held, retained)?;
+            held = retained;
+            list.serial_available(available);
         }
         Ok(Value::Object(list.clone()))
     })();
@@ -344,23 +387,21 @@ pub(crate) fn xml_data(
     let held = snapshot.items.len().saturating_mul(2).saturating_add(1);
     ctx.hold(ex, held)?;
     let result = (|| {
-        if !matches!(snapshot.available, Value::Undefined)
-            || snapshot
-                .items
-                .iter()
-                .any(|item| !matches!(item.picture, Value::Undefined))
-        {
-            return Err(ex.error(HostError::not_implemented(
-                "СписокЗначений",
-                "Запись XML картинки или доступных значений",
-            )));
-        }
         ctx.account(ex, (snapshot.items.len() as u64).saturating_mul(4096))?;
         let policy = snapshot
             .policy
             .take()
             .unwrap_or_else(|| TypeDescription::new(&[], None, None, None, None, ex.runtime()));
         let value_type = ctx.to_data(ex, &new_type_description(policy))?;
+        let available = match &snapshot.available {
+            Value::Undefined => None,
+            v => {
+                ctx.enter(ex, false)?;
+                let d = ctx.to_data(ex, v);
+                ctx.leave();
+                Some(d?)
+            }
+        };
         list.serial_check_revision(ex, snapshot.revision)?;
         let last_id = i64::try_from(snapshot.next_id).map_err(|_| ex.out_of_memory())? - 1;
         let last_id = ctx.to_data(ex, &Value::from(last_id))?;
@@ -391,6 +432,14 @@ pub(crate) fn xml_data(
             if item.check {
                 props.push(field("checkState", ctx.to_data(ex, &Value::from(1i64))?));
             }
+            if !matches!(item.picture, Value::Undefined)
+                && !crate::ui::picture::is_empty_picture(&item.picture)
+            {
+                ctx.enter(ex, false)?;
+                let picture = ctx.to_data(ex, &item.picture);
+                ctx.leave();
+                props.push(field("picture", picture?));
+            }
             let id = i64::try_from(item.id).map_err(|_| ex.out_of_memory())?;
             props.push(field("id", ctx.to_data(ex, &Value::from(id))?));
             items.push(XdtoData::Object {
@@ -399,7 +448,11 @@ pub(crate) fn xml_data(
             });
         }
         list.serial_check_revision(ex, snapshot.revision)?;
-        let mut props = vec![field("valueType", value_type), field("lastId", last_id)];
+        let mut props = vec![field("valueType", value_type)];
+        if let Some(available) = available {
+            props.push(field("availableValues", available));
+        }
+        props.push(field("lastId", last_id));
         if !items.is_empty() {
             props.push(("item".into(), items));
         }

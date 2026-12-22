@@ -108,7 +108,7 @@ pub(crate) fn catalog(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableRo
         let toks = [F(f::OWNER_ID), F(f::DESCRIPTION), F(f::ID)];
         b.rule(cx, names, "OwnerDescr", true, &toks, None)?;
     }
-    if cx.folders && !folders_on_top(cx) && owners {
+    if cx.folders && !folders_on_top(cx) && owners && (code || !descr) {
         return Err(Error::Unsupported(format!(
             "{}: an owned hierarchy with the folders not on top, not observed",
             cx.full_name
@@ -415,12 +415,19 @@ fn sections(cx: &Ctx, names: &mut Names, owner: &str) -> Result<Vec<(Table, Tabl
             b.item(fl, a.id, at);
         }
         for a in attrs.iter().filter(|a| indexed_in(cx, a)) {
-            if add_order(a) {
-                if matches!(cx.kind, MdKind::Catalog | MdKind::Document)
-                    && !cx.md.filter_items.contains(&a.id)
-                {
+            if add_order(a) && matches!(cx.kind, MdKind::Catalog | MdKind::Document) {
+                if !cx.md.filter_items.contains(&a.id) {
                     continue;
                 }
+                if cx.kind == MdKind::Catalog {
+                    return Err(Error::Unsupported(format!(
+                        "{}.{}: an attribute of a tabular section indexed with additional order in a filter \
+                         criterion",
+                        cx.full_name,
+                        cx.child_name(a)
+                    )));
+                }
+            } else if add_order(a) {
                 return Err(Error::Unsupported(format!(
                     "{}.{}: an attribute of a tabular section indexed with additional order",
                     cx.full_name,

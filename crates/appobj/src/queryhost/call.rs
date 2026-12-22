@@ -27,6 +27,7 @@ pub(crate) struct QueryCallState {
     active: Cell<bool>,
     cancel: Arc<AtomicBool>,
     txn: Rc<CallTxn>,
+    balance_counters: Arc<query_exec::vt_cache::BalanceCounters>,
 }
 impl QueryCallState {
     pub(crate) fn new(app: Weak<Application>, txn: Rc<CallTxn>) -> Rc<Self> {
@@ -35,6 +36,7 @@ impl QueryCallState {
             active: Cell::new(true),
             cancel: Arc::new(AtomicBool::new(false)),
             txn,
+            balance_counters: Arc::default(),
         })
     }
     pub(crate) fn end(&self) {
@@ -68,6 +70,11 @@ impl QueryHostProvider for CallQueryProvider {
             .map(|c| c.cancel.clone())
             .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
         let txn = call.as_ref().map(|c| c.txn.clone());
+        let performers = if call.is_some() {
+            performers(&self.app, ex)
+        } else {
+            Vec::new()
+        };
         let host = CallQueryHost {
             provider: self,
             call,
@@ -75,6 +82,7 @@ impl QueryHostProvider for CallQueryProvider {
                 user,
                 privileged: ex.effective_flags().privileged,
                 app: self.app.clone(),
+                performers: std::sync::Mutex::new(performers),
             },
             cancel,
             mem_limit: ex
@@ -87,11 +95,13 @@ impl QueryHostProvider for CallQueryProvider {
                 bsl_vm::Lang::En => query_syntax::Lang::En,
             },
             snapshot: OnceCell::new(),
+            snapshot_epoch: Cell::new(None),
             txn: txn.as_deref(),
             own: OnceCell::new(),
             touched: Cell::new(false),
             day: crate::aggregates::stats::session_day(ex),
             pending: RefCell::new(None),
+            querying_handlers: Cell::new(0),
         };
         f(ex, &host);
     }
@@ -101,6 +111,50 @@ struct SessionView {
     user: Option<SessionUser>,
     privileged: bool,
     app: Arc<Application>,
+    performers: std::sync::Mutex<Vec<(String, Option<QValue>)>>,
+}
+
+fn performers(app: &Arc<Application>, ex: &mut Execution) -> Vec<(String, Option<QValue>)> {
+    let names: Vec<String> = app
+        .model()
+        .config
+        .of_kind(md_model::MdKind::Task)
+        .filter_map(|t| match t.prop("CurrentPerformer") {
+            Some(md_model::Value::Ref(r)) => {
+                r.name.strip_prefix("SessionParameter.").map(str::to_owned)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut out: Vec<(String, Option<QValue>)> = Vec::new();
+    for n in names {
+        if out.iter().any(|(x, _)| x == &n) {
+            continue;
+        }
+        let v = crate::session::session_param_if_set(app, ex, &n)
+            .ok()
+            .flatten()
+            .as_ref()
+            .and_then(performer_value);
+        out.push((n, v));
+    }
+    out
+}
+fn performer_value(v: &Value) -> Option<QValue> {
+    let obj = match v {
+        Value::Bool(b) => return Some(QValue::Bool(*b)),
+        Value::String(s) => return Some(QValue::String(QStr::from_str(&s.to_string_lossy()))),
+        Value::Number(n) => return Some(QValue::Number(n.clone())),
+        Value::Object(obj) => obj,
+        _ => return None,
+    };
+    let r = obj
+        .as_any()
+        .downcast_ref::<crate::values::refs::RefObject>()?;
+    Some(QValue::Ref {
+        table: r.table_number()?,
+        id: r.r.id.0,
+    })
 }
 impl SessionView {
     fn admitted(&self) -> bool {
@@ -198,8 +252,22 @@ impl AccessPolicy for SessionView {
     }
 }
 impl SessionValues for SessionView {
-    fn session_param(&self, _: &str) -> Result<QValue, HostError> {
-        Err(HostError::new("Q7e-BindDemandResume / P0 + P6"))
+    fn session_param(&self, name: &str) -> Result<QValue, HostError> {
+        let folded = bsl_prim::fold_name(name);
+        match self
+            .performers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(n, _)| bsl_prim::fold_name(n) == folded)
+        {
+            Some((_, Some(v))) => Ok(v.clone()),
+            Some((n, None)) => Err(HostError::new(format!(
+                "Не реализовано в реплике (Запрос: параметр сеанса {n} текущего исполнителя задачи не установлен до \
+                 запроса)"
+            ))),
+            None => Err(HostError::new("Q7e-BindDemandResume / P0 + P6")),
+        }
     }
     fn separators(&self) -> Result<Vec<query_ir::SeparatorFilter>, HostError> {
         Ok(Vec::new())
@@ -216,16 +284,34 @@ struct CallQueryHost<'a> {
     mem_limit: u64,
     lang: query_syntax::Lang,
     snapshot: OnceCell<Result<Box<dyn ReadTxn + Send>, StoreError>>,
+    snapshot_epoch: Cell<Option<u64>>,
     txn: Option<&'a CallTxn>,
     own: OnceCell<Option<Ref<'a, Box<dyn WriteTxn>>>>,
     touched: Cell<bool>,
     day: Option<ibschema::DateTime>,
     pending: RefCell<Option<bsl_vm::Exception>>,
+    querying_handlers: Cell<u32>,
 }
 fn later(what: &'static str, stage: &'static str) -> ExecError {
     ExecError::Later { what, stage }
 }
 impl<'a> CallQueryHost<'a> {
+    fn vt_cache(&self) -> Option<query_exec::vt_cache::VtCacheView> {
+        let counters = self.call.as_ref().map(|c| c.balance_counters.clone());
+        let epoch = self.snapshot_epoch.get();
+        let cache = match epoch {
+            Some(_) if QueryHost::txn(self).is_none() => Some(self.provider.app.vt_cache().clone()),
+            _ => None,
+        };
+        if cache.is_none() && counters.is_none() {
+            return None;
+        }
+        Some(query_exec::vt_cache::VtCacheView::new(
+            cache,
+            epoch.unwrap_or(0),
+            counters,
+        ))
+    }
     fn own_writer(&self) -> Option<&Ref<'a, Box<dyn WriteTxn>>> {
         let txn = self.txn?;
         self.own.get_or_init(|| txn.writer_ref()).as_ref()
@@ -329,6 +415,40 @@ impl QueryHost for CallQueryHost<'_> {
     fn prepare_execution(&self, _: &mut Execution) -> Result<(), ExecError> {
         self.ready()
     }
+    fn prepare_text(&self, ex: &mut Execution, text: &str) -> Result<(), ExecError> {
+        let folded = bsl_prim::fold_name(text);
+        if !folded.contains(&bsl_prim::fold_name("ЗадачиПоИсполнителю"))
+            && !folded.contains(&bsl_prim::fold_name("TasksByExecutive"))
+        {
+            return Ok(());
+        }
+        let unset: Vec<String> = self
+            .session
+            .performers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, v)| v.is_none())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in unset {
+            let v = crate::session::read_session_param(&self.provider.app, ex, &name)
+                .ok()
+                .flatten();
+            let q = v.as_ref().and_then(performer_value);
+            if let Some((_, slot)) = self
+                .session
+                .performers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter_mut()
+                .find(|(n, _)| *n == name)
+            {
+                *slot = q;
+            }
+        }
+        Ok(())
+    }
     fn admit_batch(
         &self,
         batch: &query_syntax::ast::Batch,
@@ -342,6 +462,11 @@ impl QueryHost for CallQueryHost<'_> {
     }
     fn schema(&self) -> &query_ir::schema::SchemaOwner {
         &self.provider.ctx.schema
+    }
+    fn source_fields_off(&self, ex: &mut Execution, fields: &[query::SourceField]) -> Vec<bool> {
+        let set = super::fo_fields::OffSet::new(&self.provider.app, ex);
+        let schema = &self.provider.ctx.schema;
+        fields.iter().map(|s| set.source_off(schema, s)).collect()
     }
     fn storage(&self) -> &StorageBinding {
         &self.provider.ctx.binding
@@ -370,13 +495,20 @@ impl QueryHost for CallQueryHost<'_> {
         }
         if let Some(own) = self.own_writer() {
             let txn: &dyn ReadTxn = &***own;
-            return Box::new(StoreSource::new(txn, self.map()));
+            return Box::new(StoreSource::new(txn, self.map()).with_vt_cache(self.vt_cache()));
         }
-        match self
-            .snapshot
-            .get_or_init(|| self.provider.app.store().read())
-        {
-            Ok(txn) => Box::new(StoreSource::new(&**txn, self.map())),
+        match self.snapshot.get_or_init(|| {
+            let app = &self.provider.app;
+            let before = app.write_epoch();
+            let txn = app.store().read();
+            let after = app.write_epoch();
+            self.snapshot_epoch
+                .set((txn.is_ok() && before == after).then_some(before));
+            txn
+        }) {
+            Ok(txn) => {
+                Box::new(StoreSource::new(&**txn, self.map()).with_vt_cache(self.vt_cache()))
+            }
             Err(e) => {
                 let error = match e {
                     StoreError::Memory(m) => ExecError::Memory(*m),
@@ -431,20 +563,36 @@ impl QueryHost for CallQueryHost<'_> {
         if let Some(s) = super::presentation::text(&self.provider.app, ex, p) {
             return Ok(s);
         }
-        match super::presentation::with_handler(&self.provider.app, ex, p) {
+        let runs = self
+            .call
+            .as_ref()
+            .map(|c| c.balance_counters.computed.load(Ordering::Relaxed));
+        let got = super::presentation::with_handler(&self.provider.app, ex, p);
+        self.count_querying_handler(runs, p)?;
+        match got {
             Some(Ok(s)) => Ok(s),
-            Some(Err(e)) => {
-                let x = match e {
-                    bsl_vm::CallError::Exc(x) => x,
-                    bsl_vm::CallError::Host(h) => ex.error(h),
-                };
-                *self.pending.borrow_mut() = Some(x);
-                let mut error =
-                    HostError::new("ПРЕДСТАВЛЕНИЕ: исключение обработчика представления");
-                error.payload = Some(Arc::new(query::PresentationException));
-                Err(error)
-            }
-            None => Err(HostError::new("Q7e-PresentationSnapshot / Q7c + P6")),
+            Some(Err(e)) => Err(self.handler_failed(ex, e)),
+            None => Err(HostError::new(PRESENTATION_REFUSAL)),
+        }
+    }
+    fn presentation_of_missing(
+        &self,
+        ex: &mut Execution,
+        p: &PresentationInput,
+    ) -> Option<Result<QStr, HostError>> {
+        use super::presentation::PresentationFailure;
+        let runs = self
+            .call
+            .as_ref()
+            .map(|c| c.balance_counters.computed.load(Ordering::Relaxed));
+        let got = super::presentation::missing(&self.provider.app, ex, p)?;
+        if let Err(e) = self.count_querying_handler(runs, p) {
+            return Some(Err(e));
+        }
+        match got {
+            Ok(text) => text.map(Ok),
+            Err(PresentationFailure::Refused) => Some(Err(HostError::new(PRESENTATION_REFUSAL))),
+            Err(PresentationFailure::Call(e)) => Some(Err(self.handler_failed(ex, e))),
         }
     }
     fn take_exception(&self) -> Option<bsl_vm::Exception> {
@@ -516,6 +664,57 @@ impl QueryHost for CallQueryHost<'_> {
             table,
             id: r.r.id.0,
         }))
+    }
+}
+
+const PRESENTATION_REFUSAL: &str = "Q7e-PresentationSnapshot / Q7c + P6";
+
+const QUERYING_HANDLERS_MAX: u32 = 100;
+
+impl CallQueryHost<'_> {
+    fn count_querying_handler(
+        &self,
+        runs: Option<u64>,
+        p: &PresentationInput,
+    ) -> Result<(), HostError> {
+        let (Some(call), Some(runs)) = (&self.call, runs) else {
+            return Ok(());
+        };
+        if call.balance_counters.computed.load(Ordering::Relaxed) == runs {
+            return Ok(());
+        }
+        let n = self.querying_handlers.get() + 1;
+        self.querying_handlers.set(n);
+        if n <= QUERYING_HANDLERS_MAX {
+            return Ok(());
+        }
+        let app = &self.provider.app;
+        let name = match &p.reference {
+            QValue::Ref { table, .. } => app.model().obj_of_ref_number(*table).map(|o| {
+                let def = app.model().obj(o);
+                format!(
+                    "{}.{}",
+                    def.kind.name(platform_catalog::messages::Lang::Ru),
+                    def.name
+                )
+            }),
+            _ => None,
+        };
+        Err(HostError::new(format!(
+            "Не реализовано в реплике (ПРЕДСТАВЛЕНИЕ в запросе: обработчик представления {} читает остатки \
+             регистра бухгалтерии больше чем для {QUERYING_HANDLERS_MAX} ссылок одного запроса)",
+            name.unwrap_or_default()
+        )))
+    }
+    fn handler_failed(&self, ex: &mut Execution, e: bsl_vm::CallError) -> HostError {
+        let x = match e {
+            bsl_vm::CallError::Exc(x) => x,
+            bsl_vm::CallError::Host(h) => ex.error(h),
+        };
+        *self.pending.borrow_mut() = Some(x);
+        let mut error = HostError::new("ПРЕДСТАВЛЕНИЕ: исключение обработчика представления");
+        error.payload = Some(Arc::new(query::PresentationException));
+        error
     }
 }
 

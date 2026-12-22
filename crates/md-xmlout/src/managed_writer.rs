@@ -178,11 +178,16 @@ impl ManagedXmlWriter {
             Value::Type(value) => self.type_description(tag, value),
             Value::Typed(value) => self.typed(tag, value),
             Value::RefList(values) => {
-                if values.is_empty() {
+                let fo = codec == Codec::FoContent;
+                let mut values = values
+                    .iter()
+                    .filter(|r| !(fo && kept_by_uuid(r)))
+                    .peekable();
+                if values.peek().is_none() {
                     return self.leaf(tag, None, &[]);
                 }
                 self.open(tag, &[])?;
-                let (item, attrs): (&str, &[(&str, &str)]) = if codec == Codec::FoContent {
+                let (item, attrs): (&str, &[(&str, &str)]) = if fo {
                     ("xr:Object", &[])
                 } else {
                     ("xr:Item", &[("xsi:type", "xr:MDObjectRef")])
@@ -346,4 +351,8 @@ fn boolean(value: bool) -> &'static str {
 }
 fn allowed(fixed: bool) -> &'static str {
     if fixed { "Fixed" } else { "Variable" }
+}
+
+fn kept_by_uuid(r: &md_model::MdRef) -> bool {
+    r.id.is_some_and(|g| r.name.eq_ignore_ascii_case(&g.to_string()))
 }

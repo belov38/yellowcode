@@ -224,6 +224,8 @@ impl OpenedForm {
                         "false" => Some(Value::Bool(false)),
                         _ => None,
                     }
+                } else if ty.is_empty() && xml::has_xsi_type(v) {
+                    xml::value_of(v).ok()
                 } else {
                     None
                 };
@@ -319,6 +321,15 @@ pub fn query_request_values_raw(
     params: &[(String, Value)],
     raw: &[(String, String)],
 ) -> Result<Vec<u8>, ReportError> {
+    query_request_values_url(key, params, raw, None)
+}
+
+pub fn query_request_values_url(
+    key: &str,
+    params: &[(String, Value)],
+    raw: &[(String, String)],
+    url: Option<&str>,
+) -> Result<Vec<u8>, ReportError> {
     let mut prms = String::new();
     if !params.is_empty() || !raw.is_empty() {
         prms.push_str("<prms>");
@@ -342,9 +353,17 @@ pub fn query_request_values_raw(
     } else {
         "key"
     };
+    let url = match url {
+        None => String::new(),
+        Some("") => "<urlValue xsi:type=\"xs:string\"/>".to_string(),
+        Some(u) => format!(
+            "<urlValue xsi:type=\"xs:string\">{}</urlValue>",
+            xml::escape_text(u)
+        ),
+    };
     Ok(format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request {}><{tag}>{}</{tag}>{prms}<mw>0</mw><mh>0</mh>\
-         <pres>false</pres><trdata>false</trdata></request>",
+         <pres>false</pres>{url}<trdata>false</trdata></request>",
         namespaces(&[]),
         xml::escape_text(key)
     )

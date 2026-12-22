@@ -25,7 +25,11 @@ pub(crate) struct Fields(RefCell<Vec<(String, Value)>>);
 
 impl Fields {
     fn find(&self, name: &str) -> Option<usize> {
-        self.0.borrow().iter().position(|(n, _)| same(n, name))
+        let fields = self.0.borrow();
+        fields.iter().position(|(n, _)| same(n, name)).or_else(|| {
+            let other = other_name(name)?;
+            fields.iter().position(|(n, _)| same(n, other))
+        })
     }
     fn get(&self, i: usize) -> Option<Value> {
         self.0.borrow().get(i).map(|(_, v)| v.clone())
@@ -90,7 +94,10 @@ pub struct FormColl {
     tree: bool,
     parent: Option<Weak<FormRow>>,
     section: Cell<bool>,
+    nested: RefCell<Vec<(String, Columns)>>,
 }
+
+type Columns = Vec<(String, Value)>;
 
 const LINE_NUMBER: MemberId = MemberId(u32::MAX);
 
@@ -121,6 +128,19 @@ impl FormColl {
     pub(crate) fn set_column_types(&self, types: Vec<(String, Value)>) {
         *self.types.borrow_mut() = types;
     }
+
+    fn column_type(&self, name: &str) -> Option<bsl_stdlib::TypeDescription> {
+        let own = self
+            .types
+            .borrow()
+            .iter()
+            .find(|(n, _)| same(n, name))
+            .and_then(|(_, t)| bsl_stdlib::type_description_of(t));
+        own.or_else(|| {
+            let row = self.parent.as_ref()?.upgrade()?;
+            row.owner.upgrade()?.column_type(name)
+        })
+    }
 }
 
 fn coll_in(
@@ -146,6 +166,7 @@ fn coll_in(
         tree,
         parent,
         section: Cell::new(false),
+        nested: RefCell::new(Vec::new()),
     })
 }
 
@@ -164,6 +185,20 @@ impl FormColl {
         }
     }
 
+    pub(crate) fn set_nested(&self, name: &str, columns: Vec<(String, Value)>) {
+        let mut nested = self.nested.borrow_mut();
+        nested.retain(|(n, _)| !same(n, name));
+        nested.push((name.to_string(), columns));
+    }
+
+    fn nested_coll(&self, name: &str) -> Option<Rc<FormColl>> {
+        self.nested
+            .borrow()
+            .iter()
+            .find(|(n, _)| same(n, name))
+            .map(|(_, cols)| new_coll_with(cols.clone(), false))
+    }
+
     pub(crate) fn has_column(&self, name: &str) -> bool {
         self.columns.borrow().iter().any(|c| same(c, name))
     }
@@ -177,10 +212,11 @@ impl FormColl {
             .iter()
             .enumerate()
             .map(|(k, c)| {
-                (
-                    c.clone(),
-                    self.defaults.borrow().get(k).cloned().unwrap_or_default(),
-                )
+                let v = match self.nested_coll(c) {
+                    Some(n) => Value::Object(n),
+                    None => self.defaults.borrow().get(k).cloned().unwrap_or_default(),
+                };
+                (c.clone(), v)
             })
             .collect();
         let columns = self.columns.borrow().clone();
@@ -272,6 +308,7 @@ impl FormColl {
             tree: true,
             parent: None,
             section: Cell::new(false),
+            nested: RefCell::new(self.nested.borrow().clone()),
         });
         *self.view.borrow_mut() = Some(v.clone());
         v
@@ -668,6 +705,15 @@ impl FormColl {
             let row = self.add(None);
             for c in &taken {
                 let v = ex.get_member(&src, c)?;
+                if let Some(Value::Object(o)) = row.fields.value(c)
+                    && let Some(nested) = o.as_any().downcast_ref::<FormColl>()
+                    && self.nested_coll(c).is_some()
+                {
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        nested.load(ex, &v)?;
+                    }
+                    continue;
+                }
                 row.put(c, v);
             }
         }
@@ -782,6 +828,13 @@ impl HostObject for FormColl {
 }
 
 impl FormRow {
+    fn typed(&self, ex: &mut Execution, name: &str, v: Value) -> CallResult<Value> {
+        match self.owner.upgrade().and_then(|c| c.column_type(name)) {
+            Some(td) => Ok(crate::assign::to_field_type(ex, &td, v)?),
+            None => Ok(v),
+        }
+    }
+
     fn line_number(&self) -> Option<i64> {
         let owner = self.owner.upgrade()?;
         if !owner.section.get() {
@@ -835,7 +888,12 @@ impl HostObject for FormRow {
         }
         fields_get(&self.fields, self.t, m)
     }
-    fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        let name = own_index(m).and_then(|i| self.fields.0.borrow().get(i).map(|(n, _)| n.clone()));
+        let v = match name {
+            Some(n) => self.typed(ex, &n, v)?,
+            None => v,
+        };
         fields_set(&self.fields, self.t, m, v)
     }
     fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
@@ -874,6 +932,7 @@ impl HostObject for FormRow {
         }
         match self.fields.find(&name) {
             Some(i) => {
+                let v = self.typed(ex, &name, v)?;
                 self.fields.set(i, v);
                 Ok(())
             }
@@ -985,7 +1044,7 @@ fn is_value_tree(v: &Value) -> bool {
     matches!(v, Value::Object(o) if crate::names::type_id("ДеревоЗначений") == HostObject::type_id(&**o))
 }
 
-fn is_value_table(v: &Value) -> bool {
+pub(crate) fn is_value_table(v: &Value) -> bool {
     matches!(v, Value::Object(o) if crate::names::type_id("ТаблицаЗначений") == HostObject::type_id(&**o))
 }
 
@@ -1134,7 +1193,10 @@ fn to_form_read(ex: &mut Execution, v: &Value, source: Option<&Value>) -> Result
         }
         fields.push((REPORT_TYPE_ID.to_string(), Value::from(id.as_str())));
     }
-    Ok(Value::Object(new_struct(fields, Some(v.clone()))))
+    Ok(Value::Object(new_struct(
+        fields,
+        Some(appobj::objects::instance_value(v)),
+    )))
 }
 
 pub(crate) fn has_source_key(data: &Value) -> bool {
@@ -1163,6 +1225,26 @@ pub(crate) fn set_source_key(data: &Value, key: Value) -> bool {
 }
 
 const MOVEMENTS: &str = "Движения";
+
+fn other_name(name: &str) -> Option<&'static str> {
+    const PLATFORM: &[(&str, &str)] = &[
+        (REPORT_COMPOSER, "SettingsComposer"),
+        (REPORT_TYPE_ID, "ReportObjectTypeID"),
+    ];
+    PLATFORM
+        .iter()
+        .copied()
+        .chain(appobj::model::StdAttr::ALL.iter().map(|a| a.names()))
+        .find_map(|(ru, en)| {
+            if same(name, ru) {
+                Some(en)
+            } else if same(name, en) {
+                Some(ru)
+            } else {
+                None
+            }
+        })
+}
 
 const REPORT_COMPOSER: &str = "КомпоновщикНастроек";
 const REPORT_TYPE_ID: &str = "ИдентификаторТипаОтчета";

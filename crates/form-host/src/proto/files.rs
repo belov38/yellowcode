@@ -259,6 +259,70 @@ pub fn linked_data(ex: &mut Execution, location: &str) -> Result<LinkedData, Str
     })
 }
 
+pub struct TempFile {
+    pub bytes: Vec<u8>,
+    pub content_type: &'static str,
+    pub file_name: String,
+    pub attachment: bool,
+    pub etag: String,
+}
+
+pub fn temp_storage_file(ex: &mut Execution, uuid: &str) -> Result<TempFile, String> {
+    let address = format!("e1cib/tempstorage/{uuid}");
+    let v = ex
+        .call_global(
+            "ПолучитьИзВременногоХранилища",
+            &mut [bsl_vm::Arg::Val(Value::from(address.as_str()))],
+        )
+        .map_err(|e| format!("the temporary storage {address}: {}", super::exc_text(&e)))?;
+    let Some(bytes) = bsl_stdlib::values::binary_data_bytes(&v) else {
+        return Err(format!(
+            "the value of the temporary storage {address} that is not binary data"
+        ));
+    };
+    let svg = bytes
+        .iter()
+        .take(512)
+        .collect::<Vec<_>>()
+        .windows(4)
+        .any(|w| w.iter().map(|b| **b).eq(*b"<svg"));
+    let picture = |t: &'static str, ext: &str| (t, format!("picture.{ext}"), false);
+    let (content_type, file_name, attachment) = if bytes.starts_with(b"\x89PNG") {
+        picture("image/png", "png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        picture("image/jpeg", "jpg")
+    } else if bytes.starts_with(b"GIF8") {
+        picture("image/gif", "gif")
+    } else if bytes.starts_with(b"BM") {
+        picture("image/bmp", "bmp")
+    } else if svg {
+        picture("image/svg+xml", "svg")
+    } else if bytes.starts_with(&[0, 0, 1, 0]) {
+        ("application/octet-stream", "picture.ico".to_string(), true)
+    } else if bytes.starts_with(&[1, 0, 0, 0]) && bytes.get(40..44) == Some(b" EMF") {
+        ("application/octet-stream", "picture.emf".to_string(), true)
+    } else if bytes.starts_with(&[0xd7, 0xcd, 0xc6, 0x9a]) || bytes.starts_with(&[1, 0, 9, 0]) {
+        ("application/octet-stream", "picture.wmf".to_string(), true)
+    } else if bytes.starts_with(b"PK\x03\x04") {
+        ("application/zip", "untitled".to_string(), false)
+    } else if bytes.starts_with(b"%PDF") {
+        ("application/pdf", "untitled".to_string(), false)
+    } else {
+        ("application/octet-stream", "untitled".to_string(), true)
+    };
+    let etag = appobj::md5(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(TempFile {
+        bytes: bytes.to_vec(),
+        content_type,
+        file_name,
+        attachment,
+        etag,
+    })
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {

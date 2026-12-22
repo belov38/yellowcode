@@ -2662,6 +2662,19 @@ impl HostObject for CriterionManager {
                 .is_some_and(|o| Arc::ptr_eq(&o.app, &self.app) && o.name == self.name),
         )
     }
+
+    fn boost_hash(&self) -> Option<i32> {
+        self.app
+            .model()
+            .config
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::FilterCriterion && o.name == self.name)?
+            .generated_types
+            .iter()
+            .find(|g| g.category == "Manager")
+            .map(|g| bsl_prim::boost_hash::uuid(g.type_id.as_bytes()))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

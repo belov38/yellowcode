@@ -10,6 +10,7 @@ use crate::xml::{self, escape_attr, escape_text};
 
 const SHEET_FIX_TABLE: &str = "b34f83ab-1cd7-41b1-89bd-dd0804a47b26";
 const SHEET_SHOW_GROUPS: &str = "b55ad06a-ee91-4435-a747-6f51884772d9";
+const REPORT_COMPACT_VIEW_MODE: &str = "0:45bea91e-d9e5-4756-b5e6-375ab84b6903";
 
 pub(super) const ITEM_TAGS: &[&str] = &[
     "field",
@@ -90,6 +91,8 @@ pub struct FormItem {
     pub width: Option<u32>,
     pub hor_stretch: Option<bool>,
     pub has_back_color: bool,
+    pub sheet_edit: Option<bool>,
+    pub font: Option<Vec<(String, String)>>,
 }
 
 impl FormItem {
@@ -134,6 +137,8 @@ impl FormItem {
             change_row_order: true,
             skip_on_input: false,
             skip_on_input_off: false,
+            sheet_edit: None,
+            font: None,
             tdp_types: Vec::new(),
             single_row: false,
             representation: None,
@@ -276,6 +281,33 @@ pub struct TableCurrent {
     pub filtered_rows: Option<Vec<i64>>,
 }
 
+fn tree_roots_as_refs(current: &mut Current, root_ref: impl Fn(i64) -> Option<crate::value::Ref>) {
+    for t in &mut current.tables {
+        if t.row != Some(Value::Undefined) {
+            continue;
+        }
+        let Some(r) = root_ref(t.id) else {
+            continue;
+        };
+        t.row = Some(Value::Ref(r.clone()));
+        for v in &mut t.selected {
+            if *v == Value::Undefined {
+                *v = Value::Ref(r.clone());
+            }
+        }
+    }
+}
+
+fn tree_roots_of(current: &Current, shows_root: impl Fn(i64) -> bool) -> Vec<i64> {
+    current
+        .tables
+        .iter()
+        .filter(|t| matches!(&t.row, Some(Value::Ref(r)) if r.is_empty()))
+        .filter(|t| shows_root(t.id))
+        .map(|t| t.id)
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListRow {
     pub key: Option<Value>,
@@ -368,6 +400,19 @@ fn plain_attrs(n: Node, skip: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+const M_ATTRS: &[&str] = &[
+    "mdf", "dl", "cba", "coc", "cc", "ce", "fsff", "spm", "rbt", "mn", "dsbl", "fpupg", "clpschg",
+    "rrvm", "ncrrw", "rrw",
+];
+
+const T_CHILDREN: &[&str] = &[
+    "cr", "cp", "cf", "srs", "ers", "dlp", "sbl", "lem", "icpd", "sbcpd", "stcpd",
+];
+
+fn schema_place(order: &[&str], name: &str) -> usize {
+    order.iter().position(|n| *n == name).unwrap_or(order.len())
+}
+
 fn attrs_text(attrs: &[(String, String)]) -> String {
     attrs
         .iter()
@@ -398,6 +443,16 @@ fn id_of(n: Node, name: &str) -> Option<i64> {
 }
 
 impl Dd {
+    pub(super) fn m_attr(&self, name: &str) -> Option<&str> {
+        self.parts.iter().find_map(|p| match p {
+            Part::M { attrs, .. } => attrs
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str()),
+            _ => None,
+        })
+    }
+
     pub(super) fn read(dd: Node) -> Dd {
         Dd::read_typed(dd, &[])
     }
@@ -567,16 +622,17 @@ impl Dd {
         rest: &[(String, String)],
     ) -> String {
         let mut x = format!("<t id=\"{}\"{}>", t.id, attrs_text(attrs));
+        let mut children: Vec<(String, String)> = Vec::new();
         if let Some(r) = &t.row
             && let Ok(v) = xml::value_element("cr", r)
         {
-            x.push_str(&v);
+            children.push(("cr".into(), v));
         }
         if let Some(c) = &t.column {
-            x.push_str(&format!("<cf>{}</cf>", escape_text(c)));
+            children.push(("cf".into(), format!("<cf>{}</cf>", escape_text(c))));
         }
-        x.push_str(&values_xml("srs", &t.selected));
-        x.push_str(&values_xml("ers", &t.expanded));
+        children.push(("srs".into(), values_xml("srs", &t.selected)));
+        children.push(("ers".into(), values_xml("ers", &t.expanded)));
         for (name, raw) in rest {
             let set = match name.as_str() {
                 "cr" => t.row.is_some(),
@@ -585,8 +641,12 @@ impl Dd {
                 _ => false,
             };
             if !set {
-                x.push_str(raw);
+                children.push((name.clone(), raw.clone()));
             }
+        }
+        children.sort_by_key(|(n, _)| schema_place(T_CHILDREN, n));
+        for (_, c) in children {
+            x.push_str(&c);
         }
         x.push_str("</t>");
         x
@@ -601,16 +661,27 @@ impl Dd {
             if locked { " dl=\"true\"" } else { "" }
         );
         let m = |attrs: &[(String, String)], inner: &str| {
-            let ce = cur.item.map_or(String::new(), |c| format!(" ce=\"{c}\""));
-            let attrs: Vec<(String, String)> = attrs
-                .iter()
-                .filter(|(n, _)| n != "mdf" && n != "dl")
-                .cloned()
-                .collect();
+            let mut all: Vec<(String, String)> = Vec::new();
+            if modified {
+                all.push(("mdf".into(), "true".into()));
+            }
+            if locked {
+                all.push(("dl".into(), "true".into()));
+            }
+            if let Some(c) = cur.item {
+                all.push(("ce".into(), c.to_string()));
+            }
+            all.extend(
+                attrs
+                    .iter()
+                    .filter(|(n, _)| n != "mdf" && n != "dl" && n != "ce")
+                    .cloned(),
+            );
+            all.sort_by_key(|(n, _)| schema_place(M_ATTRS, n));
             if inner.is_empty() {
-                format!("<m{flags}{ce}{}/>", attrs_text(&attrs))
+                format!("<m{}/>", attrs_text(&all))
             } else {
-                format!("<m{flags}{ce}{}>{inner}</m>", attrs_text(&attrs))
+                format!("<m{}>{inner}</m>", attrs_text(&all))
             }
         };
         let has_m = self.parts.iter().any(|p| matches!(p, Part::M { .. }));
@@ -706,6 +777,8 @@ fn list_type() -> TypeName {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Given {
+    sheet_edit: Option<bool>,
+    font: Option<Vec<(String, String)>>,
     kind: Option<String>,
     data_path: Option<String>,
     visible: Option<bool>,
@@ -733,6 +806,23 @@ pub(super) struct Given {
     has_back_color: Option<bool>,
     single_row: Option<bool>,
     tdp_types: Option<Vec<String>>,
+    parts_nowhere: Vec<&'static str>,
+}
+
+fn font_attrs(n: Node) -> Vec<(String, String)> {
+    n.attributes()
+        .filter(|a| a.namespace().is_none())
+        .map(|a| {
+            let v = a.value();
+            let v = match (a.name(), v.starts_with('{'), v.split_once(':')) {
+                ("ref", false, Some((prefix, local))) => n
+                    .lookup_namespace_uri(Some(prefix))
+                    .map_or_else(|| v.to_string(), |ns| format!("{{{ns}}}{local}")),
+                _ => v.to_string(),
+            };
+            (a.name().to_string(), v)
+        })
+        .collect()
 }
 
 fn flag(n: Node, name: &str) -> Option<bool> {
@@ -815,6 +905,8 @@ fn given(n: Node) -> Given {
         });
 
     Given {
+        sheet_edit: lf_child(n, "spereadsheetData").and_then(|d| flag(d, "edit")),
+        font: lf_child(n, "fnt").map(font_attrs),
         kind: n.attribute("kind").map(str::to_string),
         data_path: lf_child(n, "propName").and_then(|p| p.text().map(str::to_string)),
         visible: flag(n, "visible"),
@@ -865,8 +957,29 @@ fn given(n: Node) -> Given {
                 .filter(|t| !t.is_empty())
                 .collect()
         }),
+        parts_nowhere: if local(&n) == "table" {
+            TABLE_NOWHERE
+                .iter()
+                .filter(|(a, v, _)| n.attribute(*a) == Some(*v))
+                .map(|(_, _, tag)| *tag)
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
+
+const TABLE_NOWHERE: [(&str, &str, &str); 5] = [
+    ("commandBarLocation", "None", "autoCommandBar"),
+    ("showCommandBar", "false", "autoCommandBar"),
+    (
+        "searchStringLocation",
+        "None",
+        "searchStringRepresentationRef",
+    ),
+    ("viewStatusLocation", "None", "viewStatusRepresentationRef"),
+    ("searchControlLocation", "None", "searchControlRef"),
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum ElemChange {
@@ -928,6 +1041,47 @@ const TABLE_PARTS: [(i64, i64, &str, &str); 12] = [
 
 pub(super) const MAIN_PROP_VARIANT_MODIFIED: u32 = 14;
 pub(super) const MAIN_PROP_USER_SETTINGS_MODIFIED: u32 = 16;
+pub(super) const MAIN_PROP_RESULT_VIEW_MODE: u32 = 27;
+pub(super) const MAIN_PROP_REPORT_FORM_TYPE: u32 = 7;
+pub(super) const MAIN_PROPS_READ: &[u32] = &[
+    MAIN_PROP_REPORT_FORM_TYPE,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    15,
+    17,
+    18,
+    19,
+    22,
+    MAIN_PROP_VARIANT_MODIFIED,
+    MAIN_PROP_USER_SETTINGS_MODIFIED,
+    MAIN_PROP_RESULT_VIEW_MODE,
+];
+
+const NS_ENTERPRISE: &str = "http://v8.1c.ru/8.1/data/enterprise";
+
+fn add_prop_value(v: Node) -> Option<Value> {
+    if let Ok(val) = xml::value_of(v) {
+        return Some(val);
+    }
+    let qname = v.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))?;
+    let (prefix, local) = qname.split_once(':').unwrap_or(("", qname));
+    let ns = v.lookup_namespace_uri(Some(prefix).filter(|p| !p.is_empty()))?;
+    let text = v.text().unwrap_or("").trim();
+    if ns == NS_LF && local == "ReportFormType" && !text.is_empty() {
+        return Some(Value::String(text.to_string()));
+    }
+    if ns != NS_ENTERPRISE || local != "ReportResultViewMode" {
+        return None;
+    }
+    if text.is_empty() {
+        return None;
+    }
+    Some(Value::SysEnum(TypeName::new(ns, local), text.to_string()))
+}
 
 pub(super) fn form_add_prop_values(root: Node, ids: &[u32]) -> Vec<(u32, Value)> {
     let mut out = Vec::new();
@@ -963,7 +1117,7 @@ pub(super) fn form_add_prop_values(root: Node, ids: &[u32]) -> Vec<(u32, Value)>
         let Some(v) = p.children().find(|c| c.is_element() && local(c) == "val") else {
             continue;
         };
-        if let Ok(val) = xml::value_of(v) {
+        if let Some(val) = add_prop_value(v) {
             if let Some((_, slot)) = out.iter_mut().find(|(k, _)| *k == id) {
                 *slot = val;
             } else {
@@ -1003,7 +1157,7 @@ pub(super) fn elements_add_prop_values(body: &[u8], ids: &[u32]) -> Vec<(u32, Va
         let Some(v) = p.children().find(|c| c.is_element() && local(c) == "val") else {
             continue;
         };
-        if let Ok(val) = xml::value_of(v) {
+        if let Some(val) = add_prop_value(v) {
             if let Some((_, slot)) = out.iter_mut().find(|(k, _)| *k == id) {
                 *slot = val;
             } else {
@@ -1339,6 +1493,9 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
                 .and_then(|t| t.trim().parse().ok());
         }
         apply_given(&mut item, &given(n));
+        if item.kind.as_deref() == Some("SpreadsheetDocumentField") && item.sheet_edit.is_none() {
+            item.sheet_edit = Some(false);
+        }
         item.default_item = n.attribute("defItem") == Some("true");
         item.auto_insert = local(&n) == "table" && n.attribute("autoInsert") == Some("true");
         item.change_row_order =
@@ -1662,6 +1819,12 @@ impl Items {
 }
 
 fn apply_given(item: &mut FormItem, g: &Given) {
+    if let Some(f) = &g.font {
+        item.font = Some(f.clone());
+    }
+    if let Some(v) = g.sheet_edit {
+        item.sheet_edit = Some(v);
+    }
     if let Some(k) = &g.kind {
         if item.kind.as_deref().is_some_and(|old| old != k) {
             item.separation = None;
@@ -2056,6 +2219,14 @@ impl Items {
                     }
                     let first_kind = item.kind.is_none() && given.kind.is_some();
                     apply_given(item, given);
+                    if !given.parts_nowhere.is_empty() {
+                        let table = *id;
+                        for part in self.list.iter_mut().filter(|i| {
+                            i.parent == Some(table) && given.parts_nowhere.contains(&i.tag.as_str())
+                        }) {
+                            part.placed_nowhere = true;
+                        }
+                    }
                     if first_kind && let Some(ItemEvent::Created {
                         tag: t, kind: k, ..
                     }) = events.iter_mut().rev().find(
@@ -2392,6 +2563,51 @@ impl FormRun {
             .find(|i| i.name == name)
             .ok_or_else(|| format!("no item {name}"))?;
         item.set(p, v)
+    }
+
+    pub fn keep_tree_roots(&mut self) {
+        let roots = tree_roots_of(&self.current(), |id| self.shows_tree_root(id));
+        for id in roots {
+            self.current_mut().table_mut(id).row = Some(Value::Undefined);
+        }
+    }
+
+    fn shows_tree_root(&self, table: i64) -> bool {
+        self.tree_root(table).is_some()
+            || self
+                .list_rows(table)
+                .is_some_and(|rows| rows.iter().any(|r| r.key == Some(Value::Undefined)))
+    }
+
+    pub(crate) fn dd_text(&self, modified: bool, locked: bool) -> Option<String> {
+        let dd = self.st.dd.as_ref()?;
+        if !dd
+            .current
+            .tables
+            .iter()
+            .any(|t| t.row == Some(Value::Undefined))
+        {
+            return Some(dd.text_of(modified, locked));
+        }
+        let mut dd = dd.clone();
+        tree_roots_as_refs(&mut dd.current, |id| {
+            if !self.shows_tree_root(id) {
+                return None;
+            }
+            let ty = self
+                .lists
+                .iter()
+                .find(|l| l.table == id)
+                .and_then(|l| l.ref_type.clone())
+                .or_else(|| {
+                    self.form
+                        .obj_names
+                        .iter()
+                        .find_map(|n| crate::dlist::ref_type_of_objname(n))
+                })?;
+            crate::value::Ref::new(ty, crate::value::Uuid::from_bytes([0; 16])).ok()
+        });
+        Some(dd.text_of(modified, locked))
     }
 
     pub fn current(&self) -> Current {
@@ -3542,6 +3758,19 @@ impl FormRun {
                 Some((at, check, warn))
             })
             .collect();
+        let compact = self
+            .st
+            .dd
+            .as_ref()
+            .and_then(|d| d.m_attr("rrvm"))
+            .is_some_and(|m| m == "Compact");
+        if let Some(items) = self.items.as_mut() {
+            for i in items.list.iter_mut().filter(|i| {
+                i.tag == "button" && i.command.as_deref() == Some(REPORT_COMPACT_VIEW_MODE)
+            }) {
+                i.check = compact;
+            }
+        }
         for (at, check, warn) in found {
             if let Some(i) = self.items.as_mut().and_then(|x| x.list.get_mut(at)) {
                 i.check = check;
@@ -3628,10 +3857,7 @@ impl FormRun {
         if auto_save_settings(body) {
             run.view.auto_save_settings = true;
         }
-        for (id, val) in elements_add_prop_values(
-            body,
-            &[MAIN_PROP_VARIANT_MODIFIED, MAIN_PROP_USER_SETTINGS_MODIFIED],
-        ) {
+        for (id, val) in elements_add_prop_values(body, MAIN_PROPS_READ) {
             if !run.main_add_props.iter().any(|(k, _)| *k == id) {
                 run.main_add_props.push((id, val));
             }
