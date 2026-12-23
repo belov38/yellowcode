@@ -399,6 +399,7 @@ impl Builder<'_> {
                     } else {
                         let id = super::ui::resource_key("ui.json", "command_groups", group)
                             .map(Node::atom)
+                            .or_else(|| brace::Guid::parse(group).map(Node::guid))
                             .map(Ok)
                             .unwrap_or_else(|| self.metadata(group))?;
                         list(vec![Node::int(0), id])

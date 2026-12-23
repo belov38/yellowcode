@@ -8,7 +8,7 @@ use query_ir::{ExecError, QValue, RelL};
 use super::Cx;
 use super::join::{KeySet, run_correlated};
 use crate::key::Key;
-use crate::plan::{Plan, PlanOptions, build, plan_rel};
+use crate::plan::{Plan, PlanOptions, SubqueryId, build, plan_rel};
 
 type SectionRows = HashMap<(u32, [u8; 16]), QValue>;
 
@@ -17,13 +17,23 @@ pub struct SubCache {
     opts: PlanOptions,
     plans: RefCell<HashMap<usize, Rc<Plan>>>,
     sets: RefCell<HashMap<usize, Rc<KeySet>>>,
+    joins: RefCell<HashMap<SubqueryId, Rc<KeySet>>>,
     sections: RefCell<HashMap<usize, Rc<SectionRows>>>,
 }
 
 impl SubCache {
+    pub(crate) fn set(&self, id: SubqueryId) -> Option<Rc<KeySet>> {
+        self.joins.borrow().get(&id).cloned()
+    }
+
+    pub(crate) fn keep(&self, id: SubqueryId, set: Rc<KeySet>) {
+        self.joins.borrow_mut().insert(id, set);
+    }
+
     pub(crate) fn clear(&self) {
         self.plans.borrow_mut().clear();
         self.sets.borrow_mut().clear();
+        self.joins.borrow_mut().clear();
         self.sections.borrow_mut().clear();
     }
     pub(crate) fn new(opts: PlanOptions) -> SubCache {

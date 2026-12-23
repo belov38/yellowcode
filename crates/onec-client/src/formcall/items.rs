@@ -93,6 +93,7 @@ pub struct FormItem {
     pub has_back_color: bool,
     pub sheet_edit: Option<bool>,
     pub font: Option<Vec<(String, String)>>,
+    pub collapsed: bool,
 }
 
 impl FormItem {
@@ -146,7 +147,12 @@ impl FormItem {
             width: None,
             hor_stretch: None,
             has_back_color: false,
+            collapsed: false,
         }
+    }
+
+    pub fn folds(&self) -> bool {
+        self.collapsed && self.behavior.as_deref() == Some("Collapsible")
     }
 
     pub fn prop(&self, p: ItemProp) -> PropValue {
@@ -160,6 +166,7 @@ impl FormItem {
             ItemProp::RowFilter => PropValue::Value(self.row_filter.clone()),
             ItemProp::Period => PropValue::Period(self.period.clone()),
             ItemProp::Representation => PropValue::Text(self.representation.clone()),
+            ItemProp::Collapsed => PropValue::Bool(self.collapsed),
         }
     }
 
@@ -177,6 +184,7 @@ impl FormItem {
             (ItemProp::RowFilter, PropValue::Value(v)) => self.row_filter = v,
             (ItemProp::Period, PropValue::Period(p)) => self.period = p,
             (ItemProp::Representation, PropValue::Text(r)) => self.representation = r,
+            (ItemProp::Collapsed, PropValue::Bool(b)) => self.collapsed = b,
             (p, v) => {
                 return Err(format!(
                     "{}: not a value of the property: {v:?}",
@@ -204,6 +212,7 @@ impl FormItem {
             ItemProp::RowFilter | ItemProp::Period | ItemProp::Representation => {
                 self.tag == "table"
             }
+            ItemProp::Collapsed => self.tag == "group" && kind == Some("UsualGroup"),
         };
         fits.then_some(data)
     }
@@ -220,6 +229,7 @@ pub enum ItemProp {
     RowFilter,
     Period,
     Representation,
+    Collapsed,
 }
 
 impl ItemProp {
@@ -234,6 +244,7 @@ impl ItemProp {
             ItemProp::RowFilter => "ОтборСтрок",
             ItemProp::Period => "Период",
             ItemProp::Representation => "Отображение",
+            ItemProp::Collapsed => "Скрыта",
         }
     }
 }
@@ -674,7 +685,7 @@ impl Dd {
             all.extend(
                 attrs
                     .iter()
-                    .filter(|(n, _)| n != "mdf" && n != "dl" && n != "ce")
+                    .filter(|(n, _)| !matches!(n.as_str(), "mdf" | "dl" | "ce" | "clpschg"))
                     .cloned(),
             );
             all.sort_by_key(|(n, _)| schema_place(M_ATTRS, n));
@@ -804,6 +815,7 @@ pub(super) struct Given {
     width: Option<u32>,
     hor_stretch: Option<bool>,
     has_back_color: Option<bool>,
+    collapsed: Option<bool>,
     single_row: Option<bool>,
     tdp_types: Option<Vec<String>>,
     parts_nowhere: Vec<&'static str>,
@@ -949,6 +961,7 @@ fn given(n: Node) -> Given {
                     !t.is_empty() && !t.eq_ignore_ascii_case("auto")
                 })
             }),
+        collapsed: lf_child(n, "usualData").and_then(|d| flag(d, "collapsed")),
         single_row: n.attribute("rowsSelection").map(|v| v == "SingleRow"),
         tdp_types: lf_child(n, "tdp").map(|tdp| {
             tdp.children()
@@ -1906,9 +1919,12 @@ fn apply_given(item: &mut FormItem, g: &Given) {
     if let Some(b) = g.has_back_color {
         item.has_back_color = b;
     }
+    if let Some(v) = g.collapsed {
+        item.collapsed = v;
+    }
 }
 
-const PROPS: [ItemProp; 9] = [
+const PROPS: [ItemProp; 10] = [
     ItemProp::Visible,
     ItemProp::Enabled,
     ItemProp::ReadOnly,
@@ -1918,6 +1934,7 @@ const PROPS: [ItemProp; 9] = [
     ItemProp::RowFilter,
     ItemProp::Period,
     ItemProp::Representation,
+    ItemProp::Collapsed,
 ];
 
 impl Items {
@@ -2343,6 +2360,10 @@ fn elemcs(item: &FormItem, p: ItemProp, data: Option<&str>) -> String {
                 escape_attr(item.representation.as_deref().unwrap_or("HierarchicalList"))
             ),
             String::new(),
+        ),
+        ItemProp::Collapsed => (
+            String::new(),
+            format!("<lf:usualData collapsed=\"{}\"/>", b(item.collapsed)),
         ),
         ItemProp::ChoiceList | ItemProp::RowFilter | ItemProp::Period => {
             (String::new(), String::new())

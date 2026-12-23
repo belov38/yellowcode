@@ -3308,10 +3308,22 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
         ) {
             Ok(a) if a.status == 501 => {
                 let what = String::from_utf8_lossy(&a.body);
-                refused(
-                    what.strip_prefix("not implemented in the replica: ")
-                        .unwrap_or(&what),
-                )
+                let what = what
+                    .strip_prefix("not implemented in the replica: ")
+                    .unwrap_or(&what);
+                let cmd = req
+                    .query
+                    .iter()
+                    .find(|(k, _)| k == "cmd")
+                    .map(|(_, v)| v.as_str());
+                if req.path == "/e1cib/logForm"
+                    && matches!(cmd, Some("call" | "synchException" | "query"))
+                {
+                    eprintln!("yellowcode: refused (501 answered as 400): {what}");
+                    wire::refused_going_on(what, standard_method(&req.body))
+                } else {
+                    refused(what)
+                }
             }
             Ok(a) => {
                 let mut r = answer(a.status, a.content_type.as_deref(), a.body);
@@ -5134,6 +5146,15 @@ const HEAD: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
 const EMPTY_RESPONSE: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>";
+
+fn standard_method(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    text.split_once("<prm")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .and_then(|(tag, _)| tag.split_once(" name=\""))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .is_some_and(|(name, _)| name.contains("::"))
+}
 
 fn auth_settings() -> ResponseData {
     let body = "{\n\"passwordRecoveryMethod\": 3,\n\"passwordRecoveryURL\": \"\",\n\

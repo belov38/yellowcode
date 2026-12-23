@@ -103,6 +103,12 @@ impl HostObject for Processor {
             return Err(bsl_stdlib::bind::type_mismatch(3).into());
         }
         if t.plan.vc {
+            if t.plan.set_name.is_some() {
+                return Err(refuse(
+                    PROCESSOR,
+                    "Инициализировать: макет коллекции значений с набором данных",
+                ));
+            }
             *self.state.borrow_mut() = None;
             *self.vc.borrow_mut() = Some(template.clone());
             return Ok(Value::Undefined);

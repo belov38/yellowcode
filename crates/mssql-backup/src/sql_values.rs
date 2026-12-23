@@ -63,12 +63,13 @@ pub fn convert_cell(
             ColumnValue::Number(Numeric::parse(&text).ok_or(Error::Unsupported("invalid decimal"))?)
         }
         (ColType::DT, SqlCell::Date(text)) => {
-            let time = crate::config_cf::timestamp(&text, year_offset)
+            let time = crate::config_cf::timestamp(&text, 0)
                 .map_err(|_| Error::Unsupported("invalid SQL date"))?;
             let (year, month, day, hour, minute, second, fraction) = time.to_civil();
             if fraction != 0 {
                 return Err(Error::Unsupported("fractional seconds in data column"));
             }
+            let (year, month, day) = data_day(year, month, day, year_offset)?;
             let year =
                 u16::try_from(year).map_err(|_| Error::Unsupported("date year out of range"))?;
             let month =
@@ -89,4 +90,29 @@ pub fn convert_cell(
     };
     column.check(&converted).map_err(Error::Column)?;
     Ok(converted)
+}
+
+fn data_day(year: i32, month: u32, day: u32, year_offset: i32) -> Result<(i32, u32, u32), Error> {
+    if year_offset < 0 {
+        return Err(Error::Unsupported("negative year offset"));
+    }
+    if year_offset == 0 {
+        return Ok(if (year, month, day) < (1753, 1, 2) {
+            (1, 1, 1)
+        } else {
+            (year, month, day)
+        });
+    }
+    let year = year
+        .checked_sub(year_offset)
+        .ok_or(Error::Unsupported("date year out of range"))?;
+    if year >= 1 {
+        Ok((year, month, day))
+    } else if (month, day) == (2, 29) {
+        Err(Error::Unsupported(
+            "a stored February 29 before year 1 of the date offset",
+        ))
+    } else {
+        Ok((1, month, day))
+    }
 }

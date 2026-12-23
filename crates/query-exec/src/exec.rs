@@ -280,7 +280,7 @@ fn run(
     let width = if stmt.totals.is_some() {
         usize::MAX
     } else {
-        stmt.columns.len()
+        crate::ops::nested::root_width(stmt)
     };
     let mut rows = Vec::new();
     let mut shared = crate::model::Payloads::default();

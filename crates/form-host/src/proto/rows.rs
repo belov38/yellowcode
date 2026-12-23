@@ -1,3 +1,5 @@
+pub(crate) mod keyless;
+
 use appobj::Application;
 use appobj::model::ObjKind;
 use appobj::values::refs::{RefValue, as_ref};
@@ -466,6 +468,7 @@ struct RowField {
     cell: Cell,
 }
 
+#[derive(Default)]
 struct Shape {
     user_filter: Vec<FilterNode>,
     data_params: Vec<(String, Value)>,
@@ -779,9 +782,6 @@ fn pattern_of_type(
         };
         out.push(BinNode::List(p));
     }
-    if out.is_empty() {
-        return Err(unobserved("a field without a type in a list"));
-    }
     if sets {
         let mut keyed = Vec::with_capacity(out.len());
         for n in out {
@@ -882,7 +882,7 @@ fn cell_of_type(cfg: &Configuration, td: &md_model::TypeDescription) -> Result<C
     if let Some(expanded) = with_defined_types(cfg, td) {
         return cell_of_type(cfg, &expanded);
     }
-    if td.types.len() > 1 {
+    if td.types.len() != 1 {
         return composite_cell(cfg, td);
     }
     single_cell(cfg, td)
@@ -4276,10 +4276,10 @@ fn exec_list_table_with(
         ""
     };
     let prelude = t.own.as_ref().map_or("", |o| o.prelude.as_str());
+    let cols = cols.join(", ");
+    let from = super::dlist::optional::source(ex, t, &s.from, &[&cols, &where_clause, &order]);
     let text = format!(
-        "{prelude}ВЫБРАТЬ {allowed}{top_clause}{} ИЗ {} КАК Т{where_clause}{order}",
-        cols.join(", "),
-        s.from,
+        "{prelude}ВЫБРАТЬ {allowed}{top_clause}{cols} ИЗ {from} КАК Т{where_clause}{order}"
     );
     let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
     let q = ex
@@ -4336,10 +4336,10 @@ fn lookup_anchor_key(
         ""
     };
     let prelude = t.own.as_ref().map_or("", |o| o.prelude.as_str());
+    let cols = format!("Т.{ord_col} КАК К0, Т.{key_col} КАК К1");
+    let from = super::dlist::optional::source(ex, t, &s.from, &[&cols, &where_clause]);
     let text = format!(
-        "{prelude}ВЫБРАТЬ {allowed}ПЕРВЫЕ 1 Т.{ord_col} КАК К0, Т.{key_col} КАК К1 ИЗ {} КАК Т{where_clause} \
-         УПОРЯДОЧИТЬ ПО К0, К1",
-        s.from
+        "{prelude}ВЫБРАТЬ {allowed}ПЕРВЫЕ 1 {cols} ИЗ {from} КАК Т{where_clause} УПОРЯДОЧИТЬ ПО К0, К1"
     );
     let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
     let q = ex
@@ -5475,6 +5475,7 @@ pub(crate) struct ListRef {
     pub(crate) own_query: Option<String>,
     pub(crate) cond: Vec<String>,
     pub(crate) probe_values: Vec<(String, Value)>,
+    pub(crate) no_auto_fill: std::cell::Cell<bool>,
     pub(crate) used: std::cell::RefCell<Vec<ListField>>,
     pub(crate) hidden: std::cell::RefCell<Vec<u32>>,
     pub(crate) picture: bool,
@@ -5512,6 +5513,7 @@ fn list_table<'c>(
             table_own: true,
             query_text: Some(q.clone()),
             code_values: l.probe_values.clone(),
+            no_auto_fill: l.no_auto_fill.get(),
             ..Default::default()
         };
         super::dlist::with_own_query(ex, &mut t, &attr)?;
@@ -12824,6 +12826,17 @@ fn dlist_manual(
     form: &crate::open::ServerForm,
     items: &[form_model::Item],
 ) -> Result<String, QueryError> {
+    let cfg: &Configuration = &app.model().config;
+    let form_text = super::descr::form_xml_text(cfg, m.form).unwrap_or_default();
+    if super::dlist::keyless::is_keyless(&super::dlist::list_attr(&form_text, &m.attr)) {
+        let value = form
+            .form
+            .attribute(&m.attr)
+            .ok_or_else(|| unobserved("dlist of a list without a main table without its value"))?;
+        let stored = super::descr::stored_field_map(cfg, m.form, &m.attr)?;
+        let source = super::dlist::keyless::source(ex, items, &form_text, &m.attr, stored, &value)?;
+        return keyless::answer(app, ex, &source, &value, ask);
+    }
     let from_start = ask.forward
         && !ask.backward
         && ask.need_descr
@@ -12869,8 +12882,6 @@ fn dlist_manual(
             "dlist with changed settings of the list (filter, order)",
         ));
     }
-    let cfg: &Configuration = &app.model().config;
-    let form_text = super::descr::form_xml_text(cfg, m.form).unwrap_or_default();
     let value = form
         .form
         .attribute(&m.attr)

@@ -1,5 +1,5 @@
 use crate::exec_error::ExecError;
-use crate::ir::{StmtS, build_stmt};
+use crate::ir::{StmtS, build_restriction};
 use crate::params::{NoParams, ParamInfo};
 use crate::schema::{FieldRole, QTableId, QuerySchema, StdRole};
 use crate::sema::{AnalyzeMode, AnalyzeOptions, Analyzer, ColumnInfo, CompiledStmt};
@@ -164,7 +164,8 @@ impl AccessPredicate {
                 },
             })
         })?;
-        build_stmt(&built, schema).map_err(|e| ExecError::Fatal(format!("access predicate: {e:?}")))
+        build_restriction(&built, schema)
+            .map_err(|e| ExecError::Fatal(format!("access predicate: {e:?}")))
     }
 
     pub(crate) fn read_stmt(&self, schema: &QuerySchema) -> Result<StmtS, ExecError> {

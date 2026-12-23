@@ -37,6 +37,7 @@ impl std::error::Error for OpenError {}
 pub struct FormSpec {
     pub name: String,
     config_form: bool,
+    compat: u32,
     command_actions: Vec<(String, String)>,
     pub(crate) described_appearance: Option<String>,
     saved_data: Vec<String>,
@@ -482,6 +483,14 @@ pub struct ServerForm {
     ext_instances: Vec<ModuleInstanceRef>,
     fill_attrs: Vec<FormFillAttr>,
     auto_fill_check: bool,
+    pub(crate) compat: u32,
+    pub(crate) list_columns: std::cell::RefCell<Vec<ListColumn>>,
+}
+
+pub(crate) struct ListColumn {
+    pub(crate) path: String,
+    pub(crate) data: Option<String>,
+    pub(crate) title: String,
 }
 
 pub fn form_names(app: &Application) -> Vec<String> {
@@ -825,6 +834,7 @@ impl FormSpec {
         Ok(FormSpec {
             name: name.to_string(),
             config_form,
+            compat: crate::proto::session::compat_code(&app.model().config),
             command_actions: command_actions(text),
             described_appearance: crate::proto::appearance::described_settings(text),
             saved_data: crate::proto::query::saved_data(text),
@@ -2737,6 +2747,14 @@ pub fn open_on_server(
             .map(|a| (a.name.clone(), a.ty.clone()))
             .collect(),
     );
+    form.set_untyped(
+        spec.desc
+            .attributes
+            .iter()
+            .filter(|a| a.ty.types.is_empty())
+            .map(|a| a.name.clone())
+            .collect(),
+    );
     form.set_string_columns(
         spec.desc
             .attributes
@@ -2783,6 +2801,8 @@ pub fn open_on_server(
         }
         form.set_created();
         return Ok(OpenOutcome::Opened(ServerForm {
+            compat: spec.compat,
+            list_columns: std::cell::RefCell::new(Vec::new()),
             form,
             instance: None,
             ext_instances: Vec::new(),
@@ -2858,6 +2878,8 @@ pub fn open_on_server(
     form.set_created();
     drop(_running);
     Ok(OpenOutcome::Opened(ServerForm {
+        compat: spec.compat,
+        list_columns: std::cell::RefCell::new(Vec::new()),
         form,
         instance: inst,
         ext_instances,

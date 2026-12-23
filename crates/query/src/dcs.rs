@@ -34,13 +34,14 @@ fn shape(ex: &mut Execution, host: &dyn QueryHost, text: &str) -> CallResult<Dcs
     let params = query_ir::find_parameters(&batch, text, schema, &NoTempTables)
         .map_err(|e| compile(ex, e))?;
     let mut columns = Vec::new();
-    if let Some(last) = stmts.last() {
-        for c in &last.columns {
+    let answer = query_exec::batch::answering(&batch.stmts);
+    if let Some(main) = stmts.get(answer) {
+        for c in &main.columns {
             let ty = c.ty.clone().without_null();
             columns.push((c.name.clone(), crate::columns::description(ex, host, &ty)?));
         }
     }
-    let off = columns_off(ex, host, &stmts, columns.len());
+    let off = columns_off(ex, host, &stmts, answer, columns.len());
     let mut out = Vec::new();
     for p in &params {
         out.push((
@@ -59,6 +60,7 @@ fn columns_off(
     ex: &mut Execution,
     host: &dyn QueryHost,
     stmts: &[std::sync::Arc<query_ir::sema::CompiledStmt>],
+    answer: usize,
     n: usize,
 ) -> Vec<bool> {
     use query_ir::sema::TempOut;
@@ -72,7 +74,7 @@ fn columns_off(
         if let Some(TempOut::Put(t)) = &st.temp_out {
             lineage.put(&t.name, q);
         }
-        if i + 1 == stmts.len() && st.temp_out.is_none() {
+        if i == answer && st.temp_out.is_none() {
             last = lineage.query(q);
         }
     }

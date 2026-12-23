@@ -123,6 +123,8 @@ pub struct NestedRowsL {
     pub requires_calculation_admission: bool,
     pub rel: RelL,
     pub owners: Arc<crate::bind::ValueRows>,
+    pub order: Vec<bool>,
+    pub outer: Vec<u16>,
 }
 
 impl Drop for StmtL {

@@ -92,6 +92,7 @@ pub(crate) struct FormRights {
     pub readonly_items: HashSet<String>,
     pub cleared_aux_paths: HashSet<(String, String)>,
     pub choice_off: BTreeSet<String>,
+    pub added_columns: Vec<String>,
     pub field_imode: HashMap<(String, String), FieldIMode>,
 }
 
@@ -123,6 +124,7 @@ impl FormRights {
             || !self.readonly_items.is_empty()
             || !self.cleared_aux_paths.is_empty()
             || !self.choice_off.is_empty()
+            || !self.added_columns.is_empty()
     }
 
     pub(crate) fn field_imode_of(

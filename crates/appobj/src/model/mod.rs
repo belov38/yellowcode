@@ -115,6 +115,7 @@ pub struct AppModel {
     pub subsystems: Vec<SubsystemDef>,
     pub storage: Option<ModelStorage>,
     pub diagnostics: Vec<String>,
+    pub unknown_words: Vec<String>,
     by_uuid: HashMap<Uuid16, ObjId>,
     by_name: HashMap<(ObjKind, String), ObjId>,
     common_by_name: HashMap<String, usize>,
@@ -312,10 +313,14 @@ impl AppModel {
             by_type_id: &by_type_id,
             diag: Vec::new(),
         };
+        let mut unknown_words = Vec::new();
         let mut objects = Vec::with_capacity(src.len());
         for (i, (kind, o)) in src.iter().enumerate() {
             let id = ObjId(i as u32);
-            let behavior = behavior::parse(*kind, o, lock, &resolve);
+            let mut unknown = Vec::new();
+            let mut behavior = behavior::parse(*kind, o, lock, &resolve, &mut unknown);
+            behavior.unknown = unknown.first().cloned();
+            unknown_words.append(&mut unknown);
             let owners: Vec<ObjId> = behavior
                 .owners
                 .iter()
@@ -344,7 +349,11 @@ impl AppModel {
                 let mut numbers = journal_docs.iter().filter_map(|d| {
                     let (k, doc) = src.get(d.0 as usize)?;
                     Some(stdattrs::number_type(&behavior::parse(
-                        *k, doc, lock, &resolve,
+                        *k,
+                        doc,
+                        lock,
+                        &resolve,
+                        &mut Vec::new(),
                     )))
                 });
                 if let Some(first) = numbers.next()
@@ -574,6 +583,7 @@ impl AppModel {
             subsystems,
             storage: None,
             diagnostics,
+            unknown_words,
             by_uuid,
             by_name,
             common_by_name,

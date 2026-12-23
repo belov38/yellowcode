@@ -70,18 +70,13 @@ impl HostObject for ServerObject {
             (Kind::ClientApplication, "CurrentInterfaceVariant", true) => {
                 let thin = call_ctx(ex).is_some_and(|c| c.sess.app() == AppKind::ThinClient);
                 let variant = if thin {
-                    match self.interface.as_deref() {
-                        Some("Version8_5EnableTaxi") => "Version8_5",
-                        Some("Taxi") => "Taxi",
-                        other => {
-                            return Err(self
-                                .refuse(&format!(
-                                    "{ru} (режим совместимости интерфейса {})",
-                                    other.unwrap_or("не задан")
-                                ))
-                                .into());
-                        }
-                    }
+                    let mode = self.interface.as_deref();
+                    interface_variant(mode).ok_or_else(|| {
+                        self.refuse(&format!(
+                            "{ru} (режим совместимости интерфейса {})",
+                            mode.unwrap_or("не задан")
+                        ))
+                    })?
                 } else {
                     "Version8_2"
                 };
@@ -94,6 +89,15 @@ impl HostObject for ServerObject {
             (Kind::ExternalStorages, "Count", true) => Ok(Value::from(0)),
             _ => Err(self.refuse(ru).into()),
         }
+    }
+}
+
+fn interface_variant(mode: Option<&str>) -> Option<&'static str> {
+    match mode {
+        Some("Version8_5" | "Version8_5EnableTaxi") => Some("Version8_5"),
+        Some("Taxi" | "TaxiEnableVersion8_2") => Some("Taxi"),
+        Some("Version8_2" | "Version8_2EnableTaxi") | None => Some("Version8_2"),
+        Some(_) => None,
     }
 }
 
@@ -146,16 +150,15 @@ fn current_interface_variant(reg: &mut Registry, interface: Option<Arc<str>>) {
             }
             let app = call_ctx(ex).map(|c| c.sess.app());
             let variant = match app {
-                Some(AppKind::ThinClient) => match interface.as_deref() {
-                    Some("Version8_5" | "Version8_5EnableTaxi") => "Version8_5",
-                    Some("Taxi" | "TaxiEnableVersion8_2") => "Taxi",
-                    Some("Version8_2" | "Version8_2EnableTaxi") | None => "Version8_2",
-                    Some(other) => {
-                        return Err(refused(&format!(
-                            " (режим совместимости интерфейса {other})"
-                        )));
-                    }
-                },
+                Some(AppKind::ThinClient) => {
+                    let mode = interface.as_deref();
+                    interface_variant(mode).ok_or_else(|| {
+                        refused(&format!(
+                            " (режим совместимости интерфейса {})",
+                            mode.unwrap_or("не задан")
+                        ))
+                    })?
+                }
                 Some(AppKind::HttpService | AppKind::Cli) => "Version8_2",
                 Some(AppKind::BackgroundJob) => return Err(refused(" (фоновое задание)")),
                 None => return Err(refused("")),

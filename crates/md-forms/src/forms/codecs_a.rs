@@ -773,6 +773,19 @@ fn literal_composite_id(k: &str, g: &str) -> Option<String> {
     }
 }
 
+fn no_such_dimension(fc: &FormCtx<'_>, full: &str, k: &str) -> bool {
+    full.starts_with("InformationRegister.")
+        && full.split('.').count() == 2
+        && k.parse::<usize>()
+            .ok()
+            .and_then(|k| k.checked_sub(3))
+            .is_some_and(|i| {
+                fc.cfg
+                    .master_dimensions(full)
+                    .is_some_and(|dims| i >= dims.len())
+            })
+}
+
 pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> {
     let Some(l) = v.as_list() else {
         return Ok(None);
@@ -799,11 +812,11 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
         return Ok(literal_composite_id(&k, &g));
     }
     if let Some(full) = md_name(fc.cfg, &g) {
-        if fc.strict_source()
-            && full.split('.').count() == 2
-            && fc.cfg.without_standard_commands(full)
-        {
+        if full.split('.').count() == 2 && fc.cfg.without_standard_commands(full) {
             return Ok(Some(format!("{k}:{g}")));
+        }
+        if no_such_dimension(fc, full, &k) {
+            return Ok(literal_composite_id(&k, &g));
         }
         return md_command(fc, full, &k);
     }

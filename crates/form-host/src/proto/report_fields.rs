@@ -49,7 +49,7 @@ fn title_text(n: roxmltree::Node) -> Option<String> {
     .filter(|t| !t.trim().is_empty())
 }
 
-fn title_of_name(name: &str) -> String {
+pub(crate) fn title_of_name(name: &str) -> String {
     let mut out = String::new();
     let mut prev_lower = false;
     for c in name.chars() {

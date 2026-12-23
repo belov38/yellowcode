@@ -1,6 +1,7 @@
 use crate::Application;
 use crate::model::{FieldDef, ObjId, StdAttr, TabDef, TypeAtom, TypeSet};
 use crate::read::read_tabular;
+use crate::row_filter::{self, same_value};
 use crate::values::refs::RefValue;
 use bsl_prim::{Number, fold_name};
 use bsl_vm::{
@@ -385,27 +386,32 @@ impl TabView<'_> {
 
     pub(crate) fn find_rows(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Vec<usize>> {
         let filter = crate::meta::arg_value(ex, args, 0)?;
-        let Some(fields) = bsl_stdlib::structure_fields(&filter) else {
-            return Err(self.refuse("НайтиСтроки", "отбор не структура").into());
-        };
+        self.matching(ex, &filter)
+    }
+
+    fn matching(&self, ex: &mut Execution, filter: &Value) -> CallResult<Vec<usize>> {
+        let fields =
+            row_filter::filter_fields(filter).ok_or_else(|| crate::meta::type_mismatch(1))?;
         let def = self.def().ok_or_else(|| internal("no such section"))?;
         let mut wanted = Vec::with_capacity(fields.len());
         for (name, value) in &fields {
-            if column_index(def, name).is_none() {
-                return Err(HostError::key("core85:IDS_VT_COLUMNCODE_ERROR").into());
-            }
-            wanted.push((self.column("НайтиСтроки", name)?, value));
+            wanted.push((column_index(def, name).ok_or_else(wrong_name)?, value));
+        }
+        let none = |&(at, _): &(usize, &Value)| {
+            def.fields
+                .get(at)
+                .is_some_and(|f| f.std == Some(StdAttr::LineNumber))
+        };
+        if wanted.is_empty() || wanted.iter().any(none) {
+            return Ok(Vec::new());
         }
         let mut found = Vec::new();
         'rows: for (i, row) in self.rows.iter().enumerate() {
             ex.charge(1)?;
             for (c, value) in &wanted {
-                let Some(cell) = row.get(*c) else {
-                    continue 'rows;
-                };
-                bsl_vm::ops::charge_equal(ex, cell, value)?;
-                if !same_value(cell, value) {
-                    continue 'rows;
+                match row.get(*c) {
+                    Some(cell) if row_filter::holds(ex, cell, value)? => {}
+                    _ => continue 'rows,
                 }
             }
             found.push(i);
@@ -413,55 +419,50 @@ impl TabView<'_> {
         Ok(found)
     }
 
-    fn attribute(&self, name: &str) -> Option<usize> {
-        let at = column_index(self.def()?, name)?;
-        self.attributes().find(|&i| i == at)
-    }
-
-    fn unload_form(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<(Vec<usize>, Lines)> {
-        let refused = || self.refuse("Выгрузить", "с параметрами");
-        let all = (0..self.def().map_or(0, |def| def.fields.len())).collect();
-        let first = crate::meta::arg_value(ex, args, 0)?;
-        match args {
-            [] => Ok((all, Lines::All)),
-            [Arg::Omitted, _] => {
-                let Value::String(names) = crate::meta::arg_value(ex, args, 1)? else {
-                    return Err(refused().into());
-                };
-                let mut columns = Vec::new();
-                for name in names.to_string_lossy().split(',') {
-                    match self.attribute(name.trim_matches(blank)) {
-                        Some(at) if !columns.contains(&at) => columns.push(at),
-                        _ => return Err(refused().into()),
-                    }
-                }
-                Ok((columns, Lines::All))
-            }
-            [_] if matches!(first, Value::String(_)) => Err(crate::meta::type_mismatch(1).into()),
-            [_] if is_plain(&first, "Массив") => {
-                match ex.call_method(&first, "Count", &mut [], true)? {
-                    Value::Number(n) if n.is_zero() => Ok((all, Lines::Nothing)),
-                    _ => Err(refused().into()),
-                }
-            }
-            [_] if is_plain(&first, "Структура") => {
-                match bsl_stdlib::structure_fields(&first).as_deref() {
-                    Some([(key, number @ Value::Number(_))]) => {
-                        let at = self
-                            .attribute(key)
-                            .filter(|&at| matches!(self.atoms(at), [TypeAtom::Number]))
-                            .ok_or_else(refused)?;
-                        Ok((all, Lines::Equal(at, number.clone())))
-                    }
-                    _ => Err(refused().into()),
-                }
-            }
-            _ => Err(refused().into()),
+    fn listed_columns(&self, ex: &mut Execution, list: Value) -> CallResult<Vec<usize>> {
+        let def = self.def().ok_or_else(|| internal("no such section"))?;
+        let list = match list {
+            Value::Undefined | Value::Null => String::new(),
+            Value::String(s) => s.to_string_lossy(),
+            other => match ex.call_global("Строка", &mut [Arg::Val(other)])? {
+                Value::String(s) => s.to_string_lossy(),
+                _ => String::new(),
+            },
+        };
+        if list.is_empty() {
+            return Ok((0..def.fields.len()).collect());
         }
+        let mut columns = Vec::new();
+        for name in row_filter::listed_names(&list) {
+            let at = column_index(def, name).ok_or_else(wrong_name)?;
+            if !columns.contains(&at) {
+                columns.push(at);
+            }
+        }
+        Ok(columns)
     }
 
     pub(crate) fn unload(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
-        let (columns, lines) = self.unload_form(ex, args)?;
+        let first = crate::meta::arg_value(ex, args, 0)?;
+        let array = is_plain(&first, "Массив")
+            .then(|| bsl_stdlib::array_items(&first))
+            .flatten();
+        let lines = match (&first, &array) {
+            (Value::Undefined, _) => Lines::Own((0..self.rows.len()).collect()),
+            (_, Some(items)) => Lines::Given(items),
+            _ => Lines::Own(self.matching(ex, &first)?),
+        };
+        let list = crate::meta::arg_value(ex, args, 1)?;
+        let columns = self.listed_columns(ex, list)?;
+        if let Lines::Given(items) = &lines
+            && !items.iter().all(is_line)
+        {
+            return Err(HostError::text(
+                "Недопустимое значение параметра (параметр номер '1')",
+                "Invalid parameter value (parameter number '1')",
+            )
+            .into());
+        }
         let def = self.def().ok_or_else(|| internal("no such section"))?;
         let picked: Vec<(usize, &FieldDef)> = columns
             .iter()
@@ -483,12 +484,11 @@ impl TabView<'_> {
                 other => types.push(other?),
             }
         }
-        let rows: &[Vec<Value>] = if matches!(lines, Lines::Nothing) {
-            &[]
-        } else {
-            self.rows
+        let count = match &lines {
+            Lines::Own(_) => self.rows.len(),
+            Lines::Given(items) => items.len(),
         };
-        let cells = (rows.len() as u64).saturating_mul(picked.len() as u64);
+        let cells = (count as u64).saturating_mul(picked.len() as u64);
         ex.reserve(
             self.bytes
                 .saturating_mul(2)
@@ -500,23 +500,48 @@ impl TabView<'_> {
         let table = ex.construct(table_type, &mut [])?;
         let table_columns = ex.get_member(&table, "Columns")?;
         for ((_, f), ty) in picked.iter().zip(types) {
-            let mut add = [Arg::Val(Value::from(f.name.as_str())), Arg::Val(ty)];
+            let mut add = [
+                Arg::Val(Value::from(f.name.as_str())),
+                Arg::Val(ty),
+                Arg::Val(Value::from(column_title(f).as_str())),
+                Arg::Val(Value::from(10i64)),
+            ];
             ex.call_method(&table_columns, "Add", &mut add, true)?;
         }
-        for row in rows {
+        let put = |ex: &mut Execution, cells: Vec<Option<Value>>| -> CallResult<()> {
             ex.charge(1)?;
-            if let Lines::Equal(at, number) = &lines {
-                let Some(cell) = row.get(*at) else { continue };
-                bsl_vm::ops::charge_equal(ex, cell, number)?;
-                if !same_value(cell, number) {
-                    continue;
+            let line = ex.call_method(&table, "Add", &mut [], true)?;
+            for (i, cell) in cells.into_iter().enumerate() {
+                if let Some(cell) = cell {
+                    let key = Value::from(i64::try_from(i).unwrap_or(i64::MAX));
+                    ex.index_set(&line, &key, cell)?;
                 }
             }
-            let line = ex.call_method(&table, "Add", &mut [], true)?;
-            for (i, (at, _)) in picked.iter().enumerate() {
-                if let Some(cell) = row.get(*at) {
-                    let key = Value::from(i64::try_from(i).unwrap_or(i64::MAX));
-                    ex.index_set(&line, &key, cell.clone())?;
+            Ok(())
+        };
+        match lines {
+            Lines::Own(found) => {
+                for row in found.iter().filter_map(|&at| self.rows.get(at)) {
+                    let cells = picked.iter().map(|(at, _)| row.get(*at).cloned()).collect();
+                    put(ex, cells)?;
+                }
+            }
+            Lines::Given(items) => {
+                for item in items {
+                    let gone = crate::objtab::is_deleted_line(item);
+                    let mut cells = Vec::with_capacity(picked.len());
+                    for (_, f) in &picked {
+                        let known = !gone
+                            && item
+                                .as_object()
+                                .is_some_and(|o| o.find_member(&f.name).is_some());
+                        cells.push(if known {
+                            Some(ex.get_member(item, &f.name)?)
+                        } else {
+                            None
+                        });
+                    }
+                    put(ex, cells)?;
                 }
             }
         }
@@ -524,23 +549,41 @@ impl TabView<'_> {
     }
 }
 
-enum Lines {
-    All,
-    Nothing,
-    Equal(usize, Value),
+enum Lines<'a> {
+    Own(Vec<usize>),
+    Given(&'a [Value]),
+}
+
+fn is_line(v: &Value) -> bool {
+    let line = |o: &bsl_vm::ObjRef| {
+        let any = o.as_any();
+        any.is::<crate::objtab::ObjTabRow>() || any.is::<ReadTabRow>()
+    };
+    v.as_object().is_some_and(line) || is_plain(v, "СтрокаТаблицыЗначений")
+}
+
+fn column_title(f: &FieldDef) -> String {
+    if f.std == Some(StdAttr::LineNumber) {
+        return "N".into();
+    }
+    f.synonym
+        .0
+        .iter()
+        .find(|(lang, _)| lang == "ru")
+        .or_else(|| f.synonym.0.first())
+        .map(|(_, s)| s.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| f.name.clone())
+}
+
+fn wrong_name() -> HostError {
+    HostError::key("core85:IDS_VT_COLUMNCODE_ERROR")
 }
 
 fn is_plain(v: &Value, name: &str) -> bool {
     platform_catalog::catalog()
         .find_type(name)
         .is_some_and(|idx| v.type_id() == TypeId::of_catalog(idx))
-}
-
-fn same_value(a: &Value, b: &Value) -> bool {
-    !matches!(
-        (a, b),
-        (Value::Bool(_), Value::Number(_)) | (Value::Number(_), Value::Bool(_))
-    ) && bsl_vm::ops::equal(a, b)
 }
 
 pub(crate) fn column_index(def: &TabDef, name: &str) -> Option<usize> {

@@ -154,7 +154,7 @@ fn run(
     let mut cx = Cx::new(&env, &src);
     cx.coll = crate::coll::route(&env, managed.as_ref());
     cx.week_start = stmt.week_start;
-    let width = stmt.columns.len();
+    let width = crate::ops::nested::root_width(stmt);
     if !stmt.nested.is_empty() {
         let mut rows = Vec::new();
         while let Some(mut row) = op.next(&mut cx)? {

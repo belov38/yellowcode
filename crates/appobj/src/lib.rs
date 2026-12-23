@@ -96,6 +96,7 @@ mod sched;
 mod select;
 mod separation_mode;
 pub use separation_mode::{LogSeparator, separators_conditionally_off};
+pub mod row_filter;
 mod serial;
 mod server_env;
 pub mod session;

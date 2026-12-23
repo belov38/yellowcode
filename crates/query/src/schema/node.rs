@@ -36,6 +36,12 @@ pub(crate) struct Types {
     pub join_type: Option<TypeIdx>,
     pub union_type: Option<TypeIdx>,
     pub order_direction: Option<TypeIdx>,
+    pub available_tables: Option<TypeIdx>,
+    pub available_group: Option<TypeIdx>,
+    pub available_table: Option<TypeIdx>,
+    pub available_nested: Option<TypeIdx>,
+    pub available_fields: Option<TypeIdx>,
+    pub available_field: Option<TypeIdx>,
 }
 
 pub(crate) fn types() -> &'static Types {
@@ -67,6 +73,12 @@ pub(crate) fn types() -> &'static Types {
             join_type: f("QuerySchemaJoinType"),
             union_type: f("QuerySchemaUnionType"),
             order_direction: f("QuerySchemaOrderDirection"),
+            available_tables: f("QuerySchemaAvailableTables"),
+            available_group: f("QuerySchemaAvailableTablesGroup"),
+            available_table: f("QuerySchemaAvailableTable"),
+            available_nested: f("QuerySchemaAvailableNestedTable"),
+            available_fields: f("QuerySchemaAvailableFields"),
+            available_field: f("QuerySchemaAvailableField"),
         }
     })
 }
@@ -117,7 +129,7 @@ fn range() -> HostError {
     HostError::key(msg::RANGE)
 }
 
-fn ni(ty: &str, what: &str) -> bsl_vm::CallError {
+pub(super) fn ni(ty: &str, what: &str) -> bsl_vm::CallError {
     HostError::not_implemented(ty, what).into()
 }
 
@@ -188,7 +200,7 @@ fn is_or(e: &ast::Expr) -> bool {
     }
 }
 
-fn index_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<usize> {
+pub(super) fn index_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<usize> {
     let v = arg_value(ex, a)?;
     if !matches!(v, Value::Number(_)) {
         return Err(type_mismatch(param).into());
@@ -1033,9 +1045,20 @@ impl Node {
                 )
             }
             Value::Type(_) => return Err(type_mismatch(1).into()),
-            _ => {
-                return Err(ni("ИсточникиСхемыЗапроса", "Добавить: доступная таблица"));
+            v if super::available::table_name(v).is_some() => {
+                let table = super::available::table_name(v).unwrap_or_default();
+                let alias = opt_str(ex, args.get(1))?;
+                (
+                    Op::AddTable {
+                        q: top(q),
+                        op,
+                        table: table.clone(),
+                        alias,
+                    },
+                    Some(table),
+                )
             }
+            _ => return Err(type_mismatch(1).into()),
         };
         let before = self.query(q, |sq| {
             Some(
@@ -1062,7 +1085,6 @@ impl Node {
     }
 
     fn get_prop(&self, ex: &mut Execution, name: &str) -> CallResult<Value> {
-        let _ = ex;
         match (&self.kind, name) {
             (Kind::Schema, "QueryBatch") => Ok(self.child(Kind::Batch)),
             (Kind::Schema, "DataCompositionMode") => Ok(Value::Bool(
@@ -1071,6 +1093,9 @@ impl Node {
             (Kind::Select(q), "Operators") => Ok(self.child(Kind::Operators(q.clone()))),
             (Kind::Select(q), "Columns") => Ok(self.child(Kind::Columns(q.clone()))),
             (Kind::Select(q), "Order") => Ok(self.child(Kind::Order(q.clone()))),
+            (Kind::Select(q), "AvailableTables") => {
+                super::available::tables(ex, &self.state, q.stmt)
+            }
             (Kind::Select(q), "SelectAllowed") => {
                 Ok(Value::Bool(self.query(q, |sq| Some(sq.allowed))?))
             }
@@ -1161,6 +1186,17 @@ impl Node {
                 q.nested.push((c.op, c.name.borrow().clone()));
                 self.query(&q, |_| Some(()))?;
                 Ok(self.child(Kind::Select(q)))
+            }
+            (Kind::Join(l, r, _), "RequiredJoin") => {
+                let optional = self.query(&l.q, |sq| {
+                    let s = find(&sq.operators.get(l.op)?.sources, &l.name.borrow())?;
+                    let rk = fold_name(&r.name.borrow());
+                    s.joins
+                        .iter()
+                        .find(|j| fold_name(&shown_alias(&j.right)) == rk)
+                        .map(|j| j.optional)
+                })?;
+                Ok(Value::Bool(!optional))
             }
             (Kind::Join(_, r, _), "Source") => Ok(self.child(Kind::Source(r.clone()))),
             (Kind::Join(l, r, k), "Condition") => {
@@ -1324,6 +1360,16 @@ impl Node {
                 )?;
                 self.state.renamed(&c.q, c.op, &from, &to);
                 Ok(())
+            }
+            (Kind::Join(..), "RequiredJoin") => {
+                let on = arg_bool(ex, Some(&arg))?;
+                if matches!(self.get_prop(ex, name)?, Value::Bool(now) if now == on) {
+                    return Ok(());
+                }
+                Err(ni(
+                    self.type_name(),
+                    "ОбязательноеСоединение: другое значение",
+                ))
             }
             (Kind::Join(_, _, k), "Condition") if *k > 0 => Err(ni(
                 "СоединениеИсточникаЗапросаСхемыЗапроса",

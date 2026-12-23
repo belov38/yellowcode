@@ -386,6 +386,8 @@ pub struct Session<R: RandomSource = OsRandom> {
     pub(crate) next_form_params: Vec<String>,
     last_exception: Option<xml::ExceptionInfo>,
     pub(crate) picture_lib: Option<std::sync::Arc<[crate::picture_lib::LibPicture]>>,
+    module_sources: std::collections::HashMap<String, ModuleSource>,
+    module_members: std::collections::HashMap<String, Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -475,6 +477,8 @@ impl<R: RandomSource> Session<R> {
             next_form_params: Vec::new(),
             last_exception: None,
             picture_lib: None,
+            module_sources: Default::default(),
+            module_members: Default::default(),
         }
     }
 
@@ -1031,6 +1035,8 @@ impl<R: RandomSource> Session<R> {
     fn set_login(&mut self, body: Vec<u8>) -> Result<(), SessionError> {
         self.info = Some(xml::parse_login(&body)?);
         self.login_body = body;
+        self.module_sources.clear();
+        self.module_members.clear();
         Ok(())
     }
 
@@ -1420,6 +1426,9 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
     }
 
     fn module_defs(&mut self, conf: &str, module_id: &str) -> Result<Vec<u8>, SessionError> {
+        if let Some(known) = self.module_members.get(module_id) {
+            return Ok(known.clone());
+        }
         let qid = percent_encode(module_id);
         let sysver = self.version.clone();
         let h = self.headers("application/xml", false, false);
@@ -1431,7 +1440,12 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
             &[],
             &[200],
         )?;
-        Self::decoded(&resp)
+        let body = Self::decoded(&resp)?;
+        if crate::info::parse_members(&body).is_ok() {
+            self.module_members
+                .insert(module_id.to_string(), body.clone());
+        }
+        Ok(body)
     }
 
     pub fn server_module_members(
@@ -2444,6 +2458,9 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
             .config
             .clone()
             .ok_or_else(|| SessionError::Protocol("login response had no config".into()))?;
+        if let Some(known) = self.module_sources.get(id.as_str()) {
+            return Ok(known.clone());
+        }
         let qid = percent_encode(id.as_str());
         let sysver = self.version.clone();
         let h = self.headers("text/plain", false, false);
@@ -2456,12 +2473,15 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
             &[200],
         )?;
         let content_type = modules::check_source_type(resp.header("content-type"))?;
-        Ok(ModuleSource {
+        let source = ModuleSource {
             id: id.clone(),
             text: Self::decoded(&resp)?,
             content_type,
             cache: http_cache(&resp),
-        })
+        };
+        self.module_sources
+            .insert(id.as_str().to_string(), source.clone());
+        Ok(source)
     }
 
     fn write_sheet_file(

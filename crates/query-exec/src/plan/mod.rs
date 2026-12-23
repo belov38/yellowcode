@@ -53,6 +53,16 @@ pub enum Lookup {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubqueryId(u64);
+
+impl SubqueryId {
+    fn next() -> SubqueryId {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        SubqueryId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Plan {
     Empty,
@@ -165,6 +175,7 @@ pub enum Plan {
         q: Box<Plan>,
         not: bool,
         correlated: bool,
+        id: SubqueryId,
     },
     Hierarchy {
         input: Box<Plan>,
@@ -483,6 +494,7 @@ impl Planner<'_> {
                 q: Box::new(self.rel(q, false, Vec::new())?),
                 not: *not,
                 correlated: *correlated,
+                id: SubqueryId::next(),
             },
             R::HierarchyClosure { tables, seeds } => {
                 let seeds = match seeds {
@@ -1665,6 +1677,7 @@ fn build_with_balance_hash<'a>(
             q,
             not,
             correlated,
+            id,
         } => {
             if *correlated {
                 let q = (**q).clone();
@@ -1675,7 +1688,8 @@ fn build_with_balance_hash<'a>(
                     *not,
                 ))
             } else {
-                Box::new(SemiJoin::hashed(build(input), l.clone(), build(q), *not))
+                let join = SemiJoin::hashed(build(input), l.clone(), build(q), *not);
+                Box::new(join.kept_for(*id))
             }
         }
         Plan::HierarchyClosure {

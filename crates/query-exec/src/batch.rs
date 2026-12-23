@@ -25,6 +25,16 @@ pub trait ParamSource: ParamValues + ParamTypes {}
 
 impl<T: ParamValues + ParamTypes + ?Sized> ParamSource for T {}
 
+pub fn answering(stmts: &[query_syntax::ast::Stmt]) -> usize {
+    use query_syntax::ast::Stmt;
+    stmts
+        .iter()
+        .rposition(
+            |s| matches!(s, Stmt::Query(q) if q.query.parts.iter().all(|p| p.into.is_none())),
+        )
+        .unwrap_or(stmts.len().saturating_sub(1))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunMode {
     Batch,
@@ -535,6 +545,7 @@ fn run_batch_leased(
             .map_err(exec)?;
     }
     let mut out: Vec<StmtRun> = Vec::with_capacity(capacity);
+    let answer = answering(&batch.stmts);
     for i in 0..batch.stmts.len() {
         crate::probe::hit();
         let observation = observations.as_deref_mut().and_then(|sessions| {
@@ -563,6 +574,14 @@ fn run_batch_leased(
             observation,
         ) {
             Ok(r) => {
+                if mode == RunMode::One && i > answer {
+                    if let (Some(metadata), Some(name)) = (&metadata, r.put.as_ref()) {
+                        metadata.shrink(
+                            crate::model::size_block(name.capacity() as u64).map_err(exec)?,
+                        );
+                    }
+                    continue;
+                }
                 if mode == RunMode::One {
                     let names = out
                         .iter()

@@ -128,11 +128,35 @@ pub struct FormColl {
     rows: Rc<RefCell<Vec<Rc<FormRow>>>>,
     view: RefCell<Option<Rc<FormColl>>>,
     ids: Rc<Cell<i64>>,
+    log: TreeLog,
     tree: bool,
     parent: Option<Weak<FormRow>>,
     section: Cell<bool>,
     nested: RefCell<Vec<(String, Columns)>>,
+    changes: Cell<Changes>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TreeOp {
+    Clear { parent: i64 },
+    Add { parent: i64, index: usize, id: i64 },
+    Other,
+}
+
+type TreeLog = Rc<RefCell<Option<Vec<TreeOp>>>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Changes {
+    pub(crate) full: bool,
+    pub(crate) first: i64,
+    pub(crate) clears: u64,
+}
+
+const UNCHANGED: Changes = Changes {
+    full: false,
+    first: -1,
+    clears: 0,
+};
 
 type Columns = Vec<(String, Value)>;
 
@@ -161,7 +185,14 @@ pub(crate) fn new_struct(fields: Vec<(String, Value)>, origin: Option<Value>) ->
 
 pub(crate) fn new_coll_with(columns: Vec<(String, Value)>, tree: bool) -> Rc<FormColl> {
     let (names, defaults) = columns.into_iter().unzip();
-    coll_in(names, defaults, tree, Rc::new(Cell::new(0)), None)
+    coll_in(
+        names,
+        defaults,
+        tree,
+        Rc::new(Cell::new(0)),
+        TreeLog::default(),
+        None,
+    )
 }
 
 impl FormColl {
@@ -188,6 +219,7 @@ fn coll_in(
     defaults: Vec<Value>,
     tree: bool,
     ids: Rc<Cell<i64>>,
+    log: TreeLog,
     parent: Option<Weak<FormRow>>,
 ) -> Rc<FormColl> {
     Rc::new_cyclic(|me| FormColl {
@@ -204,10 +236,12 @@ fn coll_in(
         rows: Rc::new(RefCell::new(Vec::new())),
         view: RefCell::new(None),
         ids,
+        log,
         tree,
         parent,
         section: Cell::new(false),
         nested: RefCell::new(Vec::new()),
+        changes: Cell::new(UNCHANGED),
     })
 }
 
@@ -263,6 +297,7 @@ impl FormColl {
         let columns = self.columns.borrow().clone();
         let tree = self.tree;
         let ids = self.ids.clone();
+        let log = self.log.clone();
         let row = Rc::new_cyclic(|me: &Weak<FormRow>| FormRow {
             t: type_idx(if tree { TREE_ROW } else { ROW }),
             id: Cell::new(id),
@@ -275,14 +310,62 @@ impl FormColl {
                     self.defaults.borrow().clone(),
                     true,
                     ids,
+                    log,
                     Some(me.clone()),
                 )
             }),
         });
         let mut rows = self.rows.borrow_mut();
         let at = at.unwrap_or(rows.len()).min(rows.len());
+        let end = at == rows.len();
         rows.insert(at, row.clone());
+        drop(rows);
+        self.log(TreeOp::Add {
+            parent: self.parent_id(),
+            index: at,
+            id,
+        });
+        let mut now = self.changes.get();
+        if !end {
+            now.full = true;
+        } else if !now.full && now.first == -1 {
+            now.first = i64::try_from(at).unwrap_or(-1);
+        }
+        self.changes.set(now);
         row
+    }
+    fn parent_id(&self) -> i64 {
+        let row = self.parent.as_ref().and_then(Weak::upgrade);
+        row.map_or(-1, |r| r.id.get())
+    }
+    fn log(&self, op: TreeOp) {
+        if self.tree
+            && let Some(log) = self.log.borrow_mut().as_mut()
+        {
+            log.push(op);
+        }
+    }
+    pub(crate) fn track(&self) {
+        *self.log.borrow_mut() = Some(Vec::new());
+    }
+    pub(crate) fn tree_ops(&self) -> Option<Vec<TreeOp>> {
+        self.log.borrow().clone()
+    }
+    pub(crate) fn changes(&self) -> Changes {
+        self.changes.get()
+    }
+    pub(crate) fn set_changes(&self, full: bool, first: i64) {
+        self.changes.set(Changes {
+            full,
+            first,
+            ..self.changes.get()
+        });
+    }
+    fn changed_whole(&self) {
+        self.changes.set(Changes {
+            full: true,
+            ..self.changes.get()
+        });
     }
     pub(crate) fn len(&self) -> usize {
         self.rows.borrow().len()
@@ -302,6 +385,8 @@ impl FormColl {
         let old = rows.remove(i);
         drop(rows);
         drop(old);
+        self.log(TreeOp::Other);
+        self.changed_whole();
         true
     }
     pub(crate) fn move_row(&self, i: usize, delta: i64) -> bool {
@@ -312,6 +397,10 @@ impl FormColl {
         }
         let r = rows.remove(i);
         rows.insert(to as usize, r);
+        self.log(TreeOp::Other);
+        if delta != 0 {
+            self.changed_whole();
+        }
         true
     }
     pub(crate) fn swap_rows(&self, i: usize, j: usize) -> bool {
@@ -320,6 +409,8 @@ impl FormColl {
             return false;
         }
         rows.swap(i, j);
+        self.log(TreeOp::Other);
+        self.changed_whole();
         true
     }
     pub(crate) fn find_id(&self, id: i64) -> Option<(usize, Rc<FormRow>)> {
@@ -347,10 +438,12 @@ impl FormColl {
             rows: self.rows.clone(),
             view: RefCell::new(None),
             ids: self.ids.clone(),
+            log: self.log.clone(),
             tree: true,
             parent: None,
             section: Cell::new(false),
             nested: RefCell::new(self.nested.borrow().clone()),
+            changes: Cell::new(UNCHANGED),
         });
         *self.view.borrow_mut() = Some(v.clone());
         v
@@ -379,6 +472,15 @@ impl FormColl {
     pub(crate) fn clear(&self) {
         let old = std::mem::take(&mut *self.rows.borrow_mut());
         drop(old);
+        self.log(TreeOp::Clear {
+            parent: self.parent_id(),
+        });
+        let now = self.changes.get();
+        self.changes.set(Changes {
+            full: true,
+            clears: now.clears + 1,
+            ..now
+        });
     }
     fn index_of(&self, r: &FormRow) -> Option<usize> {
         self.rows
@@ -555,8 +657,8 @@ impl FormColl {
             return Ok(self.unloaded().into_iter().filter(plain).collect());
         }
         let mut out = Vec::new();
-        for name in text.split(',').filter(|n| !n.is_empty()) {
-            let c = self.column_of(name.trim())?;
+        for name in appobj::row_filter::listed_names(&text) {
+            let c = self.column_of(name)?;
             if !plain(&c) {
                 continue;
             }
@@ -611,7 +713,11 @@ impl FormColl {
             from.push(i);
         }
         *self.rows.borrow_mut() = order;
-        count_uo_ops(exchanges(&from));
+        let n = exchanges(&from);
+        if n > 0 {
+            self.changed_whole();
+        }
+        count_uo_ops(n);
         Ok(())
     }
 
@@ -632,13 +738,8 @@ impl FormColl {
     }
 
     fn matching(&self, ex: &mut Execution, filter: &Value) -> CallResult<Vec<usize>> {
-        let fields = match filter.as_object().map(|o| HostObject::type_id(&**o)) {
-            Some(t) if t == TypeId::of_catalog(type_idx("Структура")) => {
-                bsl_stdlib::structure_fields(filter)
-            }
-            _ => None,
-        }
-        .ok_or_else(|| bsl_stdlib::bind::type_mismatch(1))?;
+        let fields = appobj::row_filter::filter_fields(filter)
+            .ok_or_else(|| bsl_stdlib::bind::type_mismatch(1))?;
         let mut wanted = Vec::with_capacity(fields.len());
         for (name, value) in fields {
             wanted.push((self.column_of(&name)?, value));
@@ -649,10 +750,7 @@ impl FormColl {
             ex.charge(1)?;
             for (c, value) in &wanted {
                 let cell = self.cell(row, at, c);
-                bsl_vm::ops::charge_equal(ex, &cell, value)?;
-                if matches!(cell, Value::Bool(_)) != matches!(value, Value::Bool(_))
-                    || !bsl_vm::ops::equal(&cell, value)
-                {
+                if !appobj::row_filter::holds(ex, &cell, value)? {
                     continue 'rows;
                 }
             }
@@ -853,8 +951,7 @@ impl HostObject for FormColl {
             }
             "Удалить" => {
                 let i = row_arg(ex, self, args)?.ok_or_else(index_error)?;
-                let old = self.rows.borrow_mut().remove(i);
-                drop(old);
+                self.remove_at(i);
                 Ok(Value::Undefined)
             }
             "Получить" => {
@@ -990,7 +1087,15 @@ impl HostObject for FormRow {
             Some(n) => self.typed(ex, &n, v)?,
             None => v,
         };
-        fields_set(&self.fields, self.t, m, v)
+        fields_set(&self.fields, self.t, m, v)?;
+        if let Some(c) = self.owner.upgrade() {
+            let first = c.changes.get().first;
+            let at = c.index_of(self).and_then(|i| i64::try_from(i).ok());
+            if first == -1 || at.is_some_and(|i| i < first) {
+                c.changed_whole();
+            }
+        }
+        Ok(())
     }
     fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
         match crate::names::member_ru(self.t, m).unwrap_or("") {
@@ -1236,6 +1341,7 @@ fn to_form_read(ex: &mut Execution, v: &Value, source: Option<&Value>) -> Result
         let columns = table_columns(ex, v)?;
         let c = new_coll_with(columns.clone(), false);
         fill_coll(ex, &c, o, &names(&columns))?;
+        c.changes.set(UNCHANGED);
         return Ok(Value::Object(c));
     }
     if is_section(ex, v) {
@@ -1436,6 +1542,7 @@ fn section_to_form(
     for (k, r) in c.rows().iter().enumerate() {
         r.source_line.set(i64::try_from(k).map_or(0, |k| k + 1));
     }
+    c.changes.set(UNCHANGED);
     Ok(Value::Object(c))
 }
 
@@ -1588,7 +1695,10 @@ fn copy_rows(dst: &FormColl, src: Vec<Rc<FormRow>>) {
         let row = dst.add(None);
         row.fields.replace(r.fields.0.borrow().clone());
         row.source_line.set(r.source_line.get());
-        if let (Some(d), Some(s)) = (row.children(), r.children()) {
+        if let (Some(d), Some(s)) = (row.children(), r.children())
+            && s.len() > 0
+        {
+            d.clear();
             copy_rows(&d, s.rows());
         }
     }

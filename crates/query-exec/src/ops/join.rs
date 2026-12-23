@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
+use std::rc::Rc;
 
 use ibschema::storage::{FieldId, IndexId, TableId};
 use query_ir::{ExecError, PExpr, QValue};
@@ -12,6 +13,7 @@ use crate::key::Key;
 use crate::model::{
     HashModel, block, keys_model, row_cap_model, try_charge_key, vec_block, vec_push_growth,
 };
+use crate::plan::SubqueryId;
 use crate::source::{Row, RowIter};
 
 fn keep_row(
@@ -715,7 +717,11 @@ impl KeySet {
 }
 
 enum Sub<'a> {
-    Hashed { q: Option<BoxOp<'a>>, set: KeySet },
+    Hashed {
+        q: Option<BoxOp<'a>>,
+        set: Rc<KeySet>,
+        id: Option<SubqueryId>,
+    },
     Correlated(Box<dyn FnMut() -> BoxOp<'a> + 'a>),
 }
 
@@ -735,10 +741,18 @@ impl<'a> SemiJoin<'a> {
             not,
             sub: Sub::Hashed {
                 q: Some(q),
-                set: KeySet::default(),
+                set: Rc::default(),
+                id: None,
             },
             held: 0,
         }
+    }
+
+    pub(crate) fn kept_for(mut self, key: SubqueryId) -> SemiJoin<'a> {
+        if let Sub::Hashed { id, .. } = &mut self.sub {
+            *id = Some(key);
+        }
+        self
     }
 
     pub fn correlated(
@@ -770,10 +784,31 @@ pub(crate) fn tuple_keys(row: &[QValue], width: usize, cx: &Cx<'_>) -> Result<Ve
 
 impl<'a> SemiJoin<'a> {
     fn build(&mut self, width: usize, cx: &mut Cx<'a>) -> Result<(), ExecError> {
-        if let Sub::Hashed { q, set } = &mut self.sub
-            && let Some(q) = q.take()
-        {
-            self.held += set.fill(q, width, cx)?;
+        let Sub::Hashed { q, set, id } = &mut self.sub else {
+            return Ok(());
+        };
+        let Some(q) = q.take() else {
+            return Ok(());
+        };
+        let mut own = KeySet::default();
+        match id {
+            Some(id) if !cx.outer.is_empty() => {
+                if let Some(kept) = cx.subs.set(*id) {
+                    *set = kept;
+                    return Ok(());
+                }
+                let mut sub = cx.child(Vec::new());
+                let held = own.fill(q, width, &mut sub)?;
+                cx.absorb(&sub);
+                sub.mem.shrink(held);
+                cx.mem.hold(held)?;
+                *set = Rc::new(own);
+                cx.subs.keep(*id, set.clone());
+            }
+            _ => {
+                self.held += own.fill(q, width, cx)?;
+                *set = Rc::new(own);
+            }
         }
         Ok(())
     }

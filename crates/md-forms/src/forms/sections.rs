@@ -521,7 +521,8 @@ fn ci_items(fc: &mut FormCtx<'_>, v: &[Node]) -> Py<Option<Vec<E>>> {
                 .get(&g)
                 .filter(|n| !n.is_empty())
                 .cloned()
-                .or_else(|| md_name(fc.cfg, &g).map(String::from));
+                .or_else(|| md_name(fc.cfg, &g).map(String::from))
+                .or_else(|| brace::Guid::parse(&g).map(|id| id.to_string()));
             let Some(gn) = gn else {
                 return Ok(None);
             };

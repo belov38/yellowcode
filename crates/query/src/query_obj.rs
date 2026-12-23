@@ -80,7 +80,6 @@ impl Query {
             host.prepare_text(ex, &text)
                 .map_err(|e| errors::batch_error(ex, &text, query_exec::BatchError::Exec(e)))?;
             let params = Params::new(ex, host, &fields)?;
-            let mut destroys_last = false;
             if matches!(manager, Value::Undefined) && mode == RunMode::One {
                 let batch =
                     query_ir::compile_batch(&text, query_syntax::ParseMode::Query, host.schema())
@@ -88,21 +87,14 @@ impl Query {
                         errors::batch_error(ex, &text, query_exec::BatchError::Compile(e))
                     })?;
                 let puts = |s: &query_syntax::ast::Stmt| matches!(s, query_syntax::ast::Stmt::Query(q) if q.query.parts.iter().any(|p| p.into.is_some()));
-                let selects = |s: &query_syntax::ast::Stmt| {
-                    matches!(s, query_syntax::ast::Stmt::Query(_)) && !puts(s)
-                };
-                if batch.stmts.iter().any(puts) {
-                    match batch.stmts.as_slice() {
-                        [_] => {
-                            return Err(HostError::text(
-                                "Не установлен менеджер временных таблиц",
-                                "Temporary tables manager is not set",
-                            )
-                            .into());
-                        }
-                        [.., last] if selects(last) || puts(last) => {}
-                        _ => destroys_last = true,
-                    }
+                if let [only] = batch.stmts.as_slice()
+                    && puts(only)
+                {
+                    return Err(HostError::text(
+                        "Не установлен менеджер временных таблиц",
+                        "Temporary tables manager is not set",
+                    )
+                    .into());
                 }
             }
             let outcome = {
@@ -123,13 +115,6 @@ impl Query {
                 Some(x) => bsl_vm::CallError::Exc(x),
                 None => errors::batch_error(ex, &text, e),
             })?;
-            if destroys_last {
-                return Err(HostError::not_implemented(
-                    "Запрос",
-                    "Выполнить: пакет без менеджера временных таблиц, последний запрос не выборка",
-                )
-                .into());
-            }
             let mut values = Vec::new();
             let last = outcome.len().saturating_sub(1);
             for (i, item) in outcome.into_iter().enumerate() {

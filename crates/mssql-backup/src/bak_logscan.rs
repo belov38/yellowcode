@@ -125,7 +125,7 @@ macro_rules! byte_table {
 }
 
 byte_table! {
-    Operation, 33, [
+    Operation, 35, [
         (FormatPage, 1, "LOP_FORMAT_PAGE"),
         (InsertRows, 2, "LOP_INSERT_ROWS"),
         (DeleteRows, 3, "LOP_DELETE_ROWS"),
@@ -145,10 +145,12 @@ byte_table! {
         (CommitXact, 129, "LOP_COMMIT_XACT"),
         (AbortXact, 130, "LOP_ABORT_XACT"),
         (PrepXact, 131, "LOP_PREP_XACT"),
+        (MarkSavepoint, 132, "LOP_MARK_SAVEPOINT"),
         (HobtDdl, 137, "LOP_HOBT_DDL"),
         (HobtDelta, 140, "LOP_HOBT_DELTA"),
         (LockXact, 141, "LOP_LOCK_XACT"),
         (MigrateLocks, 143, "LOP_MIGRATE_LOCKS"),
+        (CopyVersionInfo, 149, "LOP_COPY_VERSION_INFO"),
         (BeginCkpt, 150, "LOP_BEGIN_CKPT"),
         (XactCkpt, 152, "LOP_XACT_CKPT"),
         (EndCkpt, 153, "LOP_END_CKPT"),
@@ -163,13 +165,14 @@ byte_table! {
 }
 
 byte_table! {
-    Context, 20, [
+    Context, 21, [
         (Null, 0, "LCX_NULL"),
         (Heap, 1, "LCX_HEAP"),
         (Clustered, 2, "LCX_CLUSTERED"),
         (IndexLeaf, 3, "LCX_INDEX_LEAF"),
         (IndexInterior, 4, "LCX_INDEX_INTERIOR"),
         (TextMix, 5, "LCX_TEXT_MIX"),
+        (TextTree, 6, "LCX_TEXT_TREE"),
         (Gam, 8, "LCX_GAM"),
         (Sgam, 9, "LCX_SGAM"),
         (Iam, 10, "LCX_IAM"),

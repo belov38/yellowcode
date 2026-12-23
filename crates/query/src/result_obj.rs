@@ -151,7 +151,11 @@ pub fn dcs_format_scale(ex: &mut Execution, result: &Value, name: &str) -> Optio
             Ok(
                 query_ir::compile_batch(text, query_syntax::ParseMode::Query, schema)
                     .ok()
-                    .and_then(|b| query_ir::dcs_format_scales(&b, text, schema).ok()),
+                    .and_then(|mut b| {
+                        let answer = query_exec::batch::answering(&b.stmts);
+                        b.stmts.truncate(answer + 1);
+                        query_ir::dcs_format_scales(&b, text, schema).ok()
+                    }),
             )
         });
         match scales {

@@ -124,6 +124,10 @@ fn live(
         .saturating_add(writes.iter().fold(0u64, |sum, write| {
             sum.saturating_add(write.name.capacity() as u64)
         }));
+    if !ex.measures_memory() {
+        ex.reserve(0)?;
+        return Ok(0);
+    }
     let bytes = ex.measure_retained_lenient(scratch, |visit| {
         for arg in args {
             if let Arg::Val(value) = arg {

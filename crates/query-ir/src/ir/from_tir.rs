@@ -378,6 +378,17 @@ pub(crate) fn uniform_movement_union_presentation(query: &Query) -> Option<(u16,
 }
 
 pub fn build_stmt(c: &CompiledStmt, schema: &QuerySchema) -> Result<StmtS, BuildError> {
+    build(c, schema, false)
+}
+
+pub(crate) fn build_restriction(
+    c: &CompiledStmt,
+    schema: &QuerySchema,
+) -> Result<StmtS, BuildError> {
+    build(c, schema, true)
+}
+
+fn build(c: &CompiledStmt, schema: &QuerySchema, restriction: bool) -> Result<StmtS, BuildError> {
     let depth = c.typed.max_depth;
     let tir::StmtKind::Query(q) = &c.typed.kind else {
         return Ok(StmtS {
@@ -439,7 +450,11 @@ pub fn build_stmt(c: &CompiledStmt, schema: &QuerySchema) -> Result<StmtS, Build
             }
             _ => None,
         };
-        Ok(StmtS {
+        let joined = (b.implicit_sections.iter())
+            .map(|(key, src)| (*src, *key))
+            .collect();
+        let section_order = std::mem::take(&mut b.section_order);
+        let mut stmt = StmtS {
             qr8: std::mem::take(&mut b.qr8),
             static_analysis: c.typed.static_analysis,
             root,
@@ -454,7 +469,16 @@ pub fn build_stmt(c: &CompiledStmt, schema: &QuerySchema) -> Result<StmtS, Build
             present: std::mem::take(&mut b.present),
             totals: b.totals.take(),
             max_depth: depth.saturating_add(b.joins),
-        })
+        };
+        let given = super::sections::Given {
+            joined: &joined,
+            order: section_order,
+            nested_outer: b.nested_outer,
+            forwarded: std::mem::take(&mut b.forwarded),
+            restriction,
+        };
+        super::sections::resolve(&mut stmt, given, schema)?;
+        Ok(stmt)
     })
 }
 
@@ -470,10 +494,14 @@ struct Builder<'a> {
     sources: Vec<SourceS>,
     levels: Vec<Vec<SrcId>>,
     implicit_sections: HashMap<super::implicit_tabular::ImplicitSectionKey, SrcId>,
+    section_order: Vec<super::sections::Order>,
+    nested_outer: bool,
+    forwarded: Vec<u16>,
     implicit_joins: HashMap<SrcId, Vec<(ColSel, SrcId, QTableId)>>,
     params: Vec<String>,
     param_slot: HashMap<String, u16>,
     values: Vec<ValuePath>,
+    group_values: Option<usize>,
     tables: Vec<QTableId>,
     seen_tables: HashSet<QTableId>,
     aggs: Vec<AggCall>,
@@ -496,6 +524,7 @@ struct Builder<'a> {
     totals: Option<crate::totals::TotalsS>,
     totals_open: bool,
     totals_extra: Vec<&'a TExpr>,
+    totals_inexact: Option<&'static str>,
     totals_extra_cols: Vec<u16>,
     totals_extra_built: Vec<Expr>,
     root_sort: Vec<SortMeta>,
@@ -554,10 +583,14 @@ impl<'a> Builder<'a> {
             sources: Vec::new(),
             levels: Vec::new(),
             implicit_sections: HashMap::new(),
+            section_order: Vec::new(),
+            nested_outer: false,
+            forwarded: Vec::new(),
             implicit_joins: HashMap::new(),
             params: Vec::new(),
             param_slot: HashMap::new(),
             values: Vec::new(),
+            group_values: None,
             tables: Vec::new(),
             seen_tables: HashSet::new(),
             aggs: Vec::new(),
@@ -582,6 +615,7 @@ impl<'a> Builder<'a> {
             totals: None,
             totals_open: false,
             totals_extra: Vec::new(),
+            totals_inexact: None,
             totals_extra_cols: Vec::new(),
             totals_extra_built: Vec::new(),
             root_sort: Vec::new(),
@@ -648,6 +682,7 @@ impl<'a> Builder<'a> {
                 return later("ИТОГИ вне запроса оператора", "Q4");
             }
             self.totals_prepare(q, t)?;
+            self.totals_inexact = totals_inexact(t, &first.items);
             let (rel, types) = self.query_rows(q, first, union_auto)?;
             self.totals = Some(self.totals_finish(q, t, &types)?);
             self.totals_open = false;
@@ -747,7 +782,9 @@ impl<'a> Builder<'a> {
         let outer_aggs = std::mem::take(&mut self.aggs);
         let outer_index = std::mem::take(&mut self.agg_index);
         let outer_select_item = std::mem::replace(&mut self.in_select_item, false);
+        let outer_values = self.group_values.take();
         let res = self.select_inner(sel, order, auto);
+        self.group_values = outer_values;
         self.in_select_item = outer_select_item;
         self.aggs = outer_aggs;
         self.agg_index = outer_index;
@@ -911,6 +948,9 @@ impl<'a> Builder<'a> {
             && self
                 .nested_from
                 .is_some_and(|inner| std::ptr::eq(inner, sel));
+        if sel.group.is_some() {
+            self.group_values = Some(self.values.len());
+        }
         let mut items = Vec::with_capacity(sel.items.len());
         let prev_select_item = std::mem::replace(&mut self.in_select_item, true);
         for i in &sel.items {
@@ -1002,7 +1042,14 @@ impl<'a> Builder<'a> {
                             return internal("an order key names a missing column");
                         };
                         if it.nested.is_some() {
-                            return later("сортировка по вложенной таблице", "Q3");
+                            if k.expr.ty == it.expr.ty && k.expr.kind == it.expr.kind {
+                                return later("сортировка по вложенной таблице", "Q3");
+                            }
+                            let expr = self.nested_key(it, c, &k.expr)?;
+                            let key = super::SortKey { expr, desc };
+                            self.section_order
+                                .push(super::sections::Order::Column(c, key));
+                            continue;
                         }
                         if u16::try_from(c).is_ok_and(|c| self.present.contains(&c))
                             || items.get(c).is_some_and(|e| {
@@ -1024,6 +1071,19 @@ impl<'a> Builder<'a> {
                     }
                     None => {
                         let e = self.expr(&k.expr)?;
+                        if super::sections::reads(&e, |src| {
+                            self.implicit_sections.values().any(|s| *s == src)
+                        }) {
+                            if self.temp_out && self.query_depth == 1 {
+                                return later("ПОМЕСТИТЬ с сортировкой по табличной части", "Q3");
+                            }
+                            if self.query_depth == 1 {
+                                let key = super::SortKey { expr: e, desc };
+                                self.section_order
+                                    .push(super::sections::Order::Section(key));
+                            }
+                            continue;
+                        }
                         let index = items_index.get_or_insert_with(|| {
                             let mut m: HashMap<u64, Vec<usize>> = HashMap::new();
                             for (i, it) in items.iter().enumerate() {
@@ -1242,19 +1302,39 @@ impl<'a> Builder<'a> {
             let mut index: HashMap<u64, Vec<u16>> = HashMap::new();
             let mut ref_index: HashMap<u64, Vec<(u16, usize)>> = HashMap::new();
             let mut sets: Vec<Vec<u16>> = Vec::new();
+            let mut value_keys: Vec<u16> = Vec::new();
             if let Some(group) = &sel.group {
                 for set in group {
                     let mut s = Vec::with_capacity(set.len());
                     for k in set {
+                        let constant = matches!(k.kind, TKind::Value(_));
+                        let values = self.group_values;
+                        if constant {
+                            self.group_values = None;
+                        }
                         let e = self.expr(k)?;
-                        s.push(find_or_push(&mut keys, &mut index, e)?);
+                        self.group_values = values;
+                        if constant || !has_value(&e) {
+                            s.push(find_or_push(&mut keys, &mut index, e)?);
+                        } else if let Some(i) = value_key(&keys, &value_keys, &e) {
+                            s.push(i);
+                        } else {
+                            let Ok(i) = u16::try_from(keys.len()) else {
+                                return internal("too many grouping keys");
+                            };
+                            keys.push(e);
+                            value_keys.push(i);
+                            s.push(i);
+                        }
                     }
                     sets.push(s);
                 }
             }
             let explicit_keys = keys.len();
             for (slot, key) in keys.iter().enumerate() {
-                if let Ok(slot) = u16::try_from(slot) {
+                if let Ok(slot) = u16::try_from(slot)
+                    && !value_keys.contains(&slot)
+                {
                     index_ref_prefixes(self.schema, key, slot, &mut ref_index);
                 }
             }
@@ -1315,9 +1395,74 @@ impl<'a> Builder<'a> {
                 allow_prefix,
                 explicit_keys,
             };
-            items = items.into_iter().map(|e| ki.rekey(e)).collect();
+            if self.query_depth == 1
+                && self.totals_open
+                && let Some(what) = self.totals_inexact
+                && items
+                    .iter()
+                    .chain(hidden.iter())
+                    .chain(self.totals_extra_built.iter())
+                    .any(|e| {
+                        value_key(&keys, &value_keys, e).is_some()
+                            && reads_own(&ki.rekey(e.clone()), &own)
+                    })
+            {
+                return later(what, "Q3");
+            }
+            let item = |e: Expr| match value_key(&keys, &value_keys, &e) {
+                Some(i) => Expr {
+                    kind: ExprKind::KeyRef(i),
+                    ty: e.ty,
+                },
+                None => ki.rekey(e),
+            };
+            items = items
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    if sel.items.get(i).is_some_and(|it| is_presentation(&it.expr)) {
+                        ki.rekey(e)
+                    } else {
+                        item(e)
+                    }
+                })
+                .collect();
             having = having.map(|e| ki.rekey(e));
-            hidden = hidden.into_iter().map(|e| ki.rekey(e)).collect();
+            hidden = hidden.into_iter().map(item).collect();
+            let mut ownerless = false;
+            for e in items.iter().chain(having.iter()).chain(hidden.iter()) {
+                visit_expr(e, false, &mut |x| {
+                    if let ExprKind::SectionAgg { owner, .. } = &x.kind {
+                        ownerless |= !matches!(owner.kind, ExprKind::KeyRef(_));
+                    }
+                });
+            }
+            if ownerless {
+                return later(
+                    "агрегат по табличной части без владельца в группировке",
+                    "Q3",
+                );
+            }
+            let mut sections = HashSet::new();
+            if let Some(h) = &having {
+                visit_expr(h, false, &mut |x| {
+                    if let ExprKind::SectionAgg { rel, .. } = &x.kind {
+                        super::visit_rel(rel, &mut |c| {
+                            if let ExprKind::Col { src, .. } = &c.kind
+                                && let Some(SourceS {
+                                    kind: SrcKind::Table(t),
+                                    ..
+                                }) = self.sources.get(src.0 as usize)
+                            {
+                                sections.insert(*t);
+                            }
+                        });
+                    }
+                });
+            }
+            if sections.len() > 1 {
+                return later("агрегаты по нескольким табличным частям в ИМЕЮЩИЕ", "Q3");
+            }
             if items
                 .iter()
                 .chain(having.iter())
@@ -1328,6 +1473,15 @@ impl<'a> Builder<'a> {
                     what: "коррелированный подзапрос над группировкой",
                     stage: "Q3",
                 });
+            }
+            if !value_keys.is_empty()
+                && items
+                    .iter()
+                    .chain(having.iter())
+                    .chain(hidden.iter())
+                    .any(|e| reads_own(e, &own))
+            {
+                return later("ключ группировки с ЗНАЧЕНИЕ внутри другого выражения", "Q3");
             }
             let mut aggs = std::mem::take(&mut self.aggs);
             for a in &mut aggs {
@@ -1447,6 +1601,7 @@ impl<'a> Builder<'a> {
         recipe.col =
             u16::try_from(col).map_err(|_| BuildError::Internal("too many columns".into()))?;
         let expr = self.expr(&item.expr)?;
+        self.forwarded.push(recipe.col);
         self.nested.push(recipe);
         Ok(Some(expr))
     }
@@ -1506,17 +1661,34 @@ impl<'a> Builder<'a> {
         if had_aggs {
             return later("агрегат во вложенной таблице", "Q3");
         }
-        let mut reads_owner = false;
+        let mut other_section = false;
         for e in &exprs {
             visit_expr(e, true, &mut |x| {
-                if let ExprKind::Col { src, .. } = &x.kind
-                    && outer.contains(src)
-                {
-                    reads_owner = true;
-                }
+                other_section |= match &x.kind {
+                    ExprKind::Col {
+                        src,
+                        col: ColSel::Field(f),
+                    } => {
+                        self.nested_outer |= outer.contains(src);
+                        matches!(self.sources.get(src.0 as usize).map(|s| &s.kind), Some(SrcKind::Table(t))
+                            if self.schema.field(*t, *f).is_some_and(|f| f.nested.is_some()))
+                    }
+                    ExprKind::Col { src, .. } => {
+                        self.nested_outer |= outer.contains(src);
+                        false
+                    }
+                    ExprKind::Deref { steps, .. } => {
+                        (steps.iter().flat_map(|d| &d.targets)).any(|(t, f)| {
+                            self.schema
+                                .field(*t, *f)
+                                .is_some_and(|f| f.nested.is_some())
+                        })
+                    }
+                    _ => false,
+                };
             });
         }
-        if reads_owner {
+        if other_section {
             return later("поле владельца во вложенной таблице", "Q3");
         }
         self.nested.push(NestedS {
@@ -1529,6 +1701,9 @@ impl<'a> Builder<'a> {
                 owner,
                 number,
                 exprs,
+                through: matches!(&it.expr.kind, TKind::Field { derefs, .. } if !derefs.is_empty()),
+                order: Vec::new(),
+                outer: None,
             }),
         });
         if !retain {
@@ -1536,6 +1711,25 @@ impl<'a> Builder<'a> {
             self.sources.truncate(sources_before);
         }
         Ok(owner_ref)
+    }
+
+    fn nested_key(&mut self, it: &'a tir::Item, c: usize, e: &'a TExpr) -> R<Expr> {
+        let recipe = (self.nested.iter())
+            .find(|n| self.query_depth == 1 && usize::from(n.col) == c)
+            .and_then(|n| n.rows.as_ref());
+        let Some((Rel::Scan { src, table }, section_owner)) =
+            recipe.map(|r| (r.scan.clone(), r.owner.clone()))
+        else {
+            return later("сортировка по вложенной таблице", "Q3");
+        };
+        let (owner, _) = self.owner_of(&it.expr)?;
+        self.levels.push(vec![src]);
+        let context = self.nested_owner_context(&owner, &section_owner, table);
+        let outer = std::mem::replace(&mut self.nested_owner, context);
+        let key = self.expr(e);
+        self.nested_owner = outer;
+        self.levels.pop();
+        key
     }
 
     fn nested_owner_context(
@@ -1801,21 +1995,28 @@ impl<'a> Builder<'a> {
         if stray {
             return later("агрегат по нескольким табличным частям", "Q3");
         }
+        Ok(Self::per_owner(
+            AggCall {
+                f,
+                distinct,
+                arg: Some(arg_e),
+                ty,
+            },
+            owner,
+            (tab_src, tab, section_owner),
+        ))
+    }
+
+    fn per_owner(call: AggCall, owner: Expr, section: (SrcId, QTableId, Expr)) -> Expr {
+        let (src, table, section_owner) = section;
+        let (f, ty) = (call.f, call.ty.clone());
         let key_ty = section_owner.ty.clone();
         let rel = Rel::Project {
             input: Box::new(Rel::Aggregate {
-                input: Box::new(Rel::Scan {
-                    src: tab_src,
-                    table: tab,
-                }),
+                input: Box::new(Rel::Scan { src, table }),
                 keys: vec![section_owner],
                 sets: None,
-                aggs: vec![AggCall {
-                    f,
-                    distinct,
-                    arg: Some(arg_e),
-                    ty: ty.clone(),
-                }],
+                aggs: vec![call],
             }),
             exprs: vec![
                 Expr {
@@ -1828,14 +2029,50 @@ impl<'a> Builder<'a> {
                 },
             ],
         };
-        Ok(Expr {
+        Expr {
             kind: ExprKind::SectionAgg {
                 f,
                 owner: Box::new(owner),
                 rel: Box::new(rel),
             },
             ty,
-        })
+        }
+    }
+
+    fn section_agg_of(&mut self, call: &AggCall) -> R<Option<Expr>> {
+        let Some(arg) = &call.arg else {
+            return Ok(None);
+        };
+        let found = (self.implicit_sections.iter())
+            .find(|(_, src)| super::sections::reads(arg, |s| s == **src))
+            .map(|(key, src)| (*key, *src));
+        let Some((key, joined)) = found else {
+            return Ok(None);
+        };
+        if super::sections::reads(arg, |s| s != joined) {
+            return later("агрегат по табличной части и другим полям", "Q3");
+        }
+        let Some(src) = self.section_source(key.tab_table, false)? else {
+            return internal("a tabular section without a source");
+        };
+        let mut arg = arg.clone();
+        super::sections::move_source(&mut arg, joined, src);
+        let reference = self.section_col(src, key.tab_table, StdRole::Ref)?;
+        let owner = Expr {
+            kind: ExprKind::Col {
+                src: key.owner_src,
+                col: key.owner_col,
+            },
+            ty: self.column_type(key.owner_src, key.owner_col),
+        };
+        let call = AggCall {
+            f: call.f,
+            distinct: call.distinct,
+            arg: Some(arg),
+            ty: call.ty.clone(),
+        };
+        let section = (src, key.tab_table, reference);
+        Ok(Some(Self::per_owner(call, owner, section)))
     }
 
     fn owner_of(&mut self, e: &'a TExpr) -> R<(Expr, QTableId)> {
@@ -2136,6 +2373,15 @@ impl<'a> Builder<'a> {
         Ok(rel)
     }
 
+    fn group_value(&self, p: &ValuePath) -> Option<u16> {
+        let first = self.group_values?;
+        if *p == ValuePath::Unknown {
+            return None;
+        }
+        let at = self.values.get(first..)?.iter().position(|v| v == p)?;
+        u16::try_from(first.checked_add(at)?).ok()
+    }
+
     fn exprs(&mut self, v: &'a [TExpr]) -> R<Vec<Expr>> {
         let mut out = Vec::with_capacity(v.len());
         for e in v {
@@ -2180,6 +2426,12 @@ impl<'a> Builder<'a> {
         let kind = match &e.kind {
             TKind::Const(v) => ExprKind::Lit(v.clone()),
             TKind::Value(p) => {
+                if let Some(slot) = self.group_value(p) {
+                    return Ok(Expr {
+                        kind: ExprKind::Value(slot),
+                        ty,
+                    });
+                }
                 let Ok(slot) = u16::try_from(self.values.len()) else {
                     return internal("too many ЗНАЧЕНИЕ slots");
                 };
@@ -2392,6 +2644,9 @@ impl<'a> Builder<'a> {
                     arg: arg?,
                     ty: ty.clone(),
                 };
+                if let Some(e) = self.section_agg_of(&call)? {
+                    return Ok(e);
+                }
                 ExprKind::AggRef(self.agg(call)?)
             }
         };
@@ -3341,6 +3596,56 @@ fn correlated(e: &Expr, own: &HashSet<SrcId>) -> bool {
         }
     });
     found
+}
+
+fn totals_inexact(t: &tir::Totals, items: &[tir::Item]) -> Option<&'static str> {
+    let points = || {
+        t.points.iter().filter_map(|p| match p {
+            tir::ControlPoint::Field(f) => Some(f),
+            tir::ControlPoint::Overall => None,
+        })
+    };
+    let field = |e: &TExpr| matches!(e.kind, TKind::Field { .. });
+    if points().any(|f| tir::totals_point_column(f, items).is_none() && !field(&f.expr)) {
+        return Some("ИТОГИ по выражению, ключ группировки с ЗНАЧЕНИЕ");
+    }
+    let only = |f: &tir::TotalsField| f.hierarchy == tir::TotalsHierarchy::Only;
+    if points().any(|f| only(f) && !field(&f.expr)) {
+        return Some("ИТОГИ ТОЛЬКО ИЕРАРХИЯ по выражению, ключ группировки с ЗНАЧЕНИЕ");
+    }
+    if t.items.is_empty()
+        && items
+            .iter()
+            .any(|i| matches!(i.expr.kind, TKind::Agg { .. }))
+    {
+        return Some("ИТОГИ без агрегатов, ключ группировки с ЗНАЧЕНИЕ");
+    }
+    None
+}
+
+fn is_presentation(e: &TExpr) -> bool {
+    matches!(
+        e.kind,
+        TKind::Func {
+            f: Func::Presentation | Func::RefPresentation,
+            ..
+        }
+    )
+}
+
+fn has_value(e: &Expr) -> bool {
+    let mut found = false;
+    visit_expr(e, false, &mut |n| {
+        found |= matches!(n.kind, ExprKind::Value(_));
+    });
+    found
+}
+
+fn value_key(keys: &[Expr], value_keys: &[u16], e: &Expr) -> Option<u16> {
+    value_keys
+        .iter()
+        .copied()
+        .find(|&i| keys.get(usize::from(i)).map(|k| &k.kind) == Some(&e.kind))
 }
 
 fn find_or_push(keys: &mut Vec<Expr>, index: &mut HashMap<u64, Vec<u16>>, e: Expr) -> R<u16> {

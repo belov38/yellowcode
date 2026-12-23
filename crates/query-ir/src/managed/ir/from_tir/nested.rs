@@ -65,6 +65,8 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             ));
         }
         let (owner_ref, tab) = self.owner_of(&item.expr)?;
+        let through =
+            matches!(&item.expr.kind, tir::TKind::Field { derefs, .. } if !derefs.is_empty());
         if self.query_depth == 1
             && self
                 .nested
@@ -147,6 +149,9 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                 owner,
                 number,
                 exprs,
+                through,
+                order: Vec::new(),
+                outer: None,
             });
         ctx.parent_depth(std::iter::once(rows.depth()))?;
         ctx.scratch_push(
@@ -658,6 +663,9 @@ fn copy_forwarded_recipe<'a>(
             owner,
             number,
             exprs,
+            through: rows.through,
+            order: Vec::new(),
+            outer: None,
         });
     ctx.parent_depth(std::iter::once(rows.depth()))?;
     Ok(rows.map(|rows| ir::NestedS {

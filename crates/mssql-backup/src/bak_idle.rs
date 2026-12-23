@@ -94,6 +94,9 @@ pub fn idle_decision(verdict: &Verdict) -> Result<(), Scope> {
             | Reason::BeforeWindowNotConfirmed { .. } => Scope::LogWindowNotIdle {
                 what: refusal.to_string(),
             },
+            Reason::LogWindowLimit { .. } => Scope::LogWindowLimit {
+                what: refusal.to_string(),
+            },
             _ => Scope::LogNotProven {
                 what: refusal.to_string(),
             },

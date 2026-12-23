@@ -6682,84 +6682,92 @@ fn pages(o: &mut Out, g: Node, parent: &str, form: &Form) -> Result<(), String> 
                 "the layout of the item {p_name} of the pages {name}"
             ));
         }
-        if form.hidden.contains(p_name) || p.attribute("userVisible") == Some("false") {
-            continue;
-        }
-        let p_esc = esc(p_name);
-        let grouping = lf(p, "pageData")
-            .and_then(|d| d.attribute("grouping"))
-            .unwrap_or("Vertical");
-        let fg = format!("<hlfl:fg grouping=\"{}\" vAlign=\"Auto\"/>", esc(grouping));
-        let title = match lf(p, "title").and_then(|t| t.text()) {
-            None if o.platform => String::new(),
-            t => format!("<hlfl:title>{}</hlfl:title>", esc(t.unwrap_or(p_name))),
-        };
-        let tooltip = lf(p, "tooltip")
-            .and_then(|t| t.text())
-            .map(|t| format!("<hlfl:tooltip>{}</hlfl:tooltip>", esc(t)))
-            .unwrap_or_default();
-        let data_len = lf(p, "pageData")
-            .filter(|d| lf(*d, "propName").is_some())
-            .map(|d| match field_type(d) {
-                Ok(FieldType::Number(digits, _)) if number_nonnegative(d) => Ok(digits),
-                Ok(FieldType::Number(digits, _)) => Ok(digits.saturating_sub(1)),
-                _ => Err(format!("the layout of the page {p_name} with its data")),
-            })
-            .transpose()?;
-        o.item(
-            p_name,
-            Some(name),
-            &format!(
-                "<hlfl:elem xsi:type=\"hlfl:Page\"{}{}>{}<hlfl:e formItem=\"{p_esc}\">{title}<hlfl:cats>\
-{}<hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e>{fg}</hlfl:elem>",
-                if lf(p, "pageData").and_then(|d| d.attribute("showTitle")) == Some("false") {
-                    " showTitle=\"false\""
-                } else {
-                    ""
-                },
-                data_len.map(|l| format!(" dataLen=\"{l}\"")).unwrap_or_default(),
-                lf(p, "pageData")
-                    .and_then(|d| lf(d, "pic"))
-                    .and_then(|i| {
-                        i.attribute("url")
-                            .map(|u| format!("<hlfl:pic url=\"{}\"/>", esc(u)))
-                            .or_else(|| {
-                                let r = i.attribute("ref")?;
-                                let local = r.split_once(':').map_or(r, |(_, n)| n);
-                                Some(format!(
-                                    "<hlfl:pic xmlns:d5p1=\"http://v8.1c.ru/8.1/data/ui\" t=\"false\" ref=\"d5p1:{}\"/>",
-                                    esc(local)
-                                ))
-                            })
-                    })
-                    .unwrap_or_default(),
-                if data_len.is_some() { "<hlfl:item>ShowData</hlfl:item>" } else { "" }
-            ),
-        );
-        let p_rich = format!("{p_name}#richGroup");
-        let content = format!("{p_name}#content");
-        o.item(
-            &p_rich,
-            Some(p_name),
-            &format!("<hlfl:elem xsi:type=\"hlfl:RichElement\"><hlfl:e formItem=\"{p_esc}\"/></hlfl:elem>"),
-        );
-        o.item(
-            &content,
-            Some(&p_rich),
-            &format!(
-                "<hlfl:elem xsi:type=\"hlfl:LogGroup\"{} throughAlign=\"false\" role=\"PageContentRole\">{tooltip}<hlfl:e \
-formItem=\"{p_esc}\"/>{fg}</hlfl:elem>",
-                p.attribute("horStretch")
-                    .map(|v| format!(" horStretch=\"{}\"", esc(v)))
-                    .unwrap_or_default()
-                    + &p.attribute("verStretch")
-                        .filter(|_| o.platform)
-                        .map(|v| format!(" verStretch=\"{}\"", esc(v)))
-                        .unwrap_or_default()
-            ),
-        );
-        items(o, p, &content, form)?;
+        page(o, p, name, form)?;
     }
+    Ok(())
+}
+
+fn page(o: &mut Out, p: Node, name: &str, form: &Form) -> Result<(), String> {
+    let p_name = p.attribute("name").unwrap_or_default();
+    if form.hidden.contains(p_name) || p.attribute("userVisible") == Some("false") {
+        return Ok(());
+    }
+    let p_esc = esc(p_name);
+    let grouping = lf(p, "pageData")
+        .and_then(|d| d.attribute("grouping"))
+        .unwrap_or("Vertical");
+    let fg = format!("<hlfl:fg grouping=\"{}\" vAlign=\"Auto\"/>", esc(grouping));
+    let title = match lf(p, "title").and_then(|t| t.text()) {
+        None if o.platform => String::new(),
+        t => format!("<hlfl:title>{}</hlfl:title>", esc(t.unwrap_or(p_name))),
+    };
+    let tooltip = lf(p, "tooltip")
+        .and_then(|t| t.text())
+        .map(|t| format!("<hlfl:tooltip>{}</hlfl:tooltip>", esc(t)))
+        .unwrap_or_default();
+    let data_len = lf(p, "pageData")
+        .filter(|d| lf(*d, "propName").is_some())
+        .map(|d| match field_type(d) {
+            Ok(FieldType::Number(digits, _)) if number_nonnegative(d) => Ok(digits),
+            Ok(FieldType::Number(digits, _)) => Ok(digits.saturating_sub(1)),
+            _ => Err(format!("the layout of the page {p_name} with its data")),
+        })
+        .transpose()?;
+    o.item(
+        p_name,
+        Some(name),
+        &format!(
+            "<hlfl:elem xsi:type=\"hlfl:Page\"{}{}>{}<hlfl:e formItem=\"{p_esc}\">{title}<hlfl:cats>\
+{}<hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e>{fg}</hlfl:elem>",
+            if lf(p, "pageData").and_then(|d| d.attribute("showTitle")) == Some("false") {
+                " showTitle=\"false\""
+            } else {
+                ""
+            },
+            data_len.map(|l| format!(" dataLen=\"{l}\"")).unwrap_or_default(),
+            lf(p, "pageData")
+                .and_then(|d| lf(d, "pic"))
+                .and_then(|i| {
+                    i.attribute("url")
+                        .map(|u| format!("<hlfl:pic url=\"{}\"/>", esc(u)))
+                        .or_else(|| {
+                            let r = i.attribute("ref")?;
+                            let local = r.split_once(':').map_or(r, |(_, n)| n);
+                            Some(format!(
+                                "<hlfl:pic xmlns:d5p1=\"http://v8.1c.ru/8.1/data/ui\" t=\"false\" ref=\"d5p1:{}\"/>",
+                                esc(local)
+                            ))
+                        })
+                })
+                .unwrap_or_default(),
+            if data_len.is_some() { "<hlfl:item>ShowData</hlfl:item>" } else { "" }
+        ),
+    );
+    let p_rich = format!("{p_name}#richGroup");
+    let content = format!("{p_name}#content");
+    o.item(
+        &p_rich,
+        Some(p_name),
+        &format!(
+            "<hlfl:elem xsi:type=\"hlfl:RichElement\"><hlfl:e formItem=\"{p_esc}\"/></hlfl:elem>"
+        ),
+    );
+    o.item(
+        &content,
+        Some(&p_rich),
+        &format!(
+            "<hlfl:elem xsi:type=\"hlfl:LogGroup\"{} throughAlign=\"false\" role=\"PageContentRole\">{tooltip}<hlfl:e \
+formItem=\"{p_esc}\"/>{fg}</hlfl:elem>",
+            p.attribute("horStretch")
+                .map(|v| format!(" horStretch=\"{}\"", esc(v)))
+                .unwrap_or_default()
+                + &p.attribute("verStretch")
+                    .filter(|_| o.platform)
+                    .map(|v| format!(" verStretch=\"{}\"", esc(v)))
+                    .unwrap_or_default()
+        ),
+    );
+    items(o, p, &content, form)?;
     Ok(())
 }
 
@@ -8740,6 +8748,10 @@ fn items(o: &mut Out, node: Node, parent: &str, form: &Form) -> Result<(), Strin
                 }
             }
             "group" if n.attribute("kind") == Some("Pages") => pages(o, n, parent, form)?,
+            "group" if n.attribute("kind") == Some("Page") => page(o, n, parent, form)?,
+            "group" if n.attribute("kind") == Some("ColumnGroup") => {
+                created_column_group(o, n, parent, form)?
+            }
             "group" if n.attribute("kind") == Some("CommandBar") => {
                 command_bar_group(o, n, node, parent, form)?
             }
@@ -14856,6 +14868,89 @@ fn column_group_head(o: &mut Out, g: Node, parent: &str) -> Result<(), String> {
             text("title")
         ),
     );
+    Ok(())
+}
+
+fn created_column_group(o: &mut Out, g: Node, parent: &str, form: &Form) -> Result<(), String> {
+    let name = g.attribute("name").unwrap_or_default();
+    let data = lf(g, "columnsData");
+    let of = |a: &str| data.and_then(|d| d.attribute(a));
+    for a in data.into_iter().flat_map(|d| d.attributes()) {
+        if !matches!(
+            a.name(),
+            "grouping" | "showInHeader" | "showTitle" | "headerHAlign" | "fixedInTable"
+        ) {
+            return Err(format!(
+                "the layout of the group of columns {name} the code added with {}",
+                a.name()
+            ));
+        }
+    }
+    if let Some(e) = data.and_then(|d| d.children().find(|c| c.is_element())) {
+        return Err(format!(
+            "the layout of the group of columns {name} the code added with {}",
+            e.tag_name().name()
+        ));
+    }
+    let shown = of("showInHeader") == Some("true");
+    let mut attrs = String::new();
+    if let Some(v) = of("grouping").filter(|v| *v != "Vertical") {
+        attrs.push_str(&format!(" grouping=\"{}\"", esc(v)));
+    }
+    if shown {
+        attrs.push_str(" showInHeader=\"true\"");
+        if let Some(v) = of("headerHAlign") {
+            attrs.push_str(&format!(" headerHAlign=\"{}\"", esc(v)));
+        }
+    }
+    if let Some(v) = of("fixedInTable") {
+        attrs.push_str(&format!(" fixedInTable=\"{}\"", esc(v)));
+    }
+    let text = |tag: &str| {
+        lf(g, tag)
+            .and_then(|t| t.text())
+            .filter(|t| shown && !t.is_empty())
+            .map(|t| format!("<hlfl:{tag}>{}</hlfl:{tag}>", esc(t)))
+            .unwrap_or_default()
+    };
+    let tooltip = match g.attribute("tooltipRepres") {
+        None | Some("Balloon") => text("tooltip"),
+        Some(_) => String::new(),
+    };
+    let title = if of("showTitle") == Some("false") {
+        String::new()
+    } else {
+        text("title")
+    };
+    let mut state = String::new();
+    if g.attribute("visible") == Some("false") {
+        state.push_str(" visible=\"false\"");
+    }
+    if g.attribute("enabled") == Some("false") {
+        state.push_str(" enabled=\"false\"");
+    }
+    o.item(
+        name,
+        Some(parent),
+        &format!(
+            "<hlfl:elem xsi:type=\"hlfl:TableColumnsGroup\"{attrs}>{tooltip}<hlfl:e formItem=\"{}\"{state}>{title}\
+<hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem>",
+            esc(name)
+        ),
+    );
+    for c in g.children().filter(|c| c.is_element()) {
+        match (c.tag_name().name(), c.attribute("kind")) {
+            ("columnsData" | "title" | "tooltip" | "titleTxtClr" | "titleFnt", _) => {}
+            ("group", Some("ColumnGroup")) => created_column_group(o, c, name, form)?,
+            ("field", _) => column(o, c, name, form)?,
+            (other, _) => {
+                return Err(format!(
+                    "the layout of the item {} ({other}) of the group of columns {name} the code added",
+                    c.attribute("name").unwrap_or_default()
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

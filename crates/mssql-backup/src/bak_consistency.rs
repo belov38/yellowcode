@@ -442,6 +442,7 @@ pub enum Reason {
     Differential,
     LogRegionsIncomplete,
     LogNotRead(String),
+    LogWindowLimit { what: &'static str },
     UncopiedExtents { count: usize },
     FramesNotShownGenuine { count: u64, pages: Vec<u32> },
     PageHeaderNotRead(String),
@@ -491,6 +492,10 @@ impl fmt::Display for Refusal {
                 "the backup holds more transaction log streams than the reader keeps (the log was not read)",
             )?,
             Reason::LogNotRead(why) => write!(f, "the transaction log of the backup could not be read: {why}")?,
+            Reason::LogWindowLimit { what } => write!(
+                f,
+                "the window of the transaction log of the backup is larger than the direct reader scans ({what})"
+            )?,
             Reason::UncopiedExtents { count } => write!(
                 f,
                 "the backup does not hold {count} extents that are allocated, so it cannot be shown to hold what a restore would produce"
@@ -1080,6 +1085,7 @@ pub fn check_pages_with_rules<R: Read + Seek>(
     );
     let summary = match scanned {
         Ok(summary) => summary,
+        Err(bak_logscan::Error::Limit(what)) => return refuse(Reason::LogWindowLimit { what }),
         Err(error) => return refuse(Reason::LogNotRead(error.to_string())),
     };
     rules.finish_before_window();

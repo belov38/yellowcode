@@ -56,16 +56,17 @@ fn raised(o: &Opened, e: &bsl_vm::Exception) -> QueryError {
 }
 
 fn runtime_reason(i: &bsl_vm::ErrorInfo) -> u32 {
-    match i.key {
-        Some("bsl:IDS_RTE_CONVERT_2NUMERIC") => 3,
-        Some("bsl:IDS_RTE_CONVERT_2DATE") => 5,
-        Some("bsl:IDS_RTE_ZERODIV") => 8,
-        Some("bsl:IDS_RTE_INDEX_OFFBOUND") => 11,
-        Some("bsl:IDS_RTE_VALPROP_NOTFOUND") => 14,
-        Some("bsl:IDS_RTE_VALMETHOD_NOTFOUND") => 15,
-        Some("bsl:IDS_RTE_NOTOBJECT") => 25,
-        Some("bsl:IDS_RTE_CONTEXTCALL") => 28,
-        Some("bsl:IDS_RTE_TYPENOTDEFINED") => 29,
+    match i.key.map(|k| k.strip_prefix("bsl:").unwrap_or(k)) {
+        Some("IDS_RTE_CONVERT_2NUMERIC") => 3,
+        Some("IDS_RTE_CONVERT_2DATE") => 5,
+        Some("IDS_RTE_ZERODIV") => 8,
+        Some("IDS_RTE_INDEX_OFFBOUND") => 11,
+        Some("IDS_RTE_VALPROP_NOTFOUND") => 14,
+        Some("IDS_RTE_VALMETHOD_NOTFOUND") => 15,
+        Some("IDS_RTE_NOTOBJECT") => 25,
+        Some("IDS_RTE_CONTEXTSETPROPVAL") => 27,
+        Some("IDS_RTE_CONTEXTCALL") => 28,
+        Some("IDS_RTE_TYPENOTDEFINED") => 29,
         _ => 36,
     }
 }
@@ -1011,6 +1012,13 @@ fn apply_collection(
             }
         }
     }
+    if let Some(full) = n.attribute("fullChanged") {
+        let first = n
+            .attribute("firstAddedLine")
+            .and_then(|f| f.parse().ok())
+            .unwrap_or(-1);
+        fc.set_changes(full == "true", first);
+    }
     if let Some(items) = child(n, "items") {
         for it in items
             .children()
@@ -1054,6 +1062,8 @@ struct Before {
     colls: Vec<(String, Vec<(i64, String)>)>,
     sets: Vec<(String, usize)>,
     swaps: Vec<(String, Vec<(usize, usize)>)>,
+    track: bool,
+    clears: Vec<(String, u64)>,
 }
 
 fn row_text(
@@ -1094,14 +1104,21 @@ struct Snapshot {
     rows: Before,
 }
 
-fn snapshot(ex: &mut Execution, o: &Opened) -> Result<Snapshot, QueryError> {
+fn snapshot_before(ex: &mut Execution, o: &Opened) -> Result<Snapshot, QueryError> {
+    snapshot(ex, o, true)
+}
+
+fn snapshot(ex: &mut Execution, o: &Opened, track: bool) -> Result<Snapshot, QueryError> {
     let _scope =
         super::query::ChangesScope::enter(yellowcode_core::remote::planner::REQUEST_PREFIXES);
     let d = &o.descr;
     let root = d
         .structure("root")
         .ok_or_else(|| unobserved("the root of the description"))?;
-    let mut rows = Before::default();
+    let mut rows = Before {
+        track,
+        ..Before::default()
+    };
     let mut fields = Vec::new();
     let mut counters = (0, 0);
     for f in &root.fields {
@@ -1125,7 +1142,8 @@ fn snapshot(ex: &mut Execution, o: &Opened) -> Result<Snapshot, QueryError> {
             set,
             SheetPlace::CallSnapshot(&o.fid),
             &o.rights,
-        )?;
+        )
+        .map_err(|e| of_attribute(&name, e))?;
         fields.push(t);
     }
     for a in o.form.form.attribute_changes().added.clone() {
@@ -1136,8 +1154,21 @@ fn snapshot(ex: &mut Execution, o: &Opened) -> Result<Snapshot, QueryError> {
             .ok_or_else(|| unobserved(format!("the attribute {}", a.name)))?;
         let mut t = String::new();
         match added_table(d, &a.name) {
-            Some(path) => super::query::write_collection_of(&mut t, ex, d, &path, &v, true)?,
-            None => write_added_value(&mut t, ex, &a, &v)?,
+            Some(path) => write_field(
+                &mut t,
+                ex,
+                d,
+                &FieldKind::Object(path),
+                &v,
+                None,
+                &mut rows,
+                &mut counters,
+                (set_filter(o, &a.name), false),
+                SheetPlace::CallSnapshot(&o.fid),
+                &o.rights,
+            )
+            .map_err(|e| of_attribute(&a.name, e))?,
+            None => write_added_value(&mut t, ex, &a, &v).map_err(|e| of_attribute(&a.name, e))?,
         }
         fields.push(t);
     }
@@ -1176,18 +1207,6 @@ fn write_added_value(
         )));
     }
     write_value(out, ex, v)
-}
-
-fn of_added_table(o: &Opened, why: &str) -> bool {
-    let added = &o.form.form.attribute_changes().added;
-    added.iter().any(|a| {
-        added_table(&o.descr, &a.name).is_some()
-            && why
-                == format!(
-                    "the table {} the code added in the changes of a call",
-                    a.name
-                )
-    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1255,28 +1274,46 @@ fn write_data_of(
         }
     }
     let added = o.form.form.attribute_changes().added.clone();
-    shown.extend(root.fields.len()..root.fields.len() + added.len());
+    for (i, a) in added.iter().enumerate() {
+        let k = root.fields.len() + i;
+        if record
+            || added_table(d, &a.name).is_none()
+            || before.fields.get(k) != after.fields.get(k)
+        {
+            shown.push(k);
+        }
+    }
     if shown.len() == root.fields.len() + added.len() {
         out.push_str("<uo:structure>");
     } else {
         let list: Vec<String> = shown.iter().map(|k| k.to_string()).collect();
         out.push_str(&format!("<uo:structure fields=\"{}\">", list.join(" ")));
     }
-    let mut record = Before::default();
+    let mut now = Before::default();
     for k in shown {
         let Some(f) = root.fields.get(k) else {
             let a = &added[k - root.fields.len()];
-            if added_table(d, &a.name).is_some() {
-                return Err(unobserved(format!(
-                    "the table {} the code added in the changes of a call",
-                    a.name
-                )));
-            }
             let v = o
                 .form
                 .form
                 .attribute(&a.name)
                 .ok_or_else(|| unobserved(format!("the attribute {}", a.name)))?;
+            if let Some(path) = added_table(d, &a.name) {
+                write_field(
+                    out,
+                    ex,
+                    d,
+                    &FieldKind::Object(path),
+                    &v,
+                    Some(&before.rows),
+                    &mut now,
+                    counters,
+                    (set_filter(o, &a.name), write),
+                    SheetPlace::CallChanged(&o.fid),
+                    &o.rights,
+                )?;
+                continue;
+            }
             write_added_value(out, ex, a, &v)?;
             continue;
         };
@@ -1310,7 +1347,7 @@ fn write_data_of(
             &f.ty,
             &v,
             Some(&before.rows),
-            &mut record,
+            &mut now,
             counters,
             (set_filter(o, &name), write),
             sheet_place,
@@ -1874,7 +1911,14 @@ fn write_field(
                 let mut t = String::new();
                 super::query::write_collection(&mut t, ex, d, path, v)?;
                 record.colls.push((path.clone(), vec![(-1, t.clone())]));
-                if let Some(b) = before {
+                let Some(b) = before else {
+                    if record.track {
+                        c.track();
+                    }
+                    out.push_str(&t);
+                    return Ok(());
+                };
+                {
                     let old = b
                         .colls
                         .iter()
@@ -1885,10 +1929,13 @@ fn write_field(
                             .as_deref()
                             .is_some_and(|o| matches!(o, [(-1, x)] if x == "<uo:v/>"));
                         let now_empty = t == "<uo:v/>";
-                        if !(was_empty ^ now_empty) {
-                            return Err(unobserved("a value tree changed by a call"));
-                        }
-                        let seq = super::query::write_tree_rebuild(out, ex, d, path, v)?;
+                        let seq = match super::query::write_tree_log(out, ex, d, path, v)? {
+                            Some(seq) => seq,
+                            None if was_empty ^ now_empty => {
+                                super::query::write_tree_rebuild(out, ex, d, path, v)?
+                            }
+                            None => return Err(unobserved("a value tree changed by a call")),
+                        };
                         if seq > 0 {
                             counters.0 = 1;
                             counters.1 += seq;
@@ -1901,6 +1948,7 @@ fn write_field(
             }
             let now = row_text(ex, d, path, c)?;
             record.colls.push((path.clone(), now.clone()));
+            record.clears.push((path.clone(), c.changes().clears));
             match before {
                 None => {
                     for (id, t) in &now {
@@ -1933,7 +1981,12 @@ fn write_field(
                             .iter()
                             .find(|(p, _)| p == path)
                             .map(|(_, s)| s.as_slice());
-                        write_diff(out, ex, d, path, c, &old, &now, made, counters)?;
+                        let cleared = b
+                            .clears
+                            .iter()
+                            .find(|(p, _)| p == path)
+                            .is_some_and(|(_, n)| c.changes().clears > *n);
+                        write_diff(out, ex, d, path, c, &old, &now, made, cleared, counters)?;
                     }
                 }
             }
@@ -2119,9 +2172,11 @@ fn write_diff(
     old: &[(i64, String)],
     now: &[(i64, String)],
     made: Option<&[(usize, usize)]>,
+    cleared: bool,
     counters: &mut (u64, u64),
 ) -> Result<(), QueryError> {
     let mut ops: Vec<String> = Vec::new();
+    let mut ranged = 0u64;
     if let Some(swaps) = made {
         ops.extend(
             swaps
@@ -2131,17 +2186,37 @@ fn write_diff(
     }
     let mut cur: Vec<i64> = old.iter().map(|(id, _)| *id).collect();
     let ids_now: Vec<i64> = now.iter().map(|(id, _)| *id).collect();
+    if cleared {
+        ops.push("<uo:clear/>".to_string());
+        cur.clear();
+    }
     for i in (0..cur.len()).rev() {
         if !ids_now.contains(&cur[i]) {
             ops.push(format!("<uo:remove index=\"{i}\"/>"));
             cur.remove(i);
         }
     }
+    let mut ranges: Vec<(usize, usize, i64)> = Vec::new();
     for (i, id) in ids_now.iter().enumerate() {
         if !cur.contains(id) {
             let at = i.min(cur.len());
-            ops.push(format!("<uo:add index=\"{at}\" id=\"{id}\"/>"));
             cur.insert(at, *id);
+            match ranges.last_mut() {
+                Some((from, to, start)) if at == *to + 1 && *id == *start + (at - *from) as i64 => {
+                    *to = at;
+                }
+                _ => ranges.push((at, at, *id)),
+            }
+        }
+    }
+    for (from, to, start) in ranges {
+        if from == to {
+            ops.push(format!("<uo:add index=\"{from}\" id=\"{start}\"/>"));
+        } else {
+            ops.push(format!(
+                "<uo:addRange index1=\"{from}\" index2=\"{to}\" startId=\"{start}\"/>"
+            ));
+            ranged += (to - from) as u64;
         }
     }
     let mut changed = made.is_none();
@@ -2166,10 +2241,12 @@ fn write_diff(
             ));
         }
     }
-    let (full, first) = if made.is_some_and(|s| !s.is_empty()) {
-        ("true", -1)
+    let (full, first) = if made.is_some_and(|s| !s.is_empty()) || (cleared && c.is_section()) {
+        (true, -1)
+    } else if c.is_section() {
+        (false, if now.is_empty() { -1 } else { 0 })
     } else {
-        ("false", if now.is_empty() { -1 } else { 0 })
+        (c.changes().full, c.changes().first)
     };
     out.push_str(&format!(
         "<uo:v count=\"{}\" lastId=\"{}\" fullChanged=\"{full}\" firstAddedLine=\"{first}\">",
@@ -2183,16 +2260,16 @@ fn write_diff(
         }
         out.push_str("</uo:operations>");
     }
-    if items.is_empty() {
-        out.push_str("<uo:items/>");
-    } else {
+    if !items.is_empty() {
         out.push_str("<uo:items>");
         out.push_str(&items);
         out.push_str("</uo:items>");
+    } else if !now.is_empty() {
+        out.push_str("<uo:items/>");
     }
     totals(out, ex, d, path, c)?;
     out.push_str("</uo:v>");
-    counters.1 += ops.len() as u64;
+    counters.1 += ops.len() as u64 + ranged;
     if !ops.is_empty() {
         counters.0 = 1;
     }
@@ -3210,6 +3287,34 @@ fn states_differ(a: &[(i32, &'static str, Value)], b: &[(i32, &'static str, Valu
             .any(|(x, y)| x.0 != y.0 || x.1 != y.1 || !bsl_vm::ops::equal(&x.2, &y.2))
 }
 
+fn made_state(made: &[super::created::MadeItem]) -> Vec<(i32, &'static str, Value)> {
+    let mut out = Vec::new();
+    for (it, id, kind) in made {
+        let Some((tag, _)) = item_tag(kind) else {
+            continue;
+        };
+        for (p, attr) in ITEM_PROPS {
+            let given = if attr.is_empty() {
+                matches!(tag, "lf:decoration" | "lf:field" | "lf:group" | "lf:button")
+            } else {
+                observed_attr(tag, attr) || (tag == "lf:decoration" && *attr == "visible")
+            };
+            if !given {
+                continue;
+            }
+            let v = it.property(p).or(match *p {
+                "Видимость" | "Доступность" => Some(Value::Bool(true)),
+                "ТолькоПросмотр" | "Пометка" => Some(Value::Bool(false)),
+                _ => None,
+            });
+            if let Some(v) = v {
+                out.push((*id, *p, v));
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn item_state(
     o: &Opened,
     flat: &[(i32, String, ItemKind)],
@@ -3563,6 +3668,11 @@ pub(crate) fn apply_elchs(
     let Some(all) = items_of(o) else {
         return Ok(generating);
     };
+    enum Change<'a, 'i> {
+        Title(String),
+        Item(std::rc::Rc<crate::items::ItemObject>, Node<'a, 'i>),
+    }
+    let mut changes = Vec::new();
     for e in elchs
         .children()
         .filter(|c| c.is_element() && c.tag_name().name() == "elemcs")
@@ -3578,17 +3688,51 @@ pub(crate) fn apply_elchs(
             let title = main_title_only(e).ok_or_else(|| {
                 unobserved("a change of the form itself on the client other than its title")
             })?;
-            o.form.form.set_title_from_client(&title);
+            changes.push(Change::Title(title));
             continue;
         }
-        let Some((_, name, _)) = flat.iter().find(|(i, _, _)| *i == id) else {
-            return Err(QueryError::Request(format!("elchs: no item {id}")));
-        };
-        let Some(it) = all.by_name(name) else {
+        let name = flat
+            .iter()
+            .find(|(i, _, _)| *i == id)
+            .map(|(_, name, _)| name.clone())
+            .or_else(|| super::created::created_name_of(&o.form, &o.spec_items, id, o.created_base))
+            .ok_or_else(|| QueryError::Request(format!("elchs: no item {id}")))?;
+        let Some(it) = all.by_name(&name) else {
             continue;
         };
         let Some(body) = e.children().find(|c| c.is_element()) else {
             continue;
+        };
+        for c in body.children().filter(|c| c.is_element()) {
+            match c.tag_name().name() {
+                "title" | "inputData" | "textData" | "addProps" => {}
+                "plannerData"
+                    if c.children().all(|n| !n.is_element())
+                        && c.attributes().all(|a| a.name().ends_with("Hyperlink")) => {}
+                "usualData"
+                    if c.children().all(|n| !n.is_element())
+                        && c.attributes().all(|a| a.name() == "collapsed") =>
+                {
+                    if let Some(v) = c.attribute("collapsed") {
+                        it.set_collapsed_from_client(v == "true");
+                    }
+                }
+                other => {
+                    return Err(unobserved(format!(
+                        "the change {other} of an item on the client"
+                    )));
+                }
+            }
+        }
+        changes.push(Change::Item(it, body));
+    }
+    for change in changes {
+        let (it, body) = match change {
+            Change::Title(title) => {
+                o.form.form.set_title_from_client(&title);
+                continue;
+            }
+            Change::Item(it, body) => (it, body),
         };
         for (p, a) in ITEM_PROPS {
             if a.is_empty() {
@@ -3598,22 +3742,12 @@ pub(crate) fn apply_elchs(
                 it.put(p, Value::Bool(v == "true"));
             }
         }
-        for c in body.children().filter(|c| c.is_element()) {
-            match c.tag_name().name() {
-                "title" => {
-                    let t = child(c, "str").map(text_of).unwrap_or_else(|| text_of(c));
-                    it.put("Заголовок", Value::from(t.as_str()));
-                }
-                "inputData" | "textData" | "addProps" => {}
-                "plannerData"
-                    if c.children().all(|n| !n.is_element())
-                        && c.attributes().all(|a| a.name().ends_with("Hyperlink")) => {}
-                other => {
-                    return Err(unobserved(format!(
-                        "the change {other} of an item on the client"
-                    )));
-                }
-            }
+        for c in body
+            .children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "title")
+        {
+            let t = child(c, "str").map(text_of).unwrap_or_else(|| text_of(c));
+            it.put("Заголовок", Value::from(t.as_str()));
         }
     }
     Ok(generating)
@@ -3682,9 +3816,7 @@ fn write_elchs(
                     "a title of the item {name} changed by a call"
                 )));
             }
-        } else if !observed_attr(tag, attr)
-            && !(opening && tag == "lf:decoration" && attr == "visible")
-        {
+        } else if !observed_attr(tag, attr) && !(tag == "lf:decoration" && attr == "visible") {
             return Err(unobserved(format!(
                 "the property {p} of the item {name} changed by a call"
             )));
@@ -4092,7 +4224,7 @@ fn write(
             .and_then(|r| ex.call_method(&r, "Пустая", &mut [], true).ok())
             .is_some_and(|v| matches!(v, Value::Bool(true)));
     let dynamic_lists_before = super::list_call::begin(o);
-    let before = snapshot(ex, o)?;
+    let before = snapshot_before(ex, o)?;
     let items_before = item_state(o, flat);
     let title_before = o.form.form.title_now();
     let lists_before = match items_of(o) {
@@ -4124,6 +4256,16 @@ fn write(
             o.form.form.main_changed(true);
             o.writes.set(o.writes.get().saturating_add(1));
             o.added_lines.borrow_mut().clear();
+            if let Some(root) = o.descr.structure("root") {
+                for f in &root.fields {
+                    if let Some(name) = f.name.as_deref()
+                        && let Some(Value::Object(v)) = o.form.form.attribute(name)
+                        && let Some(c) = v.as_any().downcast_ref::<FormColl>()
+                    {
+                        c.set_changes(false, -1);
+                    }
+                }
+            }
             (true, Some(obj))
         }
         crate::WriteOutcome::NotFilled | crate::WriteOutcome::Cancelled => {
@@ -4177,7 +4319,7 @@ fn write(
             "the rows of a dynamic list asked again (Обновить) by the code of a write",
         ));
     }
-    let after = snapshot(ex, o)?;
+    let after = snapshot(ex, o, false)?;
     let items_after = item_state(o, flat);
     let (lists, radio_pre) = match items_of(o) {
         Some(all) => {
@@ -4189,6 +4331,11 @@ fn write(
     if !radio_pre.is_empty() {
         return Err(unobserved(
             "the layout of radio buttons whose list the code of a write changed",
+        ));
+    }
+    if !collapse_changes(&o.form, &o.spec_items).is_empty() {
+        return Err(unobserved(
+            "a usual group the code of a write collapsed or showed",
         ));
     }
     let record = object.as_ref().is_some_and(|obj| {
@@ -4978,13 +5125,20 @@ fn apply_pchs(
                         return Err(QueryError::Request(format!("pchs: no attribute {pos}")));
                     };
                     drop(changes);
-                    let ft = super::descr::added_type(cfg, ex, &a.types).map_err(|e| match e {
-                        super::descr::DescrError::UnknownForm => {
-                            unobserved("the type of an added attribute")
-                        }
-                        super::descr::DescrError::Unobserved(w) => QueryError::Unobserved(w),
-                    })?;
-                    added_kind = FieldKind::Value(ft);
+                    added_kind = if let Some(path) = added_table(d, &a.name) {
+                        FieldKind::Object(path)
+                    } else {
+                        let ft =
+                            super::descr::added_type(cfg, ex, &a.types).map_err(|e| match e {
+                                super::descr::DescrError::UnknownForm => {
+                                    unobserved("the type of an added attribute")
+                                }
+                                super::descr::DescrError::Unobserved(w) => {
+                                    QueryError::Unobserved(w)
+                                }
+                            })?;
+                        FieldKind::Value(ft)
+                    };
                     (a.name.clone(), &added_kind)
                 }
             };
@@ -5245,8 +5399,10 @@ pub(crate) fn call(
     {
         args.push(param_arg(ex, p)?);
     }
-    let before = snapshot(ex, o)?;
+    let before = snapshot_before(ex, o)?;
     let items_before = item_state(o, &flat);
+    let made_before = super::created::made_items(&o.form, &o.spec_items, o.created_base);
+    let made_state_before = made_state(&made_before);
     let appearance_before = form_appearance(ex, o)?;
     let commands_before = o.form.form.added_commands_count();
     let command_edits_before = o.form.form.command_edits();
@@ -5438,8 +5594,17 @@ pub(crate) fn call(
         })
         .collect();
     check_selected(o, &selected)?;
-    let after = snapshot(ex, o)?;
+    let after = snapshot(ex, o, false)?;
     let items_after = item_state(o, &flat);
+    let made_after: Vec<_> = super::created::made_items(&o.form, &o.spec_items, o.created_base)
+        .into_iter()
+        .filter(|(it, id, _)| {
+            made_before
+                .iter()
+                .any(|(b, i, _)| std::rc::Rc::ptr_eq(b, it) && i == id)
+        })
+        .collect();
+    let made_state_after = made_state(&made_after);
     let (lists, radio_pre) = match items_of(o) {
         Some(all) => {
             let now = super::choice_list::changed_lists(ex, all, &flat)?;
@@ -5530,6 +5695,9 @@ pub(crate) fn call(
         return Err(unobserved("an attribute of the form removed by a call"));
     }
     let added_all = o.form.form.attribute_changes().added.clone();
+    if let Some(ctx) = super::query::open_list_context(o) {
+        super::created::describe_list_columns(ex, &o.form, cfg, &o.form_id, ctx.form_guid);
+    }
     let created = if structure_changed {
         if !layout_unchanged(ex, o, &added_all, structure_before.as_ref())? {
             return Err(unobserved(
@@ -5559,19 +5727,35 @@ pub(crate) fn call(
         Some(l) => quick_items_again(cfg, l)?,
         None => String::new(),
     };
+    let collapsed = collapse_changes(&o.form, &o.spec_items);
     let title_pre = format!(
         "{}{radio_pre}",
         title_layout(ex, &o.spec_items, &flat, &items_before, &items_after)?
     );
+    let made_flat: Vec<_> = made_after
+        .iter()
+        .map(|(it, id, kind)| (*id, it.name().to_string(), kind.clone()))
+        .collect();
+    let all_flat: Vec<_> = flat.iter().cloned().chain(made_flat).collect();
+    let all_before: Vec<_> = items_before
+        .iter()
+        .chain(&made_state_before)
+        .cloned()
+        .collect();
+    let all_after: Vec<_> = items_after
+        .iter()
+        .chain(&made_state_after)
+        .cloned()
+        .collect();
     write_elchs(
         &mut out,
         ex,
         false,
-        &flat,
-        &items_before,
-        &items_after,
+        &all_flat,
+        &all_before,
+        &all_after,
         &format!(
-            "{picture_elchs}{}{}{quick}{lists}{created}{}{}",
+            "{picture_elchs}{}{}{quick}{lists}{collapsed}{created}{}{}",
             variant.as_ref().map_or("", |v| v.elchs.as_str()),
             updated_us.as_ref().map_or("", |u| u.elchs.as_str()),
             title_change(o, &title_before),
@@ -5592,9 +5776,9 @@ pub(crate) fn call(
         ),
     )?;
     let described = added_after != added_before;
-    let mut list_answer = if (of_form || method == READ) && !described {
+    let list_answer = if (of_form || method == READ) && !described {
         let items_changed = of_form
-            && (states_differ(&items_before, &items_after)
+            && (states_differ(&all_before, &all_after)
                 || !picture_elchs.is_empty()
                 || !lists.is_empty()
                 || !created.is_empty()
@@ -5661,7 +5845,7 @@ pub(crate) fn call(
         } else {
             ReportChanges::None
         };
-        let written = write_data(
+        write_data(
             &mut data,
             ex,
             o,
@@ -5671,33 +5855,18 @@ pub(crate) fn call(
             method == READ,
             report,
             method == READ,
+        )?;
+        counters.add(c)?;
+        let (sin, seq) = (counters.sin.to_string(), counters.seq.to_string());
+        let desc = desc_version(o, counters).to_string();
+        open(
+            &mut out,
+            "pchs",
+            &[("sinDesc", &desc), ("sin", &sin), ("seq", &seq)],
+            false,
         );
-        match written {
-            Err(QueryError::Unobserved(why))
-                if unchanged && list_answer.changed && of_added_table(o, &why) =>
-            {
-                eprintln!(
-                    "yellowcode: {}, {method}: the change of a dynamic list is not given to the client: {why}",
-                    o.form_id
-                );
-                list_answer.withdraw(o, &why);
-                out.push_str("<pchs/>");
-            }
-            Err(e) => return Err(e),
-            Ok(()) => {
-                counters.add(c)?;
-                let (sin, seq) = (counters.sin.to_string(), counters.seq.to_string());
-                let desc = desc_version(o, counters).to_string();
-                open(
-                    &mut out,
-                    "pchs",
-                    &[("sinDesc", &desc), ("sin", &sin), ("seq", &seq)],
-                    false,
-                );
-                out.push_str(&data);
-                out.push_str("</pchs>");
-            }
-        }
+        out.push_str(&data);
+        out.push_str("</pchs>");
     }
     drop(scope);
     out.push_str(&tri);
@@ -5709,6 +5878,9 @@ pub(crate) fn call(
         }
         if let Some(id) = current {
             t = with_current_item(&t, id);
+        }
+        if !collapsed.is_empty() {
+            t = with_collapse_changed(&t);
         }
         if method == READ
             && current.is_none()
@@ -6138,7 +6310,7 @@ pub(crate) fn sort(
     if d.structure(path).is_some() {
         return sort_record_set(ex, o, counters, r, path, &cv, &columns);
     }
-    let before = snapshot(ex, o)?;
+    let before = snapshot_before(ex, o)?;
     let fc = coll_of(&cv, path)?;
     let rows = fc.rows();
     let mut values = Vec::with_capacity(rows.len());
@@ -6163,7 +6335,7 @@ pub(crate) fn sort(
     }
     let mut before = before;
     before.rows.swaps.push((path.to_string(), swaps));
-    let after = snapshot(ex, o)?;
+    let after = snapshot(ex, o, false)?;
     let mut data = String::new();
     let mut c = (0u64, 0u64);
     write_data(
@@ -6480,9 +6652,52 @@ fn canonical(n: Node<'_, '_>) -> String {
     canonical_text(verbatim(n), |p| n.lookup_namespace_uri(Some(p)))
 }
 
+const SYNCH_ROOT_NS: [(&str, &str); 2] = [
+    ("xs", "http://www.w3.org/2001/XMLSchema"),
+    ("xsi", "http://www.w3.org/2001/XMLSchema-instance"),
+];
+
+struct CanonicalElement {
+    ns: String,
+    outer: usize,
+}
+
+fn scoped_name<'a>(
+    name: &str,
+    scope: &mut Vec<(String, String)>,
+    declared: &mut String,
+    depth: usize,
+    ns_of: &impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    let Some((prefix, local)) = name.split_once(':') else {
+        return name.to_string();
+    };
+    if scope.iter().any(|(p, _)| p == prefix) {
+        return name.to_string();
+    }
+    let Some(uri) = ns_of(prefix) else {
+        return name.to_string();
+    };
+    if let Some((p, _)) = scope.iter().rev().find(|(_, u)| u == uri) {
+        return format!("{p}:{local}");
+    }
+    let own = format!("d{depth}p");
+    let n = 1 + scope.iter().filter(|(p, _)| p.starts_with(&own)).count();
+    declared.push_str(&format!(" xmlns:{own}{n}=\"{uri}\""));
+    scope.push((format!("{own}{n}"), uri.to_string()));
+    format!("{own}{n}:{local}")
+}
+
 fn canonical_text<'a>(text: &str, ns_of: impl Fn(&str) -> Option<&'a str>) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 4);
-    let mut stack: Vec<String> = vec![String::new()];
+    let mut scope: Vec<(String, String)> = SYNCH_ROOT_NS
+        .iter()
+        .map(|(p, u)| (p.to_string(), u.to_string()))
+        .collect();
+    let mut stack = vec![CanonicalElement {
+        ns: String::new(),
+        outer: 0,
+    }];
     let mut rest = text;
     while let Some(lt) = rest.find('<') {
         out.push_str(&rest[..lt]);
@@ -6492,7 +6707,9 @@ fn canonical_text<'a>(text: &str, ns_of: impl Fn(&str) -> Option<&'a str>) -> St
         let tag = &rest[lt + 1..gt];
         rest = &rest[gt + 1..];
         if let Some(name) = tag.strip_prefix('/') {
-            stack.pop();
+            if let Some(e) = stack.pop() {
+                scope.truncate(e.outer);
+            }
             let local = name.rsplit_once(':').map_or(name, |(_, l)| l);
             out.push_str(&format!("</{local}>"));
             continue;
@@ -6502,20 +6719,58 @@ fn canonical_text<'a>(text: &str, ns_of: impl Fn(&str) -> Option<&'a str>) -> St
         let (name, attrs) = tag
             .find(|c: char| c.is_whitespace())
             .map_or((tag, ""), |k| (&tag[..k], &tag[k..]));
-        let parent = stack.last().cloned().unwrap_or_default();
+        let depth = stack.len() + 1;
+        let outer = scope.len();
+        let parent = stack.last().map(|e| e.ns.clone()).unwrap_or_default();
         let (local, ns) = match name.split_once(':') {
             Some((p, l)) => (l, ns_of(p).map_or_else(|| parent.clone(), str::to_string)),
             None => (name, parent.clone()),
         };
+        let given = attributes(attrs);
+        for (a, uri) in &given {
+            if let Some(p) = a.strip_prefix("xmlns:") {
+                scope.push((p.to_string(), uri.to_string()));
+            }
+        }
+        let mut declared = String::new();
+        let mut attrs = attrs.to_string();
+        let mut names_type = matches!(local, "Type" | "TypeSet");
+        if let Some((_, ty)) = given.iter().find(|(a, _)| *a == "xsi:type") {
+            names_type |= ty.rsplit(':').next() == Some("Type");
+            let scoped = scoped_name(ty, &mut scope, &mut declared, depth, &ns_of);
+            attrs = attrs.replacen(
+                &format!("xsi:type=\"{ty}\""),
+                &format!("xsi:type=\"{scoped}\""),
+                1,
+            );
+        }
+        let mut value = None;
+        if names_type
+            && !empty
+            && let Some(end) = rest.find('<')
+        {
+            value = Some(scoped_name(
+                &rest[..end],
+                &mut scope,
+                &mut declared,
+                depth,
+                &ns_of,
+            ));
+            rest = &rest[end..];
+        }
         out.push('<');
         out.push_str(local);
         if ns != parent {
             out.push_str(&format!(" xmlns=\"{ns}\""));
         }
-        out.push_str(attrs);
+        out.push_str(&declared);
+        out.push_str(&attrs);
         out.push_str(if empty { "/>" } else { ">" });
-        if !empty {
-            stack.push(ns);
+        out.push_str(value.as_deref().unwrap_or_default());
+        if empty {
+            scope.truncate(outer);
+        } else {
+            stack.push(CanonicalElement { ns, outer });
         }
     }
     out.push_str(rest);
@@ -6730,7 +6985,7 @@ pub(crate) fn write_synch_dynamic_list(
         Some(o.form.form.items()),
         &fo_hidden,
         &user_hidden,
-        &o.rights.unviewable_items,
+        &o.rights,
         name,
     );
     let mut dl_xml = String::new();
@@ -6836,14 +7091,15 @@ fn write_root_values_inner(
                 ListValue::Full(cfg) => write_synch_dynamic_list(out, ex, cfg, o, &name, &v, None)?,
             },
             FieldKind::Object(path) if d.collection(path).is_some() => {
-                super::query::write_collection(out, ex, d, path, &v)?
+                super::query::write_collection(out, ex, d, path, &v)
+                    .map_err(|e| of_attribute(&name, e))?
             }
             FieldKind::Value(t)
                 if t.ids == [super::descr::VALUE_LIST]
                     || t.ids == [super::descr::STANDARD_PERIOD]
                     || t.ids == [super::descr::TYPE_DESCRIPTION] =>
             {
-                super::query::write_xdto(out, ex, &v)?
+                super::query::write_xdto(out, ex, &v).map_err(|e| of_attribute(&name, e))?
             }
             FieldKind::Object(path) => super::query::write_structure(
                 out,
@@ -6856,8 +7112,8 @@ fn write_root_values_inner(
                 &o.rights,
             )?,
             FieldKind::Value(t) => {
-                if !write_sheet_at(out, ex, &v, sheet)? {
-                    write_field_value(out, ex, t, &v)?;
+                if !write_sheet_at(out, ex, &v, sheet).map_err(|e| of_attribute(&name, e))? {
+                    write_field_value(out, ex, t, &v).map_err(|e| of_attribute(&name, e))?;
                 }
             }
         }
@@ -9131,6 +9387,29 @@ const SYNCH_PROPS_NS: &[(&str, &str)] = &[
     ("v8ui", "http://v8.1c.ru/8.1/data/ui"),
 ];
 
+pub(crate) fn counters_after_failure(body: &[u8], before: Counters) -> Counters {
+    let mut out = before;
+    let Ok(text) = parse(body) else {
+        return out;
+    };
+    let Ok(doc) = roxmltree::Document::parse(&text) else {
+        return out;
+    };
+    if let Some(p) = child(doc.root_element(), "pchs") {
+        let of = |name: &str| p.attribute(name).and_then(|v| v.parse::<u64>().ok());
+        out.sin = out.sin.max(of("sin").unwrap_or(0));
+        out.seq = out.seq.max(of("seq").unwrap_or(0));
+    }
+    out
+}
+
+fn of_attribute(name: &str, e: QueryError) -> QueryError {
+    match e {
+        QueryError::Unobserved(t) => QueryError::Unobserved(format!("the attribute {name}: {t}")),
+        e => e,
+    }
+}
+
 pub(crate) fn synch_key(body: &[u8]) -> Option<String> {
     let text = parse(body).ok()?;
     let doc = roxmltree::Document::parse(&text).ok()?;
@@ -9191,6 +9470,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
         if *p == "uo"
             || props_inner.contains(&format!("<{p}:"))
             || props_inner.contains(&format!("\"{p}:"))
+            || props_inner.contains(&format!(">{p}:"))
         {
             out.push_str(&format!(" xmlns:{p}=\"{uri}\""));
         }
@@ -9976,6 +10256,52 @@ pub(crate) fn opening_member_changes(
         }
     }
     Ok((elchs, pre))
+}
+
+pub(crate) fn collapse_changes(form: &crate::ServerForm, items: &[Item]) -> String {
+    let Some(all) = form
+        .form
+        .items()
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ItemsObject>())
+    else {
+        return String::new();
+    };
+    let mut flat = Vec::new();
+    flat_items(items, &mut flat);
+    flat.iter()
+        .filter(|(_, _, kind)| *kind == ItemKind::UsualGroup)
+        .filter_map(|(id, name, _)| Some((id, all.by_name(name)?.take_collapse_change()?)))
+        .map(|(id, collapsed)| {
+            format!(
+                "<lf:elemcs type=\"3\" id=\"{id}\"><lf:group><lf:usualData collapsed=\"{collapsed}\"/></lf:group></lf:elemcs>"
+            )
+        })
+        .collect()
+}
+
+pub(crate) const COLLAPSE_CHANGED: &str = " clpschg=\"true\"";
+
+fn with_collapse_changed(t: &str) -> String {
+    let mut t = t.to_string();
+    if t.contains(COLLAPSE_CHANGED) {
+        return t;
+    }
+    if let Some(at) = t
+        .find("<m ")
+        .or_else(|| t.find("<m/"))
+        .or_else(|| t.find("<m>"))
+        && let Some(end) = t[at..].find('>').map(|e| at + e)
+    {
+        let close = if t[..end].ends_with('/') {
+            end - 1
+        } else {
+            end
+        };
+        let place = t[at..close].find(" rrvm=").map_or(close, |p| at + p);
+        t.insert_str(place, COLLAPSE_CHANGED);
+    }
+    t
 }
 
 fn button_title(

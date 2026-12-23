@@ -227,7 +227,8 @@ impl OpenedForm {
                 } else if ty.is_empty() && xml::has_xsi_type(v) {
                     xml::value_of(v).ok()
                 } else {
-                    None
+                    crate::object::type_of_id(&ty, &[])
+                        .and_then(|t| xml::typed_value(v, Some(&t)).ok())
                 };
                 (name, value)
             })

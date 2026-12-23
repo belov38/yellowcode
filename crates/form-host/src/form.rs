@@ -108,6 +108,35 @@ fn report_extension(m: MemberId) -> Option<&'static str> {
         .flatten()
 }
 const MODIFIED: &str = "Модифицированность";
+
+const NOT_IN_FORM_DATA: [&str; 10] = [
+    "Массив",
+    "Соответствие",
+    "Запрос",
+    "ДанныеФормыСтруктура",
+    "ДанныеФормыКоллекция",
+    "ДанныеФормыДерево",
+    "ДанныеФормыСтруктураСКоллекцией",
+    "ДанныеФормыЭлементКоллекции",
+    "ДанныеФормыЭлементДерева",
+    "ДанныеФормыКоллекцияЭлементовДерева",
+];
+
+fn refuse_in_form_data(ex: &Execution, v: &Value) -> CallResult<()> {
+    if !matches!(v, Value::Object(_))
+        || !NOT_IN_FORM_DATA
+            .iter()
+            .any(|t| crate::proto::query::is_of(v, t))
+    {
+        return Ok(());
+    }
+    let name = ex.runtime().types().name(v.type_id(), ex.script_variant());
+    Err(HostError::text(
+        &format!("Тип \"{name}\" не может использоваться в данных формы"),
+        &format!("\"{name}\" type can not be used in form data"),
+    )
+    .into())
+}
 const CURRENT_ITEM: &str = "ТекущийЭлемент";
 
 pub struct ServerFormObject {
@@ -120,6 +149,7 @@ pub struct ServerFormObject {
     dates: RefCell<Vec<(String, form_model::DateParts)>>,
     only_dates: RefCell<Vec<String>>,
     only_numbers: RefCell<Vec<String>>,
+    untyped: RefCell<Vec<String>>,
     plain_types: RefCell<Vec<(String, form_model::TypeDesc)>>,
     string_columns: RefCell<Vec<(String, Vec<String>)>>,
     composite_columns: RefCell<Vec<(String, data::TypedColumns)>>,
@@ -347,6 +377,10 @@ impl ServerFormObject {
         *self.only_dates.borrow_mut() = names;
     }
 
+    pub(crate) fn set_untyped(&self, names: Vec<String>) {
+        *self.untyped.borrow_mut() = names;
+    }
+
     pub(crate) fn set_only_numbers(&self, names: Vec<String>) {
         *self.only_numbers.borrow_mut() = names;
     }
@@ -448,6 +482,7 @@ impl ServerFormObject {
             attrs: RefCell::new(attrs),
             dates: RefCell::new(Vec::new()),
             only_dates: RefCell::new(Vec::new()),
+            untyped: RefCell::new(Vec::new()),
             only_numbers: RefCell::new(Vec::new()),
             plain_types: RefCell::new(Vec::new()),
             string_columns: RefCell::new(Vec::new()),
@@ -1209,7 +1244,12 @@ impl HostObject for ServerFormObject {
                 {
                     Value::Number(bsl_prim::Number::from_i64(i64::from(b)))
                 }
-                (Some(name), v) => self.cast_plain(ex, name, v)?,
+                (Some(name), v) => {
+                    if self.untyped.borrow().iter().any(|n| same(n, name)) {
+                        refuse_in_form_data(ex, &v)?;
+                    }
+                    self.cast_plain(ex, name, v)?
+                }
                 (None, v) => v,
             };
             let mut a = self.attrs.borrow_mut();

@@ -22,11 +22,10 @@ struct Builder<'c, 'a, 'r, 'w, 't> {
     schema: &'t QuerySchema,
     sources: ScratchVec<NativeOwned<'a, ir::SourceS>>,
     levels: ScratchVec<ScratchVec<ir::SrcId>>,
-    implicit_sections: Index<ir::implicit_tabular::ImplicitSectionKey, ir::SrcId>,
-    implicit_joins: Index<ir::SrcId, ScratchVec<(ir::ColSel, ir::SrcId, crate::QTableId)>>,
     params: ScratchVec<NativeOwned<'a, String>>,
     param_slot: Index<NameKey, u16>,
     values: ScratchVec<NativeOwned<'a, crate::ValuePath>>,
+    group_values: Option<usize>,
     tables: ScratchVec<NativeOwned<'a, crate::QTableId>>,
     seen_tables: Index<crate::QTableId, ()>,
     nested: ScratchVec<NativeOwned<'a, ir::NestedS>>,
@@ -45,7 +44,6 @@ struct Builder<'c, 'a, 'r, 'w, 't> {
     union_present: Option<ir::UnionPresent>,
 }
 struct Declared<'a, 't> {
-    src: ir::SrcId,
     rel: NativeOwned<'a, ir::Rel>,
     joins: ScratchVec<(JoinKind, Declared<'a, 't>, &'t tir::TExpr)>,
 }
@@ -79,11 +77,10 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             schema,
             sources: ctx.scratch(0)?,
             levels: ctx.scratch(0)?,
-            implicit_sections: Index::new(),
-            implicit_joins: Index::new(),
             params: ctx.scratch(0)?,
             param_slot: Index::new(),
             values: ctx.scratch(0)?,
+            group_values: None,
             tables: ctx.scratch(0)?,
             seen_tables: Index::new(),
             nested: ctx.scratch(0)?,
@@ -374,35 +371,48 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                 });
             }
         }
+        let outer_values = self.group_values.take();
         let mut ids = ctx.scratch(0)?;
         let mut declared = ctx.scratch(select.sources.len())?;
         for source in &select.sources {
             let source = self.declare(source, &mut ids)?;
             ctx.scratch_push(&mut declared, source)?;
         }
-        self.collect_implicit_sections(select, order, &mut ids)?;
+        self.refuse_implicit_sections(select, order, &ids)?;
         ctx.scratch_push(&mut self.levels, ids)?;
         let outer_aggs = std::mem::replace(&mut self.aggs, ctx.scratch(0)?);
         let outer_index = std::mem::take(&mut self.agg_index);
         let outer_select_item = std::mem::replace(&mut self.in_select_item, false);
         let result = self.select_body(select, order, auto, declared);
+        self.group_values = outer_values;
         self.in_select_item = outer_select_item;
         self.aggs = outer_aggs;
         self.agg_index = outer_index;
         self.levels.pop();
         result
     }
-    fn collect_implicit_sections(
+    fn group_value(&self, path: &crate::ValuePath) -> Option<u16> {
+        let first = self.group_values?;
+        if *path == crate::ValuePath::Unknown {
+            return None;
+        }
+        let at = self
+            .values
+            .get(first..)?
+            .iter()
+            .position(|v| v.trusted_borrow() == path)?;
+        u16::try_from(first.checked_add(at)?).ok()
+    }
+    fn refuse_implicit_sections(
         &mut self,
         select: &'t tir::Select,
         order: Option<&'t [tir::OrderKey]>,
-        ids: &mut ScratchVec<ir::SrcId>,
+        ids: &ScratchVec<ir::SrcId>,
     ) -> BuildResult<()> {
         use crate::ir::implicit_tabular::{
             ImplicitWork, match_implicit_section, push_select_work, step_work,
         };
         let ctx = self.ctx;
-        let tir_count = ids.len();
         let mut work: ScratchVec<ImplicitWork<'t>> = ctx.scratch(0)?;
         push_select_work(select, order, &[], 0, &mut |item| {
             ctx.scratch_push(&mut work, item)
@@ -413,11 +423,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                 item,
                 &mut |next| ctx.scratch_push(&mut work, next),
                 &mut |source, col, derefs| {
-                    let index = usize::from(source);
-                    if index >= tir_count {
-                        return Ok(());
-                    }
-                    let Some(&owner_src) = ids.get(index) else {
+                    let Some(&owner_src) = ids.get(usize::from(source)) else {
                         return Ok(());
                     };
                     let owner_table = match self
@@ -432,84 +438,24 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                         tir::Col::Field(id) => ir::ColSel::Field(id),
                         tir::Col::Column(index) => ir::ColSel::Column(index),
                     };
-                    let Some(access) = match_implicit_section(
+                    let access = match_implicit_section(
                         self.schema,
                         owner_src,
                         owner_table,
                         col_sel,
                         derefs,
-                    ) else {
-                        return Ok(());
-                    };
-                    if self.implicit_sections.get(&access.key).is_some() {
-                        return Ok(());
+                    );
+                    match access {
+                        Some(_) => Err(BuildProblem::Later {
+                            what: "поле табличной части через владельца",
+                            stage: "Q3",
+                        }),
+                        None => Ok(()),
                     }
-                    let tab_src = self.section_source(access.key.tab_table, false)?;
-                    ctx.managed(self.implicit_sections.insert(
-                        Some(ctx.arena),
-                        access.key,
-                        tab_src,
-                    ))?;
-                    if self.implicit_joins.get(&owner_src).is_none() {
-                        let bucket = ctx.scratch(0)?;
-                        ctx.managed(self.implicit_joins.insert(
-                            Some(ctx.arena),
-                            owner_src,
-                            bucket,
-                        ))?;
-                    }
-                    let bucket =
-                        self.implicit_joins
-                            .get_mut(&owner_src)
-                            .ok_or(BuildProblem::Internal(
-                                "missing implicit tabular join bucket",
-                            ))?;
-                    ctx.scratch_push(
-                        bucket,
-                        (access.key.owner_col, tab_src, access.key.tab_table),
-                    )?;
-                    ctx.scratch_push(ids, tab_src)?;
-                    Ok(())
                 },
             )?;
         }
         Ok(())
-    }
-    fn attach_implicit_joins(
-        &mut self,
-        owner_src: ir::SrcId,
-        mut rel: NativeOwned<'a, ir::Rel>,
-    ) -> BuildResult<NativeOwned<'a, ir::Rel>> {
-        let Some(entries) = self.implicit_joins.get(&owner_src) else {
-            return Ok(rel);
-        };
-        let ctx = self.ctx;
-        let mut pending = ctx.scratch(entries.len())?;
-        for &entry in entries.iter() {
-            ctx.scratch_push(&mut pending, entry)?;
-        }
-        for &(owner_col, tab_src, tab_table) in &pending {
-            let depth = ctx.parent_depth(std::iter::empty())?;
-            let scan = ctx
-                .scalar((tab_src, tab_table))
-                .map(|(src, table)| ir::Rel::Scan { src, table })
-                .set_depth(depth);
-            let lhs = self.section_col(tab_src, tab_table, crate::schema::StdRole::Ref)?;
-            let rhs_ty = self.column_type(owner_src, owner_col)?;
-            let rhs = ctx.expr(
-                ctx.scalar((owner_src, owner_col))
-                    .map(|(src, col)| ir::ExprKind::Col { src, col }),
-                rhs_ty,
-            )?;
-            let lhs = ctx.boxed(lhs)?;
-            let rhs = ctx.boxed(rhs)?;
-            let on_kind = ctx
-                .allocated(lhs.zip(rhs))?
-                .map(|(a, b)| ir::ExprKind::Compare(query_syntax::ast::CmpOp::Eq, a, b));
-            let on = ctx.expr(on_kind, ctx.copy(&crate::QType::boolean())?)?;
-            rel = ctx.join(JoinKind::Left, rel, scan, on)?;
-        }
-        Ok(rel)
     }
     fn select_body(
         &mut self,
@@ -548,6 +494,9 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             && self
                 .nested_from
                 .is_some_and(|inner| std::ptr::eq(inner, select));
+        if select.group.is_some() {
+            self.group_values = Some(self.values.len());
+        }
         let mut exprs = ctx.vector(select.items.len())?;
         let prev_select_item = std::mem::replace(&mut self.in_select_item, true);
         for (col, item) in select.items.iter().enumerate() {
@@ -883,12 +832,31 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             let mut ref_index: Index<u64, ScratchVec<(u16, usize)>> = Index::new();
             let mut raw_sets: ScratchVec<ScratchVec<u16>> =
                 ctx.scratch(select.group.as_ref().map_or(0, Vec::len))?;
+            let mut value_keys: ScratchVec<u16> = ctx.scratch(0)?;
             if let Some(group) = &select.group {
                 for set in group {
                     let mut slots = ctx.scratch(set.len())?;
                     for key in set {
+                        let constant = matches!(key.kind, tir::TKind::Value(_));
+                        let values = self.group_values;
+                        if constant {
+                            self.group_values = None;
+                        }
                         let e = self.expr(key)?;
-                        let slot = push_key(ctx, &mut keys, &mut index, e)?;
+                        self.group_values = values;
+                        let slot = if constant || !has_value(e.trusted_borrow()) {
+                            push_key(ctx, &mut keys, &mut index, e)?
+                        } else if let Some(slot) = value_key(&keys, &value_keys, e.trusted_borrow())
+                        {
+                            slot
+                        } else {
+                            let slot = u16::try_from(keys.len())
+                                .map_err(|_| BuildProblem::Internal("too many grouping keys"))?;
+                            ctx.parent_depth(std::iter::once(e.depth()))?;
+                            ctx.scratch_push(&mut keys, e)?;
+                            ctx.scratch_push(&mut value_keys, slot)?;
+                            slot
+                        };
                         ctx.scratch_push(&mut slots, slot)?;
                     }
                     ctx.scratch_push(&mut raw_sets, slots)?;
@@ -922,7 +890,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                 {
                     ctx.managed(ref_grouped.insert(Some(ctx.arena), *src, slot))?;
                 }
-                if key.ty.refs.is_empty() {
+                if key.ty.refs.is_empty() || value_keys.contains(&slot) {
                     continue;
                 }
                 let ir::ExprKind::Deref { steps, .. } = &key.kind else {
@@ -991,12 +959,43 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                 allow_prefix: select.group.as_ref().is_some_and(|group| group.len() == 1),
                 explicit_keys,
             };
-            exprs = rekey.exprs(exprs.trusted_borrow())?;
+            if value_keys.is_empty() {
+                exprs = rekey.exprs(exprs.trusted_borrow())?;
+            } else {
+                let mut output = ctx.vector(exprs.trusted_borrow().len())?;
+                for (i, e) in exprs.trusted_borrow().iter().enumerate() {
+                    let whole = !select
+                        .items
+                        .get(i)
+                        .is_some_and(|item| is_presentation(&item.expr));
+                    let key = if whole {
+                        value_key(&keys, &value_keys, e)
+                    } else {
+                        None
+                    };
+                    let e = match key {
+                        Some(key) => {
+                            ctx.expr(ctx.scalar(key).map(ir::ExprKind::KeyRef), ctx.copy(&e.ty)?)?
+                        }
+                        None => rekey.expr(e)?,
+                    };
+                    ctx.parent_depth(std::iter::once(e.depth()))?;
+                    ctx.push(&mut output, e)?;
+                }
+                exprs = output.finish();
+            }
             if let Some(old) = &having {
                 having = Some(rekey.expr(old.trusted_borrow())?);
             }
             for item in &mut hidden[..] {
-                *item = rekey.expr(item.trusted_borrow())?;
+                let e = item.trusted_borrow();
+                let new = match value_key(&keys, &value_keys, e) {
+                    Some(key) => {
+                        ctx.expr(ctx.scalar(key).map(ir::ExprKind::KeyRef), ctx.copy(&e.ty)?)?
+                    }
+                    None => rekey.expr(e)?,
+                };
+                *item = new;
             }
             if exprs
                 .trusted_borrow()
@@ -1007,6 +1006,19 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             {
                 return Err(BuildProblem::Later {
                     what: "коррелированный подзапрос над группировкой",
+                    stage: "Q3",
+                });
+            }
+            if !value_keys.is_empty()
+                && exprs
+                    .trusted_borrow()
+                    .iter()
+                    .chain(having.iter().map(NativeOwned::trusted_borrow))
+                    .chain(hidden.iter().map(NativeOwned::trusted_borrow))
+                    .any(|e| reads(e, own))
+            {
+                return Err(BuildProblem::Later {
+                    what: "ключ группировки с ЗНАЧЕНИЕ внутри другого выражения",
                     stage: "Q3",
                 });
             }
@@ -1261,11 +1273,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             let right = self.declare(&join.right, ids)?;
             ctx.scratch_push(&mut joins, (join.kind, right, &join.on))?;
         }
-        Ok(Declared {
-            src: id,
-            rel,
-            joins,
-        })
+        Ok(Declared { rel, joins })
     }
     fn temp_columns(
         &self,
@@ -1291,12 +1299,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         Ok(stored.finish())
     }
     fn assemble(&mut self, source: Declared<'a, 't>) -> BuildResult<NativeOwned<'a, ir::Rel>> {
-        let Declared {
-            src,
-            rel,
-            mut joins,
-        } = source;
-        let mut rel = self.attach_implicit_joins(src, rel)?;
+        let Declared { mut rel, mut joins } = source;
         joins.reverse();
         while let Some((kind, right, on)) = joins.pop() {
             let right = self.assemble(right)?;
@@ -1345,35 +1348,6 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             tir::Col::Field(id) => ir::ColSel::Field(id),
             tir::Col::Column(index) => ir::ColSel::Column(index),
         };
-        let owner_table = match self
-            .sources
-            .get(src.0 as usize)
-            .map(|s| &s.trusted_borrow().kind)
-        {
-            Some(ir::SrcKind::Table(table)) => Some(*table),
-            _ => None,
-        };
-        if let Some(access) =
-            ir::implicit_tabular::match_implicit_section(self.schema, src, owner_table, col, derefs)
-            && let Some(&tab_src) = self.implicit_sections.get(&access.key)
-        {
-            let rest = derefs.get(access.rest_start..).unwrap_or_default();
-            let tab_col = ir::ColSel::Field(access.tab_field);
-            let base_ty = if rest.is_empty() {
-                ctx.copy(ty)?
-            } else {
-                self.column_type(tab_src, tab_col)?
-            };
-            let base = ctx.expr(
-                ctx.scalar((tab_src, tab_col))
-                    .map(|(src, col)| ir::ExprKind::Col { src, col }),
-                base_ty,
-            )?;
-            if rest.is_empty() {
-                return Ok(base);
-            }
-            return self.wrap_deref(base, rest, ty);
-        }
         let base_ty = if derefs.is_empty() {
             ctx.copy(ty)?
         } else {
@@ -1545,12 +1519,15 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         let kind = match &input.kind {
             tir::TKind::Const(value) => ctx.copy(value)?.map(ir::ExprKind::Lit),
             tir::TKind::Param(name) => ctx.scalar(self.param(name)?).map(ir::ExprKind::Param),
-            tir::TKind::Value(path) => {
-                let slot = u16::try_from(self.values.len())
-                    .map_err(|_| BuildProblem::Internal("too many ЗНАЧЕНИЕ slots"))?;
-                ctx.scratch_push(&mut self.values, ctx.copy(path)?)?;
-                ctx.scalar(slot).map(ir::ExprKind::Value)
-            }
+            tir::TKind::Value(path) => match self.group_value(path) {
+                Some(slot) => ctx.scalar(slot).map(ir::ExprKind::Value),
+                None => {
+                    let slot = u16::try_from(self.values.len())
+                        .map_err(|_| BuildProblem::Internal("too many ЗНАЧЕНИЕ slots"))?;
+                    ctx.scratch_push(&mut self.values, ctx.copy(path)?)?;
+                    ctx.scalar(slot).map(ir::ExprKind::Value)
+                }
+            },
             tir::TKind::Field {
                 level,
                 source,
@@ -1790,6 +1767,43 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         };
         ctx.expr(kind, ctx.copy(&input.ty)?)
     }
+}
+
+fn is_presentation(e: &tir::TExpr) -> bool {
+    matches!(
+        e.kind,
+        tir::TKind::Func {
+            f: query_syntax::Func::Presentation | query_syntax::Func::RefPresentation,
+            ..
+        }
+    )
+}
+
+fn has_value(e: &ir::Expr) -> bool {
+    let mut found = false;
+    ir::visit_expr_in_place(e, false, &mut |n| {
+        found |= matches!(n.kind, ir::ExprKind::Value(_));
+    });
+    found
+}
+
+fn reads(e: &ir::Expr, own: &[ir::SrcId]) -> bool {
+    let mut found = false;
+    ir::visit_expr_in_place(e, false, &mut |n| {
+        found |= matches!(&n.kind, ir::ExprKind::Col { src, .. } if own.contains(src));
+    });
+    found
+}
+
+fn value_key(
+    keys: &ScratchVec<NativeOwned<'_, ir::Expr>>,
+    value_keys: &ScratchVec<u16>,
+    e: &ir::Expr,
+) -> Option<u16> {
+    value_keys
+        .iter()
+        .copied()
+        .find(|&i| keys.get(usize::from(i)).map(|k| &k.trusted_borrow().kind) == Some(&e.kind))
 }
 
 fn push_key<'a>(

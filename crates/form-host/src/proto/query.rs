@@ -2180,7 +2180,7 @@ fn list_tables_part(
         .filter(|a| a.ty.types.iter().any(|t| t == "cfg:DynamicList"))
     {
         let attr = super::dlist::list_attr(form_text, &a.name);
-        if super::dlist::keyless::is_keyless(&attr) && !a.main {
+        if super::dlist::keyless::is_keyless(&attr) {
             if let Some(table) = super::dlist::find_table(&spec.desc.items, &a.name) {
                 let ssfid = format!("urn:form:md:20:{}", cfg.id);
                 let lsfid = format!("urn:form:md:19:{}", cfg.id);
@@ -2199,7 +2199,10 @@ fn list_tables_part(
                 }
                 at.push(("objk", &objk));
                 out.push_str(&format!("<t id=\"{}\">", table.id));
-                open(&mut out, "dlp", &at, true);
+                open(&mut out, "dlp", &at, !a.main);
+                if a.main {
+                    out.push_str("<acp/></dlp>");
+                }
                 out.push_str("</t>");
             }
             continue;
@@ -3717,6 +3720,9 @@ pub(crate) fn write_value(
         out.push_str(empty);
         return Ok(());
     }
+    if is_of(v, "ОписаниеТипов") {
+        return write_xdto_value(out, ex, v, false);
+    }
     match value_text(ex, v)? {
         Some(t) if t.is_empty() => out.push_str("<uo:v/>"),
         Some(t) => {
@@ -4495,13 +4501,14 @@ fn write_field_value_with_cfg(
     write_value(out, ex, v)
 }
 
-const TYPED_VALUES: [&str; 6] = [
+const TYPED_VALUES: [&str; 7] = [
     "Font",
     "Color",
     "Picture",
     "Border",
     "FormattedString",
     "ValueStorage",
+    "TypeDescription",
 ];
 
 fn write_typed_platform_value(
@@ -4847,6 +4854,90 @@ pub(crate) fn write_cells(
     Ok(())
 }
 
+fn write_tree_items(
+    out: &mut String,
+    ex: &mut Execution,
+    d: &Descr,
+    item: &super::descr::Structure,
+    fc: &FormColl,
+    path: &str,
+) -> Result<(), QueryError> {
+    for (k, r) in fc.rows().iter().enumerate() {
+        out.push_str(&format!("<uo:item id=\"{}\"><uo:structure>", r.id()));
+        write_cells(out, ex, d, item, r, k, path)?;
+        out.push_str("</uo:structure></uo:item>");
+        if let Some(ch) = r.children() {
+            write_tree_items(out, ex, d, item, &ch, path)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn write_tree_log(
+    out: &mut String,
+    ex: &mut Execution,
+    d: &Descr,
+    path: &str,
+    c: &Value,
+) -> Result<Option<u64>, QueryError> {
+    use crate::data::TreeOp;
+    let fc = coll_of(c, path)?;
+    let Some(log) = fc.tree_ops() else {
+        return Ok(None);
+    };
+    if log.first() != Some(&TreeOp::Clear { parent: -1 }) || log.contains(&TreeOp::Other) {
+        return Ok(None);
+    }
+    let coll = d
+        .collection(path)
+        .ok_or_else(|| QueryError::Unobserved(format!("collection {path}")))?;
+    let item = d
+        .structure(&coll.item)
+        .ok_or_else(|| QueryError::Unobserved(format!("structure {}", coll.item)))?;
+    out.push_str("<uo:v><uo:operations>");
+    let mut k = 0;
+    while let Some(op) = log.get(k) {
+        k += 1;
+        let (parent, index, id) = match op {
+            TreeOp::Clear { parent } => {
+                out.push_str(&format!("<uo:clear parentId=\"{parent}\"/>"));
+                continue;
+            }
+            TreeOp::Add { parent, index, id } => (*parent, *index, *id),
+            TreeOp::Other => return Ok(None),
+        };
+        let mut n = 1;
+        while log.get(k)
+            == Some(&TreeOp::Add {
+                parent,
+                index: index + n,
+                id: id + n as i64,
+            })
+        {
+            n += 1;
+            k += 1;
+        }
+        if n == 1 {
+            out.push_str(&format!(
+                "<uo:add parentId=\"{parent}\" index=\"{index}\" id=\"{id}\"/>"
+            ));
+        } else {
+            out.push_str(&format!(
+                "<uo:addRange parentId=\"{parent}\" index1=\"{index}\" index2=\"{}\" startId=\"{id}\"/>",
+                index + n - 1
+            ));
+        }
+    }
+    out.push_str("</uo:operations>");
+    if fc.len() > 0 {
+        out.push_str("<uo:items>");
+        write_tree_items(out, ex, d, item, fc, path)?;
+        out.push_str("</uo:items>");
+    }
+    out.push_str("</uo:v>");
+    Ok(Some(log.len() as u64))
+}
+
 pub(crate) fn write_tree_rebuild(
     out: &mut String,
     ex: &mut Execution,
@@ -4907,24 +4998,6 @@ pub(crate) fn write_tree_rebuild(
         }
         Ok(seq)
     }
-    fn items(
-        out: &mut String,
-        ex: &mut Execution,
-        d: &Descr,
-        item: &super::descr::Structure,
-        fc: &FormColl,
-        path: &str,
-    ) -> Result<(), QueryError> {
-        for (k, r) in fc.rows().iter().enumerate() {
-            out.push_str(&format!("<uo:item id=\"{}\"><uo:structure>", r.id()));
-            write_cells(out, ex, d, item, r, k, path)?;
-            out.push_str("</uo:structure></uo:item>");
-            if let Some(ch) = r.children() {
-                items(out, ex, d, item, &ch, path)?;
-            }
-        }
-        Ok(())
-    }
     let coll = d
         .collection(path)
         .ok_or_else(|| QueryError::Unobserved(format!("collection {path}")))?;
@@ -4937,7 +5010,7 @@ pub(crate) fn write_tree_rebuild(
     out.push_str("</uo:operations>");
     if !fc.rows().is_empty() {
         out.push_str("<uo:items>");
-        items(out, ex, d, item, fc, path)?;
+        write_tree_items(out, ex, d, item, fc, path)?;
         out.push_str("</uo:items>");
     }
     out.push_str("</uo:v>");
@@ -7458,6 +7531,9 @@ pub(crate) fn query(
     super::descr::drop_denied_command_buttons(&mut spec.desc, &rights.denied_cmd_buttons);
     if let Ok(elements) = super::elements::elements_with(cfg, &described_id, &Vec::new(), &rights) {
         super::auto_graft::graft(&mut spec.desc, &elements);
+        for name in super::auto_graft::with_menu(&spec.desc) {
+            spec.item_extras.entry(name).or_default().menu_filled = true;
+        }
     }
     let form = match open_on_server(ex, &spec, &params) {
         Ok(OpenOutcome::Opened(f)) => f,
@@ -7742,6 +7818,8 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
         .chain(spec.desc.items.iter())
         .cloned()
         .collect();
+    let collapsed = super::call::collapse_changes(&form, &all_items);
+    elchs.push_str(&collapsed);
     for (attr, key, set) in [
         ("purposeUseKey", &code_purpose, purpose_changed),
         ("windowOptionsKey", &window_key, !window_key.is_empty()),
@@ -7771,6 +7849,7 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
     let created_base = (super::created::created_count(&form) > 0)
         .then(|| super::elements::last_id(cfg, ex, &form_id))
         .flatten();
+    super::created::describe_list_columns(ex, &form, cfg, &form_id, t.form_id);
     elchs.push_str(&super::created::opening_created(
         ex,
         &form,
@@ -8159,7 +8238,7 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
                 Some(form.form.items()),
                 &fo_hidden,
                 &user_hidden,
-                &rights.unviewable_items,
+                &rights,
                 &name,
             );
             let list_ch = list_chars(&name);
@@ -8610,6 +8689,9 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
     if fsff && ce.is_some() {
         m_attrs.push_str(" fsff=\"true\"");
     }
+    if !collapsed.is_empty() {
+        m_attrs.push_str(super::call::COLLAPSE_CHANGED);
+    }
     let report_form = main_attr.is_some_and(|a| {
         matches!(a.ty.kind(), form_model::TypeKind::Other(q) if q.starts_with("cfg:ReportObject."))
     });
@@ -8743,7 +8825,9 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             continue;
         }
         let name = f.name.clone().unwrap_or_default();
-        let attr = super::dlist::list_attr(&form_text, &name);
+        let mut attr = super::dlist::list_attr(&form_text, &name);
+        attr.use_always
+            .extend(super::created::added_list_fields(&form, &name));
         if attr.manual_query {
             let Some(table) = super::dlist::table_id(&spec.desc.items, &name) else {
                 continue;
@@ -8758,15 +8842,30 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
                         Some(form.form.items()),
                         &fo_hidden,
                         &user_hidden,
-                        &rights.unviewable_items,
+                        &rights,
                         &name,
                     ) && !super::dlist::on_hidden_page(&spec.desc.items, form.form.items(), &name);
                 if shown && !super::dlist::keyless::parameter_not_set(ex, &attr, &value)? {
-                    return Err(QueryError::Unobserved(format!(
-                        "the rows of a dynamic list with a query of its own without a main table ({name})"
-                    )));
+                    let stored = super::descr::stored_field_map(cfg, t.form_id, &name)?;
+                    let source = super::dlist::keyless::source(
+                        ex,
+                        &spec.desc.items,
+                        &form_text,
+                        &name,
+                        stored,
+                        &value,
+                    )?;
+                    super::rows::keyless::write_dsfd(&mut dsfd, app, ex, &source, &value, table)?;
+                } else {
+                    super::dlist::write_dsfd_not_shown(&mut dsfd, table);
                 }
-                super::dlist::write_dsfd_not_shown(&mut dsfd, table);
+                lists.push(super::rows::ListRef::of_query(
+                    t.form_id,
+                    &name,
+                    table,
+                    crate::items::list_restricted(&value),
+                    attr.no_auto_fill,
+                ));
                 continue;
             }
             let mut l = super::dlist::manual_list(
@@ -8783,7 +8882,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
                 Some(form.form.items()),
                 &fo_hidden,
                 &user_hidden,
-                &rights.unviewable_items,
+                &rights,
                 &name,
             );
             let visible = super::dlist::table_visible_for_dsfd(
@@ -8791,7 +8890,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
                 Some(form.form.items()),
                 &fo_hidden,
                 &user_hidden,
-                &rights.unviewable_items,
+                &rights,
                 &name,
             );
             l.connected = connected;
@@ -8843,6 +8942,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             lists.push(super::rows::ListRef {
                 cond: Vec::new(),
                 probe_values: Vec::new(),
+                no_auto_fill: std::cell::Cell::new(attr.no_auto_fill),
                 own_query: None,
                 table,
                 main: l.table.object.name.clone(),
@@ -8885,6 +8985,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
         let value = form.form.attribute(&name);
         let own = super::dlist::with_runtime_text(ex, &attr, value.as_ref());
         let probe_values = own.code_values.clone();
+        let own_auto_off = own.no_auto_fill;
         let mt = match super::dlist::main_table(cfg, main)
             .and_then(|mut mt| super::dlist::with_own_query(ex, &mut mt, &own).map(|()| mt))
         {
@@ -8981,6 +9082,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             own_query: mt.own_query.clone(),
             cond: cond.clone(),
             probe_values,
+            no_auto_fill: std::cell::Cell::new(own_auto_off),
             used: std::cell::RefCell::new(used),
             hidden: std::cell::RefCell::new(hidden),
             picture,
@@ -9029,7 +9131,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             Some(form.form.items()),
             &fo_hidden,
             &user_hidden,
-            &rights.unviewable_items,
+            &rights,
             &name,
         );
         let visible = super::dlist::table_visible_for_dsfd(
@@ -9037,7 +9139,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             Some(form.form.items()),
             &fo_hidden,
             &user_hidden,
-            &rights.unviewable_items,
+            &rights,
             &name,
         );
         let list_dirty = loaded_some
@@ -9776,6 +9878,58 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
     (pre, post)
 }
 
+fn move_described_columns<'n>(
+    out: &mut String,
+    made: &[(&str, &str, &str, roxmltree::Node, Option<&str>)],
+    final_children: &std::collections::HashMap<&str, Vec<&str>>,
+    described: &dyn Fn(&str) -> Option<roxmltree::Node<'n, 'n>>,
+    laid: &dyn Fn(&str) -> bool,
+) {
+    for (id, _, name, _, _) in made
+        .iter()
+        .filter(|(_, _, _, _, kind)| *kind == Some("ColumnGroup"))
+    {
+        let mut n = String::new();
+        super::xml::escape(name, &mut n);
+        let Some(at) = out.find(&format!("<hlfl:item name=\"{n}\" create=\"true\">")) else {
+            continue;
+        };
+        let mut after = item_end(out, at);
+        for child in final_children.get(id).into_iter().flatten() {
+            if let Some((_, _, own, _, _)) = made.iter().find(|m| m.0 == *child) {
+                let mut own_n = String::new();
+                super::xml::escape(own, &mut own_n);
+                for item in [own_n.clone(), format!("{own_n}КонтекстноеМеню")] {
+                    if let Some(p) =
+                        out.find(&format!("<hlfl:item name=\"{item}\" create=\"true\">"))
+                    {
+                        after = after.max(item_end(out, p));
+                    }
+                }
+                continue;
+            }
+            let Some(column) = described(child)
+                .and_then(|c| c.attribute("name"))
+                .filter(|c| laid(c))
+            else {
+                continue;
+            };
+            let mut c = String::new();
+            super::xml::escape(column, &mut c);
+            let item =
+                format!("<hlfl:item name=\"{c}\"><hlfl:parent>{n}</hlfl:parent></hlfl:item>");
+            out.insert_str(after, &item);
+            after += item.len();
+        }
+    }
+}
+
+fn item_end(text: &str, at: usize) -> usize {
+    text[at..]
+        .find("</hlfl:item><hlfl:item name=")
+        .map_or(text.len(), |e| at + e + "</hlfl:item>".len())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn created_body_layout(
     ex: &mut Execution,
@@ -9835,7 +9989,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
                     let k = final_kind(id).or_else(|| w.attribute("kind"));
                     w.attribute("org") != Some("AutoGenerated")
                         && (w.tag_name().name() == "group"
-                            && matches!(k, Some("UsualGroup" | "Pages" | "Page"))
+                            && matches!(k, Some("UsualGroup" | "Pages" | "Page" | "ColumnGroup"))
                             || w.tag_name().name() == "table")
                 })
         })
@@ -9925,7 +10079,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
             continue;
         }
         match whole.tag_name().name() {
-            "group" if matches!(kind, Some("UsualGroup" | "Pages" | "Page")) => {
+            "group" if matches!(kind, Some("UsualGroup" | "Pages" | "Page" | "ColumnGroup")) => {
                 made.push((id, pid, name, whole, kind));
             }
             "decoration" | "table" => {
@@ -10019,12 +10173,17 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
             } else {
                 "<lf:tdp/>"
             };
-            let title_pad =
-                if whole.attribute("titleLocation") == Some("None") && !out.contains("<lf:title") {
-                    "<lf:title> </lf:title>"
-                } else {
-                    ""
-                };
+            let column = made
+                .iter()
+                .any(|m| m.0 == made[at].1 && m.4 == Some("ColumnGroup"));
+            let title_pad = if !column
+                && whole.attribute("titleLocation") == Some("None")
+                && !out.contains("<lf:title")
+            {
+                "<lf:title> </lf:title>"
+            } else {
+                ""
+            };
             for data_tag in ["<lf:inputData", "<lf:textData", "<lf:checkData"] {
                 if out.contains(data_tag) {
                     let menu = format!(
@@ -10203,10 +10362,11 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
             continue;
         };
         let tree = subtree(&wrapped, &made, &final_children, k);
-        out.push_str(
-            &super::hippo::created_items(&tree, &parent, cfg, form_id, &created_titles)
-                .map_err(QueryError::Unobserved)?,
-        );
+        let mut laid_out =
+            super::hippo::created_items(&tree, &parent, cfg, form_id, &created_titles)
+                .map_err(QueryError::Unobserved)?;
+        move_described_columns(&mut laid_out, &made, &final_children, &described, &laid);
+        out.push_str(&laid_out);
     }
     let mut post = String::new();
     let mut picmnf = String::new();

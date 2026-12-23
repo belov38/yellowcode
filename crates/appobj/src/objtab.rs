@@ -846,6 +846,16 @@ impl ObjTabRow {
     }
 }
 
+pub(crate) fn is_deleted_line(v: &Value) -> bool {
+    v.as_object()
+        .and_then(|o| {
+            o.as_any()
+                .downcast_ref::<ObjTabRow>()
+                .map(|r| r.at().is_err())
+        })
+        .unwrap_or(false)
+}
+
 impl HostObject for ObjTabRow {
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.work(1)?;

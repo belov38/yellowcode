@@ -290,3 +290,36 @@ pub(crate) fn brace_base64(text: &str) -> String {
 pub fn refused(what: &str) -> ResponseData {
     exception(501, &format!("Не реализовано в реплике: {what}"))
 }
+
+pub const REFUSAL_HEADER: &str = "X-Yellowcode-Refusal";
+
+pub fn refused_going_on(what: &str, standard: bool) -> ResponseData {
+    const NS: &str = "xmlns:d3p1=\"http://v8.1c.ru/8.2/bsl\" xsi:type=\"d3p1:RuntimeException\" \
+clsid=\"8d366056-4d5a-4d88-a207-0ae535b7d28e\" reason=\"36\"";
+    const CORE: &str = "xmlns=\"http://v8.1c.ru/8.1/data/core\"";
+    let text = esc(&format!("Не реализовано в реплике: {what}"));
+    let inside = format!(
+        "<descr {CORE}>{text}</descr><d3p1:source/><d3p1:message>{text}</d3p1:message>\
+<category {CORE}>00000000000000000010100000</category>\
+<uiHelperUUID {CORE}>0e0832cd-62d9-46f9-8635-3173f9cf7bba</uiHelperUUID><d3p1:code/><d3p1:additionalInfo/>"
+    );
+    let root = "xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"";
+    let body = if standard {
+        format!(
+            "<exception {root} xmlns:lfexc=\"http://v8.1c.ru/8.2/managed-application/logformexception\" \
+xsi:type=\"lfexc:LogFormException\" clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"-52\"><descr {CORE}/>\
+<inner {CORE} {NS}>{inside}</inner><lfexc:string0/><lfexc:string1/><lfexc:string2/><lfexc:string3/></exception>"
+        )
+    } else {
+        format!("<exception {root} {NS}>{inside}</exception>")
+    };
+    let mut r = answer(
+        400,
+        Some(XML),
+        format!("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>{body}").into_bytes(),
+    );
+    r.headers
+        .push((REFUSAL_HEADER.to_owned(), "501".to_owned()));
+    r
+}

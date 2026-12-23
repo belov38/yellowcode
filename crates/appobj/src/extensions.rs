@@ -582,6 +582,9 @@ pub(crate) fn write_refusal(
     def: &crate::model::ObjDef,
     category: &'static str,
 ) -> Option<String> {
+    if let Some(what) = &def.behavior.unknown {
+        return Some(what.clone());
+    }
     if app.options().extensions.is_empty() {
         return (*app.extensions() == Presence::Present)
             .then(|| "в базе есть расширения, а факты расширений не переданы".to_string());

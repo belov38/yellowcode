@@ -380,6 +380,9 @@ impl Application {
             o.store = area.bind(o.store)?;
         }
         let mut model = AppModel::build(o.config)?;
+        for what in &model.unknown_words {
+            eprintln!("yellowcode: {what}: the object is not written");
+        }
         if let Some(why) =
             crate::extensions::whole_refusal(&o.options.extensions, &model.subscriptions)
         {

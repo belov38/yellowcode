@@ -140,6 +140,7 @@ pub(crate) struct Plan {
     pub charts: Vec<ChartPlan>,
     pub data_params: Vec<(String, Value)>,
     pub vc: bool,
+    pub set_name: Option<String>,
     pub records: Option<crate::records::RecordsPlan>,
     pub table: Option<crate::table::TablePlan>,
     pub detail: Option<crate::detail::DetailPlan>,
@@ -162,7 +163,11 @@ pub(crate) struct FilterPlan {
     pub value: Value,
 }
 
-fn condition_of(kind: &str, src: &str, param: &str) -> CallResult<(String, Option<Escape>)> {
+pub(crate) fn condition_of(
+    kind: &str,
+    src: &str,
+    param: &str,
+) -> CallResult<(String, Option<Escape>)> {
     let like = |not: bool| {
         let n = if not { "НЕ " } else { "" };
         format!("{n}{src} ПОДОБНО &{param} СПЕЦСИМВОЛ \"/\"")
@@ -191,12 +196,12 @@ fn condition_of(kind: &str, src: &str, param: &str) -> CallResult<(String, Optio
 }
 
 #[derive(Clone, Copy)]
-enum Escape {
+pub(crate) enum Escape {
     Contains,
     BeginsWith,
 }
 
-fn escaped(kind: Escape, v: &Value) -> CallResult<Value> {
+pub(crate) fn escaped(kind: Escape, v: &Value) -> CallResult<Value> {
     let Value::String(s) = v else {
         return Err(no("отбор Содержит или НачинаетсяС не по строке"));
     };
@@ -274,7 +279,7 @@ impl HostObject for Composer {
             if details.is_some() {
                 return Err(no("ДанныеРасшифровки с генератором для коллекции значений"));
             }
-            let plan = vc_plan(ex, &schema, &settings)?;
+            let plan = crate::vc_compose::vc_plan(ex, &schema, &settings)?;
             let ty = catalog_type(TEMPLATE).ok_or_else(|| refuse(TEMPLATE, "Новый"))?;
             return Ok(Value::Object(Rc::new(Template { ty, plan })));
         }
@@ -292,7 +297,7 @@ impl HostObject for Composer {
     }
 }
 
-fn required(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<()> {
+pub(crate) fn required(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<()> {
     let params = items_of(ex, schema, "Параметры")?;
     if params.is_empty() {
         return Ok(());
@@ -383,6 +388,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             no_sets: false,
             exec: None,
             title: None,
+            set_name: None,
         });
     }
     let [set] = sets.as_slice() else {
@@ -1162,6 +1168,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             no_sets: false,
             exec: None,
             title,
+            set_name: None,
         });
     }
     if let Some(gp) = &group
@@ -1373,6 +1380,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         no_sets,
         exec,
         title,
+        set_name: None,
     })
 }
 
@@ -1573,83 +1581,6 @@ fn settings_xml(ex: &mut Execution, settings: &Value) -> CallResult<String> {
 
 fn type_named(name: &str) -> Option<TypeId> {
     catalog_type(name).map(TypeId::of_catalog)
-}
-
-fn selects(ex: &mut Execution, v: &Value) -> CallResult<bool> {
-    if !elements(ex, v, "Выбор")?.is_empty() {
-        return Ok(true);
-    }
-    for item in items_of(ex, v, "Структура")? {
-        if !is(&item, "DataCompositionGroup") {
-            return Err(no(
-                "генератор коллекции значений: элемент структуры не группировка",
-            ));
-        }
-        if selects(ex, &item)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn vc_plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan> {
-    skipped(settings)?;
-    if selects(ex, settings)? {
-        return Err(no("генератор коллекции значений: выбранные поля"));
-    }
-    let mut data: Vec<(String, Value)> = Vec::new();
-    for item in elements(ex, settings, "ПараметрыДанных")? {
-        if used(ex, &item)? {
-            let p = get(ex, &item, "Параметр")?;
-            let name = path_of(&p, Kind::Parameter).unwrap_or_default();
-            data.push((name, get(ex, &item, "Значение")?));
-        }
-    }
-    let mut params: Vec<(String, Value)> = Vec::new();
-    for p in items_of(ex, schema, "Параметры")? {
-        let name = text(ex, &p, "Имя")?;
-        let v = match data.iter().position(|(n, _)| fold(n) == fold(&name)) {
-            Some(i) => data.remove(i).1,
-            None => get(ex, &p, "Значение")?,
-        };
-        params.push((name, v));
-    }
-    params.extend(data);
-    let mut n = 0usize;
-    for item in elements(ex, settings, "Отбор")? {
-        if !is(&item, "DataCompositionFilterItem") {
-            return Err(no("генератор коллекции значений: группа отбора"));
-        }
-        if !used(ex, &item)? {
-            continue;
-        }
-        n += 1;
-        let name = if n == 1 {
-            "П".to_string()
-        } else {
-            format!("П{n}")
-        };
-        params.push((name, get(ex, &item, "ПравоеЗначение")?));
-    }
-    Ok(Plan {
-        query: String::new(),
-        params,
-        resources: Vec::new(),
-        charts: Vec::new(),
-        data_params: Vec::new(),
-        vc: true,
-        records: None,
-        table: None,
-        detail: None,
-        pivot: None,
-        grid: None,
-        hier: None,
-        group: None,
-        filters: Vec::new(),
-        no_sets: false,
-        exec: None,
-        title: None,
-    })
 }
 
 pub(crate) fn resource_of(
@@ -2501,12 +2432,14 @@ fn drop_optional_conditions(
     Ok(out)
 }
 
-fn parse(query: &str) -> CallResult<query_builder::Schema> {
+pub(crate) fn parse(query: &str) -> CallResult<query_builder::Schema> {
     query_builder::parse(query, ParseMode::Dcs)
         .map_err(|e| no(&format!("текст запроса набора: {e:?}")))
 }
 
-fn one_select(schema: &mut query_builder::Schema) -> CallResult<&mut query_builder::Operator> {
+pub(crate) fn one_select(
+    schema: &mut query_builder::Schema,
+) -> CallResult<&mut query_builder::Operator> {
     let [query_builder::Stmt::Select(q)] = schema.batch.as_mut_slice() else {
         return Err(no("пакет запросов в наборе"));
     };
@@ -2519,18 +2452,15 @@ fn one_select(schema: &mut query_builder::Schema) -> CallResult<&mut query_build
     Ok(op)
 }
 
-fn main_index(schema: &query_builder::Schema) -> CallResult<usize> {
+pub(crate) fn main_index(schema: &query_builder::Schema) -> CallResult<usize> {
     let i = schema
         .batch
         .iter()
-        .rposition(|s| matches!(s, query_builder::Stmt::Select(_)))
+        .rposition(|s| matches!(s, query_builder::Stmt::Select(q) if q.into.is_none()))
         .ok_or_else(|| no("пакет запросов без запроса выборки"))?;
     let Some(query_builder::Stmt::Select(q)) = schema.batch.get(i) else {
         return Err(no("пакет запросов без запроса выборки"));
     };
-    if q.into.is_some() {
-        return Err(no("главный запрос пакета с ПОМЕСТИТЬ"));
-    }
     if q.totals.is_some() {
         return Err(no("ИТОГИ в запросе набора"));
     }
@@ -2719,7 +2649,7 @@ fn generate(
     generate_with(query, names, used, refs, args, &[], &[], &[], probe, shape)
 }
 
-fn column_names(ex: &mut Execution, query: &str) -> Option<Vec<String>> {
+pub(crate) fn column_names(ex: &mut Execution, query: &str) -> Option<Vec<String>> {
     let q = ex.construct_by_name("Запрос", &mut []).ok()?;
     let shape = query::dcs_query_shape(ex, &q, query)?.ok()?;
     let names: Vec<String> = shape.columns.into_iter().map(|(n, _)| n).collect();
@@ -3095,7 +3025,7 @@ impl HostObject for Template {
         let en = member(self.ty, m, false);
         match en {
             _ if self.plan.records.is_some() => Err(refuse(TEMPLATE, en)),
-            "DataSets" if self.plan.vc || self.plan.no_sets => {
+            "DataSets" if (self.plan.vc && self.plan.set_name.is_none()) || self.plan.no_sets => {
                 let ty = catalog_type(DATA_SETS).ok_or_else(|| refuse(TEMPLATE, en))?;
                 Ok(list(ty, DATA_SETS, Vec::new()))
             }
@@ -3108,7 +3038,13 @@ impl HostObject for Template {
                     vec![Value::Object(Rc::new(Record {
                         ty: set,
                         id: DATA_SET,
-                        props: vec![("Query", Value::from(self.plan.query.as_str()))],
+                        props: match &self.plan.set_name {
+                            Some(n) => vec![
+                                ("Name", Value::from(n.as_str())),
+                                ("Query", Value::from(self.plan.query.as_str())),
+                            ],
+                            None => vec![("Query", Value::from(self.plan.query.as_str()))],
+                        },
                     }))],
                 ))
             }
@@ -3147,6 +3083,8 @@ fn list(ty: TypeIdx, id: &'static str, items: Vec<Value>) -> Value {
     Value::Object(Rc::new(List { ty, id, items }))
 }
 
+const NAMED_BASE: u32 = 0x4000_0000;
+
 struct List {
     ty: TypeIdx,
     id: &'static str,
@@ -3161,6 +3099,17 @@ impl List {
             .and_then(|i| self.items.get(i).cloned())
             .ok_or_else(|| HostError::key(bsl_stdlib::bind::msg::RANGE).into())
     }
+    fn named(&self, name: &str) -> Option<usize> {
+        let want = fold(name);
+        self.items.iter().position(|v| {
+            v.as_object()
+                .and_then(|o| o.as_any().downcast_ref::<Record>())
+                .and_then(|r| r.props.iter().find(|(n, _)| *n == "Name"))
+                .is_some_and(
+                    |(_, v)| matches!(v, Value::String(s) if fold(&s.to_string_lossy()) == want),
+                )
+        })
+    }
 }
 
 impl HostObject for List {
@@ -3170,7 +3119,26 @@ impl HostObject for List {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        u32::try_from(self.named(name)?)
+            .ok()
+            .and_then(|i| NAMED_BASE.checked_add(i))
+            .map(MemberId)
+    }
+    fn member_kind(&self, m: MemberId) -> Option<bsl_vm::MemberKind> {
+        (m.0 >= NAMED_BASE).then_some(bsl_vm::MemberKind::Property {
+            readable: true,
+            writable: false,
+        })
+    }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if let Some(v) =
+            m.0.checked_sub(NAMED_BASE)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| self.items.get(i))
+        {
+            return Ok(v.clone());
+        }
         Err(refuse(self.id, member(self.ty, m, false)))
     }
     fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
@@ -3186,10 +3154,26 @@ impl HostObject for List {
                 let key = bsl_stdlib::bind::arg_value(ex, args.first())?;
                 self.at(ex, &key)
             }
+            "Find" => {
+                let key = bsl_stdlib::bind::arg_value(ex, args.first())?;
+                let Value::String(s) = &key else {
+                    return Err(refuse(self.id, "Найти: не строка"));
+                };
+                Ok(self
+                    .named(&s.to_string_lossy())
+                    .and_then(|i| self.items.get(i).cloned())
+                    .unwrap_or(Value::Undefined))
+            }
             _ => Err(refuse(self.id, en)),
         }
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        if let Value::String(s) = key {
+            return self
+                .named(&s.to_string_lossy())
+                .and_then(|i| self.items.get(i).cloned())
+                .ok_or_else(|| refuse(self.id, "элемент по неизвестному имени"));
+        }
         self.at(ex, key)
     }
     fn iter_len(&self, _: &mut Execution) -> Option<usize> {

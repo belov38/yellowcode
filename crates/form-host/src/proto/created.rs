@@ -1,5 +1,5 @@
 use bsl_vm::{Arg, Execution, Value};
-use form_model::Item;
+use form_model::{Item, ItemKind};
 
 use super::descr::Descr;
 use super::elements::DECORATION_CLICK_EVENT;
@@ -265,6 +265,67 @@ pub(crate) fn created_id_of(
         .map(|(k, _)| created_id(base, items, &created, k))
 }
 
+pub(crate) type MadeItem = (Rc<ItemObject>, i32, ItemKind);
+
+pub(crate) fn made_items(
+    form: &crate::ServerForm,
+    items: &[Item],
+    base: Option<i32>,
+) -> Vec<MadeItem> {
+    let Some(all) = items_of(form) else {
+        return Vec::new();
+    };
+    let created = all.created();
+    created
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (it, _))| {
+            let of = |ty: &'static str| it.property("Вид").and_then(|v| enum_name(&v, ty));
+            let kind = if it.is_type("ГруппаФормы") {
+                match of("FormGroupType")? {
+                    "UsualGroup" => ItemKind::UsualGroup,
+                    "Popup" => ItemKind::Popup,
+                    "ButtonGroup" => ItemKind::ButtonGroup,
+                    "CommandBar" => ItemKind::CommandBar,
+                    "Pages" => ItemKind::Pages,
+                    "Page" => ItemKind::Page,
+                    _ => return None,
+                }
+            } else if it.is_type("КнопкаФормы") {
+                ItemKind::Button
+            } else if it.is_type("ДекорацияФормы") {
+                match of("FormDecorationType") {
+                    Some("Picture") => return None,
+                    _ => ItemKind::LabelDecoration,
+                }
+            } else if it.is_type("ТаблицаФормы") {
+                ItemKind::Table
+            } else {
+                match it.property("Вид").and_then(|v| field_kind(&v).ok())? {
+                    "InputField" => ItemKind::InputField,
+                    "LabelField" => ItemKind::LabelField,
+                    "CheckBoxField" => ItemKind::CheckBoxField,
+                    "PictureField" => ItemKind::PictureField,
+                    _ => return None,
+                }
+            };
+            Some((it.clone(), created_id(base, items, &created, k), kind))
+        })
+        .collect()
+}
+
+pub(crate) fn created_name_of(
+    form: &crate::ServerForm,
+    items: &[Item],
+    id: i32,
+    base: Option<i32>,
+) -> Option<String> {
+    let created = items_of(form)?.created();
+    (0..created.len())
+        .find(|k| created_id(base, items, &created, *k) == id)
+        .and_then(|k| created.get(k).map(|(it, _)| it.name().to_string()))
+}
+
 pub(crate) fn created_with_choice(
     ex: &mut Execution,
     form: &crate::ServerForm,
@@ -488,7 +549,7 @@ fn created_entries(
         let pid = c.parent.as_deref().and_then(id_of).unwrap_or(0).to_string();
         let aid = c.before.as_deref().and_then(id_of).unwrap_or(0).to_string();
         if it.is_type("ГруппаФормы") {
-            return created_group(ex, out, it, &id, &pid, &aid);
+            return created_group(ex, out, it, &id, &pid, &aid, form.compat);
         }
         if it.is_type("КнопкаФормы") {
             return created_button(ex, form, out, it, &id, &pid, &aid);
@@ -499,7 +560,14 @@ fn created_entries(
         if it.is_type("ТаблицаФормы") {
             return created_table(ex, out, it, &id, &pid, &aid, &attribute);
         }
-        created_field(ex, out, it, &id, &pid, &aid, &attribute)
+        created_field(
+            ex,
+            out,
+            it,
+            (&id, &pid, &aid),
+            &attribute,
+            &form.list_columns.borrow(),
+        )
     };
     if use_log {
         for op in all.item_ops() {
@@ -731,6 +799,7 @@ fn resolve_field_path(
     ex: &mut Execution,
     path: &str,
     attribute: &AttributeOf<'_>,
+    lists: &[crate::open::ListColumn],
     prop_part: &mut String,
     name_part: &mut String,
     tdp_part: &mut String,
@@ -745,6 +814,18 @@ fn resolve_field_path(
         if let Some(types) = types {
             tdp(tdp_part, ex, &types)?;
         }
+        return Ok(());
+    }
+    if let Some(data) = lists
+        .iter()
+        .find(|c| crate::names::same(&c.path, path))
+        .and_then(|c| c.data.as_deref())
+        && let Some((prop, rest)) = data.split_once("<lf:propName>")
+        && let Some((name, types)) = rest.split_once("</lf:propName>")
+    {
+        prop_part.push_str(prop);
+        name_part.push_str(&format!("<lf:propName>{name}</lf:propName>"));
+        tdp_part.push_str(types);
         return Ok(());
     }
     if let Some((head, tail)) = path.split_once('.')
@@ -971,10 +1052,9 @@ fn created_field(
     ex: &mut Execution,
     out: &mut String,
     it: &ItemObject,
-    id: &str,
-    pid: &str,
-    aid: &str,
+    (id, pid, aid): (&str, &str, &str),
     attribute: &AttributeOf<'_>,
+    lists: &[crate::open::ListColumn],
 ) -> Result<(), QueryError> {
     let name = it.name().to_string();
     let refuse =
@@ -1122,6 +1202,7 @@ fn created_field(
             ex,
             &path,
             attribute,
+            lists,
             &mut prop_part,
             &mut name_part,
             &mut tdp_part,
@@ -1389,13 +1470,110 @@ pub(crate) fn created_field_titles(form: &crate::ServerForm) -> Vec<(String, Str
             let title = match it.property("Заголовок") {
                 Some(Value::String(t)) if !t.to_string_lossy().is_empty() => t.to_string_lossy(),
                 _ => match it.property("ПутьКДанным") {
-                    Some(Value::String(p)) => p.to_string_lossy().rsplit('.').next()?.to_string(),
+                    Some(Value::String(p)) => {
+                        let p = p.to_string_lossy();
+                        match form
+                            .list_columns
+                            .borrow()
+                            .iter()
+                            .find(|c| crate::names::same(&c.path, &p))
+                        {
+                            Some(c) => c.title.clone(),
+                            None => p.rsplit('.').next()?.to_string(),
+                        }
+                    }
                     _ => return None,
                 },
             };
             Some((it.name().to_string(), title))
         })
         .collect()
+}
+
+fn field_path(it: &ItemObject) -> Option<String> {
+    match it.property("ПутьКДанным") {
+        Some(Value::String(p)) if it.is_type("ПолеФормы") => Some(p.to_string_lossy()),
+        _ => None,
+    }
+}
+
+pub(crate) fn added_list_fields(form: &crate::ServerForm, list: &str) -> Vec<String> {
+    let Some(all) = items_of(form) else {
+        return Vec::new();
+    };
+    all.created()
+        .iter()
+        .filter_map(|(it, _)| {
+            let path = field_path(it)?;
+            let (head, field) = path.split_once('.')?;
+            crate::names::same(head, list).then(|| field.to_string())
+        })
+        .collect()
+}
+
+pub(crate) fn describe_list_columns(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    cfg: &md_model::Configuration,
+    form_id: &str,
+    form_guid: brace::Guid,
+) {
+    let Some(all) = items_of(form) else {
+        return;
+    };
+    let (Some(desc), Some(form_text)) = (
+        super::descr::form_desc(cfg, form_guid),
+        super::descr::form_xml_arc(cfg, form_guid),
+    ) else {
+        return;
+    };
+    let mut new: Vec<(String, String)> = Vec::new();
+    for (it, _) in all.created() {
+        let Some(path) = field_path(&it) else {
+            continue;
+        };
+        let Some((head, field)) = path.split_once('.') else {
+            continue;
+        };
+        let known = |p: &str| crate::names::same(p, &path);
+        if form.list_columns.borrow().iter().any(|c| known(&c.path))
+            || new.iter().any(|(p, _)| known(p))
+        {
+            continue;
+        }
+        let Some(list) = desc.attributes.iter().find(|a| {
+            crate::names::same(&a.name, head) && a.ty.types.iter().any(|t| t == "cfg:DynamicList")
+        }) else {
+            continue;
+        };
+        let title = super::dlist::list_attr(&form_text, &list.name)
+            .main_table
+            .and_then(|m| super::dlist::main_table(cfg, &m).ok())
+            .and_then(|t| {
+                let a = t
+                    .object
+                    .attributes()
+                    .find(|a| crate::names::same(&a.name, field))?;
+                a.synonym
+                    .0
+                    .iter()
+                    .find(|(l, _)| l == "ru")
+                    .map(|(_, t)| t.clone())
+            })
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| super::report_fields::title_of_name(field));
+        new.push((format!("{}.{field}", list.name), title));
+    }
+    if new.is_empty() {
+        return;
+    }
+    let paths: Vec<String> = new.iter().map(|(p, _)| p.clone()).collect();
+    let data = super::elements::list_columns(cfg, ex, form_id, &paths);
+    form.list_columns.borrow_mut().extend(
+        new.into_iter()
+            .zip(data)
+            .map(|((path, title), data)| crate::open::ListColumn { path, data, title }),
+    );
 }
 
 const TABLE_CLASS: &str = "ac6acc42-89af-4e17-aa9a-6ccb93387a95";
@@ -1535,6 +1713,7 @@ fn created_table(
         ex,
         &path,
         attribute,
+        &[],
         &mut prop_part,
         &mut name_part,
         &mut tdp_part,
@@ -1926,7 +2105,320 @@ pub(crate) fn font_part(tag: &str, v: &Value) -> Option<String> {
     Some(out)
 }
 
-type GroupChange = (&'static str, Vec<(&'static str, String)>, String);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupValue {
+    Tri,
+    Not,
+    Enum,
+    EnumPart,
+    Text,
+    TextPart,
+    Number,
+    Color,
+    Font,
+    Picture,
+}
+
+type GroupProp = (&'static str, &'static str, GroupValue, &'static str);
+
+use GroupValue as G;
+
+const GROUP_COMMON: &[GroupProp] = &[
+    ("Видимость", "visible", G::Tri, "true"),
+    (
+        "РазрешитьИзменениеСостава",
+        "contentChange",
+        G::Not,
+        "false",
+    ),
+    ("Доступность", "enabled", G::Tri, "true"),
+    ("ТолькоПросмотр", "readOnly", G::Tri, "false"),
+    ("Ширина", "width", G::Number, "0"),
+    ("Высота", "height", G::Number, "0"),
+    ("РастягиватьПоГоризонтали", "horStretch", G::Tri, "auto"),
+    ("РастягиватьПоВертикали", "verStretch", G::Tri, "auto"),
+    ("ОтображениеПодсказки", "tooltipRepres", G::Enum, "Auto"),
+    (
+        "ВертикальноеПоложениеВГруппе",
+        "groupVAlign",
+        G::Enum,
+        "Auto",
+    ),
+    (
+        "ГоризонтальноеПоложениеВГруппе",
+        "groupHAlign",
+        G::Enum,
+        "Auto",
+    ),
+    (
+        "ВажностьПриОтображении",
+        "displayImportance",
+        G::Enum,
+        "Auto",
+    ),
+    ("ЦветТекстаЗаголовка", "lf:titleTxtClr", G::Color, ""),
+    ("ШрифтЗаголовка", "lf:titleFnt", G::Font, ""),
+    ("Заголовок", "lf:title", G::TextPart, ""),
+    ("Подсказка", "lf:tooltip", G::TextPart, ""),
+];
+
+fn group_data(kind: &str, compat: u32) -> (&'static str, Vec<GroupProp>) {
+    match kind {
+        "CommandBar" => (
+            "lf:menuData",
+            vec![
+                ("ГоризонтальноеПоложение", "hAlign", G::Enum, "Left"),
+                ("СпособОтображения", "apMode", G::Enum, "Auto"),
+            ],
+        ),
+        "Popup" => (
+            "lf:subMenuData",
+            vec![
+                ("Отображение", "repres", G::Enum, "Auto"),
+                ("Фигура", "shape", G::Enum, "Auto"),
+                ("ОтображениеФигуры", "shapeRepres", G::Enum, "Auto"),
+                ("Картинка", "lf:pic", G::Picture, ""),
+                ("ЦветФона", "lf:bkClr", G::Color, ""),
+                ("ЦветРамки", "lf:brdClr", G::Color, ""),
+            ],
+        ),
+        "ButtonGroup" => (
+            "lf:buttonsData",
+            vec![("Отображение", "lf:repres", G::EnumPart, "Auto")],
+        ),
+        "ColumnGroup" => (
+            "lf:columnsData",
+            vec![
+                ("Группировка", "grouping", G::Enum, "Vertical"),
+                ("ОтображатьЗаголовок", "showTitle", G::Tri, "auto"),
+                ("ОтображатьВШапке", "showInHeader", G::Tri, "false"),
+                (
+                    "ГоризонтальноеПоложениеВШапке",
+                    "headerHAlign",
+                    G::Enum,
+                    "Auto",
+                ),
+                ("ФорматШапки", "headerFormat", G::Text, ""),
+                ("ФиксацияВТаблице", "fixedInTable", G::Enum, "None"),
+                ("ОтображатьВКарточке", "showInCard", G::Tri, "true"),
+                ("ФиксироватьВКарточке", "fixInCard", G::Tri, "auto"),
+                (
+                    "ОтображатьЗаголовокВКарточке",
+                    "showTitleInCard",
+                    G::Tri,
+                    "auto",
+                ),
+                ("КартинкаШапки", "lf:headerPic", G::Picture, ""),
+                ("ЦветФонаЗаголовка", "lf:titleBkClr", G::Color, ""),
+            ],
+        ),
+        "Pages" => (
+            "lf:pagesData",
+            vec![
+                (
+                    "ОтображениеСтраниц",
+                    "repres",
+                    G::Enum,
+                    if compat < 80320 { "TabsOnTop" } else { "Auto" },
+                ),
+                (
+                    "ИспользованиеТекущейСтроки",
+                    "currentRowUse",
+                    G::Enum,
+                    "Auto",
+                ),
+            ],
+        ),
+        "Page" => (
+            "lf:pageData",
+            vec![
+                ("Формат", "format", G::Text, ""),
+                ("Группировка", "grouping", G::Enum, "Auto"),
+                ("ВыравниваниеЭлементовИЗаголовков", "align", G::Enum, "Auto"),
+                (
+                    "ГоризонтальныйИнтервал",
+                    "horizontalSpacing",
+                    G::Enum,
+                    "Auto",
+                ),
+                ("ВертикальныйИнтервал", "verticalSpacing", G::Enum, "Auto"),
+                (
+                    "ГоризонтальноеПоложениеПодчиненных",
+                    "hAlign",
+                    G::Enum,
+                    "Auto",
+                ),
+                (
+                    "ВертикальноеПоложениеПодчиненных",
+                    "vAlign",
+                    G::Enum,
+                    "Auto",
+                ),
+                (
+                    "ШиринаПодчиненныхЭлементов",
+                    "childrenWidth",
+                    G::Enum,
+                    "Auto",
+                ),
+                (
+                    "ПоложениеЗаголовковПодчиненных",
+                    "childrenTitleLocation",
+                    G::Enum,
+                    "Auto",
+                ),
+                ("ОтображатьЗаголовок", "showTitle", G::Tri, "auto"),
+                (
+                    "ВертикальнаяПрокруткаПриСжатии",
+                    "scrollOnCompress",
+                    G::Tri,
+                    "auto",
+                ),
+                ("Картинка", "lf:pic", G::Picture, ""),
+                ("ЦветФона", "lf:bkClr", G::Color, ""),
+            ],
+        ),
+        _ => (
+            "lf:usualData",
+            vec![
+                ("Формат", "format", G::Text, ""),
+                ("ЗаголовокСвернутогоОтображения", "clsTitle", G::Text, ""),
+                ("Отображение", "repres", G::Enum, "Auto"),
+                (
+                    "Поведение",
+                    "bhv",
+                    G::Enum,
+                    if compat < 80320 { "Usual" } else { "Auto" },
+                ),
+                (
+                    "ОтображениеУправления",
+                    "mngRepres",
+                    G::Enum,
+                    "TitleHyperlink",
+                ),
+                ("СквозноеВыравнивание", "throughAlign", G::Enum, "Auto"),
+                ("ОтображатьЗаголовок", "showTitle", G::Tri, "auto"),
+                ("ОтображатьОтступСлева", "leftMargin", G::Tri, "true"),
+                ("Объединенная", "united", G::Tri, "true"),
+                (
+                    "ИспользованиеТекущейСтроки",
+                    "currentRowUse",
+                    G::Enum,
+                    "Auto",
+                ),
+                ("Группировка", "grouping", G::Enum, "Auto"),
+                ("ВыравниваниеЭлементовИЗаголовков", "align", G::Enum, "Auto"),
+                (
+                    "ГоризонтальныйИнтервал",
+                    "horizontalSpacing",
+                    G::Enum,
+                    "Auto",
+                ),
+                ("ВертикальныйИнтервал", "verticalSpacing", G::Enum, "Auto"),
+                (
+                    "ГоризонтальноеПоложениеПодчиненных",
+                    "hAlign",
+                    G::Enum,
+                    "Auto",
+                ),
+                (
+                    "ВертикальноеПоложениеПодчиненных",
+                    "vAlign",
+                    G::Enum,
+                    "Auto",
+                ),
+                (
+                    "ШиринаПодчиненныхЭлементов",
+                    "childrenWidth",
+                    G::Enum,
+                    "Auto",
+                ),
+                (
+                    "ПоложениеЗаголовковПодчиненных",
+                    "childrenTitleLocation",
+                    G::Enum,
+                    "Auto",
+                ),
+                (
+                    "ВертикальнаяПрокруткаПриСжатии",
+                    "scrollOnCompress",
+                    G::Tri,
+                    "auto",
+                ),
+                ("ЦветФона", "lf:bkClr", G::Color, ""),
+            ],
+        ),
+    }
+}
+
+fn group_value(ex: &mut Execution, prop: &GroupProp, v: &Value, item: &str) -> Option<String> {
+    let (_, name, how, _) = *prop;
+    let element = |t: &str| {
+        let mut out = String::new();
+        leaf(&mut out, name, &[], t);
+        out
+    };
+    Some(match (how, v) {
+        (G::Tri, Value::Bool(b)) => b.to_string(),
+        (G::Tri, Value::Undefined) => "auto".to_string(),
+        (G::Not, Value::Bool(b)) => (!b).to_string(),
+        (G::Enum | G::EnumPart, _) => {
+            let (_, n) = bsl_stdlib::api::system_enum_names(v)?;
+            if how == G::Enum {
+                n.to_string()
+            } else {
+                element(n)
+            }
+        }
+        (G::Text, Value::String(s)) => s.to_string_lossy(),
+        (G::TextPart, Value::String(s)) => element(&s.to_string_lossy()),
+        (G::Number, Value::Number(n)) => n.to_string(),
+        (G::Color, _) => style_color_part(ex, name, v)?,
+        (G::Font, _) => font_part(name, v)?,
+        (G::Picture, _) => {
+            let p = library_pic(ex, v, item).ok()?;
+            p.strip_prefix("<lf:pic").map(|rest| {
+                format!(
+                    "<{name}{}",
+                    rest.replace("</lf:pic>", &format!("</{name}>"))
+                )
+            })?
+        }
+        _ => return None,
+    })
+}
+
+fn group_default(prop: &GroupProp) -> Option<String> {
+    let (_, name, how, default) = *prop;
+    match how {
+        G::Color | G::Font | G::Picture => None,
+        G::TextPart | G::EnumPart => {
+            let mut out = String::new();
+            leaf(&mut out, name, &[], default);
+            Some(out)
+        }
+        _ => Some(default.to_string()),
+    }
+}
+
+fn group_part(tag: &str, values: &[(&GroupProp, &str)], after: &str) -> String {
+    let mut attrs = String::new();
+    let mut inner = String::new();
+    for ((_, name, _, _), v) in values {
+        if name.starts_with("lf:") {
+            inner.push_str(v);
+        } else {
+            attrs.push_str(&format!(" {name}=\""));
+            escape(v, &mut attrs);
+            attrs.push('"');
+        }
+    }
+    attrs.push_str(after);
+    if inner.is_empty() {
+        format!("<{tag}{attrs}/>")
+    } else {
+        format!("<{tag}{attrs}>{inner}</{tag}>")
+    }
+}
 
 fn created_group(
     ex: &mut Execution,
@@ -1935,6 +2427,7 @@ fn created_group(
     id: &str,
     pid: &str,
     aid: &str,
+    compat: u32,
 ) -> Result<(), QueryError> {
     let name = it.name();
     let refuse =
@@ -1945,297 +2438,132 @@ fn created_group(
         .filter(|k| {
             matches!(
                 *k,
-                "Popup" | "ButtonGroup" | "CommandBar" | "UsualGroup" | "Pages" | "Page"
+                "Popup"
+                    | "ButtonGroup"
+                    | "CommandBar"
+                    | "UsualGroup"
+                    | "Pages"
+                    | "Page"
+                    | "ColumnGroup"
             )
         })
         .ok_or_else(|| refuse("the kind"))?;
-    let mut changes: Vec<GroupChange> = Vec::new();
-    let (mut title, mut pic, mut importance) = (None, None, None);
-    let mut tooltip: Option<String> = None;
-    let (mut show_title, mut grouping, mut hor_stretch) = (None, None, None);
-    let (mut title_color, mut title_font): (Option<String>, Option<String>) = (None, None);
-    let mut sub_repres: Option<&str> = None;
-    let mut buttons_repres: Option<&str> = None;
-    let mut usual_repres: Option<&str> = None;
-    let mut usual_bhv: Option<&str> = None;
-    let mut usual_united: Option<&str> = None;
-    let mut h_spacing: Option<&str> = None;
-    let mut v_spacing: Option<&str> = None;
-    let (mut pages_repres, mut page_grouping, mut page_title): (
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-    ) = (None, None, None);
-    for (prop, v) in it.changes() {
-        match prop.as_str() {
-            "Вид" => changes.push(("kind", vec![("kind", kind.to_string())], String::new())),
-            "Заголовок" => {
-                let t = match &v {
-                    Value::String(s) => s.to_string_lossy(),
-                    _ => return Err(refuse("a title not a string")),
-                };
-                let mut inner = String::new();
-                leaf(&mut inner, "lf:title", &[], &t);
-                changes.push(("title", Vec::new(), inner.clone()));
-                title = Some(inner);
+    let (data_tag, data) = group_data(kind, compat);
+    let changes = it.changes();
+    let last_kind = changes.iter().rposition(|(p, _)| p == "Вид");
+    let mut now: Vec<(&GroupProp, bool, String)> = Vec::new();
+    enum Record<'p> {
+        Kind,
+        Lost,
+        Of(&'p GroupProp),
+    }
+    let mut records: Vec<Record<'_>> = Vec::new();
+    let mut before: Option<&str> = None;
+    for (at, (prop, v)) in changes.iter().enumerate() {
+        let again = before == Some(prop.as_str());
+        if prop == "Вид" {
+            if !again {
+                records.push(Record::Kind);
             }
-            "Подсказка" if kind == "Popup" => {
-                let t = match &v {
-                    Value::String(s) => s.to_string_lossy(),
-                    _ => return Err(refuse("a tooltip not a string")),
-                };
-                let mut inner = String::new();
-                leaf(&mut inner, "lf:tooltip", &[], &t);
-                changes.push(("tooltip", Vec::new(), inner.clone()));
-                tooltip = Some(inner);
-            }
-            "Картинка" if kind == "Popup" => {
-                let p = library_pic(ex, &v, name)?;
-                changes.push((
-                    "pic",
-                    Vec::new(),
-                    format!("<lf:subMenuData>{p}</lf:subMenuData>"),
-                ));
-                pic = Some(p);
-            }
-            "Отображение" if kind == "Popup" => {
-                let n = enum_name(&v, "ButtonRepresentation")
-                    .ok_or_else(|| refuse("the representation"))?;
-                changes.push((
-                    "repres",
-                    Vec::new(),
-                    format!("<lf:subMenuData repres=\"{n}\"/>"),
-                ));
-                sub_repres = Some(n);
-            }
-            "Отображение" if kind == "ButtonGroup" => {
-                let n = enum_name(&v, "ButtonGroupRepresentation")
-                    .ok_or_else(|| refuse("the representation"))?;
-                changes.push((
-                    "buttons",
-                    Vec::new(),
-                    format!("<lf:buttonsData><lf:repres>{n}</lf:repres></lf:buttonsData>"),
-                ));
-                buttons_repres = Some(n);
-            }
-            "Отображение" if kind == "UsualGroup" => {
-                let n = enum_name(&v, "UsualGroupRepresentation")
-                    .ok_or_else(|| refuse("the representation"))?;
-                changes.push((
-                    "usual",
-                    Vec::new(),
-                    format!("<lf:usualData repres=\"{n}\"/>"),
-                ));
-                usual_repres = Some(n);
-            }
-            "ГоризонтальныйИнтервал" if kind == "UsualGroup" => {
-                let n = enum_name(&v, "FormItemSpacing").ok_or_else(|| refuse("the spacing"))?;
-                changes.push((
-                    "usual",
-                    Vec::new(),
-                    format!("<lf:usualData horizontalSpacing=\"{n}\"/>"),
-                ));
-                h_spacing = Some(n);
-            }
-            "ВертикальныйИнтервал" if kind == "UsualGroup" => {
-                let n = enum_name(&v, "FormItemSpacing").ok_or_else(|| refuse("the spacing"))?;
-                changes.push((
-                    "usual",
-                    Vec::new(),
-                    format!("<lf:usualData verticalSpacing=\"{n}\"/>"),
-                ));
-                v_spacing = Some(n);
-            }
-            "ВажностьПриОтображении" if kind == "Popup" => {
-                let n =
-                    enum_name(&v, "DisplayImportance").ok_or_else(|| refuse("the importance"))?;
-                changes.push((
-                    "importance",
-                    vec![("displayImportance", n.to_string())],
-                    String::new(),
-                ));
-                importance = Some(n);
-            }
-            "Поведение" if kind == "UsualGroup" => {
-                let n =
-                    enum_name(&v, "UsualGroupBehavior").ok_or_else(|| refuse("the behavior"))?;
-                changes.push(("usual", Vec::new(), format!("<lf:usualData bhv=\"{n}\"/>")));
-                usual_bhv = Some(n);
-            }
-            "Объединенная" if kind == "UsualGroup" => {
-                let a = if matches!(v, Value::Bool(true)) {
-                    "true"
-                } else {
-                    "false"
-                };
-                changes.push((
-                    "usual",
-                    Vec::new(),
-                    format!("<lf:usualData united=\"{a}\"/>"),
-                ));
-                usual_united = Some(a);
-            }
-            "ОтображатьЗаголовок" if kind == "UsualGroup" => {
-                let b = matches!(v, Value::Bool(true));
-                let a = if b { "true" } else { "false" };
-                changes.push((
-                    "usual",
-                    Vec::new(),
-                    format!("<lf:usualData showTitle=\"{a}\"/>"),
-                ));
-                show_title = Some(a);
-            }
-            "Группировка" if kind == "UsualGroup" => {
-                let n =
-                    enum_name(&v, "ChildFormItemsGroup").ok_or_else(|| refuse("the grouping"))?;
-                changes.push((
-                    "usual",
-                    Vec::new(),
-                    format!("<lf:usualData grouping=\"{n}\"/>"),
-                ));
-                grouping = Some(n);
-            }
-            "ЦветТекстаЗаголовка" if kind == "UsualGroup" => {
-                let c = style_color_part(ex, "lf:titleTxtClr", &v).ok_or_else(|| {
-                    refuse("a color of its title not of the style of the configuration")
-                })?;
-                changes.push(("titleColor", Vec::new(), c.clone()));
-                title_color = Some(c);
-            }
-            "ШрифтЗаголовка" if kind == "UsualGroup" => {
-                let f =
-                    font_part("lf:titleFnt", &v).ok_or_else(|| refuse("the font of its title"))?;
-                changes.push(("titleFont", Vec::new(), f.clone()));
-                title_font = Some(f);
-            }
-            "РастягиватьПоГоризонтали" if kind == "UsualGroup" => {
-                let a = match v {
-                    Value::Bool(true) => "true",
-                    Value::Bool(false) => "false",
-                    _ => return Err(refuse("a stretch not a boolean")),
-                };
-                changes.push((
-                    "stretch",
-                    vec![("horStretch", a.to_string())],
-                    String::new(),
-                ));
-                hor_stretch = Some(a);
-            }
-            "ТекущаяСтраница" if kind == "Pages" => {}
-            "ОтображениеСтраниц" if kind == "Pages" => {
-                let n = enum_name(&v, "FormPagesRepresentation")
-                    .ok_or_else(|| refuse("the representation of the pages"))?;
-                changes.push((
-                    "pages",
-                    Vec::new(),
-                    format!("<lf:pagesData repres=\"{n}\"/>"),
-                ));
-                pages_repres = Some(n);
-            }
-            "Группировка" if kind == "Page" => {
-                let n =
-                    enum_name(&v, "ChildFormItemsGroup").ok_or_else(|| refuse("the grouping"))?;
-                changes.push((
-                    "page",
-                    Vec::new(),
-                    format!("<lf:pageData grouping=\"{n}\"/>"),
-                ));
-                page_grouping = Some(n);
-            }
-            "ОтображатьЗаголовок" if kind == "Page" => {
-                let a = if matches!(v, Value::Bool(true)) {
-                    "true"
-                } else {
-                    "false"
-                };
-                changes.push((
-                    "page",
-                    Vec::new(),
-                    format!("<lf:pageData showTitle=\"{a}\"/>"),
-                ));
-                page_title = Some(a);
-            }
-            other => return Err(refuse(&format!("the property {other}"))),
+            before = Some(prop.as_str());
+            continue;
         }
+        if prop == "ТекущаяСтраница" && kind == "Pages" {
+            continue;
+        }
+        let common = GROUP_COMMON.iter().find(|p| p.0 == prop);
+        if common.is_none() && last_kind.is_some_and(|k| at < k) {
+            if !again {
+                records.push(Record::Lost);
+            }
+            before = Some(prop.as_str());
+            continue;
+        }
+        let p = common
+            .or_else(|| data.iter().find(|p| p.0 == prop))
+            .ok_or_else(|| refuse(&format!("the property {prop}")))?;
+        let text = group_value(ex, p, v, name)
+            .ok_or_else(|| refuse(&format!("the value of the property {prop}")))?;
+        let old = now.iter().position(|(q, _, _)| q.0 == p.0);
+        let had = match old {
+            Some(k) => Some(now[k].2.clone()),
+            None => group_default(p),
+        };
+        if had.as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        match old {
+            Some(k) => now[k].2 = text,
+            None => now.push((p, common.is_some(), text)),
+        }
+        if !again {
+            records.push(Record::Of(p));
+        }
+        before = Some(prop.as_str());
     }
     creation(out, it, GROUP_CLASS, id, pid, aid);
+    let common = in_order(GROUP_COMMON, &now);
+    let own: Vec<(&GroupProp, &str)> = in_order(&data, &now);
+    let part_text = match kind {
+        "Pages" => group_part(data_tag, &own, " clearEvents=\"true\""),
+        "UsualGroup" => group_part(data_tag, &own, ""),
+        _ if own.is_empty() => String::new(),
+        _ => group_part(data_tag, &own, ""),
+    };
+    let (elements, attributes): (Vec<_>, Vec<_>) = common
+        .into_iter()
+        .partition(|(p, _)| p.1.starts_with("lf:"));
     let mut attrs = vec![("org", "AddedFromContext"), ("kind", kind)];
-    if let Some(a) = hor_stretch {
-        attrs.push(("horStretch", a));
-    }
-    if let Some(n) = importance {
-        attrs.push(("displayImportance", n));
-    }
-    let mut inner = String::new();
-    for p in [&title_color, &title_font].into_iter().flatten() {
-        inner.push_str(p);
-    }
-    if let Some(t) = &title {
-        inner.push_str(t);
-    }
-    if let Some(t) = &tooltip {
-        inner.push_str(t);
-    }
-    if pic.is_some() || sub_repres.is_some() {
-        inner.push_str("<lf:subMenuData");
-        if let Some(r) = sub_repres {
-            inner.push_str(&format!(" repres=\"{r}\""));
-        }
-        match &pic {
-            Some(p) => inner.push_str(&format!(">{p}</lf:subMenuData>")),
-            None => inner.push_str("/>"),
-        }
-    }
-    if let Some(r) = buttons_repres {
-        inner.push_str(&format!(
-            "<lf:buttonsData><lf:repres>{r}</lf:repres></lf:buttonsData>"
-        ));
-    }
-    let usual: Vec<(&str, &str)> = [
-        ("repres", usual_repres),
-        ("bhv", usual_bhv),
-        ("showTitle", show_title),
-        ("grouping", grouping),
-        ("horizontalSpacing", h_spacing),
-        ("verticalSpacing", v_spacing),
-        ("united", usual_united),
-    ]
-    .into_iter()
-    .filter_map(|(a, v)| v.map(|v| (a, v)))
-    .collect();
-    if !usual.is_empty() {
-        inner.push_str("<lf:usualData");
-        for (a, v) in usual {
-            inner.push_str(&format!(" {a}=\"{v}\""));
-        }
-        inner.push_str("/>");
-    }
-    if kind == "Pages" {
-        inner.push_str("<lf:pagesData");
-        if let Some(r) = pages_repres {
-            inner.push_str(&format!(" repres=\"{r}\""));
-        }
-        inner.push_str(" clearEvents=\"true\"/>");
-    }
-    if kind == "Page" && (page_grouping.is_some() || page_title.is_some()) {
-        inner.push_str("<lf:pageData");
-        if let Some(g) = page_grouping {
-            inner.push_str(&format!(" grouping=\"{g}\""));
-        }
-        if let Some(t) = page_title {
-            inner.push_str(&format!(" showTitle=\"{t}\""));
-        }
-        inner.push_str("/>");
-    }
+    attrs.extend(attributes.iter().map(|(p, v)| (p.1, *v)));
+    let inner: String = elements
+        .iter()
+        .map(|(_, v)| *v)
+        .chain([part_text.as_str()])
+        .collect();
     part(out, "lf:group", id, &attrs, &inner);
     part(out, "lf:group", id, &[("kind", kind)], "");
     part(out, "lf:group", id, &[("org", "AddedFromContext")], "");
-    for (_, a, inner) in &changes {
-        let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        part(out, "lf:group", id, &a, inner);
+    for r in records {
+        match r {
+            Record::Kind => part(out, "lf:group", id, &[("kind", kind)], ""),
+            Record::Lost => part(out, "lf:group", id, &[], ""),
+            Record::Of(p) => {
+                let Some((_, common, v)) = now.iter().find(|(q, _, _)| q.0 == p.0) else {
+                    continue;
+                };
+                if !common {
+                    part(
+                        out,
+                        "lf:group",
+                        id,
+                        &[],
+                        &group_part(data_tag, &[(p, v)], ""),
+                    );
+                } else if p.1.starts_with("lf:") {
+                    part(out, "lf:group", id, &[], v);
+                } else {
+                    part(out, "lf:group", id, &[(p.1, v)], "");
+                }
+            }
+        }
     }
     Ok(())
 }
+
+fn in_order<'a>(
+    table: &'a [GroupProp],
+    now: &'a [(&GroupProp, bool, String)],
+) -> Vec<(&'a GroupProp, &'a str)> {
+    table
+        .iter()
+        .filter_map(|p| {
+            let (_, _, v) = now.iter().find(|(q, _, _)| q.0 == p.0)?;
+            (group_default(p).as_deref() != Some(v.as_str())).then_some((p, v.as_str()))
+        })
+        .collect()
+}
+
+type ButtonChange = (&'static str, Vec<(&'static str, String)>, String);
 
 fn created_button(
     ex: &mut Execution,
@@ -2363,8 +2691,8 @@ fn created_button(
         None
     };
 
-    let mut changes: Vec<GroupChange> = Vec::new();
-    let push_change = |changes: &mut Vec<GroupChange>,
+    let mut changes: Vec<ButtonChange> = Vec::new();
+    let push_change = |changes: &mut Vec<ButtonChange>,
                        bit: &'static str,
                        a: Vec<(&'static str, String)>,
                        inner: String| {

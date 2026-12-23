@@ -218,13 +218,22 @@ impl<'a> Lower<'a> {
     }
 
     fn nested_rows_input(&mut self, r: &NestedRows) -> R<NestedRowsL> {
-        let mut row = self.rel(&r.scan)?;
+        let (scan, pred) = match &r.scan {
+            Rel::Filter { input, pred } => (&**input, Some(pred)),
+            scan => (scan, None),
+        };
+        let mut row = self.rel(scan)?;
         let PExpr::Col(ref_col) = self.expr(&r.owner, &mut row)? else {
             return internal("the owner of a tabular section is not a column");
         };
         let w = row.width;
+        let outer = r.outer.as_ref().map_or(&[][..], |o| &o.columns);
+        let width = match outer.len() {
+            0 => 1,
+            n => n + 2,
+        };
         let owners = Arc::new(ValueRows {
-            width: 1,
+            width,
             rows: Vec::new(),
         });
         let on = PExpr::Compare(
@@ -243,10 +252,20 @@ impl<'a> Lower<'a> {
             eq: vec![(PExpr::Col(ref_col), PExpr::Col(0))],
             by_id: false,
         };
-        row.width = w + 1;
+        if let (Some(o), Some(rep)) = (&r.outer, row.rep) {
+            self.set_level(o.src);
+            row.rep = Some(self.offs.merge(rep, w, o.src, width, true));
+        }
+        row.width = w + width;
+        if let Some(pred) = pred {
+            row = self.filter_row(row, pred)?;
+        }
         let mut exprs = vec![PExpr::Col(ref_col), self.expr(&r.number, &mut row)?];
         for e in &r.exprs {
             exprs.push(self.expr(e, &mut row)?);
+        }
+        if !outer.is_empty() {
+            exprs.push(PExpr::Col(p16((w + width - 1) as i64)?));
         }
         let mut row = row.checked();
         Ok(NestedRowsL {
@@ -256,6 +275,8 @@ impl<'a> Lower<'a> {
                 exprs,
             },
             owners,
+            order: r.order.clone(),
+            outer: outer.to_vec(),
         })
     }
 

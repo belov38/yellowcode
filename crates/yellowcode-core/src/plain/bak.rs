@@ -243,6 +243,9 @@ fn warning_reason(
             ),
             None => "журнал транзакций копии не применён и не разобран (сколько в нём записей, неизвестно), в базу могли писать во время копирования".to_owned(),
         },
+        Scope::LogWindowLimit { .. } => {
+            "в базу писали во время копирования, журнал транзакций копии больше, чем разбирает прямое чтение, и не применён".to_owned()
+        }
         Scope::NoLogBlockChecksums => {
             "у блоков журнала нет контрольных сумм, журнал проверен только по структуре".to_owned()
         }
@@ -288,7 +291,9 @@ fn direct_warning_line(outcome: &mssql_backup::bak_idle::Outcome) -> String {
 fn warning_detail(scope: &mssql_backup::bak_direct::Scope) -> String {
     use mssql_backup::bak_direct::Scope;
     match scope {
-        Scope::LogWindowNotIdle { what } | Scope::LogNotProven { what } => what.clone(),
+        Scope::LogWindowNotIdle { what }
+        | Scope::LogNotProven { what }
+        | Scope::LogWindowLimit { what } => what.clone(),
         Scope::NoLogBlockChecksums => "the log blocks of the backup carry no checksums".to_owned(),
         Scope::Adr => "the database has accelerated database recovery on".to_owned(),
         Scope::ServerVersion {

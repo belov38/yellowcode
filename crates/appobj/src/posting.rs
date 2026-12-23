@@ -121,12 +121,6 @@ pub(crate) fn undo_check(
     let app = inst.app.clone();
     let def = app.model().obj(inst.obj);
     let refuse = |what: &str| refuse_in(inst, method, what);
-    if def.behavior.register_records_deletion == RecordsDeletion::DontDelete
-        && method != "Удалить"
-        && method != "Записать"
-    {
-        return Err(refuse("удаление движений DontDelete"));
-    }
     if method == "Удалить" {
         if crate::events::handled(inst, crate::events::Event::UndoPosting) {
             return Err(refuse("обработчик ОбработкаУдаленияПроведения"));

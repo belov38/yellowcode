@@ -38,6 +38,9 @@ fn auto_item(n: Node) -> Option<Item> {
         children: Vec::new(),
         parts: Vec::new(),
     };
+    if item.kind == ItemKind::Button {
+        item.props.command_name = Some(String::new());
+    }
     if n.attribute("visible") == Some("false") {
         item.props.visible = Some(false);
     }
@@ -161,4 +164,25 @@ pub(crate) fn graft(desc: &mut FormDesc, elements: &str) -> usize {
         }
     }
     grafted
+}
+
+pub(crate) fn with_menu(desc: &FormDesc) -> Vec<String> {
+    fn walk(items: &[Item], out: &mut Vec<String>) {
+        for it in items {
+            if it.kind == ItemKind::Table
+                && it
+                    .children
+                    .iter()
+                    .chain(&it.parts)
+                    .any(|c| c.kind == ItemKind::ContextMenu)
+            {
+                out.push(it.name.clone());
+            }
+            walk(&it.children, out);
+            walk(&it.parts, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&desc.items, &mut out);
+    out
 }

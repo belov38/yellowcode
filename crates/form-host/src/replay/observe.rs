@@ -2804,7 +2804,6 @@ struct Cx<'a> {
     view: &'a FormView,
     client: bool,
     groups: std::collections::HashMap<String, (Option<String>, bool)>,
-    collapsed: std::collections::HashSet<String>,
     hidden: Vec<HiddenCells>,
     today: (i64, u32, u32),
 }
@@ -2947,34 +2946,13 @@ fn group_props(text: &str) -> std::collections::HashMap<String, (Option<String>,
     out
 }
 
-fn collapsed_groups(text: &str) -> std::collections::HashSet<String> {
-    let Ok(doc) = roxmltree::Document::parse(text) else {
-        return Default::default();
-    };
-    doc.descendants()
-        .filter(|n| n.has_tag_name("UsualGroup"))
-        .filter(|g| {
-            let collapsible = g.children().any(|c| {
-                c.is_element()
-                    && c.tag_name().name() == "Behavior"
-                    && c.text() == Some("Collapsible")
-            });
-            let collapsed = g.children().any(|c| {
-                c.is_element() && c.tag_name().name() == "Collapsed" && c.text() == Some("true")
-            });
-            collapsible && collapsed
-        })
-        .filter_map(|g| g.attribute("name").map(str::to_string))
-        .collect()
-}
-
 fn in_collapsed(cx: &Cx<'_>, it: &FormItem) -> bool {
     let mut parent = it.parent;
     while let Some(id) = parent {
         let Some(p) = cx.items.iter().find(|i| i.id == id) else {
             return false;
         };
-        if cx.collapsed.contains(&p.name) {
+        if p.folds() {
             return true;
         }
         parent = p.parent;
@@ -3083,7 +3061,11 @@ fn second_in_cell(cx: &Cx<'_>, it: &FormItem) -> bool {
 }
 
 fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
-    if !table.visible || in_hidden_group(cx, table) || off_layout(cx, table) {
+    if !table.visible
+        || in_hidden_group(cx, table)
+        || in_collapsed(cx, table)
+        || off_layout(cx, table)
+    {
         let text = crate::proto::platform_text(
             "testbase:IDS_TESTBASE_ERROR_DESCR_IMCOMPATIBLE_CONTROL_TYPE",
         )
@@ -3835,7 +3817,7 @@ fn group_repr_has_control(cx: &Cx<'_>, it: &FormItem, behavior: Option<&str>) ->
         {
             Some("GroupBox" | "Line") => true,
             Some("LeftLine" | "MobileMarginLeftLine") => {
-                !matches!(behavior, Some("PopUp")) && !cx.collapsed.contains(&it.name)
+                !matches!(behavior, Some("PopUp")) && !it.folds()
             }
             _ => false,
         };
@@ -4561,11 +4543,13 @@ fn laid_soft_stretch(
             } else {
                 size.and_then(|s| s.ver_stretch)
             };
-            explicit.unwrap_or_else(|| {
-                shown_children(cx, it)
+            match explicit {
+                Some(false) => false,
+                Some(true) if it.kind.as_deref() == Some("Pages") => true,
+                _ => shown_children(cx, it)
                     .filter(|c| layout.shows(&c.name))
-                    .any(|c| laid_soft_stretch(cx, layout, c, horizontal, depth + 1))
-            })
+                    .any(|c| laid_soft_stretch(cx, layout, c, horizontal, depth + 1)),
+            }
         }
         _ if it.tag == "table" => {
             let explicit_off = if horizontal {
@@ -4915,7 +4899,12 @@ fn walk_live(
                 }
                 _ => !platform_form(cx),
             };
-            let string = kind == "Отображение строки поиска" && live;
+            let unread = live
+                && (kind == "Отображение строки поиска"
+                    || (it.kind.as_deref() == Some("SearchControl")
+                        && !platform_form(cx)
+                        && cx.view.layout.as_ref().is_some_and(|l| l.has_typed_elems())
+                        && !under_bar_or_table(cx, it)));
             let title = it
                 .title
                 .clone()
@@ -4931,8 +4920,8 @@ fn walk_live(
                 "d": depth, "t": t, "name": it.name, "kind": kind,
                 "title": title,
                 "visible": false,
-                "enabled": if string { J::Null } else { json!(false) },
-                "readonly": if string { J::Null } else { json!(true) },
+                "enabled": if unread { J::Null } else { json!(false) },
+                "readonly": if unread { J::Null } else { json!(true) },
             }));
             walk_live(cx, out, Some(it.id), depth + 1, in_table, false);
             continue;
@@ -4972,7 +4961,9 @@ fn walk_live(
                 || it.user_visible == Some(false)
                 || table_of(cx, it).is_some_and(|(ti, t)| dynamic_list(cx, Some(ti), t)));
         let off = (item_off_layout && !off_column) || no_window;
-        let folded = in_collapsed(cx, it) || emptied_group(cx, it) || empty_titled_group(cx, it);
+        let folded = (in_collapsed(cx, it) && !under_bar_or_table(cx, it))
+            || emptied_group(cx, it)
+            || empty_titled_group(cx, it);
         let plain_platform_group =
             platform_usual_group(cx, it) && it.separation.as_deref() == Some("None");
         let in_hidden = !in_table
@@ -4997,6 +4988,9 @@ fn walk_live(
             && under_bar_or_table(cx, it);
         let hidden_own_page = it.kind.as_deref() == Some("Page") && !it.visible;
         let bar_button = t == "button" && under_bar_or_table(cx, it);
+        let in_free_search = !platform_form(cx)
+            && search_control_of(it, cx.items).is_some_and(|c| c.tag == "addition")
+            && !under_bar_or_table(cx, it);
         let hidden = ((!it.visible || folded)
             && !in_table
             && !plain_platform_group
@@ -5009,6 +5003,7 @@ fn walk_live(
             || hidden_own_page
             || veiled
             || user_hidden_group
+            || in_free_search
             || hidden_page(cx, it);
         let plain_group = it.kind.as_deref() == Some("UsualGroup")
             && it
@@ -5127,6 +5122,7 @@ fn walk_live(
                 && !user_hidden_group
                 && !bar_off
                 && !hidden_usual_group
+                && !in_free_search
                 && it.visible
                 && shown_page(cx, it)
         };
@@ -5374,7 +5370,6 @@ pub(super) fn form(
         view,
         client,
         groups: text.as_deref().map(group_props).unwrap_or_default(),
-        collapsed: text.as_deref().map(collapsed_groups).unwrap_or_default(),
         hidden: text.as_deref().map(hidden_cells).unwrap_or_default(),
         today,
     };

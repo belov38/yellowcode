@@ -9,7 +9,7 @@ const EXCEPTION_HELPER: &str = "ab1674df-d2d4-4e38-b24d-fc5ac6cc7c9e";
 const CORE: &str = "http://v8.1c.ru/8.1/data/core";
 const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
-const REASONS: [(&str, u32); 9] = [
+const REASONS: [(&str, u32); 10] = [
     ("bsl:IDS_RTE_CONVERT_2NUMERIC", 3),
     ("bsl:IDS_RTE_CONVERT_2DATE", 5),
     ("bsl:IDS_RTE_ZERODIV", 8),
@@ -17,6 +17,7 @@ const REASONS: [(&str, u32); 9] = [
     ("bsl:IDS_RTE_VALPROP_NOTFOUND", 14),
     ("bsl:IDS_RTE_VALMETHOD_NOTFOUND", 15),
     ("bsl:IDS_RTE_NOTOBJECT", 25),
+    ("bsl:IDS_RTE_CONTEXTSETPROPVAL", 27),
     ("bsl:IDS_RTE_CONTEXTCALL", 28),
     ("bsl:IDS_RTE_TYPENOTDEFINED", 29),
 ];

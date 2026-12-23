@@ -334,7 +334,7 @@ pub(crate) fn finish(
             Some(o.form.form.items()),
             &fo_hidden,
             &user_hidden,
-            &o.rights.unviewable_items,
+            &o.rights,
             name,
         );
         let connect = connected && way != Way::Light;
@@ -348,7 +348,7 @@ pub(crate) fn finish(
                 Some(o.form.form.items()),
                 &fo_hidden,
                 &user_hidden,
-                &o.rights.unviewable_items,
+                &o.rights,
                 name,
             )
             && !super::dlist::on_hidden_page(&o.spec_items, o.form.form.items(), name);
@@ -376,8 +376,6 @@ pub(crate) fn finish(
             Ok((value, part)) => {
                 if let Some(w) = value {
                     answer.changed = true;
-                    let was = with_list_wire(o, name, |wire| wire.clone()).unwrap_or_default();
-                    answer.kept.push((name.clone(), was, kept));
                     with_list_wire(o, name, |wire| *wire = w);
                 }
                 if let Some((table, part)) = part {
@@ -404,21 +402,6 @@ pub(crate) fn finish(
 pub(crate) struct Answer {
     pub(crate) changed: bool,
     pub(crate) rows: String,
-    kept: Vec<(String, super::query::ListWire, Option<Kept>)>,
-}
-
-impl Answer {
-    pub(crate) fn withdraw(&mut self, o: &Opened, why: &str) {
-        for (name, was, kept) in self.kept.drain(..) {
-            with_list_wire(o, &name, |wire| *wire = was);
-            if let (Some(l), Some(kept)) = (list_of(o, &name), kept) {
-                kept.back(l);
-            }
-            super::query::note_list_without_rows(&o.form_id, &name, why);
-        }
-        self.changed = false;
-        self.rows.clear();
-    }
 }
 
 struct Change {
@@ -448,6 +431,7 @@ impl Change {
 
 struct Kept {
     code_query: Option<String>,
+    no_auto_fill: bool,
     used: Vec<super::dlist::ListField>,
     hidden: Vec<u32>,
     filter: Vec<super::rows::FilterNode>,
@@ -457,6 +441,7 @@ impl Kept {
     fn of(l: &ListRef) -> Kept {
         Kept {
             code_query: l.code_query.borrow().clone(),
+            no_auto_fill: l.no_auto_fill.get(),
             used: l.used.borrow().clone(),
             hidden: l.hidden.borrow().clone(),
             filter: l.user_filter.borrow().clone(),
@@ -465,6 +450,7 @@ impl Kept {
 
     fn back(self, l: &ListRef) {
         *l.code_query.borrow_mut() = self.code_query;
+        l.no_auto_fill.set(self.no_auto_fill);
         *l.used.borrow_mut() = self.used;
         *l.hidden.borrow_mut() = self.hidden;
         *l.user_filter.borrow_mut() = self.filter;
@@ -517,6 +503,12 @@ fn change(
         renamed = Some(wire.known.clone());
     }
     let mut version = c.notified * 2 + c.ops.direct;
+    if c.ops.autofill > 0
+        && let Some(l) = l
+        && let Ok(Value::Bool(on)) = ex.get_member(v, "АвтоЗаполнениеДоступныхПолей")
+    {
+        l.no_auto_fill.set(!on);
+    }
     if c.composer() {
         bits |= COMPOSER;
     }
@@ -556,6 +548,7 @@ fn change(
             version += 1;
             wire.known = known;
         }
+        l.no_auto_fill.set(own.no_auto_fill);
         *l.code_query.borrow_mut() = own.query_text;
         *l.used.borrow_mut() = fields.used;
         *l.hidden.borrow_mut() = fields.hidden;

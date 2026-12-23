@@ -6,6 +6,8 @@ use super::xml::{escape, leaf, open};
 const NS_DCS_SETTINGS: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
 #[path = "dlist_keyless.rs"]
 pub(crate) mod keyless;
+#[path = "dlist_optional.rs"]
+pub(crate) mod optional;
 
 const PERIOD_PARAMETER: &str = "<parameter><dataPathInt>Period</dataPathInt><dataPathRus>Период</dataPathRus>\
 <title>Период</title><valueType><v8:Type>xs:dateTime</v8:Type><v8:DateQualifiers><v8:DateFractions>DateTime\
@@ -32,6 +34,7 @@ pub(crate) struct ListAttr {
     pub(crate) schema_params: Vec<SchemaParam>,
     pub(crate) server_state_items: u32,
     pub(crate) code_values: Vec<(String, bsl_vm::Value)>,
+    pub(crate) no_auto_fill: bool,
 }
 
 fn schema_param_value(
@@ -332,6 +335,7 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
             .map(str::trim)
     };
     out.manual_query = child("ManualQuery") == Some("true");
+    out.no_auto_fill = child("AutoFillAvailableFields") == Some("false");
     out.query_text = s
         .children()
         .find(|c| c.tag_name().name() == "QueryText")
@@ -983,6 +987,7 @@ pub(crate) struct OwnQueryMeta {
     pub(crate) record_type_col: Option<String>,
     pub(crate) dim_cols: Vec<(String, String)>,
     pub(crate) param_names: Vec<String>,
+    pub(crate) auto_fill: bool,
     pub(crate) available_params: Vec<OwnQueryParam>,
 }
 
@@ -2697,6 +2702,7 @@ fn item_user_visible(
     it: &form_model::Item,
     runtime: Option<&crate::items::ItemsObject>,
     user_hidden: &std::collections::BTreeSet<String>,
+    rights: &super::rights::FormRights,
 ) -> bool {
     if let Some(bsl_vm::Value::Bool(b)) = runtime
         .and_then(|a| a.by_name(&it.name))
@@ -2705,6 +2711,8 @@ fn item_user_visible(
         return b;
     }
     !user_hidden.contains(&it.name)
+        && (it.props.user_visible_common != Some(false)
+            || rights.user_shown_items.contains(&it.name))
 }
 
 pub(crate) fn table_connected(
@@ -2712,7 +2720,7 @@ pub(crate) fn table_connected(
     runtime_items: Option<&bsl_vm::Value>,
     fo_hidden: &std::collections::BTreeSet<String>,
     user_hidden: &std::collections::BTreeSet<String>,
-    unviewable: &std::collections::HashSet<String>,
+    rights: &super::rights::FormRights,
     attr: &str,
 ) -> bool {
     use form_model::ItemKind as K;
@@ -2721,8 +2729,8 @@ pub(crate) fn table_connected(
         .and_then(|o| o.as_any().downcast_ref::<crate::items::ItemsObject>());
     let pass1_uvis = |it: &form_model::Item| -> bool {
         !fo_hidden.contains(&it.name)
-            && !unviewable.contains(&it.name)
-            && item_user_visible(it, runtime, user_hidden)
+            && !rights.unviewable_items.contains(&it.name)
+            && item_user_visible(it, runtime, user_hidden, rights)
     };
     fn find_live_table<'i>(
         items: &'i [form_model::Item],
@@ -2791,7 +2799,7 @@ pub(crate) fn table_visible_for_dsfd(
     runtime_items: Option<&bsl_vm::Value>,
     fo_hidden: &std::collections::BTreeSet<String>,
     user_hidden: &std::collections::BTreeSet<String>,
-    unviewable: &std::collections::HashSet<String>,
+    rights: &super::rights::FormRights,
     attr: &str,
 ) -> bool {
     use form_model::ItemKind as K;
@@ -2804,12 +2812,12 @@ pub(crate) fn table_visible_for_dsfd(
         runtime: Option<&crate::items::ItemsObject>,
         fo_hidden: &std::collections::BTreeSet<String>,
         user_hidden: &std::collections::BTreeSet<String>,
-        unviewable: &std::collections::HashSet<String>,
+        rights: &super::rights::FormRights,
     ) -> bool {
         for it in items {
             if fo_hidden.contains(&it.name)
-                || unviewable.contains(&it.name)
-                || !item_user_visible(it, runtime, user_hidden)
+                || rights.unviewable_items.contains(&it.name)
+                || !item_user_visible(it, runtime, user_hidden, rights)
                 || !item_visible(it, runtime)
             {
                 continue;
@@ -2823,20 +2831,13 @@ pub(crate) fn table_visible_for_dsfd(
             {
                 return true;
             }
-            if walk(
-                &it.children,
-                attr,
-                runtime,
-                fo_hidden,
-                user_hidden,
-                unviewable,
-            ) {
+            if walk(&it.children, attr, runtime, fo_hidden, user_hidden, rights) {
                 return true;
             }
         }
         false
     }
-    walk(items, attr, runtime, fo_hidden, user_hidden, unviewable)
+    walk(items, attr, runtime, fo_hidden, user_hidden, rights)
 }
 
 pub(crate) fn table_representation<'i>(
@@ -7327,6 +7328,59 @@ fn md_type(
     })
 }
 
+fn fixed_values(
+    ex: &mut bsl_vm::Execution,
+    values: &[(String, bsl_vm::Value)],
+) -> Result<Vec<(String, String, String)>, QueryError> {
+    let code_err = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let mut fixed = Vec::new();
+    for (n, v) in values {
+        if matches!(v, bsl_vm::Value::Undefined | bsl_vm::Value::Null) {
+            fixed.push((n.clone(), String::new(), String::new()));
+            continue;
+        }
+        let items = match array_items(ex, v)? {
+            Some(items) => items,
+            None => vec![v.clone()],
+        };
+        for v in &items {
+            let x = ex
+                .call_global("XMLТипЗнч", &mut [bsl_vm::Arg::Val(v.clone())])
+                .map_err(code_err)?;
+            let tname = match ex.get_member(&x, "ИмяТипа").map_err(code_err)? {
+                bsl_vm::Value::String(s) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            let xml_type = if tname.contains("Ref.") {
+                format!("cfg:{tname}")
+            } else if tname == "decimal" {
+                "xs:decimal".to_string()
+            } else if tname == "UUID" {
+                "v8:UUID".to_string()
+            } else if tname == "boolean" {
+                "xs:boolean".to_string()
+            } else if tname == "string" {
+                "xs:string".to_string()
+            } else if tname == "dateTime" {
+                "xs:dateTime".to_string()
+            } else {
+                return Err(unobserved(format!(
+                    "the value of the parameter {n} of a dynamic list that is not a catalog reference or a Boolean"
+                )));
+            };
+            let text = match ex
+                .call_global("XMLСтрока", &mut [bsl_vm::Arg::Val(v.clone())])
+                .map_err(code_err)?
+            {
+                bsl_vm::Value::String(s) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            fixed.push((n.clone(), xml_type, text));
+        }
+    }
+    Ok(fixed)
+}
+
 fn set_values(
     ex: &mut bsl_vm::Execution,
     list: &bsl_vm::Value,
@@ -8003,51 +8057,7 @@ pub(crate) fn manual_list<'a>(
             defaults
         }
     };
-    let mut fixed = Vec::new();
-    for (n, v) in &values {
-        if matches!(v, bsl_vm::Value::Undefined | bsl_vm::Value::Null) {
-            fixed.push((n.clone(), String::new(), String::new()));
-            continue;
-        }
-        let items = match array_items(ex, v)? {
-            Some(items) => items,
-            None => vec![v.clone()],
-        };
-        for v in &items {
-            let x = ex
-                .call_global("XMLТипЗнч", &mut [bsl_vm::Arg::Val(v.clone())])
-                .map_err(code_err)?;
-            let tname = match ex.get_member(&x, "ИмяТипа").map_err(code_err)? {
-                bsl_vm::Value::String(s) => s.to_string_lossy(),
-                _ => String::new(),
-            };
-            let xml_type = if tname.contains("Ref.") {
-                format!("cfg:{tname}")
-            } else if tname == "decimal" {
-                "xs:decimal".to_string()
-            } else if tname == "UUID" {
-                "v8:UUID".to_string()
-            } else if tname == "boolean" {
-                "xs:boolean".to_string()
-            } else if tname == "string" {
-                "xs:string".to_string()
-            } else if tname == "dateTime" {
-                "xs:dateTime".to_string()
-            } else {
-                return Err(unobserved(format!(
-                    "the value of the parameter {n} of a dynamic list that is not a catalog reference or a Boolean"
-                )));
-            };
-            let text = match ex
-                .call_global("XMLСтрока", &mut [bsl_vm::Arg::Val(v.clone())])
-                .map_err(code_err)?
-            {
-                bsl_vm::Value::String(s) => s.to_string_lossy(),
-                _ => String::new(),
-            };
-            fixed.push((n.clone(), xml_type, text));
-        }
-    }
+    let fixed = fixed_values(ex, &values)?;
     let mut schema_values = Vec::new();
     for (n, _) in &params {
         if values.iter().any(|(v, _)| same_word(v, n)) {
@@ -8932,8 +8942,14 @@ pub(crate) fn with_own_query(
     let inner_prefix = mods.inner_prefix();
     let inner_base = format!("{inner_prefix}{clean_after_select}");
     let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let unset: Vec<String> = params
+        .iter()
+        .filter(|(_, v)| matches!(v, bsl_vm::Value::Undefined))
+        .map(|(n, _)| n.clone())
+        .collect();
+    let typed = optional::for_types(&inner_base, &unset);
     let probe = format!(
-        "{prelude}ВЫБРАТЬ {}ПЕРВЫЕ 0 * ИЗ ({inner_base}) КАК _П",
+        "{prelude}ВЫБРАТЬ {}ПЕРВЫЕ 0 * ИЗ ({typed}) КАК _П",
         if has_allowed {
             "РАЗРЕШЕННЫЕ "
         } else {
@@ -9033,6 +9049,7 @@ pub(crate) fn with_own_query(
     let mut meta = OwnQueryMeta {
         allowed: has_allowed,
         param_names,
+        auto_fill: !attr.no_auto_fill,
         ..Default::default()
     };
 
@@ -9543,6 +9560,11 @@ pub(crate) fn with_runtime_text(
         if !text.trim().is_empty() {
             out.query_text = Some(text);
         }
+    }
+    if let Some(v) = list
+        && let Ok(bsl_vm::Value::Bool(b)) = ex.get_member(v, "АвтоЗаполнениеДоступныхПолей")
+    {
+        out.no_auto_fill = !b;
     }
     if let Some(v) = list
         && let Some(text) = out.query_text.clone()

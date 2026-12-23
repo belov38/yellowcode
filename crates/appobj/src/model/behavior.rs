@@ -1,6 +1,7 @@
 use super::kinds::ObjKind;
 use super::{Usage, Uuid16};
 use md_model::{DataLockControlMode, MdObject, MdRef, Value};
+use mdschema::Codec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CodeType {
@@ -89,6 +90,7 @@ pub struct Behavior {
     pub posting: Posting,
     pub realtime_posting: Posting,
     pub register_records: Vec<Uuid16>,
+    pub unknown: Option<String>,
     pub register_records_deletion: RecordsDeletion,
     pub register_records_writing: RecordsWriting,
     pub post_in_privileged_mode: bool,
@@ -129,6 +131,7 @@ impl Default for Behavior {
             posting: Posting::default(),
             realtime_posting: Posting::Deny,
             register_records: Vec::new(),
+            unknown: None,
             register_records_deletion: RecordsDeletion::default(),
             register_records_writing: RecordsWriting::default(),
             post_in_privileged_mode: true,
@@ -153,6 +156,36 @@ fn text<'a>(o: &'a MdObject, name: &str) -> Option<&'a str> {
         Some(Value::Text(t)) => Some(t.as_str()),
         _ => None,
     }
+}
+
+fn choice<T: Copy>(
+    o: &MdObject,
+    name: &str,
+    known: &[(&str, T)],
+    absent: T,
+    unknown: &mut Vec<String>,
+) -> T {
+    let Some(prop) = o
+        .props
+        .iter()
+        .find(|p| p.name == name && p.codec != Codec::Unknown)
+    else {
+        return absent;
+    };
+    let given = match &prop.value {
+        Value::Text(t) => t.as_str(),
+        Value::Xml(e) => e.text.as_deref().unwrap_or(""),
+        _ => "",
+    };
+    if let Some((_, v)) = known.iter().find(|(k, _)| *k == given) {
+        return *v;
+    }
+    unknown.push(format!(
+        "{}.{}: неизвестное значение {given:?} свойства {name}",
+        o.kind.as_str(),
+        o.name
+    ));
+    absent
 }
 
 fn flag(o: &MdObject, name: &str) -> Option<bool> {
@@ -186,32 +219,18 @@ pub fn parse_usage(t: &str) -> Usage {
     }
 }
 
-fn code_type(t: Option<&str>) -> CodeType {
-    match t {
-        Some("Number") => CodeType::Number,
-        _ => CodeType::String,
-    }
-}
-
-fn posting(t: Option<&str>, default: Posting) -> Posting {
-    match t {
-        Some("Allow") => Posting::Allow,
-        Some("Deny") => Posting::Deny,
-        _ => default,
-    }
-}
-
-fn periodicity(t: &str) -> Periodicity {
-    match t {
-        "Second" => Periodicity::Second,
-        "Day" => Periodicity::Day,
-        "Month" => Periodicity::Month,
-        "Quarter" => Periodicity::Quarter,
-        "Year" => Periodicity::Year,
-        "RecorderPosition" => Periodicity::RecorderPosition,
-        _ => Periodicity::Nonperiodical,
-    }
-}
+const CODE_TYPES: &[(&str, CodeType)] =
+    &[("Number", CodeType::Number), ("String", CodeType::String)];
+const POSTINGS: &[(&str, Posting)] = &[("Allow", Posting::Allow), ("Deny", Posting::Deny)];
+const PERIODICITIES: &[(&str, Periodicity)] = &[
+    ("Nonperiodical", Periodicity::Nonperiodical),
+    ("Second", Periodicity::Second),
+    ("Day", Periodicity::Day),
+    ("Month", Periodicity::Month),
+    ("Quarter", Periodicity::Quarter),
+    ("Year", Periodicity::Year),
+    ("RecorderPosition", Periodicity::RecorderPosition),
+];
 
 #[allow(clippy::field_reassign_with_default)]
 pub(crate) fn parse(
@@ -219,6 +238,7 @@ pub(crate) fn parse(
     o: &MdObject,
     config_lock: DataLockControlMode,
     resolve: &dyn Fn(&MdRef) -> Option<Uuid16>,
+    unknown: &mut Vec<String>,
 ) -> Behavior {
     let mut b = Behavior::default();
     let has_code = matches!(
@@ -230,86 +250,174 @@ pub(crate) fn parse(
             | ObjKind::ExchangePlan
     );
     b.hierarchical = flag(o, "Hierarchical").unwrap_or(false);
-    b.hierarchy_folders = text(o, "HierarchyType").is_none_or(|t| t != "HierarchyOfItems");
+    b.hierarchy_folders = choice(
+        o,
+        "HierarchyType",
+        &[
+            ("HierarchyFoldersAndItems", true),
+            ("HierarchyOfItems", false),
+        ],
+        true,
+        unknown,
+    );
     b.levels = match flag(o, "LimitLevelCount") {
         Some(true) => number(o, "LevelCount"),
         _ => None,
     };
     b.folders_on_top = flag(o, "FoldersOnTop").unwrap_or(false);
     b.owners = refs(o, "Owners", resolve);
-    b.subordination_use = parse_usage(text(o, "SubordinationUse").unwrap_or(""));
+    b.subordination_use = choice(
+        o,
+        "SubordinationUse",
+        &[
+            ("ToItems", Usage::ForItem),
+            ("ToFolders", Usage::ForFolder),
+            ("ToFoldersAndItems", Usage::ForFolderAndItem),
+        ],
+        Usage::ForItem,
+        unknown,
+    );
     b.code_length = number(o, "CodeLength").unwrap_or(if has_code { 9 } else { 0 });
-    b.code_type = code_type(text(o, "CodeType"));
-    b.code_series = match text(o, "CodeSeries") {
-        Some("WithinSubordination") => CodeSeries::WithinSubordination,
-        Some("WithinOwnerSubordination") => CodeSeries::WithinOwnerSubordination,
-        _ => CodeSeries::WholeCatalog,
-    };
+    b.code_type = choice(o, "CodeType", CODE_TYPES, CodeType::String, unknown);
+    b.code_series = choice(
+        o,
+        "CodeSeries",
+        &[
+            ("WholeCatalog", CodeSeries::WholeCatalog),
+            ("WholeChartOfAccounts", CodeSeries::WholeCatalog),
+            ("WholeCharacteristicKind", CodeSeries::WholeCatalog),
+            ("WithinSubordination", CodeSeries::WithinSubordination),
+            (
+                "WithinOwnerSubordination",
+                CodeSeries::WithinOwnerSubordination,
+            ),
+        ],
+        CodeSeries::WholeCatalog,
+        unknown,
+    );
     b.check_unique = flag(o, "CheckUnique").unwrap_or(false);
     b.autonumbering = flag(o, "Autonumbering").unwrap_or(false);
     b.description_length = number(o, "DescriptionLength").unwrap_or(if has_code { 25 } else { 0 });
-    b.present_by_code = text(o, "DefaultPresentation") == Some("AsCode");
+    b.present_by_code = choice(
+        o,
+        "DefaultPresentation",
+        &[
+            ("AsCode", true),
+            ("AsDescription", false),
+            ("AsNumber", false),
+        ],
+        false,
+        unknown,
+    );
     b.order_length = number(o, "OrderLength").unwrap_or(0);
     b.action_period_use = flag(o, "ActionPeriodUse").unwrap_or(false);
     b.number_length = number(o, "NumberLength").unwrap_or(0);
-    b.number_type = code_type(text(o, "NumberType"));
-    b.number_periodicity = match text(o, "NumberPeriodicity") {
-        Some("Year") => NumberPeriodicity::Year,
-        Some("Quarter") => NumberPeriodicity::Quarter,
-        Some("Month") => NumberPeriodicity::Month,
-        Some("Day") => NumberPeriodicity::Day,
-        _ => NumberPeriodicity::Nonperiodical,
-    };
+    b.number_type = choice(o, "NumberType", CODE_TYPES, CodeType::String, unknown);
+    b.number_periodicity = choice(
+        o,
+        "NumberPeriodicity",
+        &[
+            ("Nonperiodical", NumberPeriodicity::Nonperiodical),
+            ("Year", NumberPeriodicity::Year),
+            ("Quarter", NumberPeriodicity::Quarter),
+            ("Month", NumberPeriodicity::Month),
+            ("Day", NumberPeriodicity::Day),
+        ],
+        NumberPeriodicity::Nonperiodical,
+        unknown,
+    );
     b.numerator = match o.prop("Numerator") {
         Some(Value::Ref(r)) => resolve(r),
         _ => None,
     };
-    b.posting = posting(text(o, "Posting"), Posting::Allow);
-    b.realtime_posting = posting(text(o, "RealTimePosting"), Posting::Deny);
+    b.posting = choice(o, "Posting", POSTINGS, Posting::Allow, unknown);
+    b.realtime_posting = choice(o, "RealTimePosting", POSTINGS, Posting::Deny, unknown);
     b.register_records = refs(o, "RegisterRecords", resolve);
-    b.register_records_deletion = match text(o, "RegisterRecordsDeletion") {
-        Some("AutoDeleteOnUnpost") => RecordsDeletion::AutoDeleteOnUnpost,
-        Some("DontDelete") => RecordsDeletion::DontDelete,
-        _ => RecordsDeletion::AutoDelete,
-    };
-    b.register_records_writing = match text(o, "RegisterRecordsWritingOnPost") {
-        Some("WriteSelected") => RecordsWriting::WriteSelected,
-        _ => RecordsWriting::WriteModified,
-    };
+    b.register_records_deletion = choice(
+        o,
+        "RegisterRecordsDeletion",
+        &[
+            ("AutoDelete", RecordsDeletion::AutoDelete),
+            ("AutoDeleteOnUnpost", RecordsDeletion::AutoDeleteOnUnpost),
+            ("AutoDeleteOff", RecordsDeletion::DontDelete),
+        ],
+        RecordsDeletion::AutoDelete,
+        unknown,
+    );
+    b.register_records_writing = choice(
+        o,
+        "RegisterRecordsWritingOnPost",
+        &[
+            ("WriteModified", RecordsWriting::WriteModified),
+            ("WriteSelected", RecordsWriting::WriteSelected),
+        ],
+        RecordsWriting::WriteModified,
+        unknown,
+    );
     b.post_in_privileged_mode = flag(o, "PostInPrivilegedMode").unwrap_or(true);
     b.unpost_in_privileged_mode = flag(o, "UnpostInPrivilegedMode").unwrap_or(true);
     match kind {
         ObjKind::InformationRegister => {
-            b.write_mode = Some(match text(o, "WriteMode") {
-                Some("RecorderSubordinate") => InfoRegWriteMode::RecorderSubordinate,
-                _ => InfoRegWriteMode::Independent,
-            });
-            b.periodicity = Some(periodicity(
-                text(o, "InformationRegisterPeriodicity").unwrap_or(""),
+            b.write_mode = Some(choice(
+                o,
+                "WriteMode",
+                &[
+                    ("Independent", InfoRegWriteMode::Independent),
+                    ("RecorderSubordinate", InfoRegWriteMode::RecorderSubordinate),
+                ],
+                InfoRegWriteMode::Independent,
+                unknown,
+            ));
+            b.periodicity = Some(choice(
+                o,
+                "InformationRegisterPeriodicity",
+                PERIODICITIES,
+                Periodicity::Nonperiodical,
+                unknown,
             ));
         }
         ObjKind::CalculationRegister => {
-            b.periodicity = Some(periodicity(text(o, "Periodicity").unwrap_or("")));
+            b.periodicity = Some(choice(
+                o,
+                "Periodicity",
+                PERIODICITIES,
+                Periodicity::Nonperiodical,
+                unknown,
+            ));
             b.action_period = flag(o, "ActionPeriod").unwrap_or(false);
             b.base_period = flag(o, "BasePeriod").unwrap_or(false);
         }
         ObjKind::AccumulationRegister => {
-            b.register_type = Some(match text(o, "RegisterType") {
-                Some("Turnovers") => AccumRegType::Turnovers,
-                _ => AccumRegType::Balance,
-            });
+            b.register_type = Some(choice(
+                o,
+                "RegisterType",
+                &[
+                    ("Balance", AccumRegType::Balance),
+                    ("Turnovers", AccumRegType::Turnovers),
+                ],
+                AccumRegType::Balance,
+                unknown,
+            ));
         }
         ObjKind::AccountingRegister => {
             b.correspondence = flag(o, "Correspondence").unwrap_or(false)
         }
         _ => {}
     }
-    b.data_lock_control = match text(o, "DataLockControlMode") {
-        Some("Automatic") => DataLockControlMode::Automatic,
-        Some("Managed") => DataLockControlMode::Managed,
-        Some("AutomaticAndManaged") => DataLockControlMode::AutomaticAndManaged,
-        _ => config_lock,
-    };
+    b.data_lock_control = choice(
+        o,
+        "DataLockControlMode",
+        &[
+            ("Automatic", DataLockControlMode::Automatic),
+            ("Managed", DataLockControlMode::Managed),
+            (
+                "AutomaticAndManaged",
+                DataLockControlMode::AutomaticAndManaged,
+            ),
+        ],
+        config_lock,
+        unknown,
+    );
     b.predefined_count = o.predefined().map_or(0, |p| p.iter().count());
     b
 }

@@ -363,6 +363,10 @@ impl Execution {
         crate::reuse::memory::transfer(self, scratch, false, visit)
     }
 
+    pub fn measures_memory(&self) -> bool {
+        crate::reuse::memory_limit(self).is_some() || self.opts.budget.is_some()
+    }
+
     pub fn measure_retained_lenient(
         &mut self,
         scratch: u64,

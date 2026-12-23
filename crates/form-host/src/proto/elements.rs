@@ -7521,6 +7521,15 @@ fn elements_of_description(
         super::descr::drop_unavailable_list_buttons(&mut d);
         std::sync::Arc::new(d)
     };
+    let desc = if rights.added_columns.is_empty() {
+        desc
+    } else {
+        let mut d = (*desc).clone();
+        for (k, path) in rights.added_columns.iter().enumerate() {
+            add_list_column(&mut d.items, path, k);
+        }
+        std::sync::Arc::new(d)
+    };
     let descr = descr_of(cfg, form_id)?;
     let platform = super::pform::by_key(form_id).filter(|_| super::pform::is_platform(form_id));
     let commands: Vec<(String, i32)> = match platform {
@@ -9126,14 +9135,24 @@ fn form_group_items(
             group.name
         )))
     };
-    if groups.len() > 1 {
-        return refuse("two such groups");
-    }
-    if !matches!(group.kind, ItemKind::ButtonGroup) || depth > 0 {
+    let list = desc
+        .attributes
+        .iter()
+        .any(|a| a.main && a.ty.types.iter().any(|t| t == "cfg:DynamicList"));
+    let global = all.iter().any(|(it, _)| {
+        prop(&it.name, "CommandSource").as_deref() == Some("FormCommandPanelGlobalCommands")
+    });
+    if all.iter().any(|(it, _)| {
+        !matches!(it.kind, ItemKind::ButtonGroup)
+            && matches!(
+                prop(&it.name, "CommandSource").as_deref(),
+                Some("Form" | "FormCommandPanelGlobalCommands")
+            )
+    }) {
         return refuse("not a button group right in the bar");
     }
-    if !group.children.is_empty() {
-        return refuse("items of its own");
+    if groups.len() > 1 || depth > 0 || !group.children.is_empty() || global || !list {
+        return Ok(None);
     }
     let explicit = explicit_standard(&bar.children, &xml);
     let added = added_commands(text);
@@ -9588,6 +9607,17 @@ fn source_bar_items(
     }
     let mut all = Vec::new();
     walk_post(&desc.items, false, &mut all);
+    let auto_bar = desc
+        .auto_command_bar
+        .as_ref()
+        .filter(|b| b.props.autofill == Some(false));
+    if let Some(b) = auto_bar
+        && form_group_items(cfg, desc, text, rights)?.is_none()
+    {
+        walk_post(&b.children, false, &mut all);
+    }
+    let mut holders = desc.items.clone();
+    holders.extend(auto_bar.cloned());
     let bars: Vec<(&Item, bool)> = all
         .into_iter()
         .filter(|(it, in_part)| {
@@ -9683,6 +9713,19 @@ fn source_bar_items(
         .iter()
         .any(|a| a.main && a.ty.types.iter().any(|t| t == "cfg:ConstantsSet"));
     let customizable = form_prop(text, "Customizable").as_deref() != Some("false");
+    let main = desc
+        .attributes
+        .iter()
+        .find(|a| a.main)
+        .map(|a| a.name.as_str());
+    let folder = super::generated::of_pseudo(cfg, id)
+        .is_some_and(|g| g.kind == super::generated::GenKind::Folder);
+    let object_globals = |o: &md_model::MdObject| -> Vec<super::autoitems::AutoItem> {
+        let items = super::autoitems::object_form_bar(cfg, o, false, &added, main, folder, rights)
+            .unwrap_or_default();
+        let tail = items.iter().position(|a| a.name == "ФормаСправка");
+        tail.map_or_else(Vec::new, |t| items[t + 1..].to_vec())
+    };
     let mut has_auto_default = false;
     let mut out = Vec::with_capacity(bars.len());
     for (bar, global_only) in bars {
@@ -9692,27 +9735,36 @@ fn source_bar_items(
                 Some(mut global) => {
                     let explicit = explicit_global_commands(
                         cfg,
-                        container_of(&desc.items, &bar.name).unwrap_or(bar),
+                        container_of(&holders, &bar.name).unwrap_or(bar),
                         &xml,
                         form_model::stdcmd::main_table(desc).map_or("", |t| t.name.as_str()),
                     );
                     super::autoitems::without_explicit_globals(&mut global, &explicit);
                     global
                 }
-                None => super::autoitems::global_form_bar(cfg, own, &added, rights),
+                None => match own_object {
+                    Some(o) => {
+                        let explicit = main.map_or_else(Vec::new, |m| {
+                            let holder = container_of(&holders, &bar.name).unwrap_or(bar);
+                            explicit_object_commands(cfg, &holder.children, &xml, m)
+                        });
+                        super::autoitems::object_bar_without_explicit(object_globals(o), &explicit)
+                    }
+                    None => super::autoitems::global_form_bar(cfg, own, &added, rights),
+                },
             };
             super::autoitems::dedup_names(&mut items, &mut taken);
             out.push((bar.name.clone(), true, items));
             continue;
         }
         let scope = if matches!(bar.kind, ItemKind::ButtonGroup | ItemKind::Popup) {
-            container_of(&desc.items, &bar.name).map_or(&bar.children, |c| &c.children)
+            container_of(&holders, &bar.name).map_or(&bar.children, |c| &c.children)
         } else {
             &bar.children
         };
         let explicit_cmds =
             explicit_standard_commands(scope, &xml, &main_kind_full, &item_ids, &spreadsheets);
-        let skip_global = has_explicit_global_group(&bar.children, &xml);
+        let skip_global = has_explicit_global_group(scope, &xml);
         let need_default = !has_auto_default;
         let mut items = if constants {
             super::autoitems::without_explicit_commands(
@@ -9720,13 +9772,6 @@ fn source_bar_items(
                 &explicit_cmds,
             )
         } else if let Some(o) = own_object {
-            let main = desc
-                .attributes
-                .iter()
-                .find(|a| a.main)
-                .map(|a| a.name.as_str());
-            let folder = super::generated::of_pseudo(cfg, id)
-                .is_some_and(|g| g.kind == super::generated::GenKind::Folder);
             let raw = super::autoitems::object_form_bar(cfg, o, own, &added, main, folder, rights)
                 .unwrap_or_default();
             super::autoitems::without_explicit_commands(raw, &explicit_cmds)
@@ -9782,7 +9827,17 @@ fn source_bar_items(
                 .retain(|a| a.command.as_deref() != Some("0:198ea630-fda2-4cda-8a23-f999f4c67ee6"));
         }
         if skip_global {
-            items = super::autoitems::without_global_menus(items);
+            let global = match own_object.filter(|_| !constants) {
+                Some(o) => Some(object_globals(o)),
+                None => list_global_items(cfg, desc, text, &added, rights),
+            };
+            items = match global {
+                Some(global) => {
+                    items.retain(|a| !global.iter().any(|g| g.name == a.name));
+                    items
+                }
+                None => super::autoitems::without_global_menus(items),
+            };
         }
         if !need_default {
             super::autoitems::clear_default_button(&mut items);
@@ -11087,7 +11142,17 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
             }
         }
     };
-    if form_group.is_some() {
+    let sources_in_bar = desc.auto_command_bar.as_ref().is_some_and(|b| {
+        fn any(items: &[Item], names: &[&str]) -> bool {
+            items
+                .iter()
+                .any(|i| names.contains(&i.name.as_str()) || any(&i.children, names))
+        }
+        let names: Vec<&str> = source_bars.iter().map(|(n, _, _)| n.as_str()).collect();
+        any(&b.children, &names)
+    });
+    let bar_first = form_group.is_some() || sources_in_bar;
+    if bar_first {
         write_bar(&mut bar_text);
     }
     write_navigator(
@@ -11096,7 +11161,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
         navigator_goto(cfg, main, text, folder, rights)?,
         navigator_groups(cfg, main, text, rights),
     );
-    if form_group.is_none() {
+    if !bar_first {
         write_bar(&mut bar_text);
     }
     out.push_str(&bar_text);
@@ -11166,6 +11231,56 @@ fn choice_off_tables(items: &mut [Item], off: &std::collections::BTreeSet<String
         }
         choice_off_tables(&mut it.children, off);
     }
+}
+
+fn added_column_name(k: usize) -> String {
+    format!("КолонкаДобавленнаяКодом{k}")
+}
+
+fn add_list_column(items: &mut [Item], path: &str, k: usize) -> bool {
+    let list = path.split('.').next().unwrap_or(path);
+    items.iter_mut().any(|it| {
+        if matches!(it.kind, ItemKind::Table) && it.props.data_path.as_deref() == Some(list) {
+            it.children.push(Item {
+                id: 1_000_000 + i32::try_from(k).unwrap_or(0) * 3,
+                name: added_column_name(k),
+                kind: ItemKind::LabelField,
+                props: form_model::Props {
+                    data_path: Some(path.to_string()),
+                    ..Default::default()
+                },
+                children: Vec::new(),
+                parts: Vec::new(),
+            });
+            return true;
+        }
+        add_list_column(&mut it.children, path, k)
+    })
+}
+
+pub(crate) fn list_columns(
+    cfg: &Configuration,
+    ex: &mut bsl_vm::Execution,
+    form_id: &str,
+    paths: &[String],
+) -> Vec<Option<String>> {
+    let manual = manual_columns(cfg, ex, form_id);
+    let rights = super::rights::FormRights {
+        added_columns: paths.to_vec(),
+        ..Default::default()
+    };
+    let Ok(body) = elements_with(cfg, form_id, &manual, &rights) else {
+        return vec![None; paths.len()];
+    };
+    (0..paths.len())
+        .map(|k| {
+            let at = body.find(&format!(" name=\"{}\"", added_column_name(k)))?;
+            let field = &body[at..at + body[at..].find("</lf:field>")?];
+            let from = field.find("<lf:prop>")?;
+            let to = field.find("</lf:tdp>")? + "</lf:tdp>".len();
+            field.get(from..to).map(str::to_string)
+        })
+        .collect()
 }
 
 pub(crate) fn last_id(

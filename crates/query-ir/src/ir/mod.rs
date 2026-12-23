@@ -2,10 +2,12 @@ mod from_tir;
 pub(crate) mod implicit_tabular;
 pub(crate) mod nested_union;
 mod running;
+pub(crate) mod sections;
 pub use running::RunningBalanceS;
 pub(crate) mod print;
 pub mod stats;
 
+pub(crate) use from_tir::build_restriction;
 pub use from_tir::build_stmt;
 pub(crate) use from_tir::visit_expr as visit_expr_in_place;
 pub(crate) use from_tir::visit_rel;
@@ -65,6 +67,15 @@ pub struct NestedRows {
     pub owner: Expr,
     pub number: Expr,
     pub exprs: Vec<Expr>,
+    pub through: bool,
+    pub order: Vec<bool>,
+    pub outer: Option<NestedOuter>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NestedOuter {
+    pub src: SrcId,
+    pub columns: Vec<u16>,
 }
 
 impl Drop for StmtS {

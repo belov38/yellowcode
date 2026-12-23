@@ -446,6 +446,30 @@ impl<'a> ColumnScope<'a> {
             ordered: mem::ScratchVec::new(memory, 0)?,
         })
     }
+
+    fn nested_by_alias(
+        &mut self,
+        memory: Option<&'a CompileArena>,
+        items: &[ast::SelectItem],
+    ) -> R<()> {
+        let mut kept = mem::Index::new();
+        for item in items {
+            let ast::ItemKind::Nested { fields, .. } = &item.kind else {
+                continue;
+            };
+            for alias in fields.iter().filter_map(|f| f.alias.as_ref()) {
+                let key = mem::NameKey::folded(memory, &alias.name.text)?;
+                if kept.get(key.as_str()).is_none()
+                    && let Some((i, column)) = self.nested.get(key.as_str())
+                {
+                    let column = mem::owned_copy(memory, column.trusted_borrow())?;
+                    kept.insert(memory, key, (*i, column))?;
+                }
+            }
+        }
+        self.nested = kept;
+        Ok(())
+    }
 }
 
 fn copy_hit<'a>(
@@ -929,7 +953,11 @@ impl<'scope> Analyzer<'scope> {
                 } else {
                     ScopeKind::Order
                 };
-                self.columns = Some(ColumnScope::new(self.memory, kind, &first.items)?);
+                let mut columns = ColumnScope::new(self.memory, kind, &first.items)?;
+                if let Some(part) = q.parts.first() {
+                    columns.nested_by_alias(self.memory, &part.items)?;
+                }
+                self.columns = Some(columns);
                 let r = self.order_keys(o, parts);
                 self.columns = None;
                 r?

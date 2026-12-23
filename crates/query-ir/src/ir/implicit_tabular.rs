@@ -7,6 +7,7 @@ pub(crate) struct ImplicitSectionKey {
     pub(crate) owner_src: SrcId,
     pub(crate) owner_col: ColSel,
     pub(crate) tab_table: QTableId,
+    pub(crate) through: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +68,7 @@ pub(crate) fn match_implicit_section(
                 owner_src,
                 owner_col: ColSel::Field(owner_ref),
                 tab_table,
+                through: false,
             },
             tab_field,
             rest_start: 1,
@@ -81,6 +83,7 @@ pub(crate) fn match_implicit_section(
             owner_src,
             owner_col: col,
             tab_table,
+            through: true,
         },
         tab_field,
         rest_start: 2,

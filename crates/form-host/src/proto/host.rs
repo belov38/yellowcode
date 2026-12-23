@@ -116,11 +116,18 @@ pub(crate) fn percent_decode(s: &str) -> String {
 }
 
 pub(crate) fn code_failed(text: &str) -> Response {
+    const CORE: &str = "xmlns=\"http://v8.1c.ru/8.1/data/core\"";
+    let mut told = String::new();
+    super::xml::escape(text, &mut told);
     let mut body = String::from(super::xml::PROLOG);
-    body.push_str("<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" xsi:type=\"Exception\" \
-xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" clsid=\"580392e6-ba49-4280-ac67-fcd6f2180121\" reason=\"36\"><descr xmlns=\"http://v8.1c.ru/8.1/data/core\">");
-    super::xml::escape(text, &mut body);
-    body.push_str("</descr></exception>");
+    body.push_str(&format!(
+        "<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" xmlns:d1p1=\"http://v8.1c.ru/8.2/bsl\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+xsi:type=\"d1p1:RuntimeException\" clsid=\"8d366056-4d5a-4d88-a207-0ae535b7d28e\" reason=\"36\">\
+<descr {CORE}>{told}</descr><d1p1:source/><d1p1:message>{told}</d1p1:message>\
+<category {CORE}>00000000000000000010100000</category>\
+<uiHelperUUID {CORE}>0e0832cd-62d9-46f9-8635-3173f9cf7bba</uiHelperUUID><d1p1:code/><d1p1:additionalInfo/></exception>"
+    ));
     xml(400, body)
 }
 
@@ -1047,7 +1054,11 @@ impl FormSession {
                     }
                     None => body,
                 });
-                o.counters = counters;
+                o.counters = if r.is_err() && cmd == "call" {
+                    super::call::counters_after_failure(body, o.counters)
+                } else {
+                    counters
+                };
                 if let Some(fid_lc) = call_fid_lc {
                     let req_fop = super::call::request_fop(body);
                     if !req_fop.is_empty() {
@@ -1137,8 +1148,7 @@ impl FormSession {
                     built.as_ref().map(|(_, l)| l.as_str()),
                 ) {
                     Ok(body) => xml(200, body),
-                    Err(QueryError::Code(t)) => code_failed(&t),
-                    Err(e) => not_implemented(&format!("logForm?cmd=synchException: {e:?}")),
+                    Err(e) => failed(e, "logForm?cmd=synchException", "Отказ"),
                 }
             }
             ("POST", "/e1cib/logForm", Some("queryValuesList")) => {

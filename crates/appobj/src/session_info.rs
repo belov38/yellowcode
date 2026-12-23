@@ -30,7 +30,10 @@ impl HostObject for SessionInfo {
                 bsl_prim::Number::from_i64(i64::from(self.record.number)),
             )),
             Some("ComputerName")
-                if matches!(self.record.app, AppKind::HttpService | AppKind::ThinClient) =>
+                if matches!(
+                    self.record.app,
+                    AppKind::HttpService | AppKind::ThinClient | AppKind::BackgroundJob
+                ) =>
             {
                 Ok(Value::from(""))
             }

@@ -433,6 +433,7 @@ enum Member {
     RowData,
     Collection,
     Popup,
+    Hidden,
     Expand,
     Collapse,
     Refresh,
@@ -489,6 +490,7 @@ const MEMBERS: &[(&str, &str, Member)] = &[
     ("ВыделенныеДаты", "selecteddates", Member::Collection),
     ("Скрыть", "hide", Member::Popup),
     ("Показать", "show", Member::Popup),
+    ("Скрыта", "hidden", Member::Hidden),
     ("КнопкаПоУмолчанию", "defaultbutton", Member::Local),
     ("ОтображениеСтраниц", "pagesrepresentation", Member::Local),
     ("ТекстПодвала", "footertext", Member::Local),
@@ -572,6 +574,7 @@ fn is_method(m: Member) -> bool {
             | Member::Collapse
             | Member::Refresh
             | Member::Popup
+            | Member::Hidden
             | Member::Refused
             | Member::SelectionBounds
             | Member::SelectedAreas
@@ -1074,6 +1077,13 @@ impl HostObject for ItemObject {
                         return Ok(None);
                     }
                 }
+                if matches!(m, Member::Popup | Member::Hidden)
+                    && self
+                        .item()
+                        .is_ok_and(|i| i.kind.as_deref() != Some("UsualGroup"))
+                {
+                    return Ok(None);
+                }
                 let i = u32::try_from(i).unwrap_or(u32::MAX);
                 Ok(Some(MemberId(if is_method(m) {
                     METHOD_BASE + i
@@ -1113,6 +1123,11 @@ impl HostObject for ItemObject {
             },
             Member::Refresh | Member::Popup => MemberKind::Method {
                 is_function: false,
+                min_args: 0,
+                max_args: Some(0),
+            },
+            Member::Hidden => MemberKind::Method {
+                is_function: true,
                 min_args: 0,
                 max_args: Some(0),
             },
@@ -1847,7 +1862,20 @@ impl HostObject for ItemObject {
                 }
                 Ok(VmValue::Undefined)
             }
-            Member::Popup => Ok(VmValue::Undefined),
+            Member::Popup => {
+                let collapse = member_name(i) == "Скрыть";
+                if item.behavior.as_deref() == Some("Collapsible") && item.collapsed != collapse {
+                    b.borrow_mut()
+                        .frm_mut(self.form)
+                        .set_item(self.id, ItemProp::Collapsed, PropValue::Bool(collapse))
+                        .map_err(|e| HostError::text(&e, &e))?;
+                }
+                Ok(VmValue::Undefined)
+            }
+            Member::Hidden => match item.behavior.as_deref() {
+                Some("PopUp") => Err(self.refuse(ex, "Скрыта of a popup group")),
+                _ => Ok(VmValue::Bool(item.folds())),
+            },
             Member::SelectionBounds => {
                 if item.kind.as_deref() != Some("FormattedDocumentField") {
                     return Err(self.refuse(

@@ -85,6 +85,16 @@ pub enum Mode {
     Inter,
 }
 
+fn keep_answer(runs: &mut Vec<StmtRun>) {
+    let last = runs.len().saturating_sub(1);
+    let at = runs
+        .iter()
+        .rposition(|r| r.put.is_none() && !r.dropped)
+        .unwrap_or(last);
+    runs.truncate(at + 1);
+    runs.drain(..at);
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParamIn {
     pub name: String,
@@ -591,8 +601,7 @@ impl Console {
             Err(f) => return Ok(self.failure(started, f, cancel)),
         };
         if req.mode == Mode::One {
-            let last = runs.pop();
-            runs = last.into_iter().collect();
+            keep_answer(&mut runs);
         }
         let report = self.report_budgeted(started, &runs, req.lang, &memory, cancel);
         drop(runs);
@@ -652,8 +661,7 @@ impl Console {
             Err(f) => return self.failure(started, f, cancel),
         };
         if req.mode == Mode::One {
-            let last = runs.pop();
-            runs = last.into_iter().collect();
+            keep_answer(&mut runs);
         }
         self.report(started, &runs, req.lang)
     }

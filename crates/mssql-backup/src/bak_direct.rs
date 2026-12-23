@@ -86,6 +86,9 @@ pub enum Scope {
     LogNotProven {
         what: String,
     },
+    LogWindowLimit {
+        what: String,
+    },
 }
 
 impl Scope {
@@ -97,6 +100,7 @@ impl Scope {
             Scope::NoLogBlockChecksums => "no_log_block_checksums",
             Scope::LogWindowNotIdle { .. } => "log_window_not_idle",
             Scope::LogNotProven { .. } => "log_not_proven",
+            Scope::LogWindowLimit { .. } => "log_window_limit",
         }
     }
 }
@@ -148,6 +152,10 @@ impl fmt::Display for Scope {
             Scope::LogNotProven { what } => write!(
                 f,
                 "the transaction log of the backup does not show that the pages are what RESTORE would produce: {what}"
+            ),
+            Scope::LogWindowLimit { what } => write!(
+                f,
+                "the database was written to while the backup ran, and the window of the transaction log is larger than the direct reader scans: {what}"
             ),
         }
     }

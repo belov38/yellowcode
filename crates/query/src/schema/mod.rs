@@ -1,3 +1,4 @@
+mod available;
 mod expr;
 mod node;
 
@@ -5,6 +6,7 @@ pub use expr::QueryExpression;
 pub(crate) use node::types;
 
 use bsl_vm::{CallResult, Execution, HostError, Registry, TypeImpl};
+use query_builder::available::{self as available_tables, TableGroup};
 use query_builder::ops::{self, Op, OpError};
 use query_builder::{Ctx, OpenError, Schema};
 use query_ir::NoTempTables;
@@ -63,6 +65,7 @@ pub(crate) struct State {
     owner: RefCell<Option<SchemaOwner>>,
     pub model: RefCell<Schema>,
     aliases: RefCell<Vec<Weak<AliasCell>>>,
+    database: RefCell<Option<Rc<Vec<TableGroup>>>>,
 }
 
 impl State {
@@ -72,6 +75,7 @@ impl State {
             owner: RefCell::new(None),
             model: RefCell::new(Schema::new(ParseMode::Query)),
             aliases: RefCell::new(Vec::new()),
+            database: RefCell::new(None),
         })
     }
 
@@ -99,6 +103,61 @@ impl State {
             ops::apply(&mut m, op, &ctx)
         };
         r.map_err(|e| op_error(ex, e, expr, owner.as_schema().script()).into())
+    }
+
+    pub(crate) fn available(
+        &self,
+        ex: &mut Execution,
+        stmt: usize,
+    ) -> CallResult<Rc<Vec<TableGroup>>> {
+        let owner = self.owner(ex)?;
+        let schema = owner.as_schema();
+        let cached = self.database.borrow().clone();
+        let database = match cached {
+            Some(d) => d,
+            None => {
+                let d = Rc::new(available_tables::database(schema));
+                *self.database.borrow_mut() = Some(d.clone());
+                d
+            }
+        };
+        if stmt == 0 {
+            return Ok(database);
+        }
+        let (text, mode) = {
+            let m = self
+                .model
+                .try_borrow()
+                .map_err(|_| HostError::text("Схема запроса занята", "Query schema is busy"))?;
+            (m.to_text(), m.mode)
+        };
+        let ctx = Ctx {
+            schema,
+            temp: &NoTempTables,
+        };
+        let temp = match query_builder::open(&text, mode, &ctx) {
+            Ok(o) => available_tables::temp_tables(&o, stmt),
+            Err(_) => {
+                return Err(HostError::not_implemented(
+                    "ЗапросВыбораСхемыЗапроса",
+                    "ДоступныеТаблицы: незавершённый пакет",
+                )
+                .into());
+            }
+        };
+        if temp.is_empty() {
+            return Ok(database);
+        }
+        let mut groups = (*database).clone();
+        groups.push(TableGroup {
+            presentation: match schema.script() {
+                ScriptVariant::Russian => "Временные таблицы",
+                ScriptVariant::English => "Temporary tables",
+            }
+            .to_owned(),
+            tables: temp,
+        });
+        Ok(Rc::new(groups))
     }
 
     pub(crate) fn set_text(&self, ex: &mut Execution, text: &str) -> CallResult<()> {
@@ -186,9 +245,9 @@ fn op_error(ex: &Execution, e: OpError, expr: Option<&str>, script: ScriptVarian
         OpError::LastOperator => {
             HostError::not_implemented("ОператорыСхемыЗапроса", "Удалить: последний оператор")
         }
-        OpError::AliasTaken(a) => HostError::not_implemented(
-            "ИсточникиСхемыЗапроса",
-            &format!("Добавить: псевдоним уже занят ({a})"),
+        OpError::AliasTaken(_) => HostError::text(
+            "Неверное или повторяющееся имя таблицы.",
+            "Invalid or duplicate table name.",
         ),
         OpError::NotRoot(a) | OpError::Cycle(a) => HostError::not_implemented(
             "СоединенияИсточникаЗапросаСхемыЗапроса",

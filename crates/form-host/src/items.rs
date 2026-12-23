@@ -23,6 +23,7 @@ pub struct ItemObject {
     list: Option<ListState>,
     choices: Vec<crate::described::ChoiceItem>,
     described_choices: RefCell<Option<Vec<(Value, String, bool)>>>,
+    collapse: Collapse,
     log: RefCell<Vec<(String, Value)>>,
     actions: RefCell<Vec<(String, String)>>,
     colors: (bool, bool),
@@ -281,6 +282,7 @@ pub(crate) fn dynamic_list(
         }),
         choices: Vec::new(),
         described_choices: RefCell::new(None),
+        collapse: Collapse::default(),
         log: RefCell::new(Vec::new()),
         actions: RefCell::new(Vec::new()),
         colors: (false, false),
@@ -754,6 +756,7 @@ fn make_predefined_context_menu(
         list: None,
         choices: Vec::new(),
         described_choices: RefCell::new(None),
+        collapse: Collapse::default(),
         log: RefCell::new(Vec::new()),
         actions: RefCell::new(Vec::new()),
         colors: (false, false),
@@ -838,6 +841,7 @@ fn make(
                 .find(|(c, _)| c.kind == ItemKind::ContextMenu);
             if let Some((c, o)) = filled
                 && c.props.autofill != Some(false)
+                && !extra.menu_filled
                 && cm_autofill_unobserved(&item.kind)
             {
                 o.autofill_menu.set(true);
@@ -873,6 +877,11 @@ fn make(
         list: None,
         choices: extra.choices.clone(),
         described_choices: RefCell::new(None),
+        collapse: Collapse {
+            behavior: extra.behavior.clone(),
+            collapsed: std::cell::Cell::new(extra.collapsed),
+            changed: std::cell::Cell::new(false),
+        },
         log: RefCell::new(Vec::new()),
         actions: RefCell::new(Vec::new()),
         colors: (extra.back_color, extra.text_color),
@@ -1022,7 +1031,19 @@ impl ItemsObject {
         let allowed_child = match parent_class {
             1 => true,
             2 => matches!(type_name, "КнопкаФормы" | "ГруппаФормы"),
-            3 => matches!(type_name, "ПолеФормы" | "ГруппаФормы"),
+            3 => {
+                type_name == "ПолеФормы"
+                    || type_name == "ГруппаФормы"
+                        && !parent_obj.as_ref().is_some_and(|p| {
+                            p.current_kind() == ItemKind::ColumnGroup
+                                && p.prop("Группировка").is_some_and(|v| {
+                                    matches!(
+                                        bsl_stdlib::api::system_enum_names(&v),
+                                        Some((_, "InCell"))
+                                    )
+                                })
+                        })
+            }
             4 => type_name == "ГруппаФормы",
             _ => false,
         };
@@ -1119,6 +1140,7 @@ impl ItemsObject {
             list: None,
             choices: Vec::new(),
             described_choices: RefCell::new(None),
+            collapse: Collapse::default(),
             log: RefCell::new(Vec::new()),
             actions: RefCell::new(Vec::new()),
             colors: (false, false),
@@ -1702,6 +1724,13 @@ fn described_choice(
     })
 }
 
+#[derive(Default)]
+struct Collapse {
+    behavior: Option<String>,
+    collapsed: std::cell::Cell<bool>,
+    changed: std::cell::Cell<bool>,
+}
+
 pub(crate) const ACTION_CHANGE: &str = "#Действие:";
 pub(crate) const CHOICE_LIST_CHANGE: &str = "#СписокВыбора";
 
@@ -1896,6 +1925,55 @@ impl ItemObject {
     fn live_parent_class(&self) -> u8 {
         let parent = self.parent.borrow().upgrade();
         container_class(parent.as_deref())
+    }
+
+    fn set_collapsed(&self, hide: bool) -> CallResult<()> {
+        match self.group_behavior().as_str() {
+            "Collapsible" if self.created.is_none() => {
+                if self.collapse.collapsed.replace(hide) != hide {
+                    self.collapse.changed.set(true);
+                }
+                Ok(())
+            }
+            "Usual" | "Auto" => Ok(()),
+            b => Err(HostError::not_implemented(
+                "ГруппаФормы",
+                &format!(
+                    "{} (Поведение {b}{})",
+                    if hide {
+                        "Скрыть"
+                    } else {
+                        "Показать"
+                    },
+                    if self.created.is_some() {
+                        ", группа добавлена кодом"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+            .into()),
+        }
+    }
+
+    fn group_behavior(&self) -> String {
+        self.prop("Поведение")
+            .as_ref()
+            .and_then(bsl_stdlib::api::system_enum_names)
+            .map(|(_, n)| n.to_string())
+            .or_else(|| self.collapse.behavior.clone())
+            .unwrap_or_else(|| "Auto".to_string())
+    }
+
+    pub(crate) fn take_collapse_change(&self) -> Option<bool> {
+        self.collapse
+            .changed
+            .replace(false)
+            .then(|| self.collapse.collapsed.get())
+    }
+
+    pub(crate) fn set_collapsed_from_client(&self, collapsed: bool) {
+        self.collapse.collapsed.set(collapsed);
     }
 
     pub(crate) fn has_described_choices(&self) -> bool {
@@ -2375,6 +2453,18 @@ impl HostObject for ItemObject {
                     list.ops.set(ops);
                 }
                 Ok(Value::Undefined)
+            }
+            Some(method @ ("Скрыть" | "Показать")) if self.is_type("ГруппаФормы") =>
+            {
+                self.set_collapsed(method == "Скрыть")?;
+                Ok(Value::Undefined)
+            }
+            Some("Скрыта") if self.is_type("ГруппаФормы") => {
+                match self.group_behavior().as_str() {
+                    "Collapsible" => Ok(Value::Bool(self.collapse.collapsed.get())),
+                    "Usual" | "Auto" => Ok(Value::Bool(false)),
+                    _ => Err(refuse(t, k).into()),
+                }
             }
             Some("ПолучитьДействие") => {
                 let event = args::text(ex, args, 0)?;

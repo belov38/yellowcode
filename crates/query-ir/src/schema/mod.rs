@@ -943,6 +943,7 @@ impl<'a> Builder<'a> {
         let mut schedule_version = Fnv(version);
         hash_sorted(&self.schedules, &mut schedule_version);
         hash_sorted(&self.bases, &mut schedule_version);
+        schedule_version.write_u32(self.cfg.compatibility_mode().0);
         Ok(QuerySchema {
             version: schedule_version.finish(),
             schedules: self.schedules,

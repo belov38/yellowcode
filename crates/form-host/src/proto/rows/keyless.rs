@@ -1,0 +1,465 @@
+use super::*;
+use crate::proto::dlist::keyless as list;
+
+const OPENING: usize = 42;
+const KEY: &str = "СтрокаДинамическогоСписка.ГруппировкаСтроки";
+const ROW_KEY: &str = "4cd6d657-e62c-48ea-b49b-b0732e7994ac";
+
+struct Rows {
+    shape: Shape,
+    key: RowField,
+    key_fields: Vec<RowField>,
+    several: bool,
+    fields: Vec<RowField>,
+    rows: Vec<Vec<(String, Value)>>,
+}
+
+fn field(
+    cfg: &Configuration,
+    id: u32,
+    name: &str,
+    td: &md_model::TypeDescription,
+) -> Result<RowField, QueryError> {
+    Ok(RowField {
+        id,
+        en: name.to_string(),
+        ru: name.to_string(),
+        pattern: pattern_of_type(cfg, td)?,
+        service: false,
+        column: Some(name.to_string()),
+        cell: cell_of_type(cfg, td)?,
+    })
+}
+
+fn read(
+    app: &Application,
+    ex: &mut Execution,
+    l: &list::Source,
+    value: &Value,
+) -> Result<Rows, QueryError> {
+    let cfg: &Configuration = &app.model().config;
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::super::exc_text(&e));
+    let same = |a: &str, b: &str| bsl_prim::fold_name(a) == bsl_prim::fold_name(b);
+    let result = list::result(ex, l, value)?;
+    let columns = list::result_columns(ex, &result)?;
+    let typed = |name: &str| {
+        columns
+            .iter()
+            .find(|(c, _)| same(c, name))
+            .ok_or_else(|| unobserved(format!("the field {name} of a list without a main table")))
+    };
+    let mut fields = Vec::with_capacity(l.used.len());
+    for (name, id) in &l.used {
+        let (c, td) = typed(name)?;
+        fields.push(field(cfg, *id, c, td)?);
+    }
+    fields.sort_by_key(|f| super::super::dlist::collation_key(&f.ru));
+    let next = l.used.iter().map(|(_, id)| *id).max().unwrap_or(0) + 1;
+    let key_fields = l
+        .key_fields
+        .iter()
+        .map(|name| {
+            let (c, td) = typed(name)?;
+            field(cfg, next, c, td)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let pattern = match key_fields.as_slice() {
+        [] => vec![BinNode::List(vec![int(CODE_NUM)])],
+        [one] if !l.several => one.pattern.clone(),
+        _ => vec![BinNode::List(vec![int(CODE_REF), guid(ROW_KEY)?])],
+    };
+    let key = RowField {
+        id: next,
+        en: KEY.to_string(),
+        ru: KEY.to_string(),
+        pattern,
+        service: true,
+        column: None,
+        cell: Cell::Num,
+    };
+    let selection = ex
+        .call_method(&result, "Выбрать", &mut [], true)
+        .map_err(code)?;
+    let mut rows = Vec::new();
+    while matches!(
+        ex.call_method(&selection, "Следующий", &mut [], true)
+            .map_err(code)?,
+        Value::Bool(true)
+    ) {
+        let mut row = Vec::with_capacity(columns.len());
+        for (c, _) in &columns {
+            row.push((c.clone(), ex.get_member(&selection, c).map_err(code)?));
+        }
+        rows.push(row);
+    }
+    Ok(Rows {
+        shape: Shape {
+            tables: ref_tables(app),
+            ..Shape::default()
+        },
+        key,
+        key_fields,
+        several: l.several,
+        fields,
+        rows,
+    })
+}
+
+#[derive(Default)]
+struct Portion {
+    forward: Vec<usize>,
+    forward_ends: (bool, bool),
+    backward: Option<Vec<usize>>,
+    backward_ends: (bool, bool),
+    not_found: bool,
+}
+
+fn portion(
+    n: usize,
+    size: usize,
+    current: Option<usize>,
+    forward: bool,
+    backward: bool,
+    with: bool,
+) -> Portion {
+    let from_end = || Portion {
+        forward: (0..n).rev().take(size).collect(),
+        forward_ends: (n < size, true),
+        ..Portion::default()
+    };
+    let Some(at) = current else {
+        if !forward {
+            return from_end();
+        }
+        return Portion {
+            forward: (0..n).take(size).collect(),
+            forward_ends: (true, n < size),
+            not_found: true,
+            ..Portion::default()
+        };
+    };
+    if at == 0 || at > n {
+        return from_end();
+    }
+    let after: Vec<usize> = (if with { at - 1 } else { at }..n).take(size).collect();
+    let before: Vec<usize> = (0..at - 1).rev().take(size).collect();
+    let (last, first) = (after.len() < size, before.len() < size);
+    if forward {
+        Portion {
+            forward: after,
+            forward_ends: (false, last),
+            backward: backward.then_some(before),
+            backward_ends: (first, false),
+            not_found: true,
+        }
+    } else {
+        Portion {
+            forward: before,
+            forward_ends: (first, false),
+            backward: Some(after),
+            backward_ends: (false, last),
+            not_found: false,
+        }
+    }
+}
+
+impl Rows {
+    fn key_cell(
+        &self,
+        ex: &mut Execution,
+        cfg: &Configuration,
+        at: usize,
+    ) -> Result<RowNode, QueryError> {
+        if self.key_fields.is_empty() {
+            return Ok(RowNode::Node(BinNode::List(vec![
+                int(CODE_NUM),
+                int(at as i128 + 1),
+            ])));
+        }
+        if !self.several
+            && let Some(f) = self.key_fields.first()
+        {
+            return self.cell(ex, cfg, f, at);
+        }
+        let mut values = vec![RowNode::Node(int(self.key_fields.len() as i128))];
+        for f in &self.key_fields {
+            values.push(RowNode::Node(text(&f.ru)));
+            values.push(self.cell(ex, cfg, f, at)?);
+        }
+        Ok(RowNode::List(vec![
+            RowNode::Node(int(CODE_REF)),
+            RowNode::Node(guid(ROW_KEY)?),
+            RowNode::List(values),
+        ]))
+    }
+
+    fn cell(
+        &self,
+        ex: &mut Execution,
+        cfg: &Configuration,
+        f: &RowField,
+        at: usize,
+    ) -> Result<RowNode, QueryError> {
+        let row = self.rows.get(at).map(Vec::as_slice).unwrap_or_default();
+        let v = f
+            .column
+            .as_deref()
+            .and_then(|c| col(row, c))
+            .cloned()
+            .unwrap_or(Value::Undefined);
+        plain_cell(ex, cfg, &self.shape, &f.cell, &v)
+    }
+
+    fn rows_data(
+        &self,
+        out: &mut String,
+        ex: &mut Execution,
+        cfg: &Configuration,
+        at: &[usize],
+    ) -> Result<(), QueryError> {
+        if at.is_empty() {
+            return Ok(());
+        }
+        let mut cells = vec![RowNode::Node(int(0)), RowNode::Node(int(at.len() as i128))];
+        for &k in at {
+            let mut row = vec![self.key_cell(ex, cfg, k)?];
+            for f in &self.fields {
+                row.push(self.cell(ex, cfg, f, k)?);
+            }
+            cells.push(RowNode::List(row));
+        }
+        leaf(
+            out,
+            "rowsData",
+            &[],
+            &base64_lines(&encode_rows(&RowNode::List(cells))?),
+        );
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        out: &mut String,
+        ex: &mut Execution,
+        cfg: &Configuration,
+        p: &Portion,
+    ) -> Result<(), QueryError> {
+        let ends = |(fif, lil): (bool, bool)| {
+            [("fif", fif), ("lil", lil)]
+                .into_iter()
+                .filter(|(_, on)| *on)
+                .map(|(n, _)| (n, "true"))
+                .collect::<Vec<(&str, &str)>>()
+        };
+        let mut a = ends(p.forward_ends);
+        a.push(("key", KEY));
+        open(out, "forward", &a, false);
+        leaf(out, "dataName", &[], "DynamicListRow");
+        let described: Vec<RowField> = std::iter::once(&self.key)
+            .chain(&self.fields)
+            .cloned()
+            .collect();
+        let dd = descr_data_of(&described);
+        leaf(out, "dataDescrData", &[], &base64_lines(&dd));
+        leaf(out, "dataDescrDigest", &[], &descr_digest(&dd));
+        self.rows_data(out, ex, cfg, &p.forward)?;
+        end(out, "forward");
+        match &p.backward {
+            Some(at) => {
+                open(out, "backward", &ends(p.backward_ends), false);
+                self.rows_data(out, ex, cfg, at)?;
+                end(out, "backward");
+            }
+            None => leaf(out, "backward", &[("intentionallyEmpty", "true")], ""),
+        }
+        let shown: Vec<Row> = p
+            .forward
+            .iter()
+            .chain(p.backward.iter().flatten())
+            .filter_map(|&k| self.rows.get(k))
+            .map(|cells| Row {
+                cells: cells.clone(),
+                key: None,
+                parent: None,
+            })
+            .collect();
+        let shape = Shape {
+            fields: self
+                .fields
+                .iter()
+                .chain(&self.key_fields)
+                .cloned()
+                .collect(),
+            ..Shape::default()
+        };
+        let mut items = Vec::new();
+        column_refs(
+            ex,
+            cfg,
+            &shape,
+            &shown.iter().collect::<Vec<_>>(),
+            &mut items,
+        )?;
+        write_sorted_refs(out, items);
+        Ok(())
+    }
+}
+
+pub(crate) fn write_dsfd(
+    out: &mut String,
+    app: &Application,
+    ex: &mut Execution,
+    l: &list::Source,
+    value: &Value,
+    table: i32,
+) -> Result<(), QueryError> {
+    let rows = read(app, ex, l, value)?;
+    let id = table.to_string();
+    open(out, "dsfd", &[("id", &id)], false);
+    open(
+        out,
+        "answer",
+        &[
+            (
+                "xmlns:dl",
+                "http://v8.1c.ru/8.2/managed-application/dynamic-list",
+            ),
+            ("level", "-1"),
+            ("notFound", "true"),
+        ],
+        false,
+    );
+    let p = portion(rows.rows.len(), OPENING, None, true, false, false);
+    rows.write(out, ex, &app.model().config, &p)?;
+    leaf(out, "normalizeKeys", &[], "false");
+    out.push_str("</answer></dsfd>");
+    Ok(())
+}
+
+pub(super) fn answer(
+    app: &Application,
+    ex: &mut Execution,
+    l: &list::Source,
+    value: &Value,
+    ask: &ListAsk,
+) -> Result<String, QueryError> {
+    let refuse = |what: &str| {
+        unobserved(format!(
+            "dlist of a list with a query of its own without a main table: {what}"
+        ))
+    };
+    if ask.search.is_some() || ask.ftext.is_some() {
+        return Err(refuse("a search"));
+    }
+    if ask.level != -1
+        || ask.parent.is_some()
+        || ask.current.is_some()
+        || ask.check_cp
+        || !ask.sort_tuples.is_empty()
+        || !(ask.forward || ask.backward)
+        || (ask.forward && ask.backward && ask.after.is_none())
+    {
+        return Err(refuse("the rows of a tree or of a group"));
+    }
+    if (ask.after.is_some() || !ask.checks.is_empty()) && !l.key_fields.is_empty() {
+        return Err(refuse("a position by its key"));
+    }
+    let number = |v: &str| {
+        v.parse::<usize>()
+            .map_err(|_| refuse(&format!("the row of the number {v}")))
+    };
+    let current = ask.after.as_deref().map(number).transpose()?;
+    if ask.user_settings.iter().any(|p| p.items != 0)
+        || ask.fixed_filter.as_ref().is_some_and(|f| !f.is_empty())
+        || !ask.user_data_params.is_empty()
+        || ask
+            .settings_data_params
+            .as_ref()
+            .is_some_and(|p| !p.is_empty())
+    {
+        return Err(refuse("the settings the client changed"));
+    }
+    if let Some(fixed) = &ask.fixed_data_params {
+        patch_list_data_params_slot(ex, value, super::super::dlist::DataParamSlot::Fixed, fixed)?;
+    }
+    let rows = read(app, ex, l, value)?;
+    let n = rows.rows.len();
+    let p = portion(
+        n,
+        ask.page,
+        current,
+        ask.forward,
+        ask.backward,
+        ask.include_current,
+    );
+    let mut out = String::from(super::super::xml::PROLOG);
+    let shape = Shape {
+        request_namespaces: ask.namespaces.clone(),
+        ..Shape::default()
+    };
+    open_response(&mut out, &shape, "-1", p.not_found);
+    rows.write(&mut out, ex, &app.model().config, &p)?;
+    let mut checked = false;
+    for (tag, ty, v) in &ask.checks {
+        if (1..=n).contains(&number(v)?) {
+            leaf(&mut out, tag, &[("xsi:type", ty)], v);
+            checked |= tag == "checkC";
+        }
+    }
+    if let Some(at) = current.filter(|at| !checked && (1..=n).contains(at)) {
+        leaf(
+            &mut out,
+            "checkC",
+            &[("xsi:type", "xs:decimal")],
+            &at.to_string(),
+        );
+    }
+    leaf(&mut out, "normalizeKeys", &[], "false");
+    out.push_str("</response>");
+    Ok(out)
+}
+
+impl ListRef {
+    pub(crate) fn of_query(
+        form: brace::Guid,
+        attr: &str,
+        table: i32,
+        restricted: bool,
+        no_auto_fill: bool,
+    ) -> ListRef {
+        ListRef {
+            cond: Vec::new(),
+            probe_values: Vec::new(),
+            no_auto_fill: std::cell::Cell::new(no_auto_fill),
+            own_query: None,
+            table,
+            main: String::new(),
+            used: Default::default(),
+            hidden: Default::default(),
+            picture: false,
+            manual: Some(ManualRef {
+                form,
+                attr: attr.to_string(),
+            }),
+            appearance: Vec::new(),
+            open_filter: Vec::new(),
+            group_field: None,
+            form,
+            attr: attr.to_string(),
+            dlp: String::new(),
+            quick: Default::default(),
+            restricted,
+            user_order: Default::default(),
+            user_parts: Default::default(),
+            user_filter: Default::default(),
+            user_settings_xml: Default::default(),
+            variant_xml: Default::default(),
+            sent_version: Default::default(),
+            from_pool: false,
+            chars: Vec::new(),
+            code_query: Default::default(),
+            opened_flat: false,
+            opened_tree: false,
+        }
+    }
+}
