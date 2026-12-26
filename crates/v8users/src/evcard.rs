@@ -47,7 +47,7 @@ fn algorithm_name(code: u32) -> Option<&'static str> {
     })
 }
 
-fn run_mode(code: u32) -> Option<&'static str> {
+pub fn run_mode(code: u32) -> Option<&'static str> {
     match code {
         2 => Some("Авто"),
         1 => Some("УправляемоеПриложение"),

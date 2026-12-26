@@ -10,6 +10,9 @@ const T_UUID: &str = "FC01B5DF-97FE-449B-83D4-218A090E681E";
 const T_STRUCTURE: &str = "4238019D-7E49-4FC9-91DB-B6B951D5CF8E";
 const T_MAP: &str = "3D48FEAE-A9C6-4C5A-A099-9EB6477630C6";
 const T_ARRAY: &str = "51E7A0D2-530B-11D4-B98A-008048DA3034";
+const T_FIXED_ARRAY: &str = "4500381B-DB30-4A10-9DB4-990038032ACF";
+const T_FIXED_STRUCTURE: &str = "3EE983D7-ACE7-40F9-BB7E-2E916FCDDD56";
+const T_ERROR: &str = "5516DA10-4560-4225-A10A-F81C0C3226A3";
 
 const MAX_DEPTH: usize = 64;
 
@@ -19,9 +22,14 @@ fn unobserved(what: &str) -> String {
     format!("ОтправитьУведомление: {what} (не наблюдалось)")
 }
 
-pub type TypeName<'a> = &'a dyn Fn(&Value) -> String;
+pub(super) struct Names<'a> {
+    pub of_type: &'a dyn Fn(&Value) -> String,
+    pub error: &'a dyn Fn(&bsl_vm::ErrorInfo) -> String,
+}
 
-pub fn notification_json(key: &str, data: &Value, ty: TypeName) -> Res<String> {
+type TypeName<'a> = &'a Names<'a>;
+
+pub(super) fn notification_json(key: &str, data: &Value, ty: TypeName) -> Res<String> {
     let mut out = String::new();
     out.push_str("{\"Value\":{\"#Value\":\"");
     out.push_str(T_KEY_AND_VALUE);
@@ -83,12 +91,14 @@ fn value(out: &mut String, v: &Value, depth: usize, ty: TypeName) -> Res<&'stati
         return Ok(T_UUID);
     }
     if let Some(fields) = bsl_stdlib::structure_fields(v) {
-        if bsl_stdlib::is_fixed_structure(v) {
-            return Err(unobserved("ФиксированнаяСтруктура в данных"));
-        }
+        let of = if bsl_stdlib::is_fixed_structure(v) {
+            T_FIXED_STRUCTURE
+        } else {
+            T_STRUCTURE
+        };
         if fields.is_empty() {
             out.push_str("{}");
-            return Ok(T_STRUCTURE);
+            return Ok(of);
         }
         out.push_str("{\"Property\":[");
         for (i, (k, x)) in fields.iter().enumerate() {
@@ -102,7 +112,7 @@ fn value(out: &mut String, v: &Value, depth: usize, ty: TypeName) -> Res<&'stati
             out.push('}');
         }
         out.push_str("]}");
-        return Ok(T_STRUCTURE);
+        return Ok(of);
     }
     if let Some(pairs) = bsl_stdlib::map_pairs(v) {
         if bsl_stdlib::is_fixed_map(v) {
@@ -130,28 +140,44 @@ fn value(out: &mut String, v: &Value, depth: usize, ty: TypeName) -> Res<&'stati
         return Ok(T_MAP);
     }
     if let Some(items) = bsl_stdlib::array_items(v) {
-        if bsl_stdlib::is_fixed_array(v) {
-            return Err(unobserved("ФиксированныйМассив в данных"));
-        }
+        let of = if bsl_stdlib::is_fixed_array(v) {
+            T_FIXED_ARRAY
+        } else {
+            T_ARRAY
+        };
         if items.is_empty() {
             out.push_str("{}");
-            return Ok(T_ARRAY);
+            return Ok(of);
         }
-        let mut values = String::new();
-        for (i, x) in items.iter().enumerate() {
-            let Value::String(s) = x else {
-                return Err(unobserved("элемент массива не строкой"));
-            };
-            if i > 0 {
-                values.push(',');
+        if depth >= MAX_DEPTH {
+            return Err(unobserved("данные такой вложенности"));
+        }
+        let (mut types, mut values) = (Vec::new(), Vec::new());
+        for x in &items {
+            if matches!(x, Value::Undefined) {
+                types.push("undefined");
+                values.push("undefined".to_owned());
+                continue;
             }
-            string(&mut values, &text(s)?)?;
+            let mut one = String::new();
+            types.push(value(&mut one, x, depth + 1, ty)?);
+            values.push(one);
         }
-        let types = vec![format!("\"{T_STRING}\""); items.len()].join(",");
-        out.push_str(&format!("{{\"#Value\":[{types}],\"Value\":[{values}]}}"));
-        return Ok(T_ARRAY);
+        out.push('{');
+        if types.iter().any(|t| *t != "undefined") {
+            out.push_str(&format!("\"#Value\":[\"{}\"],", types.join("\",\"")));
+        }
+        out.push_str(&format!("\"Value\":[{}]}}", values.join(",")));
+        return Ok(of);
     }
-    Err(unobserved(&format!("значение типа {} в данных", ty(v))))
+    if let Some(info) = bsl_vm::error_info_of(v) {
+        out.push_str(&(ty.error)(&info));
+        return Ok(T_ERROR);
+    }
+    Err(unobserved(&format!(
+        "значение типа {} в данных",
+        (ty.of_type)(v)
+    )))
 }
 
 fn number(out: &mut String, n: &bsl_prim::Number) -> Res<()> {
@@ -178,21 +204,15 @@ pub(super) fn text(s: &bsl_prim::Str) -> Res<String> {
 }
 
 fn string(out: &mut String, s: &str) -> Res<()> {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            c if (c as u32) < 0x20 => {
-                return Err(unobserved(&format!(
-                    "управляющий символ U+{:04X} в строке",
-                    c as u32
-                )));
-            }
-            c => out.push(c),
-        }
+    if let Some(c) = s
+        .chars()
+        .find(|c| *c < ' ' && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return Err(unobserved(&format!(
+            "управляющий символ U+{:04X} в строке",
+            u32::from(c)
+        )));
     }
-    out.push('"');
+    crate::raised::json_string(s, out);
     Ok(())
 }

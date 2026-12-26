@@ -1,6 +1,6 @@
 use super::storage::{is_storage_type, value_storage_bytes, value_storage_from_bytes};
 use crate::values::{
-    binary_data_bytes, new_binary_data, new_uuid, parse_uuid, uuid_bytes, uuid_string,
+    binary_data_bytes, new_binary_data, new_uuid, read_uuid, uuid_bytes, uuid_string,
 };
 use bsl_prim::Str;
 use bsl_vm::{AppXdto, CallResult, Exception, Execution, HostError, HostObject, TypeId, Value};
@@ -130,7 +130,7 @@ pub(crate) fn xml_value(ex: &mut Execution, t: TypeId, text: &[u16]) -> Option<C
         return Some(from_base64(ex, text));
     }
     if t == TypeId::of_catalog(crate::collections::types().uuid) {
-        return Some(match parse_uuid(text) {
+        return Some(match read_uuid(text) {
             Some(b) => Ok(new_uuid(b)),
             None => Err(conversion().into()),
         });

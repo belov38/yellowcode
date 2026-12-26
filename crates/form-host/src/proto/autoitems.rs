@@ -3462,6 +3462,7 @@ pub(crate) struct TableItems {
     pub refused: Option<String>,
     pub source_bar: Vec<AutoItem>,
     pub source_group: Option<String>,
+    pub source_first: bool,
     pub menu_groups: Vec<(String, Vec<AutoItem>)>,
     pub menu_globals: Vec<(String, Vec<AutoItem>)>,
 }
@@ -3688,16 +3689,22 @@ fn list_table_bar(
         out.push(Some(AutoItem::hidden(format!("{name}ОбновитьСкрытая"))));
     }
     if (catalog || coa) && hierarchical {
-        out.push(g(
-            "РежимПросмотра",
-            "Popup",
-            "Режим просмотра",
-            vec![
-                b("ИерархическийСписок", "HierarchicalList"),
-                b("Список", "List"),
-                b("Дерево", "Tree"),
-            ],
-        ));
+        out.push(
+            g(
+                "РежимПросмотра",
+                "Popup",
+                "Режим просмотра",
+                vec![
+                    b("ИерархическийСписок", "HierarchicalList"),
+                    b("Список", "List"),
+                    b("Дерево", "Tree"),
+                ],
+            )
+            .map(|a| AutoItem {
+                picture: Some("v8res://basic/_lineItemFolderFill.zip"),
+                ..a
+            }),
+        );
         out.extend([
             b("ПеренестиЭлемент", "MoveItem"),
             b("УровеньВниз", "LevelDown"),
@@ -4003,6 +4010,7 @@ fn list_table_items(
         menu_groups: Vec::new(),
         menu_globals: Vec::new(),
         source_group: None,
+        source_first: false,
     }
 }
 
@@ -4727,6 +4735,7 @@ fn list_table_items_85(
         menu_groups: Vec::new(),
         menu_globals: Vec::new(),
         source_group: None,
+        source_first: false,
     }
 }
 
@@ -4812,6 +4821,7 @@ pub(crate) struct TableShape {
     pub taken_names: std::collections::HashSet<String>,
     pub sc_low: bool,
     pub source_own: Option<Vec<String>>,
+    pub source_first: bool,
     pub menu_groups: Vec<String>,
 }
 
@@ -5023,6 +5033,17 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
     if matches!(s.data, TableData::DynamicList { .. }) && !s.change_row_set {
         drop_denied(&mut items.context_menu, &prefixes, FIXED_ROWS);
         drop_denied(&mut items.bar, &prefixes, FIXED_ROWS);
+    }
+    if s.source_first && !items.source_bar.is_empty() {
+        if s.search_first {
+            items.refused = Some(format!(
+                "a group with the command source Item.{name} and a search control before the table"
+            ));
+        }
+        let mut taken = std::collections::HashSet::new();
+        uniquify(&mut items.source_bar, &mut taken);
+        uniquify(&mut items.bar, &mut taken);
+        uniquify(&mut items.search_control, &mut taken);
     }
     let commands: &[(&str, &str)] = if matches!(s.data, TableData::DynamicList { .. }) {
         LIST_COMMANDS

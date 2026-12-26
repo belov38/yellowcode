@@ -1,4 +1,4 @@
-import { createEditor, replaceText, goToLine, cm } from "../editor.js";
+import { createEditor, replaceText, goToLine, cm, runShortcut } from "../editor.js";
 import { el, fill, clear, append } from "../dom.js";
 import { xget, xpost, isErrorOut } from "./net.js";
 import { createTable, PAGE } from "./table.js";
@@ -194,7 +194,7 @@ function buildConsole(win, host, info) {
   let explainSeq = 0;
   let stopRequested = false;
 
-  const runBtn = el("button", { class: "btn xq-run", type: "button", title: "Ctrl+Enter", onclick: () => run() }, tx("Выполнить", "Run"));
+  const runBtn = el("button", { class: "btn xq-run", type: "button", title: runShortcut, onclick: () => run() }, tx("Выполнить", "Run"));
   const stopBtn = el("button", { class: "btn xq-stop", type: "button", disabled: true, onclick: () => stop() }, tx("Остановить", "Stop"));
   const planBtn = el("button", { class: "btn xq-plan-btn", type: "button", onclick: () => explain() }, tx("План", "Plan"));
   const mode = el("select", { class: "xq-mode", "aria-label": tx("Режим", "Mode") },

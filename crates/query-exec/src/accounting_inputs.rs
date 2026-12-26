@@ -15,8 +15,10 @@ pub(crate) fn clone_register_step_without_chart(step: &RegisterRowsL) -> Registe
                 dims: a.dims.clone(),
                 resources: a.resources.clone(),
                 date: a.date,
+                end: a.end,
                 period: a.period,
                 account_cond_kind: a.account_cond_kind,
+                accounts_read: a.accounts_read,
                 chart_layout: a.chart_layout,
                 chart_input: None,
                 ext1: a.ext1.clone(),
@@ -44,8 +46,12 @@ pub(crate) fn clone_register_step_without_chart(step: &RegisterRowsL) -> Registe
                     periodic: a.periodic,
                     need_opening: a.need_opening,
                     need_turnovers: a.need_turnovers,
+                    months_of_totals: a.months_of_totals,
+                    turnovers_read: a.turnovers_read,
                     correspondence: a.correspondence,
                     record_kind: a.record_kind,
+                    account_cond_kind: a.account_cond_kind,
+                    accounts_read: a.accounts_read,
                     account_filter: a.account_filter.clone(),
                 },
             )
@@ -87,6 +93,7 @@ pub(crate) fn walk<'a>(
             | PExpr::Refs { l: x, .. }
             | PExpr::Cast { x, .. }
             | PExpr::TypeOf { x, .. }
+            | PExpr::TypeOrder { x, .. }
             | PExpr::PredefName { x, .. }
             | PExpr::StoredSize { x, .. } => expr(x, d, f)?,
             PExpr::Arith { first, steps, .. } => {

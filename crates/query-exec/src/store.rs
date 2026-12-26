@@ -129,6 +129,10 @@ impl<'a> StoreSource<'a> {
 }
 
 impl DataSource for StoreSource<'_> {
+    fn collated_indexes(&self) -> bool {
+        self.txn.collated_indexes()
+    }
+
     fn map(&self) -> &StorageMap {
         self.map
     }

@@ -34,7 +34,7 @@ pub(crate) fn details_address(cfg: &md_model::Configuration, o: &Opened) -> Opti
 }
 
 fn form_prop(text: &str, name: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(text).ok()?;
+    let doc = xml_tree::parse(text).ok()?;
     doc.root_element()
         .children()
         .find(|n| n.tag_name().name() == name)

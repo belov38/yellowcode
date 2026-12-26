@@ -21,6 +21,7 @@ query = { path = "../query" }
 query-builder = { path = "../query-builder" }
 query-syntax = { path = "../query-syntax" }
 sheet-doc = { path = "../sheet-doc" }
+xml-tree = { path = "../xml-tree" }
 
 [lints.clippy]
 dbg_macro = "warn"

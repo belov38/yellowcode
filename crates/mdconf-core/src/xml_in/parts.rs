@@ -161,6 +161,26 @@ impl<'a> Context<'a> {
         })
     }
 }
+
+pub fn parse_rights_standalone(
+    cfg: &Configuration,
+    bytes: &[u8],
+    path: &Path,
+) -> Result<crate::parts::Rights> {
+    let origin = XmlOrigin::new(XmlFormat::V2_21);
+    let opts = PartsOptions::default();
+    let mut cx = Context::new(&origin, cfg, &opts)?;
+    if !cfg.settings.name.is_empty() {
+        cx.names
+            .entry(format!("Configuration.{}", cfg.settings.name))
+            .or_insert(cfg.id);
+    }
+    let arena = cx.arena(path, bytes)?;
+    let root = arena
+        .root()
+        .ok_or_else(|| err(path, "missing rights root"))?;
+    super::part_rights::read(&cx, root, path)
+}
 pub(super) fn text<'a>(n: N<'a, '_>, tag: &str) -> &'a str {
     n.children()
         .find(|c| c.local() == tag)

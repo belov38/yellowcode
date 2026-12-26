@@ -332,7 +332,7 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
     let Some(text) = text_arc.as_deref() else {
         return out;
     };
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return out;
     };
     let root = doc.root_element();

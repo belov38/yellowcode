@@ -386,7 +386,7 @@ fn presentation_fmt(ex: &mut Execution, v: &Value) -> Result<String, QueryError>
                 Value::String(s) => s.to_string_lossy(),
                 _ => String::new(),
             };
-            let doc = roxmltree::Document::parse(&xml)
+            let doc = xml_tree::parse(&xml)
                 .map_err(|e| QueryError::Unobserved(format!("FormattedString XDTO: {e}")))?;
             Ok(doc.root_element().text().unwrap_or("").to_string())
         }
@@ -473,8 +473,7 @@ pub fn query_with(
     ends: usize,
 ) -> Result<(String, String), QueryError> {
     let text = parse_xml(body)?;
-    let doc = roxmltree::Document::parse(&text)
-        .map_err(|e| QueryError::Request(format!("gsQuery: {e}")))?;
+    let doc = xml_tree::parse(&text).map_err(|e| QueryError::Request(format!("gsQuery: {e}")))?;
     let root = doc.root_element();
     let pattern = root.attribute("pattern").unwrap_or("").to_string();
     let id = root
@@ -583,8 +582,7 @@ xmlns:v8=\"{NS_V8}\" xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
 
 pub fn fetch_id(body: &[u8]) -> Result<String, QueryError> {
     let text = parse_xml(body)?;
-    let doc = roxmltree::Document::parse(&text)
-        .map_err(|e| QueryError::Request(format!("gsFetch: {e}")))?;
+    let doc = xml_tree::parse(&text).map_err(|e| QueryError::Request(format!("gsFetch: {e}")))?;
     doc.root_element()
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "id")

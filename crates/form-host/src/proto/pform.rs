@@ -94,7 +94,7 @@ pub(crate) fn is_platform_like(cfg: &md_model::Configuration, form_id: &str) -> 
 }
 
 pub(crate) fn commands(f: &PlatformForm) -> Vec<(String, i32)> {
-    let Ok(doc) = roxmltree::Document::parse(f.form_xml) else {
+    let Ok(doc) = xml_tree::parse(f.form_xml) else {
         return Vec::new();
     };
     doc.descendants()

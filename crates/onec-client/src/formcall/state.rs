@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use super::coll::{CollKey, Journal, Tree};
 use super::items::Dd;
@@ -809,7 +809,7 @@ impl FormState {
         skip_own: bool,
     ) -> Result<(), FormError> {
         const WHAT: &str = "logForm/call";
-        let doc = Document::parse(body).map_err(|e| shape(WHAT, e.to_string()))?;
+        let doc = xml_tree::parse(body).map_err(|e| shape(WHAT, e.to_string()))?;
         let root = doc.root_element();
         if let Some(dd) = ws_children(root, "dd").next() {
             let mut next = Dd::read_typed(dd, types);

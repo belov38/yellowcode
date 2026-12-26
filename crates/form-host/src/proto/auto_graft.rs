@@ -1,5 +1,5 @@
 use form_model::{FormDesc, Item, ItemKind};
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 const NS_LF: &str = "http://v8.1c.ru/8.2/managed-application/logform";
 
@@ -127,7 +127,7 @@ fn find_in<'a>(desc: &'a mut FormDesc, name: &str) -> Option<&'a mut Item> {
 }
 
 pub(crate) fn graft(desc: &mut FormDesc, elements: &str) -> usize {
-    let Ok(doc) = Document::parse(elements.trim_start_matches('\u{feff}')) else {
+    let Ok(doc) = xml_tree::parse(elements.trim_start_matches('\u{feff}')) else {
         return 0;
     };
     let mut autos = Vec::new();

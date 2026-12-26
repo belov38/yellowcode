@@ -1,5 +1,5 @@
 use crate::model::Sheet;
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -69,7 +69,7 @@ pub(crate) fn write_synch(doc_xml: &str, key: &str, depth: usize) -> Result<Stri
 }
 
 fn write_with_open(open: &str, doc_xml: &str, key: &str, depth: usize) -> Result<String, String> {
-    let d = Document::parse(doc_xml).map_err(|e| e.to_string())?;
+    let d = xml_tree::parse(doc_xml).map_err(|e| e.to_string())?;
     let mut out = String::from(open);
     let _ = write!(out, "<sd:distributedKey>{key}</sd:distributedKey>");
     let root = d.root_element();
@@ -81,7 +81,7 @@ fn write_with_open(open: &str, doc_xml: &str, key: &str, depth: usize) -> Result
 }
 
 pub(crate) fn write_call_changes(doc_xml: &str, key: &str, depth: usize) -> Result<String, String> {
-    let d = Document::parse(doc_xml).map_err(|e| e.to_string())?;
+    let d = xml_tree::parse(doc_xml).map_err(|e| e.to_string())?;
     let uses_ui =
         doc_xml.contains("v8ui:") || doc_xml.contains("pal:") || doc_xml.contains("style:");
     let mut out = String::from(if uses_ui { CALL_OPEN_UI } else { CALL_OPEN });
@@ -100,7 +100,7 @@ pub(crate) fn write_compose_changes(
     depth: usize,
     whole: bool,
 ) -> Result<String, String> {
-    let d = Document::parse(doc_xml).map_err(|e| e.to_string())?;
+    let d = xml_tree::parse(doc_xml).map_err(|e| e.to_string())?;
     let (open, close) = if whole {
         (COMPOSE_WHOLE_OPEN, "</fullDocument></changes></uo:v>")
     } else {
@@ -123,7 +123,7 @@ xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8
 xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xsi:type=\"mxl:SpreadsheetDocument\">";
 
 pub(crate) fn write_ret(doc_xml: &str, tag: &str) -> Result<String, String> {
-    let d = Document::parse(doc_xml).map_err(|e| e.to_string())?;
+    let d = xml_tree::parse(doc_xml).map_err(|e| e.to_string())?;
     let mut out = format!("<{tag}{RET_ATTRS}");
     for c in d.root_element().children().filter(Node::is_element) {
         element(&mut out, c, 3, &HashMap::new(), Some("mxl"))?;
@@ -269,7 +269,7 @@ pub fn read(uo_v: &str) -> Result<Sheet, String> {
         "<w xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" {}>{uo_v}</w>",
         crate::model::NAMESPACES
     );
-    let d = Document::parse(&wrapped).map_err(|e| e.to_string())?;
+    let d = xml_tree::parse(&wrapped).map_err(|e| e.to_string())?;
     let v = d
         .root_element()
         .children()

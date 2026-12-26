@@ -36,7 +36,7 @@ pub enum RecordsDeletion {
     #[default]
     AutoDelete,
     AutoDeleteOnUnpost,
-    DontDelete,
+    AutoDeleteOff,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RecordsWriting {
@@ -86,6 +86,7 @@ pub struct Behavior {
     pub number_length: u32,
     pub number_type: CodeType,
     pub number_periodicity: NumberPeriodicity,
+    pub number_fixed: bool,
     pub numerator: Option<Uuid16>,
     pub posting: Posting,
     pub realtime_posting: Posting,
@@ -98,9 +99,11 @@ pub struct Behavior {
     pub sequences: Vec<Uuid16>,
     pub write_mode: Option<InfoRegWriteMode>,
     pub periodicity: Option<Periodicity>,
+    pub slice_totals: [bool; 2],
     pub register_type: Option<AccumRegType>,
     pub data_lock_control: DataLockControlMode,
     pub predefined_count: usize,
+    pub exchange_date: bool,
     pub correspondence: bool,
     pub action_period: bool,
     pub base_period: bool,
@@ -127,6 +130,7 @@ impl Default for Behavior {
             number_length: 0,
             number_type: CodeType::default(),
             number_periodicity: NumberPeriodicity::default(),
+            number_fixed: false,
             numerator: None,
             posting: Posting::default(),
             realtime_posting: Posting::Deny,
@@ -139,9 +143,11 @@ impl Default for Behavior {
             sequences: Vec::new(),
             write_mode: None,
             periodicity: None,
+            slice_totals: [false; 2],
             register_type: None,
             data_lock_control: DataLockControlMode::default(),
             predefined_count: 0,
+            exchange_date: false,
             correspondence: false,
             action_period: false,
             base_period: false,
@@ -233,11 +239,12 @@ const PERIODICITIES: &[(&str, Periodicity)] = &[
 ];
 
 #[allow(clippy::field_reassign_with_default)]
-pub(crate) fn parse(
+pub(crate) fn parse<'a>(
     kind: ObjKind,
     o: &MdObject,
     config_lock: DataLockControlMode,
     resolve: &dyn Fn(&MdRef) -> Option<Uuid16>,
+    numerator: &dyn Fn(&MdRef) -> Option<&'a MdObject>,
     unknown: &mut Vec<String>,
 ) -> Behavior {
     let mut b = Behavior::default();
@@ -311,10 +318,38 @@ pub(crate) fn parse(
     );
     b.order_length = number(o, "OrderLength").unwrap_or(0);
     b.action_period_use = flag(o, "ActionPeriodUse").unwrap_or(false);
-    b.number_length = number(o, "NumberLength").unwrap_or(0);
-    b.number_type = choice(o, "NumberType", CODE_TYPES, CodeType::String, unknown);
+    let numbered = match o.prop("Numerator") {
+        Some(Value::Ref(r)) if !r.name.is_empty() || r.id.is_some_and(|id| !id.is_nil()) => {
+            match numerator(r) {
+                Some(n) => {
+                    b.numerator = Some(n.id);
+                    b.check_unique = flag(n, "CheckUnique").unwrap_or(false);
+                    n
+                }
+                None => {
+                    unknown.push(format!(
+                        "{}.{}: нумератор {} не найден",
+                        o.kind.as_str(),
+                        o.name,
+                        r.name
+                    ));
+                    o
+                }
+            }
+        }
+        _ => o,
+    };
+    b.number_length = number(numbered, "NumberLength").unwrap_or(0);
+    b.number_type = choice(
+        numbered,
+        "NumberType",
+        CODE_TYPES,
+        CodeType::String,
+        unknown,
+    );
+    b.number_fixed = text(numbered, "NumberAllowedLength") == Some("Fixed");
     b.number_periodicity = choice(
-        o,
+        numbered,
         "NumberPeriodicity",
         &[
             ("Nonperiodical", NumberPeriodicity::Nonperiodical),
@@ -326,10 +361,6 @@ pub(crate) fn parse(
         NumberPeriodicity::Nonperiodical,
         unknown,
     );
-    b.numerator = match o.prop("Numerator") {
-        Some(Value::Ref(r)) => resolve(r),
-        _ => None,
-    };
     b.posting = choice(o, "Posting", POSTINGS, Posting::Allow, unknown);
     b.realtime_posting = choice(o, "RealTimePosting", POSTINGS, Posting::Deny, unknown);
     b.register_records = refs(o, "RegisterRecords", resolve);
@@ -339,7 +370,7 @@ pub(crate) fn parse(
         &[
             ("AutoDelete", RecordsDeletion::AutoDelete),
             ("AutoDeleteOnUnpost", RecordsDeletion::AutoDeleteOnUnpost),
-            ("AutoDeleteOff", RecordsDeletion::DontDelete),
+            ("AutoDeleteOff", RecordsDeletion::AutoDeleteOff),
         ],
         RecordsDeletion::AutoDelete,
         unknown,
@@ -375,6 +406,8 @@ pub(crate) fn parse(
                 Periodicity::Nonperiodical,
                 unknown,
             ));
+            b.slice_totals = ["EnableTotalsSliceLast", "EnableTotalsSliceFirst"]
+                .map(|name| flag(o, name).unwrap_or(false));
         }
         ObjKind::CalculationRegister => {
             b.periodicity = Some(choice(

@@ -60,6 +60,7 @@ pub enum Format {
     Epf,
     Erf,
     Edt,
+    Cfe,
 }
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
@@ -226,7 +227,7 @@ pub fn interrupted(error: &crate::Error) -> Option<process_containment::interrup
         .map(|error| error.kind)
 }
 
-fn display_path(path: &Path) -> String {
+pub(super) fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
@@ -358,6 +359,7 @@ fn run_edt(args: &Request, out: &mut dyn Write, observe: &mut dyn FnMut(&Step<'_
         Format::Epf => return Err(edt_direction("convert.direction.edt_epf")),
         Format::Erf => return Err(edt_direction("convert.direction.edt_erf")),
         Format::Edt => return Err(edt_direction("convert.direction.edt_edt")),
+        Format::Cfe => return Err(edt_direction("convert.direction.edt_cfe")),
     }
     if args.users_layout.is_some() || args.without_users || args.memory_limit.is_some() {
         return Err(refuse(
@@ -501,10 +503,48 @@ pub fn source_tag(kind: SourceKind) -> &'static str {
     }
 }
 
+fn run_write_cfe(
+    args: &Request,
+    out: &mut dyn Write,
+    observe: &mut dyn FnMut(&Step<'_>),
+) -> Result<i32> {
+    if args.users_layout.is_some() || args.without_users || args.memory_limit.is_some() {
+        return Err(refuse(
+            "user.args",
+            "--users-layout, --without-users and --memory-limit do not apply to building a CFE extension",
+        ));
+    }
+    note_missing_source(&args.source);
+    if !args.source.join("Configuration.xml").is_file() {
+        return Err(refuse(
+            "convert.direction.other",
+            "a CFE extension is built from a designer extension XML dump (a directory with Configuration.xml)",
+        ));
+    }
+    match std::fs::symlink_metadata(&args.output) {
+        Ok(_) => return Err(output_exists(&args.output)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    observe(&Step::Begin("write_cfe"));
+    let report = mdconf::cfe_build::build_cfe(
+        &args.source,
+        &args.output,
+        &mdconf::cfe_build::CfeBuildOptions::default(),
+    )?;
+    observe(&Step::End("write_cfe"));
+    writeln!(
+        out,
+        "XML -> CFE: {} (объектов: {}, модулей: {}, записей: {})",
+        report.extension_name, report.objects, report.modules, report.entries
+    )?;
+    Ok(0)
+}
+
 pub fn detect_source(args: &Request) -> Option<(SourceKind, PathBuf)> {
     if matches!(
         args.to,
-        Format::Xml | Format::Epf | Format::Erf | Format::Edt
+        Format::Xml | Format::Epf | Format::Erf | Format::Edt | Format::Cfe
     ) {
         return None;
     }
@@ -525,6 +565,10 @@ pub fn run_observed(
     if matches!(args.to, Format::Edt) {
         observe(&Step::Source("xml_dir"));
         return run_write_edt(&args, None, out, observe);
+    }
+    if matches!(args.to, Format::Cfe) {
+        observe(&Step::Source("xml_dir"));
+        return run_write_cfe(&args, out, observe);
     }
     if matches!(args.to, Format::Xml | Format::Epf | Format::Erf) {
         observe(&Step::Source("external"));
@@ -645,7 +689,7 @@ pub fn run_observed(
             })?;
             observe(&Step::End("write_dt"));
         }
-        Format::Xml | Format::Epf | Format::Erf | Format::Edt => {
+        Format::Xml | Format::Epf | Format::Erf | Format::Edt | Format::Cfe => {
             return Err(refuse(
                 "convert.direction.other",
                 "unsupported conversion direction",

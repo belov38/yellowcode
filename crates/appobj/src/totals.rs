@@ -1,9 +1,12 @@
 mod acc;
 mod accum;
+pub(crate) mod dim_hash;
 mod off;
+mod slice;
 
-pub(crate) use acc::{AccSide, Movements as AccMovements};
+pub(crate) use acc::{AccSide, Movements as AccMovements, check as check_accounting};
 pub(crate) use accum::{service, std_value};
+pub(crate) use slice::Slices;
 
 use crate::Application;
 use crate::model::{FieldRole, ObjId, ObjKind, StdAttr};
@@ -93,6 +96,7 @@ pub struct Change<'a> {
     pub reg: ObjId,
     pub removed: &'a [Movement],
     pub added: &'a [Movement],
+    pub over: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

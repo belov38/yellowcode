@@ -7,6 +7,7 @@ use super::xml::PROLOG;
 
 const OWNER: &str = "ДоступныеПоляКомпоновкиДанных";
 const NS_CFG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+const NS_CORE: &str = "http://v8.1c.ru/8.1/data/core";
 const NS_ENT: &str = "http://v8.1c.ru/8.1/data/enterprise";
 
 pub(crate) struct ListFields {
@@ -48,8 +49,8 @@ impl dcs_objects::FieldsHost for ListFields {
                 .map_err(|e| refused(&format!("доступные поля: {e:?}")))?
         };
         let text = xml.strip_prefix(PROLOG).unwrap_or(&xml);
-        let doc = roxmltree::Document::parse(text)
-            .map_err(|e| refused(&format!("доступные поля отбора: {e}")))?;
+        let doc =
+            xml_tree::parse(text).map_err(|e| refused(&format!("доступные поля отбора: {e}")))?;
         let mut out = Vec::new();
         for it in doc
             .root_element()
@@ -83,6 +84,12 @@ impl dcs_objects::FieldsHost for ListFields {
 }
 
 fn type_description(ex: &mut Execution, vt: roxmltree::Node<'_, '_>) -> CallResult<Value> {
+    if vt
+        .children()
+        .any(|c| c.is_element() && c.tag_name().name() == "TypeSet")
+    {
+        return type_description_of_sets(ex, vt);
+    }
     let types = ex.construct_by_name("Массив", &mut [])?;
     let mut number = Value::Undefined;
     let mut string = Value::Undefined;
@@ -105,6 +112,8 @@ fn type_description(ex: &mut Execution, vt: roxmltree::Node<'_, '_>) -> CallResu
                 let ns = if ns == NS_CFG { "" } else { ns };
                 let t = if local == "PointOfTime" && ns == NS_ENT {
                     ex.call_global("Тип", &mut [Arg::Val(Value::from("МоментВремени"))])?
+                } else if local == "Type" && ns == NS_CORE {
+                    ex.call_global("Тип", &mut [Arg::Val(Value::from("Тип"))])?
                 } else {
                     ex.call_global(
                         "ИзXMLТипа",
@@ -166,4 +175,49 @@ fn type_description(ex: &mut Execution, vt: roxmltree::Node<'_, '_>) -> CallResu
             Arg::Val(date),
         ],
     )?)
+}
+
+fn type_description_of_sets(ex: &mut Execution, vt: roxmltree::Node<'_, '_>) -> CallResult<Value> {
+    const CORE: &str = NS_CORE;
+    let mut xml = format!(
+        "<TypeDescription xmlns=\"{CORE}\" xmlns:v8=\"{CORE}\" xmlns:cfg=\"{NS_CFG}\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"v8:TypeDescription\">"
+    );
+    for c in vt.children().filter(roxmltree::Node::is_element) {
+        match c.tag_name().name() {
+            tag @ ("Type" | "TypeSet") => {
+                let name = c.text().unwrap_or("").trim();
+                let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+                let ns = c.lookup_namespace_uri(Some(prefix)).unwrap_or("");
+                let prefix = match ns {
+                    NS_CFG => "cfg",
+                    "http://www.w3.org/2001/XMLSchema" => "xs",
+                    _ => return Err(refused(&format!("тип поля {name}"))),
+                };
+                xml.push_str(&format!("<{tag}>{prefix}:"));
+                super::xml::escape(local, &mut xml);
+                xml.push_str(&format!("</{tag}>"));
+            }
+            tag => {
+                xml.push_str(&format!("<{tag}>"));
+                for q in c.children().filter(roxmltree::Node::is_element) {
+                    let q_tag = q.tag_name().name();
+                    xml.push_str(&format!("<{q_tag}>"));
+                    super::xml::escape(q.text().unwrap_or(""), &mut xml);
+                    xml.push_str(&format!("</{q_tag}>"));
+                }
+                xml.push_str(&format!("</{tag}>"));
+            }
+        }
+    }
+    xml.push_str("</TypeDescription>");
+    let reader = ex.construct_by_name("ЧтениеXML", &mut [])?;
+    ex.call_method(
+        &reader,
+        "УстановитьСтроку",
+        &mut [Arg::Val(Value::from(xml.as_str()))],
+        false,
+    )?;
+    let serializer = ex.global_property("СериализаторXDTO")?;
+    Ok(ex.call_method(&serializer, "ПрочитатьXML", &mut [Arg::Val(reader)], true)?)
 }

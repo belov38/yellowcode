@@ -58,17 +58,10 @@ pub fn try_key_of(
             .map_err(Into::into);
     }
     if let ValueRef::Type(ty) = value {
-        let mut count = Count(0);
-        write!(count, "{ty:?}").map_err(|_| BudgetError::Overflow)?;
-        let capacity = count.0.checked_add(1).ok_or(BudgetError::Overflow)?;
-        let mut key = BudgetedVec::try_with_capacity(budget, Category::Execution, capacity)?;
-        key.try_push(9)?;
-        let mut output = KeyWriter {
-            key: &mut key,
-            error: None,
-        };
-        let result = write!(output, "{ty:?}");
-        output.finish(result)?;
+        let body = query_ir::value::type_order::type_key(ty);
+        let mut key = BudgetedVec::try_with_capacity(budget, Category::Execution, 1 + body.len())?;
+        key.try_push(7)?;
+        key.try_extend_from_slice(&body)?;
         return Ok(ManagedKey(key));
     }
     let (kind, bytes): (u8, usize) = match value {
@@ -106,7 +99,7 @@ pub fn try_key_of(
         }
         ValueRef::SysEnum(ty, index) => {
             key.try_extend_from_slice(&ty.0.to_be_bytes())?;
-            key.try_extend_from_slice(&index.to_be_bytes())?;
+            key.try_extend_from_slice(&crate::key::sys_enum_order(ty, index))?;
         }
         ValueRef::PointInTime(moment) => {
             key.try_extend_from_slice(&((moment.date.ticks() as u64) ^ (1 << 63)).to_be_bytes())?;
@@ -124,13 +117,6 @@ pub fn try_key_of(
     Ok(ManagedKey(key))
 }
 
-struct Count(usize);
-impl Write for Count {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.0 = self.0.checked_add(text.len()).ok_or(fmt::Error)?;
-        Ok(())
-    }
-}
 struct KeyWriter<'a> {
     key: &'a mut BudgetedVec<u8>,
     error: Option<BudgetError>,

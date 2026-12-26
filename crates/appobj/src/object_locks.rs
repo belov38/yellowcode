@@ -379,6 +379,24 @@ fn unlock_for_edit(
     Ok(Value::Undefined)
 }
 
+pub fn lock_form_data(
+    ex: &mut Execution,
+    reference: &Value,
+    version: Value,
+    form: Value,
+    on: bool,
+) -> CallResult<()> {
+    let app = crate::values::refs::app_of(reference)
+        .ok_or_else(|| internal("the lock of a form without a reference"))?;
+    let key = Arg::Val(reference.clone());
+    if on {
+        lock_for_edit(&app, ex, &mut [key, Arg::Val(version), Arg::Val(form)])?;
+    } else {
+        unlock_for_edit(&app, ex, &mut [key, Arg::Val(form)])?;
+    }
+    Ok(())
+}
+
 pub fn force_unlock(app: &Application, ex: &mut Execution, key_value: &Value) -> CallResult<()> {
     if matches!(key_value, Value::Undefined) {
         return Ok(());

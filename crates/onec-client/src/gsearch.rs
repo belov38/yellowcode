@@ -1,5 +1,3 @@
-use roxmltree::Document;
-
 use crate::body;
 use crate::session::{RandomSource, Session, SessionError};
 use crate::value::Value;
@@ -78,14 +76,14 @@ pub fn fetch_request(id: &str) -> String {
 
 pub fn has_more(answer: &[u8]) -> Result<bool, SessionError> {
     let text = String::from_utf8_lossy(answer);
-    let doc = Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| SessionError::Protocol(format!("gsQuery: {e}")))?;
     Ok(doc.root_element().attribute("more") == Some("true"))
 }
 
 pub fn parse_results(answer: &[u8]) -> Result<Vec<Found>, SessionError> {
     let text = String::from_utf8_lossy(answer);
-    let doc = Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| SessionError::Protocol(format!("gsFetch: {e}")))?;
     let mut out = Vec::new();
     for item in doc.root_element().children().filter(|n| {

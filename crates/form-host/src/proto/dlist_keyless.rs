@@ -75,22 +75,31 @@ pub(crate) fn columns(
         .into_iter()
         .map(|(n, _, v)| (n, v))
         .collect();
-    let result = run_query(ex, &batch, &values)?;
-    result_columns(ex, &result)
+    let cols = query_columns(ex, &batch, &values, false)?;
+    columns_of(ex, &cols)
 }
 
 pub(crate) fn result_columns(
     ex: &mut bsl_vm::Execution,
     result: &bsl_vm::Value,
 ) -> Result<Vec<(String, md_model::TypeDescription)>, QueryError> {
+    let cols = ex
+        .get_member(result, "Колонки")
+        .map_err(|e| QueryError::Code(super::super::exc_text(&e)))?;
+    columns_of(ex, &cols)
+}
+
+fn columns_of(
+    ex: &mut bsl_vm::Execution,
+    cols: &bsl_vm::Value,
+) -> Result<Vec<(String, md_model::TypeDescription)>, QueryError> {
     let code = |e: bsl_vm::Exception| QueryError::Code(super::super::exc_text(&e));
-    let cols = ex.get_member(result, "Колонки").map_err(code)?;
-    let n = count(ex, &cols)?;
+    let n = count(ex, cols)?;
     let mut out = Vec::new();
     for i in 0..n {
         let c = ex
             .call_method(
-                &cols,
+                cols,
                 "Получить",
                 &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(i as i64))],
                 true,
@@ -189,7 +198,7 @@ pub(crate) fn result(
 }
 
 fn key_of(form_text: &str, name: &str) -> (Option<String>, Vec<String>) {
-    let Ok(doc) = roxmltree::Document::parse(form_text) else {
+    let Ok(doc) = xml_tree::parse(form_text) else {
         return (None, Vec::new());
     };
     let Some(settings) = doc
@@ -474,7 +483,7 @@ pub(super) fn write(
 }
 
 fn static_query(form_text: &str, name: &str) -> bool {
-    let Ok(doc) = roxmltree::Document::parse(form_text) else {
+    let Ok(doc) = xml_tree::parse(form_text) else {
         return false;
     };
     doc.descendants()

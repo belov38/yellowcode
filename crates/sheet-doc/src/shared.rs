@@ -11,6 +11,7 @@ pub(crate) struct SharedDoc {
     props: Vec<(&'static str, SharedValue)>,
     props_changed: bool,
     source: Option<String>,
+    current: Option<(crate::model::Area, Option<String>)>,
 }
 
 struct SheetCopy {
@@ -230,6 +231,7 @@ pub(crate) fn copy(doc: &Doc) -> Option<SharedDoc> {
         props: shared_pairs(&parts.props)?,
         props_changed: parts.props_changed,
         source: parts.source.map(|s| s.to_string()),
+        current: doc.current.borrow().clone(),
     })
 }
 
@@ -359,8 +361,9 @@ impl SharedObject for SharedDoc {
         let sheet = self.sheet(ex)?;
         let props = values(ex, &self.props)?;
         let source = self.source.as_deref().map(Rc::from);
-        obj::doc_from_parts(self.ty, sheet, props, self.props_changed, source)
-            .map(|d| Value::Object(d))
-            .ok_or_else(|| ex.out_of_memory())
+        let doc = obj::doc_from_parts(self.ty, sheet, props, self.props_changed, source)
+            .ok_or_else(|| ex.out_of_memory())?;
+        doc.current.replace(self.current.clone());
+        Ok(Value::Object(doc))
     }
 }

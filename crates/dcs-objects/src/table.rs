@@ -4,7 +4,7 @@ use crate::compose::{
     no, order_items_of, resource_of, selected_kind, skipped, used,
 };
 use crate::field::{Kind, path_of};
-use bsl_prim::{Number, Str, Strength};
+use bsl_prim::Str;
 use bsl_vm::{Arg, BinOp, CallResult, CmpOp, Execution, Value};
 use sheet_doc::model::{Cell, ColumnSet, Format, FormatItem, Merge, Sheet};
 use std::collections::HashMap;
@@ -336,19 +336,22 @@ fn value_hash(v: &Value) -> Option<u64> {
         Value::Undefined => Some(mix(0, 0u8)),
         Value::Null => Some(mix(1, 0u8)),
         Value::Bool(b) => Some(mix(2, i64::from(*b))),
-        Value::Number(n) => {
-            if *n == Number::from_i64(0) {
-                Some(mix(2, 0i64))
-            } else if *n == Number::from_i64(1) {
-                Some(mix(2, 1i64))
-            } else {
-                Some(mix(3, n.to_xml_string()))
-            }
-        }
-        Value::String(s) => Some(mix(4, s.units())),
+        Value::Number(n) => Some(mix(3, n.to_xml_string())),
+        Value::String(s) => Some(mix(4, folded(s))),
         Value::Date(d) => Some(mix(5, d)),
         Value::Type(t) => Some(mix(6, t)),
         Value::Object(o) => o.boost_hash().map(|bh| mix(7, bh)),
+    }
+}
+
+fn folded(s: &Str) -> String {
+    s.to_string_lossy().trim_end_matches(' ').to_lowercase()
+}
+
+pub(crate) fn same_group(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::String(a), Value::String(b)) => folded(a) == folded(b),
+        _ => a.type_id() == b.type_id() && bsl_vm::ops::equal(a, b),
     }
 }
 
@@ -367,7 +370,7 @@ impl KeyIndex {
                     if self
                         .keys
                         .get(idx)
-                        .is_some_and(|k| bsl_vm::ops::equal(&k.value, &value))
+                        .is_some_and(|k| same_group(&k.value, &value))
                     {
                         return idx;
                     }
@@ -382,7 +385,7 @@ impl KeyIndex {
                 if self
                     .keys
                     .get(idx)
-                    .is_some_and(|k| bsl_vm::ops::equal(&k.value, &value))
+                    .is_some_and(|k| same_group(&k.value, &value))
                 {
                     return idx;
                 }
@@ -664,67 +667,16 @@ pub(crate) fn sorted(ex: &mut Execution, keys: &[Key], axis: &Axis) -> CallResul
     if keys.len() <= 1 {
         return Ok((0..keys.len()).collect());
     }
-    let by_text = axis.presentation.is_some();
-    if by_text {
-        let mut sks: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
-        for k in keys {
-            let s = Str::from(k.text.as_str());
-            ex.charge(s.len().max(1) as u64)?;
-            let sk = ex
-                .env()
-                .collation()
-                .try_sort_key(Strength::Tertiary, s.units())
-                .map_err(|e| ex.collation_error(e))?;
-            sks.push(sk);
-        }
-        let mut order: Vec<usize> = (0..keys.len()).collect();
-        order.sort_by(|&a, &b| {
-            let (ka, kb) = (sks.get(a), sks.get(b));
-            if axis.desc { kb.cmp(&ka) } else { ka.cmp(&kb) }
-        });
-        return Ok(order);
+    let mut refs = crate::group::RefCache::default();
+    let mut sks = Vec::with_capacity(keys.len());
+    for k in keys {
+        sks.push(crate::group::SortKey::of_value(
+            ex, &k.value, &k.text, &mut refs,
+        )?);
     }
-    if keys
-        .iter()
-        .all(|k| matches!(k.value, Value::Null | Value::String(_)))
-    {
-        let mut sks: Vec<Option<Vec<u8>>> = Vec::with_capacity(keys.len());
-        for k in keys {
-            if let Value::String(s) = &k.value {
-                ex.charge(s.len().max(1) as u64)?;
-                let sk = ex
-                    .env()
-                    .collation()
-                    .try_sort_key(Strength::Tertiary, s.units())
-                    .map_err(|e| ex.collation_error(e))?;
-                sks.push(Some(sk));
-            } else {
-                sks.push(None);
-            }
-        }
-        let mut order: Vec<usize> = (0..keys.len()).collect();
-        order.sort_by(|&a, &b| {
-            let (ka, kb) = (sks.get(a), sks.get(b));
-            if axis.desc { kb.cmp(&ka) } else { ka.cmp(&kb) }
-        });
-        return Ok(order);
-    }
-    merge_sort_indices(keys.len(), |b, a| {
-        let (Some(ka), Some(kb)) = (keys.get(a), keys.get(b)) else {
-            return Ok(false);
-        };
-        let (x, y) = if axis.desc {
-            (&ka.value, &kb.value)
-        } else {
-            (&kb.value, &ka.value)
-        };
-        Ok(match (x, y) {
-            _ if bsl_vm::ops::equal(x, y) => false,
-            (Value::Null, _) => true,
-            (_, Value::Null) => false,
-            _ => bsl_vm::ops::compare(ex, CmpOp::Lt, x, y)?,
-        })
-    })
+    let mut order: Vec<(usize, crate::group::SortKey)> = sks.into_iter().enumerate().collect();
+    order.sort_by(|(_, a), (_, b)| if axis.desc { b.cmp(a) } else { a.cmp(b) });
+    Ok(order.into_iter().map(|(i, _)| i).collect())
 }
 
 pub(crate) fn fraction_digits(ex: &mut Execution, result: &Value, name: &str) -> CallResult<u32> {
@@ -880,6 +832,7 @@ pub(crate) fn number_text(
     v: &Value,
     format: Option<&str>,
 ) -> CallResult<String> {
+    let format = format.or_else(|| matches!(v, Value::Number(_)).then_some(""));
     let s = match format {
         Some(f) => ex.call_global(
             "Формат",
@@ -1200,11 +1153,12 @@ pub(crate) fn write(
             width_format(width_of(list)),
         );
     }
-    let fixed = if plan.filters.is_empty() {
+    let shown: Vec<&crate::compose::FilterPlan> = plan.filters.iter().filter(|f| f.shown).collect();
+    let fixed = if shown.is_empty() {
         sheet.columns.push(columns);
         "<fixedColumn>1</fixedColumn><fixedRow>2</fixedRow>".to_string()
     } else {
-        let top = filter_block(ex, &mut sheet, &plan.filters, columns)?;
+        let top = filter_block(ex, &mut sheet, &shown, columns)?;
         format!(
             "<fixedColumn>1</fixedColumn><fixedColumnRow>{top}</fixedColumnRow><fixedRow>{}</fixedRow>",
             top + 2
@@ -1245,6 +1199,7 @@ pub(crate) fn filter_lines(
 ) -> CallResult<Vec<String>> {
     let texts = filters
         .iter()
+        .filter(|f| f.shown)
         .map(|f| filter_text(ex, f))
         .collect::<CallResult<Vec<String>>>()?;
     Ok(if texts.is_empty() {
@@ -1324,7 +1279,7 @@ fn list_item_text(ex: &mut Execution, v: &Value) -> CallResult<String> {
 fn filter_block(
     ex: &mut Execution,
     sheet: &mut Sheet,
-    filters: &[crate::compose::FilterPlan],
+    filters: &[&crate::compose::FilterPlan],
     mut table: ColumnSet,
 ) -> CallResult<u32> {
     let [f] = filters else {

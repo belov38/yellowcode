@@ -216,7 +216,12 @@ impl Execution {
                         Ok(value) => Ok(value),
                         Err(CallError::Exc(error)) => Err(error),
                         Err(error @ CallError::Host(_)) => {
-                            self.finish(Err(error), CallKind::Vm, "")
+                            let variant = self.script_variant();
+                            let name = self.runtime().types().name(t, variant).to_owned();
+                            let kind = CallKind::Ctor {
+                                type_name: name.clone(),
+                            };
+                            self.finish(Err(error), kind, &name)
                         }
                     };
                 }

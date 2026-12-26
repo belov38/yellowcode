@@ -43,6 +43,9 @@ pub trait DataSource {
         hi: Bound<&[QValue]>,
         desc: bool,
     ) -> Result<RowIter<'_>, ExecError>;
+    fn collated_indexes(&self) -> bool {
+        false
+    }
     fn get_by_id(&self, t: TableId, id: &QValue) -> Result<Option<Row>, ExecError>;
     fn row_count_estimate(&self, t: TableId) -> u64;
     fn vt_cache(&self) -> Option<crate::vt_cache::VtCacheView> {

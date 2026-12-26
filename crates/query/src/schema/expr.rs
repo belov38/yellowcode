@@ -1,8 +1,10 @@
+use super::moves::{Change, same_query};
 use super::types;
 use crate::query_obj::member;
 use bsl_prim::Str;
 use bsl_stdlib::bind::arg_str;
 use bsl_vm::{Arg, CallResult, Execution, HostError, HostObject, MemberId, TypeId, TypeIdx, Value};
+use query_builder::ops::QueryRef;
 use query_syntax::ast::{Expr, ExprKind, FuncArgs};
 use std::any::Any;
 use std::rc::Rc;
@@ -17,9 +19,48 @@ pub struct QueryExpression {
 #[derive(Clone)]
 pub(crate) struct FieldPlace {
     pub state: Rc<super::State>,
-    pub query: query_builder::ops::QueryRef,
+    pub query: QueryRef,
     pub op: usize,
-    pub column: usize,
+    pub column: Option<usize>,
+    pub since: usize,
+}
+
+pub(crate) enum FieldAt {
+    Column(QueryRef, usize, usize),
+    Displaced,
+    Gone,
+}
+
+impl FieldPlace {
+    pub(crate) fn now(&self) -> FieldAt {
+        let Some(mut column) = self.column else {
+            return FieldAt::Displaced;
+        };
+        let (mut q, mut op) = (self.query.clone(), self.op);
+        let mut displaced = false;
+        let here = self.state.since(self.since, |c| {
+            if let Change::Field {
+                q: of,
+                op: oi,
+                column: at,
+                displaced: d,
+            } = c
+                && same_query(of, &q)
+                && *oi == op
+                && *at == column
+            {
+                displaced = *d;
+                return false;
+            }
+            c.field(&q, op, &mut column);
+            c.column(&mut q.clone(), &mut column) && c.operator(&mut q, &mut op)
+        });
+        match (here, displaced) {
+            (true, _) => FieldAt::Column(q, op, column),
+            (false, true) => FieldAt::Displaced,
+            (false, false) => FieldAt::Gone,
+        }
+    }
 }
 
 impl QueryExpression {
@@ -68,11 +109,13 @@ pub(crate) fn arg_text(ex: &mut Execution, a: Option<&Arg>, param: usize) -> Cal
         Value::String(s) => Ok(s.to_string_lossy()),
         Value::Object(o) => match o.as_any().downcast_ref::<QueryExpression>() {
             Some(e) => Ok(e.text()),
-            None => Err(HostError::not_implemented(
-                "ВыражениеСхемыЗапроса",
-                "значение этого типа как выражение (доступное поле)",
-            )
-            .into()),
+            None => super::available::field_path(&v).ok_or_else(|| {
+                HostError::not_implemented(
+                    "ВыражениеСхемыЗапроса",
+                    "значение этого типа как выражение (доступное поле)",
+                )
+                .into()
+            }),
         },
         _ => Err(bsl_stdlib::bind::type_mismatch(param).into()),
     }
@@ -151,5 +194,9 @@ impl HostObject for QueryExpression {
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
         Ok(Some(self.text.clone()))
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let other = other.as_any().downcast_ref::<QueryExpression>()?;
+        Some(self.text.units() == other.text.units())
     }
 }

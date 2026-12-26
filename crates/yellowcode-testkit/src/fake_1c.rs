@@ -1,5 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct Answer {
@@ -12,53 +14,76 @@ pub fn serve(answer: impl Fn(&str) -> Answer + Send + 'static) -> u16 {
     serve_with_body(move |path, _body| answer(path))
 }
 
+pub const HELD: u16 = 1;
+
 pub fn serve_with_body(answer: impl Fn(&str, &[u8]) -> Answer + Send + 'static) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    let answer = Arc::new(Mutex::new(answer));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
-            let mut r = BufReader::new(stream.try_clone().expect("clone"));
-            let mut w = stream;
-            loop {
-                let mut start = String::new();
-                if r.read_line(&mut start).unwrap_or(0) == 0 {
-                    break;
-                }
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
+            let answer = Arc::clone(&answer);
+            std::thread::spawn(move || {
+                connection(stream, &|path, body| {
+                    let until = Instant::now() + Duration::from_secs(30);
+                    loop {
+                        let a = {
+                            let answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
+                            (*answer)(path, body)
+                        };
+                        if a.status != HELD || Instant::now() > until {
+                            return a;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
                     }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body = vec![0u8; len];
-                let _ = r.read_exact(&mut body);
-                let path = start.split_whitespace().nth(1).unwrap_or("");
-                let a = answer(path, &body);
-                if a.status == 0 {
-                    break;
-                }
-                let mut head = format!(
-                    "HTTP/1.1 {} X\r\nConnection: Keep-Alive\r\nContent-Length: {}\r\n",
-                    a.status,
-                    a.body.len()
-                );
-                for (k, v) in &a.headers {
-                    head.push_str(&format!("{k}: {v}\r\n"));
-                }
-                head.push_str("\r\n");
-                let _ = w.write_all(head.as_bytes());
-                let _ = w.write_all(&a.body);
-            }
+                });
+            });
         }
     });
     port
+}
+
+fn connection(stream: TcpStream, answer: &dyn Fn(&str, &[u8]) -> Answer) {
+    let mut r = BufReader::new(stream.try_clone().expect("clone"));
+    let mut w = stream;
+    loop {
+        let mut start = String::new();
+        if r.read_line(&mut start).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; len];
+        let _ = r.read_exact(&mut body);
+        let path = start.split_whitespace().nth(1).unwrap_or("");
+        let a = answer(path, &body);
+        if matches!(a.status, 0 | HELD) {
+            return;
+        }
+        let mut head = format!(
+            "HTTP/1.1 {} X\r\nConnection: Keep-Alive\r\nContent-Length: {}\r\n",
+            a.status,
+            a.body.len()
+        );
+        for (k, v) in &a.headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        if w.write_all(head.as_bytes()).is_err() || w.write_all(&a.body).is_err() {
+            return;
+        }
+    }
 }
 
 pub fn serve_static(answer: fn(&str) -> (u16, &'static [u8])) -> u16 {

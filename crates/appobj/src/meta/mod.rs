@@ -2,6 +2,7 @@ mod ca_content;
 mod chars;
 mod children;
 mod choice;
+mod choice_xdto;
 mod coll;
 mod fo_content;
 mod http;
@@ -31,8 +32,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) use crate::model::MdPath;
+pub(crate) use children::command_id;
 pub(crate) use object::{full_name, synonym_text, type_idx};
-pub(crate) use props::{design_time_value, parse_date, type_mismatch};
+pub(crate) use props::{design_time_value, parse_date, predefined_of, type_mismatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MdKey {
@@ -291,6 +293,10 @@ pub(crate) fn value_of(cx: &Arc<MdCtx>, ex: &mut Execution, key: MdKey) -> Value
 
 pub(crate) fn key_of(v: &Value) -> Option<MdKey> {
     key_with_app(v).map(|(key, _)| key)
+}
+
+pub(crate) fn is_metadata_object(v: &Value) -> bool {
+    matches!(key_with_app(v), Some((MdKey::Path(_), _)))
 }
 
 pub(crate) fn key_with_app(v: &Value) -> Option<(MdKey, &Arc<Application>)> {

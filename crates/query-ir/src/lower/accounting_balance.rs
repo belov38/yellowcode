@@ -6,6 +6,7 @@ use crate::schema::{
     AccountingFlagBinding, FieldRole, Item, QFieldId, QTableId, QuerySchema, StdRole,
     StorageBinding, TableKind, VtKind,
 };
+use crate::value::register_bounds::{Bnd, Point, bound_of};
 use crate::{ExecError, NumQ, QType, QValue};
 use ibschema::logical::{LType, TypeCode};
 use ibschema::names::{Side, StdField, role};
@@ -202,6 +203,25 @@ pub enum BalanceAreasL {
     Unseparated(BalanceTableAreasL<BalanceAreaFieldL>),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AccountsReadL {
+    pub least_ext_key: Option<u8>,
+    pub rows_checked: bool,
+    pub zero_kind: Option<u8>,
+    pub keyless: bool,
+    pub chart_restricted: bool,
+}
+
+pub const KEPT_KIND: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BalanceEndL {
+    pub second: bsl_prim::BslDate,
+    pub bound: Bnd,
+    pub recorder: Option<FieldId>,
+    pub adjustment: Option<FieldId>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BalanceRowsL {
     pub ext1: Option<crate::QShared<super::BalanceExt1L>>,
@@ -214,8 +234,10 @@ pub struct BalanceRowsL {
     pub dims: Vec<BalanceDimL>,
     pub resources: Vec<BalanceResourceL>,
     pub date: Option<bsl_prim::BslDate>,
+    pub end: Option<BalanceEndL>,
     pub period: Option<FieldId>,
     pub account_cond_kind: bool,
+    pub accounts_read: AccountsReadL,
 }
 
 impl BalanceRowsL {
@@ -592,7 +614,7 @@ pub(crate) fn balance_bind_areas(
     }))
 }
 
-fn nonbalanced_refusal(item: &Item) -> Option<&'static str> {
+fn nonbalanced_refusal(item: &Item, dimension: bool) -> Option<&'static str> {
     if item.balance {
         return None;
     }
@@ -603,7 +625,7 @@ fn nonbalanced_refusal(item: &Item) -> Option<&'static str> {
     {
         return Some("Q6a-AccountingBalanceNonBalancedFlagBinding");
     }
-    if matches!(facts.ext_dimension, AccountingFlagBinding::Present { .. }) {
+    if dimension && matches!(facts.ext_dimension, AccountingFlagBinding::Present { .. }) {
         return Some("Q6a-AccountingBalanceNonBalancedExtDimensionFlag");
     }
     None
@@ -635,7 +657,7 @@ pub(crate) fn balance_dims(
             }
             return Err(balance_later("Q6a-AccountingBalanceColumns"));
         };
-        if let Some(what) = nonbalanced_refusal(item) {
+        if let Some(what) = nonbalanced_refusal(item, true) {
             return Err(balance_later(what));
         }
         let (fields, nullable) = if item.balance {
@@ -755,7 +777,7 @@ pub(crate) fn balance_resources(
         {
             return Err(balance_later("Q6a-AccountingBalanceResourceShape"));
         }
-        if let Some(what) = nonbalanced_refusal(item) {
+        if let Some(what) = nonbalanced_refusal(item, false) {
             return Err(balance_later(what));
         }
         let (fields, null_zero) = if item.balance {
@@ -851,7 +873,7 @@ pub(crate) fn balance_form(
     let meta = schema
         .meta(owner)
         .ok_or_else(|| fatal("missing metadata"))?;
-    if !meta.corr || meta.adjustment {
+    if !meta.corr {
         return Err(balance_later("Q6a-AccountingBalanceRegisterShape"));
     }
     if standard.iter().any(|s| {
@@ -890,6 +912,14 @@ pub(crate) fn balance_form(
         return Err(balance_later("Q6a-AccountingBalanceExtDimensionChart"));
     }
     Ok(())
+}
+
+fn empty_bound(value: &QValue) -> bool {
+    match value {
+        QValue::Undefined | QValue::Date(_) | QValue::PointInTime(_) => true,
+        QValue::Boundary(b) => empty_bound(&b.point),
+        _ => false,
+    }
 }
 
 fn component(name: &str, item: &str) -> Option<usize> {
@@ -977,6 +1007,92 @@ impl Lower<'_> {
         Ok(Some((kind_ref_table, ids)))
     }
 
+    pub(super) fn accounting_order_unknown(&mut self, v: &RegisterVtS) -> R<bool> {
+        let balance = v.kind == VtKind::Balance;
+        if !balance && v.kind != VtKind::BalanceAndTurnovers {
+            return Ok(false);
+        }
+        let table = self.schema.table(v.table);
+        let Some(meta) = table.owner.and_then(|o| self.schema.meta(o)) else {
+            return Ok(false);
+        };
+        if !meta.corr {
+            return Ok(false);
+        }
+        if meta.adjustment {
+            return Ok(true);
+        }
+        if !balance {
+            return Ok(false);
+        }
+        let used = self.vt_used.get(v.src.0 as usize);
+        let mut read = used.into_iter().flatten().filter_map(|f| {
+            let md = table.fields.get(usize::from(f.0))?.md?;
+            meta.resources.iter().find(|r| r.id == md)
+        });
+        if read.any(|r| {
+            !r.balance
+                && matches!(
+                    r.accounting_flags.ext_dimension,
+                    AccountingFlagBinding::Present { .. }
+                )
+        }) {
+            return Ok(true);
+        }
+        let Some(bound) = &v.bounds[0] else {
+            return Ok(false);
+        };
+        let bound = self.expr(bound, &mut Row::empty())?;
+        Ok(!matches!(bound, PExpr::Lit(QValue::Date(_))))
+    }
+
+    fn balance_end(
+        &mut self,
+        v: &RegisterVtS,
+        main: TableId,
+    ) -> R<(Option<bsl_prim::BslDate>, Option<BalanceEndL>)> {
+        let Some(expression) = &v.bounds[0] else {
+            return Ok((None, None));
+        };
+        let mut empty = Row::empty();
+        let PExpr::Lit(value) = self.expr(expression, &mut empty)? else {
+            return Err(fatal("a bound of the balance did not bind to a value"));
+        };
+        if empty.width != 0 {
+            return Err(fatal("a bound of the balance reads a table"));
+        }
+        let bound = bound_of(Some(&value));
+        let (second, moment) = match bound {
+            Bnd::None if !empty_bound(&value) => {
+                return Err(balance_later("Q6a-AccountingBalanceArguments"));
+            }
+            Bnd::None => return Ok((None, None)),
+            Bnd::Date(d) | Bnd::Excl(Point::Date(d)) => return Ok((Some(d), None)),
+            Bnd::Incl(Point::Date(d)) => (d, false),
+            Bnd::Moment(d, _) | Bnd::Incl(Point::Moment(d, _)) | Bnd::Excl(Point::Moment(d, _)) => {
+                (d, true)
+            }
+        };
+        let info = self.map.table(main);
+        let adjustment = info.field_by_std(StdField::PeriodAdjustment);
+        let mut recorders = info.fields.iter().zip(0u16..);
+        let recorder = recorders.find(|(f, _)| f.std == Some(StdField::Recorder));
+        let recorder = match recorder {
+            _ if !moment => None,
+            Some((_, i)) => Some(FieldId(i)),
+            None => return Err(fatal("missing main Recorder")),
+        };
+        let end = (moment || adjustment.is_some()).then_some(BalanceEndL {
+            second,
+            bound,
+            recorder,
+            adjustment,
+        });
+        let next = second.ticks() + bsl_prim::BslDate::TICKS_PER_SECOND;
+        let next = bsl_prim::BslDate::from_ticks(next);
+        Ok((next, end))
+    }
+
     pub(super) fn accounting_balance(&mut self, v: &RegisterVtS) -> R<Row> {
         self.accounting_consumer(v, true)?;
         let outer_used = self
@@ -1055,12 +1171,20 @@ impl Lower<'_> {
             return Err(balance_later("Q6a-AccountingBalanceAccountRequired"));
         }
         let requested_ext = self.resolve_balance_ext_dims_arg(v, meta.ext_dims)?;
+        if requested_ext.is_some() && !all_roles.iter().any(|&s| is_balance_ext_dimension(s)) {
+            let areas = self.b.security.balance_areas.get(&v.src);
+            let plain = areas.is_none_or(|a| *a == BalanceAreasL::None)
+                && !self.b.security.accounting_sources.contains_key(&v.src);
+            if !plain || !self.phase.enabled() {
+                return Err(balance_later("Q6a-AccountingBalanceKindsWithoutDimension"));
+            }
+            all_roles.push(StdRole::ExtDimension(1));
+        }
         let ext_ordinals: Vec<u8> = (1..=meta.ext_dims)
             .filter(|n| all_roles.contains(&StdRole::ExtDimension(*n)))
             .collect();
         let inputs = balance_inputs(self.schema, self.storage, self.map, v.table)?;
-        let dates = self.accounting_date_bounds(&v.bounds)?;
-        let date = dates[0];
+        let (date, end) = self.balance_end(v, inputs.main)?;
         let period = if date.is_some() {
             Some(standard(
                 self.map.table(inputs.main),
@@ -1119,22 +1243,13 @@ impl Lower<'_> {
         }
         let keys = group_keys.len();
         let secured = self.b.security.accounting_sources.contains_key(&v.src);
-        let has_secured_chart = self
-            .b
-            .security
-            .accounting_sources
-            .get(&v.src)
-            .and_then(|s| s.chart)
-            .is_some();
         let account_qf = table
             .fields
             .iter()
             .enumerate()
             .find(|(_, f)| f.role == FieldRole::Std(StdRole::Account))
             .and_then(|(idx, _)| u16::try_from(idx).ok().map(QFieldId));
-        let account_cond_kind = !outer_has_account
-            && !secured
-            && !has_secured_chart
+        let account_condition = !outer_has_account
             && v.cond
                 .as_ref()
                 .zip(account_qf)
@@ -1143,7 +1258,15 @@ impl Lower<'_> {
                         .into_iter()
                         .any(|c| is_pure_balance_account_conjunct(c, v.inner, acct_qf))
                 });
-        let need_kind = outer_has_account || account_cond_kind;
+        let least_ext_key = (!outer_has_account
+            && dim_key_pos.iter().all(Option::is_none)
+            && requested_ext.is_none())
+        .then(|| {
+            let keys = ext_ordinals.iter().zip(&ext_key_pos);
+            keys.filter(|(_, key)| key.is_some()).map(|(n, _)| *n).min()
+        })
+        .flatten();
+        let need_kind = outer_has_account || account_condition || least_ext_key.is_some();
         let res_base = keys + usize::from(need_kind);
         p16(raw::width(dims, resources.len()) as i64)?;
         let zero = || PExpr::Lit(QValue::Number(bsl_prim::Number::zero()));
@@ -1184,6 +1307,39 @@ impl Lower<'_> {
             });
         }
         let kind = PExpr::Col(p16(keys as i64)?);
+        let component_value = |index: usize, c: usize| -> R<PExpr> {
+            let b = PExpr::Col(p16((index + res_base) as i64)?);
+            let positive = compare(CmpOp::Gt, b.clone(), zero());
+            let negative = compare(CmpOp::Lt, b.clone(), zero());
+            let is_kind = |n: u8| kind_is(&kind, n, least_ext_key.is_some());
+            let not_null = PExpr::IsNull {
+                l: Box::new(b.clone()),
+                not: true,
+            };
+            Ok(match c {
+                0 => case(not_null, b),
+                1 if need_kind => case(
+                    PExpr::And(vec![
+                        not_null,
+                        PExpr::Or(vec![is_kind(0), PExpr::And(vec![is_kind(2), positive])]),
+                    ]),
+                    b,
+                ),
+                1 => case(positive, b),
+                2 if need_kind => case(
+                    PExpr::And(vec![
+                        not_null,
+                        PExpr::Or(vec![is_kind(1), PExpr::And(vec![is_kind(2), negative])]),
+                    ]),
+                    PExpr::Neg(Box::new(b)),
+                ),
+                2 => case(negative, PExpr::Neg(Box::new(b))),
+                3 => case(positive, b),
+                4 => case(negative, PExpr::Neg(Box::new(b))),
+                _ => return Err(fatal("unknown component")),
+            })
+        };
+        let mut read: Vec<usize> = Vec::new();
         let mut projection = vec![PExpr::Lit(QValue::Null); table.fields.len()];
         for id in &outer_used {
             let field = self
@@ -1232,58 +1388,34 @@ impl Lower<'_> {
                     .ok_or_else(|| fatal("unknown resource"))?;
                 let c = component(&field.name_ru, &item.name)
                     .ok_or_else(|| balance_later("Q6a-AccountingBalanceColumns"))?;
-                let b = PExpr::Col(p16((index + res_base) as i64)?);
-                let positive = compare(CmpOp::Gt, b.clone(), zero());
-                let negative = compare(CmpOp::Lt, b.clone(), zero());
-                let is_kind = |n| {
-                    compare(
-                        CmpOp::Eq,
-                        kind.clone(),
-                        PExpr::Lit(QValue::Number(bsl_prim::Number::from(n))),
-                    )
-                };
-                let not_null = PExpr::IsNull {
-                    l: Box::new(b.clone()),
-                    not: true,
-                };
-                match c {
-                    0 => case(not_null, b),
-                    1 if need_kind => case(
-                        PExpr::And(vec![
-                            not_null,
-                            PExpr::Or(vec![is_kind(0), PExpr::And(vec![is_kind(2), positive])]),
-                        ]),
-                        b,
-                    ),
-                    1 => case(positive, b),
-                    2 if need_kind => case(
-                        PExpr::And(vec![
-                            not_null,
-                            PExpr::Or(vec![is_kind(1), PExpr::And(vec![is_kind(2), negative])]),
-                        ]),
-                        PExpr::Neg(Box::new(b)),
-                    ),
-                    2 => case(negative, PExpr::Neg(Box::new(b))),
-                    3 => case(positive, b),
-                    4 => case(negative, PExpr::Neg(Box::new(b))),
-                    _ => return Err(fatal("unknown component")),
+                if !read.contains(&c) {
+                    read.push(c);
                 }
+                component_value(index, c)?
             };
             *projection
                 .get_mut(usize::from(id.0))
                 .ok_or_else(|| fatal("projection field offset"))? = expr;
         }
-        let having = PExpr::Or(
-            (0..resources.len())
-                .map(|i| {
-                    Ok(compare(
-                        CmpOp::Ne,
-                        PExpr::Col(p16((i + res_base) as i64)?),
-                        zero(),
-                    ))
-                })
-                .collect::<R<Vec<_>>>()?,
-        );
+        let mut wanted = Vec::with_capacity(resources.len());
+        for index in 0..resources.len() {
+            if read.is_empty() {
+                let balance = PExpr::Col(p16((index + res_base) as i64)?);
+                wanted.push(compare(CmpOp::Ne, balance, zero()));
+            }
+            for &c in &read {
+                let value = if c == 0 {
+                    PExpr::Col(p16((index + res_base) as i64)?)
+                } else {
+                    component_value(index, c)?
+                };
+                wanted.push(compare(CmpOp::Ne, value, zero()));
+            }
+        }
+        if least_ext_key.is_some() {
+            wanted.push(kept_kind(&kind));
+        }
+        let having = PExpr::Or(wanted);
         let register = self
             .schema
             .table(v.register)
@@ -1309,9 +1441,6 @@ impl Lower<'_> {
                     .iter()
                     .find(|item| item.id == resource.metadata)
                     .ok_or_else(|| fatal("missing selected resource metadata"))?;
-                if !item.balance {
-                    continue;
-                }
                 match item.accounting_flags.ext_dimension {
                     AccountingFlagBinding::Absent => {}
                     AccountingFlagBinding::Present { chart, child }
@@ -1515,111 +1644,42 @@ impl Lower<'_> {
             .and_then(|l| l.signal)
             .map(|_| p16(base as i64))
             .transpose()?;
-        let post_cond: Option<Expr> = if let (Some(cond), Some(acct_qf)) = (&v.cond, account_qf)
-            && !secured
-            && chart_input.is_none()
+        let chart_restricted = chart_input.is_some();
+        let mut post_cond: Option<Expr> = v.cond.clone();
+        if let (Some(cond), Some(acct_qf)) = (&v.cond, account_qf)
+            && !chart_restricted
         {
-            let mut acct_conjuncts: Vec<&Expr> = Vec::new();
-            let mut rest_conjuncts: Vec<&Expr> = Vec::new();
-            for c in balance_conjuncts(cond) {
-                if is_pure_balance_account_conjunct(c, v.inner, acct_qf) {
-                    acct_conjuncts.push(c);
-                } else {
-                    rest_conjuncts.push(c);
+            let (of_accounts, rest): (Vec<&Expr>, Vec<&Expr>) = balance_conjuncts(cond)
+                .into_iter()
+                .partition(|c| is_pure_balance_account_conjunct(c, v.inner, acct_qf));
+            if !of_accounts.is_empty() {
+                let pred = combine_balance_conjuncts(&of_accounts, &cond.ty);
+                if let Some((accounts, layout)) =
+                    self.accounts_where(v, acct_qf, &inputs, &areas, &pred)?
+                {
+                    chart_input = Some(accounts);
+                    chart_layout = Some(layout);
+                    post_cond =
+                        (!rest.is_empty()).then(|| combine_balance_conjuncts(&rest, &cond.ty));
                 }
             }
-            if !acct_conjuncts.is_empty() {
-                let acct_pred = combine_balance_conjuncts(&acct_conjuncts, &cond.ty);
-                let base_chart_rel = match &areas {
-                    BalanceAreasL::Exact(t) if !t.chart.is_empty() => {
-                        let mut scan_fields = vec![inputs.chart_id, inputs.chart_kind];
-                        let mut sep_preds = Vec::with_capacity(t.chart.len());
-                        for entry in &t.chart {
-                            let col = if let Some(pos) =
-                                scan_fields.iter().position(|f| *f == entry.field)
-                            {
-                                pos
-                            } else {
-                                scan_fields.push(entry.field);
-                                scan_fields.len() - 1
-                            };
-                            sep_preds.push(PExpr::Compare(
-                                CmpOp::Eq,
-                                Box::new(PExpr::Col(p16(col as i64)?)),
-                                Box::new(PExpr::Lit(entry.value.clone())),
-                            ));
-                        }
-                        let pred = if sep_preds.len() == 1 {
-                            sep_preds.pop().unwrap_or(PExpr::Lit(QValue::Bool(true)))
-                        } else {
-                            PExpr::And(sep_preds)
-                        };
-                        RelL::Project {
-                            input: Box::new(RelL::Filter {
-                                input: Box::new(RelL::Scan {
-                                    table: inputs.chart,
-                                    fields: scan_fields,
-                                }),
-                                pred,
-                            }),
-                            exprs: vec![PExpr::Col(0), PExpr::Col(1)],
-                        }
-                    }
-                    _ => RelL::Scan {
-                        table: inputs.chart,
-                        fields: vec![inputs.chart_id, inputs.chart_kind],
-                    },
-                };
-                let chart_row = Row {
-                    signal: None,
-                    width: 2,
-                    rel: base_chart_rel,
-                    rep: Some(v.inner),
-                    keys: None,
-                };
-                let outer_log = self.chain_log.replace(Vec::new());
-                self.vt_raw_cols.insert(v.inner, vec![Some(acct_qf), None]);
-                self.set_level(v.inner);
-                self.inner += 1;
-                let filtered_chart = self.filter_row(chart_row, &acct_pred);
-                self.inner -= 1;
-                self.vt_raw_cols.remove(&v.inner);
-                let log = std::mem::replace(&mut self.chain_log, outer_log).unwrap_or_default();
-                for (node, old) in log.into_iter().rev() {
-                    match old {
-                        Some(c) => {
-                            self.chains.insert(node, c);
-                        }
-                        None => {
-                            self.chains.remove(&node);
-                        }
-                    }
-                }
-                let filtered_chart = filtered_chart?;
-                let chart_rel = if filtered_chart.width > 2 {
-                    RelL::Project {
-                        input: Box::new(filtered_chart.rel),
-                        exprs: vec![PExpr::Col(0), PExpr::Col(1)],
-                    }
-                } else {
-                    filtered_chart.rel
-                };
-                chart_input = Some(Box::new(chart_rel));
-                chart_layout = Some(AccountingChartLayoutL {
-                    id: 0,
-                    kind: 1,
-                    signal: None,
-                });
-                if rest_conjuncts.is_empty() {
-                    None
-                } else {
-                    Some(combine_balance_conjuncts(&rest_conjuncts, &cond.ty))
-                }
-            } else {
-                v.cond.clone()
-            }
-        } else {
-            v.cond.clone()
+        }
+        let accounts_chosen = chart_input.is_some() && !chart_restricted;
+        let account_cond_kind = account_condition && accounts_chosen;
+        let sides = read.iter().any(|c| matches!(c, 1 | 2));
+        if account_condition && !accounts_chosen && (sides || least_ext_key.is_some()) {
+            return Err(balance_later("Q6a-AccountingBalanceKindWithRights"));
+        }
+        let accounts_read = AccountsReadL {
+            least_ext_key,
+            rows_checked: secured || post_cond.is_some(),
+            zero_kind: match read.as_slice() {
+                [1] if account_cond_kind => Some(1),
+                [2] if account_cond_kind => Some(0),
+                _ => None,
+            },
+            keyless: keys == 0,
+            chart_restricted,
         };
         let raw_cols = if post_cond.is_some() {
             let mut cols = vec![None; raw::DIMS + dims];
@@ -1662,8 +1722,10 @@ impl Lower<'_> {
                 dims: dims_meta,
                 resources,
                 date,
+                end,
                 period,
                 account_cond_kind,
+                accounts_read,
                 chart_input,
                 chart_layout,
                 policy_fields,
@@ -1711,6 +1773,23 @@ impl Lower<'_> {
             keys: None,
         })
     }
+}
+
+pub(super) fn kind_is(kind: &PExpr, n: u8, kept: bool) -> PExpr {
+    let is = |n: u8| {
+        let n = PExpr::Lit(QValue::Number(bsl_prim::Number::from(i64::from(n))));
+        PExpr::Compare(CmpOp::Eq, Box::new(kind.clone()), Box::new(n))
+    };
+    if kept {
+        PExpr::Or(vec![is(n), is(n + KEPT_KIND)])
+    } else {
+        is(n)
+    }
+}
+
+pub(super) fn kept_kind(kind: &PExpr) -> PExpr {
+    let least = PExpr::Lit(QValue::Number(bsl_prim::Number::from(i64::from(KEPT_KIND))));
+    PExpr::Compare(CmpOp::Ge, Box::new(kind.clone()), Box::new(least))
 }
 
 fn balance_conjuncts(e: &Expr) -> Vec<&Expr> {
@@ -2088,7 +2167,7 @@ fn find_by_period_index(
 ) -> Option<IndexId> {
     let sep_count = info.separators.len();
     let matches_layout = |ix: &ibschema::storage::IndexInfo| -> bool {
-        if ix.absent || ix.fields.len() < sep_count + 3 {
+        if ix.absent {
             return false;
         }
         let Some(prefix) = ix.fields.get(..sep_count) else {
@@ -2101,7 +2180,14 @@ fn find_by_period_index(
         {
             return false;
         }
-        ix.fields.get(sep_count..sep_count + 3) == Some(&[period, recorder, line])
+        let mut rest = ix.fields.iter().skip(sep_count).filter(|f| {
+            info.fields
+                .get(usize::from(f.0))
+                .is_none_or(|x| x.std != Some(StdField::PeriodAdjustment))
+        });
+        [period, recorder, line]
+            .iter()
+            .all(|field| rest.next() == Some(field))
     };
     let preferred = info
         .indexes

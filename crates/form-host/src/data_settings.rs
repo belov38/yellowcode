@@ -8,18 +8,12 @@ const FORM_DATA_STORAGE: &str = "ХранилищеНастроекДанных�
 const CURRENT_DATA: &str = "/ТекущиеДанные";
 const CURRENT_KEY: &str = "/КлючТекущихНастроекДанных";
 
-pub(crate) fn fields_of(text: &str, cfg: &md_model::Configuration) -> Option<Vec<String>> {
-    let doc = roxmltree::Document::parse(text).ok()?;
-    let root = doc.root_element();
-    let auto = root
-        .children()
-        .find(|n| n.tag_name().name() == "AutoSaveDataInSettings")
-        .and_then(|n| n.text())
-        .is_some_and(|t| t.trim() == "Use");
-    if !auto {
-        return None;
-    }
+pub(crate) fn fields_of(text: &str, cfg: &md_model::Configuration) -> Vec<String> {
     let mut out = Vec::new();
+    let Ok(doc) = xml_tree::parse(text) else {
+        return out;
+    };
+    let root = doc.root_element();
     for a in root
         .children()
         .filter(|n| n.tag_name().name() == "Attributes")
@@ -45,7 +39,45 @@ pub(crate) fn fields_of(text: &str, cfg: &md_model::Configuration) -> Option<Vec
         }
         out.extend(fields);
     }
-    Some(out)
+    out
+}
+
+pub(crate) const PROPERTIES: [(&str, &str, &str, &str); 2] = [
+    (
+        AUTO,
+        "АвтоматическоеСохранениеДанныхФормыВНастройках",
+        "AutoSaveDataInSettings",
+        "autoSaveFormDataInSettings",
+    ),
+    (
+        "СохранениеДанныхВНастройках",
+        "СохранениеДанныхФормыВНастройках",
+        "SaveDataInSettings",
+        "saveFormDataInSettings",
+    ),
+];
+
+pub(crate) const AUTO: &str = "АвтоматическоеСохранениеДанныхВНастройках";
+
+pub(crate) fn described(text: &str) -> [String; 2] {
+    let doc = xml_tree::parse(text).ok();
+    PROPERTIES.map(|(_, _, tag, _)| {
+        doc.as_ref()
+            .and_then(|d| {
+                d.root_element()
+                    .children()
+                    .find(|n| n.tag_name().name() == tag)
+            })
+            .and_then(|n| n.text())
+            .map_or("DontUse", str::trim)
+            .to_string()
+    })
+}
+
+pub(crate) fn now(form: &ServerFormObject, property: &str) -> &'static str {
+    form.prop(property)
+        .and_then(|v| bsl_stdlib::api::system_enum_names(&v))
+        .map_or("DontUse", |(_, n)| n)
 }
 
 fn step_id(cfg: &md_model::Configuration, types: &[&str], field: &str) -> Option<String> {
@@ -361,7 +393,7 @@ pub(crate) fn restore(
     types: &dyn Fn(&str) -> Vec<String>,
     fields: &[String],
     settings: &Value,
-) -> Result<(), Exception> {
+) -> Result<bool, Exception> {
     let pairs = map_pairs(settings).unwrap_or_default();
     for path in fields {
         let Some(f) = resolve(ex, form, types, path)? else {
@@ -377,14 +409,19 @@ pub(crate) fn restore(
             continue;
         }
         match &f.parent {
-            None if matches!(f.allowed, Allowed::FormData(_)) => form
-                .value_to_attribute(ex, v, &f.member)
-                .map_err(|e| ex.call_error(e))?,
+            None if matches!(f.allowed, Allowed::FormData(_)) => {
+                let now = form.attribute(&f.member).unwrap_or_default();
+                if crate::data::lacks_column(ex, v, &now)? {
+                    return Ok(false);
+                }
+                form.value_to_attribute(ex, v, &f.member)
+                    .map_err(|e| ex.call_error(e))?;
+            }
             None => {
                 form.set_attribute(&f.member, v.clone());
             }
             Some(p) => ex.set_member(p, &f.member, v.clone())?,
         }
     }
-    Ok(())
+    Ok(true)
 }

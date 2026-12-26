@@ -28,14 +28,24 @@ pub(crate) enum Event {
     FillCheck,
     Posting,
     UndoPosting,
+    FormGetProcessing,
+    PresentationGetProcessing,
+    PresentationFieldsGetProcessing,
 }
 
 impl Event {
     pub(crate) const fn is_write(self) -> bool {
-        !matches!(self, Event::OnCopy | Event::Filling)
+        !matches!(
+            self,
+            Event::OnCopy
+                | Event::Filling
+                | Event::FormGetProcessing
+                | Event::PresentationGetProcessing
+                | Event::PresentationFieldsGetProcessing
+        )
     }
 
-    const ALL: [Event; 10] = [
+    const ALL: [Event; 13] = [
         Event::BeforeWrite,
         Event::OnWrite,
         Event::NewCode,
@@ -46,6 +56,9 @@ impl Event {
         Event::FillCheck,
         Event::Posting,
         Event::UndoPosting,
+        Event::FormGetProcessing,
+        Event::PresentationGetProcessing,
+        Event::PresentationFieldsGetProcessing,
     ];
 
     pub(crate) const fn names(self) -> (&'static str, &'static str) {
@@ -60,6 +73,15 @@ impl Event {
             Event::FillCheck => ("ОбработкаПроверкиЗаполнения", "FillCheckProcessing"),
             Event::Posting => ("ОбработкаПроведения", "Posting"),
             Event::UndoPosting => ("ОбработкаУдаленияПроведения", "UndoPosting"),
+            Event::FormGetProcessing => ("ОбработкаПолученияФормы", "FormGetProcessing"),
+            Event::PresentationGetProcessing => (
+                "ОбработкаПолученияПредставления",
+                "PresentationGetProcessing",
+            ),
+            Event::PresentationFieldsGetProcessing => (
+                "ОбработкаПолученияПолейПредставления",
+                "PresentationFieldsGetProcessing",
+            ),
         }
     }
 }
@@ -104,115 +126,6 @@ pub(crate) fn handled(inst: &ObjectInstance, event: Event) -> bool {
     inst.module()
         .is_some_and(|m| handler_in(&m, event).is_some())
         || !subscribed(app, app.model().obj(inst.obj), "Object", event).is_empty()
-}
-
-pub(crate) fn modes_seen(inst: &ObjectInstance) -> bool {
-    let app = &inst.app;
-    if let Some(module) = inst.module()
-        && let Some(name) = handler_in(&module, Event::BeforeWrite)
-        && module
-            .module()
-            .method(name)
-            .is_none_or(|(_, code)| sees_modes(code, 1))
-    {
-        return true;
-    }
-    subscribed(app, app.model().obj(inst.obj), "Object", Event::BeforeWrite)
-        .iter()
-        .any(|(module_name, method)| {
-            let Some(m) = app
-                .modules()
-                .module_ref(&format!("ОбщийМодуль.{module_name}.Модуль"))
-            else {
-                return true;
-            };
-            let Ok(compiled) = app.modules().compiled(m) else {
-                return true;
-            };
-            compiled
-                .method(method)
-                .is_none_or(|(_, code)| sees_modes(code, 2))
-        })
-}
-
-fn sees_modes(code: &bsl_compiler::bytecode::MethodCode, first: u32) -> bool {
-    code.callable_only
-        || code
-            .code
-            .iter()
-            .any(|op| names_slots(*op, &[first, first + 1]))
-}
-
-fn names_slots(op: bsl_compiler::bytecode::Op, slots: &[u32]) -> bool {
-    use bsl_compiler::bytecode::Op;
-    match op {
-        Op::LoadLocal(i)
-        | Op::StoreLocal(i)
-        | Op::RefLocal(i)
-        | Op::IterStart(i)
-        | Op::IterNext { slot: i, .. } => slots.contains(&i),
-        Op::Execute | Op::Evaluate | Op::LoadOuter(_) | Op::StoreOuter(_) | Op::RefOuter(_) => true,
-        Op::Const(_)
-        | Op::Undef
-        | Op::Null
-        | Op::True
-        | Op::False
-        | Op::Pop
-        | Op::Dup
-        | Op::LoadModVar(_)
-        | Op::StoreModVar(_)
-        | Op::LoadGlobal(_)
-        | Op::StoreGlobal(_)
-        | Op::LoadContext(_)
-        | Op::StoreContext(_)
-        | Op::GetMember(_)
-        | Op::SetMember(_)
-        | Op::CheckMember(_)
-        | Op::GetIndex
-        | Op::SetIndex
-        | Op::CheckIndex
-        | Op::RefModVar(_)
-        | Op::RefMember(_)
-        | Op::RefIndex
-        | Op::Omitted
-        | Op::CallLocal { .. }
-        | Op::CallApp { .. }
-        | Op::CallPlatform { .. }
-        | Op::CallContext { .. }
-        | Op::CallMember { .. }
-        | Op::New { .. }
-        | Op::NewNoArgs { .. }
-        | Op::NewDynamic { .. }
-        | Op::Return
-        | Op::ReturnValue
-        | Op::Neg
-        | Op::Pos
-        | Op::ForBound
-        | Op::Not
-        | Op::Add
-        | Op::Sub
-        | Op::Mul
-        | Op::Div
-        | Op::Mod
-        | Op::Eq
-        | Op::Ne
-        | Op::Lt
-        | Op::Le
-        | Op::Gt
-        | Op::Ge
-        | Op::ToBool
-        | Op::Jump(_)
-        | Op::JumpIfFalse(_)
-        | Op::JumpIfTrue(_)
-        | Op::Raise
-        | Op::RaiseExt(_)
-        | Op::Reraise
-        | Op::EnterHandler
-        | Op::LeaveHandler(_)
-        | Op::Await
-        | Op::AddHandler
-        | Op::RemoveHandler => false,
-    }
 }
 
 pub(crate) fn has_subscription(
@@ -385,9 +298,6 @@ fn fit_parameters(
     subscription: bool,
     text_for_subscriptions: bool,
 ) {
-    if event != Event::Filling && !subscription {
-        return;
-    }
     let Some((_, method)) = module.module().method(name) else {
         return;
     };
@@ -494,6 +404,16 @@ pub(crate) fn run_for(
     cancel: Option<&Place>,
 ) -> CallResult<bool> {
     run_with(ex, owner, event, params, cancel, false, true)
+}
+
+pub(crate) fn run_module(
+    ex: &mut Execution,
+    owner: &Owner<'_>,
+    event: Event,
+    params: &[Param],
+    cancel: Option<&Place>,
+) -> CallResult<bool> {
+    run_with(ex, owner, event, params, cancel, false, false)
 }
 
 fn run_with(
@@ -655,7 +575,7 @@ pub(crate) fn writing_document(
     mode: &Value,
     posting: &Value,
     new: bool,
-) -> CallResult<()> {
+) -> CallResult<[Value; 2]> {
     let cancel = Place::temp(Value::Bool(false));
     let mut params = vec![Param::Ref(cancel.clone())];
     let modes = [Place::temp(mode.clone()), Place::temp(posting.clone())];
@@ -663,20 +583,6 @@ pub(crate) fn writing_document(
         params.extend(modes.iter().cloned().map(Param::Ref));
     }
     let cancelled = run(ex, inst, event, &params, Some(&cancel))?;
-    if event == Event::BeforeWrite {
-        for (place, was, name) in [
-            (&modes[0], mode, "РежимЗаписи"),
-            (&modes[1], posting, "РежимПроведения"),
-        ] {
-            if !same_enum_value(place.temp_value().as_ref(), was) {
-                return Err(HostError::not_implemented(
-                    &inst.type_name(),
-                    &format!("Записать: {name} изменён в ПередЗаписью"),
-                )
-                .into());
-            }
-        }
-    }
     if cancelled {
         let posting =
             bsl_stdlib::enums::as_enum_value(mode).is_some_and(|e| e.name_ru() == "Проведение");
@@ -687,7 +593,8 @@ pub(crate) fn writing_document(
         };
         return Err(cant_document(ex, inst, key, new)?.into());
     }
-    Ok(())
+    let [write, posting] = &modes;
+    Ok([write, posting].map(|p| p.temp_value().unwrap_or(Value::Undefined)))
 }
 
 fn new_object_name(app: &crate::Application, def: &crate::model::ObjDef) -> String {
@@ -722,13 +629,6 @@ fn cant_document(
     let tail = if new {
         format!(": \"{}\"!", new_object_name(app, def))
     } else {
-        if crate::present::has_handler(ex, app, inst.obj) {
-            return Err(HostError::not_implemented(
-                &inst.type_name(),
-                "представление объекта с обработчиком модуля менеджера в сообщении об отказе",
-            )
-            .into());
-        }
         let shown = ex.present(&Value::Object(inst.rc()?))?.to_string_lossy();
         format!(" \"{shown}\"!")
     };
@@ -802,7 +702,7 @@ pub(crate) fn posting(
     Ok(())
 }
 
-fn same_enum_value(now: Option<&Value>, was: &Value) -> bool {
+pub(crate) fn same_enum_value(now: Option<&Value>, was: &Value) -> bool {
     let (Some(a), Some(b)) = (
         now.and_then(bsl_stdlib::enums::as_enum_value),
         bsl_stdlib::enums::as_enum_value(was),
@@ -945,31 +845,43 @@ fn check_filling_inner(ex: &mut Execution, inst: &Rc<ObjectInstance>) -> CallRes
         def.kind,
         crate::model::ObjKind::Report | crate::model::ObjKind::DataProcessor
     );
-    let checked: Vec<usize> = def
+    let md = app.model().config.object(def.md);
+    let mut parts = Vec::new();
+    let mut paths: Vec<(String, Option<usize>)> = Vec::new();
+    for (_, f) in def
         .fields
         .iter()
         .enumerate()
         .filter(|(i, f)| f.fill_check && !inst.hidden(*i))
-        .map(|(i, _)| i)
-        .collect();
-    let off = crate::functional_option::unchecked_fields(&app, ex, inst.obj, &checked)?;
-    let mut paths: Vec<String> = checked
-        .iter()
-        .filter(|i| !off.contains(i))
-        .filter_map(|&i| def.fields.get(i).map(|f| f.name.clone()))
-        .collect();
-    let md = app.model().config.object(def.md);
+    {
+        let part = f.std.is_none().then(|| {
+            parts.push((f.md, format!("Attribute.{}", f.name)));
+            parts.len() - 1
+        });
+        paths.push((f.name.clone(), part));
+    }
     for t in &def.tabular {
         if section_checked(md, t.md) {
-            paths.push(t.name.clone());
+            parts.push((Some(t.md), format!("TabularSection.{}", t.name)));
+            paths.push((t.name.clone(), Some(parts.len() - 1)));
         }
-        paths.extend(
-            t.fields
-                .iter()
-                .filter(|f| f.fill_check)
-                .map(|f| format!("{}.{}", t.name, f.name)),
-        );
+        for f in t.fields.iter().filter(|f| f.fill_check) {
+            parts.push((
+                f.md,
+                format!("TabularSection.{}.Attribute.{}", t.name, f.name),
+            ));
+            paths.push((format!("{}.{}", t.name, f.name), Some(parts.len() - 1)));
+        }
     }
+    let off = match md {
+        Some(md) => crate::functional_option::unchecked_parts(&app, ex, md, &parts)?,
+        None => vec![false; parts.len()],
+    };
+    let paths: Vec<String> = paths
+        .into_iter()
+        .filter(|(_, part)| part.is_none_or(|p| off.get(p) != Some(&true)))
+        .map(|(path, _)| path)
+        .collect();
     crate::read_budget::reserve(
         ex,
         paths
@@ -1032,8 +944,7 @@ fn check_set(ex: &mut Execution, inst: &ObjectInstance, set: &[String]) -> CallR
         .filter(|(i, f)| has(&f.name) && !inst.hidden(*i))
         .map(|(i, _)| i)
         .collect();
-    let off = crate::functional_option::unchecked_fields(app, ex, inst.obj, &named)?;
-    for &i in named.iter().filter(|i| !off.contains(i)) {
+    for &i in &named {
         let field = def.fields.get(i).ok_or_else(|| {
             HostError::not_implemented(&inst.type_name(), "ПроверитьЗаполнение: реквизит")
         })?;

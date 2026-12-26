@@ -127,6 +127,7 @@ pub struct SessionState {
     pub(crate) addins: Vec<(String, crate::addin::AddIn)>,
     pub(crate) client_speed: ClientConnectionSpeed,
     pub(crate) client_id: Option<[u8; 16]>,
+    pub(crate) time_zone: Option<String>,
 }
 
 impl std::fmt::Debug for SessionState {
@@ -157,6 +158,7 @@ impl SessionState {
             addins: Vec::new(),
             client_speed: ClientConnectionSpeed::Normal,
             client_id: None,
+            time_zone: None,
         }
     }
 
@@ -234,6 +236,24 @@ pub(crate) struct CallContext {
     pub(crate) handler_modes: Vec<crate::events::HandlerMode>,
     pub(crate) temp: crate::temp_storage::CallTemp,
     pub(crate) sent: Vec<crate::user_message::Sent>,
+    pub(crate) work_history: Vec<String>,
+    pub(crate) options_without_rows: bool,
+}
+
+pub fn read_options_without_rows(ex: &mut Execution, on: bool) {
+    if let Some(c) = call_ctx(ex) {
+        c.options_without_rows = on;
+    }
+}
+
+pub fn note_work_history(ex: &mut Execution, link: String) {
+    if let Some(c) = call_ctx(ex).filter(|_| !link.is_empty()) {
+        c.work_history.push(link);
+    }
+}
+
+pub fn take_work_history(ex: &mut Execution) -> Vec<String> {
+    call_ctx(ex).map_or_else(Vec::new, |c| std::mem::take(&mut c.work_history))
 }
 
 pub const READ_CACHE_CAP: usize = 2048;

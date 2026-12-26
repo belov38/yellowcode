@@ -44,6 +44,15 @@ pub(crate) fn new(data: Rc<ResultData>, cursor: Cursor) -> CallResult<Value> {
         cursor: RefCell::new(cursor),
     })))
 }
+pub(crate) fn records(v: &Value) -> Option<(Rc<ResultData>, Option<Cursor>)> {
+    let o = v.as_object()?;
+    if let Some(s) = o.as_any().downcast_ref::<Selection>() {
+        let mut cursor = s.cursor.borrow().clone();
+        cursor.reset();
+        return Some((s.data.clone(), Some(cursor)));
+    }
+    Some((crate::result_obj::data_of(v)?, None))
+}
 struct Selection {
     ty: TypeIdx,
     data: Rc<ResultData>,

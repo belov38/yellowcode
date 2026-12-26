@@ -130,8 +130,7 @@ pub(crate) fn exchange_plan(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, T
     b.std(StdField::SentNo, fields::numeric(f::SENT_NO, 10, 0));
     b.std(StdField::ReceivedNo, fields::numeric(f::RECEIVED_NO, 10, 0));
     b.std(StdField::PredefinedId, fields::predefined_id());
-    let compat = cx.cfg.compatibility_mode().0;
-    if compat == 0 || compat >= 80323 {
+    if cx.cfg.compatibility_mode().has_exchange_date() {
         b.std(StdField::LastUpdate, fields::datetime(f::LAST_UPDATE));
     }
     attributes(&mut b, cx, names, false)?;

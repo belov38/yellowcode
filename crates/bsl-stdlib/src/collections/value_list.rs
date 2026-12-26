@@ -1142,8 +1142,8 @@ impl ValueList {
         ex.reserve(cache_bytes)?;
         for item in &items {
             let key = if presentation {
-                let value = Value::String(item.text(ex, cache_bytes)?);
-                crate::sort::sort_key(ex, &value, &mut cache_bytes)?
+                let text = item.data.borrow().presentation.clone();
+                crate::sort::presentation_key(ex, text.units(), &mut cache_bytes)?
             } else {
                 item.key(ex, &mut cache_bytes)?
             };

@@ -305,7 +305,7 @@ fn fixed_cond(tkey: &str, ru: &str, meta: Option<&ObjMeta>) -> Cond {
             Cond::If(m.balance_type)
         }
         "AccountingRegister" if ru == "УточнениеПериода" => match last {
-            "*" | "ExtDimensions" => Cond::If(m.adjustment),
+            "*" | "ExtDimensions" | "RecordsWithExtDimensions" => Cond::If(m.adjustment),
             _ => Cond::Never,
         },
         "CalculationRegister" => match ru {

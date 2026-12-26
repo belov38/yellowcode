@@ -112,6 +112,7 @@ pub mod overlay;
     reason = "the edit-mode patch API awaits build_edit (C7 slice R); the check uses part of it"
 )]
 pub(crate) mod patch;
+pub mod patch_api;
 pub mod path;
 pub(crate) mod recalc;
 pub mod types;

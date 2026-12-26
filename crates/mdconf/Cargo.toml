@@ -13,6 +13,10 @@ autobenches = false
 testing = ["mdconf-core/testing"]
 
 [dependencies]
+base64 = "0.22"
+rand = "0.9"
+sha1 = "0.10"
+unicode-normalization = "0.1"
 mdconf-core = { path = "../mdconf-core" }
 md-forms = { path = "../md-forms" }
 md-graphics = { path = "../md-graphics" }
@@ -20,8 +24,11 @@ md-xmlout = { path = "../md-xmlout" }
 md-model = { path = "../md-model" }
 mdschema = { path = "../mdschema" }
 brace = { path = "../brace" }
+config-rows = { path = "../config-rows" }
 memory-budget = { path = "../memory-budget" }
+v8cont = { path = "../v8cont" }
 zraw = { path = "../zraw" }
+serde = { version = "1", features = ["derive"] }
 
 [lints.clippy]
 dbg_macro = "warn"

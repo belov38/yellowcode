@@ -26,7 +26,25 @@ impl SortKey {
 fn text_key(ex: &mut Execution, text: &[u16], cache_bytes: &mut u64) -> Result<Vec<u8>, Exception> {
     ex.charge((text.len() as u64 / 32).saturating_add(1))?;
     let end = text.iter().rposition(|&u| u != 0x20).map_or(0, |i| i + 1);
-    let text = &text[..end];
+    collation_key(ex, &text[..end], Strength::Secondary, cache_bytes)
+}
+
+pub(crate) fn presentation_key(
+    ex: &mut Execution,
+    text: &[u16],
+    cache_bytes: &mut u64,
+) -> Result<SortKey, Exception> {
+    ex.charge((text.len() as u64 / 32).saturating_add(2))?;
+    let key = collation_key(ex, text, Strength::Tertiary, cache_bytes)?;
+    Ok(SortKey::String(key))
+}
+
+fn collation_key(
+    ex: &mut Execution,
+    text: &[u16],
+    strength: Strength,
+    cache_bytes: &mut u64,
+) -> Result<Vec<u8>, Exception> {
     let source_bytes = (text.len() as u64).saturating_mul(2);
     let input_bytes = (text.len() as u64).saturating_add(1).saturating_mul(2);
     ex.reserve(
@@ -37,7 +55,7 @@ fn text_key(ex: &mut Execution, text: &[u16], cache_bytes: &mut u64) -> Result<V
     let bytes = ex
         .env()
         .collation()
-        .sort_key_len(Strength::Secondary, text)
+        .sort_key_len(strength, text)
         .map(|n| n as u64)
         .unwrap_or_else(|| (text.len() as u64).saturating_mul(32).saturating_add(64));
     let work_bytes = (text.len() as u64)
@@ -51,7 +69,7 @@ fn text_key(ex: &mut Execution, text: &[u16], cache_bytes: &mut u64) -> Result<V
             .saturating_add(work_bytes)
             .saturating_add(bytes),
     )?;
-    let key = ex.env().collation().try_sort_key_for_sorting(text);
+    let key = ex.env().collation().try_sort_key(strength, text);
     let key = key.map_err(|error| ex.collation_error(error))?;
     *cache_bytes = cache_bytes.saturating_add(key.len() as u64);
     ex.reserve(*cache_bytes)?;

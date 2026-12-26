@@ -44,14 +44,32 @@ fn target(cx: &Context<'_>, name: &str, path: &Path) -> Result<RightTarget> {
             sid
         } else {
             let mut ids = schema.standard_attributes(kind).filter(|(_, n)| *n == name);
-            let sid = ids
-                .next()
-                .and_then(|(s, _)| s.parse().ok())
-                .ok_or_else(|| err(path, "unknown standard attribute"))?;
-            if ids.next().is_some() {
-                return Err(err(path, "ambiguous standard attribute"));
+            match ids.next() {
+                Some((s, _)) => {
+                    if ids.next().is_some() {
+                        return Err(err(path, "ambiguous standard attribute"));
+                    }
+                    s.parse()
+                        .map_err(|_| err(path, "unknown standard attribute"))?
+                }
+                None => {
+                    let mut overlay_ids = crate::objects::overlay::STD_ATTRS
+                        .iter()
+                        .filter(|(k, _)| *k == kind)
+                        .flat_map(|(_, entries)| entries.iter())
+                        .filter(|(_, n)| *n == name)
+                        .map(|(s, _)| *s);
+                    let first = overlay_ids
+                        .next()
+                        .ok_or_else(|| err(path, "unknown standard attribute"))?;
+                    if overlay_ids.next().is_some() {
+                        return Err(err(path, "ambiguous standard attribute"));
+                    }
+                    first
+                        .parse()
+                        .map_err(|_| err(path, "unknown standard attribute"))?
+                }
             }
-            sid
         };
         return Ok(RightTarget::StandardAttribute { owner: id, id: sid });
     }

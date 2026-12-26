@@ -3,7 +3,7 @@ use yellowcode_core::plain::convert::{self, Format, Layout, Request};
 
 #[derive(clap::Args)]
 #[command(after_help = "\
-Поддерживаемые преобразования: EPF/ERF -> XML, XML -> EPF/ERF, проект EDT -> XML, XML -> проект EDT, DT -> CF, 1CD -> CF, 1CD -> DT, DT -> 1CD.
+Поддерживаемые преобразования: EPF/ERF -> XML, XML -> EPF/ERF, XML расширения -> CFE, проект EDT -> XML, XML -> проект EDT, DT -> CF, 1CD -> CF, 1CD -> DT, DT -> 1CD.
 
 Результат — новый файл либо новый каталог XML: существующие файлы и каталоги не заменяются. Для DT -> 1CD каталог новой базы \
 создайте заранее. Для EPF/ERF -> XML укажите путь к ещё не существующему каталогу. Сборка XML не требует исходного бинарника или 1С; \
@@ -34,6 +34,9 @@ XDTO, справка, макеты и картинки; имя проекта �
   # Собрать внешнюю обработку или отчёт из XML
   yellowcode convert new-xml/Processing.xml --to epf --output new-processing.epf
   yellowcode convert Report.xml --to erf --output new-report.erf
+
+  # Собрать расширение конфигурации из XML в CFE
+  yellowcode convert ext-xml --to cfe --output extension.cfe
 
   # Перевести проект EDT в выгрузку XML конфигуратора
   yellowcode convert edt-project --to xml --output new-xml

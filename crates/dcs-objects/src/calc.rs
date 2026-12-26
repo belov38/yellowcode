@@ -11,6 +11,57 @@ pub(crate) fn untyped(ex: &mut Execution, t: &Value) -> CallResult<bool> {
     Ok(matches!(n, Value::Number(n) if n.is_zero()))
 }
 
+pub(crate) fn chosen(expr: &str, equal: &dyn Fn(&str, &str) -> Option<bool>) -> String {
+    let whole = || expr.to_string();
+    let Ok((text, e)) = parsed(expr) else {
+        return whole();
+    };
+    let ast::ExprKind::Case {
+        operand: None,
+        whens,
+        else_,
+        ..
+    } = &e.kind
+    else {
+        return whole();
+    };
+    let of = |e: &ast::Expr| {
+        let at = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        text.get(at(e.span.start)..at(e.span.end))
+            .map_or_else(whole, str::to_string)
+    };
+    for w in whens {
+        let ast::ExprKind::Compare {
+            op: ast::CmpOp::Eq,
+            l,
+            r,
+            ..
+        } = &w.cond.kind
+        else {
+            return whole();
+        };
+        let told = match (&l.kind, &r.kind) {
+            (ast::ExprKind::Param(p), ast::ExprKind::Lit(ast::Lit::Number(n)))
+            | (ast::ExprKind::Lit(ast::Lit::Number(n)), ast::ExprKind::Param(p)) => {
+                equal(&p.name.text, &n.digits)
+            }
+            _ => None,
+        };
+        match told {
+            Some(true) => return of(&w.then),
+            Some(false) => {}
+            None => return whole(),
+        }
+    }
+    else_.as_ref().map_or_else(|| "NULL".to_string(), |e| of(e))
+}
+
+pub(crate) fn bare(expr: &str) -> &str {
+    expr.trim()
+        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'))
+        .trim()
+}
+
 const PREFIX: &str = "ВЫБРАТЬ ";
 
 fn parsed(expr: &str) -> Result<(String, ast::Expr), String> {

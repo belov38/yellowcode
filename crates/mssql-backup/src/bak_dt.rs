@@ -1,9 +1,10 @@
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     cmp::Ordering,
     fs::File,
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::mpsc,
 };
 
 use dtfile::{DtWriter, TableHead};
@@ -14,11 +15,13 @@ use ibschema::{
 
 use crate::{
     bak_catalog::{Catalog, CatalogIndex, DBO_SCHEMA_ID, TableName},
+    bak_compressed::DamageProbe,
     bak_config_source::{self, Names, compare_names},
     bak_direct::{self, Error},
     bak_idle,
     bak_lob::{LobUnits, read_lob},
     bak_read::{self, PageReader},
+    bak_replay::Replayed,
     bak_table::{Row, RowOptions, TableDef},
     bak_values::{SqlType, Value},
     config_cf::CfOptions,
@@ -26,14 +29,14 @@ use crate::{
     sql_schema_wire,
     sql_support::{self, Flags},
     sql_users,
-    sql_values::SqlCell,
+    sql_values::{LARGE_VALUE_BYTES, LargeCell, SqlCell},
     sqlcmd::{
         self, DtOptions, DtReport, SqlMemory,
         export::{DtSource, Resolve, Section},
     },
 };
 
-const MAX_CELL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CELL_BYTES: u64 = crate::sql_values::MAX_VALUE_BYTES as u64;
 const SYS_SCHEMA_ID: i32 = 4;
 const EMPTY_GENERATION: &[u8] = &[
     0xEF, 0xBB, 0xBF, 0x7B, 0x30, 0x2C, 0x0D, 0x0A, 0x7B, 0x30, 0x7D, 0x0D, 0x0A, 0x7D,
@@ -48,6 +51,7 @@ pub struct DirectDtReport {
     pub backup: bak_direct::BackupFacts,
     pub map: bak_direct::MapFacts,
     pub gate: Option<crate::bak_consistency::Proof>,
+    pub replay: Option<crate::bak_replay::Report>,
 }
 
 pub fn convert_dt_direct(
@@ -55,6 +59,21 @@ pub fn convert_dt_direct(
     output: &Path,
     options: DtOptions,
     memory: &SqlMemory,
+) -> Result<DirectDtReport, Error> {
+    let probe = OnceCell::new();
+    let result = convert_dt(source, output, options, memory, &probe);
+    match probe.get() {
+        Some(probe) => bak_direct::with_damage(result, probe),
+        None => result,
+    }
+}
+
+fn convert_dt(
+    source: &Path,
+    output: &Path,
+    options: DtOptions,
+    memory: &SqlMemory,
+    probe: &OnceCell<DamageProbe>,
 ) -> Result<DirectDtReport, Error> {
     bak_direct::check_output(output)?;
     let staging_dir = bak_direct::parent(output);
@@ -67,8 +86,33 @@ pub fn convert_dt_direct(
         path: source.to_path_buf(),
         source: error,
     })?;
+    let damage = bak_direct::damage_probe(&file, source)?;
+    let damage = probe.get_or_init(|| damage);
     let direct = bak_idle::idle_options(CfOptions::default());
     let mut opened = bak_direct::open_streams(file, container, file_bytes, &direct)?;
+    let _laid = match &opened.replay {
+        Some(replayed) => {
+            let bytes = replayed
+                .report
+                .laid_pages
+                .saturating_mul(crate::bak_checksum::PAGE_SIZE as u64);
+            Some(
+                memory
+                    .ledger
+                    .try_reserve(memory_budget::Category::ReaderWorking, bytes)
+                    .map_err(|_| {
+                        Error::Scope(bak_direct::Scope::LogWindowLimit {
+                            what: format!(
+                                "the {} pages the replay of the log laid ({} MiB) do not fit the memory budget; raise --memory-limit",
+                                replayed.report.laid_pages,
+                                bytes.div_ceil(1 << 20)
+                            ),
+                        })
+                    })?,
+            )
+        }
+        None => None,
+    };
     let catalog = Catalog::open(&mut opened.reader)?;
     let index = catalog.index(&mut opened.reader)?;
     let dt = {
@@ -79,6 +123,7 @@ pub fn convert_dt_direct(
             opened.names,
             staging_dir,
         );
+        pages.tables.replay = opened.replay.as_ref();
         let mut buffered = BufWriter::new(staging.as_file_mut());
         let exported =
             sqlcmd::export::export_strict(&mut pages, &mut buffered, options, memory, staging_dir);
@@ -94,7 +139,10 @@ pub fn convert_dt_direct(
     };
     let pages_read = opened.reader.read_set().page_count();
     let refused = RefCell::new(None);
-    let gated = match opened.gate(&direct, bak_idle::idle_gate(&refused)) {
+    let gated = match opened.gate(
+        &direct,
+        bak_direct::gate_unless_damaged(damage, bak_idle::idle_gate(&refused)),
+    ) {
         Ok(gated) => gated,
         Err(Error::Gate(refusal)) => {
             return Err(match refused.into_inner() {
@@ -124,6 +172,7 @@ pub fn convert_dt_direct(
         backup: gated.backup,
         map: gated.map,
         gate: gated.proof,
+        replay: gated.replay.map(|replayed| replayed.report),
     })
 }
 
@@ -196,6 +245,57 @@ impl Lobs<'_> {
         reader: &mut PageReader<S>,
         root: &crate::bak_values::LobRoot,
     ) -> Result<Option<Vec<u8>>, Error> {
+        let mut bytes = Vec::new();
+        Ok(self.read_into(reader, root, &mut bytes)?.then_some(bytes))
+    }
+
+    fn read_into<S: bak_read::PageSource>(
+        &mut self,
+        reader: &mut PageReader<S>,
+        root: &crate::bak_values::LobRoot,
+        sink: &mut dyn Write,
+    ) -> Result<bool, Error> {
+        self.read_limited(reader, root, sink, MAX_CELL_BYTES)
+    }
+
+    fn read_large<S: bak_read::PageSource>(
+        &mut self,
+        reader: &mut PageReader<S>,
+        root: &crate::bak_values::LobRoot,
+        staging: &Path,
+    ) -> Result<Option<SqlCell>, Error> {
+        let mut sink = Spill {
+            held: Vec::new(),
+            file: None,
+            staging,
+            len: 0,
+        };
+        let read = self.read_limited(reader, root, &mut sink, crate::bak_lob::MAX_LOB_BYTES);
+        let Spill {
+            held, file, len, ..
+        } = sink;
+        if !read? {
+            return Ok(None);
+        }
+        Ok(Some(match file {
+            None => SqlCell::Binary(held),
+            Some(file) => SqlCell::Large(LargeCell::Staged {
+                file: file.into_inner().map_err(|e| Error::Io {
+                    during: bak_direct::IoStep::CreateStaging,
+                    source: e.into_error(),
+                })?,
+                len,
+            }),
+        }))
+    }
+
+    fn read_limited<S: bak_read::PageSource>(
+        &mut self,
+        reader: &mut PageReader<S>,
+        root: &crate::bak_values::LobRoot,
+        sink: &mut dyn Write,
+        limit: u64,
+    ) -> Result<bool, Error> {
         if self.units.is_none() {
             self.units = Some(LobUnits::load(reader, self.table)?);
         }
@@ -203,17 +303,54 @@ impl Lobs<'_> {
             .units
             .as_ref()
             .ok_or_else(|| inconsistent("the large-object units were not loaded"))?;
-        let mut bytes = Vec::new();
-        match read_lob(reader, units, root, &mut bytes, MAX_CELL_BYTES)? {
-            None => Ok(None),
-            Some(_) => Ok(Some(bytes)),
+        Ok(read_lob(reader, units, root, sink, limit)?.is_some())
+    }
+}
+
+struct Spill<'p> {
+    held: Vec<u8>,
+    file: Option<BufWriter<File>>,
+    staging: &'p Path,
+    len: u64,
+}
+
+impl Write for Spill<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let len = self.len.saturating_add(data.len() as u64);
+        if self.file.is_none() && len > LARGE_VALUE_BYTES {
+            let mut file = BufWriter::new(tempfile::tempfile_in(self.staging)?);
+            file.write_all(&self.held)?;
+            self.held = Vec::new();
+            self.file = Some(file);
+        }
+        match self.file.as_mut() {
+            Some(file) => file.write_all(data)?,
+            None => self.held.extend_from_slice(data),
+        }
+        self.len = len;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.file.as_mut() {
+            Some(file) => file.flush(),
+            None => Ok(()),
         }
     }
+}
+
+fn text_too_large(column: &str, len: Option<u64>) -> Error {
+    let size = len.map_or_else(|| "more".to_owned(), |len| format!("{len}"));
+    export(format!(
+        "the column {column} holds a string of {size} bytes of UTF-16, more than the {} MiB of a string that the DT is written from",
+        MAX_CELL_BYTES >> 20
+    ))
 }
 
 fn scan_rows<S: bak_read::PageSource>(
     reader: &mut PageReader<S>,
     table: &TableDef,
+    slack: u64,
     mut visit: impl FnMut(&mut PageReader<S>, &mut Lobs<'_>, Row) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let mut scan = table.scan_with(reader, RowOptions::default())?;
@@ -228,12 +365,19 @@ fn scan_rows<S: bak_read::PageSource>(
         visit(reader, &mut lobs, row)?;
     }
     if let Some(catalog) = table.catalog_row_count()
-        && catalog != read
+        && catalog.abs_diff(read) > slack
     {
-        return Err(inconsistent(&format!(
-            "the table {} has {read} rows on its pages and {catalog} in the catalog",
-            table.name
-        )));
+        return Err(inconsistent(&if slack == 0 {
+            format!(
+                "the table {} has {read} rows on its pages and {catalog} in the catalog",
+                table.name
+            )
+        } else {
+            format!(
+                "the table {} has {read} rows on its pages and {catalog} in the catalog, more than the {slack} rows the replayed log window changes",
+                table.name
+            )
+        }));
     }
     Ok(read)
 }
@@ -244,6 +388,7 @@ fn cell_of<S: bak_read::PageSource>(
     ty: ColType,
     column: &str,
     value: Value,
+    staging: Option<&Path>,
 ) -> Result<SqlCell, Error> {
     let other = || Error::Unsupported {
         reason: format!("the column {column} holds a value of another kind than its 1C type"),
@@ -253,6 +398,11 @@ fn cell_of<S: bak_read::PageSource>(
         (ColType::L | ColType::B(_) | ColType::VB(_) | ColType::I, Value::Bytes(bytes)) => {
             SqlCell::Binary(bytes)
         }
+        (ColType::I, Value::LobRef(root)) if staging.is_some() => {
+            let staging = staging.ok_or_else(|| inconsistent("no staging directory"))?;
+            lobs.read_large(reader, &root, staging)?
+                .unwrap_or(SqlCell::Null)
+        }
         (ColType::L | ColType::B(_) | ColType::VB(_) | ColType::I, Value::LobRef(root)) => {
             match lobs.read(reader, &root)? {
                 None => SqlCell::Null,
@@ -261,7 +411,18 @@ fn cell_of<S: bak_read::PageSource>(
         }
         (ColType::NC(_) | ColType::NVC(_) | ColType::NT, Value::Text(text)) => SqlCell::Text(text),
         (ColType::NC(_) | ColType::NVC(_) | ColType::NT, Value::LobRef(root)) => {
-            match lobs.read(reader, &root)? {
+            if let Some(len) = root.declared_size()
+                && len > MAX_CELL_BYTES
+            {
+                return Err(text_too_large(column, Some(len)));
+            }
+            let read = match lobs.read(reader, &root) {
+                Err(Error::Limit { what }) if what == crate::bak_lob::OVER_LIMIT => {
+                    return Err(text_too_large(column, None));
+                }
+                read => read?,
+            };
+            match read {
                 None => SqlCell::Null,
                 Some(bytes) => {
                     let (units, rest) = bytes.as_chunks::<2>();
@@ -297,48 +458,16 @@ fn integer(value: &Value) -> Result<Option<i64>, Error> {
     }
 }
 
-pub(crate) struct BackupSource<'a, S: bak_read::PageSource> {
-    reader: &'a mut PageReader<S>,
-    catalog: &'a Catalog,
+#[derive(Clone, Copy)]
+struct Tables<'a> {
     index: &'a CatalogIndex,
     names: Names,
-    staging: &'a Path,
-    schema_bytes: Option<Vec<u8>>,
-    pub(crate) failure: Option<Error>,
+    replay: Option<&'a Replayed>,
 }
 
-impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
-    pub(crate) fn new(
-        reader: &'a mut PageReader<S>,
-        catalog: &'a Catalog,
-        index: &'a CatalogIndex,
-        names: Names,
-        staging: &'a Path,
-    ) -> BackupSource<'a, S> {
-        BackupSource {
-            reader,
-            catalog,
-            index,
-            names,
-            staging,
-            schema_bytes: None,
-            failure: None,
-        }
-    }
-
-    fn fail(&mut self, error: Error) -> sqlcmd::Error {
-        let message = error.to_string();
-        if self.failure.is_none() {
-            self.failure = Some(error);
-        }
-        sqlcmd::Error::from_message(message)
-    }
-
-    fn step<T>(
-        &mut self,
-        step: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<T, sqlcmd::Error> {
-        step(self).map_err(|error| self.fail(error))
+impl Tables<'_> {
+    fn slack(&self, table: &TableDef) -> u64 {
+        self.replay.map_or(0, |replayed| replayed.row_slack(table))
     }
 
     fn table(&self, name: &str) -> Result<TableDef, Error> {
@@ -411,6 +540,95 @@ impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
             .collect::<Result<Vec<_>, _>>()?;
         project(table, &keep)
     }
+}
+
+fn cell_rows_in<S: bak_read::PageSource>(
+    reader: &mut PageReader<S>,
+    tables: Tables<'_>,
+    table: &str,
+    columns: &[Column],
+    staging: Option<&Path>,
+    mut visit: impl FnMut(Vec<SqlCell>) -> Result<(), Error>,
+) -> Result<u64, Error> {
+    let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
+    let table = tables.projected(&tables.table(table)?, &names)?;
+    scan_rows(reader, &table, tables.slack(&table), |reader, lobs, row| {
+        let mut cells = Vec::with_capacity(columns.len());
+        for (column, value) in columns.iter().zip(row.values) {
+            cells.push(cell_of(
+                reader,
+                lobs,
+                column.ty,
+                &column.name,
+                value,
+                staging,
+            )?);
+        }
+        visit(cells)
+    })
+}
+
+pub(crate) struct BackupSource<'a, S: bak_read::PageSource> {
+    reader: &'a mut PageReader<S>,
+    catalog: &'a Catalog,
+    tables: Tables<'a>,
+    names: Names,
+    staging: &'a Path,
+    schema_bytes: Option<Vec<u8>>,
+    types: sql_catalog::ColumnTypes,
+    pub(crate) failure: Option<Error>,
+}
+
+impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
+    pub(crate) fn new(
+        reader: &'a mut PageReader<S>,
+        catalog: &'a Catalog,
+        index: &'a CatalogIndex,
+        names: Names,
+        staging: &'a Path,
+    ) -> BackupSource<'a, S> {
+        BackupSource {
+            reader,
+            catalog,
+            tables: Tables {
+                index,
+                names,
+                replay: None,
+            },
+            names,
+            staging,
+            schema_bytes: None,
+            types: sql_catalog::ColumnTypes::Current,
+            failure: None,
+        }
+    }
+
+    fn fail(&mut self, error: Error) -> sqlcmd::Error {
+        let message = error.to_string();
+        if self.failure.is_none() {
+            self.failure = Some(error);
+        }
+        sqlcmd::Error::from_message(message)
+    }
+
+    fn step<T>(
+        &mut self,
+        step: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, sqlcmd::Error> {
+        step(self).map_err(|error| self.fail(error))
+    }
+
+    fn table(&self, name: &str) -> Result<TableDef, Error> {
+        self.tables.table(name)
+    }
+
+    fn column(&self, table: &TableDef, name: &str) -> Result<usize, Error> {
+        self.tables.column(table, name)
+    }
+
+    fn projected(&self, table: &TableDef, names: &[&str]) -> Result<TableDef, Error> {
+        self.tables.projected(table, names)
+    }
 
     fn has_rows(&mut self, name: &str) -> Result<bool, Error> {
         let table = project(&self.table(name)?, &[])?;
@@ -420,24 +638,17 @@ impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
 
     fn count_rows(&mut self, name: &str) -> Result<u64, Error> {
         let table = project(&self.table(name)?, &[])?;
-        scan_rows(self.reader, &table, |_, _, _| Ok(()))
+        let slack = self.tables.slack(&table);
+        scan_rows(self.reader, &table, slack, |_, _, _| Ok(()))
     }
 
     fn cell_rows(
         &mut self,
         table: &str,
         columns: &[Column],
-        mut visit: impl FnMut(Vec<SqlCell>) -> Result<(), Error>,
+        visit: impl FnMut(Vec<SqlCell>) -> Result<(), Error>,
     ) -> Result<u64, Error> {
-        let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
-        let table = self.projected(&self.table(table)?, &names)?;
-        scan_rows(self.reader, &table, |reader, lobs, row| {
-            let mut cells = Vec::with_capacity(columns.len());
-            for (column, value) in columns.iter().zip(row.values) {
-                cells.push(cell_of(reader, lobs, column.ty, &column.name, value)?);
-            }
-            visit(cells)
-        })
+        cell_rows_in(self.reader, self.tables, table, columns, None, visit)
     }
 
     fn value_rows(
@@ -447,7 +658,8 @@ impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
         mut visit: impl FnMut(Vec<Value>) -> Result<(), Error>,
     ) -> Result<u64, Error> {
         let table = self.projected(&self.table(table)?, columns)?;
-        scan_rows(self.reader, &table, |reader, lobs, row| {
+        let slack = self.tables.slack(&table);
+        scan_rows(self.reader, &table, slack, |reader, lobs, row| {
             let mut values = Vec::with_capacity(row.values.len());
             for value in row.values {
                 values.push(match value {
@@ -460,6 +672,57 @@ impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
             }
             visit(values)
         })
+    }
+
+    fn write_system_rows<W: Write>(
+        &mut self,
+        dt: &mut DtWriter<W>,
+        head: &TableHead,
+        year_offset: i32,
+        what: &str,
+        write: impl FnOnce(
+            &mut DtWriter<W>,
+            &mut dyn FnMut(
+                &mut dyn FnMut(Vec<ColumnValue>) -> Result<(), String>,
+            ) -> Result<(), sql_users::Error>,
+        ) -> Result<u64, sql_users::Error>,
+    ) -> Result<u64, sqlcmd::Error> {
+        let mut failure: Option<Error> = None;
+        let mut rows = |consume: &mut dyn FnMut(Vec<ColumnValue>) -> Result<(), String>| {
+            let mut refused: Option<String> = None;
+            let scanned = self.cell_rows(&head.phys_name, &head.columns, |cells| {
+                let mut values = Vec::with_capacity(cells.len());
+                for (column, cell) in head.columns.iter().zip(cells) {
+                    values.push(
+                        crate::sql_values::convert_cell(column, cell, year_offset)
+                            .map_err(|e| export(format!("{what}: {e}")))?,
+                    );
+                }
+                consume(values).map_err(|text| {
+                    refused = Some(text);
+                    inconsistent("the writer refused a row")
+                })
+            });
+            match (scanned, refused) {
+                (_, Some(text)) => Err(sql_users::Error::Sql(crate::sql_rows::Error::Consumer(
+                    text,
+                ))),
+                (Ok(_), None) => Ok(()),
+                (Err(error), None) => {
+                    let text = error.to_string();
+                    failure = Some(error);
+                    Err(sql_users::Error::Sql(crate::sql_rows::Error::Consumer(
+                        text,
+                    )))
+                }
+            }
+        };
+        let written = write(dt, &mut rows);
+        match (written, failure) {
+            (Ok(count), None) => Ok(count),
+            (_, Some(failure)) => Err(self.fail(failure)),
+            (Err(e), None) => Err(self.fail(export(format!("{what} export failed: {e}")))),
+        }
     }
 
     fn read_schema(&mut self) -> Result<sql_schema_wire::SnapshotSchema, Error> {
@@ -547,6 +810,8 @@ impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
     fn read_support(
         &mut self,
         has_extension_storage: bool,
+        compromised_table: bool,
+        config_cas_tables: bool,
     ) -> Result<sql_support::PublicSupportPresence, Error> {
         let flag = |present: bool| u8::from(present);
         let users = flag(self.has_rows("V8USERS")?);
@@ -554,7 +819,8 @@ impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
         let file_name = self.column(&params, "FileName")?;
         let params = project(&params, &[file_name])?;
         let mut legacy_users = false;
-        scan_rows(self.reader, &params, |_, _, row| {
+        let slack = self.tables.slack(&params);
+        scan_rows(self.reader, &params, slack, |_, _, row| {
             if let Some(Value::Text(name)) = row.values.first()
                 && name.trim_end_matches(' ').to_lowercase() == "users.usr"
             {
@@ -563,14 +829,14 @@ impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
             Ok(())
         })?;
         let policies = flag(self.has_rows("V8USERPWDPLCS")?);
-        let compromised = flag(self.has_rows("V8CMSDPWDS")?);
+        let compromised = flag(compromised_table && self.has_rows("V8CMSDPWDS")?);
         let auth_keys = flag(self.has_rows("V8USERSMATKEYS")?);
         let storage_content = flag(self.has_rows("BinaryDataStorageContent")?);
         let storage_version = flag(self.has_rows("BinaryDataStorageVersion")?);
         let external_stores = flag(self.has_rows("ExternalBinDataStrgsList")?);
         let external_blobs = flag(self.has_rows("ExternalBinDataStrgsBList")?);
-        let config_cas = flag(self.has_rows("ConfigCAS")?);
-        let config_cas_save = flag(self.has_rows("ConfigCASSave")?);
+        let config_cas = flag(config_cas_tables && self.has_rows("ConfigCAS")?);
+        let config_cas_save = flag(config_cas_tables && self.has_rows("ConfigCASSave")?);
         let schema_unstable = flag(!self.schema_is_stable()?);
         let mut versions: Vec<(Option<i64>, Option<i64>)> = Vec::new();
         self.value_rows(
@@ -586,14 +852,12 @@ impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
         )?;
         versions.sort();
         let first = versions.first().copied();
-        let version_unverified = flag(
-            !(versions.len() == 1
-                && first
-                    == Some((
-                        Some(sql_support::VERIFIED_IB_VERSION.0),
-                        Some(sql_support::VERIFIED_IB_VERSION.1),
-                    ))),
-        );
+        let rows = i64::try_from(versions.len()).unwrap_or(i64::MAX);
+        let version_unverified = flag(!sql_support::public_ib_version(
+            rows,
+            first.and_then(|(version, _)| version),
+            first.and_then(|(_, required)| required),
+        ));
         let flags = Flags {
             users,
             legacy_users: flag(legacy_users),
@@ -660,7 +924,7 @@ impl<'a, S: bak_read::PageSource> BackupSource<'a, S> {
     }
 }
 
-impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
+impl<S: bak_read::PageSource + Send> DtSource for BackupSource<'_, S> {
     const SQL: &'static str = "";
 
     fn schema(&mut self) -> Result<sql_schema_wire::SnapshotSchema, sqlcmd::Error> {
@@ -670,7 +934,7 @@ impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
     fn inventory(&mut self) -> Result<Vec<String>, sqlcmd::Error> {
         self.step(|source| {
             let mut names = Vec::new();
-            for table in source.index.tables() {
+            for table in source.tables.index.tables() {
                 if table.schema_id == SYS_SCHEMA_ID {
                     continue;
                 }
@@ -690,7 +954,13 @@ impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
     }
 
     fn storage_count(&mut self) -> Result<u64, sqlcmd::Error> {
-        self.step(|source| source.count_rows("BINARYDATA"))
+        self.step(|source| {
+            let table = source.table("BINARYDATA")?;
+            match table.catalog_row_count() {
+                Some(rows) if rows > 0 && source.tables.slack(&table) == 0 => Ok(rows),
+                _ => source.count_rows("BINARYDATA"),
+            }
+        })
     }
 
     fn catalog(&mut self, table: &str) -> Result<Vec<sql_catalog::SqlColumn>, sqlcmd::Error> {
@@ -714,8 +984,16 @@ impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
     fn support(
         &mut self,
         has_extension_storage: bool,
+        compromised_table: bool,
+        config_cas_tables: bool,
     ) -> Result<sql_support::PublicSupportPresence, sqlcmd::Error> {
-        self.step(|source| source.read_support(has_extension_storage))
+        self.step(|source| {
+            source.read_support(has_extension_storage, compromised_table, config_cas_tables)
+        })
+    }
+
+    fn column_types(&mut self, types: sql_catalog::ColumnTypes) {
+        self.types = types;
     }
 
     fn extensions_ngs(&mut self, tables: &[&str]) -> Result<Vec<String>, sqlcmd::Error> {
@@ -735,6 +1013,10 @@ impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
         &mut self,
         builder: sql_config_spool::Builder,
     ) -> Result<sql_config_spool::Spool, sqlcmd::Error> {
+        let options = bak_config_source::Options {
+            single_part: self.types == sql_catalog::ColumnTypes::Format82,
+            ..bak_config_source::Options::default()
+        };
         self.step(|source| {
             let tables =
                 bak_config_source::locate_tables_in(source.reader, source.catalog, source.names)?;
@@ -742,7 +1024,7 @@ impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
                 source.reader,
                 &tables,
                 source.staging,
-                &bak_config_source::Options::default(),
+                &options,
                 |_| Ok(builder),
             )?;
             Ok(staged.spool)
@@ -792,28 +1074,38 @@ impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
                     .and_then(|number| u64::try_from(number).ok())
                     .ok_or_else(|| export("binary storage: invalid nonnegative storage number"))
             };
-            let rows = source.value_rows("BINARYDATA", &names, |values| {
-                builder
-                    .check_room()
-                    .map_err(|e| export(format!("binary storage: {e}")))?;
-                let [Value::Bytes(key), offset, part, data] = values.as_slice() else {
+            let table = source.projected(&source.table("BINARYDATA")?, &names)?;
+            let slack = source.tables.slack(&table);
+            let rows = scan_rows(source.reader, &table, slack, |reader, lobs, row| {
+                if builder.check_room().is_err() {
+                    return Ok(());
+                }
+                let [Value::Bytes(key), offset, part, data] = row.values.as_slice() else {
                     return Err(export("binary storage: a row without a key"));
                 };
                 let key: [u8; 16] = key
                     .as_slice()
                     .try_into()
                     .map_err(|_| export("binary storage: invalid storage key"))?;
-                let Value::Bytes(data) = data else {
-                    return Err(export("binary storage: a NULL payload"));
-                };
-                builder
-                    .push(sql_blob::BlobPart {
-                        key,
-                        offset: number(offset)?,
-                        number: number(part)?,
-                        data: data.clone(),
-                    })
-                    .map_err(|e| export(format!("binary storage: {e}")))
+                let (offset, part) = (number(offset)?, number(part)?);
+                let taken = builder.push_streamed(key, offset, part, |sink| match data {
+                    Value::Bytes(bytes) => sink
+                        .write_all(bytes)
+                        .map(|()| true)
+                        .map_err(|e| export(format!("binary storage: {e}"))),
+                    Value::LobRef(root) => {
+                        lobs.read_limited(reader, root, sink, crate::bak_lob::MAX_LOB_BYTES)
+                    }
+                    _ => Ok(false),
+                });
+                match taken {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(export("binary storage: a NULL payload")),
+                    Err(sql_blob::StreamFailure::Fill(error)) => Err(error),
+                    Err(sql_blob::StreamFailure::Spool(text)) => {
+                        Err(export(format!("binary storage: {text}")))
+                    }
+                }
             })?;
             builder
                 .finish(rows)
@@ -828,12 +1120,12 @@ impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
         actual: &[sql_catalog::SqlColumn],
         year_offset: i32,
     ) -> Result<u64, sqlcmd::Error> {
-        let columns = sql_folder::source_columns(head)
+        let columns = sql_folder::folder_columns(head, self.types)
             .map_err(|e| sqlcmd::Error::from_message(format!("folder export failed: {e}")))?;
         let rows =
             self.step(|source| Folder::stage(source, &head.phys_name, &columns, year_offset))?;
         let mut rows = rows;
-        let written = sql_folder::write_folder_rows(dt, head, actual, |_, consume| {
+        let written = sql_folder::write_folder_rows(dt, head, actual, self.types, |_, consume| {
             rows.replay(consume)
                 .map_err(|e| sql_folder::Error::Sql(crate::sql_rows::Error::Consumer(e)))
         });
@@ -871,28 +1163,9 @@ impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
         _columns: &[sql_catalog::SqlColumn],
         year_offset: i32,
     ) -> Result<u64, sqlcmd::Error> {
-        let mut rows: Vec<Vec<ColumnValue>> = Vec::new();
-        self.step(|source| {
-            source.cell_rows(&head.phys_name, &head.columns, |cells| {
-                let mut values = Vec::with_capacity(cells.len());
-                for (column, cell) in head.columns.iter().zip(cells) {
-                    values.push(
-                        crate::sql_values::convert_cell(column, cell, year_offset)
-                            .map_err(|e| export(format!("users: {e}")))?,
-                    );
-                }
-                rows.push(values);
-                Ok(())
-            })
-        })?;
-        sql_users::write_user_values(dt, head, year_offset, head.source.clone(), |consume| {
-            for values in rows {
-                consume(values)
-                    .map_err(|e| sql_users::Error::Sql(crate::sql_rows::Error::Consumer(e)))?;
-            }
-            Ok(())
+        self.write_system_rows(dt, head, year_offset, "users", |dt, rows| {
+            sql_users::write_user_values(dt, head, year_offset, head.source.clone(), rows)
         })
-        .map_err(|e| self.fail(export(format!("users export failed: {e}"))))
     }
 
     fn write_password_policies<W: Write>(
@@ -902,28 +1175,9 @@ impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
         _columns: &[sql_catalog::SqlColumn],
         year_offset: i32,
     ) -> Result<u64, sqlcmd::Error> {
-        let mut rows: Vec<Vec<ColumnValue>> = Vec::new();
-        self.step(|source| {
-            source.cell_rows(&head.phys_name, &head.columns, |cells| {
-                let mut values = Vec::with_capacity(cells.len());
-                for (column, cell) in head.columns.iter().zip(cells) {
-                    values.push(
-                        crate::sql_values::convert_cell(column, cell, year_offset)
-                            .map_err(|e| export(format!("password policies: {e}")))?,
-                    );
-                }
-                rows.push(values);
-                Ok(())
-            })
-        })?;
-        sql_users::write_policy_values(dt, head, |consume| {
-            for values in rows {
-                consume(values)
-                    .map_err(|e| sql_users::Error::Sql(crate::sql_rows::Error::Consumer(e)))?;
-            }
-            Ok(())
+        self.write_system_rows(dt, head, year_offset, "password policies", |dt, rows| {
+            sql_users::write_policy_values(dt, head, rows)
         })
-        .map_err(|e| self.fail(export(format!("password policies export failed: {e}"))))
     }
 
     fn write_tables<W: Write>(
@@ -935,48 +1189,155 @@ impl<S: bak_read::PageSource> DtSource for BackupSource<'_, S> {
         year_offset: i32,
         resolve: &mut Resolve<'_>,
     ) -> Result<u64, sqlcmd::Error> {
-        let mut rows = 0_u64;
-        for (index, head) in heads.iter().enumerate() {
-            let mut failure: Option<Error> = None;
-            let written = sql_dt::write_cell_table(dt, head, year_offset, resolve, |sink| {
-                let result = self.cell_rows(&head.phys_name, &head.columns, |cells| {
-                    sink(cells).map_err(export)
+        let tables = self.tables;
+        let staging = self.staging;
+        let reader = &mut *self.reader;
+        let written = std::thread::scope(|scope| {
+            let (rows_out, rows_in) = mpsc::sync_channel::<Rows>(ROWS_IN_FLIGHT);
+            let pages = std::thread::Builder::new()
+                .name("dt-pages".into())
+                .spawn_scoped(scope, move || {
+                    read_tables(reader, tables, heads, staging, &rows_out)
                 });
-                result.map(drop).map_err(|error| {
-                    let text = error.to_string();
-                    failure = Some(error);
-                    text
-                })
-            });
-            let count = match written {
-                Ok(count) => count,
-                Err(e) => {
-                    let what = match section {
-                        Section::Main => format!(
-                            "table {} of {} ({}): {e}",
-                            index + 1,
-                            heads.len(),
-                            head.phys_name
-                        ),
-                        Section::Extension => format!(
-                            "extension table {} of {} ({}): {e}",
-                            index + 1,
-                            heads.len(),
-                            head.phys_name
-                        ),
-                    };
-                    return Err(self.fail(match failure {
-                        Some(Error::Export { .. }) | None => export(what),
-                        Some(other) => other,
-                    }));
+            let pages = match pages {
+                Ok(pages) => pages,
+                Err(source) => {
+                    return Err(Error::Io {
+                        during: bak_direct::IoStep::CreateStaging,
+                        source,
+                    });
                 }
             };
-            rows = rows
-                .checked_add(count)
-                .ok_or_else(|| sqlcmd::Error::from_message("data row count overflow"))?;
+            let written = write_read_tables(dt, heads, section, year_offset, resolve, rows_in);
+            pages
+                .join()
+                .map_err(|_| inconsistent("the reader of the pages stopped"))?;
+            Ok(written)
+        });
+        match written {
+            Ok(Ok(rows)) => Ok(rows),
+            Ok(Err(failure)) | Err(failure) => Err(self.fail(failure)),
         }
-        Ok(rows)
     }
+}
+
+enum Rows {
+    Batch(Vec<Vec<SqlCell>>),
+    End(Result<u64, Error>),
+}
+
+const ROWS_IN_FLIGHT: usize = 4;
+const BATCH_ROWS: usize = 256;
+const BATCH_BYTES: usize = 1 << 20;
+
+fn cell_bytes(cell: &SqlCell) -> usize {
+    std::mem::size_of::<SqlCell>()
+        + match cell {
+            SqlCell::Binary(bytes) => bytes.len(),
+            SqlCell::Text(text) | SqlCell::Decimal(text) | SqlCell::Date(text) => text.len(),
+            SqlCell::Null | SqlCell::Large(_) => 0,
+        }
+}
+
+fn read_tables<S: bak_read::PageSource>(
+    reader: &mut PageReader<S>,
+    tables: Tables<'_>,
+    heads: &[TableHead],
+    staging: &Path,
+    out: &mpsc::SyncSender<Rows>,
+) {
+    for head in heads {
+        let mut batch = Vec::new();
+        let mut bytes = 0_usize;
+        let read = cell_rows_in(
+            reader,
+            tables,
+            &head.phys_name,
+            &head.columns,
+            Some(staging),
+            |cells| {
+                bytes = bytes.saturating_add(cells.iter().map(cell_bytes).sum());
+                batch.push(cells);
+                if batch.len() >= BATCH_ROWS || bytes >= BATCH_BYTES {
+                    bytes = 0;
+                    out.send(Rows::Batch(std::mem::take(&mut batch)))
+                        .map_err(|_| inconsistent("the writer of the DT stopped"))?;
+                }
+                Ok(())
+            },
+        );
+        if !batch.is_empty() && out.send(Rows::Batch(batch)).is_err() {
+            return;
+        }
+        let ended = read.is_ok();
+        if out.send(Rows::End(read)).is_err() || !ended {
+            return;
+        }
+    }
+}
+
+fn write_read_tables<W: Write>(
+    dt: &mut DtWriter<W>,
+    heads: &[TableHead],
+    section: Section,
+    year_offset: i32,
+    resolve: &mut Resolve<'_>,
+    rows_in: mpsc::Receiver<Rows>,
+) -> Result<u64, Error> {
+    let mut rows = 0_u64;
+    for (index, head) in heads.iter().enumerate() {
+        let mut failure: Option<Error> = None;
+        let written = sql_dt::write_cell_table(dt, head, year_offset, resolve, |sink| {
+            loop {
+                match rows_in.recv() {
+                    Ok(Rows::Batch(batch)) => {
+                        for cells in batch {
+                            sink(cells)?;
+                        }
+                    }
+                    Ok(Rows::End(Ok(_))) => return Ok(()),
+                    Ok(Rows::End(Err(error))) => {
+                        let text = error.to_string();
+                        failure = Some(error);
+                        return Err(text);
+                    }
+                    Err(_) => {
+                        let error = inconsistent("the reader of the pages stopped");
+                        let text = error.to_string();
+                        failure = Some(error);
+                        return Err(text);
+                    }
+                }
+            }
+        });
+        let count = match written {
+            Ok(count) => count,
+            Err(e) => {
+                let what = match section {
+                    Section::Main => format!(
+                        "table {} of {} ({}): {e}",
+                        index + 1,
+                        heads.len(),
+                        head.phys_name
+                    ),
+                    Section::Extension => format!(
+                        "extension table {} of {} ({}): {e}",
+                        index + 1,
+                        heads.len(),
+                        head.phys_name
+                    ),
+                };
+                return Err(match failure {
+                    Some(Error::Export { .. }) | None => export(what),
+                    Some(other) => other,
+                });
+            }
+        };
+        rows = rows
+            .checked_add(count)
+            .ok_or_else(|| export("data row count overflow"))?;
+    }
+    Ok(rows)
 }
 
 struct Folder {

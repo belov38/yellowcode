@@ -23,6 +23,7 @@ use query_syntax::{Kw, ScriptVariant};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+pub use typemap::StoredEnum;
 use typemap::{RefIndex, SysEnums, SysTypes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -114,6 +115,7 @@ pub enum PeriodField {
     Unit(Kw),
     Recorder,
     LineNumber,
+    Adjustment,
 }
 
 impl PeriodField {
@@ -122,7 +124,12 @@ impl PeriodField {
             Periodicity::Absent => false,
             Periodicity::Auto => !matches!(self, PeriodField::Period),
             Periodicity::Record => !matches!(self, PeriodField::Unit(_)),
-            Periodicity::Recorder => matches!(self, PeriodField::Period | PeriodField::Recorder),
+            Periodicity::Recorder => {
+                matches!(
+                    self,
+                    PeriodField::Period | PeriodField::Recorder | PeriodField::Adjustment
+                )
+            }
             Periodicity::Unit(_) => matches!(self, PeriodField::Period),
         }
     }
@@ -383,6 +390,7 @@ pub(crate) struct ValueIndex {
 pub struct DataSeparator {
     pub id: Guid,
     pub name: String,
+    pub independent: bool,
 }
 
 pub struct QuerySchema {
@@ -606,6 +614,11 @@ impl QuerySchema {
         self.ref_by_qname.get(&fold_name(qname)).copied()
     }
 
+    pub(crate) fn references_alone(&self, ty: &QType) -> bool {
+        let enumeration = |r: &RefAtom| self.ref_info(*r).kind == MdKind::Enum;
+        ty.references_alone() && (ty.atom_count() == 1 || !ty.refs.iter().any(enumeration))
+    }
+
     pub fn type_by_name(&self, parts: &[&str]) -> Option<QType> {
         if let [one] = parts
             && let Some(t) = self.sys.by_name(one)
@@ -671,6 +684,10 @@ impl QuerySchema {
             Other::RoutePoint(r) => self.route_points.get(&r).copied().unwrap_or(Guid::NIL),
             Other::SysEnum(idx) => self.sys_enums.guid(idx),
         }
+    }
+
+    pub fn stored_enum(&self, f: &QField) -> Option<StoredEnum> {
+        self.sys_enums.stored(f.role, &f.ty)
     }
 
     pub fn value_path(&self, parts: &[&str]) -> ValuePath {
@@ -815,6 +832,7 @@ fn build_core<'cfg, P: accounting_flags::Proof<'cfg>>(
         .map(|c| DataSeparator {
             id: c.id,
             name: c.name.clone(),
+            independent: c.independent,
         })
         .collect();
     registers::build(&mut b, &commons, proof)?;

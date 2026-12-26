@@ -54,6 +54,56 @@ impl DocumentModes {
             op,
         })
     }
+
+    fn left(
+        &self,
+        inst: &ObjectInstance,
+        [write, posting]: [Value; 2],
+    ) -> CallResult<Option<DocumentModes>> {
+        let refuse = |what: &str| -> bsl_vm::CallError {
+            bsl_vm::HostError::not_implemented(&inst.type_name(), &format!("Записать: {what}"))
+                .into()
+        };
+        let same_posting = events::same_enum_value(Some(&posting), &self.posting);
+        let posting_known = || {
+            bsl_stdlib::enums::as_enum_value(&posting)
+                .is_some_and(|e| Some(e.type_idx()) == mode_type(&self.posting))
+        };
+        if events::same_enum_value(Some(&write), &self.write) {
+            if same_posting || !self.post() {
+                return Ok(None);
+            }
+            if !posting_known() {
+                return Err(refuse(
+                    "РежимПроведения в ПередЗаписью не РежимПроведенияДокумента",
+                ));
+            }
+            return Ok(Some(DocumentModes {
+                write,
+                posting,
+                op: self.op,
+            }));
+        }
+        let op = match bsl_stdlib::enums::as_enum_value(&write) {
+            Some(e) if Some(e.type_idx()) == mode_type(&self.write) => match e.name_ru() {
+                "Запись" => DocWrite::Write,
+                "Проведение" => DocWrite::Post,
+                "ОтменаПроведения" => DocWrite::Unpost,
+                other => return Err(refuse(&format!("РежимЗаписиДокумента.{other}"))),
+            },
+            _ => return Err(refuse("РежимЗаписи в ПередЗаписью не РежимЗаписиДокумента")),
+        };
+        if op == DocWrite::Post && !same_posting && !posting_known() {
+            return Err(refuse(
+                "РежимПроведения в ПередЗаписью не РежимПроведенияДокумента",
+            ));
+        }
+        Ok(Some(DocumentModes { write, posting, op }))
+    }
+}
+
+fn mode_type(mode: &Value) -> Option<platform_catalog::TypeIdx> {
+    bsl_stdlib::enums::as_enum_value(mode).map(|e| e.type_idx())
 }
 
 pub(crate) fn post(
@@ -67,16 +117,23 @@ pub(crate) fn post(
     }
 }
 
-pub(crate) fn before_write(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()> {
+pub(crate) fn before_write(ex: &mut Execution, ctx: &mut WriteCtx<'_>) -> CallResult<()> {
     match &ctx.document {
-        Some(m) => events::writing_document(
-            ex,
-            ctx.inst,
-            Event::BeforeWrite,
-            &m.write,
-            &m.posting,
-            ctx.is_new,
-        ),
+        Some(m) => {
+            let left = events::writing_document(
+                ex,
+                ctx.inst,
+                Event::BeforeWrite,
+                &m.write,
+                &m.posting,
+                ctx.is_new,
+            )?;
+            if let Some(modes) = m.left(ctx.inst, left)? {
+                crate::write::admit_changed_modes(ex, ctx.inst, &modes)?;
+                ctx.document = Some(modes);
+            }
+            Ok(())
+        }
         None => events::writing(ex, ctx.inst, Event::BeforeWrite),
     }
 }
@@ -120,7 +177,8 @@ pub(crate) fn on_write(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()>
             &m.write,
             &m.posting,
             ctx.is_new,
-        ),
+        )
+        .map(drop),
         None => events::writing(ex, ctx.inst, Event::OnWrite),
     }
 }

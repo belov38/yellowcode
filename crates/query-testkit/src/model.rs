@@ -203,6 +203,93 @@ pub fn config(script: ScriptVariant, objects: Vec<MdObject>) -> Configuration {
     c
 }
 
+pub fn schema_probe() -> Configuration {
+    let catalog = |id: u128, name: &str| {
+        object(
+            MdKind::Catalog,
+            id,
+            name,
+            vec![
+                p("Hierarchical", Value::Bool(true)),
+                p("HierarchyType", text("HierarchyOfItems")),
+                p("CodeLength", text("9")),
+                p("CodeType", text("String")),
+                p("DescriptionLength", text("50")),
+            ],
+            vec![attr(
+                ChildTag::Attribute,
+                id + 0x10,
+                "Порядок",
+                num(10, 0, false),
+                vec![p("Use", text("ForItem"))],
+            )],
+        )
+    };
+    let reference = |n: &str| Value::Type(td(&[&format!("cfg:CatalogRef.{n}")]));
+    let child = |tag, id, name: &str, ty| attr(tag, id, name, ty, vec![]);
+    let register = object(
+        MdKind::InformationRegister,
+        0x5d0f_0003_0000_4000_8000_0000_0000_0000,
+        "Иерархия",
+        vec![
+            p("InformationRegisterPeriodicity", text("Day")),
+            p("WriteMode", text("Independent")),
+            p("MainFilterOnPeriod", Value::Bool(true)),
+        ],
+        vec![
+            child(
+                ChildTag::Dimension,
+                0x5d0f_0003_0000_4000_8000_0000_0000_0010,
+                "Номенклатура",
+                reference("Дерево"),
+            ),
+            child(
+                ChildTag::Resource,
+                0x5d0f_0003_0000_4000_8000_0000_0000_0011,
+                "К",
+                num(10, 0, false),
+            ),
+        ],
+    );
+    let described = |id: u128, name: &str, types: &[&str]| {
+        object(
+            MdKind::InformationRegister,
+            id,
+            name,
+            vec![
+                p("InformationRegisterPeriodicity", text("Day")),
+                p("WriteMode", text("Independent")),
+                p("MainFilterOnPeriod", Value::Bool(true)),
+            ],
+            vec![child(
+                ChildTag::Dimension,
+                id + 0x10,
+                "Номенклатура",
+                Value::Type(td(types)),
+            )],
+        )
+    };
+    let defined = |id: u128, name: &str, types: &[&str]| {
+        let props = vec![p("Type", Value::Type(td(types)))];
+        object(MdKind::DefinedType, id, name, props, vec![])
+    };
+    let (tree, tree2) = ("cfg:CatalogRef.Дерево", "cfg:CatalogRef.Дерево2");
+    config(
+        ScriptVariant::Russian,
+        vec![
+            catalog(0x5d0f_0001_0000_4000_8000_0000_0000_0000, "Дерево"),
+            catalog(0x5d0f_0002_0000_4000_8000_0000_0000_0000, "Дерево2"),
+            register,
+            described(0x5d0f_0004 << 96, "Опис", &[tree, tree2]),
+            described(0x5d0f_0005 << 96, "ОписЧ", &[tree, "xs:boolean"]),
+            described(0x5d0f_0006 << 96, "ОписО", &["cfg:DefinedType.ОпрТип"]),
+            described(0x5d0f_0007 << 96, "ОписЕ", &["cfg:DefinedType.ОпрОдин"]),
+            defined(0x5d0f_0008 << 96, "ОпрТип", &[tree, tree2]),
+            defined(0x5d0f_0009 << 96, "ОпрОдин", &[tree]),
+        ],
+    )
+}
+
 pub fn rtq_like() -> Configuration {
     let mut objects = Vec::new();
     let o = object(

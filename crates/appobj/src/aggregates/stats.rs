@@ -61,16 +61,20 @@ pub(crate) fn admit(
             .read()
             .map_err(|e| ExecError::Fatal(format!("aggregates statistics: {e}")))?;
         let opt_info = app.store().storage().table(opt);
-        let mut has_row = false;
+        let mut agg_row = false;
         for r in snapshot
             .scan(opt)
             .map_err(|e| ExecError::Fatal(format!("aggregates statistics: {e}")))?
         {
             let (_, row) =
                 r.map_err(|e| ExecError::Fatal(format!("aggregates statistics: {e}")))?;
-            has_row |= matches!(crate::totals::std_value(opt_info, &row, StdField::RegId), Some(FieldValue::Uuid(u)) if *u == def.md);
+            agg_row |= matches!(crate::totals::std_value(opt_info, &row, StdField::RegId), Some(FieldValue::Uuid(u)) if *u == def.md)
+                && !matches!(
+                    crate::totals::std_value(opt_info, &row, StdField::AggMode),
+                    Some(FieldValue::Bool(false))
+                );
         }
-        if !has_row {
+        if !agg_row {
             continue;
         }
         let reg =

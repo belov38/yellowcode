@@ -26,9 +26,10 @@ mod error_processing;
 pub use error_processing::{ErrorProcessingRecord, error_processing_records};
 mod http;
 pub use http::{
-    SearchHistoryItem, UserSettingLoad, UserSettingSaveItem, UserSettingValue, UserSettingsError,
-    can_save_user_data, user_settings_delete, user_settings_load, user_settings_load_default,
-    user_settings_save, user_settings_save_array, user_settings_version,
+    ReadsSetting, SearchHistoryItem, UserSettingLoad, UserSettingSaveItem, UserSettingValue,
+    UserSettingsError, can_save_user_data, user_settings_delete, user_settings_load,
+    user_settings_load_default, user_settings_save, user_settings_save_array,
+    user_settings_version,
 };
 mod select;
 mod system;
@@ -196,7 +197,7 @@ fn text_arg(
 pub(super) fn observed_kind(v: &Value) -> bool {
     matches!(
         v,
-        Value::Number(_) | Value::Date(_) | Value::Bool(_) | Value::Null
+        Value::Number(_) | Value::Date(_) | Value::Bool(_) | Value::Null | Value::Type(_)
     ) || crate::values::refs::as_ref(v).is_some()
 }
 
@@ -583,12 +584,20 @@ impl Storage {
                 .app
                 .has_right(&user, crate::RightTarget::Configuration, crate::Right(r)))
         };
+        let privileged = ex.effective_flags().privileged;
         if access != Access::Read && !right("SaveUserData")? {
+            if privileged {
+                return Err(HostError::not_implemented(
+                    "P6",
+                    "a write of the settings in the privileged mode without the right to save the data of the user",
+                )
+                .into());
+            }
             return Err(crate::rights::access_violation().into());
         }
         match given {
             Some(other) if other != user.name => {
-                if right("Administration")? {
+                if privileged || right("Administration")? {
                     Ok(other)
                 } else {
                     Err(crate::rights::access_violation().into())

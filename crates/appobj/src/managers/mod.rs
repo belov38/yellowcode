@@ -1,7 +1,7 @@
 mod coll;
 pub(crate) mod constants;
 mod enums;
-mod object;
+pub(crate) mod object;
 mod points;
 
 use crate::Application;

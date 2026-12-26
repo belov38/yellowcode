@@ -45,13 +45,13 @@ mod exec;
 pub use access::{AccessCtx, RowView, eval_access};
 pub use batch::{
     BatchError, BatchMem, CompileModel, PUBLIC_MAX_COLUMNS, ParamSource, RunMode, StmtOutcome,
-    StmtRun, count_column, explain_last, find_parameters, run_batch, run_batch_budgeted,
-    run_batch_detailed,
+    StmtRun, batch_columns, count_column, explain_last, find_parameters, run_batch,
+    run_batch_budgeted, run_batch_detailed,
 };
 pub use coll::{ExecCollation, NativeCollation};
 pub use eval::text_of as value_text;
 pub use exec::{execute, execute_temps, execute_temps_observed, execute_with, result_model};
-pub use host::ExecHost;
+pub use host::{ExecHost, MissingPresentation};
 pub use key::{Key, key_of};
 pub use mem::MemSource;
 pub use ops::present::not_found;

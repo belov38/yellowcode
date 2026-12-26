@@ -15,10 +15,7 @@ pub fn serves(method: &str, path: &str) -> bool {
 pub fn serves_route(method: &str, route: &str, cmd: Option<&str>) -> bool {
     match (method, route) {
         ("POST", "/e1cib/logForm") => {
-            matches!(
-                cmd,
-                Some("queryEnumSearchResult" | "querySearchResult" | "queryTypesAvailability")
-            )
+            matches!(cmd, Some("querySearchResult" | "queryTypesAvailability"))
         }
         ("POST", "/e1cib/misc") => matches!(cmd, Some("deleteMark" | "delete" | "post" | "move")),
         ("POST", "/e1cib/files") => matches!(cmd, Some("GetInfoBaseFileURL")),
@@ -26,6 +23,7 @@ pub fn serves_route(method: &str, route: &str, cmd: Option<&str>) -> bool {
         ("POST", "/e1cib/misc/hierarchy" | "/e1cib/misc/hierarchyKind" | "/e1cib/misc/trdata") => {
             true
         }
+        ("POST", "/e1cib/types/view") => true,
         ("GET", r) => r.starts_with("/e1cib/types/view/") || r.starts_with(TYPE_INFO),
         _ => false,
     }
@@ -45,9 +43,6 @@ pub fn answer(
         None => route.trim_start_matches("/e1cib/").to_string(),
     };
     match (method, route, cmd) {
-        ("POST", "/e1cib/logForm", Some("queryEnumSearchResult")) => {
-            return done(&what, super::choice::enum_search(app, body));
-        }
         ("POST", "/e1cib/logForm", Some("queryTypesAvailability")) => {
             return match types_availability(&app.model().config, body) {
                 Ok(b) => xml(200, b),
@@ -72,6 +67,12 @@ pub fn answer(
         ("GET", r, _) if r.starts_with("/e1cib/types/view/") => {
             let clsid = r.trim_start_matches("/e1cib/types/view/");
             return match type_view(&app.model().config, clsid) {
+                Ok(b) => xml(200, b),
+                Err(why) => not_implemented(&format!("{method} {route}: {why}")),
+            };
+        }
+        ("POST", "/e1cib/types/view", _) => {
+            return match types_view(&app.model().config, body) {
                 Ok(b) => xml(200, b),
                 Err(why) => not_implemented(&format!("{method} {route}: {why}")),
             };
@@ -159,35 +160,79 @@ pub fn answer(
 }
 
 fn types_availability(cfg: &md_model::Configuration, body: &[u8]) -> Result<String, String> {
-    let text = std::str::from_utf8(body).map_err(|_| "a body not in UTF-8".to_string())?;
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("the body: {e}"))?;
-    let types: Vec<&str> = doc
-        .root_element()
-        .children()
-        .filter(|c| c.is_element() && c.tag_name().name() == "type")
-        .map(|c| c.text().unwrap_or("").trim())
-        .collect();
-    let [clsid] = types.as_slice() else {
-        return Err(format!("{} types asked", types.len()));
-    };
-    let document = cfg.objects.iter().any(|o| {
-        o.kind == md_model::MdKind::Document
-            && super::dlist::generated(o, "Ref").is_some_and(|t| t.eq_ignore_ascii_case(clsid))
-    });
-    if !document {
-        return Err(format!("the type {clsid}, not the reference of a document"));
+    let types = asked_types(body)?;
+    let mut avail = String::new();
+    for clsid in &types {
+        let served = cfg.objects.iter().any(|o| {
+            matches!(
+                o.kind,
+                md_model::MdKind::Document | md_model::MdKind::Catalog
+            ) && super::dlist::generated(o, "Ref").is_some_and(|t| t.eq_ignore_ascii_case(clsid))
+        });
+        if !served {
+            return Err(format!(
+                "the type {clsid}, not the reference of a document or a catalog"
+            ));
+        }
+        avail.push_str("<avail>true</avail>");
     }
     Ok(format!(
         "{}<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
-<avail>true</avail></request>",
+{avail}</request>",
         super::xml::PROLOG
     ))
 }
 
+fn asked_types(body: &[u8]) -> Result<Vec<String>, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "a body not in UTF-8".to_string())?;
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("the body: {e}"))?;
+    let types: Vec<String> = doc
+        .root_element()
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "type")
+        .map(|c| c.text().unwrap_or("").trim().to_string())
+        .collect();
+    if types.is_empty() {
+        return Err("no types asked".to_string());
+    }
+    Ok(types)
+}
+
+fn types_view(cfg: &md_model::Configuration, body: &[u8]) -> Result<String, String> {
+    let mut out = String::from(super::xml::PROLOG);
+    out.push_str(
+        "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    );
+    for clsid in asked_types(body)? {
+        out.push_str("<app:type clsid=\"");
+        super::xml::escape(&clsid, &mut out);
+        out.push_str("\" view=\"");
+        super::xml::escape(&view_of(cfg, &clsid)?, &mut out);
+        out.push_str("\"/>");
+    }
+    out.push_str("</response>");
+    Ok(out)
+}
+
 fn type_view(cfg: &md_model::Configuration, clsid: &str) -> Result<String, String> {
+    let present = view_of(cfg, clsid)?;
+    let mut out = String::from(super::xml::PROLOG);
+    out.push_str(
+        "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    );
+    super::xml::escape(&present, &mut out);
+    out.push_str("</response>");
+    Ok(out)
+}
+
+fn view_of(cfg: &md_model::Configuration, clsid: &str) -> Result<String, String> {
     let o = cfg
         .objects
         .iter()
@@ -204,16 +249,7 @@ fn type_view(cfg: &md_model::Configuration, clsid: &str) -> Result<String, Strin
     if !served {
         return Err(format!("the type of {:?} {}", o.kind, o.name));
     }
-    let present = super::query::object_presentation(o);
-    let mut out = String::from(super::xml::PROLOG);
-    out.push_str(
-        "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
-xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
-xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
-    );
-    super::xml::escape(&present, &mut out);
-    out.push_str("</response>");
-    Ok(out)
+    Ok(super::query::object_presentation(o))
 }
 
 const TYPE_INFO: &str = "/e1cib/misc/typeClientMiscInfo/";
@@ -269,7 +305,7 @@ coi=\"{coi}\" coir=\"true\" ibscm=\"{ibscm}\" ibscmr=\"true\" choi=\"{choi}\"/>"
 fn done(what: &str, r: Result<String, QueryError>) -> Response {
     match r {
         Ok(b) => xml(200, b),
-        Err(QueryError::Code(t)) => code_failed(&t),
+        Err(QueryError::Code(t) | QueryError::Rows(t)) => code_failed(&t),
         Err(e) => not_implemented(&format!("{what}: {e:?}")),
     }
 }
@@ -311,7 +347,7 @@ fn text(status: u16, body: Vec<u8>) -> Response {
 fn hierarchy_kind(cfg: &md_model::Configuration, body: &[u8]) -> Result<String, String> {
     let text = std::str::from_utf8(body).map_err(|e| e.to_string())?;
     let text = text.trim_start_matches('\u{feff}');
-    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
+    let doc = xml_tree::parse(text).map_err(|e| e.to_string())?;
     let ty = doc
         .root_element()
         .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))

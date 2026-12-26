@@ -66,6 +66,11 @@ impl ModuleValue {
     }
 }
 
+pub fn common_module_name(v: &Value) -> Option<String> {
+    let m = v.as_object()?.as_any().downcast_ref::<ModuleValue>()?;
+    Some(m.inst.module().name.clone())
+}
+
 fn kind_of(code: &MethodCode) -> MemberKind {
     let clamp = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
     MemberKind::Method {

@@ -6,10 +6,13 @@ pub mod extension_intercepts;
 mod extension_modules;
 mod extension_objects;
 pub mod grep;
+pub mod ib_check;
 pub mod metadata;
 pub mod module;
 pub mod modules;
+pub mod patch;
 pub mod restored;
+pub mod rights;
 pub mod scope;
 pub mod template;
 
@@ -30,6 +33,7 @@ pub(crate) enum Reads {
     },
     TemplateList,
     Templates,
+    Rights,
 }
 
 pub(crate) const BOUNDED_CACHE: Option<std::num::NonZeroUsize> = std::num::NonZeroUsize::new(64);
@@ -53,6 +57,7 @@ pub(crate) fn load_options(reads: Reads) -> LoadOptions {
             stages
         }
         Reads::Templates => Stages::TEMPLATES,
+        Reads::Rights => Stages::RIGHTS,
     };
     LoadOptions {
         keep_source: false,

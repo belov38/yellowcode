@@ -202,6 +202,63 @@ pub fn eval_access(
     }
 }
 
+pub(crate) struct QuietHost<'a>(&'a dyn BindHost);
+
+pub(crate) fn quiet_host(host: &dyn crate::host::ExecHost) -> QuietHost<'_> {
+    QuietHost(host)
+}
+
+impl BindHost for QuietHost<'_> {
+    fn predefined_ref(&self, p: &query_ir::host::PredefinedName) -> Result<QValue, HostError> {
+        self.0.predefined_ref(p)
+    }
+    fn touch_table(&self, _: TableId) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn predefined_names(&self, table: QTableId) -> Result<Vec<([u8; 16], String)>, HostError> {
+        self.0.predefined_names(table)
+    }
+    fn week_start(&self) -> Result<u32, HostError> {
+        self.0.week_start()
+    }
+}
+
+pub(crate) fn visible(
+    restriction: &query_ir::PresentRestriction,
+    predicate: &AccessPredicate,
+    refs: &[QValue],
+    src: &dyn crate::source::DataSource,
+    host: &dyn crate::host::ExecHost,
+    quiet: &QuietHost<'_>,
+) -> Result<Vec<[u8; 16]>, ExecError> {
+    let env = host.env();
+    if env.memory.is_some() {
+        managed_root(&env)?;
+    }
+    let ctx = BindCtx {
+        security: query_ir::host::SecurityCtx {
+            access: &PredicateInput,
+            session: host.session(),
+        },
+        schema: host.schema(),
+        storage: host.storage(),
+        map: host.map(),
+        params: restriction,
+        host: quiet,
+    };
+    let bound = restriction.bind(predicate, refs, &ctx, env.memory)?;
+    let result = execute(&bound, src, &env)?;
+    if let Some(lease) = env.lease {
+        let _ = lease.shrink(crate::exec::result_model(&result));
+    }
+    (result.rows.iter())
+        .map(|row| match row.first() {
+            Some(QValue::Ref { id, .. }) => Ok(*id),
+            other => Err(fatal(&format!("a visible reference is {other:?}"))),
+        })
+        .collect()
+}
+
 struct PredicateInput;
 impl query_ir::host::AccessPolicy for PredicateInput {
     fn read_policy(

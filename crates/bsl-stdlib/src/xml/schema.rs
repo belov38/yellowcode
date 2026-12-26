@@ -134,11 +134,57 @@ fn parse_error(ex: &Execution, err: bsl_lib::xdto::XdtoParseError) -> HostError 
             crate::bind::with_other(crate::xdto::headed(msg::XDTO_VALIDATION, &lines), true)
                 .caused_by(bsl_vm::Cause::Host(Box::new(HostError::text(&text, &text))))
         }
+        Some(Fault::DuplicateProperty { ty, name }) => object_type_error(
+            ex,
+            "xdto-objectType-3.1.2",
+            &ty,
+            [
+                format!("Дублирование имени свойства '{name}'"),
+                format!("'{name}' property name should be unique for object type"),
+            ],
+        ),
+        Some(Fault::InheritedProperty { ty, name }) => object_type_error(
+            ex,
+            "xdto-objectType-4.1.1",
+            &ty,
+            [
+                format!(
+                    "Обнаружено несоответствие имени свойства '{name}' при наследовании ограничением"
+                ),
+                format!("Mismatch of '{name}' property name as inherited by constraint found"),
+            ],
+        ),
         None => {
             let m = err.message;
             crate::bind::with_other(HostError::text(&m, &m), false)
         }
     }
+}
+
+fn object_type_error(
+    ex: &Execution,
+    code: &str,
+    ty: &bsl_lib::xdto::QName,
+    [ru, en]: [String; 2],
+) -> HostError {
+    use crate::xdto::text_for;
+    let context = format!(
+        "{}\t{}",
+        text_for(ex, msg::XDTO_CONTEXT_TYPE, std::slice::from_ref(&ty.name)),
+        text_for(ex, msg::XDTO_CONTEXT_PACKAGE, std::slice::from_ref(&ty.ns)),
+    );
+    let detail = match ex.lang() {
+        platform_catalog::messages::Lang::Ru => ru,
+        platform_catalog::messages::Lang::En => en,
+    };
+    crate::bind::with_other(
+        crate::bind::key_error(
+            msg::XDTO_MODEL_ERROR,
+            vec![code.to_string(), context, detail],
+            String::new(),
+        ),
+        true,
+    )
 }
 
 fn model_error(ex: &Execution, f: &ModelFault, ns: &str) -> HostError {

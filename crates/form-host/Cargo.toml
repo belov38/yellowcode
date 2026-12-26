@@ -28,6 +28,7 @@ md-model = { path = "../md-model" }
 mdconf = { path = "../mdconf" }
 onec-client = { path = "../onec-client" }
 platform-catalog = { path = "../platform-catalog" }
+xml-tree = { path = "../xml-tree" }
 serde = { version = "1", features = ["derive"] }
 bsl-syntax = { path = "../bsl-syntax" }
 yellowcode-core = { path = "../yellowcode-core" }

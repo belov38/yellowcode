@@ -1,5 +1,6 @@
 use super::{Resolver, constant, hole};
 use crate::ir::{Callee, IrArg, IrExpr, IrExprKind, Place};
+use crate::sym::Sym;
 use bsl_syntax::Span;
 use bsl_syntax::ast::{Arg, BinOp, Expr, ExprKind, Ident, UnOp};
 use platform_catalog::TypeIdx;
@@ -218,6 +219,18 @@ impl Resolver<'_> {
                     Some(p @ (Place::Local(_) | Place::ModVar(_) | Place::Outer(_))) => {
                         IrArg::ByRef(p)
                     }
+                    Some(Place::Context(name))
+                        if !is_this(&name) && !self.platform.ctx.is_client() =>
+                    {
+                        let this = Place::Context(self.interner.spelled("ЭтотОбъект"));
+                        IrArg::ByRef(Place::Member {
+                            object: Box::new(IrExpr {
+                                kind: IrExprKind::Read(this),
+                                span: x.span,
+                            }),
+                            name,
+                        })
+                    }
                     Some(p) => IrArg::Value(IrExpr {
                         kind: IrExprKind::Read(p),
                         span: x.span,
@@ -332,4 +345,11 @@ impl Resolver<'_> {
         };
         vals.push(Val::Expr(IrExpr { kind, span }));
     }
+}
+
+fn is_this(name: &Sym) -> bool {
+    matches!(
+        &*name.folded,
+        "этотобъект" | "этаформа" | "thisobject" | "thisform"
+    )
 }

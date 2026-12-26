@@ -4,10 +4,11 @@ use ibschema::storage::StorageMap;
 use crate::bind::{Bound, PBound};
 use crate::exec_error::ExecError;
 use crate::ir::{Expr, ExprKind};
-use crate::schema::{FieldRole, Only, StdRole};
+use crate::schema::{FieldRole, Only, QField, StdRole};
 use crate::totals::{
     DependentS, DependentSpec, HierDepS, HierDepSpec, HierDepStep, HierFieldRead,
-    HierFieldTransform, HierTableSpec, PeriodsSpec, PointSpec, TotalsExpr, TotalsS, TotalsSpec,
+    HierFieldTransform, HierKey, HierTableSpec, PeriodsSpec, PointSpec, TotalsExpr, TotalsS,
+    TotalsSpec,
 };
 use crate::value::QValue;
 use crate::{QuerySchema, StorageBinding};
@@ -75,6 +76,27 @@ fn expr(b: &Bound<'_>, e: &TotalsExpr) -> Result<TotalsExpr, ExecError> {
     Ok(result)
 }
 
+fn field_transform(
+    schema: &QuerySchema,
+    f: &QField,
+    std: Option<StdField>,
+) -> Option<HierFieldTransform> {
+    Some(match (f.role, std) {
+        (FieldRole::Std(StdRole::IsFolder), Some(StdField::Folder)) => {
+            HierFieldTransform::InvertBool
+        }
+        (FieldRole::Std(StdRole::Predefined | StdRole::ThisNode), Some(StdField::PredefinedId)) => {
+            HierFieldTransform::NonZeroUuid
+        }
+        (FieldRole::Std(StdRole::Ref), _) => HierFieldTransform::RefSelf,
+        (FieldRole::Std(StdRole::PredefinedDataName), _) => return None,
+        _ => match schema.stored_enum(f) {
+            Some(stored) => HierFieldTransform::SysEnum(stored),
+            None => HierFieldTransform::Identity,
+        },
+    })
+}
+
 fn lower_dependent(
     deps: &[DependentS],
     schema: &QuerySchema,
@@ -112,20 +134,8 @@ fn lower_dependent(
                             continue;
                         };
                         let std = info.field(field).and_then(|x| x.std);
-                        let transform = match (fld.role, std) {
-                            (FieldRole::Std(StdRole::IsFolder), Some(StdField::Folder)) => {
-                                HierFieldTransform::InvertBool
-                            }
-                            (
-                                FieldRole::Std(StdRole::Predefined | StdRole::ThisNode),
-                                Some(StdField::PredefinedId),
-                            ) => HierFieldTransform::NonZeroUuid,
-                            (FieldRole::Std(StdRole::Ref), _) => HierFieldTransform::RefSelf,
-                            (
-                                FieldRole::Std(StdRole::PredefinedDataName | StdRole::RecordKind),
-                                _,
-                            ) => continue,
-                            _ => HierFieldTransform::Identity,
+                        let Some(transform) = field_transform(schema, fld, std) else {
+                            continue;
                         };
                         let only = match fld.only {
                             Only::Any => None,
@@ -151,6 +161,7 @@ fn lower_dependent(
         out.push(DependentSpec {
             column: dep.column,
             hier,
+            by_value: dep.by_value,
         });
     }
     out
@@ -189,13 +200,17 @@ pub(super) fn lower_totals(
                 .iter()
                 .map(|k| {
                     k.and_then(|(qf, not)| {
-                        let f = storage.field(h.table, qf)?;
-                        let folder = schema
-                            .table(h.table)
-                            .fields
-                            .get(usize::from(qf.0))
-                            .is_some_and(|x| x.role == FieldRole::Std(StdRole::IsFolder));
-                        Some((f, not ^ folder))
+                        let field = storage.field(h.table, qf)?;
+                        let transform = field_transform(
+                            schema,
+                            schema.field(h.table, qf)?,
+                            info.field(field).and_then(|x| x.std),
+                        )?;
+                        Some(HierKey {
+                            field,
+                            transform,
+                            not,
+                        })
                     })
                 })
                 .collect();
@@ -247,5 +262,8 @@ pub(super) fn lower_totals(
         aggs: t.aggs.clone(),
         items,
         order: t.order.clone(),
+        types: t
+            .type_keys
+            .then(|| std::sync::Arc::new(storage.type_numbers())),
     })
 }

@@ -59,7 +59,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn l5(key: &'static str, args: &[&str]) -> HostError {
+pub(crate) fn l5(key: &'static str, args: &[&str]) -> HostError {
     HostError::text(
         &errors::render(key, args, Lang::Ru),
         &errors::render(key, args, Lang::En),
@@ -210,7 +210,25 @@ impl Predefined {
         own: Option<&CallTxn>,
         mk: fn(&'static str, &[&str]) -> HostError,
     ) -> Result<RefValue, HostError> {
-        let def = app.model().obj(obj);
+        self.in_data(app, obj, area, name, own, mk)?.ok_or_else(|| {
+            let item = items_of(app, obj).and_then(|p| p.iter().find(|i| same_name(&i.name, name)));
+            let name = item.map_or(name, |i| i.name.as_str());
+            mk(
+                keys::PREDEFINED_NOT_IN_DATA,
+                &[&full_name(app.model().obj(obj), name)],
+            )
+        })
+    }
+
+    pub(crate) fn in_data(
+        &self,
+        app: &Application,
+        obj: ObjId,
+        area: &AreaKey,
+        name: &str,
+        own: Option<&CallTxn>,
+        mk: fn(&'static str, &[&str]) -> HostError,
+    ) -> Result<Option<RefValue>, HostError> {
         let item = items_of(app, obj)
             .and_then(|p| p.iter().find(|i| same_name(&i.name, name)))
             .ok_or_else(|| mk(keys::PREDEFINED_ITEM_NOT_EXISTS, &[]))?;
@@ -221,11 +239,8 @@ impl Predefined {
             .map(Vec::as_slice)
             .unwrap_or_default()
         {
-            [one] => Ok(RefValue { obj, id: *one }),
-            [] => Err(mk(
-                keys::PREDEFINED_NOT_IN_DATA,
-                &[&full_name(def, &item.name)],
-            )),
+            [one] => Ok(Some(RefValue { obj, id: *one })),
+            [] => Ok(None),
             _ => Err(mk(keys::PREDEFINED_ITEM_NOT_UNIQUE, &[])),
         }
     }
@@ -951,6 +966,9 @@ pub(crate) fn blank_row(
                 Some(TypeAtom::String) => cands.push(FieldValue::String(String::new())),
                 Some(TypeAtom::Date) => cands.push(FieldValue::Date(DateTime::EMPTY)),
                 Some(TypeAtom::Uuid) => cands.push(FieldValue::Uuid(Uuid16::NIL)),
+                Some(TypeAtom::ValueStorage) => cands.push(FieldValue::Storage(
+                    crate::values::field::EMPTY_STORAGE.to_vec(),
+                )),
                 None if hint.is_some() => cands.push(FieldValue::Undefined),
                 _ => {}
             }
@@ -1233,6 +1251,12 @@ fn predefined_value(
     let (Some(kind), Some(name)) = (parts.first(), parts.get(1)) else {
         return Err(not_found());
     };
+    if parts.len() == 2 && ObjKind::from_word(kind).is_none() {
+        return platform_catalog::catalog()
+            .find_type(kind)
+            .and_then(|t| bsl_stdlib::enums::enum_value(t, name))
+            .ok_or_else(not_found);
+    }
     let obj = ObjKind::from_word(kind)
         .and_then(|k| app.model().find(k, name))
         .ok_or_else(not_found)?;

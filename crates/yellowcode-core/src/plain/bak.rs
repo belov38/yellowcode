@@ -1,5 +1,7 @@
 use crate::Result;
-use std::{fs::File, io::Write, path::Path};
+use std::{io::Write, path::Path};
+
+mod staging;
 
 pub use mssql_backup::config_cf::{CfOptions, CfView};
 pub use mssql_backup::sqlcmd::{DtOptions, Interrupt, Request as SqlConvertRequest};
@@ -12,6 +14,19 @@ fn watch_interrupts(err: &mut dyn Write) -> Option<mssql_backup::sqlcmd::Interru
             let _ = writeln!(
                 err,
                 "yellowcode: cannot watch for interrupts ({error}); an interrupt would not remove the temporary database"
+            );
+            None
+        }
+    }
+}
+
+fn watch_interrupts_direct(err: &mut dyn Write) -> Option<mssql_backup::sqlcmd::InterruptWatch> {
+    match mssql_backup::sqlcmd::watch_interrupts() {
+        Ok(watch) => Some(watch),
+        Err(error) => {
+            let _ = writeln!(
+                err,
+                "yellowcode: cannot watch for interrupts ({error}); an interrupt would leave the temporary files beside the output"
             );
             None
         }
@@ -63,6 +78,41 @@ fn note_users_email(count: u64, status: &mut serde_json::Value, err: &mut dyn Wr
     let _ = writeln!(err, "{}", users_email_notice(count));
     if let Some(fields) = status.as_object_mut() {
         fields.insert("usersWithEmail".into(), count.into());
+    }
+}
+
+const UNREFERENCED_STORAGE_ROWS: &str = "unreferenced_storage_rows";
+
+pub fn unreferenced_storage_notice(count: u64) -> String {
+    format!(
+        "строки двоичного хранилища (BinaryData), на которые не ссылается ни одно значение базы, пропущены (выгрузка платформы их тоже не переносит): {count} [{UNREFERENCED_STORAGE_ROWS}]"
+    )
+}
+
+fn note_unreferenced_storage(count: u64, status: &mut serde_json::Value, err: &mut dyn Write) {
+    if count == 0 {
+        return;
+    }
+    let notice = unreferenced_storage_notice(count);
+    let _ = writeln!(err, "{notice}");
+    let Some(fields) = status.as_object_mut() else {
+        return;
+    };
+    let of_the_load = fields
+        .get("warningCount")
+        .and_then(serde_json::Value::as_u64);
+    let warning = if let Some(known) = of_the_load {
+        fields.insert("warningCount".into(), (known + 1).into());
+        serde_json::json!({"kind": UNREFERENCED_STORAGE_ROWS, "items": count})
+    } else {
+        serde_json::json!({"code": UNREFERENCED_STORAGE_ROWS, "detail": notice})
+    };
+    if let Some(warnings) = fields
+        .entry("warnings")
+        .or_insert_with(|| Vec::<serde_json::Value>::new().into())
+        .as_array_mut()
+    {
+        warnings.push(warning);
     }
 }
 
@@ -153,16 +203,30 @@ pub fn convert_direct(
     } else {
         mssql_backup::bak_idle::Mode::Warn
     };
-    let outcome = match mssql_backup::bak_idle::convert_cf(source, output, *options, mode) {
+    let _watch = watch_interrupts_direct(err);
+    let mut log_not_applied = false;
+    let converted = staging::publish_staged(output, |staged| {
+        mssql_backup::bak_idle::convert_cf_detailed(source, staged, *options, mode).map_err(
+            |refused| {
+                log_not_applied = refused.log_not_applied;
+                refused.error.into()
+            },
+        )
+    });
+    let outcome = match converted {
         Ok(outcome) => outcome,
-        Err(error) => {
-            if !strict && let Some(records) = mssql_backup::bak_idle::unapplied_log_records(source)
+        Err(refused) => {
+            if log_not_applied
+                && let Some(records) = mssql_backup::bak_idle::unapplied_log_records(source)
             {
                 let _ = writeln!(err, "yellowcode: {}", unapplied_log_line(records));
             }
-            return Err(error.into());
+            return Err(refused);
         }
     };
+    if let Some(replay) = &outcome.replay {
+        let _ = writeln!(err, "yellowcode: {}", replay_line(replay));
+    }
     if !outcome.warnings.is_empty() {
         let _ = writeln!(err, "yellowcode: {}", direct_warning_line(&outcome));
     }
@@ -188,6 +252,24 @@ fn plural(count: usize, one: &'static str, few: &'static str, many: &'static str
         2..=4 => few,
         _ => many,
     }
+}
+
+fn replay_line(replay: &mssql_backup::bak_replay::Report) -> String {
+    let records = |n: u64| {
+        plural(
+            usize::try_from(n).unwrap_or(usize::MAX),
+            "запись",
+            "записи",
+            "записей",
+        )
+    };
+    format!(
+        "в базу писали во время копирования, журнал транзакций копии применён без SQL Server: повторено {} {}, откачено {} {} незавершённых транзакций",
+        replay.redone_records,
+        records(replay.redone_records),
+        replay.undone_records,
+        records(replay.undone_records)
+    )
 }
 
 fn unapplied_log_line(records: u64) -> String {
@@ -246,6 +328,10 @@ fn warning_reason(
         Scope::LogWindowLimit { .. } => {
             "в базу писали во время копирования, журнал транзакций копии больше, чем разбирает прямое чтение, и не применён".to_owned()
         }
+        Scope::LogReplay { code, .. } => format!(
+            "в базу писали во время копирования, журнал транзакций копии не применён: прямое чтение не смогло его повторить [{code}]{}",
+            records(outcome.log_records)
+        ),
         Scope::NoLogBlockChecksums => {
             "у блоков журнала нет контрольных сумм, журнал проверен только по структуре".to_owned()
         }
@@ -265,13 +351,21 @@ fn warning_reason(
             found: Some((major, _)),
             ..
         } => format!(
-            "копию сделал {}, прямое чтение проверено только на SQL Server 2022",
+            "копию сделал {}, прямое чтение проверено только на SQL Server 2022 и 2025",
             sql_server_name(*major)
         ),
         Scope::ServerVersion { found: None, .. } => {
-            "копия не называет версию SQL Server, прямое чтение проверено только на SQL Server 2022"
+            "копия не называет версию SQL Server, прямое чтение проверено только на SQL Server 2022 и 2025"
                 .to_owned()
         }
+        Scope::ServerVersionsDiffer { configured, logged } => format!(
+            "два заголовка копии называют разные версии: {} и {}",
+            sql_server_name(*configured),
+            sql_server_name(*logged)
+        ),
+        Scope::FrameSums { mismatched, read } => format!(
+            "у {mismatched} из {read} прочитанных кадров сжатой копии не сходится сумма: её правило проверено только на копиях SQL Server 2022 и 2025, поэтому копия повреждена либо её сервер считает сумму иначе"
+        ),
         other => other.to_string(),
     }
 }
@@ -293,7 +387,8 @@ fn warning_detail(scope: &mssql_backup::bak_direct::Scope) -> String {
     match scope {
         Scope::LogWindowNotIdle { what }
         | Scope::LogNotProven { what }
-        | Scope::LogWindowLimit { what } => what.clone(),
+        | Scope::LogWindowLimit { what }
+        | Scope::LogReplay { what, .. } => what.clone(),
         Scope::NoLogBlockChecksums => "the log blocks of the backup carry no checksums".to_owned(),
         Scope::Adr => "the database has accelerated database recovery on".to_owned(),
         Scope::ServerVersion {
@@ -318,10 +413,25 @@ fn direct_status_fields(
     let mut fields = serde_json::Map::new();
     fields.insert("reader".into(), "direct".into());
     fields.insert("logRecords".into(), outcome.log_records.into());
-    fields.insert("logApplied".into(), false.into());
+    insert_replay_fields(&mut fields, outcome.replay.as_ref());
     fields.insert("proven".into(), outcome.proven.into());
     fields.insert("warnings".into(), warnings.into());
     fields
+}
+
+fn insert_replay_fields(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    replay: Option<&mssql_backup::bak_replay::Report>,
+) {
+    fields.insert("logApplied".into(), replay.is_some().into());
+    fields.insert(
+        "logRedone".into(),
+        replay.map_or(0, |replay| replay.redone_records).into(),
+    );
+    fields.insert(
+        "logUndone".into(),
+        replay.map_or(0, |replay| replay.undone_records).into(),
+    );
 }
 
 fn publish(
@@ -419,6 +529,7 @@ fn finish_dt_status(
     if let (Some(extra), Some(fields)) = (extra, status.as_object_mut()) {
         fields.extend(extra);
     }
+    note_unreferenced_storage(report.unreferenced_storage_rows, &mut status, err);
     if let Err(error) = serde_json::to_writer(&mut *out, &status) {
         return if error.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe) {
             Ok(())
@@ -452,10 +563,14 @@ fn direct_dt_fields(
             .map(|proof| proof.window.scan.records)
             .into(),
     );
-    fields.insert("logApplied".into(), false.into());
+    insert_replay_fields(&mut fields, report.replay.as_ref());
     fields.insert("proven".into(), true.into());
     fields.insert("warnings".into(), Vec::<serde_json::Value>::new().into());
     fields
+}
+
+const fn direct_dt_experimental(replayed: bool) -> bool {
+    replayed
 }
 
 pub fn convert_dt_direct(
@@ -468,8 +583,16 @@ pub fn convert_dt_direct(
 ) -> Result<()> {
     let memory = sql_memory(memory_limit)?;
     say_direct(err);
-    let report = mssql_backup::bak_dt::convert_dt_direct(source, output, options, &memory)?;
-    let status = serde_json::json!({"schemaVersion": 1, "output": output, "format": "dt", "tables": report.dt.tables, "rows": report.dt.rows, "files": report.dt.files, "complete": true, "experimental": true});
+    let _watch = watch_interrupts_direct(err);
+    let report = staging::publish_staged(output, |staged| {
+        Ok(mssql_backup::bak_dt::convert_dt_direct(
+            source, staged, options, &memory,
+        )?)
+    })?;
+    if let Some(replay) = &report.replay {
+        let _ = writeln!(err, "yellowcode: {}", replay_line(replay));
+    }
+    let status = serde_json::json!({"schemaVersion": 1, "output": output, "format": "dt", "tables": report.dt.tables, "rows": report.dt.rows, "files": report.dt.files, "complete": true, "experimental": direct_dt_experimental(report.replay.is_some())});
     finish_dt_status(
         status,
         &report.dt,
@@ -524,7 +647,7 @@ pub fn convert_onecd_with_options(
     mssql_backup::sql_server::validate_backup_set(backup_set)?;
     let memory = sql_memory(memory_limit.clone())?;
     let target = request.output.clone();
-    convert_onecd_staged(
+    let (status, report, extra) = convert_onecd_staged(
         &target,
         memory_limit,
         |staged, err| {
@@ -536,9 +659,9 @@ pub fn convert_onecd_with_options(
             drop(memory);
             Ok((report, None))
         },
-        out,
         err,
-    )
+    )?;
+    finish_dt_status(status, &report, extra, out, err)
 }
 
 pub fn convert_onecd_direct(
@@ -551,18 +674,50 @@ pub fn convert_onecd_direct(
 ) -> Result<()> {
     let memory = sql_memory(memory_limit.clone())?;
     say_direct(err);
-    convert_onecd_staged(
-        output,
-        memory_limit,
-        |staged, _err| {
-            let report = mssql_backup::bak_dt::convert_dt_direct(source, staged, options, &memory)?;
-            drop(memory);
-            let mut fields = direct_dt_fields(&report);
-            fields.remove("warnings");
-            Ok((report.dt, Some(fields)))
-        },
-        out,
-        err,
+    let _watch = watch_interrupts_direct(err);
+    let (mut status, report, extra) = staging::publish_staged(output, |target| {
+        convert_onecd_staged(
+            target,
+            memory_limit,
+            |staged, err| {
+                let report =
+                    mssql_backup::bak_dt::convert_dt_direct(source, staged, options, &memory)?;
+                if let Some(replay) = &report.replay {
+                    let _ = writeln!(err, "yellowcode: {}", replay_line(replay));
+                }
+                drop(memory);
+                let mut fields = direct_dt_fields(&report);
+                fields.remove("warnings");
+                Ok((report.dt, Some(fields)))
+            },
+            &mut *err,
+        )
+    })?;
+    if let Some(fields) = status.as_object_mut() {
+        fields.insert("output".into(), serde_json::json!(output));
+    }
+    finish_dt_status(status, &report, extra, out, err)
+}
+
+type LoadedOnecd = (
+    serde_json::Value,
+    mssql_backup::sqlcmd::DtReport,
+    Option<serde_json::Map<String, serde_json::Value>>,
+);
+
+fn staging_refusal(target: &Path, error: &std::io::Error) -> String {
+    let directory = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let why = match error.kind() {
+        std::io::ErrorKind::NotFound => "the directory does not exist".to_owned(),
+        std::io::ErrorKind::PermissionDenied => "no permission to write there".to_owned(),
+        _ => error.to_string(),
+    };
+    format!(
+        "cannot write the result into the directory {}: {why}",
+        directory.display()
     )
 }
 
@@ -576,9 +731,8 @@ fn convert_onecd_staged(
         mssql_backup::sqlcmd::DtReport,
         Option<serde_json::Map<String, serde_json::Value>>,
     )>,
-    out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<()> {
+) -> Result<LoadedOnecd> {
     match std::fs::symlink_metadata(target) {
         Ok(_) => return Err("output already exists".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -590,7 +744,8 @@ fn convert_onecd_staged(
         .unwrap_or_else(|| Path::new("."));
     let staging = tempfile::Builder::new()
         .prefix(".yellowcode-")
-        .tempdir_in(parent)?;
+        .tempdir_in(parent)
+        .map_err(|error| staging_refusal(target, &error))?;
     let staged = staging.path().join("source.dt");
     let (report, extra) = export(&staged, err)?;
     let mut result = Vec::new();
@@ -610,27 +765,48 @@ fn convert_onecd_staged(
         return Err("1CD conversion failed".into());
     }
     let mut status: serde_json::Value = serde_json::from_slice(&result)?;
-    label_onecd_status(&mut status);
-    finish_dt_status(status, &report, extra, out, err)
+    label_onecd_status(&mut status, onecd_experimental(extra.as_ref()));
+    Ok((status, report, extra))
 }
 
-fn label_onecd_status(status: &mut serde_json::Value) {
+fn onecd_experimental(direct: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
+    direct.is_none_or(|fields| {
+        direct_dt_experimental(fields.get("logApplied") != Some(&serde_json::Value::Bool(false)))
+    })
+}
+
+fn label_onecd_status(status: &mut serde_json::Value, experimental: bool) {
     if let Some(fields) = status.as_object_mut() {
         if let Some(hash) = fields.remove("sourceSha256") {
             fields.insert("intermediateDtSha256".into(), hash);
         }
         fields.insert("format".into(), "1cd".into());
-        fields.insert("experimental".into(), true.into());
+        fields.insert("experimental".into(), experimental.into());
     }
 }
 
 pub fn inspect(path: &Path, out: &mut dyn Write) -> Result<()> {
-    let media = mssql_backup::media::inspect(&mut File::open(path)?)?;
+    let mut backup = mssql_backup::bak_compressed::Backup::open(path)?;
+    let media = mssql_backup::media::inspect(&mut backup)?;
     let pages = media.regions.iter().try_fold(0_u64, |sum, region| {
         sum.checked_add(region.pages)
             .ok_or("SQL page count overflow")
     })?;
-    writeln!(out, "Размер файла: {} байт", media.file_bytes)?;
+    match backup.compressed() {
+        Some(summary) => {
+            writeln!(out, "Размер файла: {} байт", summary.file_bytes)?;
+            let algorithm = match summary.algorithm {
+                mssql_backup::bak_compressed::Algorithm::Zstd => "ZSTD",
+                _ => "MS_XPRESS",
+            };
+            writeln!(
+                out,
+                "Сжатая копия ({algorithm}): кадров {}, после распаковки {} байт",
+                summary.frames, summary.stream_bytes
+            )?;
+        }
+        None => writeln!(out, "Размер файла: {} байт", media.file_bytes)?,
+    }
     writeln!(out, "Областей данных: {}", media.regions.len())?;
     writeln!(out, "Страниц SQL: {pages}")?;
     writeln!(out, "Не воспроизведённый журнал: {} байт", media.log_bytes)?;

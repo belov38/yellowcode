@@ -21,7 +21,7 @@ fn kid_text<'a>(n: roxmltree::Node<'a, '_>, name: &str) -> &'a str {
 
 pub(crate) fn report_of<'c>(cfg: &'c Configuration, body: &[u8]) -> Option<&'c MdObject> {
     let text = std::str::from_utf8(body).ok()?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
     let ty = kid_text(doc.root_element(), "reportObjectType");
     if ty.is_empty() {
         return None;
@@ -34,7 +34,7 @@ pub(crate) fn report_of<'c>(cfg: &'c Configuration, body: &[u8]) -> Option<&'c M
     })
 }
 
-fn title_text(n: roxmltree::Node) -> Option<String> {
+pub(crate) fn title_text(n: roxmltree::Node) -> Option<String> {
     let item = n
         .children()
         .filter(|c| c.tag_name().name() == "item")
@@ -638,6 +638,19 @@ impl ETy {
                 string: Some((n, true)),
                 ..Self::default()
             },
+            Kind::Mixed(m) if m.sets.is_empty() => ETy {
+                num: m.number,
+                string: m.string,
+                date: match m.date {
+                    None => 0,
+                    Some("Date") => 1,
+                    Some("Time") => 2,
+                    Some(_) => 3,
+                },
+                boolean: m.types.iter().any(|t| t == "xs:boolean"),
+                refs: m.refs().into_iter().map(str::to_string).collect(),
+                ..Self::default()
+            },
             Kind::Uuid => ETy {
                 uuid: true,
                 ..Self::default()
@@ -709,7 +722,30 @@ impl ETy {
             } else {
                 Kind::Uuid
             }),
-            _ => Err(refuse("a composite type".to_string())),
+            _ if uuid => Err(refuse(
+                "a composite type with a unique identifier".to_string(),
+            )),
+            _ => {
+                let of = |on: bool, t: &str| on.then(|| t.to_string());
+                Ok(Kind::Mixed(Box::new(super::dcs::Mixed {
+                    types: of(boolean, "xs:boolean")
+                        .into_iter()
+                        .chain(refs)
+                        .chain(of(string.is_some(), "xs:string"))
+                        .chain(of(date != 0, "xs:dateTime"))
+                        .chain(of(num.is_some(), "xs:decimal"))
+                        .collect(),
+                    sets: Vec::new(),
+                    number: num,
+                    string,
+                    date: match date {
+                        0 => None,
+                        1 => Some("Date"),
+                        2 => Some("Time"),
+                        _ => Some("DateTime"),
+                    },
+                })))
+            }
         }
     }
 }
@@ -719,6 +755,7 @@ fn error_text(e: &QueryError) -> String {
         QueryError::Request(t)
         | QueryError::Unobserved(t)
         | QueryError::Code(t)
+        | QueryError::Rows(t)
         | QueryError::Raised(t) => t.clone(),
         QueryError::Cancelled => "a cancel".to_string(),
     }
@@ -884,8 +921,13 @@ fn expr_kind(
         t: toks,
         i: 0,
         old_division: compat_before_8_3_8(cfg),
+        depth: 0,
+        too_deep: false,
     };
     let ty = p.or();
+    if p.too_deep {
+        return ETy::unknown("an expression nested too deep").into_kind(column);
+    }
     if p.i < toks.len() {
         return Err(unobserved(format!(
             "the column {column} of the query: the expression after {}",
@@ -895,6 +937,8 @@ fn expr_kind(
     ty.into_kind(column)
 }
 
+pub(super) const MAX_EXPRESSION_DEPTH: usize = 512;
+
 struct ExprParser<'a, 'c> {
     cfg: &'c Configuration,
     sources: &'a [Source<'c>],
@@ -902,6 +946,8 @@ struct ExprParser<'a, 'c> {
     t: &'a [String],
     i: usize,
     old_division: bool,
+    depth: usize,
+    too_deep: bool,
 }
 
 impl<'a, 'c> ExprParser<'a, 'c> {
@@ -946,6 +992,17 @@ impl<'a, 'c> ExprParser<'a, 'c> {
         }
     }
 
+    fn inner(&mut self, read: fn(&mut Self) -> ETy) -> ETy {
+        if self.depth >= MAX_EXPRESSION_DEPTH {
+            self.too_deep = true;
+            return ETy::unknown("an expression nested too deep");
+        }
+        self.depth += 1;
+        let ty = read(self);
+        self.depth -= 1;
+        ty
+    }
+
     fn or(&mut self) -> ETy {
         let a = self.and();
         if !self.at("ИЛИ", "OR") {
@@ -970,7 +1027,7 @@ impl<'a, 'c> ExprParser<'a, 'c> {
 
     fn not(&mut self) -> ETy {
         if self.eat("НЕ", "NOT") {
-            self.not();
+            self.inner(Self::not);
             return ETy::boolean();
         }
         self.cmp()
@@ -1071,7 +1128,7 @@ impl<'a, 'c> ExprParser<'a, 'c> {
 
     fn unary(&mut self) -> ETy {
         if self.eat_sign("-") {
-            let a = self.unary();
+            let a = self.inner(Self::unary);
             if a.is_empty() {
                 return a;
             }
@@ -1126,8 +1183,13 @@ impl<'a, 'c> ExprParser<'a, 'c> {
             t: toks,
             i: 0,
             old_division: self.old_division,
+            depth: self.depth,
+            too_deep: false,
         };
-        let ty = p.or();
+        let ty = p.inner(Self::or);
+        if p.too_deep {
+            return ETy::unknown("an expression nested too deep");
+        }
         if p.i < toks.len() {
             return ETy::unknown(format!("the expression after {}", toks[p.i]));
         }
@@ -1183,7 +1245,7 @@ impl<'a, 'c> ExprParser<'a, 'c> {
                 return ETy::unknown("a subquery");
             }
             self.i += 1;
-            let a = self.or();
+            let a = self.inner(Self::or);
             if !self.eat_sign(")") {
                 return ETy::unknown("an unclosed parenthesis");
             }
@@ -1240,21 +1302,21 @@ impl<'a, 'c> ExprParser<'a, 'c> {
 
     fn case(&mut self) -> ETy {
         if !self.at("КОГДА", "WHEN") {
-            let operand = self.or();
+            let operand = self.inner(Self::or);
             if let Some(u) = operand.unknown {
                 return ETy::unknown(u);
             }
         }
         let mut thens = Vec::new();
         while self.eat("КОГДА", "WHEN") {
-            self.or();
+            self.inner(Self::or);
             if !self.eat("ТОГДА", "THEN") {
                 return ETy::unknown("ВЫБОР without ТОГДА");
             }
-            thens.push(self.or());
+            thens.push(self.inner(Self::or));
         }
         let otherwise = if self.eat("ИНАЧЕ", "ELSE") {
-            Some(self.or())
+            Some(self.inner(Self::or))
         } else {
             None
         };
@@ -1886,6 +1948,10 @@ fn leaf_edit_info(
             };
             Ok((quick_choice(cfg, r, setting.as_deref())?, Some(folders)))
         }
+        Kind::Mixed(m) => match own {
+            Some(c) => super::dcs::mixed_choice(cfg, m, c),
+            None => Ok((false, m.has_refs().then(|| "Items".to_string()))),
+        },
         _ => Ok((false, None)),
     }
 }
@@ -1965,7 +2031,8 @@ fn deref_refs<'c>(
             merged_edit: None,
         });
     };
-    let is_ref = matches!(kind, Kind::Ref(_) | Kind::Refs(_) | Kind::RefOrFixedStr(..));
+    let is_ref = matches!(kind, Kind::Ref(_) | Kind::Refs(_) | Kind::RefOrFixedStr(..))
+        || matches!(&kind, Kind::Mixed(m) if m.has_refs());
     Ok(ResolvedPath {
         typed: Typed::Value(kind, None, false),
         title: merged_title,
@@ -1998,6 +2065,10 @@ fn deref_kind<'c>(
     match kind {
         Kind::Ref(r) | Kind::RefOrFixedStr(r, _) => deref_refs(cfg, std::slice::from_ref(r), rest),
         Kind::Refs(rs) => deref_refs(cfg, rs, rest),
+        Kind::Mixed(m) if m.sets.is_empty() && m.has_refs() => {
+            let refs: Vec<String> = m.refs().into_iter().map(str::to_string).collect();
+            deref_refs(cfg, &refs, rest)
+        }
         _ => Err(unobserved(format!(
             "the fields of the field {}",
             rest.join(".")
@@ -2070,6 +2141,19 @@ fn object_path<'c>(
         merged_edit: None,
     };
 
+    if o.kind == MdKind::DocumentJournal {
+        let t = super::dlist::main_table(cfg, &format!("DocumentJournal.{}", o.name))?;
+        if let Some(f) = super::dcs::journal_fields(cfg, &t)?
+            .into_iter()
+            .find(|f| is(name, &f.int) || f.rus.is_some_and(|r| is(name, r)))
+        {
+            if !rest.is_empty() {
+                return deref_kind(cfg, &f.kind, rest);
+            }
+            let own_ref = f.int == "Ref";
+            return Ok(simple(f.kind, Some(f.title), own_ref));
+        }
+    }
     if is(name, "Ссылка") || is(name, "Ref") {
         if !rest.is_empty() {
             return object_path(cfg, o, rest);
@@ -2509,8 +2593,10 @@ fn register_field<'c>(
     let Some(table) = table else {
         if is(name, "Период") || is(name, "Period") {
             let fr = if o.kind == MdKind::InformationRegister
-                && text_prop(o, "InformationRegisterPeriodicity").as_deref() == Some("Day")
-            {
+                && matches!(
+                    text_prop(o, "InformationRegisterPeriodicity").as_deref(),
+                    Some("Year" | "Quarter" | "Month" | "Day")
+                ) {
                 "Date"
             } else {
                 "DateTime"
@@ -2732,7 +2818,7 @@ pub(crate) fn child_fields(
     schema: &[u8],
 ) -> Result<String, QueryError> {
     let text = std::str::from_utf8(body).map_err(|_| unobserved("the request is not UTF-8"))?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the request: {e}")))?;
     let r = doc.root_element();
     let field_use: u8 = kid_text(r, "fieldUse")
@@ -3111,7 +3197,7 @@ fn param_available_as_field(p: roxmltree::Node) -> bool {
 
 fn has_available_params(schema: &[u8]) -> Result<bool, QueryError> {
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the schema: {e}")))?;
     Ok(doc
         .root_element()
@@ -3125,7 +3211,7 @@ fn write_data_parameters_children(
     out: &mut String,
 ) -> Result<(), QueryError> {
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the schema: {e}")))?;
     for p in doc
         .root_element()
@@ -3305,7 +3391,7 @@ pub(crate) fn available_fields(
 
 fn resource_paths(schema: &[u8]) -> Result<Vec<String>, QueryError> {
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the schema: {e}")))?;
     Ok(doc
         .root_element()
@@ -3317,7 +3403,7 @@ fn resource_paths(schema: &[u8]) -> Result<Vec<String>, QueryError> {
 
 pub(crate) fn field_info(body: &[u8], schema: &[u8]) -> Result<String, QueryError> {
     let text = std::str::from_utf8(body).map_err(|_| unobserved("the request is not UTF-8"))?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the request: {e}")))?;
     let r = doc.root_element();
     for (tag, want) in [
@@ -3340,7 +3426,7 @@ pub(crate) fn field_info(body: &[u8], schema: &[u8]) -> Result<String, QueryErro
         return Err(unobserved(format!("getFieldInfo of the field {path}")));
     };
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the schema: {e}")))?;
     let p = doc
         .root_element()
@@ -3416,7 +3502,7 @@ pub(crate) fn cached_selection_fields(
 ) -> Result<String, QueryError> {
     let (fields, _) = filter_fields(cfg, schema)?;
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the schema: {e}")))?;
     let params: Vec<&str> = doc
         .root_element()
@@ -3437,7 +3523,7 @@ pub(crate) fn cached_selection_fields(
 
 pub(crate) fn source_title(cfg: &Configuration, schema: &[u8], path: &str) -> Option<String> {
     let text = std::str::from_utf8(schema).ok()?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
     let set = doc
         .root_element()
         .children()
@@ -3534,7 +3620,7 @@ fn filter_fields_ordered(
     sort: bool,
 ) -> Result<(Vec<Field>, bool), QueryError> {
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the schema: {e}")))?;
     let root = doc.root_element();
     let sets: Vec<_> = root
@@ -3829,7 +3915,7 @@ const XSI_NS: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 fn is_object_dataset_schema(schema: &[u8]) -> Result<bool, QueryError> {
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the schema: {e}")))?;
     let sets: Vec<_> = doc
         .root_element()
@@ -4276,7 +4362,7 @@ fn collect_object_dataset_fields(
     field_use: u8,
 ) -> Result<Vec<ObjectField>, QueryError> {
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
-    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let doc = xml_tree::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the schema: {e}")))?;
     let root = doc.root_element();
     let excluded = excluded_hierarchical_datasets(root);

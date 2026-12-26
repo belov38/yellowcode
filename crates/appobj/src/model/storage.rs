@@ -79,14 +79,16 @@ fn field_in(map: &StorageMap, table: TableId, f: &FieldDef) -> Option<FieldId> {
         return std_fields(a).iter().find_map(|s| t.field_by_std(*s));
     }
     let md = f.md?;
-    if f.role == FieldRole::Common {
-        let i = t
-            .fields
-            .iter()
-            .position(|x| x.md == Some(md) && !x.implicit)?;
-        return Some(FieldId(u16::try_from(i).ok()?));
+    if f.role != FieldRole::Common
+        && let Some((_, id)) = map.field(md).filter(|(t, _)| *t == table)
+    {
+        return Some(id);
     }
-    map.field(md).filter(|(t, _)| *t == table).map(|(_, id)| id)
+    let i = t
+        .fields
+        .iter()
+        .position(|x| x.md == Some(md) && !x.implicit)?;
+    Some(FieldId(u16::try_from(i).ok()?))
 }
 
 fn full_name(o: &ObjDef) -> String {

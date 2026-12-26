@@ -147,7 +147,7 @@ fn rank(v: &Value) -> u8 {
     }
 }
 
-fn string_key(ex: &mut Execution, s: &bsl_prim::Str) -> Vec<u8> {
+pub(crate) fn string_key(ex: &mut Execution, s: &bsl_prim::Str) -> Vec<u8> {
     ex.env().collation().sort_key_for_sorting(s.units())
 }
 

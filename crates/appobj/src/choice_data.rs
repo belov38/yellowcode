@@ -79,142 +79,216 @@ pub fn has_handler(ex: &Execution, app: &Application, obj: ObjId) -> bool {
         .is_ok_and(|c| [HANDLER, HANDLER_EN].iter().any(|n| c.method(n).is_some()))
 }
 
-#[allow(clippy::type_complexity)]
+pub struct FieldRequest {
+    pub search: Option<String>,
+    pub limit_text: Option<bool>,
+    pub pick: Pick,
+    pub filter: Vec<(String, Value)>,
+    pub extra: Vec<(String, Value)>,
+}
+
+pub enum FieldChoice {
+    List(Value),
+    Nothing,
+    Standard {
+        search: Option<String>,
+        pick: Pick,
+        filter: Vec<(String, Value)>,
+    },
+}
+
 pub fn for_field(
     ex: &mut Execution,
     app: &Application,
     obj: ObjId,
-    search: &str,
-    pick: Pick,
-) -> CallResult<Result<(String, Pick, Vec<(String, Value)>), String>> {
+    request: FieldRequest,
+) -> CallResult<Result<FieldChoice, String>> {
     if crate::session::call_ctx(ex).is_none() {
         return Ok(Err("вне вызова".to_string()));
     }
     if let Some(why) = extension(app, obj) {
         return Ok(Err(why));
     }
-    let standard = Ok(Ok((search.to_string(), pick, Vec::new())));
-    let Some(module) = app
+    let FieldRequest {
+        search,
+        limit_text,
+        pick,
+        filter,
+        extra,
+    } = request;
+    let module = app
         .modules()
-        .of_object(obj, md_model::ModuleKind::ManagerModule)
-    else {
-        return standard;
+        .of_object(obj, md_model::ModuleKind::ManagerModule);
+    let handler = match module {
+        Some(module) => {
+            let compiled = app
+                .modules()
+                .compiled_or_fatal(module, ex.lang())
+                .map_err(CallError::Exc)?;
+            [HANDLER, HANDLER_EN]
+                .iter()
+                .find_map(|n| compiled.method(n).map(|(_, m)| m.name.name.to_string()))
+                .map(|name| (module, name))
+        }
+        None => None,
     };
-    let compiled = app
-        .modules()
-        .compiled_or_fatal(module, ex.lang())
-        .map_err(CallError::Exc)?;
-    let Some(name) = [HANDLER, HANDLER_EN]
-        .iter()
-        .find_map(|n| compiled.method(n).map(|(_, m)| m.name.name.to_string()))
-    else {
-        return standard;
+    let Some((module, name)) = handler else {
+        return Ok(
+            known_fields(app, obj, filter).map(|filter| FieldChoice::Standard {
+                search,
+                pick,
+                filter,
+            }),
+        );
     };
-    let params = ex.construct_by_name("Структура", &mut [])?;
-    let filter = ex.construct_by_name("Структура", &mut [])?;
-    let put = |ex: &mut Execution, key: &str, v: Value| {
-        ex.call_method(
-            &params,
-            "Вставить",
-            &mut [Arg::Val(Value::from(key)), Arg::Val(v)],
-            false,
-        )
-        .map(|_| ())
+    let structure = |ex: &mut Execution, items: Vec<(String, Value)>| -> CallResult<Value> {
+        let of = ex.construct_by_name("Структура", &mut [])?;
+        for (key, v) in items.into_iter().filter(|(key, _)| is_name(key)) {
+            ex.call_method(
+                &of,
+                "Вставить",
+                &mut [Arg::Val(Value::from(key.as_str())), Arg::Val(v)],
+                false,
+            )?;
+        }
+        Ok(of)
     };
-    put(ex, "СтрокаПоиска", Value::from(search))?;
-    put(ex, "Отбор", filter)?;
-    if app.model().obj(obj).behavior.hierarchical {
-        let v = match pick {
-            Pick::Folders => "Группы",
-            Pick::Items => "Элементы",
-            Pick::FoldersAndItems => "ГруппыИЭлементы",
-        };
-        let e = bsl_stdlib::api::system_enum_value("ИспользованиеГруппИЭлементов", v)
-            .unwrap_or(Value::Undefined);
-        put(ex, "ВыборГруппИЭлементов", e)?;
+    let mut items = extra;
+    let of_filter = structure(ex, filter.clone())?;
+    items.push(("Отбор".into(), of_filter));
+    items.push((
+        "СтрокаПоиска".into(),
+        search.as_deref().map(Value::from).unwrap_or_default(),
+    ));
+    items.push(("СпособПоискаСтроки".into(), Value::Undefined));
+    items.push(("ПолнотекстовыйПоиск".into(), Value::Undefined));
+    if search.is_some() {
+        items.push((
+            "ОграничиватьСтрокуПоиска".into(),
+            Value::Bool(limit_text.unwrap_or(true)),
+        ));
+        let b = &app.model().obj(obj).behavior;
+        if b.hierarchical && b.hierarchy_folders {
+            let v = match pick {
+                Pick::Folders => "Группы",
+                Pick::Items => "Элементы",
+                Pick::FoldersAndItems => "ГруппыИЭлементы",
+            };
+            let e = bsl_stdlib::api::system_enum_value("ИспользованиеГруппИЭлементов", v)
+                .unwrap_or(Value::Undefined);
+            items.push(("ВыборГруппИЭлементов".into(), e));
+        }
     }
+    let params = structure(ex, items)?;
     let inst = app.instance_in_call(ex, module).map_err(CallError::Exc)?;
     let data = Place::temp(Value::Undefined);
     let keep_standard = Place::temp(Value::Bool(true));
     let mut call_args = [
-        Arg::Place(data),
+        Arg::Place(data.clone()),
         Arg::Val(params.clone()),
         Arg::Place(keep_standard.clone()),
     ];
     ex.call(&inst, &name, &mut call_args)
         .map_err(CallError::Exc)?;
     if matches!(keep_standard.temp_value(), Some(Value::Bool(false))) {
-        return Ok(Err(format!(
-            "{HANDLER}: свой список ДанныеВыбора в поле формы"
-        )));
+        return Ok(Ok(match data.temp_value() {
+            Some(v) if bsl_stdlib::value_list_items(&v).is_some_and(|l| !l.is_empty()) => {
+                FieldChoice::List(v)
+            }
+            _ => FieldChoice::Nothing,
+        }));
     }
-    let (text, pick, filter) = params_of(app, obj, &params)?;
-    match text {
-        Some(text) => Ok(Ok((text, pick, filter))),
-        None => Ok(Err(format!("{HANDLER}: без строки поиска"))),
+    let left = |key: &str| {
+        bsl_stdlib::structure_fields(&params)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(k, _)| bsl_prim::fold_name(k) == bsl_prim::fold_name(key))
+            .map(|(_, v)| v)
+            .unwrap_or_default()
+    };
+    for key in ["СпособПоискаСтроки", "ПолнотекстовыйПоиск"] {
+        if !matches!(left(key), Value::Undefined) {
+            return Ok(Err(format!("{HANDLER}: параметр {key}")));
+        }
+    }
+    let of_handler = left("Отбор");
+    let filter = bsl_stdlib::structure_fields(&of_handler)
+        .filter(|_| !bsl_stdlib::is_fixed_structure(&of_handler))
+        .unwrap_or(filter);
+    Ok(
+        known_fields(app, obj, filter).map(|filter| FieldChoice::Standard {
+            search: match left("СтрокаПоиска") {
+                Value::String(s) => Some(s.to_string_lossy()),
+                _ => search.map(|_| String::new()),
+            },
+            pick: picked(&left("ВыборГруппИЭлементов")).unwrap_or(pick),
+            filter,
+        }),
+    )
+}
+
+fn is_name(key: &str) -> bool {
+    !key.starts_with(|c: char| c.is_numeric())
+        && !key.is_empty()
+        && key.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn known_fields(
+    app: &Application,
+    obj: ObjId,
+    filter: Vec<(String, Value)>,
+) -> Result<Vec<(String, Value)>, String> {
+    let of = app.model().obj(obj);
+    let find = |fields: &[crate::model::FieldDef], name: &str| {
+        let name = bsl_prim::fold_name(name);
+        fields
+            .iter()
+            .find(|f| bsl_prim::fold_name(&f.name) == name)
+            .map(|f| f.name.clone())
+    };
+    let mut out = Vec::with_capacity(filter.len());
+    for (name, v) in filter {
+        if let Some(own) = find(&of.fields, &name) {
+            let v = match bsl_stdlib::value_list_items(&v) {
+                Some(l) => bsl_stdlib::new_array(l.into_iter().map(|(v, _, _)| v).collect()),
+                None => v,
+            };
+            out.push((own, v));
+        } else if find(&of.common, &name).is_some() {
+            return Err(format!("отбор по общему реквизиту {name}"));
+        }
+    }
+    Ok(out)
+}
+
+fn picked(v: &Value) -> Option<Pick> {
+    let is = |name: &str| {
+        bsl_stdlib::api::system_enum_value("ИспользованиеГруппИЭлементов", name)
+            .is_some_and(|e| bsl_vm::ops::equal(&e, v))
+    };
+    if is("Группы") {
+        Some(Pick::Folders)
+    } else if is("Элементы") {
+        Some(Pick::Items)
+    } else if is("ГруппыИЭлементы") {
+        Some(Pick::FoldersAndItems)
+    } else {
+        None
     }
 }
 
-pub fn for_quick_list(
-    ex: &mut Execution,
-    app: &Application,
-    obj: ObjId,
-) -> CallResult<Result<Option<Value>, String>> {
-    if crate::session::call_ctx(ex).is_none() {
-        return Ok(Err("вне вызова".to_string()));
+pub fn filter_condition(filter: &[(String, Value)]) -> (String, Vec<(String, Value)>) {
+    let mut cond = String::new();
+    let mut params = Vec::with_capacity(filter.len());
+    for (k, (field, v)) in filter.iter().enumerate() {
+        if bsl_stdlib::array_items(v).is_some() {
+            cond.push_str(&format!(" И Т.{field} В (&Отбор{k})"));
+        } else {
+            cond.push_str(&format!(" И Т.{field} = &Отбор{k}"));
+        }
+        params.push((format!("Отбор{k}"), v.clone()));
     }
-    if let Some(why) = extension(app, obj) {
-        return Ok(Err(why));
-    }
-    let Some(module) = app
-        .modules()
-        .of_object(obj, md_model::ModuleKind::ManagerModule)
-    else {
-        return Ok(Ok(None));
-    };
-    let compiled = app
-        .modules()
-        .compiled_or_fatal(module, ex.lang())
-        .map_err(CallError::Exc)?;
-    let Some(name) = [HANDLER, HANDLER_EN]
-        .iter()
-        .find_map(|n| compiled.method(n).map(|(_, m)| m.name.name.to_string()))
-    else {
-        return Ok(Ok(None));
-    };
-    let params = ex.construct_by_name("Структура", &mut [])?;
-    let filter = ex.construct_by_name("Структура", &mut [])?;
-    for (key, v) in [
-        ("СтрокаПоиска", Value::Undefined),
-        ("Отбор", filter.clone()),
-    ] {
-        ex.call_method(
-            &params,
-            "Вставить",
-            &mut [Arg::Val(Value::from(key)), Arg::Val(v)],
-            false,
-        )?;
-    }
-    let inst = app.instance_in_call(ex, module).map_err(CallError::Exc)?;
-    let data = Place::temp(Value::Undefined);
-    let keep_standard = Place::temp(Value::Bool(true));
-    let mut call_args = [
-        Arg::Place(data.clone()),
-        Arg::Val(params),
-        Arg::Place(keep_standard.clone()),
-    ];
-    ex.call(&inst, &name, &mut call_args)
-        .map_err(CallError::Exc)?;
-    if matches!(keep_standard.temp_value(), Some(Value::Bool(false))) {
-        return Ok(match data.temp_value() {
-            Some(v) if bsl_stdlib::value_list_items(&v).is_some() => Ok(Some(v)),
-            _ => Err(format!("{HANDLER}: ДанныеВыбора не список значений")),
-        });
-    }
-    if bsl_stdlib::structure_fields(&filter).is_some_and(|f| !f.is_empty()) {
-        return Ok(Err(format!("{HANDLER}: Отбор списка быстрого выбора")));
-    }
-    Ok(Ok(None))
+    (cond, params)
 }
 
 pub(crate) fn standard(
@@ -230,6 +304,9 @@ pub(crate) fn standard(
     let hits = by_string(ex, app, obj, &text, pick, &filter, 10)?;
     let list = ex.construct_by_name("СписокЗначений", &mut [])?;
     for h in hits {
+        if h.marked {
+            return Err(refuse("найден помеченный на удаление").into());
+        }
         let shown = formatted(ex, &h.markup)?;
         ex.call_method(
             &list,
@@ -292,21 +369,9 @@ fn params_of(
                 }
             }
             k if k == bsl_prim::fold_name("ВыборГруппИЭлементов") => {
-                let is = |name: &str| {
-                    bsl_stdlib::api::system_enum_value("ИспользованиеГруппИЭлементов", name)
-                        .is_some_and(|e| bsl_vm::ops::equal(&e, &v))
-                };
-                pick = if is("Группы") {
-                    Pick::Folders
-                } else if is("Элементы") {
-                    Pick::Items
-                } else if is("ГруппыИЭлементы") {
-                    Pick::FoldersAndItems
-                } else {
-                    return Err(
-                        refusal(app, obj, "стандартная обработка: ВыборГруппИЭлементов").into(),
-                    );
-                };
+                pick = picked(&v).ok_or_else(|| {
+                    refusal(app, obj, "стандартная обработка: ВыборГруппИЭлементов")
+                })?;
             }
             _ => {
                 return Err(
@@ -350,6 +415,7 @@ pub enum Pick {
 pub struct ChoiceItem {
     pub value: Value,
     pub markup: String,
+    pub marked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -441,23 +507,10 @@ fn marks(value: &str, text: &str, mode: Mode) -> Option<Vec<(usize, usize)>> {
     Some(spans)
 }
 
-fn word_marks(value: &str, text: &str, mode: Mode) -> Option<Vec<(usize, usize)>> {
-    let v: Vec<char> = value.chars().collect();
+fn word_marks(value: &str, text: &str) -> Option<Vec<(usize, usize)>> {
     let mut spans = Vec::new();
     for word in text.split_whitespace() {
-        if mode == Mode::AnyPart {
-            spans.extend(marks(value, word, Mode::AnyPart)?);
-            continue;
-        }
-        let starts = (0..v.len()).filter(|&i| i == 0 || v.get(i - 1) == Some(&' '));
-        for i in starts {
-            let rest: String = v.get(i..).unwrap_or_default().iter().collect();
-            let found = marks(&rest, word, Mode::Begin)?;
-            if let Some((b, e)) = found.first() {
-                spans.push((i + b, i + e));
-                break;
-            }
-        }
+        spans.extend(marks(value, word, Mode::AnyPart)?);
     }
     spans.sort_unstable();
     Some(spans)
@@ -465,8 +518,10 @@ fn word_marks(value: &str, text: &str, mode: Mode) -> Option<Vec<(usize, usize)>
 
 fn markup(value: &str, other: &str, text: &str, mode: Mode) -> Result<String, HostError> {
     let (value, other) = (value.trim_end(), other.trim_end());
-    let spans = if text.split_whitespace().count() > 1 {
-        word_marks(value, text, mode)
+    let spans = if text.trim().is_empty() {
+        Some(Vec::new())
+    } else if mode == Mode::AnyPart && text.split_whitespace().count() > 1 {
+        word_marks(value, text)
     } else {
         marks(value, text, mode)
     }
@@ -485,9 +540,11 @@ fn markup(value: &str, other: &str, text: &str, mode: Mode) -> Result<String, Ho
         at = e;
     }
     escaped(&part(at, chars.len()), &mut out);
-    out.push_str(" (");
-    escaped(other, &mut out);
-    out.push(')');
+    if !other.is_empty() {
+        out.push_str(" (");
+        out.push_str(other);
+        out.push(')');
+    }
     Ok(out)
 }
 
@@ -513,9 +570,8 @@ pub fn by_string(
         return Err(refuse("не справочник").into());
     }
     let b = &def.behavior;
-    if b.code_type != CodeType::String || b.code_length == 0 || b.description_length == 0 {
-        return Err(refuse("код не строкой или без кода и наименования").into());
-    }
+    let (coded, named) = (b.code_length > 0, b.description_length > 0);
+    let numeric = coded && b.code_type != CodeType::String;
     let md = model
         .config
         .objects
@@ -536,11 +592,16 @@ pub fn by_string(
         (false, _) | (true, Pick::FoldersAndItems) => "",
         (true, Pick::Folders) if b.hierarchy_folders => " И Т.ЭтоГруппа",
         (true, Pick::Items) if b.hierarchy_folders => " И НЕ Т.ЭтоГруппа",
+        (true, Pick::Items) => "",
         _ => return Err(refuse("выбор групп в иерархии элементов").into()),
     };
-    let pattern = match mode {
-        Mode::Begin => format!("{}%", like_escaped(text)),
-        Mode::AnyPart => format!("%{}%", like_escaped(text)),
+    let patterns: Vec<String> = match mode {
+        Mode::Begin => vec![format!("{}%", like_escaped(text))],
+        Mode::AnyPart if text.trim().is_empty() => vec!["%".to_string()],
+        Mode::AnyPart => text
+            .split_whitespace()
+            .map(|w| format!("%{}%", like_escaped(w)))
+            .collect(),
     };
     let mut hits: Vec<ChoiceItem> = Vec::new();
     for field in &fields {
@@ -552,22 +613,56 @@ pub fn by_string(
             Field::Code => "Код".to_string(),
             Field::Attribute(a) => a.clone(),
         };
-        let mut params = vec![(
-            "Строка".to_string(),
-            Value::String(Str::from(pattern.as_str())),
-        )];
-        let mut cond = String::new();
-        for (k, (f, v)) in filter.iter().enumerate() {
-            cond.push_str(&format!(" И Т.{f} = &Отбор{k}"));
-            params.push((format!("Отбор{k}"), v.clone()));
+        if numeric && *field == Field::Code {
+            let digits = text.trim();
+            if (1..=38).contains(&digits.len()) && digits.chars().all(|c| c.is_ascii_digit()) {
+                let q = format!(
+                    "ВЫБРАТЬ РАЗРЕШЕННЫЕ ПЕРВЫЕ 1 Т.Ссылка КАК Ссылка ИЗ Справочник.{} КАК Т ГДЕ Т.Код = {digits}{groups}",
+                    def.name
+                );
+                let result = crate::regread::catalog_choice_data(ex, &q, Vec::new())?;
+                if !matches!(
+                    ex.call_method(&result, "Пустой", &mut [], true)?,
+                    Value::Bool(true)
+                ) {
+                    return Err(refuse("найден по числовому коду").into());
+                }
+            }
+            continue;
         }
+        let mut params: Vec<(String, Value)> = patterns
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (format!("Строка{k}"), Value::String(Str::from(p.as_str()))))
+            .collect();
+        let like = (0..patterns.len())
+            .map(|k| format!("Т.{column} ПОДОБНО &Строка{k} СПЕЦСИМВОЛ \"~\""))
+            .collect::<Vec<_>>()
+            .join(" И ");
+        let (cond, of_filter) = filter_condition(filter);
+        params.extend(of_filter);
         let q = format!(
-            "ВЫБРАТЬ РАЗРЕШЕННЫЕ ПЕРВЫЕ {} Т.Ссылка КАК Ссылка, Т.Наименование КАК Наименование, Т.Код КАК Код, \
-             Т.ПометкаУдаления КАК ПометкаУдаления ИЗ Справочник.{} КАК Т ГДЕ Т.{column} ПОДОБНО &Строка СПЕЦСИМВОЛ \"~\"{filter}{cond} \
-             УПОРЯДОЧИТЬ ПО Т.{column}",
+            "ВЫБРАТЬ РАЗРЕШЕННЫЕ ПЕРВЫЕ {} Т.Ссылка КАК Ссылка, Т.{column} КАК Найдено, {name}{code}\
+             Т.ПометкаУдаления КАК ПометкаУдаления ИЗ Справочник.{} КАК Т ГДЕ {like}{filter}{cond} \
+             УПОРЯДОЧИТЬ ПО Т.{order}",
             limit + hits.len(),
             def.name,
             filter = groups,
+            name = if named {
+                "Т.Наименование КАК Наименование, "
+            } else {
+                ""
+            },
+            code = if coded {
+                "Т.Код КАК Код, "
+            } else {
+                ""
+            },
+            order = if patterns.len() > 1 {
+                "Ссылка"
+            } else {
+                column.as_str()
+            },
         );
         let result = crate::regread::catalog_choice_data(ex, &q, params)?;
         let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
@@ -581,19 +676,30 @@ pub fn by_string(
             if hits.iter().any(|h| bsl_vm::ops::equal(&h.value, &value)) {
                 continue;
             }
-            if matches!(ex.get_member(&sel, "ПометкаУдаления")?, Value::Bool(true)) {
-                return Err(refuse("найден помеченный на удаление").into());
-            }
-            let name = text_of(ex, &sel, "Наименование")?;
-            let code = text_of(ex, &sel, "Код")?;
-            let markup = match field {
-                Field::Description => markup(&name, &code, text, mode)?,
-                Field::Code => markup(&code, &name, text, mode)?,
-                Field::Attribute(a) => {
-                    return Err(refuse(&format!("найден по реквизиту {a}")).into());
-                }
+            let marked = matches!(ex.get_member(&sel, "ПометкаУдаления")?, Value::Bool(true));
+            let name = if named {
+                text_of(ex, &sel, "Наименование")?
+            } else {
+                String::new()
             };
-            hits.push(ChoiceItem { value, markup });
+            let code = if coded {
+                text_of(ex, &sel, "Код")?
+            } else {
+                String::new()
+            };
+            let other = match field {
+                Field::Description => &code,
+                Field::Code => &name,
+                Field::Attribute(_) if named => &name,
+                Field::Attribute(_) => &code,
+            };
+            let found = text_of(ex, &sel, "Найдено")?;
+            let markup = markup(&found, other, text, mode)?;
+            hits.push(ChoiceItem {
+                value,
+                markup,
+                marked,
+            });
         }
     }
     Ok(hits)

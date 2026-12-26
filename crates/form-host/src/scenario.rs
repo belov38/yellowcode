@@ -12,6 +12,28 @@ pub struct Settle {
     pub max_s: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct JobSign {
+    pub id: String,
+    pub status: String,
+    pub running: String,
+}
+
+impl std::str::FromStr for JobSign {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.split(',').map(str::trim).collect::<Vec<_>>()[..] {
+            [id, status, running] if ![id, status, running].contains(&"") => Ok(Self {
+                id: id.into(),
+                status: status.into(),
+                running: running.into(),
+            }),
+            _ => Err(format!("a job sign is `id,status,running`: {s}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Action {
     #[serde(rename = "do")]
@@ -223,6 +245,8 @@ pub struct Scenario {
     pub driver: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stand: BTreeMap<String, StandFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobSign>,
 }
 
 pub const CLIENT_DRIVER: &str = "client";

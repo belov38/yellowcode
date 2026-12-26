@@ -44,7 +44,7 @@ pub(crate) fn note_sent(form: &crate::form::ServerFormObject, table: i32, body: 
     let Ok(text) = std::str::from_utf8(body) else {
         return;
     };
-    let Ok(d) = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')) else {
+    let Ok(d) = xml_tree::parse(text.trim_start_matches('\u{feff}')) else {
         return;
     };
     let Some(list) = d.root_element().children().find(|c| {
@@ -81,7 +81,7 @@ pub(crate) fn note_changed(form: &crate::form::ServerFormObject, table: i32, v: 
 
 pub(crate) fn note_variant(form: &crate::form::ServerFormObject, table: i32, wire: &str) {
     let text = format!("<w{}>{wire}</w>", super::rows::WIRE_ROOT_NS);
-    let added = match roxmltree::Document::parse(&text) {
+    let added = match xml_tree::parse(&text) {
         Ok(d) => match d
             .root_element()
             .children()
@@ -412,7 +412,7 @@ impl ci::Ids for QuickIds {
 }
 
 fn settings_group(form_text: &str, attr: &str) -> Option<(String, bool)> {
-    let doc = roxmltree::Document::parse(form_text).ok()?;
+    let doc = xml_tree::parse(form_text).ok()?;
     let text = |n: roxmltree::Node, tag: &str| {
         n.children()
             .find(|c| c.tag_name().name() == tag)

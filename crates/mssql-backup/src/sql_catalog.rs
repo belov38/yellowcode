@@ -158,8 +158,30 @@ fn matches(column: &Column, sql: &SqlColumn, legacy: bool) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnTypes {
+    #[default]
+    Current,
+    Legacy,
+    Format82,
+}
+
+impl ColumnTypes {
+    pub fn legacy(self) -> bool {
+        self != ColumnTypes::Current
+    }
+}
+
 pub fn validate_columns(columns: &[Column], actual: &[SqlColumn]) -> Result<(), Error> {
     validate_profile(columns, actual, false)
+}
+
+pub fn validate_columns_typed(
+    columns: &[Column],
+    actual: &[SqlColumn],
+    types: ColumnTypes,
+) -> Result<(), Error> {
+    validate_profile(columns, actual, types.legacy())
 }
 
 pub fn validate_legacy_columns(columns: &[Column], actual: &[SqlColumn]) -> Result<(), Error> {

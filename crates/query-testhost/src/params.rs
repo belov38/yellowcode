@@ -295,6 +295,7 @@ fn value_table(
                 ty,
                 unknown: false,
                 stored: None,
+                balance: Default::default(),
             });
         }
     }
@@ -383,6 +384,7 @@ fn unloaded_columns(
             ty: Some(c.ty.clone().without_null()),
             unknown: false,
             stored: None,
+            balance: Default::default(),
         })
         .collect())
 }

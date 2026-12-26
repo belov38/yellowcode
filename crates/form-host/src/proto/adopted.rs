@@ -19,6 +19,7 @@ pub struct AdoptedFormLayer {
     pub ext_form_id: brace::Guid,
     pub form_xml: String,
     pub source: String,
+    pub safe_mode: bool,
     pub events: Vec<AdoptedFormEvent>,
 }
 
@@ -64,8 +65,10 @@ pub fn register(cfg: &Configuration, forms: HashMap<brace::Guid, Vec<AdoptedForm
         if layers.is_empty() {
             continue;
         }
+        let base = super::session::form_source(cfg, base_id).unwrap_or_default();
         for l in &layers {
-            by_ext_form.insert(l.ext_form_id, Arc::from(l.source.as_str()));
+            let text = appobj::intercepts::client_text(&base, &l.source);
+            by_ext_form.insert(l.ext_form_id, Arc::from(text));
         }
         by_form.insert(base_id, Arc::from(layers));
     }
@@ -159,6 +162,16 @@ pub(crate) fn added_commands(cfg: &Configuration, form_id: brace::Guid) -> Arc<[
         .unwrap_or_else(|| Arc::from([]))
 }
 
+pub(crate) fn client_source(cfg: &Configuration, ext_form_id: brace::Guid) -> Option<Arc<str>> {
+    let (key, _) = owner_key(cfg)?;
+    let map = registry().read().unwrap_or_else(|e| e.into_inner());
+    map.get(&key)
+        .filter(|entry| entry.owner.strong_count() > 0)?
+        .by_ext_form
+        .get(&ext_form_id)
+        .cloned()
+}
+
 pub(crate) fn module_src(cfg: &Configuration, id: &str) -> Option<Vec<u8>> {
     let rest = id.strip_prefix("urn:module:extnmd:")?;
     let (guid_str, attrs) = rest.split_once("@property='")?;
@@ -171,15 +184,7 @@ pub(crate) fn module_src(cfg: &Configuration, id: &str) -> Option<Vec<u8>> {
         .split(';')
         .find_map(|part| part.strip_prefix("ext='")?.strip_suffix('\''))
         .filter(|&e| e == "3" || e == "4")?;
-    let (key, _) = owner_key(cfg)?;
-    let src: Arc<str> = {
-        let map = registry().read().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(&key)?;
-        if entry.owner.strong_count() == 0 {
-            return None;
-        }
-        entry.by_ext_form.get(&ext_form_id)?.clone()
-    };
+    let src = client_source(cfg, ext_form_id)?;
     let part = super::session::form_module_part(&src, ext);
     let mut out = Vec::with_capacity(3 + part.len());
     out.extend_from_slice(b"\xef\xbb\xbf");
@@ -213,7 +218,7 @@ pub(crate) fn merge_form_xml(
 ) -> (String, Vec<MergedCommand>) {
     let mut current = base_xml.to_string();
     let mut added_commands = Vec::new();
-    let Ok(base_doc) = roxmltree::Document::parse(&current) else {
+    let Ok(base_doc) = xml_tree::parse(&current) else {
         return (current, added_commands);
     };
 
@@ -266,7 +271,7 @@ pub(crate) fn merge_form_xml(
     }
 
     for layer in layers {
-        let Ok(ldoc) = roxmltree::Document::parse(&layer.form_xml) else {
+        let Ok(ldoc) = xml_tree::parse(&layer.form_xml) else {
             continue;
         };
         let lroot = ldoc.root_element();
@@ -574,7 +579,7 @@ fn replace_node_id(node: roxmltree::Node<'_, '_>, layer_xml: &str, new_id: i32) 
 }
 
 fn append_to_top_section(xml: &str, section: &str, fragment: &str) -> String {
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
+    let Ok(doc) = xml_tree::parse(xml) else {
         return xml.to_string();
     };
     let root = doc.root_element();
@@ -616,7 +621,7 @@ fn splice_inside_end(xml: &str, node: roxmltree::Node<'_, '_>, fragment: &str) -
 fn apply_item_inserts(xml: &str, inserts: &[ItemInsert]) -> String {
     let mut current = xml.to_string();
     for ins in inserts {
-        let Ok(doc) = roxmltree::Document::parse(&current) else {
+        let Ok(doc) = xml_tree::parse(&current) else {
             break;
         };
         let root = doc.root_element();

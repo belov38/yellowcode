@@ -593,6 +593,7 @@ pub(super) struct Cursor<'a> {
     ed_bucket_charge: Option<OwnedCharge>,
     ed_loaded_full: bool,
     main_last_period: Option<BslDate>,
+    adjustment: Option<FieldId>,
     iter: Option<RowIter<'a>>,
     pending: Option<(Row, OwnedCharge)>,
     side: usize,
@@ -652,12 +653,15 @@ impl<'a> Cursor<'a> {
             None => 0,
         };
         let ed_main_keys = if acc_rg_ed.is_some() { 3 } else { 0 };
+        let adjustment =
+            step.dates[1].and_then(|_| super::accounting::adjustment_field(cx, step.inputs.main));
         let capacity = step
             .resources
             .len()
             .checked_mul(2)
             .and_then(|count| count.checked_add(3))
             .and_then(|count| count.checked_add(usize::from(step.period.is_some())))
+            .and_then(|count| count.checked_add(usize::from(adjustment.is_some())))
             .and_then(|count| count.checked_add(usize::from(step.recorder.is_some())))
             .and_then(|count| count.checked_add(usize::from(step.line.is_some())))
             .and_then(|count| count.checked_add(ed_main_keys))
@@ -685,6 +689,7 @@ impl<'a> Cursor<'a> {
         fields.push(step.inputs.active);
         for opt in [
             step.period,
+            adjustment,
             step.recorder.as_ref().map(|r| r.field),
             step.line,
         ]
@@ -913,6 +918,7 @@ impl<'a> Cursor<'a> {
             ed_bucket_charge: None,
             ed_loaded_full: false,
             main_last_period: None,
+            adjustment,
             iter: None,
             pending: None,
             side: 0,
@@ -1892,6 +1898,10 @@ impl<'a> Cursor<'a> {
                     if step.dates[0].is_some_and(|start| *period < start)
                         || step.dates[1].is_some_and(|end| *period > end)
                     {
+                        continue;
+                    }
+                    let end = step.dates[1];
+                    if super::accounting::adjusted_after(&row, self.adjustment, *period, end)? {
                         continue;
                     }
                 }

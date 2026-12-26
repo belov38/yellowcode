@@ -507,6 +507,18 @@ impl AppTypes {
         self.storages.get(name).copied()
     }
 
+    pub(crate) fn unmodeled_manager(&self, t: TypeId) -> Option<(md_model::MdKind, &str)> {
+        [
+            (md_model::MdKind::FilterCriterion, &self.criteria),
+            (md_model::MdKind::SettingsStorage, &self.storages),
+        ]
+        .into_iter()
+        .find_map(|(kind, m)| {
+            let (name, _) = m.iter().find(|(_, id)| **id == t)?;
+            Some((kind, name.as_str()))
+        })
+    }
+
     pub fn collection_manager(&self, kind: ObjKind) -> Option<TypeId> {
         self.managers.get(&kind).copied()
     }

@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use crate::session::{FOVER, RandomSource, Session, SessionError};
 
@@ -72,13 +72,13 @@ fn checked_id(id: &str) -> Result<&str, SessionError> {
 fn parse(step: &str, body: &[u8]) -> Result<String, SessionError> {
     let text = String::from_utf8_lossy(body);
     let text = text.trim_start_matches('\u{feff}').to_string();
-    Document::parse(&text).map_err(|e| SessionError::Protocol(format!("{step}: {e}")))?;
+    xml_tree::parse(&text).map_err(|e| SessionError::Protocol(format!("{step}: {e}")))?;
     Ok(text)
 }
 
 pub fn read_description(text: &str) -> Result<CommandDescription, SessionError> {
     let doc =
-        Document::parse(text).map_err(|e| SessionError::Protocol(format!("cmi/command: {e}")))?;
+        xml_tree::parse(text).map_err(|e| SessionError::Protocol(format!("cmi/command: {e}")))?;
     let root = doc.root_element();
     let text = root
         .children()
@@ -99,7 +99,7 @@ pub fn read_description(text: &str) -> Result<CommandDescription, SessionError> 
 
 pub fn read_form(text: &str) -> Result<CommandForm, SessionError> {
     let doc =
-        Document::parse(text).map_err(|e| SessionError::Protocol(format!("cmi/handler: {e}")))?;
+        xml_tree::parse(text).map_err(|e| SessionError::Protocol(format!("cmi/handler: {e}")))?;
     let root = doc.root_element();
     let field = |name: &str| {
         root.children()
@@ -169,7 +169,7 @@ impl<R: RandomSource> Session<R> {
             &[200],
         )?;
         let text = parse("cmi/handlerEx", &Self::decoded(&resp)?)?;
-        let standard = Document::parse(&text)
+        let standard = xml_tree::parse(&text)
             .map_err(|e| SessionError::Protocol(format!("cmi/handlerEx: {e}")))?
             .root_element()
             .attribute("standard")
@@ -190,7 +190,7 @@ pub struct FuncCommand {
 
 pub fn read_func_menu(text: &str) -> Result<Vec<FuncCommand>, SessionError> {
     let doc =
-        Document::parse(text).map_err(|e| SessionError::Protocol(format!("cmi/funcMenu: {e}")))?;
+        xml_tree::parse(text).map_err(|e| SessionError::Protocol(format!("cmi/funcMenu: {e}")))?;
     let field = |n: Node, name: &str| {
         n.children()
             .find(|c| {

@@ -58,8 +58,24 @@ fn arg_path(ex: &mut Execution, a: Option<&Arg>) -> CallResult<Str> {
     }
 }
 
+fn field_arg(ex: &mut Execution, a: Option<&Arg>) -> CallResult<Str> {
+    let Some(a) = a else {
+        return Ok(Str::from(""));
+    };
+    match arg_value(ex, Some(a))? {
+        Value::Undefined => Ok(Str::from("")),
+        Value::String(s) => Ok(s),
+        Value::Number(_) | Value::Date(_) => Err(bsl_vm::HostError::not_implemented(
+            "ПолеКомпоновкиДанных",
+            "конструктор: число или дата",
+        )
+        .into()),
+        v => Ok(ex.present(&v)?),
+    }
+}
+
 pub(crate) fn construct_field(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-    let p = arg_path(ex, args.first())?;
+    let p = field_arg(ex, args.first())?;
     Ok(make(Kind::Field, p))
 }
 

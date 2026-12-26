@@ -497,7 +497,7 @@ impl Templates {
         let Some(xml) = &self.xml else {
             return Ok(R::default());
         };
-        let doc = roxmltree::Document::parse(xml).map_err(|_| no("XML макетов"))?;
+        let doc = xml_tree::parse(xml).map_err(|_| no("XML макетов"))?;
         f(&doc)
     }
 

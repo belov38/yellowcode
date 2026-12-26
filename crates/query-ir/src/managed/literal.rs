@@ -49,8 +49,8 @@ impl<'a> OwnedExpr<'a> {
                 )
             }
             Lit::Bool(value) => (QValue::Bool(*value), QType::boolean()),
-            Lit::Null => (QValue::Null, QType::null_only()),
-            Lit::Undefined => (QValue::Undefined, QType::undefined()),
+            Lit::Null => (QValue::Null, QType::null_only().of_literal()),
+            Lit::Undefined => (QValue::Undefined, QType::undefined().of_literal()),
         };
         Ok(Some(Self {
             value: ManuallyDrop::new(TExpr {

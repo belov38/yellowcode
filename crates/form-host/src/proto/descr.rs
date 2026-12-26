@@ -22,11 +22,12 @@ pub(crate) const VALUE_LIST: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
 pub(crate) const STANDARD_PERIOD: &str = "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88";
 pub(crate) const FORMATTED_STRING: &str = "140b5ff4-37b1-4df5-b5ec-a0bfd2b94f8f";
 pub(crate) const PICTURE: &str = "e6f51714-91cb-4dce-94fe-90ae3e3e1ad1";
+const COLOR: &str = "9cd510c7-abfc-11d4-9434-004095e12fc7";
 pub(crate) const UUID: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
 const CATALOG_M12: &str = UUID;
 const VALUE_STORAGE: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
 const BINARY_DATA: &str = "87126200-3e98-44e0-b931-ccb1d7edc497";
-const UNDEFINED_UUID: &str = "ee8d3e7c-f930-4a76-8aad-4ff9083a6ea6";
+pub(crate) const UNDEFINED_UUID: &str = "ee8d3e7c-f930-4a76-8aad-4ff9083a6ea6";
 const ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
 const DATA_VERSION_ID: &str = "0:d76ce62e-8a83-411b-a657-26aefb7346c8";
 pub(crate) const SOURCE_LINE_ID: &str = "0:ea567876-4490-492c-9f16-52943bd0db4c";
@@ -75,7 +76,7 @@ impl FieldType {
             ..FieldType::of(&[STRING])
         }
     }
-    fn number(digits: u32, fraction: u32, nonnegative: bool) -> FieldType {
+    pub(crate) fn number(digits: u32, fraction: u32, nonnegative: bool) -> FieldType {
         FieldType {
             number: Some((digits, fraction, nonnegative)),
             ..FieldType::of(&[NUMBER])
@@ -129,6 +130,7 @@ impl FieldType {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Field {
     pub(crate) id: String,
     pub(crate) name: Option<String>,
@@ -137,27 +139,65 @@ pub(crate) struct Field {
     pub(crate) ty: FieldKind,
 }
 
+#[derive(Clone)]
 pub(crate) enum FieldKind {
     Value(FieldType),
     Object(String),
 }
 
+#[derive(Clone)]
 pub(crate) struct Structure {
     pub(crate) name: String,
     pub(crate) fields: Vec<Field>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Collection {
     pub(crate) name: String,
     pub(crate) item: String,
     pub(crate) line_no: Option<&'static str>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Descr {
     pub(crate) structures: Vec<Structure>,
     pub(crate) collections: Vec<Collection>,
     pub(crate) trees: Vec<Collection>,
+}
+
+pub(crate) struct LiveDescr {
+    of: Descr,
+    next: std::cell::OnceCell<Box<LiveDescr>>,
+}
+
+impl LiveDescr {
+    fn latest(&self) -> &LiveDescr {
+        let mut at = self;
+        while let Some(n) = at.next.get() {
+            at = n;
+        }
+        at
+    }
+
+    pub(crate) fn replace(&self, d: Descr) {
+        let _ = self.latest().next.set(Box::new(d.into()));
+    }
+}
+
+impl From<Descr> for LiveDescr {
+    fn from(of: Descr) -> Self {
+        LiveDescr {
+            of,
+            next: std::cell::OnceCell::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for LiveDescr {
+    type Target = Descr;
+    fn deref(&self) -> &Descr {
+        &self.latest().of
+    }
 }
 
 fn std_field(id: &str, en: &str, ru: &str, read_only: bool, ty: FieldType) -> Field {
@@ -167,6 +207,31 @@ fn std_field(id: &str, en: &str, ru: &str, read_only: bool, ty: FieldType) -> Fi
         name_ru: Some(ru.to_string()),
         read_only,
         ty: FieldKind::Value(ty),
+    }
+}
+
+fn key_string(o: &MdObject, allowed: &str, length: u32) -> FieldType {
+    FieldType {
+        fixed_length: text_prop(o, allowed) == Some("Fixed"),
+        ..FieldType::string(length)
+    }
+}
+
+pub(crate) fn standard_attribute(
+    cfg: &Configuration,
+    o: &MdObject,
+    name: &str,
+) -> Option<(String, FieldType)> {
+    let mut d = Descr::default();
+    object_structure(cfg, o, "object", false, &mut d).ok()?;
+    let same = |n: &Option<String>| n.as_deref().is_some_and(|n| crate::names::same(n, name));
+    let fields = &d.structures.iter().find(|s| s.name == "object")?.fields;
+    let f = fields
+        .iter()
+        .find(|f| f.id.starts_with('-') && (same(&f.name) || same(&f.name_ru)))?;
+    match &f.ty {
+        FieldKind::Value(t) => Some((f.id.clone(), t.clone())),
+        FieldKind::Object(_) => None,
     }
 }
 
@@ -191,6 +256,21 @@ fn bool_prop(o: &MdObject, name: &str) -> bool {
 
 pub(crate) const REPORT_COMPOSER: &str = "0:b9754f01-29e9-11d6-a3c7-0050bae0a776";
 pub(crate) const REPORT_TYPE_ID: &str = "0:b1391e73-2b56-4abb-8799-096c10b79242";
+
+pub(crate) fn settings_part(t: bsl_vm::TypeId) -> Option<(&'static str, &'static str)> {
+    [
+        ("ОтборКомпоновкиДанных", "dcsset:Filter"),
+        ("ПорядокКомпоновкиДанных", "dcsset:Order"),
+        ("ВыбранныеПоляКомпоновкиДанных", "dcsset:SelectedFields"),
+        (
+            "УсловноеОформлениеКомпоновкиДанных",
+            "dcsset:ConditionalAppearance",
+        ),
+        ("ОформлениеКомпоновкиДанных", "dcscor:Appearance"),
+    ]
+    .into_iter()
+    .find(|(ru, _)| t == crate::names::type_id(ru))
+}
 
 fn catalog_type_id(name: &str) -> Option<String> {
     let c = platform_catalog::catalog();
@@ -658,6 +738,23 @@ pub(crate) fn added_type(
             t if t == crate::names::type_id("Картинка") => {
                 entries.push((PICTURE.to_string(), "v8ui:Picture".to_string()));
             }
+            t if settings_part(t).is_some() => {
+                let (ru, q) = settings_part(t).unwrap_or_default();
+                let id = catalog_type_id(ru).ok_or_else(|| {
+                    DescrError::Unobserved("the type of an added attribute".into())
+                })?;
+                entries.push((id, q.to_string()));
+            }
+            t if t == crate::names::type_id("Цвет") => {
+                entries.push((COLOR.to_string(), "v8ui:Color".to_string()));
+            }
+            t if super::query::column_enumeration(t).is_some() => {
+                let (name, _) = super::query::column_enumeration(t).unwrap_or_default();
+                let id = catalog_type_id(name).ok_or_else(|| {
+                    DescrError::Unobserved("the type of an added attribute".into())
+                })?;
+                entries.push((id, format!("ent:{name}")));
+            }
             t => {
                 let q = ex
                     .runtime()
@@ -1041,7 +1138,7 @@ fn object_structure(
             if code > 0 {
                 let ty = match text_prop(o, "CodeType") {
                     Some("Number") => FieldType::number(code, 0, true),
-                    _ => FieldType::string(code),
+                    _ => key_string(o, "CodeAllowedLength", code),
                 };
                 fields.push(std_field("-2", "Code", "Код", false, ty));
             }
@@ -1060,13 +1157,15 @@ fn object_structure(
             }
             if bool_prop(o, "Hierarchical") {
                 fields.push(std_field("-4", "Parent", "Родитель", false, own_ref()?));
-                fields.push(std_field(
-                    "-6",
-                    "IsFolder",
-                    "ЭтоГруппа",
-                    true,
-                    FieldType::of(&[BOOLEAN]),
-                ));
+                if text_prop(o, "HierarchyType") != Some("HierarchyOfItems") {
+                    fields.push(std_field(
+                        "-6",
+                        "IsFolder",
+                        "ЭтоГруппа",
+                        true,
+                        FieldType::of(&[BOOLEAN]),
+                    ));
+                }
             }
             fields.push(std_field(
                 "-7",
@@ -1105,7 +1204,7 @@ fn object_structure(
             if code > 0 {
                 let ty = match text_prop(o, "CodeType") {
                     Some("Number") => FieldType::number(code, 0, true),
-                    _ => FieldType::string(code),
+                    _ => key_string(o, "CodeAllowedLength", code),
                 };
                 fields.push(std_field("-8", "Code", "Код", false, ty));
             }
@@ -1217,7 +1316,7 @@ fn object_structure(
             if len > 0 {
                 let ty = match text_prop(o, "NumberType") {
                     Some("Number") => FieldType::number(len, 0, true),
-                    _ => FieldType::string(len),
+                    _ => key_string(o, "NumberAllowedLength", len),
                 };
                 fields.push(std_field("-2", "Number", "Номер", false, ty));
             }
@@ -1912,6 +2011,14 @@ pub(crate) fn describe_with_rights(
     ))
 }
 
+pub(crate) fn render_changed(
+    d: &Descr,
+    form_id: &str,
+    rights: &super::rights::FormRights,
+) -> String {
+    render(d, true, super::pform::collections_first(form_id), rights)
+}
+
 pub(crate) fn descr_of(cfg: &Configuration, form_id: &str) -> Result<Descr, DescrError> {
     if let Some(f) = super::pform::by_key(form_id)
         && let Some(id) = brace::Guid::parse(f.uuid)
@@ -1981,7 +2088,7 @@ pub(crate) fn descr_of(cfg: &Configuration, form_id: &str) -> Result<Descr, Desc
 }
 
 fn root_last(form_xml: &str) -> bool {
-    roxmltree::Document::parse(form_xml.trim_start_matches('\u{feff}'))
+    xml_tree::parse(form_xml.trim_start_matches('\u{feff}'))
         .is_ok_and(|d| d.root_element().attribute("rootLast") == Some("true"))
 }
 
@@ -2026,7 +2133,7 @@ fn added_columns(
 }
 
 fn additional_columns(text: &str) -> Vec<(String, String, String, form_model::TypeDesc)> {
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return Vec::new();
     };
     let local = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
@@ -2050,7 +2157,7 @@ fn additional_columns(text: &str) -> Vec<(String, String, String, form_model::Ty
             };
             let types = ty
                 .children()
-                .filter(|n| local(n, "Type"))
+                .filter(|n| local(n, "Type") || local(n, "TypeSet"))
                 .filter_map(|n| n.text().map(|t| t.trim().to_string()))
                 .collect();
             let num = |path: &[&str]| child_text(ty, path).and_then(|t| t.parse::<u32>().ok());
@@ -2276,7 +2383,7 @@ impl Descr {
 
 fn column_ids(text: &str) -> std::collections::HashMap<String, Vec<(String, i64)>> {
     let mut out = std::collections::HashMap::new();
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return out;
     };
     for a in doc.descendants().filter(|n| {
@@ -2310,6 +2417,7 @@ pub(crate) fn form_desc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<form
         let text = form_xml_arc(cfg, id)?;
         let mut desc = form_model::parse_form_xml(&text).ok()?;
         drop_unavailable_list_buttons(&mut desc);
+        drop_excluded_command_buttons(&mut desc, &text);
         Some(Arc::new(desc))
     })
 }
@@ -2391,6 +2499,57 @@ pub(crate) fn drop_unavailable_list_buttons(desc: &mut form_model::FormDesc) {
                 .any(|(t, _, g)| t == table && g.iter().any(|x| x.eq_ignore_ascii_case(uuid)))
         })
     };
+    prune_buttons(desc, &gone);
+}
+
+pub(crate) fn drop_excluded_command_buttons(desc: &mut form_model::FormDesc, text: &str) {
+    if !text.contains(".StandardCommand.")
+        || !(text.contains("<ExcludedCommand>") || text.contains("<Customizable>false<"))
+    {
+        return;
+    }
+    let Ok(doc) = xml_tree::parse(text) else {
+        return;
+    };
+    fn child<'a>(n: roxmltree::Node<'a, 'a>, tag: &str) -> Option<roxmltree::Node<'a, 'a>> {
+        n.children().find(|c| c.tag_name().name() == tag)
+    }
+    fn excluded<'a>(n: roxmltree::Node<'a, 'a>) -> Vec<&'a str> {
+        child(n, "CommandSet")
+            .into_iter()
+            .flat_map(|c| c.children())
+            .filter(|c| c.tag_name().name() == "ExcludedCommand")
+            .filter_map(|c| c.text().map(str::trim))
+            .collect()
+    }
+    let root = doc.root_element();
+    let mut form = excluded(root);
+    if child(root, "Customizable").and_then(|c| c.text()) == Some("false") {
+        form.push("CustomizeForm");
+    }
+    let items: HashMap<String, Vec<&str>> = doc
+        .descendants()
+        .filter(|n| n.is_element())
+        .filter_map(|n| Some((bsl_prim::fold_name(n.attribute("name")?), excluded(n))))
+        .filter(|(_, e)| !e.is_empty())
+        .collect();
+    let gone = |command: &str| -> bool {
+        if let Some(name) = command.strip_prefix("Form.StandardCommand.") {
+            return form.contains(&name);
+        }
+        command
+            .strip_prefix("Form.Item.")
+            .and_then(|r| r.split_once(".StandardCommand."))
+            .is_some_and(|(item, name)| {
+                items
+                    .get(&bsl_prim::fold_name(item))
+                    .is_some_and(|e| e.contains(&name))
+            })
+    };
+    prune_buttons(desc, &gone);
+}
+
+fn prune_buttons(desc: &mut form_model::FormDesc, gone: &dyn Fn(&str) -> bool) {
     fn prune(items: &mut Vec<form_model::Item>, gone: &dyn Fn(&str) -> bool) {
         items.retain(|it| !it.props.command_name.as_deref().is_some_and(gone));
         for it in items.iter_mut() {
@@ -2398,10 +2557,10 @@ pub(crate) fn drop_unavailable_list_buttons(desc: &mut form_model::FormDesc) {
             prune(&mut it.parts, gone);
         }
     }
-    prune(&mut desc.items, &gone);
+    prune(&mut desc.items, gone);
     if let Some(bar) = desc.auto_command_bar.as_mut() {
-        prune(&mut bar.children, &gone);
-        prune(&mut bar.parts, &gone);
+        prune(&mut bar.children, gone);
+        prune(&mut bar.parts, gone);
     }
 }
 
@@ -2585,7 +2744,7 @@ pub(crate) fn with_stored_composer_paths(
     if named.is_empty() {
         return text.to_string();
     }
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return text.to_string();
     };
     let mut inserts: Vec<(usize, &str)> = doc

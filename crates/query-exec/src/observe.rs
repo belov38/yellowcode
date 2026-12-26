@@ -345,6 +345,7 @@ impl ObservationSession {
             | PExpr::Refs { l: x, .. }
             | PExpr::Cast { x, .. }
             | PExpr::TypeOf { x, .. }
+            | PExpr::TypeOrder { x, .. }
             | PExpr::PredefName { x, .. }
             | PExpr::StoredSize { x, .. } => self.expr(x, &child(path, 0)),
             PExpr::Arith { first, steps, .. } => self.expressions(
@@ -512,6 +513,13 @@ impl ObservationSession {
             | Plan::Hierarchy { input, keys, .. } => {
                 self.plan(input, &child(path, 0));
                 self.expressions(keys.iter().map(|(e, _)| e), &child(path, 1));
+            }
+            Plan::Portion {
+                fast, slow, keys, ..
+            } => {
+                self.plan(fast, &child(path, 0));
+                self.plan(slow, &child(path, 1));
+                self.expressions(keys.iter().map(|(e, _)| e), &child(path, 2));
             }
             Plan::Union { parts, .. } => {
                 for (index, part) in parts.iter_mut().enumerate() {

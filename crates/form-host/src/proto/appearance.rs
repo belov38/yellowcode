@@ -62,7 +62,7 @@ pub(crate) fn opening_part(
     offset: i64,
     lists: ListFieldPath,
 ) -> String {
-    let Ok(doc) = roxmltree::Document::parse(form_text.trim_start_matches('\u{feff}')) else {
+    let Ok(doc) = xml_tree::parse(form_text.trim_start_matches('\u{feff}')) else {
         return String::new();
     };
     match described_node(&doc) {
@@ -84,7 +84,7 @@ fn described_node<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Option<roxmltree:
 }
 
 pub(crate) fn described_settings(form_text: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(form_text.trim_start_matches('\u{feff}')).ok()?;
+    let doc = xml_tree::parse(form_text.trim_start_matches('\u{feff}')).ok()?;
     let ca = described_node(&doc)?;
     let mut out = format!(
         "<Settings xmlns=\"{NS_SET}\" xmlns:dcscor=\"{NS_COR}\" xmlns:v8=\"{NS_V8}\" xmlns:v8ui=\"{NS_V8UI}\" \
@@ -143,7 +143,7 @@ fn code_part_under(
         bsl_vm::Value::String(s) => s.to_string_lossy(),
         _ => String::new(),
     };
-    let Ok(doc) = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')) else {
+    let Ok(doc) = xml_tree::parse(text.trim_start_matches('\u{feff}')) else {
         return Ok(String::new());
     };
     let Some(ca) = doc

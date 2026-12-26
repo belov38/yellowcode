@@ -102,13 +102,21 @@ fn resolve<'a>(
             owner.split('.').next()
         };
         let sid = txt(r.get(3).and_then(|n| n.at(0)))?;
-        let attr = kind
-            .and_then(|kind| std_attr(kind, sid))
-            .ok_or(Error::Semantic("unresolved_object", None))?;
+        let class = r.get(3).and_then(|n| n.at(1)).and_then(Node::text);
+        let (word, attr) = if class == Some(crate::parts::rights::STANDARD_SECTION) {
+            let section = kind.and_then(|kind| crate::objects::overlay::std_section(kind, sid));
+            (".StandardTabularSection.", section)
+        } else {
+            (
+                ".StandardAttribute.",
+                kind.and_then(|kind| std_attr(kind, sid)),
+            )
+        };
+        let attr = attr.ok_or(Error::Semantic("unresolved_object", None))?;
         let sid = sid.trim().parse().map_err(|_| bad())?;
         (
             RightTarget::StandardAttribute { owner: id, id: sid },
-            text(index.memory_budget(), &[owner, ".StandardAttribute.", attr])?,
+            text(index.memory_budget(), &[owner, word, attr])?,
         )
     } else {
         let target = if id == index.cfg_id {
@@ -308,7 +316,7 @@ pub(super) fn dangling<S: crate::ManagedEntrySource + ?Sized>(
             parents.as_deref().map(Vec::as_slice),
         );
         drop(parents);
-        let seen = crate::parts::rights::mentioned_in(
+        let seen = crate::parts::rights::defined_in(
             entries.list().iter().map(|m| m.name.as_str()),
             rights_entry,
             &vendor,
@@ -316,13 +324,25 @@ pub(super) fn dangling<S: crate::ManagedEntrySource + ?Sized>(
             |name| entries.raw(name),
         )?;
         for id in fresh {
-            checked.insert(id, !seen.contains(&id));
+            checked.insert(id, !seen.contains(&id) && !index.missing.contains(&id));
         }
     }
     Ok(ids
         .into_iter()
         .filter(|id| checked.get(id) == Some(&true))
         .collect())
+}
+
+pub(super) fn not_understood(
+    index: &ManagedIndex,
+    node: &Node,
+    checked: &HashMap<Guid, bool>,
+) -> Option<Guid> {
+    crate::parts::rights::unresolved_ids(node, |id| {
+        id == index.cfg_id || index.names.get(&id).is_some()
+    })
+    .into_iter()
+    .find(|id| checked.get(id) == Some(&false))
 }
 
 pub(super) fn decode<'a>(

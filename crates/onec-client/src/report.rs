@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use crate::answer::{AnswerError, NS_MODULES, NS_VRS, NS_WS, attr, read, text_of};
 use crate::formdescr::{FormField, NS_UO, field, object_of};
@@ -173,7 +173,7 @@ impl OpenedForm {
             return Vec::new();
         };
         let text = format!("<r {}>{prms}</r>", namespaces(&self.namespaces));
-        let Ok(doc) = Document::parse(&text) else {
+        let Ok(doc) = xml_tree::parse(&text) else {
             return Vec::new();
         };
         let uo = |n: &Node, local: &str| {
@@ -511,7 +511,7 @@ pub fn read_opened_sheets(
 ) -> Result<Vec<ChangedSheet>, ReportError> {
     const ANSWER: &str = "logForm/query";
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| ReportError::Parse {
+    let doc = xml_tree::parse(&text).map_err(|e| ReportError::Parse {
         answer: ANSWER,
         message: e.to_string(),
     })?;
@@ -676,7 +676,7 @@ pub fn read_opened(body: &[u8]) -> Result<OpenedForm, ReportError> {
 
 pub fn fid_of(body: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let doc = Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let root = doc.root_element();
     root.children()
         .find(|n| {
@@ -866,7 +866,7 @@ pub fn attributes_pchs(edits: &[(usize, String)]) -> String {
 pub fn read_call_return(body: &[u8]) -> Result<Option<Value>, ReportError> {
     const ANSWER: &str = "logForm/call";
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| ReportError::Parse {
+    let doc = xml_tree::parse(&text).map_err(|e| ReportError::Parse {
         answer: ANSWER,
         message: e.to_string(),
     })?;
@@ -904,7 +904,7 @@ pub fn read_call_return(body: &[u8]) -> Result<Option<Value>, ReportError> {
 
 pub fn read_states(body: &[u8]) -> Vec<String> {
     let text = xml::value_text(body);
-    let Ok(doc) = Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return Vec::new();
     };
     let Some(dd) = doc.root_element().children().find(|n| {
@@ -1022,7 +1022,7 @@ pub fn read_call(
 ) -> Result<Vec<ChangedSheet>, ReportError> {
     const ANSWER: &str = "logForm/call";
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let doc = Document::parse(&text).map_err(|e| ReportError::Parse {
+    let doc = xml_tree::parse(&text).map_err(|e| ReportError::Parse {
         answer: ANSWER,
         message: e.to_string(),
     })?;

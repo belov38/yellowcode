@@ -4,8 +4,8 @@ use super::data::{
 };
 use super::factory::factory_value;
 use super::types::type_value;
-use super::{EProp, args_error, check_structure, is_descendant, object_type, types};
-use crate::bind::{arg_str, arg_value, msg, type_mismatch};
+use super::{EProp, args_error, check_structure, is_descendant, object_type, path, types};
+use crate::bind::{arg_value, msg, type_mismatch};
 use crate::collections::{method_name, not_implemented, property_name};
 use bsl_prim::{Str, fold_name};
 use bsl_vm::{
@@ -46,7 +46,7 @@ pub(crate) fn to_item(
             return Ok(Some(Item::Obj(rc)));
         }
         if let Some(dv) = o.as_any().downcast_ref::<DataValue>() {
-            let d = if &dv.ty == ty || super::is_any(ty) {
+            let d = if is_descendant(m, &dv.ty, ty) || super::data::is_any_simple(ty) {
                 XdtoData::Value {
                     projection: None,
                     ty: dv.ty.clone(),
@@ -62,22 +62,59 @@ pub(crate) fn to_item(
     if object_type(m, ty).is_some() && !super::is_any(ty) {
         return Err(property_type_error().into());
     }
-    Ok(Some(Item::Data(value_to_data(ex, m, ty, v)?)))
+    let natural = super::data::is_any_simple(ty)
+        .then(|| super::data::natural_type(v))
+        .flatten();
+    Ok(Some(Item::Data(value_to_data(
+        ex,
+        m,
+        natural.as_ref().unwrap_or(ty),
+        v,
+    )?)))
 }
 
-fn find_prop(o: &DataObject, a: &Arg, ex: &mut Execution) -> CallResult<usize> {
-    let v = arg_value(ex, Some(a))?;
+enum Named {
+    Prop(usize),
+    Path(String),
+}
+
+fn named(o: &DataObject, args: &[Arg], ex: &mut Execution) -> CallResult<Named> {
+    let v = arg_value(ex, args.first())?;
     let name = match &v {
-        Value::Object(p) => match super::types::property_name_of(p) {
-            Some(n) => n,
-            None => return Err(type_mismatch(1).into()),
-        },
-        _ => arg_str(ex, Some(a))?.to_string_lossy(),
+        Value::Object(p) => {
+            let name = super::types::property_name_of(p).ok_or_else(|| type_mismatch(1))?;
+            let at = path::find(o, &name).ok_or_else(|| path::unknown(&name))?;
+            return Ok(Named::Prop(at));
+        }
+        Value::String(s) => s.to_string_lossy(),
+        _ => return Err(type_mismatch(1).into()),
     };
-    o.eps
-        .iter()
-        .position(|p| p.prop.name == name)
-        .ok_or_else(|| args_error(msg::XDTO_UNKNOWN_PROPERTY, vec![name]).into())
+    Ok(match path::find(o, &name) {
+        Some(i) => Named::Prop(i),
+        None => Named::Path(name),
+    })
+}
+
+fn holder(
+    o: &Rc<DataObject>,
+    named: Named,
+    ex: &mut Execution,
+) -> CallResult<(Rc<DataObject>, usize)> {
+    let p = match named {
+        Named::Prop(i) => return Ok((o.clone(), i)),
+        Named::Path(p) => p,
+    };
+    match path::resolve(ex, o, &p)? {
+        path::End::Unknown => Err(path::unknown(&p)),
+        path::End::One(_, Some(at)) => Ok((at.object.clone(), at.prop)),
+        path::End::One(path::Found::Object(_), None) => Err(path::above(&p)),
+        _ => Err(path::unfit(&p)),
+    }
+}
+
+fn is_xdto(v: &Value) -> bool {
+    v.as_object()
+        .is_some_and(|o| o.as_any().is::<DataObject>() || o.as_any().is::<DataValue>())
 }
 
 impl DataObject {
@@ -359,35 +396,123 @@ impl HostObject for DataObject {
         let t = types().object;
         let args: &[Arg] = args;
         match method_name(t, m) {
-            Some("Get") => {
-                let i = find_prop(self, args.first().ok_or_else(|| type_mismatch(1))?, ex)?;
-                self.get_prop(ex, i)
+            Some(get @ ("Get" | "GetXDTO")) => {
+                let me = self.rc().ok_or_else(|| type_mismatch(1))?;
+                let found = match named(self, args, ex)? {
+                    Named::Prop(i) => {
+                        if let Some(ep) = self.eps.get(i).filter(|p| p.is_list()) {
+                            return Err(path::list_mismatch(ep, true));
+                        }
+                        path::single(ex, self, i)?
+                    }
+                    Named::Path(p) => match path::resolve(ex, &me, &p)? {
+                        path::End::Unknown => return Err(path::unknown(&p)),
+                        path::End::One(f, _) => f,
+                        path::End::List(all, _) => {
+                            all.into_iter().next().map_or(path::Found::Empty, |f| f.0)
+                        }
+                    },
+                };
+                Ok(match found {
+                    path::Found::Empty => Value::Undefined,
+                    path::Found::Object(o) => Value::Object(o),
+                    path::Found::Value { value, .. } if get == "Get" => value,
+                    path::Found::Value { ty, lexical, value } => {
+                        Value::Object(Rc::new(DataValue {
+                            factory: self.factory.clone(),
+                            ty,
+                            lexical,
+                            value,
+                        }))
+                    }
+                })
+            }
+            Some("GetList") => {
+                let me = self.rc().ok_or_else(|| type_mismatch(1))?;
+                match named(self, args, ex)? {
+                    Named::Prop(i) => match self.eps.get(i) {
+                        Some(ep) if !ep.is_list() => Err(path::list_mismatch(ep, false)),
+                        _ => self.get_prop(ex, i),
+                    },
+                    Named::Path(p) => match path::resolve(ex, &me, &p)? {
+                        path::End::Unknown => Err(path::unknown(&p)),
+                        path::End::List(_, Some(at)) => at.object.get_prop(ex, at.prop),
+                        path::End::List(_, None) => Err(super::unsupported(&format!(
+                            "список XDTO по пути с условием или через список: {p}"
+                        ))
+                        .into()),
+                        path::End::One(..) => Err(path::unfit(&p)),
+                    },
+                }
             }
             Some("Set") => {
-                let i = find_prop(self, args.first().ok_or_else(|| type_mismatch(1))?, ex)?;
+                let me = self.rc().ok_or_else(|| type_mismatch(1))?;
                 let v = arg_value(ex, args.get(1))?;
-                self.set_prop(ex, i, &v)?;
+                let name = named(self, args, ex)?;
+                if matches!(v, Value::Undefined) || is_xdto(&v) {
+                    let (o, i) = holder(&me, name, ex)?;
+                    if !Rc::ptr_eq(&o, &me) && o.eps.get(i).is_some_and(EProp::is_list) {
+                        return Err(super::unsupported(
+                            "Установить по пути к элементу списка XDTO",
+                        )
+                        .into());
+                    }
+                    o.set_prop(ex, i, &v)?;
+                    return Ok(Value::Undefined);
+                }
+                let (o, i) = match (name, arg_value(ex, args.first())?) {
+                    (Named::Prop(i), Value::Object(_)) => (me.clone(), i),
+                    (_, Value::String(s)) => {
+                        let p = s.to_string_lossy();
+                        match path::resolve(ex, &me, &p)? {
+                            path::End::One(_, Some(at)) => (at.object.clone(), at.prop),
+                            path::End::One(_, None) => return Err(path::above(&p)),
+                            _ => return Err(path::unknown(&p)),
+                        }
+                    }
+                    _ => return Err(type_mismatch(1).into()),
+                };
+                if let Some(ep) = o.eps.get(i) {
+                    let of_objects = object_type(&o.factory.model, &ep.prop.ty).is_some()
+                        && !super::is_any(&ep.prop.ty);
+                    if of_objects || ep.is_list() {
+                        return Err(path::not_settable(ex, ep, of_objects));
+                    }
+                }
+                o.set_prop(ex, i, &v)?;
                 Ok(Value::Undefined)
             }
             Some("IsSet") => {
-                let i = find_prop(self, args.first().ok_or_else(|| type_mismatch(1))?, ex)?;
-                Ok(Value::Bool(self.count_of(&self.eps[i].prop.name) > 0))
+                let me = self.rc().ok_or_else(|| type_mismatch(1))?;
+                let name = named(self, args, ex)?;
+                let (o, i) = holder(&me, name, ex)?;
+                let set = o.eps.get(i).is_some_and(|p| o.count_of(&p.prop.name) > 0);
+                Ok(Value::Bool(set))
             }
             Some("Unset") => {
                 if self.is_untyped() {
                     return Err(untyped_refused("Изменение"));
                 }
-                let i = find_prop(self, args.first().ok_or_else(|| type_mismatch(1))?, ex)?;
-                let name = self.eps[i].prop.name.clone();
-                self.props.borrow_mut().retain(|(n, _)| n != &name);
+                let me = self.rc().ok_or_else(|| type_mismatch(1))?;
+                let name = named(self, args, ex)?;
+                let (o, i) = holder(&me, name, ex)?;
+                if let Some(ep) = o.eps.get(i) {
+                    o.props.borrow_mut().retain(|(n, _)| n != &ep.prop.name);
+                }
                 Ok(Value::Undefined)
             }
             Some("Add") => {
                 if self.is_untyped() {
                     return Err(untyped_refused("Изменение"));
                 }
-                let i = find_prop(self, args.first().ok_or_else(|| type_mismatch(1))?, ex)?;
                 let v = arg_value(ex, args.get(1))?;
+                if !is_xdto(&v) && !matches!(v, Value::Undefined) {
+                    return Err(type_mismatch(2).into());
+                }
+                let i = match named(self, args, ex)? {
+                    Named::Prop(i) => i,
+                    Named::Path(p) => return Err(path::unknown(&p)),
+                };
                 let ep = self.eps[i].clone();
                 let item = to_item(ex, &self.factory, &ep, &v)?;
                 if let Some(it) = item {
@@ -404,6 +529,7 @@ impl HostObject for DataObject {
                 Ok(Value::Undefined)
             }
             Some("Type") => Ok(type_value(&self.factory, &self.ty)),
+            Some("Properties") => Ok(super::types::object_properties(self)),
             Some("Factory") => Ok(factory_value(self.factory.clone())),
             _ => Err(not_implemented(t, m).into()),
         }

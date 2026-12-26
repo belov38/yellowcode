@@ -784,6 +784,10 @@ impl<'a> SettingsOverride<'a> {
 }
 
 impl DataSource for SettingsOverride<'_> {
+    fn collated_indexes(&self) -> bool {
+        self.src().collated_indexes()
+    }
+
     fn map(&self) -> &StorageMap {
         self.src().map()
     }

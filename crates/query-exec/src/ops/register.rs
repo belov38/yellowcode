@@ -59,7 +59,59 @@ fn plus_second(d: BslDate) -> Option<BslDate> {
     BslDate::from_ticks(d.ticks() + (one.ticks() - base.ticks()))
 }
 
-fn current_point() -> Option<BslDate> {
+fn end_point(end: Bnd, adjusted: bool) -> Option<BslDate> {
+    match end {
+        Bnd::Date(d) | Bnd::Incl(Point::Date(d)) if adjusted => Some(d),
+        Bnd::Date(d) | Bnd::Incl(Point::Date(d)) => plus_second(d),
+        Bnd::Excl(Point::Date(d)) => Some(d),
+        _ => None,
+    }
+}
+
+fn accounting_point(settings: &RegisterSettings) -> Option<BslDate> {
+    settings.calculated.and_then(next_month)
+}
+
+fn calculated_months(start: Bnd, end: Bnd, calculated: Option<BslDate>, adjusted: bool) -> bool {
+    let start = match start {
+        Bnd::Date(d) | Bnd::Incl(Point::Date(d)) => Some(d),
+        Bnd::Excl(Point::Date(d)) => plus_second(d),
+        _ => None,
+    };
+    let whole = |d: Option<BslDate>| d.filter(|d| month_start(*d) == Some(*d));
+    match (whole(start), whole(end_point(end, adjusted)), calculated) {
+        (Some(_), Some(end), Some(calculated)) => end.ticks() <= calculated.ticks(),
+        _ => false,
+    }
+}
+
+fn has_calculated_month(
+    dates: [Option<BslDate>; 2],
+    calculated: Option<BslDate>,
+    adjusted: bool,
+) -> bool {
+    let [start, end] = dates.map(|d| d.filter(|d| *d != BslDate::EMPTY));
+    let Some(calculated) = calculated else {
+        return false;
+    };
+    let Some(start) = start else {
+        return true;
+    };
+    let month = month_start(start).and_then(|m| if m == start { Some(m) } else { next_month(m) });
+    month.and_then(next_month).is_some_and(|after| {
+        after.ticks() <= calculated.ticks()
+            && end.is_none_or(|end| {
+                let end = if adjusted {
+                    Some(end)
+                } else {
+                    plus_second(end)
+                };
+                end.is_some_and(|end| after.ticks() <= end.ticks())
+            })
+    })
+}
+
+pub(super) fn current_point() -> Option<BslDate> {
     BslDate::from_parts(3999, 11, 1, 0, 0, 0)
 }
 
@@ -459,6 +511,26 @@ fn single_area(
         .is_some_and(|p| p.tuples.len() <= 1))
 }
 
+fn area_key(
+    src: &dyn crate::source::DataSource,
+    table: TableId,
+    index: IndexId,
+    prefix: usize,
+) -> Result<Option<Vec<QValue>>, ExecError> {
+    if prefix == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(areas) = src.index_prefixes(table, index, prefix, 1)? else {
+        return Ok(None);
+    };
+    Ok(match areas.tuples.as_slice() {
+        [one] if one.len() == prefix && !one.iter().any(|v| matches!(v, QValue::Null)) => {
+            Some(one.clone())
+        }
+        _ => None,
+    })
+}
+
 fn has_nonzero_selected(row: &Row, nd: usize, selected_resources: &[usize]) -> bool {
     selected_resources.iter().any(|&r| {
         row.get(raw::component(nd, r, raw::BALANCE))
@@ -771,25 +843,16 @@ impl<'a> RegisterRows<'a> {
             Part::Totals { at } => {
                 let t = st.totals.as_ref().ok_or_else(|| fatal("no totals table"))?;
                 match by_dims(src.map(), t) {
-                    Some((i, 0)) => {
-                        let k = [QValue::Date(*at)];
-                        src.range_fields(
-                            t.table,
-                            i,
-                            Bound::Included(&k[..]),
-                            Bound::Included(&k[..]),
-                            false,
-                            &stored_fields(t),
-                        )
+                    Some((i, prefix)) => {
+                        let key = area_key(src, t.table, i, prefix)?.map(|mut k| {
+                            k.push(QValue::Date(*at));
+                            k
+                        });
+                        let bound = key
+                            .as_ref()
+                            .map_or(Bound::Unbounded, |k| Bound::Included(&k[..]));
+                        src.range_fields(t.table, i, bound, bound, false, &stored_fields(t))
                     }
-                    Some((i, _)) => src.range_fields(
-                        t.table,
-                        i,
-                        Bound::Unbounded,
-                        Bound::Unbounded,
-                        false,
-                        &stored_fields(t),
-                    ),
                     None => src.scan_fields(t.table, &stored_fields(t)),
                 }
             }
@@ -814,54 +877,34 @@ impl<'a> RegisterRows<'a> {
         fields.extend(st.record_kind);
         fields.extend(st.dims.iter().copied());
         fields.extend(st.resources.iter().copied());
-        if prefix == 0
+        let (mut lo, mut hi) = (Bound::Unbounded, Bound::Unbounded);
+        if let Some(area) = area_key(cx.src, st.movements, idx, prefix)?
             && let Part::Movements { keep, .. } = part
         {
+            let at = |d: BslDate| {
+                let mut key = area.clone();
+                key.push(QValue::Date(d));
+                key
+            };
             match keep {
-                Keep::InBalanceFrom(_, from) => {
-                    let lo = [QValue::Date(*from)];
-                    return cx.src.range_fields(
-                        st.movements,
-                        idx,
-                        Bound::Included(&lo[..]),
-                        Bound::Unbounded,
-                        false,
-                        &fields,
-                    );
+                Keep::InBalanceFrom(_, from) => lo = Bound::Included(at(*from)),
+                Keep::OutBalanceBefore(_, to) => hi = Bound::Excluded(at(*to)),
+                Keep::Window { start, end, .. } => {
+                    if let Some(d) = date_of(*start) {
+                        lo = Bound::Included(at(d));
+                    }
+                    if let Some(d) = date_of(*end) {
+                        hi = Bound::Included(at(d));
+                    }
                 }
-                Keep::OutBalanceBefore(_, to) => {
-                    let hi = [QValue::Date(*to)];
-                    return cx.src.range_fields(
-                        st.movements,
-                        idx,
-                        Bound::Unbounded,
-                        Bound::Excluded(&hi[..]),
-                        false,
-                        &fields,
-                    );
-                }
-                Keep::Window { start, end, .. } if *start != Bnd::None || *end != Bnd::None => {
-                    let lo = date_of(*start).map(|d| [QValue::Date(d)]);
-                    let hi = date_of(*end).map(|d| [QValue::Date(d)]);
-                    return cx.src.range_fields(
-                        st.movements,
-                        idx,
-                        lo.as_ref()
-                            .map_or(Bound::Unbounded, |k| Bound::Included(&k[..])),
-                        hi.as_ref()
-                            .map_or(Bound::Unbounded, |k| Bound::Included(&k[..])),
-                        false,
-                        &fields,
-                    );
-                }
-                Keep::InBalance(_) | Keep::Window { .. } => {}
+                Keep::InBalance(_) => {}
             }
         }
         cx.src.range_fields(
             st.movements,
             idx,
-            Bound::Unbounded,
-            Bound::Unbounded,
+            lo.as_ref().map(Vec::as_slice),
+            hi.as_ref().map(Vec::as_slice),
             false,
             &fields,
         )
@@ -1520,6 +1563,15 @@ fn stored_fields(t: &StoredTotals) -> Vec<FieldId> {
     f
 }
 
+fn invalid_period() -> ExecError {
+    ExecError::Runtime(query_ir::RuntimeError {
+        chain: vec![query_syntax::QueryError::new(
+            query_syntax::MsgId::INVALID_PERIOD,
+            None,
+        )],
+    })
+}
+
 pub(crate) fn totals_off() -> ExecError {
     ExecError::Runtime(query_ir::RuntimeError {
         chain: vec![query_syntax::QueryError::new(
@@ -1882,12 +1934,7 @@ impl<'a> RegisterRows<'a> {
             if let (Some(s), Some(e)) = (date_of(start), date_of(end))
                 && s.ticks() > e.ticks()
             {
-                return Err(ExecError::Runtime(query_ir::RuntimeError {
-                    chain: vec![query_syntax::QueryError::new(
-                        query_syntax::MsgId::INVALID_PERIOD,
-                        None,
-                    )],
-                }));
+                return Err(invalid_period());
             }
             let (settings, observed_areas) = crate::register::read_accounting_balance_settings(
                 cx.src,
@@ -1898,6 +1945,25 @@ impl<'a> RegisterRows<'a> {
             accounting::check_cancel(cx.env)?;
             if !settings.use_totals {
                 return Err(totals_off());
+            }
+            let adjusted = accounting::adjustment_field(cx, step.inputs.main).is_some();
+            if adjusted && step.periodic && matches!(start, Bnd::Excl(Point::Date(_))) {
+                return Err(ExecError::Later {
+                    what: "Q6c-AccountingBalanceAndTurnoversAdjustedStart",
+                    stage: "Q6c",
+                });
+            }
+            let end_of_months = end_point(end, adjusted).or_else(|| date_of(end));
+            let by_totals = step.months_of_totals
+                && matches!(
+                    (accounting_point(&settings), end_of_months),
+                    (Some(calculated), Some(end)) if calculated.ticks() > end.ticks()
+                );
+            if by_totals && step.turnovers_read.is_none() {
+                return Err(ExecError::Later {
+                    what: "Q6c-AccountingBalanceAndTurnoversMonthsOfTotals",
+                    stage: "Q6c",
+                });
             }
             let bound_values = bounds
                 .iter()
@@ -1922,13 +1988,16 @@ impl<'a> RegisterRows<'a> {
             if let Some(view) = cx.src.vt_cache() {
                 view.count_computed();
             }
-            let cursor = accounting_balance_and_turnovers::Cursor::new(
+            let mut cursor = accounting_balance_and_turnovers::Cursor::new(
                 step,
                 start,
                 end,
                 observed_areas,
                 cx,
             )?;
+            cursor.turnovers_read = step.turnovers_read.filter(|_| by_totals);
+            cursor.totals_alone =
+                calculated_months(start, end, accounting_point(&selected.settings), adjusted);
             if let (Some(observation), Some(session)) = (&self.observation, &cx.observation) {
                 observation.publish(session, &self.step, selected.clone());
             }
@@ -1980,7 +2049,13 @@ impl<'a> RegisterRows<'a> {
                 parts: SelectedParts::AccountingBalance,
                 _charge: Some(charge),
             });
-            let cursor = accounting_balance::Cursor::new(step, observed_areas, cx)?;
+            let mut cursor = accounting_balance::Cursor::new(step, observed_areas, cx)?;
+            let whole = step.end.is_none()
+                && step.date.is_none_or(|d| {
+                    let calculated = accounting_point(&selected.settings);
+                    month_start(d) == Some(d) && calculated.is_some_and(|c| d.ticks() <= c.ticks())
+                });
+            cursor.totals_alone(whole);
             if let Some(view) = cx.src.vt_cache() {
                 view.count_computed();
             }
@@ -2031,8 +2106,20 @@ impl<'a> RegisterRows<'a> {
             if let (Some(observation), Some(session)) = (&self.observation, &cx.observation) {
                 observation.publish(session, &self.step, selected.clone());
             }
+            let calculated = accounting_point(&selected.settings);
             self.selected = Some(selected);
+            if step.zero_row {
+                let main = cx.src.map().try_table(step.inputs.main);
+                let adjusted = main.is_some_and(|t| {
+                    t.field_by_std(ibschema::names::StdField::PeriodAdjustment)
+                        .is_some()
+                });
+                return Ok(has_calculated_month(step.dates, calculated, adjusted).then(Row::new));
+            }
             self.turnovers = Some(accounting_turnovers::Cursor::new(step, initial_areas, cx)?);
+        }
+        if step.zero_row {
+            return Ok(None);
         }
         self.turnovers
             .as_mut()
@@ -2083,6 +2170,12 @@ impl<'a> RegisterRows<'a> {
             if !settings.use_totals {
                 return Err(totals_off());
             }
+            if let [Some(start), Some(end)] = step.date_bounds
+                && end != BslDate::EMPTY
+                && start.ticks() > end.ticks()
+            {
+                return Err(invalid_period());
+            }
             let mode = accounting::selection(
                 &settings,
                 step.date_bounds.iter().any(Option::is_some),
@@ -2107,6 +2200,19 @@ impl<'a> RegisterRows<'a> {
             }
             self.selected = Some(selected);
             self.accounting = Some(accounting::Cursor::new(step, cx)?);
+            if step.keys.is_empty()
+                && step.ext_dims.is_empty()
+                && matches!(mode, DrCrSelection::CtAndMain { .. })
+            {
+                let sums = query_ir::ir::raw_layout::DIMS;
+                let width = query_ir::ir::raw_layout::width(0, step.resources.len());
+                let mut row = vec![QValue::Null; width];
+                for cell in row.iter_mut().skip(sums) {
+                    *cell = QValue::Number(bsl_prim::Number::zero());
+                }
+                cx.mem.grow_scratch(crate::model::row_cap_model(&row))?;
+                return Ok(Some(row));
+            }
         }
         let mode = match self.selected.as_ref().map(|s| &s.parts) {
             Some(SelectedParts::Accounting(mode)) => *mode,

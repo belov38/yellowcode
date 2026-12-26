@@ -598,6 +598,64 @@ fn startup_version() -> &'static str {
     yellowcode_core::VERSION
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Resource {
+    Demo,
+    Help,
+}
+
+impl Resource {
+    fn url(&self) -> &'static str {
+        match self {
+            Self::Demo => "https://yellowcode.dev/demo.dt",
+            Self::Help => "https://yellowcode.dev/app/",
+        }
+    }
+}
+
+#[cfg(windows)]
+fn launch_url(url: &str) -> bool {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let wide = url.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            null(),
+            wide.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result as usize > 32
+}
+
+#[cfg(not(windows))]
+fn launch_url(url: &str) -> bool {
+    let open = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(open)
+        .arg(url)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[tauri::command]
+async fn open_resource(resource: Resource) -> Result<(), String> {
+    let url = resource.url();
+    tauri::async_runtime::spawn_blocking(move || launch_url(url))
+        .await
+        .map_err(|_| url.to_owned())?
+        .then_some(())
+        .ok_or_else(|| url.to_owned())
+}
+
 #[tauri::command]
 fn startup_language(state: tauri::State<'_, AppState>) -> &'static str {
     match state.lang {
@@ -1000,6 +1058,7 @@ fn run(
             preview_source_memory,
             startup_language,
             startup_version,
+            open_resource,
             startup_dialog_size,
             dismiss_load_error,
             quit,

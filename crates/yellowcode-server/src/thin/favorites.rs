@@ -9,7 +9,22 @@ pub(super) struct Favorite {
 }
 
 fn quoted(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        if c == '"' {
+            out.push_str("\"\"");
+        } else if c == '\n' {
+            out.push_str("\r\n");
+        } else if u32::from(c) > 0xFFFF {
+            for u in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\"\\{u:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub(super) fn stored_text(items: &[Favorite]) -> String {
@@ -32,61 +47,129 @@ pub(super) fn stored_text(items: &[Favorite]) -> String {
     out
 }
 
-pub(super) fn parse_stored(text: &str) -> Option<Vec<Favorite>> {
-    let root = brace::parse(text.trim_start_matches('\u{feff}')).ok()?;
-    let [hash, ty, body] = root.as_list()? else {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Unread;
+
+pub(super) fn parse_stored(text: &str) -> Result<Vec<Favorite>, Unread> {
+    let mut r = Reader {
+        units: text.trim_start_matches('\u{feff}').encode_utf16().collect(),
+        at: 0,
     };
-    if hash.text()? != "#" || !ty.text()?.eq_ignore_ascii_case(TYPE) {
-        return None;
+    r.blanks();
+    if r.at == r.units.len() {
+        return Ok(Vec::new());
     }
-    let body = body.as_list()?;
-    let n: usize = body.first()?.as_atom()?.parse().ok()?;
-    let urls: Vec<&str> = body
-        .get(1..=n)?
-        .iter()
-        .map(|u| u.text())
-        .collect::<Option<_>>()?;
-    let rest = body.get(n + 1..)?;
-    let mut triples: Vec<(&str, &str, bool)> = Vec::new();
-    if !rest.is_empty() {
-        let [version, m, tail @ ..] = rest else {
-            return None;
-        };
-        if version.as_atom()? != "0" {
-            return None;
+    r.sign(b'{').ok_or(Unread)?;
+    match r.string().ok_or(Unread)?.as_str() {
+        "U" => r.sign(b'}').map(|()| Vec::new()).ok_or(Unread),
+        "#" => {
+            r.sign(b',').ok_or(Unread)?;
+            let ty = r.word().ok_or(Unread)?;
+            if ty.eq_ignore_ascii_case(TYPE) {
+                r.favorites().ok_or(Unread)
+            } else {
+                let whole = brace::Guid::parse(&ty).is_some();
+                whole.then(Vec::new).ok_or(Unread)
+            }
         }
-        let m: usize = m.as_atom()?.parse().ok()?;
-        if tail.len() != m * 3 {
-            return None;
+        _ => Err(Unread),
+    }
+}
+
+struct Reader {
+    units: Vec<u16>,
+    at: usize,
+}
+
+impl Reader {
+    fn favorites(&mut self) -> Option<Vec<Favorite>> {
+        self.sign(b',')?;
+        self.sign(b'{')?;
+        let mut items: Vec<Favorite> = Vec::new();
+        for _ in 0..self.number()? {
+            self.sign(b',')?;
+            items.push(Favorite {
+                url: self.string()?,
+                pres: String::new(),
+                darling: false,
+            });
         }
-        for t in tail.chunks(3) {
-            let [url, pres, flag] = t else {
-                return None;
+        if self.sign(b',').is_none() {
+            self.sign(b'}')?;
+            return Some(items);
+        }
+        self.number()?;
+        self.sign(b',')?;
+        for _ in 0..self.number()? {
+            self.sign(b',')?;
+            let url = self.string()?;
+            self.sign(b',')?;
+            let pres = self.string()?;
+            self.sign(b',')?;
+            let item = Favorite {
+                darling: self.number()? != 0,
+                url,
+                pres,
             };
-            let darling = match flag.as_atom()? {
-                "0" => false,
-                "1" => true,
-                _ => return None,
-            };
-            triples.push((url.text()?, pres.text()?, darling));
+            match items.iter_mut().rev().find(|i| i.url == item.url) {
+                Some(kept) => *kept = item,
+                None => items.push(item),
+            }
+        }
+        Some(items)
+    }
+
+    fn blanks(&mut self) {
+        while matches!(self.units.get(self.at), Some(9 | 10 | 13 | 32)) {
+            self.at += 1;
         }
     }
-    Some(
-        urls.into_iter()
-            .map(|u| {
-                let (pres, darling) = triples
-                    .iter()
-                    .find(|(tu, _, _)| *tu == u)
-                    .map_or(("", false), |(_, p, d)| (*p, *d));
-                Favorite {
-                    url: u.to_string(),
-                    pres: pres.to_string(),
-                    darling,
+
+    fn sign(&mut self, c: u8) -> Option<()> {
+        self.blanks();
+        (self.units.get(self.at) == Some(&u16::from(c))).then(|| self.at += 1)
+    }
+
+    fn word(&mut self) -> Option<String> {
+        self.blanks();
+        let rest = self.units.get(self.at..)?;
+        let end = |u: &u16| b",{}\"".iter().any(|c| u16::from(*c) == *u);
+        let n = rest.iter().position(end)?;
+        let word = String::from_utf16(rest.get(..n)?).ok()?;
+        self.at += n;
+        Some(word.trim().to_string())
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        self.word()?.parse().ok()
+    }
+
+    fn string(&mut self) -> Option<String> {
+        const QUOTE: u16 = b'"' as u16;
+        self.sign(b'"')?;
+        let mut out = Vec::new();
+        loop {
+            let u = *self.units.get(self.at)?;
+            self.at += 1;
+            if u != QUOTE {
+                out.push(u);
+                continue;
+            }
+            match self.units.get(self.at) {
+                Some(&QUOTE) => {
+                    out.push(QUOTE);
+                    self.at += 1;
                 }
-            })
-            .collect(),
-    )
+                Some(&b) if b == u16::from(b'\\') => {
+                    let hex = self.units.get(self.at + 1..self.at + 5)?;
+                    let hex = String::from_utf16(hex).ok()?;
+                    out.push(u16::from_str_radix(&hex, 16).ok()?);
+                    self.at += 5;
+                }
+                _ => return String::from_utf16(&out).ok(),
+            }
+        }
+    }
 }
 
 pub(super) fn parse_posted(body: &[u8]) -> Vec<Favorite> {
@@ -104,17 +187,17 @@ pub(super) fn parse_posted(body: &[u8]) -> Vec<Favorite> {
         };
         let field = |name: &str| {
             super::xml_tag_text(inner, name)
-                .map(|s| super::unescape_xml(s.trim()))
+                .map(super::unescape_xml)
                 .unwrap_or_default()
         };
-        let url = field("url");
+        let url = field("url").trim().to_string();
         if url.is_empty() {
             continue;
         }
         out.push(Favorite {
             url,
             pres: field("pres"),
-            darling: field("darling") == "true",
+            darling: field("darling").trim() == "true",
         });
     }
     out

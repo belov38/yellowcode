@@ -238,6 +238,18 @@ fn new_item(name: &'static str, props: Vec<(&'static str, Value)>) -> CallResult
     })))
 }
 
+pub(super) fn new_parameter(name: Value, value: Value) -> CallResult<Value> {
+    new_item(PARAMETER, vec![("Имя", name), ("Значение", value)])
+}
+
+pub(super) fn parameter_of(o: &bsl_vm::ObjRef) -> Option<(Value, Value)> {
+    let item = o.as_any().downcast_ref::<Item>().filter(|i| !i.link)?;
+    match item.props.as_slice() {
+        [(_, name), (_, value)] => Some((name.clone(), value.clone())),
+        _ => None,
+    }
+}
+
 impl Item {
     fn same(&self, name: &str, a: &Value, b: &Value) -> bool {
         match (a, b) {
@@ -300,7 +312,15 @@ impl HostObject for Item {
     }
 }
 
+fn as_text(ex: &mut Execution, v: Value) -> CallResult<Value> {
+    match v {
+        Value::Number(_) => Ok(ex.call_global("Строка", &mut [Arg::Val(v)])?),
+        v => Ok(v),
+    }
+}
+
 pub(super) fn register(reg: &mut Registry) {
+    super::choice_xdto::register();
     for name in [PARAMETER, LINK] {
         let Some(ty) = catalog().find_type(name) else {
             continue;
@@ -314,17 +334,24 @@ pub(super) fn register(reg: &mut Registry) {
                 )),
             };
             let first = arg_value(ex, args, 0)?;
+            let first = as_text(ex, first)?;
             text(&first, 1)?;
             let second = arg_value(ex, args, 1)?;
             if name == PARAMETER {
                 return new_item(name, vec![("Имя", first), ("Значение", second)]);
             }
+            let second = as_text(ex, second)?;
             text(&second, 2)?;
-            let mode = arg_value(ex, args, 2)?;
+            let mode = match args.get(2) {
+                None | Some(Arg::Omitted) => {
+                    bsl_stdlib::api::system_enum_value(LINK_MODE, "Clear").unwrap_or_default()
+                }
+                Some(_) => arg_value(ex, args, 2)?,
+            };
             let modes = ["Clear", "DontChange"]
                 .map(|m| bsl_stdlib::api::system_enum_value(LINK_MODE, m).unwrap_or_default());
             if !modes.iter().any(|m| bsl_vm::ops::equal(m, &mode)) {
-                return Err(HostError::not_implemented(name, "Новый: ИзменениеЗначения").into());
+                return Err(super::type_mismatch(3).into());
             }
             new_item(
                 name,

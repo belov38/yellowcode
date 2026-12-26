@@ -138,6 +138,7 @@ impl HostObject for ObjectTypeObj {
             Some("Properties") => Ok(Value::Object(Rc::new(PropsColl {
                 f: self.f.clone(),
                 owner: self.q.clone(),
+                own: None,
             }))),
             Some("Abstract") => Ok(Value::Bool(def.is_some_and(|d| d.abstract_))),
             Some("Open") => Ok(Value::Bool(def.is_some_and(|d| d.open))),
@@ -173,17 +174,40 @@ impl HostObject for ObjectTypeObj {
 pub(crate) struct PropsColl {
     f: FactoryRef,
     owner: QName,
+    own: Option<std::sync::Arc<Vec<EProp>>>,
+}
+
+pub(crate) fn object_properties(o: &super::data::DataObject) -> Value {
+    let own = o.is_untyped().then(|| {
+        let mut own = o.eps.as_ref().clone();
+        for p in &mut own {
+            p.prop.lower = 1;
+            if p.prop.form == Form::Attribute {
+                p.prop.ty = QName::new(crate::xml::NS_XS, "anySimpleType");
+            }
+        }
+        std::sync::Arc::new(own)
+    });
+    Value::Object(Rc::new(PropsColl {
+        f: o.factory.clone(),
+        owner: o.ty.clone(),
+        own,
+    }))
 }
 
 impl PropsColl {
     fn props(&self) -> std::sync::Arc<Vec<EProp>> {
-        self.f.props.peek(&self.f.model, &self.owner)
+        match &self.own {
+            Some(own) => own.clone(),
+            None => self.f.props.peek(&self.f.model, &self.owner),
+        }
     }
 
     fn at(&self, i: usize) -> Value {
         Value::Object(Rc::new(PropertyObj {
             f: self.f.clone(),
             owner: self.owner.clone(),
+            own: self.own.clone(),
             idx: i,
         }))
     }
@@ -219,9 +243,16 @@ impl HostObject for PropsColl {
                         None => Err(HostError::key(msg::RANGE).into()),
                     };
                 }
-                let name = arg_str(ex, args.first())?.to_string_lossy();
+                let Value::String(name) = &v else {
+                    return Err(type_mismatch(1).into());
+                };
+                let name = bsl_prim::fold_name(&name.to_string_lossy());
                 Ok(
-                    match self.props().iter().position(|p| p.prop.name == name) {
+                    match self
+                        .props()
+                        .iter()
+                        .position(|p| bsl_prim::fold_name(&p.prop.name) == name)
+                    {
                         Some(i) => self.at(i),
                         None => Value::Undefined,
                     },
@@ -239,26 +270,47 @@ impl HostObject for PropsColl {
         Ok(self.at(i))
     }
 
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
+        Ok(Some(crate::collections::type_name(ex, types().properties)))
+    }
+
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        if let Value::String(name) = key {
+            return Err(HostError::key(msg::PROP_NOT_FOUND)
+                .with_arg(name.to_string_lossy())
+                .raw()
+                .into());
+        }
         let i = crate::bind::to_number(ex, key)?.trunc_to_i64_saturating();
         match usize::try_from(i).ok().filter(|&i| i < self.props().len()) {
             Some(i) => Ok(self.at(i)),
             None => Err(HostError::key(msg::INDEX_OFFBOUND).raw().into()),
         }
     }
+
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let o = other.as_any().downcast_ref::<PropsColl>()?;
+        Some(
+            Rc::ptr_eq(&self.f, &o.f)
+                && self.owner == o.owner
+                && self.own.is_none()
+                && o.own.is_none(),
+        )
+    }
 }
 
 pub(crate) struct PropertyObj {
     f: FactoryRef,
     owner: QName,
+    own: Option<std::sync::Arc<Vec<EProp>>>,
     idx: usize,
 }
 
 impl PropertyObj {
     fn ep(&self) -> EProp {
-        self.f
-            .props
-            .peek(&self.f.model, &self.owner)
+        self.own
+            .clone()
+            .unwrap_or_else(|| self.f.props.peek(&self.f.model, &self.owner))
             .get(self.idx)
             .cloned()
             .unwrap_or_else(|| EProp {
@@ -282,6 +334,10 @@ impl PropertyObj {
 impl HostObject for PropertyObj {
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(types().property)
+    }
+
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
+        Ok(Some(bsl_prim::Str::from(self.ep().prop.name.as_str())))
     }
 
     fn as_any(&self) -> &dyn Any {

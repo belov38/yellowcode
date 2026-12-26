@@ -279,6 +279,20 @@ fn column_expect(
             Some(_) => {}
         }
     }
+    for entry in items(props, "TypeSet") {
+        let XdtoData::Value { lexical, .. } = entry else {
+            return Err(ctx.mismatch(ex));
+        };
+        let types = crate::typedesc::types_of_set_entry(ex, lexical)?;
+        ex.charge(types.len() as u64)?;
+        for t in types {
+            match one {
+                None => one = Some(t),
+                Some(first) if first != t => several = true,
+                Some(_) => {}
+            }
+        }
+    }
     Ok(match one {
         Some(t) if !several => Expect::One(t),
         _ => Expect::Any,

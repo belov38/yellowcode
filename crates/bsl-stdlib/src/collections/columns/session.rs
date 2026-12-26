@@ -27,11 +27,13 @@ pub(in crate::collections) struct SchemaState {
     column: TypeIdx,
     next: u32,
     revision: u64,
+    repeated: bool,
     hash: i32,
 }
 pub(in crate::collections) struct RecordState {
     id: u32,
     hash: i32,
+    lost: bool,
     width: i64,
     folded_bytes: u64,
 }
@@ -62,6 +64,7 @@ pub(in crate::collections) fn capture_record(
             Ok(Arc::new(RecordState {
                 id: record.id,
                 hash: record.hash,
+                lost: record.lost.get(),
                 width: data.width,
                 folded_bytes: (data.name.len() as u64).saturating_mul(12),
             }))
@@ -80,6 +83,7 @@ impl RecordState {
             Ok(Rc::new(ColumnRecord {
                 id: self.id,
                 hash: self.hash,
+                lost: std::cell::Cell::new(self.lost),
                 data: bsl_vm::WatchedCell::new(ColumnData {
                     name: Str::new(),
                     folded: String::new(),
@@ -118,6 +122,7 @@ pub(in crate::collections) fn capture(
                 column: schema.column_type,
                 next: schema.next_id.get(),
                 revision: schema.revision.get(),
+                repeated: schema.repeated.get(),
                 hash: schema.hash,
             }))
         },
@@ -145,6 +150,7 @@ impl SchemaState {
                     indexes: bsl_vm::WatchedCell::new(None),
                     rows_allocation: Cell::new(0),
                     indexes_allocation: Cell::new(0),
+                    repeated: Cell::new(self.repeated),
                 }),
             }))
         })

@@ -416,9 +416,7 @@ impl Model {
         let ref_set_types = ref_set_types(c);
         let characteristic_types = characteristic_types(c);
         let defined_types = defined_types(c);
-        let types_hash = hex(Sha256::digest(answer_bytes(&types_xml))
-            .get(..16)
-            .unwrap_or_default());
+        let types_hash = types_version(&types_xml);
         let (defs_xml, clients, servers) = modules(c, &config_id, ext)?;
         let module_ids = server_module_ids(c, &config_id);
         let window =
@@ -1646,6 +1644,65 @@ fn recorder_type(c: &Configuration, o: &MdObject, full: &str, compat: u32) -> St
     }
 }
 
+pub(crate) fn types_version(types: &Result<String, Refusal>) -> String {
+    bytes_version(answer_bytes(types))
+}
+
+pub(crate) fn text_version(types: &str) -> String {
+    bytes_version(types.as_bytes())
+}
+
+fn bytes_version(bytes: &[u8]) -> String {
+    hex(Sha256::digest(bytes).get(..16).unwrap_or_default())
+}
+
+pub(crate) fn types_with_access(
+    xml: &str,
+    c: &Configuration,
+    view: &dyn Fn(&MdObject) -> bool,
+) -> String {
+    const HEAD: &str = "<app:type clsid=\"";
+    const MARK: &str = " hasAccess=\"false\"";
+    let mut allowed: HashMap<String, bool> = HashMap::new();
+    for o in c.objects.iter().filter(|o| is_ref_group_kind(o.kind)) {
+        let seen = view(o);
+        for t in &o.generated_types {
+            if t.category == "Ref" || t.category == "RoutePointRef" {
+                allowed.insert(t.type_id.to_string(), seen);
+            }
+        }
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(at) = rest.find(HEAD) {
+        let (before, tag) = rest.split_at(at);
+        out.push_str(before);
+        let end = tag.find('>').map_or(tag.len(), |e| e + 1);
+        let (tag, after) = tag.split_at(end);
+        rest = after;
+        let id = tag
+            .strip_prefix(HEAD)
+            .and_then(|t| t.split('"').next())
+            .unwrap_or_default();
+        match allowed.get(id) {
+            Some(seen) => {
+                let bare = tag.replacen(MARK, "", 1);
+                match bare.strip_suffix("/>").filter(|_| !seen) {
+                    Some(open) => {
+                        out.push_str(open);
+                        out.push_str(MARK);
+                        out.push_str("/>");
+                    }
+                    None => out.push_str(&bare),
+                }
+            }
+            None => out.push_str(tag),
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub(crate) fn types_xml(
     c: &Configuration,
     storage: &StorageMap,
@@ -1961,6 +2018,15 @@ fn server_module_ids(c: &Configuration, config_id: &str) -> HashMap<String, Stri
     out
 }
 
+fn extension_client_module(base: &[u8], ext: &[u8]) -> Vec<u8> {
+    let text = |b: &[u8]| {
+        String::from_utf8_lossy(b)
+            .trim_start_matches('\u{feff}')
+            .to_owned()
+    };
+    with_bom(appobj::intercepts::client_text(&text(base), &text(ext)).as_bytes())
+}
+
 type Modules = (String, Vec<ClientModule>, Vec<ServerModule>);
 
 fn modules(
@@ -1987,10 +2053,26 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         version_of(&main)
     );
     r.push_str(&format!(
-        "<m:main id=\"{}\" name=\"МодульУправляемогоПриложения\" cached=\"0\"><m:securityInfo>{SECURITY_INFO}</m:securityInfo></m:main>",
+        "<m:main id=\"{}\" name=\"МодульУправляемогоПриложения\" cached=\"0\"><m:securityInfo>{SECURITY_INFO}</m:securityInfo>",
         esc(&id)
     ));
+    let mut overs = Vec::with_capacity(ext.application.len());
+    for (entry_id, ext_name, enc, text, sec) in &ext.application {
+        let source = extension_client_module(&main, text);
+        let id = format!(
+            "urn:module:extnmd:{entry_id}@property='{MAIN_PROPERTY}';version='{}';extension='{enc}'",
+            version_of(&source)
+        );
+        r.push_str(&format!(
+            "<m:extension id=\"{}\" name=\"{} МодульУправляемогоПриложения\" cached=\"0\"><m:securityInfo>{sec}</m:securityInfo></m:extension>",
+            esc(&id),
+            esc(ext_name),
+        ));
+        overs.push(ClientModule { id, source });
+    }
+    r.push_str("</m:main>");
     clients.push(ClientModule { id, source: main });
+    clients.extend(overs);
     let commons: Vec<&MdObject> = c.of_kind(MdKind::CommonModule).collect();
     let id_of = |o: &MdObject, source: &[u8]| -> (String, Option<&str>, &str) {
         let oid = o.id.to_string();
@@ -2014,17 +2096,16 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             )
         }
     };
-    let borrowed_xml = |base_name: &str, is_client_mod: bool, clients: &mut Vec<ClientModule>| {
+    let borrowed_xml = |base_name: &str, base: Option<&[u8]>, clients: &mut Vec<ClientModule>| {
         let folded = base_name.to_lowercase();
         let mut exts = String::new();
         for (target, entry_id, ext_name, enc, raw_src, sec) in &ext.borrowed_common {
             if target != &folded {
                 continue;
             }
-            let src = if is_client_mod {
-                with_bom(raw_src)
-            } else {
-                raw_src.clone()
+            let src = match base {
+                Some(base) => extension_client_module(base, raw_src),
+                None => raw_src.clone(),
             };
             let eid = format!(
                 "urn:module:extnmd:{entry_id}@property='{COMMON_PROPERTY}';version='{}';extension='{enc}'",
@@ -2036,7 +2117,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 esc(ext_name),
                 esc(base_name),
             ));
-            if is_client_mod {
+            if base.is_some() {
                 clients.push(ClientModule {
                     id: eid,
                     source: src,
@@ -2064,7 +2145,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 None => format!("ОбщийМодуль.{}.Модуль", o.name),
             };
             let ext_children = if own_ext.is_none() {
-                borrowed_xml(&o.name, true, &mut clients)
+                borrowed_xml(&o.name, Some(&source), &mut clients)
             } else {
                 String::new()
             };
@@ -2084,7 +2165,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         let source = o.module(ModuleKind::Module).map_or(&[][..], |m| &m.source);
         let (id, own_ext, sec) = id_of(o, source);
         let ext_children = if own_ext.is_none() {
-            borrowed_xml(&o.name, false, &mut clients)
+            borrowed_xml(&o.name, None, &mut clients)
         } else {
             String::new()
         };

@@ -1,3 +1,4 @@
+use super::autoorder_union::{PartOrder, TREE, orders_parts};
 use super::{Builder, R, autoorder, internal, later, out};
 use crate::QuerySchema;
 use crate::ir::{ColSel, Expr, ExprKind, Rel, SortKey, SourceS, SrcId, SrcKind};
@@ -153,13 +154,24 @@ impl HierarchyUnion {
 }
 
 fn projection(part: &Rel) -> Option<&[Expr]> {
-    match part {
-        Rel::Project { exprs, .. } => Some(exprs),
-        Rel::Top { input, .. } => match input.as_ref() {
-            Rel::Project { exprs, .. } => Some(exprs),
-            _ => None,
-        },
-        _ => None,
+    let mut rel = part;
+    loop {
+        match rel {
+            Rel::Project { exprs, .. } => return Some(exprs),
+            Rel::Top { input, .. } | Rel::Sort { input, .. } => rel = input,
+            _ => return None,
+        }
+    }
+}
+
+fn projection_mut(part: &mut Rel) -> Option<&mut Vec<Expr>> {
+    let mut rel = part;
+    loop {
+        match rel {
+            Rel::Project { exprs, .. } => return Some(exprs),
+            Rel::Top { input, .. } | Rel::Sort { input, .. } => rel = input,
+            _ => return None,
+        }
     }
 }
 
@@ -202,11 +214,7 @@ impl Builder<'_> {
             return internal("too many columns");
         };
         for part in parts {
-            let project = match part {
-                Rel::Top { input, .. } => input.as_mut(),
-                other => other,
-            };
-            let Rel::Project { exprs, .. } = project else {
+            let Some(exprs) = projection_mut(part) else {
                 return internal("a qualified hierarchy union arm without projection");
             };
             let Some(base) = exprs.get(shape.column) else {
@@ -314,6 +322,11 @@ impl Builder<'_> {
         } else {
             None
         };
+        let inside = self.query_depth != 1 || self.temp_out;
+        let tree = orders_parts(query, self.schema, inside, self.temp_out);
+        if source_hier.is_none() && matches!(tree, Ok(PartOrder::Tree { .. })) {
+            return later(TREE, "Q3");
+        }
         let needs_auto_refs = query.autoorder
             && order_items
                 .iter()
@@ -494,11 +507,9 @@ impl Builder<'_> {
             return internal("too many columns");
         };
         for part in parts.iter_mut() {
-            let project = match part {
-                Rel::Top { input, .. } => input.as_mut(),
-                other => other,
-            };
-            let Rel::Project { exprs, .. } = project else {
+            let sorted =
+                matches!(part, Rel::Top { input, .. } if matches!(**input, Rel::Sort { .. }));
+            let Some(exprs) = projection_mut(part) else {
                 return internal("a qualified hierarchy union arm without projection");
             };
             let pair = exprs
@@ -507,6 +518,7 @@ impl Builder<'_> {
                 .and_then(|src| self.hierarchy_of(src));
             let (id_expr, parent_expr) = match pair {
                 Some(p) => p,
+                None if sorted => return later(TREE, "Q3"),
                 None => (
                     Expr {
                         kind: ExprKind::Lit(QValue::Null),

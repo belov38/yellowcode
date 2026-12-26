@@ -51,6 +51,27 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
     );
 }
 
+pub(crate) fn execute(
+    app: &Arc<Application>,
+    ex: &mut Execution,
+    args: &[Arg],
+    member: &str,
+) -> CallResult<Value> {
+    let c = catalog();
+    let (Some(ty), Some(state)) = (
+        c.find_type("МенеджерФоновыхЗаданий"),
+        c.find_type("СостояниеФоновогоЗадания"),
+    ) else {
+        return Err(HostError::not_implemented(MANAGER, member).into());
+    };
+    let manager = Manager {
+        app: app.clone(),
+        ty,
+        state,
+    };
+    manager.execute(ex, args, member)
+}
+
 impl Application {
     pub fn install_job_host(&self, host: &Arc<dyn JobHost>) {
         *self.job_host.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(host));
@@ -127,7 +148,7 @@ impl Manager {
         };
         let mut tests: Vec<Test> = Vec::new();
         for (key, value) in filter {
-            tests.push(self.filter_test(&key, value, member)?);
+            tests.push(self.filter_test(ex, &key, value, member)?);
         }
         let visible = self.visible(ex);
         let mut out = Vec::new();
@@ -143,7 +164,13 @@ impl Manager {
         Ok(bsl_stdlib::new_array(out))
     }
 
-    fn filter_test(&self, key: &str, value: Value, member: &str) -> CallResult<Test> {
+    fn filter_test(
+        &self,
+        ex: &Execution,
+        key: &str,
+        value: Value,
+        member: &str,
+    ) -> CallResult<Test> {
         let bad = || -> CallResult<Test> {
             Err(self
                 .refuse(&format!("{member}: Отбор.{key}: значение"))
@@ -199,7 +226,10 @@ impl Manager {
                 }
             }
             "начало" | "begin" => match value {
-                Value::Date(d) => Box::new(move |_, l| l.begin > d),
+                Value::Date(d) => {
+                    let d = bsl_stdlib::api::session_to_server(ex, d);
+                    Box::new(move |_, l| l.begin >= d)
+                }
                 _ => return bad(),
             },
             "конец" | "end" => match value {
@@ -261,6 +291,12 @@ impl Manager {
             None => return Err(crate::session_info::outside_call().into()),
         };
         let begin = run::local_now(ex).ok_or_else(|| self.refuse("ТекущаяДата"))?;
+        let area_zone = crate::ib_timezone::of_area(&self.app, ex)?;
+        let area = if key.is_empty() {
+            None
+        } else {
+            crate::fo_version::session_area(ex, &self.app)?
+        };
         let record = Arc::new(JobRecord::new(NewJob {
             id: crate::history::random_v4(),
             key,
@@ -272,8 +308,11 @@ impl Manager {
             location: String::new(),
             begin,
             separated: separated(&self.app),
+            area,
         }));
-        self.app.bg_jobs.add(record.clone());
+        if !self.app.bg_jobs.add_unless_active(&record) {
+            return job_value(&record);
+        }
         let start = JobStart {
             record: record.clone(),
             user,
@@ -281,6 +320,8 @@ impl Manager {
             method: target.method,
             args: params,
             parent_temp: Some(parent_temp),
+            safe_mode: ex.effective_flags().safe_mode,
+            area_zone,
         };
         if let Err(e) = host.start(start) {
             record.finish(
@@ -408,7 +449,7 @@ impl Manager {
         let records = self.job_array(ex, args, member)?;
         let timeout = timeout_arg(ex, args, 1, member)?;
         let before: Vec<JobState> = records.iter().map(|r| r.state()).collect();
-        if before.contains(&JobState::Active) {
+        if records.iter().any(|r| r.is_running()) {
             self.app.bg_jobs.wait_any(timeout, || {
                 records.iter().zip(&before).any(|(r, b)| r.state() != *b)
             });

@@ -114,6 +114,7 @@ pub(crate) fn start_scheduled(
         location: String::new(),
         begin: now,
         separated: super::separated(app),
+        area: None,
     }));
     app.bg_jobs.add(record.clone());
     let start = super::JobStart {
@@ -123,6 +124,8 @@ pub(crate) fn start_scheduled(
         method: name.to_owned(),
         args: Vec::new(),
         parent_temp: None,
+        safe_mode: false,
+        area_zone: None,
     };
     if let Err(e) = host.start(start) {
         record.finish(

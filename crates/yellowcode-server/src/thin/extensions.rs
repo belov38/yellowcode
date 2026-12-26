@@ -1,4 +1,4 @@
-use yellowcode_core::service::thin::{ExtensionFacts, ExtensionLogic};
+use yellowcode_core::service::thin::{EXTENSION_ROOT, ExtensionFacts, ExtensionLogic};
 
 pub(crate) fn facts(logic: &ExtensionLogic, refusal: Option<&str>) -> Vec<appobj::ExtensionFacts> {
     logic.extensions.iter().map(|e| one(e, refusal)).collect()
@@ -234,6 +234,7 @@ pub(crate) struct ExtModules {
     pub(crate) own_common: std::collections::HashMap<String, (String, String, String)>,
     pub(crate) own_commands: std::collections::HashMap<String, (String, String, String)>,
     pub(crate) borrowed_common: Vec<(String, String, String, String, Vec<u8>, String)>,
+    pub(crate) application: Vec<(String, String, String, Vec<u8>, String)>,
     pub(crate) own_data_ids: std::collections::HashSet<String>,
     pub(crate) confver_salt: Vec<u8>,
 }
@@ -290,6 +291,15 @@ impl ExtModules {
             }
             if let Ok(mods) = &e.modules {
                 for m in mods {
+                    if m.kind == EXTENSION_ROOT && m.module == "ManagedApplicationModule" {
+                        out.application.push((
+                            m.entry_id.to_string(),
+                            e.name.clone(),
+                            enc.clone(),
+                            m.text.as_bytes().to_vec(),
+                            sec.clone(),
+                        ));
+                    }
                     if m.kind == "CommonModule" && m.module == "Module" {
                         out.borrowed_common.push((
                             m.object.to_lowercase(),
@@ -305,6 +315,18 @@ impl ExtModules {
         }
         out
     }
+}
+
+fn unread_note(e: &ExtensionFacts) -> Option<String> {
+    let active = matches!(&e.info, Ok(info) if info.active);
+    let why = match (&e.unreadable, &e.modules) {
+        (Some(why), _) | (None, Err(why)) if active => why,
+        _ => return None,
+    };
+    Some(format!(
+        "yellowcode: the modules of the extension {:?} are not read ({why}): none of its interceptors is called, those of the session module (УстановкаПараметровСеанса) too",
+        e.name
+    ))
 }
 
 pub(crate) fn register_adopted_forms(
@@ -325,6 +347,15 @@ pub(crate) fn register_adopted_forms(
         let Ok(info) = &e.info else {
             continue;
         };
+        if let Some(note) = unread_note(e) {
+            eprintln!("{note}");
+        }
+        if info.active && info.safe_mode && e.intercepts_on_server() {
+            eprintln!(
+                "yellowcode: the extension {:?} runs in safe mode: its interceptors of server methods are not called, as in 1C",
+                e.name
+            );
+        }
         if !info.active || e.adopted_forms.is_empty() {
             continue;
         }
@@ -358,6 +389,7 @@ pub(crate) fn register_adopted_forms(
                     ext_form_id: af.ext_form_id,
                     form_xml: af.form_xml.clone(),
                     source: af.source.clone(),
+                    safe_mode: info.safe_mode,
                     events: af
                         .events
                         .iter()

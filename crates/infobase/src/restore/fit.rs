@@ -18,10 +18,11 @@ use super::{
     Batches, FILES_MAX, FOLDERS, Notes, PAGE, Phase, Plan, Progress, ROW_NODES, RestoreEvent,
     RestoreLimits, RestoreOptions, TABLES_MAX, bad, check_row, counted_file, database_options,
     discard_file, expect, extensions, folder_file_name, folder_header, folder_header_limits,
-    folder_length, io as io_err, open_f3, probe_locale, read_preamble, read_schema, row_limit,
+    folder_length, has_folder, io as io_err, open_dt, probe_locale, read_preamble, read_schema,
+    row_limit,
 };
 use crate::Result;
-use crate::physical::{NameCase, descrs};
+use crate::physical::{NUMBERED_INDEXES, NameCase, descrs_of, old_kept_indexes};
 
 pub(super) const MIN_SAMPLE: u64 = 1_000;
 const PROGRESS_ROWS: u64 = 65_536;
@@ -513,7 +514,7 @@ fn prepass_inner(
         inner: BufReader::with_capacity(1 << 20, file),
         read: read.clone(),
     };
-    let (mut reader, row_limits) = open_f3(input, &limits)?;
+    let (mut reader, row_limits) = open_dt(input, &limits)?;
     let mut ticks = Ticks {
         started: Instant::now(),
         source_len,
@@ -535,6 +536,7 @@ fn prepass_inner(
         row_limits,
         opts.without_users,
         FILES_MAX,
+        compat,
     )?;
     skip_users(&mut reader, next)?;
     let candidate = early && cas[0] > 0;
@@ -588,7 +590,7 @@ fn prepass_inner(
         };
     }
     let heads = TableHead::database(&schema)?;
-    let all = descrs(&schema, NameCase::Upper)?;
+    let all = descrs_of(&schema, NameCase::Upper, compat)?;
     let mut by_name: HashMap<String, usize> = HashMap::with_capacity(all.len());
     for (j, d) in all.iter().enumerate() {
         by_name.entry(d.name.to_ascii_uppercase()).or_insert(j);
@@ -619,6 +621,7 @@ fn prepass_inner(
             t,
             owner,
             (cap, index_cap),
+            compat,
             staging,
             locale,
             opts,
@@ -660,6 +663,7 @@ fn prepass_inner(
                     t,
                     owner,
                     (cap, index_cap),
+                    compat,
                     staging,
                     locale,
                     opts,
@@ -691,6 +695,7 @@ pub(super) fn skip_folders<R: Read>(
     row_limits: ReadLimits,
     without_users: bool,
     file_limit: u64,
+    compat: i64,
 ) -> Result<Folders> {
     let (header_share, header_limits) = folder_header_limits(limits, row_limits);
     let mut files = 0u64;
@@ -701,7 +706,9 @@ pub(super) fn skip_folders<R: Read>(
         let head = TableHead::system(&Source::Folder(folder_name.into()))
             .ok_or_else(|| bad("system head"))?;
         let expected = Event::TableStart(head.clone());
-        if folder_name == "DepotFiles" && next.as_ref() != Some(&expected) {
+        if !has_folder(compat, folder_name)
+            || (folder_name == "DepotFiles" && next.as_ref() != Some(&expected))
+        {
             continue;
         }
         expect(next.take(), expected)?;
@@ -797,16 +804,21 @@ fn table_plan<R: Read>(
     t: &Table,
     owner: Option<&Table>,
     (cap, index_cap): (u64, u64),
+    compat: i64,
     staging: &Path,
     locale: &str,
     opts: &RestoreOptions<'_>,
     ticks: &mut Ticks,
     notes: &mut Notes<'_, '_>,
 ) -> Result<TablePlan> {
-    let plan = Plan::new(d, head)?;
+    let plan = Plan::of_table(d, head, t, owner.is_some(), compat)?;
     let layout = RecordLayout::new(d)?;
     let names: Vec<String> = d.indexes.iter().map(|i| i.name.clone()).collect();
-    let kept = kept_indexes(t, owner, d);
+    let kept = if compat < NUMBERED_INDEXES {
+        old_kept_indexes(t, owner, compat)?
+    } else {
+        kept_indexes(t, owner, d)
+    };
     let worst = worst_index_bytes_per_row(d, &names)?;
     let worst_kept = worst_index_bytes_per_row(d, &kept)?;
     let blob_columns: Vec<(usize, ColType)> = plan

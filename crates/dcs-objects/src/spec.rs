@@ -126,6 +126,7 @@ pub(crate) const CONSTRUCTIBLE: &[&str] = &[
     "DataCompositionSettingsComposer",
     "DataCompositionSchema",
     "DataCompositionUserSettings",
+    "DataCompositionFilter",
 ];
 
 const PARAM_METHODS: &[&str] = &[
@@ -1084,6 +1085,10 @@ static SPECS: &[Spec] = &[
             p("UserSettingID", Init::Str("")),
             p("UserSettingPresentation", Init::Str("")),
             p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+            p(
+                "State",
+                Init::Enum("DataCompositionSettingsItemState", "Enabled"),
+            ),
         ],
     ),
     Spec {
@@ -1227,7 +1232,11 @@ static SPECS: &[Spec] = &[
         )
     },
     Spec {
-        methods: &["GetIDByObject", "GetObjectByID"],
+        methods: &[
+            "GetIDByObject",
+            "GetObjectByID",
+            "GetMainSettingsByUserSettingID",
+        ],
         ..obj(
             "DataCompositionUserSettings",
             &[

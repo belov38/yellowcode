@@ -277,6 +277,7 @@ struct PhysTable {
     write_indexes: Vec<(String, IndexId)>,
     writable: bool,
     refused: Option<&'static str>,
+    empty_only: Option<(Arc<[FieldId]>, &'static str)>,
 }
 
 #[derive(Clone)]
@@ -473,6 +474,7 @@ impl PhysMap {
                 write_indexes,
                 writable,
                 refused: None,
+                empty_only: None,
             });
         }
         Ok(PhysMap { tables })
@@ -541,6 +543,27 @@ impl Store1cd {
                 && let Some(p) = phys.tables.get_mut(n)
             {
                 p.refused = Some(why);
+            }
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn refusing_strings(
+        mut self,
+        tables: &[(TableId, Vec<FieldId>)],
+        why: &'static str,
+    ) -> Store1cd {
+        if tables.is_empty() {
+            return self;
+        }
+        let phys = Arc::make_mut(&mut self.phys);
+        for (t, fields) in tables {
+            if let Some(p) = usize::try_from(t.0)
+                .ok()
+                .and_then(|n| phys.tables.get_mut(n))
+            {
+                p.empty_only = Some((Arc::from(fields.as_slice()), why));
             }
         }
         self
@@ -1993,6 +2016,9 @@ fn access_of(
 }
 
 impl<T: TableSource> ReadTxn for Read1cd<T> {
+    fn collated_indexes(&self) -> bool {
+        true
+    }
     fn read_memory(&mut self, limit: u64) -> StoreResult<memory_budget::MemoryBudget> {
         let budget = match &self.memory {
             Some(memory) => memory
@@ -2008,6 +2034,11 @@ impl<T: TableSource> ReadTxn for Read1cd<T> {
         });
         Ok(budget)
     }
+    fn enforces_unique(&self, t: TableId, i: IndexId) -> StoreResult<bool> {
+        let (_, p) = self.table(t)?;
+        Ok(p.write_indexes.iter().any(|(_, id)| *id == i))
+    }
+
     fn set_blob_prefix(&self, max_bytes: Option<usize>) {
         self.prefix
             .store(max_bytes.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);

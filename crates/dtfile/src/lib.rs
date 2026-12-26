@@ -17,6 +17,7 @@ pub mod layout;
 pub mod reader;
 #[doc(hidden)]
 pub mod rows;
+mod threaded;
 pub mod writer;
 
 pub use elements::Source;

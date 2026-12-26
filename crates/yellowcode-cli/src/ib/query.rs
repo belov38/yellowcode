@@ -11,6 +11,9 @@ use yellowcode_core::service::{
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("source").required(true).args(["text", "file", "stdin"])))]
 #[command(after_help = "\
+Сверяйте результаты с 1С. В запросах с итогами и остатками число строк или суммы могут отличаться без сообщения
+об ошибке. Подробности — https://yellowcode.dev/releases/limitations/
+
 Значения параметров записываются как в языке запросов: числа 42 и 12.5, строки \"текст\" в кавычках,
 даты '2024-01-15T00:00:00', Истина/Ложь, NULL, Неопределено, ссылки СправочникСсылка.Товары(<UUID>).
 
@@ -120,7 +123,8 @@ pub(crate) fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
     tty: bool,
+    report: query::Report<'_>,
 ) -> yellowcode_core::Result<i32> {
     let request = Request::from(args);
-    query::run(request, input, out, err, tty)
+    query::run_with_report(request, input, out, err, tty, report)
 }

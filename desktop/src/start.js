@@ -8,6 +8,7 @@
   var lang = "ru";
   var texts = {
     ru: {
+      "download-demo": "Скачать demo.dt", "app-help": "Справка", "browser-error": "Откройте ссылку в браузере",
       "list-title": "Последние", enterprise: "1С:Предприятие", open: "Открыть для просмотра", add: "Добавить…", edit: "Изменить…", remove: "Убрать из списка", setup: "Настройка…", quit: "Выход", "follow-link": "Перейти по ссылке", "launch-settings-title": "Настройка диалога запуска", "launch-settings-cancel": "Отмена", "skin-settings-open": "Скин…",
       "wizard-title": "Добавление существующего источника", "name-label": "Наименование:", "path-label": "Путь к источнику:", "pick-file": "Файл…", "pick-folder": "Папка…", finish: "Готово", "wizard-cancel": "Отмена", "settings-title": "Настройка", "skin-label": "Скин:", "skin-file": "Установить из файла…", "skin-folder": "Установить из папки…", "settings-close": "Закрыть", "splash-title": "Конфигуратор", "splash-description": "Просмотрщик конфигураций 1С", cancel: "Отмена", "confirm-ok": "Убрать из списка", "confirm-cancel": "Отмена",
       "nav-recent": "Последние", "nav-onec": "Базы 1С", "nav-yellowcode": "Базы Yellowcode", "nav-files": "Файлы конфигураций",
@@ -17,6 +18,7 @@
       editing: "Изменение источника", confirm: "Убрать источник из списка? Файл останется на диске.", required: "Укажите имя и путь к источнику.", missing: "Источник недоступен", unavailable: "Не реализовано в Yellowcode", container: "Чтение контейнера…", "dt-config": "Извлечение CONFIG из DT (только метаданные)…", metadata: "Загрузка метаданных и модулей…", tree: "Построение дерева конфигурации…", statistics: "Подготовка статистики…", builtin: "1С классический"
     },
     en: {
+      "download-demo": "Download demo.dt", "app-help": "Help", "browser-error": "Open this link in your browser",
       "list-title": "Recent", enterprise: "1C:Enterprise", open: "Open for viewing", add: "Add…", edit: "Edit…", remove: "Remove", setup: "Settings…", quit: "Exit", "follow-link": "Follow link", "launch-settings-title": "Startup dialog settings", "launch-settings-cancel": "Cancel", "skin-settings-open": "Skin…",
       "wizard-title": "Add existing source", "name-label": "Name:", "path-label": "Source path:", "pick-file": "File…", "pick-folder": "Folder…", finish: "Finish", "wizard-cancel": "Cancel", "settings-title": "Settings", "skin-label": "Skin:", "skin-file": "Install from file…", "skin-folder": "Install from folder…", "settings-close": "Close", "splash-title": "Designer", "splash-description": "1C configuration viewer", cancel: "Cancel", "confirm-ok": "Remove", "confirm-cancel": "Cancel",
       "nav-recent": "Recent", "nav-onec": "1C bases", "nav-yellowcode": "Yellowcode bases", "nav-files": "Configuration files",
@@ -291,6 +293,13 @@
     }
   });
   $("quit").onclick = function () { invoke("quit").catch(error); };
+  document.querySelectorAll("[data-resource]").forEach(function (button) {
+    button.onclick = function () {
+      invoke("open_resource", { resource: button.dataset.resource }).catch(function (url) {
+        error(t("browser-error") + "\n" + url);
+      });
+    };
+  });
   $("setup").onclick = function () {
     invoke("startup_dialog_size", { dialog: "settings" }).catch(error);
     $("launch-settings").showModal();

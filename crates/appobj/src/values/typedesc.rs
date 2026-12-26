@@ -3,7 +3,7 @@ use crate::model::{ObjKind, TypeAtom, TypeSet};
 use crate::types::Category;
 use bsl_stdlib::typedesc::{
     AllowedLength, AllowedSign, BinaryQualifiers, DateParts, DateQualifiers, NumberQualifiers,
-    StringQualifiers, TypeDescription, new_type_description,
+    Quals, StringQualifiers, TypeDescription, new_type_description,
 };
 use bsl_vm::{CallError, CallResult, Execution, HostError, TypeId, Value};
 
@@ -31,9 +31,74 @@ pub(crate) fn from_metadata(
         return Err(unsupported().into());
     }
     let generated = generated_types(app, td);
-    Ok(new_type_description(description_with(
-        app, ex, &set, &generated,
-    )?))
+    let all = description_with(app, ex, &set, &generated)?;
+    let sets: Vec<String> = td.types.iter().filter(|t| t.set).map(clark).collect();
+    if sets.is_empty() {
+        return Ok(new_type_description(all));
+    }
+    let beside = md_model::TypeDescription {
+        types: td.types.iter().filter(|t| !t.set).cloned().collect(),
+        ..td.clone()
+    };
+    let (beside, own) = if beside.types.is_empty() {
+        (Vec::new(), Quals::default())
+    } else {
+        let set = TypeSet::of_diag(&model.config, &beside, &lookup, &mut diag);
+        let generated = generated_types(app, &beside);
+        let beside = description_with(app, ex, &set, &generated)?;
+        (beside.types().to_vec(), beside.qualifiers())
+    };
+    Ok(new_type_description(all.with_sets(sets, &beside, own)))
+}
+
+fn clark(t: &md_model::TypeRef) -> String {
+    let local = match t.name.local.as_str() {
+        "AnyIBRef" => "AnyRef",
+        local => local,
+    };
+    format!("{{{}}}{local}", t.name.namespace_uri())
+}
+
+pub(crate) fn set_guid(app: &Application, local: &str) -> Option<[u8; 16]> {
+    use md_model::MdKind;
+    let of = |prefix: &str, kind: MdKind, category: &str| {
+        let object = app.model().config.find(kind, local.strip_prefix(prefix)?)?;
+        let generated = object
+            .generated_types
+            .iter()
+            .find(|g| g.category == category)?;
+        Some(*generated.type_id.as_bytes())
+    };
+    of("DefinedType.", MdKind::DefinedType, "DefinedType")
+        .or_else(|| {
+            of(
+                "Characteristic.",
+                MdKind::ChartOfCharacteristicTypes,
+                "Characteristic",
+            )
+        })
+        .or_else(|| {
+            let cfg = md_model::FixedNamespace::Cfg.uri();
+            let local = if local == "AnyRef" { "AnyIBRef" } else { local };
+            let name = mdschema::ExpandedTypeName::new(cfg, local)?;
+            let guid = mdschema::static_template_tables().type_guid_expanded(name, true)?;
+            Some(*brace::Guid::parse(guid)?.as_bytes())
+        })
+}
+
+pub(crate) fn set_by_guid(app: &Application, guid: &[u8; 16]) -> Option<String> {
+    let guid = brace::Guid::from_bytes(*guid);
+    if let Some(g) = app.model().config.generated_type(guid) {
+        return matches!(g.category, "DefinedType" | "Characteristic")
+            .then(|| format!("{}.{}", g.category, g.object.name));
+    }
+    let set = mdschema::static_schema().platform_type(&guid.to_string())?;
+    let configuration = set.name.namespace_uri == md_model::FixedNamespace::Cfg.uri();
+    let local = match set.name.local {
+        "AnyIBRef" => "AnyRef",
+        local => local,
+    };
+    (set.set && configuration).then(|| local.to_string())
 }
 
 fn generated_types(app: &Application, td: &md_model::TypeDescription) -> Vec<(String, TypeId)> {
@@ -91,6 +156,18 @@ pub(crate) fn all_refs(app: &Application, ex: &mut Execution, kind: ObjKind) -> 
             .of_kind(kind)
             .map(|o| TypeAtom::Ref(o.id))
             .collect(),
+        ..TypeSet::default()
+    };
+    from_set(app, ex, &set)
+}
+
+pub(crate) fn ref_to(
+    app: &Application,
+    ex: &mut Execution,
+    obj: crate::model::ObjId,
+) -> CallResult<Value> {
+    let set = TypeSet {
+        atoms: [TypeAtom::Ref(obj)].into_iter().collect(),
         ..TypeSet::default()
     };
     from_set(app, ex, &set)

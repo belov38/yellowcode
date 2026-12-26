@@ -26,6 +26,7 @@ pub enum IdleMode {
 pub struct IdleOptions {
     pub idle: IdleMode,
     pub horizon: Duration,
+    pub notification_wait: Duration,
     pub timeout: Duration,
     pub max_idle_runs: u32,
     pub max_callbacks: u64,
@@ -81,6 +82,7 @@ impl Default for IdleOptions {
         IdleOptions {
             idle: IdleMode::Wait,
             horizon: Duration::from_secs(15),
+            notification_wait: Duration::from_secs(15),
             timeout: Duration::from_secs(600),
             max_idle_runs: 200,
             max_callbacks: 10_000,
@@ -94,6 +96,10 @@ const AT_ONCE: Duration = Duration::from_millis(200);
 
 enum Task {
     Notify {
+        notify: Value,
+        args: Vec<Value>,
+    },
+    Notified {
         notify: Value,
         args: Vec<Value>,
     },
@@ -158,12 +164,26 @@ impl Idle {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationError {
+    pub text: String,
+    pub module: String,
+    pub line: u32,
+    pub raised: bool,
+}
+
+pub(crate) type LateNotifications = Vec<(Value, onec_client::Value)>;
+
 pub(crate) struct Queue {
     opts: IdleOptions,
     persist: bool,
     started: Instant,
     waited: Duration,
+    front: VecDeque<Task>,
     tasks: VecDeque<Task>,
+    failed: Vec<Exception>,
+    late: Vec<(Value, onec_client::Value)>,
+    arrived: Vec<Task>,
     idle: Vec<Idle>,
     seq: u64,
     runs: HashMap<String, u32>,
@@ -178,7 +198,11 @@ impl Queue {
             started: opts.instant(),
             opts,
             waited: Duration::ZERO,
+            front: VecDeque::new(),
             tasks: VecDeque::new(),
+            failed: Vec::new(),
+            late: Vec::new(),
+            arrived: Vec::new(),
             idle: Vec::new(),
             seq: 0,
             runs: HashMap::new(),
@@ -212,7 +236,11 @@ impl Queue {
             persist: true,
             started,
             waited: Duration::ZERO,
+            front: VecDeque::new(),
             tasks: VecDeque::new(),
+            failed: Vec::new(),
+            late: Vec::new(),
+            arrived: Vec::new(),
             idle,
             seq,
             runs: HashMap::new(),
@@ -234,6 +262,31 @@ impl Queue {
             })
             .collect();
         (saved, self.seq)
+    }
+
+    pub(crate) fn keep_late(&mut self, late: LateNotifications) {
+        self.late = late;
+    }
+
+    pub(crate) fn take_late(&mut self) -> LateNotifications {
+        std::mem::take(&mut self.late)
+    }
+
+    pub(crate) fn take_failed(&mut self) -> Vec<NotificationError> {
+        std::mem::take(&mut self.failed)
+            .into_iter()
+            .filter_map(|e| match e {
+                Exception::Catchable(i) => Some(NotificationError {
+                    text: i.description.to_string_lossy(),
+                    module: i.module_name.to_string_lossy(),
+                    line: i.line,
+                    raised: i
+                        .categories
+                        .contains(bsl_vm::Category::ExceptionRaisedFromScript),
+                }),
+                Exception::Fatal(_) => None,
+            })
+            .collect()
     }
 
     fn now(&self) -> Duration {
@@ -782,6 +835,15 @@ fn global_instance(ex: &mut Execution, name: &str) -> Result<Option<ModuleInstan
 
 fn run_task(ex: &mut Execution, t: Task) -> Result<(), Exception> {
     match t {
+        Task::Notified { notify, args } => match run_task(ex, Task::Notify { notify, args }) {
+            Err(e @ Exception::Catchable(_)) => {
+                if let Some(q) = queue(ex) {
+                    q.failed.push(e);
+                }
+                Ok(())
+            }
+            r => r,
+        },
         Task::Notify { notify, args } => {
             let mut args: Vec<Arg> = args.into_iter().map(Arg::Val).collect();
             let form = notify_form(ex, &notify);
@@ -928,7 +990,13 @@ pub(crate) fn drain(ex: &mut Execution) -> Result<(), Exception> {
         event(ex, ClientEvent::AwaitLeft { procedure, module });
     }
     ex.drop_suspended();
-    r
+    let failed = queue(ex)
+        .filter(|q| !q.persist)
+        .map(|q| std::mem::take(&mut q.failed));
+    match (r, failed.into_iter().flatten().next()) {
+        (Ok(()), Some(e)) => Err(e),
+        (r, _) => r,
+    }
 }
 
 fn stopped(ex: &mut Execution) -> bool {
@@ -936,9 +1004,16 @@ fn stopped(ex: &mut Execution) -> bool {
 }
 
 fn drain_inner(ex: &mut Execution) -> Result<(), Exception> {
+    place_arrived(ex, 0);
     loop {
         if stopped(ex) {
             return Ok(());
+        }
+        if let Some(t) = queue(ex).and_then(|q| q.front.pop_front()) {
+            count(ex)?;
+            run_task(ex, t)?;
+            place_arrived(ex, 0);
+            continue;
         }
         if let Some(r) = ex.take_ready() {
             count(ex)?;
@@ -959,20 +1034,27 @@ fn drain_inner(ex: &mut Execution) -> Result<(), Exception> {
                         .map(|(k, _)| *k)
                 })
                 .unwrap_or(0);
+            let before = queue(ex).map_or(0, |q| q.tasks.len());
             if let Some(e) = super::running_as(ex, form, |ex| ex.resume(r))? {
                 return Err(Exception::Catchable(e));
             }
+            place_arrived(ex, before);
             continue;
         }
         if let Some(t) = queue(ex).and_then(|q| q.tasks.pop_front()) {
             count(ex)?;
+            let before = queue(ex).map_or(0, |q| q.tasks.len());
             run_task(ex, t)?;
+            place_arrived(ex, before);
+            continue;
+        }
+        if place_arrived(ex, 0) {
             continue;
         }
         let (seq, wait) = match next(ex)? {
             Next::Run(seq, wait) => (seq, wait),
             Next::End { skipped } => {
-                if !skipped && poll_notification(ex) {
+                if !skipped && !queue(ex).is_some_and(|q| q.persist) && wait_for_notification(ex) {
                     continue;
                 }
                 if !queue(ex).is_some_and(|q| q.persist) {
@@ -981,11 +1063,13 @@ fn drain_inner(ex: &mut Execution) -> Result<(), Exception> {
                 return Ok(());
             }
         };
+        if sleep_or_notified(ex, wait) {
+            continue;
+        }
         count(ex)?;
         let Some(q) = queue(ex) else {
             return Ok(());
         };
-        q.sleep(wait);
         let Some(h) = q.idle.iter().find(|h| h.seq == seq).cloned() else {
             continue;
         };
@@ -1008,6 +1092,7 @@ fn drain_inner(ex: &mut Execution) -> Result<(), Exception> {
             return Err(refuse(ex, t));
         }
         run_idle(ex, &h, run)?;
+        place_arrived(ex, 0);
         if !h.once
             && let Some(q) = queue(ex)
         {
@@ -1019,7 +1104,160 @@ fn drain_inner(ex: &mut Execution) -> Result<(), Exception> {
     }
 }
 
-fn poll_notification(ex: &mut Execution) -> bool {
+fn sleep_or_notified(ex: &mut Execution, wait: Duration) -> bool {
+    let Some(d) = host_data(ex) else {
+        return false;
+    };
+    let real = !d.queue.opts.virtual_clock && d.queue.opts.step_clock.is_none();
+    if real && !wait.is_zero() && d.bridge.borrow().session.waits_in_background() {
+        let until = Instant::now() + wait;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let got =
+                host_data(ex).and_then(|d| d.bridge.borrow().session.client_notification(left));
+            if let Some(got) = got {
+                receive(ex, got);
+                if place_arrived(ex, 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    d.queue.sleep(wait);
+    place_arrived(ex, 0)
+}
+
+pub(super) fn receive_notifications(ex: &mut Execution) {
+    while let Some(got) = host_data(ex).and_then(|d| {
+        d.bridge
+            .borrow()
+            .session
+            .client_notification(Duration::ZERO)
+    }) {
+        receive(ex, got);
+    }
+}
+
+fn failed_notification(ex: &mut Execution, text: String) {
+    event(
+        ex,
+        ClientEvent::CallbackFailed {
+            procedure: "УведомленияКлиента".into(),
+            text,
+            module: None,
+            line: None,
+        },
+    );
+}
+
+fn receive(ex: &mut Execution, got: onec_client::notification_poll::Received) {
+    match got {
+        onec_client::notification_poll::Received::Notification(body) => {
+            notification_arrived(ex, &body);
+        }
+        onec_client::notification_poll::Received::Failed(e) => failed_notification(
+            ex,
+            format!("the wait for a client notification failed: {e}"),
+        ),
+    }
+}
+
+fn notification_arrived(ex: &mut Execution, body: &[u8]) {
+    let n = match onec_client::client_notify::read_client_notification(body) {
+        Ok(n) => n,
+        Err(e) => {
+            failed_notification(ex, format!("a client notification not read: {e}"));
+            return;
+        }
+    };
+    let Some(d) = host_data(ex) else { return };
+    let any = |h: &&super::NotificationHandler| h.key.as_deref().is_none_or(str::is_empty);
+    let kept: Vec<super::NotificationHandler> = d
+        .notification_handlers
+        .iter()
+        .filter(|h| !any(h) && h.key.as_deref() == Some(n.key.as_str()))
+        .chain(d.notification_handlers.iter().filter(any))
+        .cloned()
+        .collect();
+    let server = d.types.server;
+    let handlers: Vec<Value> = kept
+        .into_iter()
+        .map(|h| match h.module {
+            Some(m) => notify::in_this_execution(ex, &h.notify, m).unwrap_or(h.notify),
+            None => h.notify,
+        })
+        .collect();
+    if handlers.is_empty() {
+        return;
+    }
+    let persist = queue(ex).is_some_and(|q| q.persist);
+    let elsewhere: Vec<_> = handlers
+        .iter()
+        .filter(|h| persist && !reached(ex, h))
+        .map(|h| h.as_object().map(|o| Rc::as_ptr(o).cast::<()>()))
+        .collect();
+    let value = super::values::to_vm(ex, &n.value, server);
+    if let Some(q) = queue(ex) {
+        for h in handlers {
+            if elsewhere.contains(&h.as_object().map(|o| Rc::as_ptr(o).cast::<()>())) {
+                q.late.push((h, n.value.clone()));
+                continue;
+            }
+            let extra = notify::extra(&h);
+            q.arrived.push(Task::Notified {
+                notify: h,
+                args: vec![value.clone(), extra],
+            });
+        }
+    }
+}
+
+fn reached(ex: &mut Execution, notify: &Value) -> bool {
+    match notify::owner_form(notify) {
+        Some((fid, false)) => super::host_form_index_by_fid(ex, &fid).is_some(),
+        _ => true,
+    }
+}
+
+fn place_arrived(ex: &mut Execution, before: usize) -> bool {
+    for (notify, value) in queue(ex).map(Queue::take_late).unwrap_or_default() {
+        if !reached(ex, &notify) {
+            if let Some(q) = queue(ex) {
+                q.late.push((notify, value));
+            }
+            continue;
+        }
+        let Some(server) = host_data(ex).map(|d| d.types.server) else {
+            continue;
+        };
+        let args = vec![
+            super::values::to_vm(ex, &value, server),
+            notify::extra(&notify),
+        ];
+        if let Some(q) = queue(ex) {
+            q.arrived.push(Task::Notified { notify, args });
+        }
+    }
+    receive_notifications(ex);
+    let Some(q) = queue(ex) else { return false };
+    if q.arrived.is_empty() {
+        return false;
+    }
+    let came = std::mem::take(&mut q.arrived);
+    if before == 0 {
+        q.front.extend(came);
+    } else {
+        for (k, t) in came.into_iter().enumerate() {
+            q.tasks.insert((before + k).min(q.tasks.len()), t);
+        }
+    }
+    true
+}
+
+fn wait_for_notification(ex: &mut Execution) -> bool {
     let Some(d) = host_data(ex) else {
         return false;
     };
@@ -1030,78 +1268,33 @@ fn poll_notification(ex: &mut Execution) -> bool {
         return false;
     }
     let left = d.queue.opts.timeout.saturating_sub(d.queue.now());
-    let wait = d.queue.opts.horizon.min(left);
+    let background = d.bridge.borrow().session.waits_in_background();
+    let wait = d.queue.opts.notification_wait.min(left);
     let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
     if ms == 0 {
         return false;
     }
-    let got = d.bridge.borrow_mut().session.poll_client_notification(ms);
-    let failed = |ex: &mut Execution, text: String| {
-        if let Some(d) = host_data(ex) {
-            d.queue.notified_none = true;
-        }
-        event(
-            ex,
-            ClientEvent::CallbackFailed {
-                procedure: "УведомленияКлиента".into(),
-                text,
-                module: None,
-                line: None,
-            },
-        );
-        false
-    };
-    let body = match got {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            d.queue.notified_none = true;
-            return false;
-        }
-        Err(e) => {
-            return failed(
-                ex,
-                format!("the wait for a client notification failed: {e}"),
-            );
+    let got = if background {
+        d.bridge.borrow().session.client_notification(wait)
+    } else {
+        match d.bridge.borrow_mut().session.poll_client_notification(ms) {
+            Ok(b) => b.map(onec_client::notification_poll::Received::Notification),
+            Err(e) => Some(onec_client::notification_poll::Received::Failed(
+                e.to_string(),
+            )),
         }
     };
-    let n = match onec_client::client_notify::read_client_notification(&body) {
-        Ok(n) => n,
-        Err(e) => return failed(ex, format!("a client notification not read: {e}")),
-    };
-    let server = d.types.server;
-    let kept: Vec<super::NotificationHandler> = d
-        .notification_handlers
-        .iter()
-        .filter(|h| h.key.as_deref() == Some(n.key.as_str()))
-        .cloned()
-        .collect();
-    let handlers: Vec<Value> = kept
-        .into_iter()
-        .map(|h| match h.module {
-            Some(m) => notify::in_this_execution(ex, &h.notify, m).unwrap_or(h.notify),
-            None => h.notify,
-        })
-        .collect();
-    if handlers.is_empty() {
-        return failed(
-            ex,
-            format!(
-                "a client notification of the key {} without a handler",
-                n.key
-            ),
-        );
+    let over = !matches!(
+        got,
+        Some(onec_client::notification_poll::Received::Notification(_))
+    );
+    if over && let Some(d) = host_data(ex) {
+        d.queue.notified_none = true;
     }
-    let value = super::values::to_vm(ex, &n.value, server);
-    if let Some(q) = queue(ex) {
-        for h in handlers {
-            let extra = notify::extra(&h);
-            q.tasks.push_back(Task::Notify {
-                notify: h,
-                args: vec![value.clone(), extra],
-            });
-        }
+    if let Some(got) = got {
+        receive(ex, got);
     }
-    true
+    place_arrived(ex, 0) || !over
 }
 
 fn next_due(due: Duration, interval: Duration, now: Duration) -> Duration {

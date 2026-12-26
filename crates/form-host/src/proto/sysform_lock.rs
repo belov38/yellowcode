@@ -385,7 +385,7 @@ fn extract_blocking_params(body: &[u8]) -> BlockingParams {
     };
     let text = String::from_utf8_lossy(body);
     let text = text.trim_start_matches('\u{feff}');
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return out;
     };
     let Some(prms) = doc
@@ -702,14 +702,13 @@ pub(crate) fn open_blocking(
         fid,
         form_id: BLOCKING_FORM_ID.into(),
         form,
-        descr: blocking_descr(),
+        descr: blocking_descr().into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
         added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,
@@ -825,14 +824,13 @@ pub(crate) fn open_changed(
         fid,
         form_id: CHANGED_FORM_ID.into(),
         form,
-        descr: changed_descr(),
+        descr: changed_descr().into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
         added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,

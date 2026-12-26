@@ -25,6 +25,7 @@ sha2 = "0.10"
 thiserror = "2"
 brace = { path = "../brace" }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+xml-tree = { path = "../xml-tree" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 v8users = { path = "../v8users" }
 

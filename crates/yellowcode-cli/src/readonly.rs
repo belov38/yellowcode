@@ -29,7 +29,10 @@ impl Command {
                     config::template::Command::List { .. }
                     | config::template::Command::Show { .. } => Effect::Read,
                 },
-                config::Command::Grep(_) | config::Command::Export(_) => Effect::Read,
+                config::Command::Grep(_)
+                | config::Command::Export(_)
+                | config::Command::Rights(_)
+                | config::Command::Patch(_) => Effect::Read,
             },
             Command::Ext(command) => match command {
                 ext::Command::Info { .. }
@@ -38,9 +41,11 @@ impl Command {
                 | ext::Command::Intercepts { .. } => Effect::Read,
             },
             Command::Ib(command) => match command {
-                ib::Command::Query(_) | ib::Command::Table(_) | ib::Command::Serve(_) => {
-                    Effect::Read
-                }
+                ib::Command::Query(_)
+                | ib::Command::Table(_)
+                | ib::Command::Check(_)
+                | ib::Command::Repair(_)
+                | ib::Command::Serve(_) => Effect::Read,
                 ib::Command::Users(command) => command.effect(),
             },
             Command::Bak(command) => match command {
@@ -134,6 +139,9 @@ impl Command {
                     dry_run,
                     json: _,
                     object: _,
+                    form: _,
+                    params: _,
+                    params_json: _,
                 } => change_if(!*dry_run),
                 remote::Command::Write {
                     login: _,
@@ -179,6 +187,7 @@ impl Command {
                     idle: _,
                     client_start,
                     idle_horizon: _,
+                    notification_wait: _,
                     timeout: _,
                     max_idle_runs: _,
                     max_callbacks: _,

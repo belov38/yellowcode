@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use super::xml::escape;
 
@@ -9,7 +9,7 @@ const NS_XS: &str = "http://www.w3.org/2001/XMLSchema";
 const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 pub(crate) fn form_id(body: &str) -> Option<String> {
-    let doc = Document::parse(body.trim_start_matches('\u{feff}')).ok()?;
+    let doc = xml_tree::parse(body.trim_start_matches('\u{feff}')).ok()?;
     doc.root_element()
         .children()
         .find(|c| c.tag_name().name() == "id")
@@ -18,9 +18,9 @@ pub(crate) fn form_id(body: &str) -> Option<String> {
 }
 
 pub(crate) fn answer(elements: &str, layout: &str) -> Result<String, String> {
-    let els = Document::parse(elements.trim_start_matches('\u{feff}'))
+    let els = xml_tree::parse(elements.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("the items of the form: {e}"))?;
-    let lay = Document::parse(layout.trim_start_matches('\u{feff}'))
+    let lay = xml_tree::parse(layout.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("the layout of the form: {e}"))?;
     let root = els.root_element();
     let mut out = String::from(super::xml::PROLOG);

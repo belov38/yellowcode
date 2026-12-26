@@ -9,7 +9,7 @@ Arguments:
 
 Options:
       --platform-build <BUILD>       Точная версия эмулируемой платформы (не режим совместимости конфигурации) [default: 8.5.1.1529]
-      --to <TO>                      Формат результата [possible values: cf, dt, 1cd, xml, epf, erf, edt]
+      --to <TO>                      Формат результата [possible values: cf, dt, 1cd, xml, epf, erf, edt, cfe]
       --output <OUTPUT>              Путь к новому файлу или новому каталогу XML; родительский каталог должен существовать, результат не перезаписывается
       --progress <MODE>              Ход работы в stderr: auto — строка на терминале, always — строки для журнала, never — без него (по умолчанию переменная YELLOWCODE_PROGRESS, иначе auto) [possible values: auto, always, never]
       --users-layout <USERS_LAYOUT>  Формат таблицы пользователей в DT при выгрузке 1CD -> DT (обязателен, сам не выбирается): users8 — таблица Users из 8 колонок, users-spr11 — таблица UsersSpr из 11 колонок (пользователи разделены по областям данных) [possible values: users8, users-spr11]
@@ -19,7 +19,7 @@ Options:
       --trace <FILE>                 Записать трассу (журнал для отчёта о сбое) в новый файл, при успехе и при отказе: шаги, память, заголовок и служебные записи источника, место ошибки разбора схемы (переменная YELLOWCODE_TRACE). Строк таблиц, текста модулей, имён пользователей и путей в трассе нет
   -h, --help                         Print help
 
-Поддерживаемые преобразования: EPF/ERF -> XML, XML -> EPF/ERF, проект EDT -> XML, XML -> проект EDT, DT -> CF, 1CD -> CF, 1CD -> DT, DT -> 1CD.
+Поддерживаемые преобразования: EPF/ERF -> XML, XML -> EPF/ERF, XML расширения -> CFE, проект EDT -> XML, XML -> проект EDT, DT -> CF, 1CD -> CF, 1CD -> DT, DT -> 1CD.
 
 Результат — новый файл либо новый каталог XML: существующие файлы и каталоги не заменяются. Для DT -> 1CD каталог новой базы создайте заранее. Для EPF/ERF -> XML укажите путь к ещё не существующему каталогу. Сборка XML не требует исходного бинарника или 1С; вид EPF/ERF должен соответствовать корню XML.
 
@@ -36,6 +36,9 @@ Options:
   # Собрать внешнюю обработку или отчёт из XML
   yellowcode convert new-xml/Processing.xml --to epf --output new-processing.epf
   yellowcode convert Report.xml --to erf --output new-report.erf
+
+  # Собрать расширение конфигурации из XML в CFE
+  yellowcode convert ext-xml --to cfe --output extension.cfe
 
   # Перевести проект EDT в выгрузку XML конфигуратора
   yellowcode convert edt-project --to xml --output new-xml

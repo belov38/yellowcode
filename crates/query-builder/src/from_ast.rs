@@ -25,6 +25,7 @@ pub fn parse(text: &str, mode: ParseMode) -> Result<Schema, OpenError> {
         mode,
         script: ScriptVariant::Russian,
         max_depth,
+        unlinked: Default::default(),
     })
 }
 
@@ -87,10 +88,12 @@ fn query_in(q: ast::Query, text: &str) -> Result<SelectQuery, Shape> {
             union_all: i
                 .checked_sub(1)
                 .and_then(|j| unions.get(j))
-                .is_some_and(|u| u.all),
+                .is_none_or(|u| u.all),
             distinct: p.distinct.is_some(),
             top: p.top.map(|t| t.count.digits.into()),
             fields: p.items,
+            listing: Vec::new(),
+            loose: Vec::new(),
             sources,
             filter: p.where_.map(|c| conjuncts(c.expr)).unwrap_or_default(),
             having: p.having.map(|c| conjuncts(c.expr)).unwrap_or_default(),
@@ -112,6 +115,7 @@ fn query_in(q: ast::Query, text: &str) -> Result<SelectQuery, Shape> {
         index,
         dcs,
         names: Vec::new(),
+        track: None,
     };
     out.names = names::derive(&out);
     Ok(out)

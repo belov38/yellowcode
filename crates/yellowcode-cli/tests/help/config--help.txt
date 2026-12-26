@@ -10,6 +10,8 @@ Commands:
   template  Макеты: список, содержимое, запросы схем компоновки данных
   grep      Поиск в текстах модулей, запросах схем компоновки данных и именах объектов, как grep
   export    Выгрузить модули и макеты выбранной части конфигурации в каталог
+  rights    Права ролей: аудит всех ролей, подробности роли и обратный поиск по объекту
+  patch     Применить правки модулей, макетов, ролей и объектов метаданных к .cf и записать новый .cf
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -34,6 +36,9 @@ Options:
 
   # Модули и макеты документов в каталог
   yellowcode config export base --kind Документ --output docs-src
+
+  # Аудит прав ролей конфигурации
+  yellowcode config rights configuration.cf
 
 Справка по команде: yellowcode config <команда> --help
 --- stderr

@@ -54,7 +54,7 @@ pub(crate) fn policy_shape(data: &XdtoData) -> bool {
         if values.is_empty() || props[..i].iter().any(|(other, _)| other == name) {
             return false;
         }
-        if name == "Type" {
+        if matches!(name.as_str(), "Type" | "TypeSet") {
             if !values.iter().all(|value| matches!(value, XdtoData::Value { ty, .. } if ty.ns == XS && ty.name == "QName")) {
                 return false;
             }

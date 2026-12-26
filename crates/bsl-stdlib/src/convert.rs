@@ -2,7 +2,7 @@ use crate::bind::{
     arg_bool, arg_date, arg_number, arg_str, arg_value, global, intl_error, is_given, msg,
     parse_number, raw, type_mismatch,
 };
-use crate::globals::tz::utc_to_session;
+use crate::globals::tz::utc_to_server;
 use bsl_lib::xml::{xml_bool, xml_date, xml_number};
 use bsl_prim::{BslDate, Number};
 use bsl_vm::ops::{self, CmpOp};
@@ -118,7 +118,7 @@ pub(crate) fn xml_from_text(
                 .ok_or_else(bad)?;
             Value::Date(match x.offset {
                 None => x.date,
-                Some(o) => utc_to_session(ex, x.date.add_seconds(&Number::from_i64(-i64::from(o)))),
+                Some(o) => utc_to_server(ex, x.date.add_seconds(&Number::from_i64(-i64::from(o)))),
             })
         }
         TypeId::STRING => Value::String(text.clone()),

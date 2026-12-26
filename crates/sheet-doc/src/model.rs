@@ -24,14 +24,14 @@ impl Format {
 
     pub fn text(&self, name: &str) -> Option<String> {
         let xml = wrap(self.raw(name)?);
-        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let doc = xml_tree::parse(&xml).ok()?;
         let e = doc.root_element().first_element_child()?;
         Some(e.text().unwrap_or_default().to_owned())
     }
 
     pub fn color_text(&self, name: &str) -> Option<Option<String>> {
         let xml = wrap(self.raw(name)?);
-        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let doc = xml_tree::parse(&xml).ok()?;
         let e = doc.root_element().first_element_child()?;
         let text = e.text().unwrap_or_default().trim();
         if text.starts_with('#') || text == "auto" {
@@ -46,13 +46,17 @@ impl Format {
         )
     }
 
+    pub fn length(&self, name: &str) -> Option<i64> {
+        self.text(name)?.trim().parse().ok()
+    }
+
     pub fn fill_type(&self) -> String {
         self.text("fillType").unwrap_or_else(|| "Text".into())
     }
 
     pub fn format_string(&self) -> Option<String> {
         let xml = wrap(self.raw("format")?);
-        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let doc = xml_tree::parse(&xml).ok()?;
         let e = doc.root_element().first_element_child()?;
         local_text_of(e).into_iter().next().map(|(_, c)| c)
     }
@@ -63,7 +67,7 @@ impl Format {
 
     pub fn value_type(&self) -> Option<ValueType> {
         let xml = wrap(self.raw("valueType")?);
-        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let doc = xml_tree::parse(&xml).ok()?;
         let e = doc.root_element().first_element_child()?;
         let mut out = ValueType::default();
         let num = |n: roxmltree::Node, name: &str| -> Option<u32> {
@@ -639,7 +643,7 @@ impl Sheet {
         let formats = self.cell_formats(row, col);
         let font = formats.iter().find_map(|f| f.font()).unwrap_or_default();
         let flag = |name: &str| {
-            roxmltree::Document::parse(font)
+            xml_tree::parse(font)
                 .ok()
                 .and_then(|d| d.root_element().attribute(name).map(|v| v == "true"))
                 .unwrap_or(false)
@@ -656,7 +660,26 @@ impl Sheet {
         self.columns.first().filter(|c| c.id.is_none())
     }
 
-    fn column_set(&self, id: Option<&str>) -> Option<&ColumnSet> {
+    pub fn columns_in_use(&self, set: Option<&ColumnSet>, id: Option<&str>) -> u32 {
+        let cells = self
+            .rows
+            .values()
+            .filter(|r| r.columns_id.as_deref() == id)
+            .filter_map(|r| r.cells.keys().next_back())
+            .map(|c| c.saturating_add(1));
+        let named = self
+            .named
+            .iter()
+            .filter(|n| id.is_none() && n.area.has_columns())
+            .map(|n| n.area.right.saturating_add(1));
+        cells
+            .chain(named)
+            .chain(set.map(|s| s.size))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn column_set(&self, id: Option<&str>) -> Option<&ColumnSet> {
         match id {
             None => self.default_columns(),
             Some(id) => self.columns.iter().find(|c| c.id.as_deref() == Some(id)),
@@ -738,6 +761,53 @@ impl Sheet {
                     out.push((*r, *c));
                 }
             }
+        }
+        out
+    }
+
+    fn merge_head(&self, r: u32, c: u32) -> (u32, u32) {
+        let over = |from: Option<u32>, more: u32, at: u32| {
+            from.is_none_or(|f| (f..=f.saturating_add(more)).contains(&at))
+        };
+        (self.merges.iter())
+            .find(|m| over(m.row, m.height, r) && over(m.col, m.width, c))
+            .map_or((r, c), |m| (m.row.unwrap_or(r), m.col.unwrap_or(c)))
+    }
+
+    pub fn search_order(
+        &self,
+        area: Option<&Area>,
+        start: Option<&Area>,
+        by_rows: bool,
+        forward: bool,
+    ) -> Vec<(u32, u32)> {
+        let one = |a: &Area| a.kind == Kind::Rect && a.top == a.bottom && a.left == a.right;
+        let head = area
+            .filter(|a| one(a))
+            .map(|a| self.merge_head(a.top, a.left));
+        let inside = |r: u32, c: u32| match (head, area) {
+            (Some(h), _) => h == (r, c),
+            (None, Some(a)) => a.row_in(r) && a.col_in(c),
+            (None, None) => r < self.height && c < self.width(),
+        };
+        let key = |(r, c): (u32, u32)| if by_rows { (r, c) } else { (c, r) };
+        let from = start
+            .map(|s| self.first_cell(s))
+            .map(|(r, c)| self.merge_head(r, c))
+            .filter(|(r, c)| inside(*r, *c))
+            .map(key);
+        let mut out: Vec<(u32, u32)> = (self.rows.iter())
+            .flat_map(|(r, row)| row.cells.keys().map(move |c| (*r, *c)))
+            .filter(|(r, c)| self.merge_head(*r, *c) == (*r, *c) && inside(*r, *c))
+            .filter(|at| match from {
+                Some(f) if forward => key(*at) > f,
+                Some(f) => key(*at) < f,
+                None => true,
+            })
+            .collect();
+        out.sort_by_key(|at| key(*at));
+        if !forward {
+            out.reverse();
         }
         out
     }
@@ -1031,7 +1101,7 @@ impl Sheet {
         }
         let h = src.height.max(1);
         let w = src.width().max(1);
-        self.height = self.height.max(top + h);
+        self.height = self.height.max(top + src.height);
         Area::rect(top, left, top + h - 1, left + w - 1)
     }
 
@@ -1073,6 +1143,18 @@ impl Sheet {
             },
         );
         Ok(Some(at))
+    }
+
+    pub fn under_merge(&self, r: u32, c: u32) -> bool {
+        self.merges.iter().any(|m| {
+            let rows = m
+                .row
+                .is_none_or(|t| (t..=t.saturating_add(m.height)).contains(&r));
+            let columns = m
+                .col
+                .is_none_or(|l| (l..=l.saturating_add(m.width)).contains(&c));
+            rows && columns && (r, c) != (m.row.unwrap_or(r), m.col.unwrap_or(c))
+        })
     }
 
     pub fn clear(&mut self) {

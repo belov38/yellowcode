@@ -342,6 +342,14 @@ impl Manager {
             .ok_or_else(|| not_read(MANAGER, what))
     }
 
+    fn admit_search(&self, ex: &mut Execution) -> CallResult<()> {
+        let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
+        if user.no_users || crate::access_right::administers(ex, &self.app, &user) {
+            return Ok(());
+        }
+        Err(crate::users::access_denied().into())
+    }
+
     fn object(&self, p: Policy, stored: bool) -> Value {
         let name = stored.then(|| p.name.clone());
         Value::Object(Rc::new(PolicyObject {
@@ -373,7 +381,7 @@ impl HostObject for Manager {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         match member_name(catalog(), self.ty, m) {
             Some((true, "НайтиПоИмени", _)) => {
-                admit(ex, "ПолитикиПаролейПользователей.НайтиПоИмени")?;
+                self.admit_search(ex)?;
                 let name = match arg_value(ex, args, 0)? {
                     Value::Undefined => return Ok(Value::Undefined),
                     Value::String(s) => s.to_string_lossy(),

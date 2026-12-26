@@ -583,6 +583,7 @@ impl<R: Read> RawReader<R> {
 pub(crate) enum Sink<W: Write> {
     Plain(W),
     Deflate(zraw::DeflateWriter<W>),
+    Threaded(crate::threaded::ThreadedDeflate<W>),
 }
 
 impl<W: Write> Write for Sink<W> {
@@ -590,12 +591,14 @@ impl<W: Write> Write for Sink<W> {
         match self {
             Sink::Plain(w) => w.write(buf),
             Sink::Deflate(w) => w.write(buf),
+            Sink::Threaded(w) => w.write(buf),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Sink::Plain(w) => w.flush(),
             Sink::Deflate(w) => w.flush(),
+            Sink::Threaded(w) => w.flush(),
         }
     }
 }
@@ -615,6 +618,13 @@ impl<W: Write> RawWriter<W> {
     pub fn new(mut w: W, h: DtHeader) -> Result<RawWriter<W>> {
         write_header(&mut w, h)?;
         Ok(Self::with(Sink::Deflate(deflate_writer(w)?)))
+    }
+
+    pub fn new_threaded(mut w: W, h: DtHeader) -> Result<RawWriter<W>> {
+        write_header(&mut w, h)?;
+        Ok(Self::with(Sink::Threaded(
+            crate::threaded::ThreadedDeflate::new(w)?,
+        )))
     }
 
     #[doc(hidden)]
@@ -785,6 +795,7 @@ impl<W: Write> RawWriter<W> {
         match self.w.finish()? {
             Sink::Plain(w) => Ok(w),
             Sink::Deflate(d) => Ok(d.finish()?),
+            Sink::Threaded(d) => Ok(d.finish()?),
         }
     }
 }

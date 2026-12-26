@@ -426,6 +426,16 @@ fn apply(row: &mut [FieldValue], edits: &[(usize, FieldValue)]) {
     }
 }
 
+fn fill_storages(row: &mut [FieldValue], cols: &[usize]) {
+    for col in cols {
+        if let Some(slot) = row.get_mut(*col)
+            && matches!(slot, FieldValue::Null)
+        {
+            *slot = FieldValue::Storage(crate::values::field::EMPTY_STORAGE.to_vec());
+        }
+    }
+}
+
 pub(crate) fn row_version(row: &[FieldValue]) -> Option<String> {
     row.iter().find_map(|v| match v {
         FieldValue::RowVersion(w) => Some(query_ir::convert::data_version(w)),
@@ -460,6 +470,16 @@ pub(crate) fn data_write(
     app: &Application,
     md: crate::model::Uuid16,
     rights: &[&str],
+) -> Result<DataWrite, HostError> {
+    asked_rights(ex, app, md, rights, true)
+}
+
+fn asked_rights(
+    ex: &mut Execution,
+    app: &Application,
+    md: crate::model::Uuid16,
+    rights: &[&str],
+    records: bool,
 ) -> Result<DataWrite, HostError> {
     use md_model::parts::RightTarget as MdTarget;
     let privileged = ex.effective_flags().privileged;
@@ -497,18 +517,18 @@ pub(crate) fn data_write(
         stack.extend(c.children.iter());
     }
     let object = MdTarget::Object(md);
+    if records
+        && asked
+            .iter()
+            .any(|&right| crate::rights::records_restricted(app, user, &object, right))
+    {
+        return Err(user_refusal("ограничение на уровне записей"));
+    }
     for role in user.roles.iter().filter_map(|id| config.object(*id)) {
         let Some(granted) = role.rights() else {
             continue;
         };
         for &right in &asked {
-            if granted
-                .restrictions(&object, right)
-                .iter()
-                .any(|r| !r.condition.trim().is_empty() || !r.fields.is_empty())
-            {
-                return Err(user_refusal("ограничение на уровне записей"));
-            }
             let field_right = granted.objects.iter().any(|o| {
                 let named = match &o.target {
                     MdTarget::Child { id, field: true } => fields.contains(id),
@@ -545,13 +565,26 @@ pub(crate) fn admit_insert(
         return Ok(());
     }
     let md = app.model().obj(obj).md;
-    match data_write(ex, app, md, &["Insert"])? {
+    match asked_rights(ex, app, md, &["Insert"], false)? {
         DataWrite::NoUsers | DataWrite::Privileged => Ok(()),
         _ if method == "СоздатьГруппу" || method == "СоздатьУзел" => {
             Err(user_refusal(method).into())
         }
         DataWrite::Allowed => Ok(()),
         DataWrite::Denied => Err(crate::rights::access_violation().into()),
+    }
+}
+
+pub(crate) fn stored_is_read(
+    ex: &mut Execution,
+    app: &Application,
+    md: crate::model::Uuid16,
+) -> CallResult<()> {
+    match data_write(ex, app, md, &["Read"])? {
+        DataWrite::Denied => {
+            Err(user_refusal("изменение записанного объекта без права Чтение").into())
+        }
+        DataWrite::NoUsers | DataWrite::Privileged | DataWrite::Allowed => Ok(()),
     }
 }
 
@@ -574,6 +607,9 @@ fn admit_write(
     }
     if asked == DataWrite::Denied {
         return Err(crate::rights::access_violation().into());
+    }
+    if !is_new {
+        stored_is_read(ex, app, def.md)?;
     }
     let std_flag = |ex: &mut Execution, std: StdAttr| -> CallResult<bool> {
         match def.fields.iter().position(|f| f.std == Some(std)) {
@@ -656,18 +692,26 @@ fn document_modes(
     };
     let post = op == DocWrite::Post;
     let posting = crate::meta::arg_value(ex, args, 1)?;
+    let given = match &posting {
+        Value::Undefined => None,
+        v if !post => match bsl_stdlib::enums::as_enum_value(v) {
+            Some(e) if Some(e.type_idx()) == enum_type("РежимПроведенияДокумента") => {
+                Some(v.clone())
+            }
+            _ => return Err(crate::meta::type_mismatch(2).into()),
+        },
+        _ => None,
+    };
     if op == DocWrite::Unpost {
-        if !matches!(posting, Value::Undefined) {
-            return Err(refuse(
-                "РежимЗаписиДокумента.ОтменаПроведения с режимом проведения",
-            ));
+        let mut modes = DocumentModes::undoing(DocWrite::Unpost)?;
+        if let Some(posting) = given {
+            modes.posting = posting;
         }
-        return Ok(DocumentModes::undoing(DocWrite::Unpost)?);
+        return Ok(modes);
     }
     let mut real_time = false;
     match (&posting, post) {
-        (Value::Undefined, false) => {}
-        (_, false) => return Err(refuse("режим проведения при записи")),
+        (_, false) => {}
         (Value::Undefined, true) => default_posting_check(ex, inst)?,
         (v, true) => match bsl_stdlib::enums::as_enum_value(v) {
             Some(e) if Some(e.type_idx()) == enum_type("РежимПроведенияДокумента") => {
@@ -696,14 +740,17 @@ fn document_modes(
                 "Запись"
             },
         )?,
-        posting: value(
-            "РежимПроведенияДокумента",
-            if real_time {
-                "Оперативный"
-            } else {
-                "Неоперативный"
-            },
-        )?,
+        posting: match given {
+            Some(posting) => posting,
+            None => value(
+                "РежимПроведенияДокумента",
+                if real_time {
+                    "Оперативный"
+                } else {
+                    "Неоперативный"
+                },
+            )?,
+        },
         op,
     })
 }
@@ -776,16 +823,6 @@ fn real_time_date(
         HostError::not_implemented(&inst.type_name(), &format!("Записать: {what}")).into()
     };
     let date = day(&given).ok_or_else(|| internal("the date of a document is not a date"))?;
-    if ex.session_time_zone() != ex.env().time_zone() {
-        return Err(refuse(
-            "оперативное проведение документа с датой при поясе сеанса, отличном от пояса сервера",
-        ));
-    }
-    if crate::events::modes_seen(inst) {
-        return Err(refuse(
-            "оперативное проведение документа с датой при обработчике ПередЗаписью, видящем режимы",
-        ));
-    }
     if date == today {
         inst.assign(ex, i, now)?;
         inst.app.note_real_time_day(today);
@@ -818,6 +855,37 @@ pub(crate) fn load_mode_error() -> HostError {
     e
 }
 
+pub(crate) fn admit_changed_modes(
+    ex: &mut Execution,
+    inst: &Rc<ObjectInstance>,
+    modes: &DocumentModes,
+) -> CallResult<()> {
+    let app = inst.app.clone();
+    let def = app.model().obj(inst.obj);
+    if inst.loading() && modes.op != DocWrite::Write {
+        return Ok(());
+    }
+    if modes.op != DocWrite::Write && def.behavior.posting == crate::model::Posting::Deny {
+        return Err(crate::posting::posting_disabled().into());
+    }
+    admit_write(ex, &app, inst, def, Some(modes))?;
+    match modes.op {
+        DocWrite::Unpost => crate::posting::unpost_check(inst),
+        DocWrite::Post => {
+            if modes.real_time() && def.behavior.realtime_posting == crate::model::Posting::Deny {
+                return Err(HostError::not_implemented(
+                    &inst.type_name(),
+                    "Записать: РежимПроведения изменён в ПередЗаписью на запрещённый оперативный",
+                )
+                .into());
+            }
+            default_posting_check(ex, inst)?;
+            crate::posting::check(inst)
+        }
+        DocWrite::Write | DocWrite::Mark(_) => Ok(()),
+    }
+}
+
 pub(crate) fn write_document(
     ex: &mut Execution,
     inst: &Rc<ObjectInstance>,
@@ -825,14 +893,6 @@ pub(crate) fn write_document(
 ) -> CallResult<()> {
     inst.live()?;
     let modes = document_modes(ex, inst, args)?;
-    let flag = |ex: &mut Execution, std: StdAttr| -> CallResult<bool> {
-        let def = inst.app.model().obj(inst.obj);
-        match def.fields.iter().position(|f| f.std == Some(std)) {
-            Some(i) => Ok(matches!(inst.attr(ex, i)?, Value::Bool(true))),
-            None => Ok(false),
-        }
-    };
-    let posted = flag(ex, StdAttr::Posted)?;
     if modes.op == DocWrite::Unpost || modes.post() {
         if inst.app.model().obj(inst.obj).behavior.posting == crate::model::Posting::Deny {
             return Err(crate::posting::posting_disabled().into());
@@ -842,15 +902,10 @@ pub(crate) fn write_document(
             .check()
             .map_err(|e| e.host())?;
     }
-    if inst.loading() && modes.op != DocWrite::Write {
-        return Err(load_mode_error().into());
-    }
     if modes.op == DocWrite::Unpost {
-        let marked = flag(ex, StdAttr::DeletionMark)?;
-        crate::posting::unpost_check(inst, posted, marked)?;
+        crate::posting::unpost_check(inst)?;
     } else if modes.post() {
-        let marked = flag(ex, StdAttr::DeletionMark)?;
-        crate::posting::check(inst, posted, marked)?;
+        crate::posting::check(inst)?;
     }
     write_with(ex, inst, Some(modes))
 }
@@ -873,25 +928,22 @@ pub(crate) fn write_with(
     app.predefined()
         .ensure(&app, inst.obj, &AreaKey::default())?;
     let is_new = inst.state.borrow().is_new;
-    let unposting = document.as_ref().map(|m| m.op);
     let outermost = !txn.active();
     let snapshot = outermost.then(|| inst.snapshot());
     txn.begin();
     let mut taken = None;
     let mut movements = Vec::new();
-    let ctx = WriteCtx {
+    let mut ctx = WriteCtx {
         inst,
         is_new,
         loading,
         document,
     };
-    let ended = match steps(ex, &plan, &txn, &ctx, &mut taken, &mut movements).and_then(|()| {
+    let ended = match steps(ex, &plan, &txn, &mut ctx, &mut taken, &mut movements).and_then(|()| {
         let r = inst.state.borrow().r;
-        let presentation = ex
-            .present(&Value::Object(inst.clone()))
-            .map(|s| s.to_string_lossy())
-            .unwrap_or_default();
-        crate::event_log::object_written(ex, &app, inst.obj, r, presentation, is_new, unposting)
+        let presentation = crate::present::of_event(ex, &Value::Object(inst.clone()))?;
+        let op = ctx.document.as_ref().map(|m| m.op);
+        crate::event_log::object_written(ex, &app, inst.obj, r, presentation, is_new, op)
     }) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
@@ -903,12 +955,12 @@ pub(crate) fn write_with(
         && !movements.is_empty()
         && let Some(id) = taken
     {
-        crate::regread::movements_written(inst, &txn, &movements, RefValue { obj: inst.obj, id })?;
+        crate::regread::movements_written(inst, RefValue { obj: inst.obj, id })?;
     }
     if matches!(ended, Ok(Commit::Committed | Commit::Inner))
-        && let Some(op @ (DocWrite::Unpost | DocWrite::Mark(true))) = unposting
+        && ctx.document.as_ref().is_some_and(|m| m.unposts())
     {
-        crate::regread::movements_unposted(ex, inst, &txn, op == DocWrite::Unpost)?;
+        crate::regread::movements_unposted(ex, inst, &txn)?;
     }
     if matches!(ended, Ok(Commit::Committed | Commit::Inner))
         && let Some(modes) = ctx.document.as_ref()
@@ -923,7 +975,18 @@ pub(crate) fn write_with(
             crate::regread::movements_failed_new(inst, &txn)?;
         }
         if let Some(snapshot) = snapshot {
+            let number = if ctx.document.is_some() {
+                crate::codes::number_of_failed_write(ex, inst, &snapshot)?
+            } else {
+                None
+            };
             inst.restore(snapshot);
+            if ctx.document.is_some() {
+                crate::regread::movements_failed(inst)?;
+            }
+            if let Some((i, v)) = number {
+                inst.assign(ex, i, v)?;
+            }
         } else if is_new && let Some(id) = taken {
             inst.take_ref(&txn, id);
         }
@@ -935,7 +998,7 @@ fn steps(
     ex: &mut Execution,
     plan: &Plan<'_>,
     txn: &Rc<CallTxn>,
-    ctx: &WriteCtx<'_>,
+    ctx: &mut WriteCtx<'_>,
     taken: &mut Option<RefId>,
     movements: &mut Vec<Value>,
 ) -> CallResult<()> {
@@ -943,14 +1006,18 @@ fn steps(
     let (inst, is_new) = (ctx.inst, ctx.is_new);
     let params = inst.exchange()?;
     let auto_before = params.auto_fill();
-    let post = ctx.document.as_ref().is_some_and(|m| m.post());
-    let unposts = ctx.document.as_ref().is_some_and(|m| m.unposts());
+    write_hooks::before_write(ex, ctx)?;
     let other_day = if ctx.document.as_ref().is_some_and(DocumentModes::real_time) {
         real_time_date(ex, inst)?
     } else {
         None
     };
-    write_hooks::before_write(ex, ctx)?;
+    let ctx: &WriteCtx<'_> = ctx;
+    let post = ctx.document.as_ref().is_some_and(|m| m.post());
+    let unposts = ctx.document.as_ref().is_some_and(|m| m.unposts());
+    if ctx.loading && (post || unposts) {
+        return Err(load_mode_error().into());
+    }
     if let Some(m) = &ctx.document {
         let flag = |ex: &mut Execution, std: StdAttr| -> CallResult<bool> {
             match plan.def.fields.iter().position(|f| f.std == Some(std)) {
@@ -970,29 +1037,25 @@ fn steps(
         inst.set_posted(true)?;
     }
     if unposts {
-        crate::events::undo_posting(
+        let r = inst
+            .state
+            .borrow()
+            .r
+            .ok_or_else(|| internal("the undoing of a document without its reference"))?;
+        let movements = crate::regread::undoing_begin(ex, inst, r)?;
+        let undone = crate::events::undo_posting(
             ex,
             inst,
             plan.def.behavior.unpost_in_privileged_mode,
             is_new,
-        )?;
+        );
+        crate::regread::posting_end(&movements);
+        undone?;
         inst.set_posted(false)?;
     }
     if let Some(e) = other_day {
         return Err(e);
     }
-    let sets = match &ctx.document {
-        Some(_) if post => {
-            crate::posting::no_changed_sets(inst)?;
-            Vec::new()
-        }
-        Some(m) if m.op != DocWrite::Write => {
-            crate::posting::untouched_sets(inst, "в ПередЗаписью")?;
-            Vec::new()
-        }
-        Some(_) => crate::regread::document_movements(inst)?,
-        None => Vec::new(),
-    };
     write_hooks::assign_code(ex, ctx)?;
     let (id, expected) = {
         let st = inst.state.borrow();
@@ -1018,6 +1081,18 @@ fn steps(
         }
         hints
     };
+    let storages: Vec<usize> = plan
+        .def
+        .fields
+        .iter()
+        .zip(&plan.st.fields)
+        .enumerate()
+        .filter(|(i, (f, _))| {
+            matches!(f.types.single(), Some(crate::model::TypeAtom::ValueStorage))
+                && !inst.hidden(*i)
+        })
+        .filter_map(|(_, (_, fid))| fid.map(|fid| usize::from(fid.0)))
+        .collect();
     let mut fresh = blank_row(app, plan.main, &hints);
     crate::values::field::empty_storages(&mut fresh, &hints);
     set_std(
@@ -1044,7 +1119,7 @@ fn steps(
         return Err(crate::data_lock::conflict().into());
     }
     let registration =
-        crate::changes::Registration::for_write(app, inst.obj, &params, auto_before)?;
+        crate::changes::Registration::for_write(ex, app, inst.obj, &params, auto_before)?;
     let change_key = match &registration {
         Some(r) => r.changes.key_ref(plan.number, id)?,
         None => Vec::new(),
@@ -1078,6 +1153,9 @@ fn steps(
                 return Ok(Stored::Conflict);
             }
             apply(&mut row, &edits.main);
+            if !edits.main.is_empty() {
+                fill_storages(&mut row, &storages);
+            }
             w.update(main_table, handle, &row)?;
             updated = Some(row);
         }
@@ -1143,12 +1221,10 @@ fn steps(
         }
         Err(e) => return Err(e.call_error(ex)),
     }
-    if !sets.is_empty() {
-        crate::regread::write_movements(ex, &inst.app, txn, &sets, RefValue { obj: inst.obj, id })?;
-        *movements = sets;
-    }
     if unposts {
         crate::posting::unpost(ex, inst, txn, RefValue { obj: inst.obj, id })?;
+        crate::regread::posting_end(&inst.movements_of(ex)?);
+        crate::regread::undoing_finish(inst)?;
     }
     let r = RefValue { obj: inst.obj, id };
     let row = read_fresh(ex, app, r)?;
@@ -1183,9 +1259,15 @@ fn steps(
         });
     }
     write_hooks::on_write(ex, ctx)?;
-    let posted = write_hooks::post(ex, ctx, r)?;
-    if !posted.is_empty() {
-        *movements = posted;
+    if unposts {
+        crate::regread::undoing_unselect(inst)?;
     }
+    let posted = write_hooks::post(ex, ctx, r)?;
+    *movements = match &ctx.document {
+        Some(m) if m.op == DocWrite::Write && !post => {
+            crate::regread::write_movements(ex, inst, r)?
+        }
+        _ => posted,
+    };
     Ok(())
 }

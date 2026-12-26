@@ -4,8 +4,17 @@ mod bytes;
 #[doc(hidden)]
 pub mod register_bounds;
 mod shared;
+pub mod type_order;
 pub use bytes::QBytes;
 pub use shared::QShared;
+
+pub fn sys_enum_number(ty: platform_catalog::TypeIdx, place: u32) -> i32 {
+    let known = usize::try_from(place).ok().and_then(|at| {
+        let info = platform_catalog::catalog().types().get(usize::from(ty.0))?;
+        info.values.get(at)?.ordinal
+    });
+    known.unwrap_or_else(|| i32::try_from(place).unwrap_or(i32::MAX))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SharedBacking {

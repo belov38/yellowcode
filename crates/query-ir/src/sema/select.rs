@@ -10,7 +10,7 @@ use crate::tir::{
 };
 use crate::types::rules::PERIOD_UNITS;
 use crate::types::{NumQ, Other, QType};
-use query_syntax::ast::{self, BinOp, ExprKind, GroupKind, IndexKind, Lit, OrderDir};
+use query_syntax::ast::{self, BinOp, ExprKind, GroupKind, IndexKind, Lit, OrderDir, UnOp};
 use query_syntax::{Func, Kw, MsgId, QueryError, Span};
 use std::mem::Discriminant;
 mod keys;
@@ -97,6 +97,28 @@ pub(crate) fn has_agg(e: &TExpr) -> bool {
     let mut found = false;
     each_child(e, &mut |c| found = found || has_agg(c));
     found
+}
+
+fn totals_a_point(e: &TExpr) -> bool {
+    let mut pending = Some(e);
+    while let Some(x) = pending.take() {
+        match &x.kind {
+            TKind::Agg { nested, .. } => return !nested,
+            TKind::Neg(x) => pending = Some(x),
+            TKind::Arith { first, steps } => {
+                if steps.iter().any(|step| totals_a_point(&step.rhs)) {
+                    return true;
+                }
+                pending = Some(first);
+            }
+            TKind::Func {
+                f: Func::IsNull,
+                args,
+            } => return args.iter().any(totals_a_point),
+            _ => {}
+        }
+    }
+    false
 }
 
 fn agg_spans(memory: Option<&CompileArena>, e: &TExpr, out: &mut mem::ScratchVec<Span>) -> R<()> {
@@ -335,10 +357,25 @@ fn presentation(e: &TExpr) -> bool {
 fn int_constant(e: &ast::Expr) -> Option<Option<usize>> {
     match &e.kind {
         ExprKind::Lit(Lit::Number(n)) => Some(n.digits.parse::<usize>().ok()),
+        ExprKind::Lit(Lit::Bool(b)) => Some(Some(usize::from(*b))),
         ExprKind::Lit(_) => Some(None),
-        ExprKind::Unary { expr, .. } => int_constant(expr).map(|_| None),
         ExprKind::Paren(x) => int_constant(x),
+        ExprKind::Unary { op, expr, .. } if *op == UnOp::Plus || under_plus(expr) => {
+            int_constant(expr).map(|_| None)
+        }
         _ => None,
+    }
+}
+
+fn under_plus(e: &ast::Expr) -> bool {
+    matches!(&top_of(e).kind, ExprKind::Unary { op, expr, .. } if *op == UnOp::Plus || under_plus(expr))
+}
+
+fn key_at(e: &ast::Expr) -> u32 {
+    match &e.kind {
+        ExprKind::Chain { rest, .. } => rest.last().map_or(e.span.start, |o| o.op_span.start),
+        ExprKind::Value { path, .. } => path.span().start,
+        _ => root_at(e),
     }
 }
 
@@ -366,6 +403,17 @@ fn whole_hit(hits: &[(usize, Span)], e: &ast::Expr) -> Option<usize> {
         [(c, sp)] if *sp == e.span => Some(*c),
         _ => None,
     }
+}
+
+fn item_at(q: &ast::Query, e: &TExpr) -> u32 {
+    let items = q.parts.iter().flat_map(|part| &part.items);
+    items
+        .filter_map(|item| match &item.kind {
+            ast::ItemKind::Expr(x) if x.span == e.span => Some(elem_at(x)),
+            _ => None,
+        })
+        .next()
+        .unwrap_or(e.span.start)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -504,7 +552,7 @@ impl<'scope> Analyzer<'scope> {
         }
         error
     }
-    fn kw_pair(&self, a: Kw, b: Kw) -> mem::Argument<'static> {
+    pub(super) fn kw_pair(&self, a: Kw, b: Kw) -> mem::Argument<'static> {
         let script = self.schema.script();
         mem::Argument::Words(a.name(script), b.name(script))
     }
@@ -612,7 +660,7 @@ impl<'scope> Analyzer<'scope> {
                     span.start,
                     [
                         mem::Argument::Kw(Kw::Union),
-                        mem::Argument::Kw(Kw::Order),
+                        self.kw_pair(Kw::Order, Kw::By),
                         mem::Argument::Kw(Kw::Totals),
                     ],
                 ))
@@ -710,6 +758,15 @@ impl<'scope> Analyzer<'scope> {
         for set in &sets {
             let mut v = mem::NativeVec::new(self.memory, set.len())?;
             for e in *set {
+                if let ExprKind::In {
+                    hierarchy: false,
+                    kw,
+                    rhs: ast::InRhs::Query(_),
+                    ..
+                } = &e.kind
+                {
+                    return Err(self.not_allowed(Kw::Group, kw.start));
+                }
                 let t = self.expr_value(e, ExprCtx::new(Clause::GroupBy, root_at(e)))?;
                 if has_agg(&t) {
                     return Err(self.err(MsgId::SELECT_ERROR_GROUPBYAGGREGATE, e.span.start));
@@ -901,6 +958,7 @@ impl<'scope> Analyzer<'scope> {
     pub(crate) fn order_and_totals(
         &mut self,
         q: &ast::Query,
+        named: Option<&ast::FromClause>,
         parts: &[tir::Select],
         nested: bool,
     ) -> R<QueryOrder<'scope>> {
@@ -929,7 +987,7 @@ impl<'scope> Analyzer<'scope> {
                 && let Some(src) = q
                     .parts
                     .first()
-                    .and_then(|p| p.from.as_ref())
+                    .and_then(|p| p.from.as_ref().or(named))
                     .and_then(|f| f.sources.first())
             {
                 return Err(self.substituted_error(
@@ -958,7 +1016,8 @@ impl<'scope> Analyzer<'scope> {
                     columns.nested_by_alias(self.memory, &part.items)?;
                 }
                 self.columns = Some(columns);
-                let r = self.order_keys(o, parts);
+                let distinct_union = q.unions.iter().any(|u| !u.all);
+                let r = self.order_keys(o, parts, distinct_union, nested);
                 self.columns = None;
                 r?
             }
@@ -987,7 +1046,8 @@ impl<'scope> Analyzer<'scope> {
                         self.err(MsgId::SELECT_ERROR_HIERSORTINGWITHTOTALS, k.expr.span.start)
                     );
                 }
-                self.totals(t, first, order.trusted_borrow())?.into_some()
+                self.totals(q, t, first, order.trusted_borrow())?
+                    .into_some()
             }
             None => mem::NativeOwned::none(self.memory),
         };
@@ -1009,6 +1069,8 @@ impl<'scope> Analyzer<'scope> {
         &mut self,
         o: &ast::OrderBy,
         parts: &[tir::Select],
+        distinct_union: bool,
+        nested: bool,
     ) -> R<mem::NativeOwned<'scope, Vec<OrderKey>>> {
         let Some(first) = parts.first() else {
             return Ok(mem::NativeVec::new(self.memory, 0)?.finish());
@@ -1036,7 +1098,7 @@ impl<'scope> Analyzer<'scope> {
                 Some(n) => {
                     let col = n.filter(|n| *n >= 1).and_then(|n| first.items.get(n - 1));
                     let Some(col) = col else {
-                        return Err(self.constant_in_order(at));
+                        return Err(self.constant_in_order(top_of(&item.expr).span.start));
                     };
                     if presentation(&col.expr) {
                         return Err(self.not_allowed(Kw::Order, col.expr.span.start));
@@ -1047,11 +1109,34 @@ impl<'scope> Analyzer<'scope> {
                 }
                 None => {
                     let ctx = ExprCtx::new(Clause::OrderBy, root_at(&item.expr));
-                    self.expr_value(&item.expr, ctx)?
+                    let name = matches!(top_of(&item.expr).kind, ExprKind::Path(_));
+                    let top = |p: &tir::Select| p.top.is_some_and(|n| n > 0);
+                    let cut = match nested {
+                        true => parts.iter().all(top),
+                        false => parts.iter().any(top),
+                    };
+                    let hidden = (parts.len() > 1 && !name && cut).then(|| self.columns.take());
+                    let expr = self.expr_value(&item.expr, ctx);
+                    if let Some(columns) = hidden {
+                        self.columns = columns;
+                    }
+                    expr?
                 }
             };
             let hits = self.hits_since(before);
-            let col = numbered.or_else(|| whole_hit(hits, &item.expr));
+            let col = match numbered.or_else(|| whole_hit(hits, &item.expr)) {
+                None if parts.len() > 1 => {
+                    let key = key_name(self.memory, &expr)?;
+                    let col = item_with_key(self.memory, &first.items, key.as_str())?;
+                    if let Some(c) = col.and_then(|i| first.items.get(i))
+                        && presentation(&c.expr)
+                    {
+                        return Err(self.not_allowed(Kw::Order, c.expr.span.start));
+                    }
+                    col
+                }
+                col => col,
+            };
             for (col, _) in hits.iter().copied() {
                 if let Some(c) = first.items.get(col)
                     && presentation(&c.expr)
@@ -1071,8 +1156,37 @@ impl<'scope> Analyzer<'scope> {
             {
                 return Err(self.substituted_error(
                     MsgId::SELECT_ERROR_DISTINCTWITHORDERBY,
-                    at,
+                    key_at(&item.expr),
                     [mem::Argument::Kw(Kw::Distinct)],
+                ));
+            }
+            let fieldless = col.is_none()
+                && hits.is_empty()
+                && (distinct_union || shown.is_some())
+                && !hidden_field(self.memory, &expr, &Shown::new(self.memory, [], [])?)?
+                && match &shown {
+                    Some(shown) => {
+                        let key = key_name(self.memory, &expr)?;
+                        shown.keys.get(key.as_str()).is_none()
+                    }
+                    None => true,
+                };
+            if fieldless {
+                return Err(self.substituted_error(
+                    MsgId::SELECT_ERROR_DISTINCTWITHORDERBY,
+                    key_at(&item.expr),
+                    [mem::Argument::Kw(Kw::Distinct)],
+                ));
+            }
+            if parts.len() > 1 && col.is_none() {
+                return Err(self.substituted_error(
+                    MsgId::SELECT_ERROR_WRONGORDERFIELDSWITHUNION,
+                    key_at(&item.expr),
+                    [
+                        mem::Argument::Kw(Kw::Union),
+                        self.kw_pair(Kw::Order, Kw::By),
+                        mem::Argument::Kw(Kw::Totals),
+                    ],
                 ));
             }
             if let Some(g) = &group {
@@ -1100,6 +1214,7 @@ impl<'scope> Analyzer<'scope> {
 
     fn totals(
         &mut self,
+        q: &ast::Query,
         t: &ast::Totals,
         first: &tir::Select,
         order: &[tir::OrderKey],
@@ -1109,7 +1224,7 @@ impl<'scope> Analyzer<'scope> {
             ScopeKind::TotalsPoint,
             &first.items,
         )?);
-        let points = self.control_points(t);
+        let points = self.control_points(q, t, first);
         let (points, point_cols) = match points {
             Ok(p) => p,
             Err(e) => {
@@ -1139,6 +1254,26 @@ impl<'scope> Analyzer<'scope> {
             self.columns = None;
             return Err(e);
         }
+        if t.items.is_empty() {
+            let hidden = order.iter().filter(|k| k.col.is_none()).map(|k| &k.expr);
+            let star = first.items.iter().map(|i| &i.expr).chain(hidden).find(|e| {
+                matches!(
+                    e.kind,
+                    TKind::Agg {
+                        f: Func::Count,
+                        arg: None,
+                        nested: false,
+                        ..
+                    }
+                )
+            });
+            if let Some(e) = star {
+                self.columns = None;
+                return Err(
+                    self.message_error(MsgId::SELECT_ERROR_TOTALUNKNOWNRESULTFIELD, e.span.start)
+                );
+            }
+        }
         if let Some(s) = self.columns.as_mut() {
             s.kind = ScopeKind::TotalsItem;
             for key in order.iter().filter(|key| key.col.is_none()) {
@@ -1163,7 +1298,12 @@ impl<'scope> Analyzer<'scope> {
         ))
     }
 
-    fn control_points(&mut self, t: &ast::Totals) -> R<TotalsPoints<'scope>> {
+    fn control_points(
+        &mut self,
+        q: &ast::Query,
+        t: &ast::Totals,
+        first: &tir::Select,
+    ) -> R<TotalsPoints<'scope>> {
         let mut points = mem::NativeVec::new(self.memory, t.points.len())?;
         let mut cols = mem::Index::new();
         for p in &t.points {
@@ -1182,9 +1322,23 @@ impl<'scope> Analyzer<'scope> {
                     let ctx = ExprCtx::new(Clause::Totals, root_at(expr));
                     let e = self.expr_value(expr, ctx)?;
                     let hits = self.hits_since(before);
-                    let col = whole_hit(hits, expr);
+                    let mut col = whole_hit(hits, expr);
                     for (column, _) in hits {
                         cols.insert(self.memory, *column, ())?;
+                    }
+                    if let Some(item) = col.and_then(|c| first.items.get(c))
+                        && totals_a_point(&item.expr)
+                    {
+                        return Err(self.not_allowed(Kw::Totals, item_at(q, &item.expr)));
+                    }
+                    let mut unnamed = false;
+                    if col.is_none() && !matches!(e.kind, TKind::Field { .. }) {
+                        if totals_a_point(&e) {
+                            return Err(self.not_allowed(Kw::Totals, elem_at(expr)));
+                        }
+                        let key = key_name(self.memory, &e)?;
+                        col = item_with_key(self.memory, &first.items, key.as_str())?;
+                        unnamed = col.is_some() && q.parts.len() > 1;
                     }
                     let periods = match periods {
                         Some(p) => self.totals_periods(p)?.into_some(),
@@ -1192,6 +1346,9 @@ impl<'scope> Analyzer<'scope> {
                     };
                     let alias = match alias {
                         Some(a) => mem::OwnedString::new(self.memory, &a.name.text)?
+                            .into_native_owned()
+                            .into_some(),
+                        None if unnamed => mem::OwnedString::new(self.memory, "")?
                             .into_native_owned()
                             .into_some(),
                         None => mem::NativeOwned::none(self.memory),
@@ -1385,7 +1542,7 @@ impl<'scope> Analyzer<'scope> {
                 let col = match int_constant(e) {
                     Some(n) => match n.filter(|n| *n >= 1).filter(|n| *n <= items.len()) {
                         Some(n) => n - 1,
-                        None => return Err(self.constant_in_order(e.span.start)),
+                        None => return Err(self.constant_in_order(top_of(e).span.start)),
                     },
                     None => {
                         let by_name = match &e.kind {
@@ -1418,7 +1575,7 @@ impl<'scope> Analyzer<'scope> {
                         let Some(c) = found else {
                             return Err(self.message_error(
                                 MsgId::SELECT_ERROR_INDEXEDFIELDSMUSTBEINSELECT,
-                                e.span.start,
+                                key_at(e),
                             ));
                         };
                         c
@@ -1637,7 +1794,7 @@ fn hidden_field(memory: Option<&CompileArena>, e: &TExpr, shown: &Shown) -> R<bo
             }
             Ok(true)
         }
-        TKind::Agg { .. } => Ok(false),
+        TKind::Agg { nested: true, .. } => Ok(true),
         _ => {
             let mut hidden = Ok(false);
             each_child(e, &mut |child| {
@@ -1695,6 +1852,9 @@ pub(crate) fn column_types_budgeted(
                     ..
                 } if has_field(arg) => {}
                 _ if expr.ty.atom_count() == 0 => {}
+                _ if keeps_other_values(slot) => {
+                    *slot = slot.try_merge_budgeted(&expr.ty, budget)?;
+                }
                 _ => *slot = expr.ty.try_clone_budgeted(budget)?,
             }
         }
@@ -1737,11 +1897,16 @@ pub(crate) fn column_types_scoped(
                     ..
                 } if has_field(arg) => {}
                 _ if expr.ty.atom_count() == 0 => {}
+                _ if keeps_other_values(slot) => *slot = slot.merge(memory, &expr.ty)?,
                 _ => *slot = mem::ScopeType::copy(memory, &expr.ty)?,
             }
         }
     }
     Ok(types)
+}
+
+fn keeps_other_values(column: &QType) -> bool {
+    column.atom_count() > usize::from(column.number.is_some())
 }
 
 pub(crate) fn column_types_of(parts: &[tir::Select], totals: Option<&tir::Totals>) -> Vec<QType> {
@@ -1777,6 +1942,7 @@ pub(crate) fn column_types_of(parts: &[tir::Select], totals: Option<&tir::Totals
                     ..
                 } if has_field(a) => {}
                 _ if e.ty.atom_count() == 0 => {}
+                _ if keeps_other_values(slot) => *slot = slot.merge(&e.ty),
                 _ => *slot = e.ty.clone(),
             }
         }

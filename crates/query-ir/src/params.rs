@@ -22,6 +22,7 @@ pub enum ParamShape {
     Value(QType),
     List(QType),
     Table(Arc<TempSchema>),
+    Lines(Arc<TempSchema>),
     TypeDescription,
     Structure,
     Unsupported,

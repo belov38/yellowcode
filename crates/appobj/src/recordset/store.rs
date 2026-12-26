@@ -51,12 +51,7 @@ impl<'a> Plan<'a> {
         let subordinate = def.behavior.write_mode == Some(InfoRegWriteMode::RecorderSubordinate);
         let periodicity = def.behavior.periodicity.unwrap_or_default();
         let by_position = periodicity == Periodicity::RecorderPosition;
-        if !subordinate
-            && !matches!(
-                periodicity,
-                Periodicity::Nonperiodical | Periodicity::Day | Periodicity::Second
-            )
-        {
+        if !subordinate && by_position {
             return Err(refuse("периодичность регистра"));
         }
         let by_second = periodicity == Periodicity::Second;
@@ -920,8 +915,9 @@ fn steps(
         return Err(crate::data_lock::conflict().into());
     }
     let registration =
-        crate::changes::Registration::for_write(app, core.obj, &exchange, auto_before)?;
+        crate::changes::Registration::for_write(ex, app, core.obj, &exchange, auto_before)?;
     let queue = crate::history::Queue::for_write(ex, app, txn, core.obj)?;
+    let slices = crate::totals::Slices::of(app, core.obj)?;
     let mut removed: Vec<Row> = Vec::new();
     let mut replaced: Vec<Row> = Vec::new();
     let taken = match plan.by_recorder {
@@ -929,17 +925,30 @@ fn steps(
         _ => None,
     };
     let stored = txn.with_write(app, |w| -> StoreResult<Stored> {
-        if mode == Mode::Replace {
-            let found = plan
-                .rows(&*w, &scope.key)?
+        let found = if mode == Mode::Replace {
+            plan.rows(&*w, &scope.key)?
                 .filter(|item| !matches!(item, Ok((_, row)) if !scope.holds(row)))
-                .collect::<StoreResult<Vec<(RowHandle, Row)>>>()?;
+                .collect::<StoreResult<Vec<(RowHandle, Row)>>>()?
+        } else {
+            Vec::new()
+        };
+        let strict = |(_, v): &(usize, FieldValue)| matches!(v, FieldValue::String(_));
+        let in_base =
+            !exchange.loading() && (mode == Mode::Append || scope.rest.iter().any(strict));
+        if matches!(mode, Mode::Replace | Mode::Append)
+            && plan.by_recorder.is_none()
+            && !w.enforces_unique(plan.table, plan.index)?
+            && let Some(taken) = duplicate_key(plan, &*w, &rows, &keys, &found, in_base)?
+        {
+            return Ok(taken);
+        }
+        if mode == Mode::Replace {
             for (h, row) in found {
                 if queue.is_some() {
                     replaced.push(row.clone());
                 }
                 w.delete(plan.table, h)?;
-                if registration.is_some() {
+                if registration.is_some() || slices.is_some() {
                     removed.push(row);
                 }
             }
@@ -972,7 +981,7 @@ fn steps(
                 }
                 for (h, old) in found {
                     w.delete(plan.table, h)?;
-                    if registration.is_some() {
+                    if registration.is_some() || slices.is_some() {
                         removed.push(old);
                     }
                 }
@@ -995,6 +1004,9 @@ fn steps(
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if let Some(slices) = &slices {
+            slices.refresh(w, removed.iter(), rows.iter())?;
         }
         if let Some(q) = queue.as_ref().filter(|_| mode != Mode::Delete) {
             let same_key = |a: &Row, b: &Row| {
@@ -1077,6 +1089,44 @@ fn steps(
         return Err(cancelled(core).into());
     }
     Ok(())
+}
+
+fn duplicate_key(
+    plan: &Plan<'_>,
+    txn: &dyn ibschema::store::ReadTxn,
+    rows: &[Row],
+    keys: &[Vec<FieldValue>],
+    replaced: &[(RowHandle, Row)],
+    in_base: bool,
+) -> StoreResult<Option<Stored>> {
+    let collation = bsl_prim::IcuCollation::new(&plan.app.options().locale);
+    let whole = |row: &Row| -> Vec<Vec<u8>> {
+        let fields = plan.key.iter().filter_map(|&c| plan.fields.get(c));
+        fields
+            .map(|f| {
+                row.get(usize::from(f.0))
+                    .map_or_else(Vec::new, |v| key_part(&collation, v))
+            })
+            .collect()
+    };
+    let replaced: std::collections::HashSet<RowHandle> = replaced.iter().map(|(h, _)| *h).collect();
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    for (record, (row, key)) in rows.iter().zip(keys).enumerate() {
+        let mine = whole(row);
+        if in_base {
+            for item in plan.rows(txn, key)? {
+                let (h, stored) = item?;
+                if !replaced.contains(&h) && whole(&stored) == mine {
+                    return Ok(Some(Stored::Duplicate { record, line: None }));
+                }
+            }
+        }
+        if !seen.insert(mine) {
+            let line = Some(record + 1);
+            return Ok(Some(Stored::Duplicate { record, line }));
+        }
+    }
+    Ok(None)
 }
 
 fn change_keys(
@@ -1236,7 +1286,7 @@ fn by_recorder(
     Ok(())
 }
 
-fn key_part(collation: &bsl_prim::IcuCollation, cell: &FieldValue) -> Vec<u8> {
+pub(crate) fn key_part(collation: &bsl_prim::IcuCollation, cell: &FieldValue) -> Vec<u8> {
     use bsl_prim::Collation;
     match cell {
         FieldValue::String(s) => {
@@ -1412,7 +1462,6 @@ fn rows_of(
             fill_check(ex, plan, rec, line)?;
         }
         if plan.periodic
-            && plan.by_second
             && plan.by_recorder.is_none()
             && let Some(&col) = plan.dims.first()
             && matches!(rec.value(col)?, Value::Date(d) if d == bsl_prim::BslDate::EMPTY)
@@ -1425,7 +1474,7 @@ fn rows_of(
             && let Some(&col) = plan.dims.first()
         {
             match rec.value(col)? {
-                Value::Date(d) if d != bsl_prim::BslDate::EMPTY => {
+                Value::Date(d) => {
                     let p = d.parts();
                     if (p.hour, p.minute, p.second) != (0, 0, 0) {
                         return Err(plan.core.refusal("Записать: период со временем").into());
@@ -1481,12 +1530,62 @@ fn rows_of(
     Ok(rows)
 }
 
+pub(crate) fn number_or_place(number: Value, place: usize) -> Value {
+    match (&number, i64::try_from(place)) {
+        (Value::Number(n), Ok(place)) if n.is_zero() => Value::from(place + 1),
+        _ => number,
+    }
+}
+
+struct Picked {
+    which: Vec<usize>,
+    point: bool,
+}
+
+pub(crate) fn listed_names(
+    ex: &mut Execution,
+    args: &[Arg],
+    n: usize,
+) -> CallResult<Option<Vec<String>>> {
+    match arg_value(ex, args, n)? {
+        Value::Undefined => Ok(None),
+        Value::String(s) if s.is_empty() => Ok(None),
+        v => match ex.call_global("Строка", &mut [Arg::Val(v)])? {
+            Value::String(s) => Ok(Some(
+                s.to_string_lossy()
+                    .split(',')
+                    .map(|name| name.trim().to_string())
+                    .collect(),
+            )),
+            _ => Err(internal("a text of a value").into()),
+        },
+    }
+}
+
+fn picked(
+    ex: &mut Execution,
+    core: &SetCore,
+    cols: &[Column],
+    args: &[Arg],
+    n: usize,
+) -> CallResult<Picked> {
+    let list = listed_names(ex, args, n)?;
+    let named = |name: &str| list.as_ref().is_none_or(|l| l.iter().any(|x| x == name));
+    Ok(Picked {
+        which: (0..cols.len())
+            .filter(|i| cols.get(*i).is_some_and(|c| named(&c.name)))
+            .collect(),
+        point: core.def().behavior.periodicity == Some(Periodicity::RecorderPosition)
+            && named("МоментВремени"),
+    })
+}
+
 fn table(
     ex: &mut Execution,
     core: &SetCore,
     cols: &[Column],
-    which: &[usize],
-    records: &[Rc<Record>],
+    Picked { which, point }: &Picked,
+    records: &[(usize, Rc<Record>)],
 ) -> CallResult<Value> {
     let table = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
     let list = ex.get_member(&table, "Колонки")?;
@@ -1494,64 +1593,82 @@ fn table(
         ex.charge(1)?;
         let col = cols.get(c).ok_or_else(|| internal("no column"))?;
         let ty = column_type(&core.app, ex, core.obj, col)?;
-        let mut add = [Arg::Val(Value::from(col.name.as_str())), Arg::Val(ty)];
+        let title = core
+            .field(col)
+            .map_or_else(|| col.name.clone(), crate::readtab::set_column_title);
+        let mut add = [
+            Arg::Val(Value::from(col.name.as_str())),
+            Arg::Val(ty),
+            Arg::Val(Value::from(title.as_str())),
+            Arg::Val(Value::from(10i64)),
+        ];
         ex.call_method(&list, "Добавить", &mut add, true)?;
     }
-    for rec in records {
+    if *point {
+        let mut a = [Arg::Val(Value::from("МоментВремени"))];
+        let moment = ex.construct_by_name("ОписаниеТипов", &mut a)?;
+        let mut a = [
+            Arg::Val(Value::from("МоментВремени")),
+            Arg::Val(moment),
+            Arg::Val(Value::from("Момент времени")),
+            Arg::Val(Value::from(10i64)),
+        ];
+        ex.call_method(&list, "Добавить", &mut a, true)?;
+    }
+    for (place, rec) in records {
         let row = ex.call_method(&table, "Добавить", &mut [], true)?;
         for &c in which {
             let col = cols.get(c).ok_or_else(|| internal("no column"))?;
-            let v = rec.value(c)?;
+            let mut v = rec.value(c)?;
+            if is_line_number(core, col) {
+                v = number_or_place(v, *place);
+            }
             ex.set_member(&row, &col.name, v)?;
+        }
+        if *point {
+            let empty = bsl_stdlib::api::new_point_in_time(
+                ex,
+                bsl_prim::BslDate::EMPTY,
+                &Value::Undefined,
+            )?;
+            ex.set_member(&row, "МоментВремени", empty)?;
         }
     }
     Ok(table)
+}
+
+fn is_line_number(core: &SetCore, col: &Column) -> bool {
+    core.field(col)
+        .is_some_and(|f| f.std == Some(StdAttr::LineNumber))
 }
 
 pub(super) fn unload(ex: &mut Execution, set: &RecordSet, args: &[Arg]) -> CallResult<Value> {
     let core = &set.core;
     let cols = core.cols()?;
     let records = match arg_value(ex, args, 0)? {
-        Value::Undefined => set.records(),
+        Value::Undefined => set.records().into_iter().enumerate().collect(),
         v => {
             let Some(items) = bsl_stdlib::array_items(&v) else {
-                return Err(core.refusal("Выгрузить: строки не массив").into());
+                return Err(type_mismatch(1).into());
             };
             let own = set.records();
-            let mut picked = Vec::with_capacity(items.len());
+            let mut chosen = Vec::with_capacity(items.len());
             for item in &items {
-                let found = own.iter().find(|r| {
+                let found = own.iter().enumerate().find(|(_, r)| {
                     item.as_object()
                         .and_then(|o| o.as_any().downcast_ref::<Record>())
                         .is_some_and(|x| std::ptr::eq(x, &***r))
                 });
                 match found {
-                    Some(r) => picked.push(r.clone()),
+                    Some((place, r)) => chosen.push((place, r.clone())),
                     None => return Err(core.refusal("Выгрузить: строка не запись набора").into()),
                 }
             }
-            picked
+            chosen
         }
     };
-    let which: Vec<usize> = match arg_value(ex, args, 1)? {
-        Value::Undefined => (0..cols.len()).collect(),
-        Value::String(list) => {
-            let list = list.to_string_lossy();
-            let mut which = Vec::new();
-            for name in list.split(',').map(str::trim) {
-                let wanted = fold_name(name);
-                match cols.iter().position(|c| fold_name(&c.name) == wanted) {
-                    Some(i) if !name.is_empty() => which.push(i),
-                    _ => {
-                        return Err(core.refusal(&format!("Выгрузить: колонка {name}")).into());
-                    }
-                }
-            }
-            which
-        }
-        _ => return Err(type_mismatch(2).into()),
-    };
-    table(ex, core, &cols, &which, &records)
+    let columns = picked(ex, core, &cols, args, 1)?;
+    table(ex, core, &cols, &columns, &records)
 }
 
 fn no_recorder_filter(ex: &mut Execution, set: &RecordSet) -> CallResult<bool> {
@@ -1601,15 +1718,15 @@ pub(super) fn unload_column(
     };
     let wanted = fold_name(&name.to_string_lossy());
     let Some(col) = cols.iter().position(|c| fold_name(&c.name) == wanted) else {
-        return Err(core
-            .refusal("ВыгрузитьКолонку: колонка, которой нет")
-            .into());
+        return Err(crate::select::value_mismatch(1).into());
     };
     let records = set.records();
     let mut values = Vec::with_capacity(records.len());
-    for rec in &records {
+    let number = cols.get(col).is_some_and(|c| is_line_number(core, c));
+    for (place, rec) in records.iter().enumerate() {
         ex.charge(1)?;
-        values.push(rec.value(col)?);
+        let v = rec.value(col)?;
+        values.push(if number { number_or_place(v, place) } else { v });
     }
     let bytes = values.iter().fold(256u64, |n, v| {
         n.saturating_add(budget::value_heap(v)).saturating_add(16)
@@ -1618,11 +1735,15 @@ pub(super) fn unload_column(
     Ok(bsl_stdlib::new_array(values))
 }
 
-pub(super) fn unload_columns(ex: &mut Execution, set: &RecordSet) -> CallResult<Value> {
+pub(super) fn unload_columns(
+    ex: &mut Execution,
+    set: &RecordSet,
+    args: &[Arg],
+) -> CallResult<Value> {
     let core = &set.core;
     let cols = core.cols()?;
-    let all: Vec<usize> = (0..cols.len()).collect();
-    table(ex, core, &cols, &all, &[])
+    let columns = picked(ex, core, &cols, args, 0)?;
+    table(ex, core, &cols, &columns, &[])
 }
 
 pub(super) fn load(ex: &mut Execution, set: &RecordSet, args: &[Arg]) -> CallResult<Value> {

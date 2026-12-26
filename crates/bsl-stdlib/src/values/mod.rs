@@ -14,8 +14,11 @@ pub(crate) mod xml_type;
 
 pub(crate) use binary::{binary_data_arc, binary_data_bytes_direct, new_binary_data_arc};
 pub use binary::{binary_data_bytes, new_binary_data};
+pub(crate) use period::beginning_date;
+pub use period::{YearMonthDay, standard_period_days};
 pub use range::range_bounds;
 pub use system_info::{SystemInfoProperties, register_with as register_system_info};
+pub(crate) use uuid::read_uuid;
 pub use uuid::{new_uuid, parse_uuid, uuid_bytes, uuid_string};
 pub(crate) use xml_type::{
     from_xml_type, new_xml_data_type, type_from_xml, xml_type, xml_type_of, xml_type_of_value,

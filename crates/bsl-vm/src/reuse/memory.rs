@@ -286,6 +286,14 @@ pub(super) fn pending(ex: &Execution, key: &Key) -> (Result<Option<Graph>, Excep
 }
 
 pub(super) fn transferable(ex: &Execution, value: &Value) -> (Result<bool, Exception>, u64) {
+    walk(ex, value, true)
+}
+
+pub(super) fn proven(ex: &Execution, value: &Value) -> (Result<bool, Exception>, u64) {
+    walk(ex, value, false)
+}
+
+fn walk(ex: &Execution, value: &Value, transfer: bool) -> (Result<bool, Exception>, u64) {
     let mut census = Census {
         ex,
         overhead: 0,
@@ -303,7 +311,9 @@ pub(super) fn transferable(ex: &Execution, value: &Value) -> (Result<bool, Excep
     let result = (|| {
         census.value(value)?;
         while let Some(object) = census.todo.pop() {
-            if !object.session_transfer_supported() || !object.retained_memory(&mut census)? {
+            if (transfer && !object.session_transfer_supported())
+                || !object.retained_memory(&mut census)?
+            {
                 return Ok(false);
             }
         }

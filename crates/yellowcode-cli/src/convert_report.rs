@@ -49,6 +49,7 @@ fn to_tag(format: Format) -> &'static str {
         Format::Epf => "epf",
         Format::Erf => "erf",
         Format::Edt => "edt",
+        Format::Cfe => "cfe",
     }
 }
 

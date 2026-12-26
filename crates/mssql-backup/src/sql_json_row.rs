@@ -11,8 +11,9 @@ use serde::{
 
 use crate::sql_values::{SqlCell, convert_cell};
 
-const MAX_ROW_BYTES: usize = 128 * 1024 * 1024;
-const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_ROW_BYTES: usize = 160 * 1024 * 1024;
+const MAX_BINARY_BYTES: usize = crate::sql_values::MAX_VALUE_BYTES;
+pub(crate) const LARGE_MARKER: &str = "YC_L:";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -115,6 +116,24 @@ fn convert_inner(
     if year_offset < 0 {
         return Err(Error::Invalid("negative year offset"));
     }
+    let cells = json_cells(columns, input, false)?;
+    let mut output = Vec::with_capacity(columns.len());
+    for (column, cell) in columns.iter().zip(cells) {
+        output.push(cell_value(
+            column,
+            cell,
+            year_offset,
+            resolver.as_deref_mut(),
+        )?);
+    }
+    Ok(output)
+}
+
+pub(crate) fn json_cells(
+    columns: &[Column],
+    input: &[u8],
+    large: bool,
+) -> Result<Vec<SqlCell>, Error> {
     if input.len() > MAX_ROW_BYTES {
         return Err(Error::Invalid("row size limit exceeded"));
     }
@@ -129,6 +148,19 @@ fn convert_inner(
             .ok_or(Error::Invalid("missing or duplicate schema column"))?;
         let cell = match value {
             None => SqlCell::Null,
+            Some(text) if large && text.starts_with(LARGE_MARKER) => {
+                let text_column =
+                    matches!(column.ty, ColType::NC(_) | ColType::NVC(_) | ColType::NT);
+                if !text_column && column.ty != ColType::I {
+                    return Err(Error::Invalid("a large value marker in a short column"));
+                }
+                let (len, physloc) = large_marker(&text)?;
+                SqlCell::Large(crate::sql_values::LargeCell::Located {
+                    len,
+                    physloc,
+                    text: text_column,
+                })
+            }
             Some(text) => match column.ty {
                 ColType::L | ColType::B(_) | ColType::VB(_) | ColType::I => {
                     SqlCell::Binary(binary(&text)?)
@@ -139,17 +171,33 @@ fn convert_inner(
                 ColType::RV => return Err(Error::Invalid("rowversion is not a DT data column")),
             },
         };
-        output.push(cell_value(
-            column,
-            cell,
-            year_offset,
-            resolver.as_deref_mut(),
-        )?);
+        output.push(cell);
     }
     if !fields.is_empty() {
         return Err(Error::Invalid("unexpected SQL column"));
     }
     Ok(output)
+}
+
+pub(crate) fn large_marker(text: &str) -> Result<(u64, [u8; 8]), Error> {
+    let bad = Error::Invalid("invalid large value marker");
+    let rest = text
+        .strip_prefix(LARGE_MARKER)
+        .ok_or(Error::Invalid("invalid large value marker"))?;
+    let (len, location) = rest
+        .split_once(':')
+        .ok_or(Error::Invalid("invalid large value marker"))?;
+    if len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) || location.len() != 16 {
+        return Err(bad);
+    }
+    let len = len
+        .parse::<u64>()
+        .map_err(|_| Error::Invalid("invalid large value marker"))?;
+    let bytes = binary(&format!("0x{location}"))?;
+    let physloc: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| Error::Invalid("invalid large value marker"))?;
+    Ok((len, physloc))
 }
 
 pub(crate) fn cell_value(

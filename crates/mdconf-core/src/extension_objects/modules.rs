@@ -55,6 +55,52 @@ impl AsRef<[u8]> for ExtensionModuleText<'_> {
     }
 }
 
+const ROOT_MODULES: [(u8, ModuleKind, &str); 4] = [
+    (
+        0,
+        ModuleKind::OrdinaryApplicationModule,
+        "OrdinaryApplicationModule",
+    ),
+    (
+        5,
+        ModuleKind::ExternalConnectionModule,
+        "ExternalConnectionModule",
+    ),
+    (
+        6,
+        ModuleKind::ManagedApplicationModule,
+        "ManagedApplicationModule",
+    ),
+    (7, ModuleKind::SessionModule, "SessionModule"),
+];
+
+impl crate::extension_reader::ExtensionRoot {
+    pub fn modules<'a>(
+        &self,
+        source: &'a dyn EntrySource,
+        budget: &'a MemoryBudget,
+    ) -> Result<
+        impl Iterator<Item = Result<ExtensionModule<'a>, ModuleReadError>> + use<'a>,
+        crate::extension_configuration::ConfigurationError,
+    > {
+        let header_id = self.configuration()?.header.id;
+        Ok(ROOT_MODULES
+            .into_iter()
+            .filter_map(move |(suffix, kind, name)| {
+                let module = ExtensionModule {
+                    header_id,
+                    suffix,
+                    kind,
+                    name,
+                    size: 0,
+                    source,
+                    budget,
+                };
+                module.locate().transpose()
+            }))
+    }
+}
+
 impl ExtensionObject<'_> {
     pub fn modules(
         &self,

@@ -38,7 +38,13 @@ pub enum Other {
     SysEnum(platform_catalog::TypeIdx),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TypeSets {
+    pub names: Vec<std::sync::Arc<str>>,
+    pub own: QType,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct QType {
     pub null: bool,
     pub boolean: bool,
@@ -47,6 +53,32 @@ pub struct QType {
     pub date: Option<DateQ>,
     pub refs: Vec<RefAtom>,
     pub others: Vec<Other>,
+    pub mixed: bool,
+    pub sets: Option<std::sync::Arc<TypeSets>>,
+}
+
+impl PartialEq for QType {
+    fn eq(&self, o: &QType) -> bool {
+        self.null == o.null
+            && self.boolean == o.boolean
+            && self.number == o.number
+            && self.string == o.string
+            && self.date == o.date
+            && self.refs == o.refs
+            && self.others == o.others
+    }
+}
+impl Eq for QType {}
+impl std::hash::Hash for QType {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.null.hash(h);
+        self.boolean.hash(h);
+        self.number.hash(h);
+        self.string.hash(h);
+        self.date.hash(h);
+        self.refs.hash(h);
+        self.others.hash(h);
+    }
 }
 
 const REF_WIDTH: u32 = 25;
@@ -116,6 +148,19 @@ impl QType {
         self
     }
 
+    pub(crate) fn of_literal(mut self) -> QType {
+        self.mixed = true;
+        self
+    }
+
+    pub fn references_alone(&self) -> bool {
+        let points = |o: &Other| matches!(o, Other::RoutePoint(_));
+        !self.mixed
+            && self.atom_count() > 0
+            && self.others.iter().all(points)
+            && self.refs.len() + self.others.len() == self.atom_count()
+    }
+
     pub fn merge(&self, o: &QType) -> QType {
         let mut merged = self.merged_qualifiers(o);
         merged.refs = union_atoms(&self.refs, &o.refs);
@@ -137,6 +182,8 @@ impl QType {
             date: self.date,
             refs,
             others,
+            mixed: self.mixed,
+            sets: self.sets.clone(),
         }))
     }
 
@@ -215,7 +262,37 @@ impl QType {
             date,
             refs: Vec::new(),
             others: Vec::new(),
+            mixed: self.mixed || o.mixed,
+            sets: self.merged_sets(o),
         }
+    }
+
+    fn merged_sets(&self, o: &QType) -> Option<std::sync::Arc<TypeSets>> {
+        match (&self.sets, &o.sets) {
+            (None, None) => return None,
+            (Some(a), Some(b)) if a == b => return Some(a.clone()),
+            (Some(a), None) if o.atom_count() == 0 => return Some(a.clone()),
+            (None, Some(b)) if self.atom_count() == 0 => return Some(b.clone()),
+            _ => {}
+        }
+        let own = |t: &QType| {
+            t.sets.as_ref().map_or_else(
+                || QType {
+                    null: false,
+                    ..t.clone()
+                },
+                |s| s.own.clone(),
+            )
+        };
+        let names = |t: &QType| t.sets.iter().flat_map(|s| s.names.clone()).collect();
+        let mut all: Vec<_> = names(self);
+        all.extend::<Vec<_>>(names(o));
+        all.sort_unstable();
+        all.dedup();
+        Some(std::sync::Arc::new(TypeSets {
+            names: all,
+            own: own(self).merge(&own(o)),
+        }))
     }
 
     pub fn is_subtype_of(&self, o: &QType) -> bool {
@@ -288,6 +365,9 @@ impl QType {
     }
 
     pub fn width(&self) -> u32 {
+        if let Some(s) = &self.sets {
+            return s.own.width().max(REF_WIDTH);
+        }
         let number = self.number.map(|q| match q.digits {
             0 => UNLIMITED_WIDTH,
             p => u32::from(p),

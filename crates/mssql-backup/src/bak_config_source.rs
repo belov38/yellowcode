@@ -210,6 +210,7 @@ pub struct Options {
     pub max_held_bytes: u64,
     pub max_lob_records: u64,
     pub accept_unreleased_versions: bool,
+    pub single_part: bool,
 }
 
 impl Default for Options {
@@ -219,6 +220,7 @@ impl Default for Options {
             max_held_bytes: MAX_HELD_BYTES,
             max_lob_records: MAX_TOTAL_LOB_RECORDS,
             accept_unreleased_versions: false,
+            single_part: false,
         }
     }
 }
@@ -344,11 +346,11 @@ struct Columns {
     attributes: usize,
     data_size: usize,
     data: usize,
-    part_no: usize,
+    part_no: Option<usize>,
 }
 
 impl Columns {
-    fn of(table: &TableDef, names: Names) -> Result<Columns, Error> {
+    fn of(table: &TableDef, names: Names, single_part: bool) -> Result<Columns, Error> {
         let table_name = names.config_table();
         let find = |column, accepts, expected| {
             column_index(table, table_name, column, accepts, expected, names)
@@ -361,7 +363,19 @@ impl Columns {
             attributes: find("Attributes", is_integer, INTEGER)?,
             data_size: find("DataSize", is_integer, INTEGER)?,
             data: find("BinaryData", is_binary, "varbinary or image")?,
-            part_no: find("PartNo", is_integer, INTEGER)?,
+            part_no: if single_part {
+                match find("PartNo", is_integer, INTEGER) {
+                    Err(Error::MissingColumn { .. }) => None,
+                    _ => {
+                        return Err(Error::Row {
+                            column: "PartNo",
+                            what: "a column a base of format 8.2 does not have",
+                        });
+                    }
+                }
+            } else {
+                Some(find("PartNo", is_integer, INTEGER)?)
+            },
         })
     }
 }
@@ -455,7 +469,7 @@ pub fn locate_tables_in<S: PageSource>(
     };
     let config = find(reader, config_name)?;
     let year_offset = find(reader, YEAR_OFFSET_TABLE)?;
-    Columns::of(&config, names)?;
+    Columns::of(&config, names, true).or_else(|_| Columns::of(&config, names, false))?;
     offset_column(&year_offset, names)?;
     Ok(Tables {
         config,
@@ -670,7 +684,10 @@ fn part_of(row: Row, columns: &Columns, store: &mut InRowStore) -> Result<Part, 
         }
         _ => return Err(wrong_kind("BinaryData")),
     };
-    let part_no = integer(cell(&mut values, columns.part_no)?, "PartNo")?;
+    let part_no = match columns.part_no {
+        Some(index) => integer(cell(&mut values, index)?, "PartNo")?,
+        None => 0,
+    };
     if !name.is_ascii() {
         return Err(Error::NonAsciiName { name });
     }
@@ -1009,7 +1026,7 @@ pub fn stage_config_with<S: PageSource>(
     };
     let (year_offset, unreleased_offset) =
         read_year_offset_with(reader, &tables.year_offset, tables.names, row_options)?;
-    let columns = Columns::of(&tables.config, tables.names)?;
+    let columns = Columns::of(&tables.config, tables.names, options.single_part)?;
     let Collected {
         mut parts,
         held: held_bytes,

@@ -1,0 +1,14 @@
+exit 0
+--- stdout
+Права ролей: аудит всех ролей, подробности роли и обратный поиск по объекту
+
+yellowcode config rights [OPTIONS] <SOURCE> [РОЛЬ]
+
+--readonly-only        В сводке только роли только на чтение
+--admin-only           В сводке только роли с правами администратора
+--object ОБЪЕКТ        Какие роли дают права на объект
+
+  yellowcode config rights configuration.cf
+
+Все параметры и примеры — yellowcode config rights --help
+--- stderr

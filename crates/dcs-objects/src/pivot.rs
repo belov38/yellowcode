@@ -342,6 +342,23 @@ pub(crate) struct Computed {
     res_paths: Vec<String>,
 }
 
+fn carried_over_mixed(t: &PivotPlan, axes: &[&Axis], keys: &[Vec<Key>]) -> bool {
+    let period = |a: &Axis| t.periods.iter().any(|p| fold(p) == fold(&a.path));
+    let over = |i: usize| {
+        period(&t.col)
+            || axes.first().is_some_and(|a| period(a))
+            || axes.iter().take(i.min(t.rows.len())).any(|a| period(a)) && i < t.rows.len()
+    };
+    axes.iter().zip(keys).enumerate().any(|(i, (a, list))| {
+        let mut types = list
+            .iter()
+            .filter(|k| !matches!(k.value, Value::Null))
+            .map(|k| k.value.type_id());
+        let first = types.next();
+        a.presentation.is_none() && types.any(|t| Some(t) != first) && over(i)
+    })
+}
+
 pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &PivotPlan) -> CallResult<Computed> {
     let result = crate::process::execute(ex, plan)?;
     let mut scales = Vec::new();
@@ -442,6 +459,15 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &PivotPlan) -> CallRes
         });
     }
     let keys: Vec<Vec<Key>> = key_indexes.into_iter().map(KeyIndex::into_keys).collect();
+    if t.res
+        .iter()
+        .any(|r| matches!(r.agg, Agg::Opening | Agg::Closing))
+        && carried_over_mixed(t, &axes, &keys)
+    {
+        return Err(no(
+            "остатки таблицы по измерению разных типов с периодом в колонках или сверху",
+        ));
+    }
     let mut order = Vec::new();
     for (axis, list) in axes.iter().zip(&keys) {
         order.push(sorted(ex, list, axis)?);
@@ -518,7 +544,7 @@ fn value(
                         q.dims
                             .iter()
                             .zip(&r.dims)
-                            .all(|(x, y)| bsl_vm::ops::equal(x, y))
+                            .all(|(x, y)| crate::table::same_group(x, y))
                     })
                 });
                 match same {
@@ -671,7 +697,7 @@ fn init_dim_slots(
                 && sd
                     .iter()
                     .zip(&rec.dims)
-                    .all(|(x, y)| bsl_vm::ops::equal(x, y))
+                    .all(|(x, y)| crate::table::same_group(x, y))
         });
         match found {
             None => slots.push((col, rec.dims.clone(), i)),
@@ -1275,7 +1301,7 @@ pub(crate) fn write(
                                                 .dims
                                                 .iter()
                                                 .zip(&rec.dims)
-                                                .all(|(x, y)| bsl_vm::ops::equal(x, y))
+                                                .all(|(x, y)| crate::table::same_group(x, y))
                                     }) else {
                                         continue;
                                     };

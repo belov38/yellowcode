@@ -9,11 +9,15 @@ use std::{
 
 use crate::{
     bak_catalog::Catalog,
+    bak_compressed::{self, Backup, DamageProbe, OpenError, Refusal},
     bak_config_source::{self, Summary},
     bak_consistency::Proof,
     bak_logscan::page_lsn,
+    bak_overlay::PageOverlay,
     bak_pagemap::{self, Limits, OpenOptions, PageChecks, PageMap},
     bak_read::{self, IntegrityReport, PageReader, ReadSet},
+    bak_record::PagePtr,
+    bak_replay::Replayed,
     config_cf::{self, CfOptions},
     dynamic_update,
     media::{self, BackupHeader, HeaderChecks, LogRegion, Lsn},
@@ -69,10 +73,26 @@ impl fmt::Display for IoStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Scope {
-    CompressedOrEncrypted,
+    Encrypted {
+        what: String,
+    },
+    CompressionAlgorithm {
+        what: String,
+    },
+    CompressedDamaged {
+        what: String,
+    },
     ServerVersion {
         found: Option<(u8, u16)>,
-        expected: u8,
+        expected: &'static [u8],
+    },
+    ServerVersionsDiffer {
+        configured: u8,
+        logged: u8,
+    },
+    FrameSums {
+        mismatched: u64,
+        read: u64,
     },
     ServerTooOld {
         found: Option<(u8, u16)>,
@@ -89,41 +109,76 @@ pub enum Scope {
     LogWindowLimit {
         what: String,
     },
+    DataFiles {
+        what: String,
+    },
+    DataCompression {
+        what: String,
+    },
+    LogReplay {
+        code: &'static str,
+        what: String,
+    },
 }
 
 impl Scope {
     pub fn code(&self) -> &'static str {
         match self {
-            Scope::CompressedOrEncrypted => "compressed_or_encrypted",
-            Scope::ServerVersion { .. } | Scope::ServerTooOld { .. } => "sql_server_version",
+            Scope::Encrypted { .. } => "encrypted",
+            Scope::CompressionAlgorithm { .. } => "compression_algorithm",
+            Scope::CompressedDamaged { .. } => "compressed_damaged",
+            Scope::ServerVersion { .. }
+            | Scope::ServerVersionsDiffer { .. }
+            | Scope::ServerTooOld { .. } => "sql_server_version",
+            Scope::FrameSums { .. } => "compressed_frame_sum",
             Scope::Adr => "adr",
             Scope::NoLogBlockChecksums => "no_log_block_checksums",
             Scope::LogWindowNotIdle { .. } => "log_window_not_idle",
             Scope::LogNotProven { .. } => "log_not_proven",
             Scope::LogWindowLimit { .. } => "log_window_limit",
+            Scope::DataFiles { .. } => "data_files",
+            Scope::DataCompression { .. } => "data_compression",
+            Scope::LogReplay { code, .. } => code,
         }
     }
+}
+
+fn either(versions: &[u8]) -> String {
+    let words: Vec<String> = versions.iter().map(u8::to_string).collect();
+    words.join(" or ")
 }
 
 impl fmt::Display for Scope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Scope::CompressedOrEncrypted => f.write_str(
-                "the backup is compressed or encrypted (the file starts with MSSQLBAK); SQL Server reads a compressed backup, and an encrypted one if it has the certificate",
+            Scope::Encrypted { what } | Scope::CompressionAlgorithm { what } => f.write_str(what),
+            Scope::CompressedDamaged { what } => write!(
+                f,
+                "the compressed backup is not the container the direct reader knows (damaged, cut short, or a form not seen): {what}"
             ),
             Scope::ServerVersion {
                 found: Some((major, build)),
                 expected,
             } => write!(
                 f,
-                "the backup was made by SQL Server of major version {major} (build {build}), and the direct reader is verified with major version {expected} only"
+                "the backup was made by SQL Server of major version {major} (build {build}), and the direct reader is verified with major version {} only",
+                either(expected)
             ),
             Scope::ServerVersion {
                 found: None,
                 expected,
             } => write!(
                 f,
-                "the backup does not say which SQL Server made it in the form that was checked, and the direct reader is verified with major version {expected} only"
+                "the backup does not say which SQL Server made it in the form that was checked, and the direct reader is verified with major version {} only",
+                either(expected)
+            ),
+            Scope::ServerVersionsDiffer { configured, logged } => write!(
+                f,
+                "the configuration stream of the backup names SQL Server of major version {configured} and the header of its log {logged}, and one backup is made by one server"
+            ),
+            Scope::FrameSums { mismatched, read } => write!(
+                f,
+                "the sum in the header does not fit the bytes of {mismatched} of the {read} frames read of the compressed backup; the sum was verified on backups of SQL Server 2022 and 2025 only, so the backup is damaged or its server computes the sum otherwise"
             ),
             Scope::ServerTooOld {
                 found: Some((major, build)),
@@ -156,6 +211,18 @@ impl fmt::Display for Scope {
             Scope::LogWindowLimit { what } => write!(
                 f,
                 "the database was written to while the backup ran, and the window of the transaction log is larger than the direct reader scans: {what}"
+            ),
+            Scope::DataFiles { what } => write!(
+                f,
+                "the database has more than one data file, laid out in a way the direct reader does not read: {what}"
+            ),
+            Scope::DataCompression { what } => write!(
+                f,
+                "the database stores data with row or page compression in a form the direct reader does not decode: {what}"
+            ),
+            Scope::LogReplay { what, .. } => write!(
+                f,
+                "the database was written to while the backup ran, and the direct reader could not replay its transaction log as RESTORE would: {what}"
             ),
         }
     }
@@ -256,6 +323,12 @@ impl Error {
             Error::Limit { what } => Error::Limit {
                 what: format!("{context}: {what}"),
             },
+            Error::Scope(Scope::DataCompression { what }) => Error::Scope(Scope::DataCompression {
+                what: format!("{context}: {what}"),
+            }),
+            Error::Scope(Scope::DataFiles { what }) => Error::Scope(Scope::DataFiles {
+                what: format!("{context}: {what}"),
+            }),
             Error::OutputExists(_)
             | Error::OutputPath(_)
             | Error::Source { .. }
@@ -321,17 +394,30 @@ impl From<bak_pagemap::Error> for Error {
                     "a {what} page that the page map reads for itself does not match its checksum or torn-page bits"
                 ),
             },
-            Map::UnprovenFrame { extent } => Error::NotProven {
+            Map::UnprovenFrame { file, extent } => Error::NotProven {
                 what: format!(
-                    "the backup was made while the database was being written to, and extent {extent} was copied a second time; only its page headers say where it belongs"
+                    "the backup was made while the database was being written to, and extent {} was copied a second time; only its page headers say where it belongs",
+                    show_extent(file, extent)
                 ),
             },
-            Map::UncopiedExtent { extent } => Error::NotProven {
+            Map::UncopiedExtent { file, extent } => Error::NotProven {
                 what: format!(
-                    "the backup lacks pages that the database had allocated (extent {extent}); it was made during an online rebuild of an index, or the file is cut short"
+                    "the backup lacks pages that the database had allocated (extent {}); it was made during an online rebuild of an index, or the file is cut short",
+                    show_extent(file, extent)
                 ),
             },
+            Map::DataFiles(what) => Error::Scope(Scope::DataFiles {
+                what: what.to_owned(),
+            }),
         }
+    }
+}
+
+fn show_extent(file: u16, extent: u32) -> String {
+    if file == bak_pagemap::FIRST_FILE {
+        extent.to_string()
+    } else {
+        format!("{file}:{extent}")
     }
 }
 
@@ -342,7 +428,7 @@ impl From<bak_read::Error> for Error {
             Read::PageMap(error) => Error::from(error),
             Read::Corrupt { page } => Error::Corrupt {
                 page,
-                what: "its checksum or torn-page bits do not match its bytes (that check was verified on pages of SQL Server 2014 and 2022 only, so a good page of another version may fail it)".to_owned(),
+                what: "its checksum or torn-page bits do not match its bytes (that check was verified on pages of SQL Server 2014, 2022 and 2025 only, so a good page of another version may fail it)".to_owned(),
             },
             Read::WrongId {
                 page,
@@ -357,6 +443,9 @@ impl From<bak_read::Error> for Error {
             Read::Unsupported(reason) => Error::Unsupported {
                 reason: reason.to_owned(),
             },
+            Read::Compression(what) => Error::Scope(Scope::DataCompression {
+                what: what.to_owned(),
+            }),
             Read::UnsupportedType { column, type_name } => Error::Unsupported {
                 reason: format!("column {column} has the type {type_name}"),
             },
@@ -550,10 +639,11 @@ pub struct DirectOptions {
     pub config: bak_config_source::Options,
     pub layout_check: LayoutCheck,
     pub cf: CfOptions,
-    pub server_major: Option<u8>,
+    pub server_majors: Option<&'static [u8]>,
     pub refuse_adr: bool,
     pub min_server_major: Option<u8>,
     pub idle_window_first: bool,
+    pub replay: Option<crate::bak_replay::Limits>,
 }
 
 impl Default for DirectOptions {
@@ -564,10 +654,11 @@ impl Default for DirectOptions {
             config: bak_config_source::Options::default(),
             layout_check: LayoutCheck::default(),
             cf: CfOptions::default(),
-            server_major: None,
+            server_majors: None,
             refuse_adr: false,
             min_server_major: None,
             idle_window_first: false,
+            replay: None,
         }
     }
 }
@@ -580,9 +671,20 @@ pub struct MapFacts {
     pub region2_extents: Vec<u32>,
     pub unmarked_region2_extents: Vec<u32>,
     pub uncopied_extents: Vec<u32>,
+    pub other_files: Vec<OtherFileFacts>,
     pub structural_page_checks: PageChecks,
     pub header_checks: HeaderChecks,
     pub layout_checked: Option<LayoutChecked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OtherFileFacts {
+    pub file: u16,
+    pub file_pages: u64,
+    pub region2_extents: Vec<u32>,
+    pub unmarked_region2_extents: Vec<u32>,
+    pub uncopied_extents: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -600,6 +702,7 @@ pub struct BackupFacts {
     pub log_regions_complete: bool,
     pub header: Option<BackupHeader>,
     pub accelerated_recovery: bool,
+    pub frame_sums: Option<bak_compressed::FrameSums>,
 }
 
 pub trait ReadSeek: Read + Seek {}
@@ -627,7 +730,8 @@ pub struct GateFacts<'a> {
     pub backup: &'a BackupFacts,
     pub container: &'a RefCell<dyn ReadSeek + 'a>,
     pub outcome: &'a GateOutcome,
-    pub page_lsn: &'a dyn Fn(u32) -> Result<Option<Lsn>, String>,
+    pub page_lsn: &'a dyn Fn(PagePtr) -> Result<Option<Lsn>, String>,
+    pub replay: Option<&'a Replayed>,
 }
 
 #[derive(Debug, Clone)]
@@ -641,6 +745,7 @@ pub struct DirectReport {
     pub read_set: ReadSet,
     pub dynamic_update: Option<dynamic_update::Summary>,
     pub gate: Option<Proof>,
+    pub replay: Option<crate::bak_replay::Report>,
 }
 
 pub(crate) fn parent(path: &Path) -> &Path {
@@ -649,7 +754,42 @@ pub(crate) fn parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-pub(crate) fn open_source(path: &Path) -> Result<(File, u64), Error> {
+fn compressed_scope(refusal: Refusal) -> Scope {
+    match refusal {
+        Refusal::Encrypted { what } => Scope::Encrypted { what },
+        Refusal::Algorithm { what } => Scope::CompressionAlgorithm { what },
+        Refusal::Damaged { what } => Scope::CompressedDamaged { what },
+    }
+}
+
+pub(crate) fn with_damage<T>(result: Result<T, Error>, probe: &DamageProbe) -> Result<T, Error> {
+    result.map_err(|error| match probe.find() {
+        Some(what) => Error::Scope(Scope::CompressedDamaged { what }),
+        None => error,
+    })
+}
+
+pub(crate) fn damage_probe(backup: &Backup, path: &Path) -> Result<DamageProbe, Error> {
+    backup.damage_probe().map_err(|source| Error::Source {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+pub(crate) fn gate_unless_damaged<'p, G>(
+    probe: &'p DamageProbe,
+    gate: G,
+) -> impl FnOnce(&GateFacts<'_>) -> Result<(), GateRefusal> + 'p
+where
+    G: FnOnce(&GateFacts<'_>) -> Result<(), GateRefusal> + 'p,
+{
+    move |facts| match probe.get() {
+        Some(reason) => Err(GateRefusal { reason }),
+        None => gate(facts),
+    }
+}
+
+pub(crate) fn open_source(path: &Path) -> Result<(Backup, u64), Error> {
     let source_error = |source: io::Error| Error::Source {
         path: path.to_path_buf(),
         source,
@@ -668,7 +808,12 @@ pub(crate) fn open_source(path: &Path) -> Result<(File, u64), Error> {
     if !metadata.is_file() {
         return Err(not_a_file());
     }
-    Ok((file, metadata.len()))
+    let backup = Backup::from_file(file).map_err(|error| match error {
+        OpenError::Io(source) => source_error(source),
+        OpenError::Refused(refusal) => Error::Scope(compressed_scope(refusal)),
+    })?;
+    let bytes = backup.stream_bytes().map_err(source_error)?;
+    Ok((backup, bytes))
 }
 
 fn bytes_at<const N: usize>(
@@ -738,9 +883,15 @@ fn media_family(reader: &mut (impl Read + Seek), size: u64) -> Option<(u16, u32)
     Some((count, member))
 }
 
-const COMPRESSED_MAGIC: &[u8; 8] = b"MSSQLBAK";
-
 fn walk_container(reader: &mut (impl Read + Seek)) -> Option<ContainerWalk> {
+    walk_blocks(reader, false)
+}
+
+pub(crate) fn configured_version(reader: &mut (impl Read + Seek)) -> Option<(u8, u16)> {
+    walk_blocks(reader, true)?.server_version
+}
+
+fn walk_blocks(reader: &mut (impl Read + Seek), head: bool) -> Option<ContainerWalk> {
     const BLOCK_HEADER: u64 = 52;
     const STREAM_HEADER: u64 = 22;
     const MAX_BLOCKS: usize = 1_000_000;
@@ -752,10 +903,27 @@ fn walk_container(reader: &mut (impl Read + Seek)) -> Option<ContainerWalk> {
     let mut collation = None;
     let mut server = None;
     let mut config_seen = false;
-    for _ in 0..MAX_BLOCKS {
+    let mut soft_filemark = None;
+    for block in 0..MAX_BLOCKS {
         let header = bytes_at::<60>(reader, position, size)?;
         let tag: [u8; 4] = header.get(..4)?.try_into().ok()?;
-        let first = u64::from(u16::from_le_bytes([*header.get(8)?, *header.get(9)?]));
+        let first_field = u16::from_le_bytes([*header.get(8)?, *header.get(9)?]);
+        if &tag == b"TAPE" && block == 0 {
+            soft_filemark = bytes_at::<2>(
+                reader,
+                position.checked_add(media::TAPE_SOFT_FILEMARK_AT)?,
+                size,
+            )
+            .and_then(media::soft_filemark_bytes);
+        }
+        if &tag == b"SFMB" {
+            position = position.checked_add(media::filemark_length(first_field, soft_filemark)?)?;
+            if position >= size {
+                return None;
+            }
+            continue;
+        }
+        let first = u64::from(first_field);
         if first < BLOCK_HEADER {
             return None;
         }
@@ -763,20 +931,13 @@ fn walk_container(reader: &mut (impl Read + Seek)) -> Option<ContainerWalk> {
             let word: [u8; 4] = header.get(52..56)?.try_into().ok()?;
             set_attributes = Some(u32::from_le_bytes(word));
         }
-        if &tag == b"ESET" {
+        if &tag == b"ESET" || head && (config_seen || &tag == b"MSDA") {
             return Some(ContainerWalk {
                 checksum_streams: found,
                 set_attributes,
                 collation,
                 server_version: server,
             });
-        }
-        if &tag == b"SFMB" {
-            position = position.checked_add(first)?;
-            if position >= size {
-                return None;
-            }
-            continue;
         }
         let mut stream = position.checked_add(first)?;
         let mut next = None;
@@ -1012,15 +1173,23 @@ where
         path: source.to_path_buf(),
         source: error,
     })?;
-    convert_streams(
-        file,
-        container,
-        file_bytes,
-        (output, staging_dir),
-        options,
-        gate,
-        || staging_file(staging_dir),
+    let probe = damage_probe(&file, source)?;
+    with_damage(
+        convert_streams(
+            file,
+            container,
+            file_bytes,
+            (output, staging_dir),
+            options,
+            gate_unless_damaged(&probe, gate),
+            || staging_file(staging_dir),
+        ),
+        &probe,
     )
+    .map(|mut report| {
+        report.backup.frame_sums = probe.sums();
+        report
+    })
 }
 
 fn convert_streams<R, G, S>(
@@ -1053,11 +1222,13 @@ where
         read_set: gated.read_set,
         dynamic_update,
         gate: gated.proof,
+        replay: gated.replay.map(|replayed| replayed.report),
     })
 }
 
 pub(crate) struct Opened<R: Read + Seek> {
-    pub(crate) reader: PageReader<PageMap<R>>,
+    pub(crate) reader: PageReader<PageOverlay<PageMap<R>>>,
+    pub(crate) replay: Option<Replayed>,
     container: R,
     file_bytes: u64,
     walk: Option<ContainerWalk>,
@@ -1073,6 +1244,7 @@ pub(crate) struct Gated {
     pub(crate) integrity: IntegrityReport,
     pub(crate) read_set: ReadSet,
     pub(crate) proof: Option<Proof>,
+    pub(crate) replay: Option<Replayed>,
 }
 
 pub(crate) fn open_streams<R: Read + Seek>(
@@ -1081,8 +1253,10 @@ pub(crate) fn open_streams<R: Read + Seek>(
     file_bytes: u64,
     options: &DirectOptions,
 ) -> Result<Opened<R>, Error> {
-    if bytes_at::<8>(&mut container, 0, file_bytes).as_ref() == Some(COMPRESSED_MAGIC) {
-        return Err(Error::Scope(Scope::CompressedOrEncrypted));
+    if bytes_at::<8>(&mut container, 0, file_bytes).as_ref() == Some(bak_compressed::MAGIC) {
+        return Err(Error::Scope(Scope::CompressedDamaged {
+            what: "the file was handed to the reader without being unpacked".to_owned(),
+        }));
     }
     if let Some((count, member)) = media_family(&mut container, file_bytes)
         && count > 1
@@ -1094,9 +1268,9 @@ pub(crate) fn open_streams<R: Read + Seek>(
         });
     }
     let walk = walk_container(&mut container);
-    if let Some(expected) = options.server_major {
+    if let Some(expected) = options.server_majors {
         let found = walk.and_then(|walk| walk.server_version);
-        if found.map(|(major, _)| major) != Some(expected) {
+        if !found.is_some_and(|(major, _)| expected.contains(&major)) {
             return Err(Error::Scope(Scope::ServerVersion { found, expected }));
         }
     }
@@ -1106,15 +1280,38 @@ pub(crate) fn open_streams<R: Read + Seek>(
             return Err(Error::Scope(Scope::ServerTooOld { found, oldest }));
         }
     }
+    let mut busy = false;
     if options.idle_window_first
         && let Ok(early) = media::inspect_checked(&mut container)
     {
         if let Some(refusal) = not_a_database_backup(early.regions.len(), walk.as_ref()) {
             return Err(refusal);
         }
-        crate::bak_idle::window_first(&mut container, &early).map_err(Error::Scope)?;
+        if let (Some(expected), Some((configured, _)), Some(header)) = (
+            options.server_majors,
+            walk.and_then(|walk| walk.server_version),
+            early.header.as_ref(),
+        ) && expected.contains(&header.software.major)
+            && header.software.major != configured
+        {
+            return Err(Error::Scope(Scope::ServerVersionsDiffer {
+                configured,
+                logged: header.software.major,
+            }));
+        }
+        busy = crate::bak_idle::window_first(&mut container, &early, options.replay.is_some())
+            .map_err(Error::Scope)?
+            == crate::bak_idle::Window::Busy;
     }
-    let map = PageMap::open_with(pages, options.map_limits, options.open)
+    let open = if busy {
+        options
+            .open
+            .accepting_unmarked_frames()
+            .accepting_uncopied_extents()
+    } else {
+        options.open
+    };
+    let mut map = PageMap::open_with(pages, options.map_limits, open)
         .map_err(|error| open_error(error, &mut container, walk.as_ref()))?;
     let media = media::inspect_checked(&mut container)?;
     if let Some(refusal) = not_a_database_backup(media.regions.len(), walk.as_ref()) {
@@ -1132,13 +1329,27 @@ pub(crate) fn open_streams<R: Read + Seek>(
     let names = collation.map_or(bak_config_source::Names::Unknown, |id| {
         bak_config_source::Names::from_collation_id(id)
     });
-    let mut reader = PageReader::new(map);
+    let (source, replay) = match options.replay {
+        Some(limits) if busy => {
+            if options.refuse_adr
+                && crate::bak_catalog::accelerated_recovery(&mut PageReader::new(&mut map))?
+            {
+                return Err(Error::Scope(Scope::Adr));
+            }
+            let (overlay, replayed) =
+                crate::bak_replay::replay(&mut container, &media, map, limits)?;
+            (overlay, Some(replayed))
+        }
+        _ => (PageOverlay::new(map), None),
+    };
+    let mut reader = PageReader::new(source);
     let accelerated_recovery = crate::bak_catalog::accelerated_recovery(&mut reader)?;
     if options.refuse_adr && accelerated_recovery {
         return Err(Error::Scope(Scope::Adr));
     }
     Ok(Opened {
         reader,
+        replay,
         container,
         file_bytes,
         walk,
@@ -1156,6 +1367,7 @@ impl<R: Read + Seek> Opened<R> {
     {
         let Opened {
             reader,
+            replay,
             container,
             file_bytes,
             walk,
@@ -1164,12 +1376,13 @@ impl<R: Read + Seek> Opened<R> {
             accelerated_recovery,
             ..
         } = self;
-        let (mut page_map, integrity, read_set) = reader.into_parts();
+        let (overlay, integrity, read_set) = reader.into_parts();
+        let mut page_map = overlay.into_source();
 
         let backup = BackupFacts {
             file_bytes,
             log_bytes: media.log_bytes,
-            log_read: false,
+            log_read: replay.is_some(),
             checksum_streams: walk.map(|walk| walk.checksum_streams),
             set_attributes: walk.and_then(|walk| walk.set_attributes),
             data_streams: media.regions.len(),
@@ -1179,6 +1392,7 @@ impl<R: Read + Seek> Opened<R> {
             log_regions_complete: media.log_regions_complete,
             header: media.header,
             accelerated_recovery,
+            frame_sums: None,
         };
         let mut map = MapFacts {
             file_pages: page_map.file_pages(),
@@ -1186,6 +1400,18 @@ impl<R: Read + Seek> Opened<R> {
             region2_extents: page_map.region2_extents().to_vec(),
             unmarked_region2_extents: page_map.region2_unmarked_extents().to_vec(),
             uncopied_extents: page_map.uncopied_extents().to_vec(),
+            other_files: page_map
+                .data_files()
+                .into_iter()
+                .filter(|file| *file != bak_pagemap::FIRST_FILE)
+                .map(|file| OtherFileFacts {
+                    file,
+                    file_pages: page_map.file_pages_in(file),
+                    region2_extents: page_map.region2_extents_in(file).to_vec(),
+                    unmarked_region2_extents: page_map.region2_unmarked_extents_in(file).to_vec(),
+                    uncopied_extents: page_map.uncopied_extents_in(file).to_vec(),
+                })
+                .collect(),
             structural_page_checks: page_map.structural_page_checks(),
             header_checks: page_map.mtf_header_checks(),
             layout_checked: None,
@@ -1204,9 +1430,12 @@ impl<R: Read + Seek> Opened<R> {
             });
         }
         let pages = RefCell::new(page_map);
-        let header_of = |page: u32| -> Result<Option<Lsn>, String> {
+        let header_of = |at: PagePtr| -> Result<Option<Lsn>, String> {
             let mut bytes = [0_u8; 8192];
-            match pages.borrow_mut().read_page(page, &mut bytes) {
+            match pages
+                .borrow_mut()
+                .read_page_in(at.file, at.page, &mut bytes)
+            {
                 Ok(Some(_)) => page_lsn(&bytes)
                     .map(Some)
                     .ok_or_else(|| "the page is cut off".to_owned()),
@@ -1224,6 +1453,7 @@ impl<R: Read + Seek> Opened<R> {
             container: &container,
             outcome: &outcome,
             page_lsn: &header_of,
+            replay: replay.as_ref(),
         })
         .map_err(Error::Gate)?;
         Ok(Gated {
@@ -1232,6 +1462,7 @@ impl<R: Read + Seek> Opened<R> {
             integrity,
             read_set,
             proof: outcome.take(),
+            replay,
         })
     }
 }

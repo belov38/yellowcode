@@ -255,6 +255,11 @@ pub(crate) fn is_result(v: &Value) -> bool {
         .is_some_and(|o| o.as_any().is::<ResultObject>())
 }
 
+pub(crate) fn data_of(v: &Value) -> Option<Rc<ResultData>> {
+    let o = v.as_object()?;
+    Some(o.as_any().downcast_ref::<ResultObject>()?.data.clone())
+}
+
 pub(crate) fn from_data(data: Rc<ResultData>) -> CallResult<Value> {
     Ok(Value::Object(Rc::new(ResultObject {
         ty: columns::idx("QueryResult")?,

@@ -121,12 +121,23 @@ pub struct Package {
     pub attribute_qualified: bool,
     pub types: Vec<TypeDef>,
     pub anonymous_types: Vec<usize>,
+    pub from_schema: bool,
     pub globals: Vec<Property>,
 }
 
 impl Package {
     pub fn named_type_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.types.len()).filter(|i| !self.anonymous_types.contains(i))
+        let mut named: Vec<(bool, &str, usize)> = self
+            .types
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.anonymous_types.contains(i))
+            .map(|(i, t)| (matches!(t, TypeDef::Object(_)), t.name().name.as_str(), i))
+            .collect();
+        if self.from_schema {
+            named.sort_unstable();
+        }
+        named.into_iter().map(|(_, _, i)| i)
     }
 }
 

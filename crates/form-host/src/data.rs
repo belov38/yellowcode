@@ -15,6 +15,7 @@ use crate::names::{own, own_index, refuse, same, type_idx};
 
 pub(crate) const STRUCT: &str = "ДанныеФормыСтруктура";
 pub(crate) const COLL: &str = "ДанныеФормыКоллекция";
+const SET: &str = "ДанныеФормыСтруктураСКоллекцией";
 pub(crate) const ROW: &str = "ДанныеФормыЭлементКоллекции";
 pub(crate) const TREE: &str = "ДанныеФормыДерево";
 pub(crate) const TREE_ROW: &str = "ДанныеФормыЭлементДерева";
@@ -51,11 +52,18 @@ impl Fields {
     pub(crate) fn value(&self, name: &str) -> Option<Value> {
         self.find(name).and_then(|i| self.get(i))
     }
+    fn take(&self, name: &str) {
+        let old = self.find(name).map(|i| self.0.borrow_mut().remove(i));
+        drop(old);
+    }
     pub(crate) fn snapshot(&self) -> Vec<(String, Value)> {
         self.0.borrow().clone()
     }
     fn names(&self) -> Vec<String> {
         self.0.borrow().iter().map(|(n, _)| n.clone()).collect()
+    }
+    fn name_at(&self, i: usize) -> Option<String> {
+        self.0.borrow().get(i).map(|(n, _)| n.clone())
     }
     fn replace(&self, fields: Vec<(String, Value)>) {
         let old = std::mem::replace(&mut *self.0.borrow_mut(), fields);
@@ -68,6 +76,16 @@ pub struct FormStruct {
     pub(crate) fields: Fields,
     origin: RefCell<Option<Value>>,
     refusal: RefCell<Option<Exception>>,
+    metadata: RefCell<Option<Value>>,
+    types: RefCell<Vec<(String, Option<bsl_stdlib::TypeDescription>)>>,
+    held: RefCell<HeldRecord>,
+}
+
+#[derive(Clone, Default)]
+enum HeldRecord {
+    #[default]
+    Shown,
+    Key(Vec<(String, Value)>),
 }
 
 thread_local! {
@@ -119,12 +137,13 @@ fn exchanges(order: &[usize]) -> u64 {
 }
 
 pub struct FormColl {
-    t: TypeIdx,
+    t: Cell<TypeIdx>,
     me: Weak<FormColl>,
     columns: RefCell<Vec<String>>,
     defaults: RefCell<Vec<Value>>,
     types: RefCell<Vec<(String, Value)>>,
     section_types: RefCell<Vec<(String, Value)>>,
+    wide_types: RefCell<Vec<(String, Rc<crate::open::WideType>)>>,
     rows: Rc<RefCell<Vec<Rc<FormRow>>>>,
     view: RefCell<Option<Rc<FormColl>>>,
     ids: Rc<Cell<i64>>,
@@ -134,6 +153,8 @@ pub struct FormColl {
     section: Cell<bool>,
     nested: RefCell<Vec<(String, Columns)>>,
     changes: Cell<Changes>,
+    members: Fields,
+    record_set: RefCell<Option<(String, bool)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +183,8 @@ type Columns = Vec<(String, Value)>;
 
 const LINE_NUMBER: MemberId = MemberId(u32::MAX);
 
+const SOURCE_LINE_NUMBER: MemberId = MemberId(u32::MAX - 1);
+
 const LINE: &str = "НомерСтроки";
 const SOURCE_LINE: &str = "ИсходныйНомерСтроки";
 
@@ -180,7 +203,16 @@ pub(crate) fn new_struct(fields: Vec<(String, Value)>, origin: Option<Value>) ->
         fields: Fields(RefCell::new(fields)),
         origin: RefCell::new(origin),
         refusal: RefCell::new(None),
+        metadata: RefCell::new(None),
+        types: RefCell::new(Vec::new()),
+        held: RefCell::new(HeldRecord::Shown),
     })
+}
+
+pub(crate) fn given_struct(fields: Vec<(String, Value)>, refusal: Exception) -> Rc<FormStruct> {
+    let s = new_struct(fields, None);
+    *s.refusal.borrow_mut() = Some(refusal);
+    s
 }
 
 pub(crate) fn new_coll_with(columns: Vec<(String, Value)>, tree: bool) -> Rc<FormColl> {
@@ -200,18 +232,64 @@ impl FormColl {
         *self.types.borrow_mut() = types;
     }
 
+    pub(crate) fn set_wide_types(&self, types: Vec<(String, Rc<crate::open::WideType>)>) {
+        *self.wide_types.borrow_mut() = types;
+    }
+
+    pub(crate) fn add_wide_type(&self, name: &str, ty: Rc<crate::open::WideType>) {
+        self.wide_types.borrow_mut().push((name.to_string(), ty));
+    }
+
+    fn value_types(
+        &self,
+        ex: &mut Execution,
+        columns: &[String],
+    ) -> Result<Vec<(String, Value)>, Exception> {
+        let mut types = self.types.borrow().clone();
+        types.extend(self.section_types.borrow().iter().cloned());
+        let wide = self.wide_types.borrow().clone();
+        for (name, ty) in wide {
+            let wanted = columns.iter().any(|c| same(c, &name));
+            if wanted
+                && !types.iter().any(|(n, _)| same(n, &name))
+                && let Some(t) = crate::open::wide_description(ex, &ty)?
+            {
+                types.push((name, t));
+            }
+        }
+        Ok(types)
+    }
+
+    pub(crate) fn add_column_type(&self, name: &str, ty: Value) {
+        let mut types = self.types.borrow_mut();
+        types.retain(|(n, _)| !same(n, name));
+        types.push((name.to_string(), ty));
+    }
+
     fn column_type(&self, name: &str) -> Option<bsl_stdlib::TypeDescription> {
-        let own = self
-            .types
-            .borrow()
-            .iter()
-            .find(|(n, _)| same(n, name))
-            .and_then(|(_, t)| bsl_stdlib::type_description_of(t));
+        let of = |types: &[(String, Value)]| {
+            types
+                .iter()
+                .find(|(n, _)| same(n, name))
+                .and_then(|(_, t)| bsl_stdlib::type_description_of(t))
+        };
+        let own = of(&self.types.borrow()).or_else(|| of(&self.section_types.borrow()));
         own.or_else(|| {
             let row = self.parent.as_ref()?.upgrade()?;
             row.owner.upgrade()?.column_type(name)
         })
     }
+}
+
+fn number_type(ex: &mut Execution, digits: i64) -> Result<Value, Exception> {
+    let q = ex.construct_by_name(
+        "КвалификаторыЧисла",
+        &mut [Arg::Val(Value::from(digits)), Arg::Val(Value::from(0i64))],
+    )?;
+    ex.construct_by_name(
+        "ОписаниеТипов",
+        &mut [Arg::Val(Value::from("Число")), Arg::Val(q)],
+    )
 }
 
 fn coll_in(
@@ -223,16 +301,17 @@ fn coll_in(
     parent: Option<Weak<FormRow>>,
 ) -> Rc<FormColl> {
     Rc::new_cyclic(|me| FormColl {
-        t: type_idx(match (tree, parent.is_none()) {
+        t: Cell::new(type_idx(match (tree, parent.is_none()) {
             (false, _) => COLL,
             (true, true) => TREE,
             (true, false) => TREE_ITEMS,
-        }),
+        })),
         me: me.clone(),
         columns: RefCell::new(columns),
         defaults: RefCell::new(defaults),
         types: RefCell::new(Vec::new()),
         section_types: RefCell::new(Vec::new()),
+        wide_types: RefCell::new(Vec::new()),
         rows: Rc::new(RefCell::new(Vec::new())),
         view: RefCell::new(None),
         ids,
@@ -242,7 +321,72 @@ fn coll_in(
         section: Cell::new(false),
         nested: RefCell::new(Vec::new()),
         changes: Cell::new(UNCHANGED),
+        members: Fields(RefCell::new(Vec::new())),
+        record_set: RefCell::new(None),
     })
+}
+
+pub(crate) fn new_set(
+    columns: Vec<(String, Value)>,
+    members: Vec<(String, Value)>,
+) -> Rc<FormColl> {
+    let c = new_coll_with(columns, false);
+    c.members.replace(members);
+    c.t.set(type_idx(SET));
+    c
+}
+
+impl FormColl {
+    pub(crate) fn mark_record_set(&self, name: String, subordinate: bool) {
+        self.section.set(subordinate);
+        *self.record_set.borrow_mut() = Some((name, subordinate));
+    }
+    pub(crate) fn record_set(&self) -> Option<String> {
+        self.record_set.borrow().as_ref().map(|(n, _)| n.clone())
+    }
+    fn has_source_line(&self) -> bool {
+        self.section.get() || self.record_set.borrow().is_some()
+    }
+    pub(crate) fn member(&self, name: &str) -> Option<Value> {
+        self.members.value(name)
+    }
+    pub(crate) fn members(&self) -> Vec<(String, Value)> {
+        self.members.snapshot()
+    }
+    pub(crate) fn shared(&self) -> Option<Rc<FormColl>> {
+        self.me.upgrade()
+    }
+    pub(crate) fn take(&self, other: &FormColl) {
+        self.clear();
+        copy_rows(self, other.rows());
+        self.members.replace(other.members.snapshot());
+        self.changes.set(Changes {
+            clears: self.changes.get().clears,
+            ..other.changes.get()
+        });
+    }
+}
+
+impl FormStruct {
+    pub(crate) fn type_fields(&self, names: &[&str], ty: &bsl_stdlib::TypeDescription) {
+        let mut types = self.types.borrow_mut();
+        types.extend(names.iter().map(|n| (n.to_string(), Some(ty.clone()))));
+    }
+    pub(crate) fn field(&self, name: &str) -> Option<Value> {
+        self.fields.value(name)
+    }
+}
+
+impl FormRow {
+    pub(crate) fn set_source_line(&self, n: i64) {
+        self.source_line.set(n);
+    }
+    pub(crate) fn values(&self) -> Vec<(String, Value)> {
+        self.fields.snapshot()
+    }
+    fn has_source_line(&self) -> bool {
+        self.owner.upgrade().is_some_and(|c| c.has_source_line())
+    }
 }
 
 impl FormColl {
@@ -257,6 +401,35 @@ impl FormColl {
             if let Some(c) = &r.children {
                 c.add_column(name, default.clone());
             }
+        }
+    }
+
+    pub(crate) fn column_values(&self, name: &str) -> Vec<Value> {
+        (self.rows.borrow().iter())
+            .map(|r| r.fields.value(name).unwrap_or_default())
+            .collect()
+    }
+
+    pub(crate) fn set_column(&self, name: &str, values: Vec<Value>) {
+        for (r, v) in self.rows.borrow().iter().zip(values) {
+            r.put(name, v);
+        }
+    }
+
+    pub(crate) fn remove_column(&self, name: &str) {
+        let at = self.columns.borrow().iter().position(|c| same(c, name));
+        let Some(i) = at else {
+            return;
+        };
+        self.columns.borrow_mut().remove(i);
+        let old = {
+            let mut defaults = self.defaults.borrow_mut();
+            (i < defaults.len()).then(|| defaults.remove(i))
+        };
+        drop(old);
+        self.types.borrow_mut().retain(|(n, _)| !same(n, name));
+        for r in self.rows.borrow().iter() {
+            r.fields.take(name);
         }
     }
 
@@ -391,12 +564,16 @@ impl FormColl {
     }
     pub(crate) fn move_row(&self, i: usize, delta: i64) -> bool {
         let mut rows = self.rows.borrow_mut();
-        let to = i as i64 + delta;
-        if i >= rows.len() || to < 0 || to as usize >= rows.len() {
+        let to = i64::try_from(i)
+            .ok()
+            .and_then(|i| i.checked_add(delta))
+            .and_then(|to| usize::try_from(to).ok())
+            .filter(|to| *to < rows.len());
+        let Some(to) = to.filter(|_| i < rows.len()) else {
             return false;
-        }
+        };
         let r = rows.remove(i);
-        rows.insert(to as usize, r);
+        rows.insert(to, r);
         self.log(TreeOp::Other);
         if delta != 0 {
             self.changed_whole();
@@ -429,12 +606,13 @@ impl FormColl {
             return v.clone();
         }
         let v = Rc::new_cyclic(|me| FormColl {
-            t: type_idx(TREE_ITEMS),
+            t: Cell::new(type_idx(TREE_ITEMS)),
             me: me.clone(),
             columns: RefCell::new(self.columns.borrow().clone()),
             defaults: RefCell::new(self.defaults.borrow().clone()),
             types: RefCell::new(self.types.borrow().clone()),
             section_types: RefCell::new(self.section_types.borrow().clone()),
+            wide_types: RefCell::new(self.wide_types.borrow().clone()),
             rows: self.rows.clone(),
             view: RefCell::new(None),
             ids: self.ids.clone(),
@@ -444,6 +622,8 @@ impl FormColl {
             section: Cell::new(false),
             nested: RefCell::new(self.nested.borrow().clone()),
             changes: Cell::new(UNCHANGED),
+            members: Fields(RefCell::new(Vec::new())),
+            record_set: RefCell::new(None),
         });
         *self.view.borrow_mut() = Some(v.clone());
         v
@@ -573,6 +753,135 @@ const FIELD: MemberKind = MemberKind::Property {
     writable: true,
 };
 
+fn property(ex: &mut Execution, fields: &Fields, args: &mut [Arg]) -> CallResult<Value> {
+    let name = args::text(ex, args, 0)?;
+    let found = fields.value(name.trim());
+    let has = found.is_some();
+    if let Some(Arg::Place(p)) = args.get(1) {
+        p.set(ex, found.unwrap_or_default())?;
+    }
+    Ok(Value::Bool(has))
+}
+
+impl FormStruct {
+    fn typed(&self, ex: &mut Execution, name: &str, v: Value) -> Result<Value, Exception> {
+        if self
+            .fields
+            .value(name)
+            .is_some_and(|now| is_form_data(&now))
+        {
+            return Ok(v);
+        }
+        let known = self
+            .types
+            .borrow()
+            .iter()
+            .find(|(n, _)| same(n, name))
+            .map(|(_, t)| t.clone());
+        let td = match known {
+            Some(t) => t,
+            None => {
+                let t = self.field_type(ex, name)?;
+                self.types.borrow_mut().push((name.to_string(), t.clone()));
+                t
+            }
+        };
+        match td {
+            Some(td) => Ok(crate::assign::to_field_type(ex, &td, v)?),
+            None => Ok(v),
+        }
+    }
+
+    fn field_type(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<bsl_stdlib::TypeDescription>, Exception> {
+        let given = self.metadata.borrow().clone();
+        let origin = self.origin.borrow().clone();
+        let md = match (given, origin) {
+            (Some(md), _) => Some(md),
+            (None, Some(v)) => object_metadata(ex, &v)?,
+            (None, None) => None,
+        };
+        let Some(md) = md else {
+            return Ok(None);
+        };
+        let ty = match attribute_type(ex, &md, name)? {
+            Some(t) => Some(t),
+            None => {
+                let all = ex.global_property("Метаданные")?;
+                member_named(ex, &all, "ОбщиеРеквизиты", name)?
+            }
+        };
+        Ok(ty
+            .as_ref()
+            .and_then(bsl_stdlib::type_description_of)
+            .filter(|td| {
+                !td.types()
+                    .contains(&crate::names::type_id("ХранилищеЗначения"))
+            }))
+    }
+}
+
+fn given<T>(r: Result<T, Exception>) -> Result<Option<T>, Exception> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e @ Exception::Fatal(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+fn object_metadata(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Exception> {
+    let register = applied_name(ex, v)
+        .as_deref()
+        .and_then(|n| n.strip_prefix("РегистрСведенийМенеджерЗаписи."))
+        .map(str::to_string);
+    let Some(register) = register else {
+        return given(ex.call_method(v, "Метаданные", &mut [], true));
+    };
+    let md = ex.global_property("Метаданные")?;
+    let Some(all) = given(ex.get_member(&md, "РегистрыСведений"))? else {
+        return Ok(None);
+    };
+    given(ex.get_member(&all, &register))
+}
+
+fn attribute_type(ex: &mut Execution, md: &Value, name: &str) -> Result<Option<Value>, Exception> {
+    for coll in [
+        "Реквизиты",
+        "Измерения",
+        "Ресурсы",
+        "СтандартныеРеквизиты",
+        "ПризнакиУчета",
+        "РеквизитыАдресации",
+    ] {
+        if let Some(t) = member_named(ex, md, coll, name)? {
+            return Ok(Some(t));
+        }
+    }
+    Ok(None)
+}
+
+fn member_named(
+    ex: &mut Execution,
+    md: &Value,
+    coll: &str,
+    name: &str,
+) -> Result<Option<Value>, Exception> {
+    let Some(Value::Object(all)) = given(ex.get_member(md, coll))? else {
+        return Ok(None);
+    };
+    for a in given(rows_of(ex, &all))?.unwrap_or_default() {
+        if let Some(Value::String(n)) = given(ex.get_member(&a, "Имя"))?
+            && same(&n.to_string_lossy(), name)
+        {
+            return given(ex.get_member(&a, "Тип"));
+        }
+    }
+    Ok(None)
+}
+
 impl HostObject for FormStruct {
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.t)
@@ -598,19 +907,20 @@ impl HostObject for FormStruct {
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         fields_get(&self.fields, self.t, m)
     }
-    fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        if let Some(now) = own_index(m).and_then(|i| self.fields.get(i)) {
+            keeps_form_data(ex, &now)?;
+        }
+        let name = own_index(m).and_then(|i| self.fields.name_at(i));
+        let v = match name {
+            Some(n) => self.typed(ex, &n, v)?,
+            None => v,
+        };
         fields_set(&self.fields, self.t, m, v)
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         match crate::names::member_ru(self.t, m).unwrap_or("") {
-            "Свойство" => {
-                let name = args::text(ex, args, 0)?;
-                let found = self.fields.value(&name);
-                if let (Some(v), Some(Arg::Place(p))) = (&found, args.get(1)) {
-                    p.set(ex, v.clone())?;
-                }
-                Ok(Value::Bool(found.is_some()))
-            }
+            "Свойство" => property(ex, &self.fields, args),
             _ => Err(refuse(self.t, m).into()),
         }
     }
@@ -626,6 +936,10 @@ impl HostObject for FormStruct {
         let name = key_name(ex, key)?;
         match self.fields.find(&name) {
             Some(i) => {
+                if let Some(now) = self.fields.get(i) {
+                    keeps_form_data(ex, &now)?;
+                }
+                let v = self.typed(ex, &name, v)?;
                 self.fields.set(i, v);
                 Ok(())
             }
@@ -634,6 +948,30 @@ impl HostObject for FormStruct {
                 .into()),
         }
     }
+}
+
+pub(crate) fn keeps_form_data(ex: &Execution, now: &Value) -> CallResult<()> {
+    let Some(o) = now.as_object() else {
+        return Ok(());
+    };
+    if o.as_any().is::<FormStruct>()
+        || o.as_any().is::<FormColl>()
+        || applied_name(ex, now).is_some_and(|n| n.contains("НаборЗаписей."))
+    {
+        return Err(HostError::text(
+            "Нельзя изменять поле, содержащее объект данных формы",
+            "Cannot modify the field that contains the form data object",
+        )
+        .into());
+    }
+    if crate::items::is_dynamic_list(now) {
+        return Err(HostError::text(
+            "Нельзя устанавливать значение реквизиту формы типа ДинамическийСписок",
+            "Cannot set the value of the form attribute of the DynamicList type",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn key_name(_ex: &mut Execution, key: &Value) -> CallResult<String> {
@@ -661,9 +999,6 @@ impl FormColl {
             let c = self.column_of(name)?;
             if !plain(&c) {
                 continue;
-            }
-            if out.contains(&c) {
-                return Err(HostError::not_implemented(COLL, "Выгрузить (повтор колонки)").into());
             }
             out.push(c);
         }
@@ -721,6 +1056,26 @@ impl FormColl {
         Ok(())
     }
 
+    fn shift(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
+        let mut number = |n: usize| -> CallResult<i64> {
+            let v = bsl_stdlib::bind::arg_number_or_mismatch(ex, args.get(n), n + 1)?;
+            Ok(v.trunc_to_i64_saturating())
+        };
+        let (at, offset) = (number(0)?, number(1)?);
+        let from = usize::try_from(at)
+            .ok()
+            .filter(|i| *i < self.len())
+            .ok_or_else(|| crate::form::bad_param(1))?;
+        if offset == 0 {
+            return Ok(());
+        }
+        if !self.move_row(from, offset) {
+            return Err(crate::form::bad_param(2).into());
+        }
+        count_uo_ops(1);
+        Ok(())
+    }
+
     fn find_rows(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         let filter = args::value(ex, args, 0)?;
         let found = self.matching(ex, &filter)?;
@@ -762,7 +1117,8 @@ impl FormColl {
     fn unloaded(&self) -> Vec<String> {
         let own = self.columns.borrow();
         if !self.section.get() {
-            return own.clone();
+            let source = self.has_source_line().then(|| SOURCE_LINE.to_string());
+            return own.iter().cloned().chain(source).collect();
         }
         std::iter::once(LINE)
             .chain(
@@ -773,6 +1129,48 @@ impl FormColl {
             .chain(std::iter::once(SOURCE_LINE))
             .map(str::to_string)
             .collect()
+    }
+
+    pub(crate) fn section_attributes(
+        &self,
+        ex: &mut Execution,
+        own: &[(String, String)],
+        added: &[(String, String)],
+    ) -> CallResult<Vec<(String, String, Option<Value>)>> {
+        let mut types = self.types.borrow().clone();
+        types.extend(self.section_types.borrow().iter().cloned());
+        let mut out = vec![(LINE.to_string(), "N".to_string(), Some(number_type(ex, 9)?))];
+        let mut totals = Vec::new();
+        for c in self.unloaded() {
+            if c == LINE || c == SOURCE_LINE {
+                continue;
+            }
+            let titled = |of: &[(String, String)]| {
+                of.iter().find(|(n, _)| same(n, &c)).map(|(_, t)| t.clone())
+            };
+            let title = titled(own);
+            let ty = types
+                .iter()
+                .find(|(n, _)| same(n, &c))
+                .map(|(_, t)| t.clone());
+            let number = ty
+                .as_ref()
+                .and_then(bsl_stdlib::type_description_of)
+                .is_some_and(|t| t.types() == [TypeId::NUMBER]);
+            if number && let Some(t) = &title {
+                totals.push((format!("Итог{c}"), format!("{t} (итог)"), ty.clone()));
+            }
+            let title = title.or_else(|| titled(added)).unwrap_or_default();
+            out.push((c, title, ty));
+        }
+        let count = number_type(ex, 10)?;
+        out.push((
+            "КоличествоСтрок".to_string(),
+            "Количество строк".to_string(),
+            Some(count),
+        ));
+        out.extend(totals);
+        Ok(out)
     }
 
     fn column_of(&self, name: &str) -> CallResult<String> {
@@ -786,7 +1184,7 @@ impl FormColl {
         if self.section.get() && name == LINE {
             return Value::from(i64::try_from(at).map_or(0, |i| i + 1));
         }
-        if self.section.get() && name == SOURCE_LINE {
+        if self.has_source_line() && name == SOURCE_LINE {
             return Value::from(row.source_line.get());
         }
         row.value(name).unwrap_or_default()
@@ -799,13 +1197,12 @@ impl FormColl {
         let columns = self.columns_of(&list)?;
         let table = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
         let cols = ex.get_member(&table, "Колонки")?;
-        let mut types = self.types.borrow().clone();
-        types.extend(self.section_types.borrow().iter().cloned());
-        for c in &columns {
+        let types = self.value_types(ex, &columns)?;
+        for (k, c) in columns.iter().enumerate() {
             let mut args = vec![Arg::Val(Value::from(c.as_str()))];
             if let Some((_, t)) = types.iter().find(|(n, _)| same(n, c)) {
                 args.push(Arg::Val(t.clone()));
-            } else if self.section.get() && (c == LINE || c == SOURCE_LINE) {
+            } else if self.has_source_line() && (c == LINE || c == SOURCE_LINE) {
                 let number = ex.call_global("Тип", &mut [Arg::Val(Value::from("Число"))])?;
                 let list = ex.construct_by_name("Массив", &mut [])?;
                 ex.call_method(&list, "Добавить", &mut [Arg::Val(number)], false)?;
@@ -817,18 +1214,59 @@ impl FormColl {
             }
             args.push(Arg::Val(Value::from("")));
             args.push(Arg::Val(Value::from(20i64)));
-            ex.call_method(&cols, "Добавить", &mut args, false)?;
+            if columns[..k].contains(c) {
+                bsl_stdlib::add_repeated_column(ex, &cols, &mut args)?;
+            } else {
+                ex.call_method(&cols, "Добавить", &mut args, false)?;
+            }
         }
         for at in picked {
             let row = ex.call_method(&table, "Добавить", &mut [], true)?;
             let Some((at, r)) = at.and_then(|at| Some((at, self.row(at)?))) else {
                 continue;
             };
-            for c in &columns {
-                ex.set_member(&row, c, self.cell(&r, at, c))?;
+            for (k, c) in columns.iter().enumerate() {
+                let v = self.cell(&r, at, c);
+                if columns[..k].contains(c) {
+                    ex.index_set(&row, &Value::from(k as i64), v)?;
+                } else {
+                    ex.set_member(&row, c, v)?;
+                }
             }
         }
         Ok(table)
+    }
+
+    fn total(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let name = match args::value(ex, args, 0)? {
+            Value::String(s) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        let column = self.column_of(&name)?;
+        let mut sum = Value::from(0i64);
+        if self.section.get() && (column == LINE || column == SOURCE_LINE) {
+            return Ok(sum);
+        }
+        let ty = self
+            .types
+            .borrow()
+            .iter()
+            .chain(self.section_types.borrow().iter())
+            .find(|(n, _)| same(n, &column))
+            .and_then(|(_, t)| bsl_stdlib::type_description_of(t))
+            .ok_or_else(|| HostError::not_implemented(COLL, "Итог (колонка без типа)"))?;
+        if ty.types() != [TypeId::NUMBER] {
+            return Ok(sum);
+        }
+        let rows = self.rows.borrow().clone();
+        for (at, row) in rows.iter().enumerate() {
+            ex.charge(1)?;
+            let cell = self.cell(row, at, &column);
+            if matches!(cell, Value::Number(_)) {
+                sum = bsl_vm::ops::binary(ex, bsl_vm::ops::BinOp::Add, &sum, &cell)?;
+            }
+        }
+        Ok(sum)
     }
 
     fn rows_given(&self, ex: &mut Execution, which: &Value) -> CallResult<Vec<Option<usize>>> {
@@ -873,7 +1311,7 @@ impl FormColl {
 
     fn load(&self, ex: &mut Execution, table: &Value) -> Result<(), Exception> {
         let cols = ex.get_member(table, "Колонки")?;
-        let mut taken = Vec::new();
+        let mut taken: Vec<(String, Option<i64>)> = Vec::new();
         for c in self.columns.borrow().iter() {
             let found = ex.call_method(
                 &cols,
@@ -882,7 +1320,9 @@ impl FormColl {
                 true,
             )?;
             if !matches!(found, Value::Undefined) {
-                taken.push(c.clone());
+                taken.push((c.clone(), None));
+            } else if let Some(i) = unfound_column(ex, &cols, c)? {
+                taken.push((c.clone(), Some(i)));
             }
         }
         let n = match ex.call_method(table, "Количество", &mut [], true)? {
@@ -898,8 +1338,13 @@ impl FormColl {
                 true,
             )?;
             let row = self.add(None);
-            for c in &taken {
-                let v = ex.get_member(&src, c)?;
+            for (c, by_number) in &taken {
+                let v = match by_number {
+                    None => ex.get_member(&src, c)?,
+                    Some(i) => {
+                        ex.call_method(&src, "Получить", &mut [Arg::Val(Value::from(*i))], true)?
+                    }
+                };
                 if let Some(Value::Object(o)) = row.fields.value(c)
                     && let Some(nested) = o.as_any().downcast_ref::<FormColl>()
                     && self.nested_coll(c).is_some()
@@ -909,6 +1354,7 @@ impl FormColl {
                     }
                     continue;
                 }
+                let v = row.typed(ex, c, v)?;
                 row.put(c, v);
             }
         }
@@ -916,26 +1362,56 @@ impl FormColl {
     }
 }
 
+fn unfound_column(ex: &mut Execution, cols: &Value, name: &str) -> Result<Option<i64>, Exception> {
+    let n = match ex.call_method(cols, "Количество", &mut [], true)? {
+        Value::Number(n) => n.trunc_to_i64_saturating(),
+        _ => 0,
+    };
+    let folded = bsl_prim::fold_name(name);
+    for i in 0..n {
+        let col = ex.call_method(cols, "Получить", &mut [Arg::Val(Value::from(i))], true)?;
+        if let Value::String(own) = ex.get_member(&col, "Имя")?
+            && bsl_prim::fold_name(&own.to_string_lossy()) == folded
+        {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
 impl HostObject for FormColl {
     fn type_id(&self) -> TypeId {
-        TypeId::of_catalog(self.t)
+        TypeId::of_catalog(self.t.get())
     }
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        fields_member(&self.members, name)
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        own_index(m).map(|_| MemberKind::Property {
+            readable: true,
+            writable: false,
+        })
+    }
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
-        Err(refuse(self.t, m).into())
+        if let Some(v) = own_index(m).and_then(|i| self.members.get(i)) {
+            return Ok(v);
+        }
+        Err(refuse(self.t.get(), m).into())
     }
     fn set(&self, _ex: &mut Execution, m: MemberId, _v: Value) -> CallResult<()> {
-        Err(refuse(self.t, m).into())
+        Err(refuse(self.t.get(), m).into())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
-        let name = crate::names::member_ru(self.t, m).unwrap_or("");
+        let name = crate::names::member_ru(self.t.get(), m).unwrap_or("");
         if matches!(name, "Добавить" | "Вставить" | "Очистить" | "Удалить")
         {
             count_uo_ops(1);
         }
         match name {
+            "Свойство" => property(ex, &self.members, args),
             "Количество" => Ok(Value::from(self.len() as i64)),
             "Добавить" => Ok(Value::Object(self.add(None))),
             "Вставить" => {
@@ -974,18 +1450,23 @@ impl HostObject for FormColl {
                     .map(|r| Value::Object(r as ObjRef))
                     .unwrap_or_default())
             }
-            "ПолучитьЭлементы" if self.t == type_idx(TREE) => {
+            "ПолучитьЭлементы" if self.t.get() == type_idx(TREE) => {
                 Ok(Value::Object(self.items_view()))
             }
             "ПолучитьЭлементы" if self.tree => {
                 Ok(Value::Object(self.me.upgrade().ok_or_else(index_error)?))
             }
             "Выгрузить" => self.unload(ex, args),
-            "НайтиСтроки" if !self.tree && self.t != type_idx(TREE) => {
+            "Итог" if !self.tree && self.t.get() != type_idx(TREE) => self.total(ex, args),
+            "НайтиСтроки" if !self.tree && self.t.get() != type_idx(TREE) => {
                 self.find_rows(ex, args)
             }
-            "Сортировать" if !self.tree && self.t != type_idx(TREE) => {
+            "Сортировать" if !self.tree && self.t.get() != type_idx(TREE) => {
                 self.sort(ex, args)?;
+                Ok(Value::Undefined)
+            }
+            "Сдвинуть" if self.t.get() != type_idx(TREE) => {
+                self.shift(ex, args)?;
                 Ok(Value::Undefined)
             }
             "Загрузить" => {
@@ -1000,11 +1481,23 @@ impl HostObject for FormColl {
                 .and_then(Weak::upgrade)
                 .map(|r| Value::Object(r as ObjRef))
                 .unwrap_or_default()),
-            _ => Err(refuse(self.t, m).into()),
+            _ => Err(refuse(self.t.get(), m).into()),
         }
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
-        let i = row_arg(ex, self, &[Arg::Val(key.clone())])?.ok_or_else(index_error)?;
+        if matches!(key, Value::String(_)) && !self.members.0.borrow().is_empty() {
+            let name = key_name(ex, key)?;
+            return self.members.value(&name).ok_or_else(|| {
+                HostError::key("bsl:IDS_RTE_PROP_NOTFOUND")
+                    .with_arg(&name)
+                    .into()
+            });
+        }
+        let past = || match self.record_set.borrow().is_some() {
+            true => HostError::key("bsl:IDS_RTE_INDEX_OFFBOUND").into(),
+            false => index_error(),
+        };
+        let i = row_arg(ex, self, &[Arg::Val(key.clone())])?.ok_or_else(past)?;
         Ok(self
             .row(i)
             .map(|r| Value::Object(r as ObjRef))
@@ -1021,7 +1514,7 @@ impl HostObject for FormColl {
 }
 
 impl FormRow {
-    fn typed(&self, ex: &mut Execution, name: &str, v: Value) -> CallResult<Value> {
+    fn typed(&self, ex: &mut Execution, name: &str, v: Value) -> Result<Value, Exception> {
         match self.owner.upgrade().and_then(|c| c.column_type(name)) {
             Some(td) => Ok(crate::assign::to_field_type(ex, &td, v)?),
             None => Ok(v),
@@ -1062,10 +1555,13 @@ impl HostObject for FormRow {
         if self.line_number().is_some() && same(name, "НомерСтроки") {
             return Some(LINE_NUMBER);
         }
+        if self.has_source_line() && (same(name, SOURCE_LINE) || same(name, "SourceLineNumber")) {
+            return Some(SOURCE_LINE_NUMBER);
+        }
         fields_member(&self.fields, name)
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
-        if m == LINE_NUMBER {
+        if m == LINE_NUMBER || m == SOURCE_LINE_NUMBER {
             return Some(MemberKind::Property {
                 readable: true,
                 writable: false,
@@ -1079,10 +1575,15 @@ impl HostObject for FormRow {
         {
             return Ok(Value::from(n));
         }
+        if m == SOURCE_LINE_NUMBER
+            || (self.has_source_line() && crate::names::member_ru(self.t, m) == Some(SOURCE_LINE))
+        {
+            return Ok(Value::from(self.source_line()));
+        }
         fields_get(&self.fields, self.t, m)
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
-        let name = own_index(m).and_then(|i| self.fields.0.borrow().get(i).map(|(n, _)| n.clone()));
+        let name = own_index(m).and_then(|i| self.fields.name_at(i));
         let v = match name {
             Some(n) => self.typed(ex, &n, v)?,
             None => v,
@@ -1097,9 +1598,19 @@ impl HostObject for FormRow {
         }
         Ok(())
     }
-    fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         match crate::names::member_ru(self.t, m).unwrap_or("") {
             "ПолучитьИдентификатор" => Ok(Value::from(self.id.get())),
+            "Свойство" => {
+                if self.line_number().is_some()
+                    && same(args::text(ex, args, 0)?.trim(), "НомерСтроки")
+                {
+                    return Err(
+                        HostError::not_implemented(ROW, "Свойство (\"НомерСтроки\")").into(),
+                    );
+                }
+                property(ex, &self.fields, args)
+            }
             "ПолучитьЭлементы" => match &self.children {
                 Some(c) => Ok(Value::Object(c.clone())),
                 None => Err(refuse(self.t, m).into()),
@@ -1119,6 +1630,9 @@ impl HostObject for FormRow {
             && let Some(n) = self.line_number()
         {
             return Ok(Value::from(n));
+        }
+        if same(&name, SOURCE_LINE) && self.line_number().is_some() {
+            return Ok(Value::from(self.source_line()));
         }
         self.fields.value(&name).ok_or_else(|| {
             HostError::key("bsl:IDS_RTE_PROP_NOTFOUND")
@@ -1244,8 +1758,12 @@ fn is_section(ex: &Execution, v: &Value) -> bool {
     })
 }
 
-fn is_value_tree(v: &Value) -> bool {
+pub(crate) fn is_value_tree(v: &Value) -> bool {
     matches!(v, Value::Object(o) if crate::names::type_id("ДеревоЗначений") == HostObject::type_id(&**o))
+}
+
+pub(crate) fn is_struct(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| o.as_any().is::<FormStruct>())
 }
 
 pub(crate) fn is_value_table(v: &Value) -> bool {
@@ -1260,7 +1778,7 @@ pub(crate) fn property_names(ex: &mut Execution, o: &ObjRef) -> Result<Vec<Strin
     }
 }
 
-fn rows_of(ex: &mut Execution, o: &ObjRef) -> Result<Vec<Value>, Exception> {
+pub(crate) fn rows_of(ex: &mut Execution, o: &ObjRef) -> Result<Vec<Value>, Exception> {
     let n = o.iter_len(ex).unwrap_or(0);
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -1269,7 +1787,10 @@ fn rows_of(ex: &mut Execution, o: &ObjRef) -> Result<Vec<Value>, Exception> {
     Ok(out)
 }
 
-fn table_columns(ex: &mut Execution, t: &Value) -> Result<Vec<(String, Value)>, Exception> {
+pub(crate) fn table_columns(
+    ex: &mut Execution,
+    t: &Value,
+) -> Result<Vec<(String, Value)>, Exception> {
     let cols = ex.get_member(t, "Колонки")?;
     let Value::Object(o) = &cols else {
         return Ok(Vec::new());
@@ -1287,7 +1808,10 @@ fn table_columns(ex: &mut Execution, t: &Value) -> Result<Vec<(String, Value)>, 
     Ok(out)
 }
 
-fn table_types(ex: &mut Execution, t: &Value) -> Result<Vec<(String, Value)>, Exception> {
+pub(crate) fn table_types(
+    ex: &mut Execution,
+    t: &Value,
+) -> Result<Vec<(String, Value)>, Exception> {
     let cols = ex.get_member(t, "Колонки")?;
     let Value::Object(o) = &cols else {
         return Ok(Vec::new());
@@ -1301,7 +1825,7 @@ fn table_types(ex: &mut Execution, t: &Value) -> Result<Vec<(String, Value)>, Ex
     Ok(out)
 }
 
-fn type_default(ex: &mut Execution, t: &Value) -> Result<Value, Exception> {
+pub(crate) fn type_default(ex: &mut Execution, t: &Value) -> Result<Value, Exception> {
     ex.call_method(
         t,
         "ПривестиЗначение",
@@ -1357,7 +1881,7 @@ fn to_form_read(ex: &mut Execution, v: &Value, source: Option<&Value>) -> Result
         .and_then(|n| n.strip_prefix("РегистрСведенийМенеджерЗаписи."))
         .map(str::to_string)
     {
-        names.extend(record_manager_names(ex, v, &register)?);
+        names = record_manager_names(ex, v, &register)?;
         record = true;
     }
     for t in metadata_names(ex, v, "СтандартныеРеквизиты")
@@ -1425,6 +1949,41 @@ fn to_form_read(ex: &mut Execution, v: &Value, source: Option<&Value>) -> Result
     )))
 }
 
+fn record_manager_from(
+    ex: &mut Execution,
+    s: &FormStruct,
+    register: &str,
+) -> Result<Value, Exception> {
+    let regs = ex.global_property("РегистрыСведений")?;
+    let manager = ex.get_member(&regs, register)?;
+    let made = ex.call_method(&manager, "СоздатьМенеджерЗаписи", &mut [], true)?;
+    let held = s.held.borrow().clone();
+    let key = match held {
+        HeldRecord::Key(key) => Some(key),
+        HeldRecord::Shown => match s.fields.value("ИсходныйКлючЗаписи") {
+            Some(shown) => match record_key_fields(ex, &shown) {
+                Some(f) => Some(f?.into_iter().map(|(_, ru, v, _)| (ru, v)).collect()),
+                None => None,
+            },
+            None => None,
+        },
+    };
+    if let Some(key) = key {
+        for (name, value) in key {
+            ex.set_member(&made, &name, value)?;
+        }
+        ex.call_method(&made, "Прочитать", &mut [], false)?;
+    }
+    let fields: Vec<(String, Value)> = s.fields.0.borrow().clone();
+    for (name, value) in fields {
+        if same(&name, "ИсходныйКлючЗаписи") {
+            continue;
+        }
+        ex.set_member(&made, &name, value)?;
+    }
+    Ok(made)
+}
+
 pub(crate) fn has_source_key(data: &Value) -> bool {
     let Value::Object(o) = data else {
         return false;
@@ -1432,6 +1991,17 @@ pub(crate) fn has_source_key(data: &Value) -> bool {
     o.as_any()
         .downcast_ref::<FormStruct>()
         .is_some_and(|s| s.fields.find("ИсходныйКлючЗаписи").is_some())
+}
+
+pub(crate) fn is_new_record(data: &Value) -> bool {
+    let Value::Object(o) = data else {
+        return false;
+    };
+    let Some(s) = o.as_any().downcast_ref::<FormStruct>() else {
+        return false;
+    };
+    matches!(s.fields.value("ИсходныйКлючЗаписи"), Some(Value::String(k)) if k.is_empty())
+        && !matches!(&*s.held.borrow(), HeldRecord::Key(_))
 }
 
 pub(crate) fn set_source_key(data: &Value, key: Value) -> bool {
@@ -1444,6 +2014,7 @@ pub(crate) fn set_source_key(data: &Value, key: Value) -> bool {
     match s.fields.find("ИсходныйКлючЗаписи") {
         Some(i) => {
             s.fields.set(i, key);
+            *s.held.borrow_mut() = HeldRecord::Shown;
             true
         }
         None => false,
@@ -1513,7 +2084,10 @@ fn section_to_form(
     let columns = match ex.call_method(v, "ВыгрузитьКолонки", &mut [], true) {
         Ok(t) => {
             types = table_types(ex, &t)?;
-            table_columns(ex, &t)?
+            types.retain(|(n, _)| !same(n, LINE));
+            let mut columns = table_columns(ex, &t)?;
+            columns.retain(|(n, _)| !same(n, LINE));
+            columns
         }
         Err(_) => match md {
             Some(md) => md
@@ -1669,6 +2243,23 @@ fn fill_tree(
     Ok(())
 }
 
+fn add_columns(
+    ex: &mut Execution,
+    c: &FormColl,
+    to: &Value,
+    columns: &[String],
+) -> Result<(), Exception> {
+    let types = c.value_types(ex, columns)?;
+    for col in columns {
+        let mut args = vec![Arg::Val(Value::from(col.as_str()))];
+        if let Some((_, t)) = types.iter().find(|(n, _)| same(n, col)) {
+            args.push(Arg::Val(t.clone()));
+        }
+        ex.call_method(to, "Добавить", &mut args, false)?;
+    }
+    Ok(())
+}
+
 fn tree_out(
     ex: &mut Execution,
     c: &FormColl,
@@ -1759,6 +2350,7 @@ pub fn from_metadata(
     }
     let s = new_struct(fields, None);
     *s.refusal.borrow_mut() = Some(cause);
+    *s.metadata.borrow_mut() = Some(obj);
     Ok(Value::Object(s))
 }
 
@@ -1780,6 +2372,13 @@ pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Excepti
             }
             return Ok(None);
         };
+        let register = applied_name(ex, &origin)
+            .as_deref()
+            .and_then(|n| n.strip_prefix("РегистрСведенийМенеджерЗаписи."))
+            .map(str::to_string);
+        if let Some(register) = register {
+            return record_manager_from(ex, s, &register).map(Some);
+        }
         let fields: Vec<(String, Value)> = s.fields.0.borrow().clone();
         for (name, fv) in fields {
             match &fv {
@@ -1802,20 +2401,16 @@ pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Excepti
         }
         return Ok(Some(origin));
     }
+    if let Some(c) = crate::record_set::data_of(v) {
+        return crate::record_set::from_form(ex, c).map(Some);
+    }
     if let Some(c) = o.as_any().downcast_ref::<FormColl>()
         && c.is_tree()
     {
         let t = ex.construct_by_name("ДеревоЗначений", &mut [])?;
         let cols = ex.get_member(&t, "Колонки")?;
         let columns = c.columns.borrow().clone();
-        for col in &columns {
-            ex.call_method(
-                &cols,
-                "Добавить",
-                &mut [Arg::Val(Value::from(col.as_str()))],
-                false,
-            )?;
-        }
+        add_columns(ex, c, &cols, &columns)?;
         let rows = ex.get_member(&t, "Строки")?;
         tree_out(ex, c, &rows, &columns)?;
         return Ok(Some(t));
@@ -1824,14 +2419,7 @@ pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Excepti
         let t = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
         let cols = ex.get_member(&t, "Колонки")?;
         let columns = c.columns.borrow().clone();
-        for col in &columns {
-            ex.call_method(
-                &cols,
-                "Добавить",
-                &mut [Arg::Val(Value::from(col.as_str()))],
-                false,
-            )?;
-        }
+        add_columns(ex, c, &cols, &columns)?;
         for i in 0..c.len() {
             let Some(row) = c.row(i) else { continue };
             let r = ex.call_method(&t, "Добавить", &mut [], true)?;
@@ -1901,6 +2489,9 @@ pub fn fill_form(ex: &mut Execution, v: &Value, target: &Value) -> Result<bool, 
     if !t.as_any().is::<FormStruct>() && !t.as_any().is::<FormColl>() {
         return Ok(false);
     }
+    if let Some(set) = crate::record_set::data_of(target) {
+        return crate::record_set::fill(ex, v, set);
+    }
     let made = to_form(ex, v)?;
     let Value::Object(m) = &made else {
         return Ok(false);
@@ -1921,6 +2512,14 @@ pub fn fill_form(ex: &mut Execution, v: &Value, target: &Value) -> Result<bool, 
         }
         dst.fields.replace(src.fields.0.borrow().clone());
         *dst.origin.borrow_mut() = src.origin.borrow().clone();
+        if let Some(names) = appobj::record_manager_key_names(v) {
+            let mut key = Vec::with_capacity(names.len());
+            for name in names {
+                let value = ex.get_member(v, &name)?;
+                key.push((name, value));
+            }
+            *dst.held.borrow_mut() = HeldRecord::Key(key);
+        }
         return Ok(true);
     }
     if let (Some(dst), Some(src)) = (
@@ -2033,11 +2632,90 @@ pub fn fit_composite_columns(
     rows(ex, coll, columns)
 }
 
+pub(crate) fn lacks_column(
+    ex: &mut Execution,
+    v: &Value,
+    target: &Value,
+) -> Result<bool, Exception> {
+    let Value::Object(t) = target else {
+        return Ok(false);
+    };
+    let Some(coll) = t.as_any().downcast_ref::<FormColl>() else {
+        return Ok(false);
+    };
+    if coll.section.get() || !(is_value_table(v) || is_value_tree(v)) {
+        return Ok(false);
+    }
+    let columns = ex.get_member(v, "Колонки")?;
+    let names = coll.columns.borrow().clone();
+    for name in names {
+        let mut a = [Arg::Val(Value::from(name.as_str()))];
+        if matches!(
+            ex.call_method(&columns, "Найти", &mut a, true)?,
+            Value::Undefined
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn check_columns(ex: &mut Execution, v: &Value, target: &Value) -> CallResult<()> {
+    if lacks_column(ex, v, target)? {
+        return Err(HostError::text(
+            "Недопустимое значение параметра (параметр номер '2')",
+            "Invalid parameter value (parameter number '2')",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn fit_columns(ex: &mut Execution, target: &Value) -> Result<(), Exception> {
+    type Types = Vec<(String, Option<bsl_stdlib::TypeDescription>)>;
+    fn rows(ex: &mut Execution, coll: &FormColl, types: &mut Types) -> Result<(), Exception> {
+        for r in coll.rows() {
+            for (i, (name, v)) in r.fields.snapshot().into_iter().enumerate() {
+                if is_form_data(&v) {
+                    continue;
+                }
+                if types.get(i).is_none_or(|(n, _)| *n != name) {
+                    types.truncate(i);
+                    if types.len() < i {
+                        types.resize(i, (String::new(), None));
+                    }
+                    types.push((name.clone(), coll.column_type(&name)));
+                }
+                if let Some((_, Some(td))) = types.get(i) {
+                    let v = crate::assign::to_field_type(ex, td, v)?;
+                    r.fields.set(i, v);
+                }
+            }
+            if let Some(below) = r.children() {
+                rows(ex, &below, types)?;
+            }
+        }
+        Ok(())
+    }
+    match target {
+        Value::Object(t) => match t.as_any().downcast_ref::<FormColl>() {
+            Some(coll) => rows(ex, coll, &mut Vec::new()),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
 fn keep_columns(old: &FormColl, now: &FormColl) {
     let columns = old.columns.borrow().clone();
     let defaults = old.defaults.borrow().clone();
     for (k, c) in columns.iter().enumerate() {
         now.add_column(c, defaults.get(k).cloned().unwrap_or_default());
+    }
+    for (name, ty) in old.types.borrow().iter() {
+        if !now.types.borrow().iter().any(|(n, _)| same(n, name)) {
+            now.add_column_type(name, ty.clone());
+        }
     }
 }
 
@@ -2056,7 +2734,10 @@ pub(crate) fn register(reg: &mut Registry) {
         Arc::new(|ex: &mut Execution, args: &mut [Arg]| {
             let v = args::value(ex, args, 0)?;
             match from_form(ex, &v)? {
-                Some(v) => Ok(v),
+                Some(v) => {
+                    appobj::objects::ask_use(ex, &v)?;
+                    Ok(v)
+                }
                 None => Err(not_form_data()),
             }
         }),
@@ -2067,7 +2748,9 @@ pub(crate) fn register(reg: &mut Registry) {
         Arc::new(|ex: &mut Execution, args: &mut [Arg]| {
             let v = args::value(ex, args, 0)?;
             let target = args::value(ex, args, 1)?;
+            check_columns(ex, &v, &target)?;
             if fill_form(ex, &v, &target)? {
+                fit_columns(ex, &target)?;
                 count_filled(&target);
                 Ok(Value::Undefined)
             } else {

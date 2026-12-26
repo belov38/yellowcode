@@ -126,6 +126,7 @@ impl SysTypes {
 struct SysEnumInfo {
     guid: Guid,
     values: HashMap<String, u32>,
+    numbers: Vec<i32>,
 }
 
 pub(crate) struct SysEnums {
@@ -154,6 +155,10 @@ impl SysEnums {
                 SysEnumInfo {
                     guid: t.guid.map(Guid::from_bytes).unwrap_or(Guid::NIL),
                     values,
+                    numbers: (0i32..)
+                        .zip(&t.values)
+                        .map(|(place, v)| v.ordinal.unwrap_or(place))
+                        .collect(),
                 },
             );
             for name in [&t.name_ru, &t.name_en] {
@@ -197,6 +202,52 @@ impl SysEnums {
 
     pub fn guid(&self, idx: TypeIdx) -> Guid {
         self.info.get(&idx).map_or(Guid::NIL, |i| i.guid)
+    }
+
+    pub fn stored(&self, role: super::FieldRole, ty: &QType) -> Option<StoredEnum> {
+        let ty = ty.others.iter().find_map(|o| match o {
+            Other::SysEnum(t) => Some(*t),
+            _ => None,
+        })?;
+        let super::FieldRole::Std(super::StdRole::RecordKind | super::StdRole::Type) = role else {
+            return None;
+        };
+        let numbers = &self.info.get(&ty)?.numbers;
+        let place = |n: i32| {
+            let at = numbers.iter().position(|x| *x == n)?;
+            u8::try_from(at).ok()
+        };
+        Some(StoredEnum {
+            ty,
+            places: [place(0), place(1), place(2)].map(|p| p.unwrap_or(NO_PLACE)),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredEnum {
+    pub ty: TypeIdx,
+    places: [u8; 3],
+}
+
+const NO_PLACE: u8 = u8::MAX;
+
+impl StoredEnum {
+    pub fn values(&self) -> impl Iterator<Item = (i64, crate::QValue)> + '_ {
+        (0i64..)
+            .zip(self.places)
+            .filter(|(_, p)| *p != NO_PLACE)
+            .map(|(n, p)| (n, crate::QValue::SysEnum(self.ty, u32::from(p))))
+    }
+
+    pub fn value(&self, v: &crate::QValue) -> crate::QValue {
+        let crate::QValue::Number(n) = v else {
+            return crate::QValue::Null;
+        };
+        let n = n.to_i64();
+        self.values()
+            .find(|(i, _)| n == Some(*i))
+            .map_or(crate::QValue::Null, |(_, v)| v)
     }
 }
 

@@ -753,6 +753,23 @@ pub(super) fn design_time_ref(
     })
 }
 
+pub(crate) fn predefined_of(app: &crate::Application, text: &str) -> Option<(ObjId, String)> {
+    let seg: Vec<&str> = text.split('.').collect();
+    let (head, [item]) = (seg.get(..2)?, seg.get(2..)?) else {
+        return None;
+    };
+    if item.eq_ignore_ascii_case("EmptyRef") {
+        return None;
+    }
+    let MdPath::Object(obj) = app.model().find_full_name(&head.join("."))? else {
+        return None;
+    };
+    let want = fold_name(item);
+    let names = app.predefined_item_names(obj);
+    let known = names.iter().any(|(_, n)| fold_name(n) == want);
+    known.then(|| (obj, (*item).to_string()))
+}
+
 pub(crate) fn design_time_value(
     app: &Arc<crate::Application>,
     ex: &mut Execution,

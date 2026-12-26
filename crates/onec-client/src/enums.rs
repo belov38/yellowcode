@@ -250,7 +250,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
 
 pub(crate) fn parse_search_answer(body: &[u8]) -> Result<String, AnswerError> {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let doc = roxmltree::Document::parse(&text).map_err(|e| AnswerError::Parse {
+    let doc = xml_tree::parse(&text).map_err(|e| AnswerError::Parse {
         answer: "queryEnumSearchResult",
         message: e.to_string(),
     })?;

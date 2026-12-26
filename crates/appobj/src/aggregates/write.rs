@@ -146,6 +146,7 @@ pub(super) fn set_mode(ex: &mut Execution, reg: &Reg<'_>, on: bool) -> CallResul
                 reg: reg.obj,
                 removed: &[],
                 added: &movements,
+                over: false,
             },
         )?;
         let refusal = if plan.edits.len() > 1 {

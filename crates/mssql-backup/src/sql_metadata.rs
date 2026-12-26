@@ -1,3 +1,4 @@
+use dtfile::container::DtVersion;
 use mdconf::{
     EntryMeta, ManagedEntries, ManagedEntrySource,
     startup::{ManagedIndex, ManagedObjects, ManagedPredefined, ManagedSettings},
@@ -420,24 +421,76 @@ fn users_layout_from_source<S: ManagedEntrySource<Error = Error>>(
     })
 }
 
-pub const SEPARATED_COMPATIBILITY: std::ops::RangeInclusive<u32> = 80314..=80501;
+pub const SEPARATED_COMPATIBILITY: std::ops::RangeInclusive<u32> = 80306..=80501;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DtProfile {
     pub layout: UsersLayout,
     pub compatibility: u32,
+    pub version: DtVersion,
+    pub dt_compatibility: i64,
+    pub index_compatibility: bool,
+    pub use_mvcc: bool,
     pub peak_bytes: u64,
+}
+
+impl DtProfile {
+    pub const WITHOUT_CONFIGURATION: DtProfile = DtProfile {
+        layout: UsersLayout::Users8,
+        compatibility: 80501,
+        version: DtVersion::F3,
+        dt_compatibility: 80501,
+        index_compatibility: true,
+        use_mvcc: true,
+        peak_bytes: 0,
+    };
+
+    pub fn of(
+        layout: UsersLayout,
+        compatibility: u32,
+        lock: mdconf::DataLockControlMode,
+        peak_bytes: u64,
+    ) -> DtProfile {
+        let f2 = compatibility <= 80214;
+        DtProfile {
+            layout,
+            compatibility,
+            version: if f2 { DtVersion::F2 } else { DtVersion::F3 },
+            dt_compatibility: dt_compatibility(compatibility),
+            index_compatibility: !f2,
+            use_mvcc: !f2 && lock == mdconf::DataLockControlMode::Managed,
+            peak_bytes,
+        }
+    }
+}
+
+pub const F2_COMPATIBILITY: &[u32] = &[2, 0];
+
+pub fn dt_compatibility(compatibility: u32) -> i64 {
+    match compatibility {
+        0 => 80214,
+        code => i64::from(code),
+    }
+}
+
+pub fn compatibility_name(code: u32) -> String {
+    match code {
+        0 => "8.2.16".to_owned(),
+        1 => "8.1".to_owned(),
+        2 => "8.2.13".to_owned(),
+        code => version(code),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileRefusal {
     OldCompatibility { found: u32 },
     UnverifiedCompatibility { found: u32 },
-    LockMode { found: mdconf::DataLockControlMode },
     SeparatorWithoutData,
     PartialSeparatorCompatibility { found: u32 },
     UnreadableAttribute { listed: usize, read: usize },
     MemoryLimit { budget_bytes: u64 },
+    OldRootFormat { version: u32 },
 }
 
 impl ProfileRefusal {
@@ -445,11 +498,11 @@ impl ProfileRefusal {
         match self {
             Self::OldCompatibility { .. } => "compatibility_old",
             Self::UnverifiedCompatibility { .. } => "compatibility_unverified",
-            Self::LockMode { .. } => "lock_mode",
             Self::SeparatorWithoutData => "separator_without_data",
             Self::PartialSeparatorCompatibility { .. } => "partial_separator_compatibility",
             Self::UnreadableAttribute { .. } => "unreadable_attribute",
             Self::MemoryLimit { .. } => "memory_limit",
+            Self::OldRootFormat { .. } => "root_format_old",
         }
     }
 }
@@ -457,11 +510,11 @@ impl ProfileRefusal {
 pub const PROFILE_REFUSAL_CODES: &[&str] = &[
     "compatibility_old",
     "compatibility_unverified",
-    "lock_mode",
     "separator_without_data",
     "partial_separator_compatibility",
     "unreadable_attribute",
     "memory_limit",
+    "root_format_old",
 ];
 
 pub const PROFILE_REFUSAL_START: &str = "DT profile of the configuration is refused [";
@@ -476,25 +529,15 @@ impl std::fmt::Display for ProfileRefusal {
         match self {
             Self::OldCompatibility { found } => write!(
                 f,
-                "режим совместимости конфигурации {} (8.2.14 или ниже); DT таких баз платформа пишет в другом формате, команда его не пишет",
-                version(*found)
+                "режим совместимости конфигурации {}; из режимов 8.2 и ниже DT пишется только для 8.2.13 и 8.2.16, с другими он не сверен",
+                compatibility_name(*found)
             ),
             Self::UnverifiedCompatibility { found } => write!(
                 f,
                 "в конфигурации есть общие реквизиты, а её режим совместимости {} вне проверенного диапазона {}–{}; DT для такой базы пока не поддерживается",
-                version(*found),
+                compatibility_name(*found),
                 version(*SEPARATED_COMPATIBILITY.start()),
                 version(*SEPARATED_COMPATIBILITY.end())
-            ),
-            Self::LockMode { found } => write!(
-                f,
-                "режим управления блокировкой данных конфигурации — «{}»; DT проверен только для режима «Управляемый»",
-                match found {
-                    mdconf::DataLockControlMode::Automatic => "Автоматический",
-                    mdconf::DataLockControlMode::AutomaticAndManaged =>
-                        "Автоматический и управляемый",
-                    mdconf::DataLockControlMode::Managed => "Управляемый",
-                }
             ),
             Self::SeparatorWithoutData => f.write_str(
                 "общий реквизит разделяет пользователей или аутентификацию, но не разделяет данные; такая конфигурация не проверена",
@@ -502,7 +545,7 @@ impl std::fmt::Display for ProfileRefusal {
             Self::PartialSeparatorCompatibility { found } => write!(
                 f,
                 "общие реквизиты разделяют только пользователей или только аутентификацию, а режим совместимости {}; такой случай проверен только при 8.5.1",
-                version(*found)
+                compatibility_name(*found)
             ),
             Self::UnreadableAttribute { listed, read } => write!(
                 f,
@@ -512,6 +555,10 @@ impl std::fmt::Display for ProfileRefusal {
                 f,
                 "проверке профиля конфигурации не хватило {} МиБ памяти",
                 budget_bytes / (1024 * 1024)
+            ),
+            Self::OldRootFormat { version } => write!(
+                f,
+                "объект конфигурации сохранён в старом формате (версия {version}, режима совместимости в нём нет); такая конфигурация не проверена, пересохраните её в Конфигураторе"
             ),
         }
     }
@@ -555,6 +602,10 @@ pub fn dt_profile_staged(
             })
             .copied()
             .collect::<Vec<_>>();
+        let version = root_format_version(&context)?;
+        if version < ROOT_FORMAT_WITH_COMPATIBILITY {
+            return Ok(Err(ProfileRefusal::OldRootFormat { version }));
+        }
         let listed = listed_attributes(&context)?;
         if listed.iter().any(|id| !attributes.contains(id)) {
             return Ok(Err(ProfileRefusal::UnreadableAttribute {
@@ -571,7 +622,7 @@ pub fn dt_profile_staged(
             separations.push(attribute_separation(&selected.object.props)?);
         }
         Ok(Ok((
-            settings.compatibility_mode.0,
+            stored_compatibility(settings.compatibility_mode.0, version),
             settings.data_lock_control_mode,
             separations,
         )))
@@ -579,12 +630,55 @@ pub fn dt_profile_staged(
     let (compatibility, lock, separations) = read
         .map_err(refuse_memory)?
         .map_err(ProfileError::Refused)?;
-    let layout = classify(compatibility, lock, &separations).map_err(ProfileError::Refused)?;
-    Ok(DtProfile {
+    let layout = classify(compatibility, &separations).map_err(ProfileError::Refused)?;
+    Ok(DtProfile::of(
         layout,
         compatibility,
-        peak_bytes: budget.snapshot().peak,
-    })
+        lock,
+        budget.snapshot().peak,
+    ))
+}
+
+pub const ROOT_FORMAT_WITH_COMPATIBILITY: u32 = 0x20;
+
+pub const ROOT_FORMAT_WITH_8_2_16: u32 = 0x23;
+
+pub fn stored_compatibility(stored: u32, version: u32) -> u32 {
+    if stored == 0 && version < ROOT_FORMAT_WITH_8_2_16 {
+        2
+    } else {
+        stored
+    }
+}
+
+fn root_format_version<S: ManagedEntrySource<Error = Error>>(
+    context: &mdconf::startup::ManagedViewerContext<S>,
+) -> Result<u32, Error> {
+    let entries = context.entries().map_err(|e| Error::managed(&e))?;
+    let data = entries
+        .doc(&context.index().cfg_id.to_string())
+        .map_err(|e| Error::managed(&e))?
+        .ok_or_else(|| Error::new("missing configuration document"))?;
+    let mdconf::EntryData::Brace(doc) = &*data else {
+        return Err(Error::new("configuration document is not brace"));
+    };
+    fn item(node: &brace::Node, index: usize) -> Option<&brace::Node> {
+        match node {
+            brace::Node::List(items) => items.get(index),
+            _ => None,
+        }
+    }
+    let version = item(&doc.root, 3)
+        .and_then(|node| item(node, 1))
+        .and_then(|node| item(node, 1))
+        .and_then(|node| item(node, 0));
+    match version {
+        Some(brace::Node::Atom(text)) => text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| Error::new("invalid configuration format version")),
+        _ => Err(Error::new("missing configuration format version")),
+    }
 }
 
 const COMMON_ATTRIBUTE_CLASS: &str = "15794563-ccec-41f6-a83c-ec5f7b9a5bc1";
@@ -673,16 +767,12 @@ fn attribute_separation(props: &[mdconf::Prop]) -> Result<Separation, Error> {
 
 pub fn classify(
     compatibility: u32,
-    lock: mdconf::DataLockControlMode,
     attributes: &[Separation],
 ) -> Result<UsersLayout, ProfileRefusal> {
-    if compatibility <= 80214 {
+    if compatibility <= 80214 && !F2_COMPATIBILITY.contains(&compatibility) {
         return Err(ProfileRefusal::OldCompatibility {
             found: compatibility,
         });
-    }
-    if lock != mdconf::DataLockControlMode::Managed {
-        return Err(ProfileRefusal::LockMode { found: lock });
     }
     if attributes.is_empty() {
         return Ok(UsersLayout::Users8);

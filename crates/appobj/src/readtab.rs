@@ -25,6 +25,7 @@ enum Op {
     Find,
     Unload,
     UnloadColumn,
+    UnloadColumns,
     Later,
 }
 
@@ -74,6 +75,22 @@ const METHODS: &[Method] = &[
         1,
         None,
         Op::UnloadColumn,
+    ),
+    m(
+        "ВыгрузитьКолонки",
+        "UnloadColumns",
+        true,
+        0,
+        Some(1),
+        Op::UnloadColumns,
+    ),
+    m(
+        "ЗагрузитьКолонку",
+        "LoadColumn",
+        false,
+        2,
+        Some(2),
+        Op::Write,
     ),
     m("Найти", "Find", true, 1, Some(2), Op::Find),
     m("НайтиСтроки", "FindRows", true, 0, None, Op::Later),
@@ -170,6 +187,10 @@ struct ReadTab {
     row_ty: TypeId,
     rows: Rc<Vec<Vec<Value>>>,
     bytes: u64,
+}
+
+pub(crate) fn is_section(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| o.as_any().is::<ReadTab>())
 }
 
 impl ReadTab {
@@ -303,6 +324,14 @@ impl TabView<'_> {
         Ok(bsl_stdlib::new_array(values))
     }
 
+    pub(crate) fn unload_columns(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let list = crate::meta::arg_value(ex, args, 0)?;
+        self.unload(
+            ex,
+            &[Arg::Val(bsl_stdlib::new_array(Vec::new())), Arg::Val(list)],
+        )
+    }
+
     pub(crate) fn total(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let at = match crate::meta::arg_value(ex, args, 0)? {
             Value::String(name) => {
@@ -419,7 +448,7 @@ impl TabView<'_> {
         Ok(found)
     }
 
-    fn listed_columns(&self, ex: &mut Execution, list: Value) -> CallResult<Vec<usize>> {
+    pub(crate) fn listed_columns(&self, ex: &mut Execution, list: Value) -> CallResult<Vec<usize>> {
         let def = self.def().ok_or_else(|| internal("no such section"))?;
         let list = match list {
             Value::Undefined | Value::Null => String::new(),
@@ -560,6 +589,14 @@ fn is_line(v: &Value) -> bool {
         any.is::<crate::objtab::ObjTabRow>() || any.is::<ReadTabRow>()
     };
     v.as_object().is_some_and(line) || is_plain(v, "СтрокаТаблицыЗначений")
+}
+
+pub(crate) fn set_column_title(f: &FieldDef) -> String {
+    match f.std {
+        Some(StdAttr::LineNumber) => "Номер строки".into(),
+        Some(StdAttr::RecordType) => "Вид движения".into(),
+        _ => f.name.clone(),
+    }
 }
 
 fn column_title(f: &FieldDef) -> String {
@@ -704,6 +741,7 @@ impl HostObject for ReadTab {
             Op::Find => self.find(ex, args),
             Op::Unload => self.unload(ex, args),
             Op::UnloadColumn => self.view().unload_column(ex, args),
+            Op::UnloadColumns => self.view().unload_columns(ex, args),
             Op::Later => Err(HostError::not_implemented(&self.type_name(), method.ru).into()),
         }
     }

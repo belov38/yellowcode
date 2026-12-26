@@ -143,6 +143,47 @@ pub struct InfoBaseUserCard {
     pub standard_auth: bool,
     pub password_set: bool,
     pub show_in_list: bool,
+    pub properties: Option<UserProperties>,
+    pub secrets: Option<UserSecrets>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct UserSecrets {
+    pub text: Arc<brace::Node>,
+    pub stored_password: Arc<str>,
+}
+
+impl Eq for UserSecrets {}
+
+impl std::fmt::Debug for UserSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserSecrets(<redacted>)")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UserProperties {
+    pub of_data_area: bool,
+    pub os_auth: bool,
+    pub openid_auth: bool,
+    pub openid_connect_auth: bool,
+    pub access_token_auth: bool,
+    pub qr_code_auth: bool,
+    pub email_auth: bool,
+    pub cannot_change_password: bool,
+    pub cannot_recover_password: bool,
+    pub password_does_not_satisfy_requirements: bool,
+    pub unsafe_operation_protection: bool,
+    pub no_email: bool,
+    pub no_language: bool,
+    pub no_interface: bool,
+    pub no_password_policy: bool,
+    pub no_os_user: bool,
+    pub run_mode: Option<&'static str>,
+    pub sha1_password: bool,
+    pub no_second_factor: bool,
+    pub second_factor: bool,
+    pub password_set_utc: Option<bsl_prim::BslDate>,
 }
 
 pub type UserNameKey = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
@@ -350,6 +391,7 @@ pub struct Application {
     pub(crate) bg_jobs: crate::bgjobs::record::Jobs,
     pub(crate) job_host: Mutex<Option<Weak<dyn crate::bgjobs::JobHost>>>,
     pub(crate) notices: crate::notices::Notices,
+    module_ids: std::sync::OnceLock<std::collections::HashMap<String, String>>,
 }
 
 pub(crate) struct QueryCtx {
@@ -357,6 +399,7 @@ pub(crate) struct QueryCtx {
     pub binding: query_ir::StorageBinding,
     pub map: Arc<ibschema::storage::StorageMap>,
     pub collation: Arc<dyn bsl_prim::Collation>,
+    pub several_defined: std::sync::OnceLock<Arc<std::collections::HashSet<[u8; 16]>>>,
     _metadata: memory_budget::Reservation,
 }
 
@@ -395,15 +438,19 @@ impl Application {
         let compat = compat_of(&model)?;
         let rights = RightsMatrix::build(&model.config);
         let model = Arc::new(model);
-        let names = Arc::new(
-            AppNamesImpl::new(model.clone()).with_extension_commons(
-                o.options
-                    .extension_objects
-                    .iter()
-                    .filter(|(k, _)| k == "CommonModule")
-                    .map(|(_, n)| n.clone()),
-            ),
+        let names = AppNamesImpl::new(model.clone()).with_extension_commons(
+            o.options
+                .extension_objects
+                .iter()
+                .filter(|(k, _)| k == "CommonModule")
+                .map(|(_, n)| n.clone()),
         );
+        let names = if crate::extensions::session_intercepted(&o.options.extensions) {
+            names.with_extension_session()
+        } else {
+            names
+        };
+        let names = Arc::new(names);
         let cache = o.options.compile_cache.clone().unwrap_or_default();
         let modules = Modules::new(names.clone(), cache, compat)
             .with_unrestored(&model, &o.options.unrestored_modules)
@@ -454,6 +501,7 @@ impl Application {
             users: OnceLock::new(),
             bg_jobs: Default::default(),
             notices: Default::default(),
+            module_ids: Default::default(),
             job_host: Mutex::new(None),
         }))
     }
@@ -511,6 +559,7 @@ impl Application {
                 binding,
                 map: Arc::new(map.clone()),
                 collation: Arc::new(bsl_prim::IcuCollation::new(&self.options.locale)),
+                several_defined: std::sync::OnceLock::new(),
                 _metadata: metadata,
             }))
         });
@@ -712,6 +761,14 @@ impl Application {
         crate::event_log::client_error(self, time, host, session, comment);
     }
 
+    pub fn set_module_ids(&self, ids: std::collections::HashMap<String, String>) {
+        let _ = self.module_ids.set(ids);
+    }
+
+    pub fn module_id(&self, name: &str) -> Option<String> {
+        self.module_ids.get()?.get(name).cloned()
+    }
+
     pub fn event_sink(&self) -> &Arc<dyn evlog::EventSink> {
         &self.sink
     }
@@ -830,6 +887,7 @@ impl Application {
         crate::settings_storage::register(self, reg);
         crate::settings_desc::register(reg);
         crate::report_builder::register(self, reg);
+        crate::query_builder::register(self, reg);
         crate::extensions::register(self, reg);
         crate::predefined::register(self, reg);
         crate::style::register(self, reg);
@@ -845,6 +903,7 @@ impl Application {
         crate::new_object::register(self, reg);
         query::register(reg, query);
         dcs_objects::register(reg);
+        dcs_objects::register_library(reg, crate::templates::appearance_templates(self));
         sheet_doc::register(reg);
         Ok(())
     }
@@ -978,13 +1037,98 @@ impl Application {
         self.start_session_of(ex, start, None, hooks)
     }
 
+    fn unread_role(&self, user: &SessionUser) -> Option<(String, Option<String>)> {
+        if user.no_users {
+            return None;
+        }
+        let config = &self.model.config;
+        let missed = config
+            .diagnostics
+            .misses
+            .keys()
+            .any(|k| k.starts_with("rights:"));
+        let without_extensions = matches!(self.extension_model(), ExtensionModel::NotComposed(_));
+        user.roles.iter().find_map(|id| match config.object(*id) {
+            None => without_extensions.then(|| (id.to_string(), None)),
+            Some(role) if missed && role.rights().is_none() => {
+                let of_role = format!("rights:unread:{id}:");
+                let object = config
+                    .diagnostics
+                    .misses
+                    .keys()
+                    .find_map(|k| k.strip_prefix(&of_role));
+                Some((role.name.clone(), object.map(str::to_owned)))
+            }
+            Some(_) => None,
+        })
+    }
+
+    fn login_refusal(&self, user: &SessionUser) -> Option<(&'static str, String)> {
+        let of_data_area = !user.no_users
+            && self.users().is_some_and(|users| {
+                users.cards().any(|c| {
+                    c.user.uuid == user.uuid && c.properties.is_some_and(|p| p.of_data_area)
+                })
+            });
+        if of_data_area {
+            return Some((
+                "Пользователь",
+                format!("вход пользователя области данных {}", user.name),
+            ));
+        }
+        let second_factor = !user.no_users
+            && self.users().is_some_and(|users| {
+                users.cards().any(|c| {
+                    c.user.uuid == user.uuid && c.properties.is_some_and(|p| p.second_factor)
+                })
+            });
+        if second_factor {
+            return Some((
+                "Пользователь",
+                format!(
+                    "вход пользователя {} со вторым фактором аутентификации",
+                    user.name
+                ),
+            ));
+        }
+        self.unread_role(user).map(|(role, object)| {
+            let object = object.map_or(String::new(), |id| format!(": не разобран объект {id}"));
+            (
+                "Роль",
+                format!("права роли {role} пользователя не прочитаны{object}"),
+            )
+        })
+    }
+
+    pub fn roles_outside(&self, user: &SessionUser) -> Vec<Uuid16> {
+        if user.no_users {
+            return Vec::new();
+        }
+        let config = &self.model.config;
+        user.roles
+            .iter()
+            .filter(|id| config.object(**id).is_none())
+            .copied()
+            .collect()
+    }
+
+    pub fn serves(&self, user: &SessionUser) -> bool {
+        self.login_refusal(user).is_none()
+    }
+
     pub(crate) fn start_session_of(
         &self,
         ex: &mut Execution,
         start: SessionStart,
-        job: Option<Arc<crate::bgjobs::record::JobRecord>>,
+        job: Option<(Arc<crate::bgjobs::record::JobRecord>, Option<String>)>,
         hooks: &mut dyn SessionHooks,
     ) -> std::result::Result<SessionState, SessionError> {
+        if let Some((what, why)) = self.login_refusal(&start.user) {
+            return Err(SessionError::SessionModule(
+                ex.error(bsl_vm::HostError::not_implemented(what, &why)),
+            ));
+        }
+        let (job, area_zone) = job.map_or((None, None), |(record, zone)| (Some(record), zone));
         let record = crate::exclusive::LiveSessionRecord {
             number: start.number,
             app: start.app,
@@ -1008,7 +1152,15 @@ impl Application {
             .initialize_globals(ex.lang())
             .map_err(SessionError::GlobalModule)?;
         self.begin_call(ex, state, CallOptions::default());
-        let r = self.run_session_module(ex);
+        let r = match crate::ib_timezone::of_new_session(self, ex, area_zone) {
+            Ok(zone) => {
+                if let Some(zone) = zone {
+                    ex.set_session_time_zone(zone);
+                }
+                self.run_session_module(ex)
+            }
+            Err(e) => Err(ex.call_error(e)),
+        };
         let (mut state, _) = self.end_call(ex);
         state.safe_mode_disabled = false;
         r.map(|()| state).map_err(SessionError::SessionModule)
@@ -1047,6 +1199,11 @@ impl Application {
             "begin_call over an existing call context"
         );
         ex.attach_reuse(reuse);
+        let zone = match sess.time_zone.take() {
+            Some(zone) => zone,
+            None => ex.env().time_zone().to_owned(),
+        };
+        ex.set_session_time_zone(zone);
         let txn = Rc::new(crate::txn::CallTxn::default());
         let log_txn = txn.clone();
         ex.set_host_data(Box::new(CallContext {
@@ -1063,6 +1220,8 @@ impl Application {
             handler_modes: Vec::new(),
             temp: Default::default(),
             sent: Vec::new(),
+            work_history: Vec::new(),
+            options_without_rows: false,
         }));
         if let Ok(base) =
             crate::event_log::new_event(self, ex, evlog::Level::Information, String::new())
@@ -1096,7 +1255,9 @@ impl Application {
             temp,
             ..
         } = ctx;
-        crate::temp_storage::end_call(temp, &mut sess);
+        crate::temp_storage::end_call(ex, temp, &mut sess);
+        let zone = ex.session_time_zone();
+        sess.time_zone = (zone != ex.env().time_zone()).then(|| zone.to_owned());
         self.edit_locks.call_ends(sess.number());
         let rolled_back = txn.finish(self);
         sess.params = params

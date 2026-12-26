@@ -284,6 +284,7 @@ pub fn legacy_equivalent(ours: &Table, actual: &Table) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Equivalence {
     Same,
+    NoStrings,
     ReadOnly,
 }
 
@@ -295,24 +296,111 @@ pub fn table_equivalence(ours: &Table, actual: &Table) -> Option<Equivalence> {
     if same_but_order(ours, &a) {
         return Some(Equivalence::Same);
     }
-    let read_only = shortened_totals_key(ours, &mut a)
-        | ext_dimension_hash(ours, &mut a)
-        | not_null_ext_dimension_value(ours, &mut a);
-    (read_only && same_but_order(ours, &a)).then_some(Equivalence::ReadOnly)
+    let written = shortened_totals_key(ours, &mut a) | ext_dimension_hash(ours, &mut a);
+    let not_null = not_null_ext_dimension_value(ours, &mut a);
+    if !(written || not_null) || !same_but_order(ours, &a) {
+        return None;
+    }
+    let references = |t: &Table| {
+        use ibschema::logical::TypeCode;
+        t.field(ibschema::names::field::VALUE).is_some_and(|f| {
+            f.types
+                .iter()
+                .all(|t| matches!(t.code, TypeCode::R | TypeCode::E))
+        })
+    };
+    Some(if not_null && !references(actual) {
+        Equivalence::ReadOnly
+    } else {
+        Equivalence::NoStrings
+    })
 }
 
-pub fn read_only_tables(built: &Built, actual: &LogicalSchema) -> Vec<String> {
-    built
-        .objects
-        .iter()
-        .flat_map(|o| o.tables.iter())
-        .map(|t| t.logical.as_str())
-        .filter(|n| !n.contains('.'))
-        .filter_map(|n| Some((built.schema.table(n)?, actual.table(n)?)))
-        .filter(|(o, a)| one_table(o) != one_table(a))
-        .filter(|(o, a)| table_equivalence(o, a) == Some(Equivalence::ReadOnly))
-        .map(|(o, _)| o.name.clone())
-        .collect()
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AccountingForms {
+    pub closed: Vec<String>,
+    pub empty_only: Vec<(String, Vec<String>)>,
+}
+
+pub fn accounting_forms(built: &Built, actual: &LogicalSchema) -> AccountingForms {
+    let mut out = AccountingForms::default();
+    for o in &built.objects {
+        let of = || {
+            o.tables
+                .iter()
+                .map(|t| t.logical.as_str())
+                .filter(|n| !n.contains('.'))
+                .filter_map(|n| Some((built.schema.table(n)?, actual.table(n)?)))
+        };
+        let forms: Vec<(String, Equivalence)> = of()
+            .filter(|(o, a)| one_table(o) != one_table(a))
+            .filter_map(|(o, a)| Some((o.name.clone(), table_equivalence(o, a)?)))
+            .filter(|(_, e)| *e != Equivalence::Same)
+            .collect();
+        if forms.is_empty() {
+            continue;
+        }
+        let strings = totals_strings(of().map(|(_, a)| a));
+        out.closed.extend(
+            forms
+                .into_iter()
+                .filter(|(_, e)| *e == Equivalence::ReadOnly || strings.is_none())
+                .map(|(n, _)| n),
+        );
+        for (_, a) in of() {
+            let of_table: Vec<String> = (a.fields.iter())
+                .filter(|f| {
+                    (strings.iter().flatten()).any(|d| {
+                        (f.name.strip_prefix(d.as_str()))
+                            .is_some_and(|side| matches!(side, "" | "Dt" | "Ct"))
+                    })
+                })
+                .map(|f| f.name.clone())
+                .collect();
+            if !of_table.is_empty() {
+                out.empty_only.push((a.name.clone(), of_table));
+            }
+        }
+    }
+    out
+}
+
+fn totals_strings<'a>(tables: impl Iterator<Item = &'a Table>) -> Option<Vec<String>> {
+    use ibschema::logical::{TypeCode, VAR};
+    use ibschema::names::purpose;
+    let mut out: Vec<String> = Vec::new();
+    for t in tables {
+        let of = |p: &&str| numbered(&t.name, p);
+        let pair = numbered(&t.name, purpose::ACC_RG_CT);
+        if ![purpose::ACC_RG_AT, purpose::ACC_RG_CT, purpose::ACC_RG_ED]
+            .iter()
+            .any(of)
+        {
+            continue;
+        }
+        for f in &t.fields {
+            if !f.types.iter().any(|t| t.code == TypeCode::S) {
+                continue;
+            }
+            let side = |n: &'a str| n.strip_suffix("Dt").or_else(|| n.strip_suffix("Ct"));
+            let name = if pair {
+                side(&f.name)
+            } else {
+                Some(f.name.as_str())
+            };
+            let variable =
+                matches!(f.types.as_slice(), [t] if t.length & VAR != 0 && t.length != VAR);
+            match name {
+                Some(n) if variable && f.nullable && numbered(n, "Fld") => {
+                    if !out.iter().any(|x| x == n) {
+                        out.push(n.to_string());
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(out)
 }
 
 fn same_but_order(ours: &Table, actual: &Table) -> bool {

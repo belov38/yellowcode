@@ -1,6 +1,6 @@
 use crate::model::{Area, Cell, Kind, Sheet};
 use bsl_prim::Str;
-use bsl_stdlib::bind::{arg_i64, arg_str, arg_value, is_given, msg, type_mismatch};
+use bsl_stdlib::bind::{arg_bool, arg_i64, arg_str, arg_value, is_given, msg, type_mismatch};
 use bsl_vm::{
     Arg, CallResult, Execution, HostError, HostObject, MemberId, MemberKind, MsgRef, TypeId,
     TypeIdx, Value,
@@ -112,6 +112,15 @@ pub(crate) struct Doc {
     pub(crate) drawings: RefCell<Vec<Rc<Drawing>>>,
     source: RefCell<Option<Rc<str>>>,
     open_row_groups: RefCell<Vec<OpenRowGroup>>,
+    auto_row_groups: RefCell<Vec<Vec<AutoLevel>>>,
+    pub(crate) current: RefCell<Option<(Area, Option<String>)>>,
+}
+
+struct AutoLevel {
+    level: i64,
+    start: u32,
+    title: Option<(String, String)>,
+    collapsed: bool,
 }
 
 struct OpenRowGroup {
@@ -131,6 +140,8 @@ pub(crate) fn new_doc(sheet: Sheet) -> Option<Rc<Doc>> {
         drawings: RefCell::new(Vec::new()),
         source: RefCell::new(None),
         open_row_groups: RefCell::new(Vec::new()),
+        auto_row_groups: RefCell::new(Vec::new()),
+        current: RefCell::new(None),
     }))
 }
 
@@ -164,6 +175,8 @@ pub(crate) fn doc_from_parts(
         drawings: RefCell::new(Vec::new()),
         source: RefCell::new(source),
         open_row_groups: RefCell::new(Vec::new()),
+        auto_row_groups: RefCell::new(Vec::new()),
+        current: RefCell::new(None),
     }))
 }
 
@@ -331,32 +344,99 @@ impl Doc {
         };
         let (title, collapsed, start) = top;
         let height = self.sheet.borrow().height;
-        if height > start {
-            if has_raw_groups(&self.sheet.borrow()) {
-                return Err(refuse(
-                    DOC,
-                    "ЗакончитьГруппуСтрок (документ с группами макета)",
-                ));
-            }
-            let mut sheet = self.sheet_mut();
-            match sheet.group_rows(start, height - 1) {
-                Ok(Some(i)) => {
-                    if let Some(g) = sheet.row_groups.get_mut(i) {
-                        g.title = title;
-                        g.collapsed = collapsed;
-                    }
-                }
-                Ok(None) => {}
-                Err(crate::model::GroupRefusal::PartialOverlap) => {
-                    return Err(refuse(
-                        DOC,
-                        "ЗакончитьГруппуСтрок (пересечение групп строк)",
-                    ));
-                }
-            }
-        }
+        self.group_rows("ЗакончитьГруппуСтрок", start, height, title, collapsed)?;
         self.open_row_groups.borrow_mut().pop();
         Ok(Value::Undefined)
+    }
+
+    fn group_rows(
+        &self,
+        method: &str,
+        start: u32,
+        end: u32,
+        title: Option<(String, String)>,
+        collapsed: bool,
+    ) -> CallResult<()> {
+        if end <= start {
+            return Ok(());
+        }
+        if has_raw_groups(&self.sheet.borrow()) {
+            return Err(refuse(
+                DOC,
+                &format!("{method} (документ с группами макета)"),
+            ));
+        }
+        let mut sheet = self.sheet_mut();
+        match sheet.group_rows(start, end - 1) {
+            Ok(Some(i)) => {
+                if let Some(g) = sheet.row_groups.get_mut(i) {
+                    g.title = title;
+                    g.collapsed = collapsed;
+                }
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(crate::model::GroupRefusal::PartialOverlap) => {
+                Err(refuse(DOC, &format!("{method} (пересечение групп строк)")))
+            }
+        }
+    }
+
+    fn start_auto_rows(&self) -> CallResult<Value> {
+        if self.read_only() {
+            return Err(refuse(DOC, "НачатьАвтогруппировкуСтрок (только просмотр)"));
+        }
+        self.auto_row_groups.borrow_mut().push(Vec::new());
+        Ok(Value::Undefined)
+    }
+
+    fn end_auto_rows(&self) -> CallResult<Value> {
+        if self.read_only() {
+            return Err(refuse(
+                DOC,
+                "ЗакончитьАвтогруппировкуСтрок (только просмотр)",
+            ));
+        }
+        let Some(mut levels) = self.auto_row_groups.borrow_mut().pop() else {
+            return Ok(Value::Undefined);
+        };
+        let height = self.sheet.borrow().height;
+        while let Some(top) = levels.pop() {
+            let Some(below) = levels.last() else {
+                break;
+            };
+            self.group_rows(
+                "ЗакончитьАвтогруппировкуСтрок",
+                top.start,
+                height,
+                below.title.clone(),
+                below.collapsed,
+            )?;
+        }
+        Ok(Value::Undefined)
+    }
+
+    fn auto_level(&self, row: AutoLevel) -> CallResult<()> {
+        let at = row.start;
+        loop {
+            let deeper = {
+                let mut stacks = self.auto_row_groups.borrow_mut();
+                let Some(levels) = stacks.last_mut() else {
+                    return Ok(());
+                };
+                match levels.last() {
+                    Some(top) if top.level > row.level => levels.pop(),
+                    Some(top) if top.level == row.level => return Ok(()),
+                    _ => {
+                        levels.push(row);
+                        return Ok(());
+                    }
+                }
+            };
+            if let Some(d) = deeper {
+                self.group_rows("Вывести", d.start, at, d.title, d.collapsed)?;
+            }
+        }
     }
 
     fn put_horizontal_page_break(&self) -> CallResult<Value> {
@@ -435,12 +515,24 @@ impl Doc {
         if join && !self.open_row_groups.borrow().is_empty() {
             return Err(refuse(DOC, "Присоединить (при начатой группе строк)"));
         }
-        if is_given(args.get(1)) {
-            arg_i64(ex, args.get(1), 2)?;
-        }
-        if is_given(args.get(2)) {
-            arg_str(ex, args.get(2))?;
-        }
+        let given = |ex: &mut Execution, i: usize| -> CallResult<bool> {
+            Ok(is_given(args.get(i)) && !matches!(arg_value(ex, args.get(i))?, Value::Undefined))
+        };
+        let level = if given(ex, 1)? {
+            Some(arg_i64(ex, args.get(1), 2)?)
+        } else {
+            None
+        };
+        let title = if given(ex, 2)? {
+            Some((
+                self.language_mark(),
+                arg_str(ex, args.get(2))?.to_string_lossy(),
+            ))
+        } else {
+            None
+        };
+        let collapsed =
+            is_given(args.get(3)) && matches!(arg_value(ex, args.get(3))?, Value::Bool(false));
         let piece = {
             let s = src.sheet.borrow().clone();
             materialize(ex, s)?
@@ -476,6 +568,14 @@ impl Doc {
             }
             area
         };
+        if let Some(level) = level.filter(|_| !join) {
+            self.auto_level(AutoLevel {
+                level,
+                start: area.top,
+                title,
+                collapsed,
+            })?;
+        }
         Ok(Value::Object(Rc::new(Range::new(self.rc()?, area, None))))
     }
 }
@@ -574,6 +674,77 @@ pub(crate) fn cell_text(ex: &mut Execution, cell: &Cell) -> CallResult<String> {
     }
 }
 
+fn searched_text(ex: &mut Execution, cell: &Cell) -> CallResult<String> {
+    if cell.shown.is_none() {
+        match cell.fill_type().as_str() {
+            "Parameter" => return Ok(cell.parameter.clone().unwrap_or_default()),
+            "Template" => return Ok(cell.plain_text()),
+            _ => {}
+        }
+    }
+    cell_text(ex, cell)
+}
+
+impl Doc {
+    fn find_text(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let text = arg_value(ex, args.first())?;
+        let text = match &text {
+            Value::Undefined => String::new(),
+            v => bsl_stdlib::present::present(ex, v)?.to_string_lossy(),
+        };
+        let mut areas = [None, None];
+        for (i, slot) in areas.iter_mut().enumerate() {
+            *slot = match arg_value(ex, args.get(i + 1))? {
+                Value::Undefined => None,
+                Value::Object(o) => {
+                    let range = o
+                        .as_any()
+                        .downcast_ref::<Range>()
+                        .ok_or_else(|| type_mismatch(i + 2))?;
+                    if !std::ptr::eq(Rc::as_ptr(&range.doc), self) {
+                        return Err(refuse(DOC, "FindText (область другого документа)"));
+                    }
+                    Some(range.area.clone())
+                }
+                _ => return Err(type_mismatch(i + 2).into()),
+            };
+        }
+        let mut flags = [true, false, true, false];
+        for (i, flag) in flags.iter_mut().enumerate() {
+            if let Some(a) = args.get(i + 3).filter(|a| !matches!(a, Arg::Omitted)) {
+                *flag = match arg_value(ex, Some(a))? {
+                    Value::Undefined => return Err(type_mismatch(i + 4).into()),
+                    _ => arg_bool(ex, Some(a)).map_err(|_| type_mismatch(i + 4))?,
+                };
+            }
+        }
+        let [by_rows, whole, forward, any_case] = flags;
+        if text.is_empty() {
+            return Ok(Value::Undefined);
+        }
+        let folded = |s: String| if any_case { s.to_lowercase() } else { s };
+        let wanted = folded(text);
+        let [start, area] = areas;
+        let order =
+            (self.sheet.borrow()).search_order(area.as_ref(), start.as_ref(), by_rows, forward);
+        for (r, c) in order {
+            let Some(cell) = self.sheet.borrow().cell(r, c).cloned() else {
+                continue;
+            };
+            let has = folded(searched_text(ex, &cell)?);
+            if if whole {
+                has == wanted
+            } else {
+                has.contains(&wanted)
+            } {
+                let found = Area::rect(r, c, r, c);
+                return Ok(Value::Object(Rc::new(Range::new(self.rc()?, found, None))));
+            }
+        }
+        Ok(Value::Undefined)
+    }
+}
+
 impl HostObject for Doc {
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.ty)
@@ -592,6 +763,11 @@ impl HostObject for Doc {
             "Template" => Ok(Value::Bool(self.sheet.borrow().template_mode)),
             "Parameters" => Ok(Value::Object(Rc::new(Params::new(self.rc()?)))),
             "Areas" => Ok(Value::Object(Rc::new(Areas::new(self.rc()?)))),
+            "CurrentArea" => {
+                let given = self.current.borrow().clone();
+                let (area, name) = given.unwrap_or_else(|| (Area::rect(0, 0, 0, 0), None));
+                Ok(Value::Object(Rc::new(Range::new(self.rc()?, area, name))))
+            }
             "Drawings" => {
                 let ty = catalog_type(DRAWINGS).ok_or_else(|| refuse(DOC, en))?;
                 Ok(Value::Object(Rc::new(Drawings {
@@ -606,6 +782,26 @@ impl HostObject for Doc {
         let en = member(self.ty, m, false);
         if en == "Template" {
             self.sheet_mut().template_mode = matches!(v, Value::Bool(true));
+            return Ok(());
+        }
+        if en == "CurrentArea" {
+            let object = v.as_object();
+            let Some(range) = object.and_then(|o| o.as_any().downcast_ref::<Range>()) else {
+                return Err(
+                    if object.is_some_and(|o| {
+                        o.as_any().is::<Drawing>() || o.as_any().is::<PictureRef>()
+                    }) {
+                        refuse(DOC, "ТекущаяОбласть (рисунок)")
+                    } else {
+                        HostError::key(msg::PROPERTY_TYPE_MISMATCH).into()
+                    },
+                );
+            };
+            let own = std::ptr::eq(Rc::as_ptr(&range.doc), self);
+            let name = range.name.clone().filter(|_| own);
+            self.forget_source();
+            self.props_changed.set(true);
+            *self.current.borrow_mut() = Some((range.area.clone(), name));
             return Ok(());
         }
         self.forget_source();
@@ -648,11 +844,14 @@ impl HostObject for Doc {
                 let name = (!name.is_empty()).then_some(name);
                 Ok(Value::Object(Rc::new(Range::new(self.rc()?, area, name))))
             }
+            "FindText" => self.find_text(ex, args),
             "Put" => self.output(ex, args, false),
             "Join" => self.output(ex, args, true),
             "PutHorizontalPageBreak" => self.put_horizontal_page_break(),
             "StartRowGroup" => self.start_row_group(ex, args),
             "EndRowGroup" => self.end_row_group(),
+            "StartRowAutoGrouping" => self.start_auto_rows(),
+            "EndRowAutoGrouping" => self.end_auto_rows(),
             "Clear" => {
                 self.sheet_mut().clear();
                 self.drawings.borrow_mut().clear();
@@ -771,6 +970,10 @@ impl Range {
             Some(Some(v)) => Ok(v),
             Some(None) | None => Ok(ex.construct_by_name("Цвет", &mut [])?),
         }
+    }
+
+    pub(crate) fn sheet_and_area(&self) -> (&RefCell<Sheet>, &Area) {
+        (&self.doc.sheet, &self.area)
     }
 
     fn new(doc: Rc<Doc>, area: Area, name: Option<String>) -> Range {
@@ -910,6 +1113,82 @@ impl Range {
         }
     }
 
+    fn column_width(&self) -> CallResult<Value> {
+        let sheet = self.doc.sheet.borrow();
+        let a = &self.area;
+        let set = match a.kind {
+            Kind::Rect | Kind::Rows => {
+                let id = sheet.rows.get(&a.top).and_then(|r| r.columns_id.as_deref());
+                sheet.column_set(id)
+            }
+            Kind::Columns | Kind::Table => sheet.default_columns(),
+        };
+        let id = set.and_then(|s| s.id.as_deref());
+        let count = sheet.columns_in_use(set, id);
+        let (left, right) = match a.kind {
+            Kind::Rows | Kind::Table => (0, u32::MAX),
+            Kind::Rect if a.top == a.bottom && a.left == a.right => sheet
+                .merges
+                .iter()
+                .find_map(|m| {
+                    let (row, col) = (m.row?, m.col?);
+                    ((row..=row + m.height).contains(&a.top)
+                        && (col..=col + m.width).contains(&a.left))
+                    .then_some((col, col + m.width))
+                })
+                .unwrap_or((a.left, a.right)),
+            Kind::Rect | Kind::Columns => (a.left, a.right),
+        };
+        let of_set = set
+            .and_then(|s| s.default.as_ref())
+            .is_some_and(|f| f.text("width").is_some());
+        let mut widths = Vec::new();
+        for c in left..=right.min(count.saturating_sub(1)) {
+            if c >= count {
+                break;
+            }
+            let own = set
+                .and_then(|s| s.items.get(&c))
+                .and_then(|f| f.length("width"));
+            if own.is_none() && of_set {
+                return Err(refuse(RANGE, "ШиринаКолонки (ширина набора колонок)"));
+            }
+            widths.push(own);
+        }
+        let of_document = sheet
+            .default_format
+            .as_ref()
+            .and_then(|f| f.length("width"))
+            .unwrap_or(72);
+        Ok(eighths(
+            common_length(widths.into_iter()).unwrap_or(of_document),
+            8,
+        ))
+    }
+
+    fn row_height(&self) -> Value {
+        let sheet = self.doc.sheet.borrow();
+        let a = &self.area;
+        let own = |r: u32| {
+            sheet
+                .rows
+                .get(&r)
+                .and_then(|r| r.fmt.as_ref())
+                .and_then(|f| f.length("height"))
+        };
+        let height = match a.kind {
+            Kind::Rect | Kind::Rows => common_length((a.top..=a.bottom).map(own)),
+            Kind::Columns | Kind::Table => common_length((0..sheet.height).map(own)),
+        };
+        let of_document = || {
+            sheet
+                .default_format
+                .as_ref()
+                .and_then(|f| f.length("height"))
+        };
+        eighths(height.or_else(of_document).unwrap_or(0), 4)
+    }
+
     fn font(&self, ex: &mut Execution) -> CallResult<Value> {
         let sheet = self.doc.sheet.borrow();
         let (r, c) = sheet.first_cell(&self.area);
@@ -936,6 +1215,25 @@ impl Range {
     }
 }
 
+fn common_length(sizes: impl Iterator<Item = Option<i64>>) -> Option<i64> {
+    let mut common = None;
+    for size in sizes {
+        match common {
+            None => common = size,
+            Some(_) if size == common => {}
+            Some(_) => return Some(0),
+        }
+    }
+    common
+}
+
+fn eighths(length: i64, parts: i64) -> Value {
+    let length = bsl_prim::Number::from(length);
+    length
+        .div(&bsl_prim::Number::from(parts))
+        .map_or(Value::Undefined, Value::from)
+}
+
 fn font_value(ex: &mut Execution, raw: Option<&str>) -> CallResult<Value> {
     let mut args: Vec<Arg> = Vec::new();
     if raw.is_none() {
@@ -944,7 +1242,7 @@ fn font_value(ex: &mut Execution, raw: Option<&str>) -> CallResult<Value> {
     }
     if let Some(raw) = raw {
         let xml = crate::model::wrap(raw);
-        if let Ok(doc) = roxmltree::Document::parse(&xml)
+        if let Ok(doc) = xml_tree::parse(&xml)
             && let Some(e) = doc.root_element().first_element_child()
             && e.attribute("ref").is_none()
         {
@@ -1034,7 +1332,7 @@ pub(crate) fn field_value(ex: &mut Execution, cell: &Cell) -> CallResult<Option<
 
 fn raw_value_of(raw: &str) -> Option<(String, String)> {
     let xml = crate::model::wrap(raw);
-    let d = roxmltree::Document::parse(&xml).ok()?;
+    let d = xml_tree::parse(&xml).ok()?;
     let v = d.root_element().first_element_child()?;
     let ty = v
         .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))?
@@ -1114,6 +1412,8 @@ impl HostObject for Range {
                 ));
             }
             "Font" => return self.font(ex),
+            "ColumnWidth" => return self.column_width(),
+            "RowHeight" => return Ok(self.row_height()),
             "TextColor" | "BackColor" | "BorderColor" => return self.area_color(ex, en),
             "Value" => {
                 let ((r, c), td) = self.value_field(ex, false, en)?;

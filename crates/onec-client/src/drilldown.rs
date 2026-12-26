@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use crate::answer::{AnswerError, NS_WS, boolean, unsigned};
 use crate::dcs::{DcsError, NS_DETAILS, NS_SETTINGS};
@@ -112,7 +112,7 @@ pub fn start_request(report_type: &str, address: &str, id: u32, fid: &str) -> Ve
 pub fn read_start(body: &[u8]) -> Result<Menu, DcsError> {
     const ANSWER: &str = "dcs/startDetailsProcessingExecute";
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let doc = Document::parse(&text).map_err(|e| AnswerError::Parse {
+    let doc = xml_tree::parse(&text).map_err(|e| AnswerError::Parse {
         answer: ANSWER,
         message: e.to_string(),
     })?;

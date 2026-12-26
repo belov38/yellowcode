@@ -42,7 +42,7 @@ pub use host::{
 };
 pub use intercept::{InterceptKind, Interceptor, Layer, LayerError};
 pub use lang::{category_value, error_info_of, error_info_value};
-pub use module::module_init_error;
+pub use module::{common_module_name, module_init_error};
 pub use object::{CallError, CallResult, HostObject, RetainedMemory, creation_number};
 pub use ops::{BinOp, CmpOp};
 pub use place::{Arg, Place};

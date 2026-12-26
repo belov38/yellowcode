@@ -397,7 +397,7 @@ impl Lower<'_> {
             Periodicity::Auto => used_period.iter().all(|(_, p)| match p {
                 PeriodField::Unit(kw) => coarse_unit(*kw),
                 PeriodField::Period => true,
-                PeriodField::Recorder | PeriodField::LineNumber => false,
+                PeriodField::Recorder | PeriodField::LineNumber | PeriodField::Adjustment => false,
             }),
         };
         let step = RegisterRowsL {
@@ -494,6 +494,7 @@ impl Lower<'_> {
                 (PeriodField::Unit(kw), _) => cut(begin(*kw, col(raw::PERIOD)?)),
                 (PeriodField::Recorder, _) => col(raw::RECORDER)?,
                 (PeriodField::LineNumber, _) => col(raw::LINE)?,
+                (PeriodField::Adjustment, _) => return internal("the adjustment of this register"),
             };
             key_of.push((*f, u16::try_from(keys.len()).or_else(|_| internal("keys"))?));
             keys.push(e);
@@ -554,14 +555,7 @@ impl Lower<'_> {
             rep: None,
             keys: Some(nk),
         };
-        let mut wanted: Vec<(usize, usize)> = Vec::new();
-        for (r, (_, fields)) in shape.resources.iter().enumerate() {
-            for (f, c) in fields {
-                if used.contains(f) {
-                    wanted.push((r, *c));
-                }
-            }
-        }
+        let mut wanted = super::running::wanted_components(&shape, &used);
         let defaults: &[usize] = match v.kind {
             VtKind::Balance => &[raw::BALANCE],
             VtKind::Turnovers => &[raw::RECEIPT, raw::EXPENSE],
@@ -572,26 +566,17 @@ impl Lower<'_> {
                 wanted.extend(defaults.iter().map(|c| (r, *c)));
             }
         }
-        let one_row = nk == 0 && v.kind != VtKind::Turnovers;
+        let balance = |c: usize| c == raw::BALANCE || c == raw::CLOSING;
+        let one_row =
+            nk == 0 && v.kind != VtKind::Turnovers && wanted.iter().any(|(_, c)| balance(*c));
         if !one_row && !wanted.is_empty() {
             let mut ors = Vec::new();
             for (r, c) in &wanted {
-                let parts: &[usize] = match *c {
-                    raw::CLOSING => &[raw::BALANCE, raw::TURNOVER],
-                    other => std::slice::from_ref(match other {
-                        raw::BALANCE => &raw::BALANCE,
-                        raw::RECEIPT => &raw::RECEIPT,
-                        raw::EXPENSE => &raw::EXPENSE,
-                        _ => &raw::TURNOVER,
-                    }),
-                };
-                for p in parts {
-                    ors.push(PExpr::Compare(
-                        CmpOp::Ne,
-                        Box::new(agg_col(*r, *p)?),
-                        Box::new(PExpr::Lit(QValue::Number(bsl_prim::Number::zero()))),
-                    ));
-                }
+                ors.push(PExpr::Compare(
+                    CmpOp::Ne,
+                    Box::new(agg_col(*r, *c)?),
+                    Box::new(PExpr::Lit(QValue::Number(bsl_prim::Number::zero()))),
+                ));
             }
             row.rel = RelL::Filter {
                 input: row.take(),
@@ -649,6 +634,6 @@ impl Lower<'_> {
     }
 }
 
-fn coarse_unit(kw: Kw) -> bool {
+pub(super) fn coarse_unit(kw: Kw) -> bool {
     matches!(kw, Kw::Month | Kw::Quarter | Kw::HalfYear | Kw::Year)
 }

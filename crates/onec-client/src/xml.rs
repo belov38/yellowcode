@@ -8,11 +8,45 @@ use crate::value::{
 };
 
 const NS_APP: &str = "http://v8.1c.ru/8.2/managed-application/core";
-const APP_ENUMS: &[&str] = &["ErrorReportingMode"];
+const NS_ENTERPRISE: &str = "http://v8.1c.ru/8.1/data/enterprise";
+const CALL_ENUMS: &[CallEnum] = &[
+    CallEnum {
+        ns: NS_APP,
+        local: "ErrorReportingMode",
+        prefix: "app",
+        values: None,
+    },
+    CallEnum {
+        ns: NS_ENTERPRISE,
+        local: "FoldersAndItemsUse",
+        prefix: "d3p1",
+        values: Some(&["Items"]),
+    },
+    CallEnum {
+        ns: "http://v8.1c.ru/8.2/managed-application/logform",
+        local: "ChoiceDataGetModeOnInputByString",
+        prefix: "lf",
+        values: Some(&["Directly"]),
+    },
+];
+
+struct CallEnum {
+    ns: &'static str,
+    local: &'static str,
+    prefix: &'static str,
+    values: Option<&'static [&'static str]>,
+}
+
+pub fn call_enum(local: &str, name: &str) -> Option<TypeName> {
+    CALL_ENUMS
+        .iter()
+        .find(|e| e.local == local && e.values.is_none_or(|v| v.contains(&name)))
+        .map(|e| TypeName::new(e.ns, e.local))
+}
 const NS_STYLE: &str = "http://v8.1c.ru/8.1/data/ui/style";
 const NS_SYS_FONTS: &str = "http://v8.1c.ru/8.1/data/ui/fonts/system";
 const NS_MODULES: &str = "http://v8.1c.ru/8.2/managed-application/modules";
-const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+pub(crate) const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 #[derive(Debug, thiserror::Error)]
 pub enum XmlError {
@@ -69,7 +103,7 @@ fn text_by_local(doc: &Document, ns: &str, local: &str) -> Option<String> {
 
 pub fn parse_login(body: &[u8]) -> Result<LoginInfo, XmlError> {
     let text = String::from_utf8_lossy(strip_bom(body));
-    let doc = Document::parse(&text)?;
+    let doc = xml_tree::parse(&text)?;
     let g = |local| text_by_local(&doc, NS_APP, local);
     let info = LoginInfo {
         info_base_instance_id: g("infoBaseInstanceID"),
@@ -91,7 +125,7 @@ pub fn parse_login(body: &[u8]) -> Result<LoginInfo, XmlError> {
 
 pub fn parse_server_modules(body: &[u8]) -> Result<Vec<(String, String)>, XmlError> {
     let text = String::from_utf8_lossy(strip_bom(body));
-    let doc = Document::parse(&text)?;
+    let doc = xml_tree::parse(&text)?;
     let mut out = Vec::new();
     for n in doc.descendants() {
         if n.is_element()
@@ -107,7 +141,7 @@ pub fn parse_server_modules(body: &[u8]) -> Result<Vec<(String, String)>, XmlErr
 
 pub fn parse_module_members(body: &[u8]) -> Result<Vec<String>, XmlError> {
     let text = String::from_utf8_lossy(strip_bom(body));
-    let doc = Document::parse(&text)?;
+    let doc = xml_tree::parse(&text)?;
     let mut out = Vec::new();
     for n in doc.descendants() {
         if n.is_element()
@@ -148,7 +182,7 @@ pub(crate) fn has_xsi_type(n: Node) -> bool {
 
 pub fn parse_call_answer(body: &[u8]) -> Result<CallValues, XmlError> {
     let text = value_text(body);
-    let doc = Document::parse(&text)?;
+    let doc = xml_tree::parse(&text)?;
     let root = doc.root_element().tag_name();
     if root.namespace() != Some(crate::answer::NS_WS) || root.name() != "response" {
         return Err(XmlError::Parse(format!(
@@ -161,7 +195,7 @@ pub fn parse_call_answer(body: &[u8]) -> Result<CallValues, XmlError> {
 
 pub fn parse_call_result(body: &[u8]) -> Result<CallValues, XmlError> {
     let text = value_text(body);
-    call_values(&Document::parse(&text)?)
+    call_values(&xml_tree::parse(&text)?)
 }
 
 fn call_values(doc: &Document<'_>) -> Result<CallValues, XmlError> {
@@ -334,6 +368,22 @@ fn spreadsheet(n: Node) -> bool {
     n.attribute((NS_XSI, "type"))
         .and_then(|q| resolve_qname(n, q))
         .is_some_and(|t| t.ns() == NS_SPREADSHEET && t.local() == "SpreadsheetDocument")
+}
+
+const NS_DCS_SETTINGS: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
+
+fn settings_composer(n: Node) -> bool {
+    n.attribute((NS_XSI, "type"))
+        .and_then(|q| resolve_qname(n, q))
+        .is_some_and(|t| t.ns() == NS_DCS_SETTINGS && t.local() == "SettingsComposer")
+}
+
+fn form_data(n: Node) -> bool {
+    n.attribute((NS_XSI, "type"))
+        .and_then(|q| resolve_qname(n, q))
+        .is_some_and(|t| {
+            t.ns() == "http://v8.1c.ru/8.2/uobjects" && t.local() == "FormDataStructure"
+        })
 }
 
 fn as_form_value(doc: &Document<'_>, n: Node) -> String {
@@ -692,11 +742,15 @@ fn value_of_type(n: Node, ty: &TypeName, depth: usize) -> Result<Value, XmlError
     if ns == crate::tabular::NS_UI && local == "Color" {
         return color_of(n);
     }
-    if ns == NS_APP {
-        if !APP_ENUMS.contains(&local) {
+    if CALL_ENUMS.iter().any(|e| e.ns == ns) {
+        if !CALL_ENUMS.iter().any(|e| (e.ns, e.local) == (ns, local)) {
             return Err(unsupported());
         }
-        return Ok(Value::SysEnum(ty.clone(), leaf_text(n)?.into_owned()));
+        let name = leaf_text(n)?.into_owned();
+        if call_enum(local, &name).is_none() {
+            return Err(XmlError::UnsupportedType(format!("{{{ns}}}{local} {name}")));
+        }
+        return Ok(Value::SysEnum(ty.clone(), name));
     }
     let collection = matches!(
         (ns, local),
@@ -847,7 +901,7 @@ fn collection_of(n: Node, local: &str, depth: usize) -> Result<Value, XmlError> 
 
 pub(crate) fn is_exception(body: &[u8]) -> bool {
     let text = value_text(body);
-    roxmltree::Document::parse(&text).is_ok_and(|d| {
+    xml_tree::parse(&text).is_ok_and(|d| {
         let r = d.root_element();
         r.tag_name().name() == "exception"
             && r.tag_name().namespace() == Some(crate::answer::NS_VRS)
@@ -856,7 +910,7 @@ pub(crate) fn is_exception(body: &[u8]) -> bool {
 
 pub fn parse_exception(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(strip_bom(body));
-    let doc = match Document::parse(&text) {
+    let doc = match xml_tree::parse(&text) {
         Ok(d) => d,
         Err(_) => return text.chars().take(200).collect(),
     };
@@ -874,7 +928,7 @@ pub fn parse_exception(body: &[u8]) -> String {
 
 pub fn exception_causes(body: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(strip_bom(body));
-    let Ok(doc) = Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return Vec::new();
     };
     let core = |n: &roxmltree::Node, local: &str| {
@@ -1007,7 +1061,7 @@ fn category_bit(bits: &str, bit: usize) -> bool {
 
 pub fn parse_exception_info(body: &[u8]) -> ExceptionInfo {
     let text = String::from_utf8_lossy(strip_bom(body));
-    let Ok(doc) = Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return ExceptionInfo::default();
     };
     let core = |n: &roxmltree::Node, local: &str| {
@@ -1087,6 +1141,74 @@ pub fn parse_exception_info(body: &[u8]) -> ExceptionInfo {
         category: taken.as_ref().map(|t| t.0),
         helper_text: taken.map(|t| t.1),
         detail,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerError {
+    pub description: String,
+    pub module: String,
+    pub line: u32,
+    pub source: String,
+    pub code: String,
+    pub additional: String,
+    pub categories: Vec<usize>,
+    pub stack: Vec<(String, u32, String)>,
+    pub cause: Option<Box<ServerError>>,
+}
+
+pub fn parse_server_error(body: &[u8]) -> Option<ServerError> {
+    let text = value_text(body);
+    let doc = xml_tree::parse(&text).ok()?;
+    let root = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "exception")?;
+    let mut chain = vec![root];
+    while let Some(inner) = chain.last().and_then(|n| node_core(n, "inner")) {
+        chain.push(inner);
+    }
+    let mut out = None;
+    for node in chain.iter().rev() {
+        let mut error = one_error(node);
+        error.cause = out.take().map(Box::new);
+        out = Some(error);
+    }
+    out
+}
+
+fn one_error(node: &roxmltree::Node<'_, '_>) -> ServerError {
+    let bsl = |n: &roxmltree::Node<'_, '_>, name: &str| {
+        n.children()
+            .find(|c| c.is_element() && c.tag_name().name() == name)
+            .map(|c| c.text().unwrap_or_default().to_string())
+    };
+    let place = |n: &roxmltree::Node<'_, '_>| {
+        (
+            n.attribute("module").unwrap_or_default().to_string(),
+            n.attribute("line")
+                .and_then(|l| l.parse().ok())
+                .unwrap_or_default(),
+            bsl(n, "source").unwrap_or_default().trim().to_string(),
+        )
+    };
+    let (module, line, source) = place(node);
+    let mut stack: Vec<_> = node
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "stackTraceElement")
+        .map(|c| place(&c))
+        .collect();
+    stack.reverse();
+    let bits = node_bits(node);
+    ServerError {
+        description: bsl(node, "message").unwrap_or_else(|| node_descr(node).unwrap_or_default()),
+        module,
+        line,
+        source,
+        code: bsl(node, "code").unwrap_or_default(),
+        additional: bsl(node, "additionalInfo").unwrap_or_default(),
+        categories: (0..bits.len()).filter(|n| category_bit(bits, *n)).collect(),
+        stack,
+        cause: None,
     }
 }
 
@@ -1237,6 +1359,16 @@ pub fn parse_call_request(body: &[u8]) -> Result<(String, Vec<Option<Value>>), X
                     "{{{NS_SPREADSHEET}}}SpreadsheetDocument"
                 )));
             }
+            CallParam::SettingsComposer(_) => {
+                return Err(XmlError::UnsupportedType(format!(
+                    "{{{NS_DCS_SETTINGS}}}SettingsComposer"
+                )));
+            }
+            CallParam::FormData(_) => {
+                return Err(XmlError::UnsupportedType(
+                    "{http://v8.1c.ru/8.2/uobjects}FormDataStructure".to_string(),
+                ));
+            }
         });
     }
     Ok((name, out))
@@ -1246,11 +1378,13 @@ pub fn parse_call_request(body: &[u8]) -> Result<(String, Vec<Option<Value>>), X
 pub enum CallParam {
     Value(Option<Value>),
     SpreadsheetDocument(String),
+    SettingsComposer(String),
+    FormData(String),
 }
 
 pub fn parse_call_request_parts(body: &[u8]) -> Result<(String, Vec<CallParam>), XmlError> {
     let text = value_text(body);
-    let doc = Document::parse(&text)?;
+    let doc = xml_tree::parse(&text)?;
     let root = doc.root_element();
     if root.tag_name().name() != "request" {
         return Err(XmlError::Parse(format!(
@@ -1275,6 +1409,10 @@ pub fn parse_call_request_parts(body: &[u8]) -> Result<(String, Vec<CallParam>),
             CallParam::Value(None)
         } else if spreadsheet(n) {
             CallParam::SpreadsheetDocument(as_form_value(&doc, n))
+        } else if settings_composer(n) {
+            CallParam::SettingsComposer(as_form_value(&doc, n))
+        } else if form_data(n) {
+            CallParam::FormData(as_form_value(&doc, n))
         } else {
             CallParam::Value(Some(value_of(n)?))
         });
@@ -1524,10 +1662,12 @@ xsi:type=\"d3p1:ControlBorderType\">{}</d3p1:style></{elem}>",
     let attr = if implied == Some(&ty) {
         String::new()
     } else {
-        let prefix = if matches!(v, Value::SysEnum(..)) {
-            "app"
-        } else {
-            "d3p1"
+        let prefix = match v {
+            Value::SysEnum(..) => CALL_ENUMS
+                .iter()
+                .find(|e| (ty.ns(), ty.local()) == (e.ns, e.local))
+                .map_or("app", |e| e.prefix),
+            _ => "d3p1",
         };
         let (decl, qname) = qname_of(&ty, prefix);
         format!("{decl} xsi:type=\"{qname}\"")

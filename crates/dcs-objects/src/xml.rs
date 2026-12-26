@@ -372,7 +372,7 @@ pub fn settings_user_field_expressions(settings: &Value) -> Vec<UserFieldExpr> {
         return Vec::new();
     };
     let raw = raw.to_string_lossy();
-    let Ok(doc) = roxmltree::Document::parse(&raw) else {
+    let Ok(doc) = xml_tree::parse(&raw) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -620,11 +620,11 @@ fn chart_color_key(chart: &Rc<Node>, base: &str) -> String {
                     })
                     .or_else(|| {
                         p.prop_value(VALUE_RAW).and_then(|v| match v {
-                            Value::String(s) => roxmltree::Document::parse(&s.to_string_lossy())
-                                .ok()
-                                .and_then(|d| {
+                            Value::String(s) => {
+                                xml_tree::parse(&s.to_string_lossy()).ok().and_then(|d| {
                                     d.root_element().text().map(|t| t.trim().to_string())
-                                }),
+                                })
+                            }
                             _ => None,
                         })
                     });
@@ -733,7 +733,7 @@ pub(crate) fn user_items(ex: &mut Execution, xml: &str) -> CallResult<Vec<UserIt
 fn parse(xml: &[u8]) -> CallResult<roxmltree::Document<'_>> {
     let text = std::str::from_utf8(xml).map_err(|_| fail("XML не UTF-8"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    roxmltree::Document::parse(text).map_err(|e| fail(&format!("XML: {e}")))
+    xml_tree::parse(text).map_err(|e| fail(&format!("XML: {e}")))
 }
 
 pub(crate) trait Src: Copy {
@@ -1300,6 +1300,23 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             let n = kid("periodNumber");
             if !n.is_empty() {
                 parts.push(format!("period:{n}:{}", kid("periodType")));
+            }
+            if kid("account") == "true" {
+                parts.push(format!("account:{}", kid("accountTypeExpression")));
+            }
+            let kind = kid("accountingBalanceType");
+            if !kind.is_empty() && kind != "None" {
+                parts.push(format!("accounting:{kind}:{}", kid("accountField")));
+            }
+            if kid("required") == "true" {
+                parts.push("required".to_string());
+            }
+            if kid("ignoreNullValues") == "true" {
+                parts.push("ignoreNull".to_string());
+            }
+            let parent = kid("parentDimension");
+            if !parent.is_empty() {
+                parts.push(format!("parent:{parent}"));
             }
             node.assign(ROLE, Value::from(parts.join(";").as_str()));
             continue;

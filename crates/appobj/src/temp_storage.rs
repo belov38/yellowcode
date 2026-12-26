@@ -137,11 +137,12 @@ pub(crate) struct CallTemp {
     live: HashMap<[u8; 16], (Option<[u8; 16]>, Value)>,
 }
 
-pub(crate) fn end_call(call: CallTemp, sess: &mut SessionState) {
+pub(crate) fn end_call(ex: &mut Execution, call: CallTemp, sess: &mut SessionState) {
     lock(&sess.temp.jobs).known.retain(|_, o| o.is_some());
     for (key, (owner, value)) in call.live {
         let Some(owner) = owner else { continue };
         let shared = SharedValue::from_value(&value)
+            .or_else(|| crate::transfer::kept_copy(ex, &value).ok().flatten())
             .unwrap_or_else(|| SharedValue::Object(std::sync::Arc::new(Untransferred)));
         sess.temp.owned.insert(key, (owner, shared));
     }

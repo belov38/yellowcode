@@ -5,7 +5,7 @@ use crate::model::{ObjId, ObjKind};
 use crate::predefined::{self, AreaKey};
 use crate::txn::CallTxn;
 use crate::values::refs::{RefValue, empty_ref, ref_value};
-use bsl_prim::fold_name;
+use bsl_prim::{Str, fold_name};
 use bsl_syntax::ast::MethodKind;
 use bsl_vm::{
     Arg, CallError, CallResult, Execution, HostError, HostObject, MemberId, MemberKind, TypeId,
@@ -29,6 +29,11 @@ pub(crate) struct ObjMgr {
 }
 
 impl ObjMgr {
+    pub(crate) fn processor(&self) -> Option<(Arc<Application>, ObjId)> {
+        matches!(self.kind(), ObjKind::DataProcessor | ObjKind::Report)
+            .then(|| (self.app.clone(), self.obj))
+    }
+
     pub fn new(app: &Arc<Application>, obj: ObjId) -> Result<ObjMgr, HostError> {
         let ty = app
             .types()
@@ -310,6 +315,19 @@ impl HostObject for ObjMgr {
         self.ty
     }
 
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        let def = self.app.model().obj(self.obj);
+        let lang = ex.script_variant();
+        let word = if lang == bsl_vm::Lang::Ru {
+            "Менеджер"
+        } else {
+            "Manager"
+        };
+        Ok(Some(Str::from(
+            format!("{}{word}.{}", def.kind.name(lang), def.name).as_str(),
+        )))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -449,6 +467,9 @@ impl HostObject for ObjMgr {
         let ru = self.member(ex, m).map_or("", |n| n.1);
         match ru {
             "Создать" if matches!(self.kind(), ObjKind::DataProcessor | ObjKind::Report) => {
+                if !crate::rights::usable(ex, &self.app, self.obj) {
+                    return Err(crate::rights::access_violation().into());
+                }
                 crate::objects::create_processor(ex, &self.app, self.obj)
             }
             "СоздатьЭлемент"
@@ -482,7 +503,12 @@ impl HostObject for ObjMgr {
             "СоздатьКлючЗаписи" if self.kind() == ObjKind::InformationRegister => {
                 crate::recordset::create_key(ex, &self.app, self.obj, args)
             }
-            "СоздатьКлючЗаписи" if self.kind() == ObjKind::AccumulationRegister => {
+            "СоздатьКлючЗаписи"
+                if matches!(
+                    self.kind(),
+                    ObjKind::AccumulationRegister | ObjKind::AccountingRegister
+                ) =>
+            {
                 crate::recordset::create_accum_key(ex, &self.app, self.obj, args)
             }
             "ПустойКлюч" if self.kind() == ObjKind::InformationRegister => {

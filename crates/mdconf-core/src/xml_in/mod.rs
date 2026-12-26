@@ -235,7 +235,7 @@ mod part_misc;
 mod part_predefined;
 mod part_rights;
 mod parts;
-pub use parts::{PartsDump, PartsOptions, load_parts};
+pub use parts::{PartsDump, PartsOptions, load_parts, parse_rights_standalone as parse_rights_xml};
 
 #[doc(hidden)]
 pub fn parse_part<'a>(

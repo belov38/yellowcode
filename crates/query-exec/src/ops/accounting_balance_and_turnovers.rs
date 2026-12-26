@@ -288,6 +288,7 @@ enum EdMode {
 pub(super) struct Cursor<'a> {
     start: Bnd,
     end: Bnd,
+    adjustment: Option<FieldId>,
     fields: Vec<FieldId>,
     chart_fields: Vec<FieldId>,
     section_fields: Vec<FieldId>,
@@ -311,6 +312,9 @@ pub(super) struct Cursor<'a> {
     ed_bucket_charge: Option<OwnedCharge>,
     ed_loaded_full: bool,
     main_last_period: Option<BslDate>,
+    pub(super) totals_alone: bool,
+    pub(super) turnovers_read: Option<[bool; 3]>,
+    uniform_kind: u8,
     ready: bool,
     done: bool,
     iter: Option<RowIter<'a>>,
@@ -330,7 +334,7 @@ impl<'a> Cursor<'a> {
             BalanceAreasL::Exact(t) => t.chart.len(),
             BalanceAreasL::Unseparated(t) => t.chart.len(),
         };
-        if step.secured && step.chart_layout.is_some() && chart_area_count != 0 {
+        if step.accounts_read.chart_restricted && chart_area_count != 0 {
             return Err(areas_later());
         }
         let mut fields = Vec::new();
@@ -341,6 +345,12 @@ impl<'a> Cursor<'a> {
         };
         push_unique(&mut fields, step.inputs.active);
         push_unique(&mut fields, step.period);
+        let bounded = start != Bnd::None || end != Bnd::None;
+        let adjustment =
+            super::accounting::adjustment_field(cx, step.inputs.main).filter(|_| bounded);
+        if let Some(field) = adjustment {
+            push_unique(&mut fields, field);
+        }
         for f in step.inputs.accounts {
             push_unique(&mut fields, f);
         }
@@ -503,6 +513,7 @@ impl<'a> Cursor<'a> {
         Ok(Self {
             start,
             end,
+            adjustment,
             fields,
             chart_fields,
             section_fields,
@@ -526,6 +537,9 @@ impl<'a> Cursor<'a> {
             ed_bucket_charge: Some(ed_bucket_charge),
             ed_loaded_full: false,
             main_last_period: None,
+            totals_alone: false,
+            turnovers_read: None,
+            uniform_kind: 2,
             ready: false,
             done: false,
             iter: None,
@@ -645,6 +659,47 @@ impl<'a> Cursor<'a> {
             cx.mem.grow_scratch(crate::model::row_cap_model(&row))?;
             self.check_unseparated_area(&row, fields, cx)?;
             cx.mem.release_scratch();
+        }
+        Ok(())
+    }
+
+    fn read_accounts(
+        &mut self,
+        step: &AccountingBalanceAndTurnoversL,
+        cx: &Cx<'a>,
+    ) -> Result<(), ExecError> {
+        let read = &step.accounts_read;
+        if step.account_cond_kind {
+            let mut kinds = self.accounts.values().map(|&(k, _)| k);
+            self.uniform_kind = match kinds.next() {
+                Some(first) if first <= 1 && kinds.all(|k| k == first) => first,
+                _ => 2,
+            };
+        }
+        let counts = self.accounts.keys().map(|id| {
+            let end = self.ext_rows.partition_point(|e| e.account_id <= *id);
+            let last = end.checked_sub(1).and_then(|i| self.ext_rows.get(i));
+            last.filter(|e| e.account_id == *id)
+                .map_or(0, |e| e.ordinal)
+        });
+        let keeps = self.totals_alone && super::accounting_balance::keeps_group(read, counts)?;
+        if read.zero_kind == Some(self.uniform_kind) && !step.periodic && (read.keyless || keeps) {
+            return Err(super::accounting_balance::constant_side());
+        }
+        if keeps {
+            let dims = 2 + step.dims.len() + step.ext_count();
+            let mut out = Vec::with_capacity(raw::width(dims, step.resources.len()));
+            super::accounting_balance::keeping_row(
+                dims,
+                step.resources.len(),
+                self.uniform_kind,
+                |cell| {
+                    out.push(cell);
+                    Ok(())
+                },
+            )?;
+            let charge = cx.mem.hold_owned(crate::model::row_cap_model(&out))?;
+            self.emit_queue.push_back((out, charge));
         }
         Ok(())
     }
@@ -1016,6 +1071,8 @@ impl<'a> Cursor<'a> {
             self.ext_rows
                 .sort_unstable_by_key(|e| (e.account_id, e.ordinal));
         }
+
+        self.read_accounts(step, cx)?;
 
         if self.ed_mode == EdMode::FullScan
             && let Some(ext) = &step.ext_dims
@@ -1476,6 +1533,19 @@ impl<'a> Cursor<'a> {
         let has_chart_signal = step.chart_layout.is_some_and(|l| l.signal.is_some());
         let total_width = base_width + usize::from(has_chart_signal) + step.policy_fields.len();
 
+        if let Some(kinds) = step
+            .ext_dims
+            .as_ref()
+            .and_then(|e| e.requested_kinds.as_ref())
+        {
+            let start = self.ext_rows.partition_point(|e| e.account_id < account_id);
+            let own = self.ext_rows.iter().skip(start);
+            let own = own.take_while(|e| e.account_id == account_id);
+            if !kinds.iter().all(|k| own.clone().any(|e| e.dim_kind == *k)) {
+                return Ok(());
+            }
+        }
+
         let mut slot_rows: Vec<Option<ExtRow>> = Vec::new();
         let mut slot_vals: Vec<QValue> = Vec::new();
         if let Some(ext) = &step.ext_dims {
@@ -1603,6 +1673,13 @@ impl<'a> Cursor<'a> {
                 table: step.inputs.ref_table,
                 id: account_id,
             });
+            let kind = if step.account_cond_kind {
+                self.uniform_kind
+            } else if step.accounts_read.least_ext_key.is_some() {
+                2
+            } else {
+                kind
+            };
             out.push(QValue::Number(Number::from(i64::from(kind))));
             for dim in &step.dims {
                 let f = dim
@@ -1658,6 +1735,20 @@ impl<'a> Cursor<'a> {
                                 comps[raw::EXPENSE] = n.clone();
                             }
                             comps[raw::TURNOVER] = signed;
+                        }
+                    }
+                }
+                if step.periodic && step.turnovers_read.is_some() {
+                    comps[raw::CLOSING] = comps[raw::TURNOVER].clone();
+                }
+                if let Some([debit, credit, net]) = self.turnovers_read {
+                    for (read, c) in [
+                        (debit, raw::RECEIPT),
+                        (credit, raw::EXPENSE),
+                        (net, raw::CLOSING),
+                    ] {
+                        if !read && let Some(value) = comps.get_mut(c) {
+                            *value = Number::zero();
                         }
                     }
                 }
@@ -1771,11 +1862,16 @@ impl<'a> Cursor<'a> {
                 (QValue::Null, (0, [0u8; 16]))
             };
 
-            if !before_end(period, rec_pair, self.end) {
+            let after = |bound| {
+                super::accounting::adjusted_after(&row, self.adjustment, period, bound_date(bound))
+            };
+            if !before_end(period, rec_pair, self.end) || after(self.end)? {
                 cx.mem.release_scratch();
                 continue;
             }
-            let is_opening = self.start != Bnd::None && !after_start(period, rec_pair, self.start);
+            let is_opening = self.start != Bnd::None
+                && !after_start(period, rec_pair, self.start)
+                && !after(self.start)?;
             if is_opening && !step.need_opening {
                 cx.mem.release_scratch();
                 continue;

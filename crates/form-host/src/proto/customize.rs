@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use super::xml::escape;
 
@@ -14,6 +14,16 @@ pub struct Customization {
     pub skipped: Vec<String>,
     pub source: Option<String>,
     pub added: Vec<AddedField>,
+}
+
+impl Customization {
+    pub(crate) fn changes_the_form(&self) -> bool {
+        !(self.hidden.is_empty()
+            && self.order.is_empty()
+            && self.shown.is_empty()
+            && self.skipped.is_empty()
+            && self.added.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -128,7 +138,7 @@ fn child_text(root: Node, name: &str) -> Option<String> {
 }
 
 pub fn read(body: &str, usver: &str) -> Result<(Request, Option<Customization>), String> {
-    let doc = Document::parse(body.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(body.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("the request: {e}"))?;
     let root = doc.root_element();
     let id = child_text(root, "id").ok_or("a request without the form")?;
@@ -175,7 +185,7 @@ pub fn read(body: &str, usver: &str) -> Result<(Request, Option<Customization>),
 }
 
 pub fn user_fields(body: &str) -> Result<Vec<AddedField>, String> {
-    let doc = Document::parse(body.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(body.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("the request: {e}"))?;
     let Some(ce) = doc
         .root_element()
@@ -249,34 +259,78 @@ fn user_field(n: Node, name: &str) -> Result<AddedField, String> {
 
 const STORED_TYPE: &str = "26dd7966-73e2-493e-b3f2-ceedf6b9f0c9";
 
-pub fn stored(form_id: &str, usver: &str, text: &str) -> Result<Customization, String> {
-    let root = brace::parse(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("the stored settings: {e:?}"))?;
+struct StoredBody<'a> {
+    body: &'a [brace::Node],
+    records: &'a [brace::Node],
+    elements: Option<&'a brace::Node>,
+}
+
+fn stored_body<'a>(form_id: &str, root: &'a brace::Node) -> Result<Option<StoredBody<'a>>, String> {
     let top = root.as_list().ok_or("the stored settings: not a value")?;
-    match top {
-        [kind, ty, _] if kind.as_str() == Some("#") && ty.text() == Some(STORED_TYPE) => {}
+    let body = match top {
+        [kind, ty, body] if kind.as_str() == Some("#") && ty.text() == Some(STORED_TYPE) => body,
         _ => return Err("the stored settings: another type".into()),
-    }
-    let body = top[2].as_list().ok_or("the stored settings: no body")?;
+    };
+    let body = body.as_list().ok_or("the stored settings: no body")?;
     let id = body.get(1);
-    let kind = id.and_then(|f| f.at(0)).and_then(|k| k.as_atom());
-    let uuid = id.and_then(|f| f.at(1)).and_then(|u| u.text());
+    let (Some(kind), Some(uuid)) = (
+        id.and_then(|f| f.at(0)).and_then(|k| k.as_atom()),
+        id.and_then(|f| f.at(1)).and_then(|u| u.text()),
+    ) else {
+        return Err("the stored settings: no form".into());
+    };
     let mut own = form_id.rsplit(':');
     let (own_uuid, own_kind) = (own.next(), own.next());
-    let same = matches!((uuid, own_uuid), (Some(f), Some(o)) if f.eq_ignore_ascii_case(o))
-        && kind.is_some()
-        && kind == own_kind;
-    if !same {
-        return Err("the stored settings of another form".into());
+    if own_kind != Some(kind) || !own_uuid.is_some_and(|o| o.eq_ignore_ascii_case(uuid)) {
+        return Ok(None);
     }
     let n = body
         .get(4)
         .and_then(|n| n.as_u32())
         .ok_or("the stored settings: no records of the items")? as usize;
-    let records = body
+    let (records, rest) = body
         .get(5..)
-        .filter(|r| r.len() == n)
+        .and_then(|r| r.split_at_checked(n))
         .ok_or("the stored settings: the count of the records of the items")?;
+    let elements = match rest {
+        [] => None,
+        [e] if e.as_list().is_some_and(|l| {
+            let n = l.first().and_then(|n| n.as_u32());
+            n.is_some_and(|n| n as usize + 1 == l.len())
+        }) =>
+        {
+            Some(e)
+        }
+        _ => return Err("the stored settings: what follows the records of the items".into()),
+    };
+    Ok(Some(StoredBody {
+        body,
+        records,
+        elements,
+    }))
+}
+
+pub fn stored(form_id: &str, usver: &str, text: &str) -> Result<Customization, String> {
+    stored_whole(form_id, usver, text)?
+        .map(|(c, _)| c)
+        .ok_or_else(|| "the stored settings of another form".into())
+}
+
+pub(crate) fn stored_whole(
+    form_id: &str,
+    usver: &str,
+    text: &str,
+) -> Result<Option<(Customization, Option<brace::Node>)>, String> {
+    let root = brace::parse(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("the stored settings: {e:?}"))?;
+    let Some(StoredBody {
+        body,
+        records,
+        elements,
+    }) = stored_body(form_id, &root)?
+    else {
+        return Ok(None);
+    };
     let mut c = Customization {
         form_id: form_id.to_string(),
         usver: usver.to_string(),
@@ -308,7 +362,7 @@ pub fn stored(form_id: &str, usver: &str, text: &str) -> Result<Customization, S
     if !c.skipped.is_empty() || !c.added.is_empty() {
         c.source = Some(text.to_string());
     }
-    Ok(c)
+    Ok(Some((c, elements.cloned())))
 }
 
 pub(crate) fn applied_with(name: &str, rec: &[brace::Node], added: &[&str]) -> bool {
@@ -435,7 +489,7 @@ fn edit(text: &str, mut edits: Vec<(std::ops::Range<usize>, String)>) -> String 
 }
 
 fn mark_hidden(text: &str, c: &Customization) -> Result<String, String> {
-    let doc = Document::parse(text).map_err(|e| format!("the items of the form: {e}"))?;
+    let doc = xml_tree::parse(text).map_err(|e| format!("the items of the form: {e}"))?;
     let mut edits = Vec::new();
     for n in doc.descendants().filter(|n| n.is_element()) {
         let Some(name) = n.attribute("name") else {
@@ -474,7 +528,7 @@ fn mark_hidden(text: &str, c: &Customization) -> Result<String, String> {
 }
 
 fn reorder(text: &str, c: &Customization) -> Result<String, String> {
-    let doc = Document::parse(text).map_err(|e| format!("the items of the form: {e}"))?;
+    let doc = xml_tree::parse(text).map_err(|e| format!("the items of the form: {e}"))?;
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for n in doc.descendants().filter(|n| n.is_element()) {
         let Some(name) = n.attribute("name") else {
@@ -547,7 +601,7 @@ pub fn delta(
     new: &Customization,
     layout: &str,
 ) -> Result<(String, String), String> {
-    let doc = Document::parse(elements.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(elements.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("the items of the form: {e}"))?;
     let was_hidden = |name: &str| {
         prev.is_some_and(|p| p.hidden.iter().any(|h| h == name))
@@ -624,7 +678,7 @@ pub fn delta(
 fn created(layout: &str, name: &str, added: bool) -> Result<(String, String), String> {
     const NS_HL: &str = "http://v8.1c.ru/8.3/managed-application/logform/hippo";
     let text = layout.trim_start_matches('\u{feff}');
-    let doc = Document::parse(text).map_err(|e| format!("the layout: {e}"))?;
+    let doc = xml_tree::parse(text).map_err(|e| format!("the layout: {e}"))?;
     let hippo = doc
         .descendants()
         .find(|n| n.tag_name().name() == "hippo")

@@ -30,6 +30,10 @@ fn titles(ex: &mut Execution, list: &[(Value, String, bool)]) -> Result<Vec<Stri
 }
 
 pub(crate) fn val_list(ex: &mut Execution, list: &Value) -> Result<String, QueryError> {
+    list_as(ex, list, "lf:valList")
+}
+
+pub(super) fn list_as(ex: &mut Execution, list: &Value, tag: &str) -> Result<String, QueryError> {
     let mut out = String::new();
     super::query::write_xdto_value(&mut out, ex, list, false)?;
     let body = out
@@ -41,7 +45,7 @@ pub(crate) fn val_list(ex: &mut Execution, list: &Value) -> Result<String, Query
     } else {
         ""
     };
-    Ok(format!("<lf:valList{ui}{body}</lf:valList>"))
+    Ok(format!("<{tag}{ui}{body}</{tag}>"))
 }
 
 fn as_loaded(list: &str, count: usize) -> bool {

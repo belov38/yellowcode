@@ -376,6 +376,7 @@ pub struct TempTables {
     in_txn: usize,
     lease: Option<Arc<Reservation>>,
     evictor: Option<Arc<dyn Evictor + Send + Sync>>,
+    null_beside: Vec<(TempTableId, usize)>,
 }
 
 fn folded_name_char(c: char) -> char {
@@ -403,6 +404,23 @@ impl TempTables {
         t.lease = Some(lease);
         t.evictor = Some(evictor);
         t
+    }
+
+    pub(crate) fn note_null_beside(&mut self, name: &str, column: usize) {
+        if let Some(id) = self.id_of(name)
+            && !self.null_beside.contains(&(id, column))
+        {
+            self.null_beside.push((id, column));
+        }
+    }
+
+    pub(crate) fn any_null_beside(&self) -> bool {
+        !self.null_beside.is_empty()
+    }
+
+    pub(crate) fn has_null_beside(&self, name: &str, column: usize) -> bool {
+        !self.null_beside.is_empty()
+            && (self.id_of(name)).is_some_and(|id| self.null_beside.contains(&(id, column)))
     }
 
     pub fn is_leased(&self) -> bool {

@@ -134,25 +134,9 @@ impl<'a> Query<'a> {
         ex: &mut Execution,
         key: &Value,
         param: usize,
-    ) -> CallResult<Rc<ColumnRecord>> {
-        let live = self.reserve(ex, 0)?;
-        if let Value::String(name) = key {
-            return match self.rows.state.columns.named_cell_column(ex, name)? {
-                Some(column) => Ok(column),
-                None => Err(super::super::columns::column_not_in_collection_at(param).into()),
-            };
-        }
-        if matches!(key, Value::Number(_)) {
-            return column(&self.rows.state, ex, key, live);
-        }
-        let text = crate::present::present_for_collection(ex, key, live)?;
-        self.check()?;
-        let units = text.len() as u64;
-        ex.charge(units / 32 + 1)?;
-        self.reserve(ex, units.saturating_mul(32).saturating_add(2048))?;
-        Err(HostError::key(msg::PROP_NOT_FOUND)
-            .with_arg(text.to_string_lossy())
-            .into())
+    ) -> CallResult<Option<Rc<ColumnRecord>>> {
+        self.reserve(ex, 0)?;
+        self.rows.state.columns.argument_column(ex, key, param)
     }
     fn walker(&mut self, ex: &mut Execution, recursive: bool) -> CallResult<Walk> {
         let bound = self.rows.state.arena.borrow().len();
@@ -365,6 +349,9 @@ impl TreeRows {
         let recursive = q.recursive(ex, 1)?;
         let column = q.selected_column(ex, &q.values[0], 1)?;
         q.check()?;
+        let Some(column) = column else {
+            return Ok(Value::from(0));
+        };
         let mut walk = q.walker(ex, recursive)?;
         let mut sum = Number::from_i64(0);
         while let Some(node) = walk.next(ex, &self.state)? {

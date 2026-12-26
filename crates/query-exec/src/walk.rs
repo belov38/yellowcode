@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bsl_prim::{BslDate, fold_name};
+use query_ir::totals::HierDepSpec;
 use query_ir::{ExecError, QValue};
 use query_syntax::Kw;
 
@@ -77,6 +78,8 @@ pub struct Selection {
     result: Arc<QueryResult>,
     items: Arc<[Item]>,
     pos: usize,
+    groups: Vec<(usize, QValue)>,
+    pending: bool,
     parents: Vec<String>,
 }
 
@@ -108,6 +111,8 @@ pub fn select<'c>(
         result: Arc::clone(result),
         items: items.into(),
         pos: 0,
+        groups: Vec::new(),
+        pending: false,
         parents: Vec::new(),
     })
 }
@@ -141,14 +146,44 @@ pub fn unload(result: &QueryResult, walk: Walk) -> Result<Unloaded, WalkError> {
 impl Selection {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> bool {
-        if self.pos <= self.items.len() {
+        let pending = std::mem::take(&mut self.pending);
+        if !self.groups.is_empty() {
+            if pending && self.current().is_some() {
+                return true;
+            }
+            if !self.grouped(self.pos, self.groups.len()) {
+                return false;
+            }
             self.pos += 1;
+            return true;
         }
-        self.pos <= self.items.len()
+        let end = self.items.len() + usize::from(self.result.totals.is_some());
+        let more = self.pos < self.items.len();
+        self.pos = end.min(self.pos + 1);
+        more
+    }
+
+    fn grouped(&self, at: usize, depth: usize) -> bool {
+        at < self.items.len()
+            && self
+                .groups
+                .iter()
+                .take(depth)
+                .all(|(column, value)| self.value_at(at, *column) == value)
+    }
+
+    fn value_at(&self, at: usize, column: usize) -> &QValue {
+        self.items
+            .get(at)
+            .and_then(|item| row_of(&self.result, item))
+            .and_then(|r| r.get(column))
+            .unwrap_or(&QValue::Null)
     }
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.groups.clear();
+        self.pending = false;
     }
 
     pub fn count(&self) -> usize {
@@ -192,6 +227,9 @@ impl Selection {
     }
 
     fn shown(&self) -> Option<&Item> {
+        if self.result.totals.is_some() {
+            return self.current();
+        }
         self.pos
             .min(self.items.len())
             .checked_sub(1)
@@ -228,17 +266,32 @@ impl Selection {
         let col = self
             .column(column)
             .ok_or_else(|| WalkError::ColumnNotFound(column.to_string()))?;
-        let cur = match self.current() {
-            Some(_) => Some(self.value(col)?.clone()),
-            None => None,
-        };
-        while self.next() {
-            let v = self.value(col)?;
-            if cur.as_ref() != Some(v) {
-                return Ok(true);
+        let len = self.items.len();
+        let Some(depth) = self.groups.iter().position(|(c, _)| *c == col) else {
+            if self.pos > len || len == 0 {
+                return Ok(false);
             }
+            self.pos = self.pos.max(1);
+            self.begin_group(col);
+            return Ok(true);
+        };
+        while self.grouped(self.pos, depth + 1) {
+            self.pos += 1;
         }
-        Ok(false)
+        let more = self.grouped(self.pos, depth);
+        self.groups.truncate(depth);
+        self.pending = true;
+        if more {
+            self.pos += 1;
+            self.begin_group(col);
+        }
+        Ok(more)
+    }
+
+    fn begin_group(&mut self, col: usize) {
+        let value = self.value_at(self.pos.saturating_sub(1), col).clone();
+        self.groups.push((col, value));
+        self.pending = true;
     }
 
     pub fn find_next(&mut self, filter: &[(&str, QValue)]) -> Result<bool, WalkError> {
@@ -250,17 +303,18 @@ impl Selection {
                     .ok_or_else(|| WalkError::ColumnNotFound((*n).to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        while self.next() {
-            let mut all = true;
-            for (c, v) in &cols {
-                if self.value(*c)? != *v {
-                    all = false;
-                    break;
-                }
-            }
-            if all {
+        let depth = self.groups.len();
+        let mut at = self.pos;
+        if depth > 0 && self.pending {
+            at = at.saturating_sub(1);
+        }
+        while self.grouped(at, depth) {
+            if cols.iter().all(|(c, v)| self.value_at(at, *c) == *v) {
+                self.pos = at + 1;
+                self.pending = false;
                 return Ok(true);
             }
+            at += 1;
         }
         Ok(false)
     }
@@ -291,6 +345,8 @@ impl Selection {
             result: Arc::clone(&self.result),
             items: items.into(),
             pos: 0,
+            groups: Vec::new(),
+            pending: false,
             parents,
         })
     }
@@ -693,6 +749,7 @@ fn jump_tree(
         level,
         coll,
         tree.max_number_limbs,
+        &tree.first_rows,
     )?;
     check(&sub)?;
     Ok(sub)
@@ -725,7 +782,7 @@ fn flat_jump(
         let aggs = aggregate(&tree.spec.aggs, &rows, cell, coll, tree.max_number_limbs)?;
         let row = total_values(&tree.spec, &aggs, &ctx, coll, tree.max_number_limbs, &div)?;
         let first = rows.first().and_then(|r| result.rows.get(*r as usize));
-        let keys = record_keys(&tree.spec.order, t, &row, first);
+        let keys = record_keys(&tree.spec, t, &row, first);
         Ok((
             Item::Virtual(Arc::new(Virtual {
                 kind,
@@ -760,15 +817,25 @@ fn flat_jump(
             }
         }
     }
+    let whole = if point.dependent.iter().any(|d| d.by_value) {
+        Some(tree.first_rows.of(&result.rows, col, coll)?)
+    } else {
+        None
+    };
     let mut made = Vec::with_capacity(groups.len());
     for (v, rows) in groups {
         let mut inner = with(ctx, col, &v);
-        if let Some(first) = rows.first().and_then(|r| result.rows.get(*r as usize)) {
+        let first = match &whole {
+            Some(index) => index.get(&try_key_of_totals(&v, coll)?).copied(),
+            None => rows.first().copied(),
+        };
+        if let Some(first) = first.and_then(|r| result.rows.get(r as usize)) {
             for dep in &point.dependent {
-                inner.push((
-                    dep.column,
-                    first.get(dep.column).cloned().unwrap_or(QValue::Null),
-                ));
+                let value = match dep.hier {
+                    Some(HierDepSpec::SelfRef) if dep.by_value => v.clone(),
+                    _ => first.get(dep.column).cloned().unwrap_or(QValue::Null),
+                };
+                inner.push((dep.column, value));
             }
         }
         made.push(make(RecordType::GroupTotal, rows, inner)?);

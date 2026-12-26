@@ -1,8 +1,11 @@
 use super::layout::{R, Row, internal, p16};
 use super::rel::Lower;
-use super::{AccountingChartLayoutL, BalanceInputsL, PExpr, RelL};
-use crate::ir::{RegisterVtS, SrcId};
+use super::{AccountingChartLayoutL, BalanceAreasL, BalanceInputsL, PExpr, RelL};
+use crate::QValue;
+use crate::ir::{Expr, RegisterVtS, SrcId};
+use crate::schema::QFieldId;
 use ibschema::storage::{FieldId, TableId};
+use query_syntax::ast::CmpOp;
 
 impl Lower<'_> {
     pub(super) fn accounting_consumer(&self, v: &RegisterVtS, balance: bool) -> R<()> {
@@ -129,5 +132,97 @@ impl Lower<'_> {
                 signal,
             }),
         ))
+    }
+
+    pub(super) fn accounts_where(
+        &mut self,
+        v: &RegisterVtS,
+        account: QFieldId,
+        inputs: &BalanceInputsL,
+        areas: &BalanceAreasL,
+        pred: &Expr,
+    ) -> R<Option<(Box<RelL>, AccountingChartLayoutL)>> {
+        let fields = [inputs.chart_id, inputs.chart_kind];
+        let width = fields.len();
+        let columns =
+            |n: usize| -> R<Vec<PExpr>> { (0..n).map(|i| p16(i as i64).map(PExpr::Col)).collect() };
+        let mut scan = fields.to_vec();
+        let mut of_area = Vec::new();
+        if let BalanceAreasL::Exact(t) = areas {
+            for entry in &t.chart {
+                let col = if let Some(pos) = scan.iter().position(|f| *f == entry.field) {
+                    pos
+                } else {
+                    scan.push(entry.field);
+                    scan.len() - 1
+                };
+                of_area.push(PExpr::Compare(
+                    CmpOp::Eq,
+                    Box::new(PExpr::Col(p16(col as i64)?)),
+                    Box::new(PExpr::Lit(entry.value.clone())),
+                ));
+            }
+        }
+        let mut rel = RelL::Scan {
+            table: inputs.chart,
+            fields: scan,
+        };
+        if !of_area.is_empty() {
+            rel = RelL::Project {
+                input: Box::new(RelL::Filter {
+                    input: Box::new(rel),
+                    pred: match of_area.as_mut_slice() {
+                        [one] => std::mem::replace(one, PExpr::Lit(QValue::Null)),
+                        _ => PExpr::And(of_area),
+                    },
+                }),
+                exprs: columns(width)?,
+            };
+        }
+        let row = Row {
+            signal: None,
+            width,
+            rel,
+            rep: Some(v.inner),
+            keys: None,
+        };
+        let mut raw_cols = vec![None; width];
+        if let Some(id) = raw_cols.first_mut() {
+            *id = Some(account);
+        }
+        let outer_log = self.chain_log.replace(Vec::new());
+        self.vt_raw_cols.insert(v.inner, raw_cols);
+        self.set_level(v.inner);
+        self.inner += 1;
+        let filtered = self.filter_row(row, pred);
+        self.inner -= 1;
+        self.vt_raw_cols.remove(&v.inner);
+        let log = std::mem::replace(&mut self.chain_log, outer_log).unwrap_or_default();
+        for (node, old) in log.into_iter().rev() {
+            match old {
+                Some(c) => {
+                    self.chains.insert(node, c);
+                }
+                None => {
+                    self.chains.remove(&node);
+                }
+            }
+        }
+        let mut row = filtered?;
+        if row.signal.is_some() {
+            return Ok(None);
+        }
+        if row.width > width {
+            row.rel = RelL::Project {
+                input: row.take(),
+                exprs: columns(width)?,
+            };
+        }
+        let layout = AccountingChartLayoutL {
+            id: 0,
+            kind: 1,
+            signal: None,
+        };
+        Ok(Some((row.take(), layout)))
     }
 }

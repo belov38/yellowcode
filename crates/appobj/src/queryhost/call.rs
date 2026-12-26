@@ -8,7 +8,7 @@ use bsl_vm::{Execution, Value};
 use ibschema::storage::{IndexId, StorageMap, TableId};
 use ibschema::store::{ReadTxn, StoreError, WriteTxn};
 use query::{QueryHost, QueryHostProvider};
-use query_exec::{DataSource, ExecEnv, Row, RowIter, StoreSource, TempTables};
+use query_exec::{DataSource, ExecEnv, MissingPresentation, Row, RowIter, StoreSource, TempTables};
 use query_ir::host::{PresentationInput, TxnId};
 use query_ir::{
     Access, AccessPolicy, BindHost, ExecError, FieldSet, HostError, PredefinedName, QStr, QTableId,
@@ -39,6 +39,10 @@ impl QueryCallState {
             balance_counters: Arc::default(),
         })
     }
+    pub(crate) fn app(&self) -> Option<Arc<Application>> {
+        self.app.upgrade()
+    }
+
     pub(crate) fn end(&self) {
         self.active.set(false);
         self.cancel.store(true, Ordering::Relaxed);
@@ -209,18 +213,24 @@ impl AccessPolicy for SessionView {
                             .any(|(f, fs)| *fs == Some(s) && fields.fields.contains(f))
                 })
         };
+        let object = md_model::parts::RightTarget::Object(table.object);
+        if crate::rights::records_restricted(&self.app, user, &object, read) {
+            return Err(rights_later("P6-RecordLevelRestriction"));
+        }
+        if obj.kind == md_model::MdKind::DocumentJournal
+            && self.app.has_right(
+                user,
+                crate::RightTarget::Object(table.object),
+                crate::Right(read),
+            )
+            && crate::journal::hides_documents(&self.app, user, table.object)
+        {
+            return Err(rights_later("P6-JournalDocumentRights"));
+        }
         for role in user.roles.iter().filter_map(|id| config.object(*id)) {
             let Some(rights) = role.rights() else {
                 continue;
             };
-            let object = md_model::parts::RightTarget::Object(table.object);
-            if rights
-                .restrictions(&object, read)
-                .iter()
-                .any(|r| !r.condition.trim().is_empty() || !r.fields.is_empty())
-            {
-                return Err(rights_later("P6-RecordLevelRestriction"));
-            }
             let field_right = rights.objects.iter().any(|o| {
                 let named = match &o.target {
                     md_model::parts::RightTarget::Child { id, field: true } => {
@@ -457,11 +467,18 @@ impl QueryHost for CallQueryHost<'_> {
         self.ready()?;
         crate::aggregates::stats::admit(&self.provider.app, self.txn, self.day, batch)?;
         let _ = temp;
-        self.own_writer();
         Ok(())
     }
     fn schema(&self) -> &query_ir::schema::SchemaOwner {
         &self.provider.ctx.schema
+    }
+    fn several_defined_types(&self) -> Arc<std::collections::HashSet<[u8; 16]>> {
+        let made = || {
+            let config = &self.provider.app.model().config;
+            let ids = config.several_defined_types();
+            Arc::new(ids.iter().map(|id| *id.as_bytes()).collect())
+        };
+        self.provider.ctx.several_defined.get_or_init(made).clone()
     }
     fn source_fields_off(&self, ex: &mut Execution, fields: &[query::SourceField]) -> Vec<bool> {
         let set = super::fo_fields::OffSet::new(&self.provider.app, ex);
@@ -579,8 +596,7 @@ impl QueryHost for CallQueryHost<'_> {
         &self,
         ex: &mut Execution,
         p: &PresentationInput,
-    ) -> Option<Result<QStr, HostError>> {
-        use super::presentation::PresentationFailure;
+    ) -> Option<Result<MissingPresentation, HostError>> {
         let runs = self
             .call
             .as_ref()
@@ -591,8 +607,7 @@ impl QueryHost for CallQueryHost<'_> {
         }
         match got {
             Ok(text) => text.map(Ok),
-            Err(PresentationFailure::Refused) => Some(Err(HostError::new(PRESENTATION_REFUSAL))),
-            Err(PresentationFailure::Call(e)) => Some(Err(self.handler_failed(ex, e))),
+            Err(e) => Some(Err(self.handler_failed(ex, e))),
         }
     }
     fn take_exception(&self) -> Option<bsl_vm::Exception> {
@@ -633,6 +648,23 @@ impl QueryHost for CallQueryHost<'_> {
             return super::moment_value(&self.provider.app, ex, m);
         }
         to_value(&self.provider.app, v, None)
+    }
+    fn lines_table(&self, ex: &mut Execution, v: &Value) -> bsl_vm::CallResult<Option<Value>> {
+        let Some(o) = v.as_object() else {
+            return Ok(None);
+        };
+        let any = o.as_any();
+        if let Some(set) = any.downcast_ref::<crate::regread::AccumSet>() {
+            return set.lines_table(ex).map(Some);
+        }
+        if any.is::<crate::objtab::ObjTab>()
+            || crate::readtab::is_section(v)
+            || any.is::<crate::recordset::RecordSet>()
+            || any.is::<crate::regread::acc::AccSet>()
+        {
+            return Ok(Some(ex.call_method(v, "Unload", &mut [], true)?));
+        }
+        Ok(None)
     }
     fn from_value(
         &self,
@@ -768,7 +800,7 @@ fn moment_of(
             let Some(table) = r.table_number() else {
                 return Ok(None);
             };
-            Some((table, r.r.id.0))
+            (!r.r.is_empty()).then_some((table, r.r.id.0))
         }
         _ => return Ok(None),
     };

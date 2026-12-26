@@ -8,6 +8,9 @@ impl TreeRows {
         q.extract(ex, 0)?;
         let column = q.selected_column(ex, &q.cached()[0], 1)?;
         q.check()?;
+        let Some(column) = column else {
+            return Ok(Value::Undefined);
+        };
         let count = self.len();
         ex.charge(count as u64)?;
         q.add_scratch(
@@ -49,6 +52,9 @@ impl TreeRows {
         q.extract(ex, 1)?;
         let column = q.selected_column(ex, &q.cached()[1], 2)?;
         q.check()?;
+        let Some(column) = column else {
+            return Ok(Value::Undefined);
+        };
         self.writable()?;
         let count = values.len().min(self.len());
         ex.charge(count as u64)?;

@@ -37,7 +37,7 @@ pub(crate) fn trdata(
     let text = std::str::from_utf8(body)
         .map_err(|_| QueryError::Request("the body is not UTF-8".into()))?
         .trim_start_matches('\u{feff}');
-    let doc = roxmltree::Document::parse(text).map_err(|e| QueryError::Request(e.to_string()))?;
+    let doc = xml_tree::parse(text).map_err(|e| QueryError::Request(e.to_string()))?;
     let mut items = Vec::new();
     for item in doc.root_element().children().filter(|n| n.is_element()) {
         let field = |name: &str| {

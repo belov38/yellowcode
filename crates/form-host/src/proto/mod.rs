@@ -7,34 +7,42 @@ mod call;
 mod characteristic;
 pub(crate) mod list_fields;
 pub use call::{
-    KeptMessage, form_messages_body, is_spreadsheet_doc, message_reference, messages_body,
-    spreadsheet_of_call_param, spreadsheet_param_xml, spreadsheet_ret_xml,
+    KeptMessage, composer_of_call_param, form_messages_body, is_spreadsheet_doc, message_reference,
+    messages_body, spreadsheet_of_call_param, spreadsheet_param_xml, spreadsheet_ret_xml,
 };
+pub use data_param::form_data_of_call_param;
 mod choice;
 mod choice_list;
 mod choice_rebuild;
 pub mod cmi;
+mod command_layout;
 mod compose;
 pub(crate) mod composer_items;
 mod created;
+mod created_place;
 mod customize;
 mod customize_store;
+mod data_param;
 mod dcs;
 pub mod descr;
 mod details;
 mod dlist;
+mod dlist_names;
 pub(crate) mod elements;
 pub mod extmd;
 pub mod files;
 pub(crate) mod fo;
+mod form_choice;
 mod generated;
 pub mod gsearch;
 mod hierarchy;
 mod hippo;
 mod list_call;
 pub(crate) mod list_quick;
-pub(crate) use created::{PictureKind, picture_kind};
+pub(crate) use call::{same_event, write_action_event};
+pub(crate) use created::{FIELD_EVENTS, PictureKind, picture_kind};
 pub(crate) use hippo::platform_text;
+pub(crate) use report_fields::{title_of_name, title_text};
 pub mod host;
 pub mod misc;
 mod moxel;
@@ -42,6 +50,7 @@ pub(crate) mod pform;
 mod presentation;
 pub mod query;
 mod quick;
+mod record_set;
 mod relayout;
 mod report_cd;
 mod report_fields;

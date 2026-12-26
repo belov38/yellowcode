@@ -1,7 +1,6 @@
 use super::{month_start, std_value};
 use crate::Application;
 use crate::model::ObjDef;
-use crate::read::store_error;
 use bsl_vm::HostError;
 use ibschema::fields::FieldValue;
 use ibschema::names::StdField;
@@ -26,17 +25,10 @@ pub(super) fn plan(
         return Ok(None);
     };
     let info = app.store().storage().table(t);
-    let mut found = Vec::new();
-    for r in view.scan(t).map_err(|e| store_error(&e))? {
-        let (h, row) = r.map_err(|e| store_error(&e))?;
-        if matches!(std_value(info, &row, StdField::RegId), Some(FieldValue::Uuid(u)) if *u == def.md)
-        {
-            found.push((h, row));
-        }
-    }
-    let [(handle, row)] = found.as_slice() else {
+    let Some((handle, row)) = super::accum::settings_row(app, view, def, t, refusal)? else {
         return Ok(None);
     };
+    let row = &row;
     let off = Numeric::from_i64(i64::from(USE_TOTALS_OFF));
     if !matches!(std_value(info, row, StdField::UseTotals), Some(FieldValue::Number(n)) if n.eq_value(&off))
     {
@@ -83,7 +75,7 @@ pub(super) fn plan(
         }
         plan.edits.push(Edit::Update {
             table: t,
-            row: *handle,
+            row: handle,
             values,
         });
     }

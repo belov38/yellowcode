@@ -4,6 +4,8 @@ pub(crate) mod export;
 pub(crate) mod grep;
 pub(crate) mod metadata;
 pub(crate) mod module;
+pub(crate) mod patch;
+pub(crate) mod rights;
 pub(crate) mod template;
 
 pub(crate) const DT_MEMORY_LIMIT_HELP: &str = "Бюджет памяти на чтение конфигурации из DT (auto или число байт с \
@@ -27,6 +29,9 @@ pub(crate) const EXAMPLES: &str = "\
 
   # Модули и макеты документов в каталог
   yellowcode config export base --kind Документ --output docs-src
+
+  # Аудит прав ролей конфигурации
+  yellowcode config rights configuration.cf
 
 Справка по команде: yellowcode config <команда> --help";
 
@@ -56,6 +61,14 @@ pub(crate) enum Command {
     Grep(grep::Args),
     #[command(about = "Выгрузить модули и макеты выбранной части конфигурации в каталог")]
     Export(export::Args),
+    #[command(
+        about = "Права ролей: аудит всех ролей, подробности роли и обратный поиск по объекту"
+    )]
+    Rights(rights::Args),
+    #[command(
+        about = "Применить правки модулей, макетов, ролей и объектов метаданных к .cf и записать новый .cf"
+    )]
+    Patch(patch::Args),
 }
 
 pub(crate) fn run(
@@ -69,5 +82,7 @@ pub(crate) fn run(
         Command::Template(command) => template::run(command, out, err).map(|()| 0),
         Command::Grep(args) => grep::run(args, out, err),
         Command::Export(args) => export::run(args, out, err).map(|()| 0),
+        Command::Rights(args) => rights::run(args, out).map(|()| 0),
+        Command::Patch(args) => patch::run(args, out).map(|()| 0),
     }
 }

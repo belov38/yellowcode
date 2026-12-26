@@ -157,8 +157,28 @@ impl HostObject for Tables {
                     self.state.handle(ex, &key)
                 }
             }
+            "IndexOf" => {
+                let v = bsl_stdlib::bind::arg_value(ex, args.first())?;
+                let table = v
+                    .as_object()
+                    .and_then(|o| o.as_any().downcast_ref::<Table>())
+                    .ok_or_else(|| bsl_stdlib::bind::type_mismatch(1))?;
+                if !Rc::ptr_eq(&table.state, &self.state) {
+                    return Ok(Value::Undefined);
+                }
+                let names = self.state.names(ex)?;
+                let tables = self.state.tables.try_borrow().map_err(|_| busy())?;
+                let place = names.iter().position(|n| tables.id_of(n) == Some(table.id));
+                Ok(place
+                    .and_then(|i| i64::try_from(i).ok())
+                    .map_or(Value::Undefined, Value::from))
+            }
             _ => Err(columns::unavailable(self.ty, m, true).into()),
         }
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let other = other.as_any().downcast_ref::<Tables>();
+        Some(other.is_some_and(|o| Rc::ptr_eq(&o.state, &self.state)))
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
         self.state.handle(ex, key)
@@ -269,5 +289,9 @@ impl HostObject for Table {
             "GetData" => self.read(ex, true),
             _ => Err(columns::unavailable(self.ty, m, true).into()),
         }
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let other = other.as_any().downcast_ref::<Table>();
+        Some(other.is_some_and(|o| o.id == self.id && Rc::ptr_eq(&o.state, &self.state)))
     }
 }

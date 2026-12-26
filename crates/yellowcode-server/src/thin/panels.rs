@@ -79,7 +79,8 @@ fn layout_of(root: roxmltree::Node<'_, '_>) -> Result<Layout, String> {
 
 fn layout_of_app(panels: &str) -> Result<Layout, String> {
     let wrapped = format!("<x xmlns:app=\"{NS_CORE}\">{panels}</x>");
-    let doc = roxmltree::Document::parse(&wrapped).map_err(|e| e.to_string())?;
+    let doc =
+        yellowcode_core::service::thin::xml_tree::parse(&wrapped).map_err(|e| e.to_string())?;
     let root = doc
         .root_element()
         .children()
@@ -186,7 +187,7 @@ impl ThinServer {
         }
         let text = String::from_utf8_lossy(&req.body);
         let text = text.trim_start_matches('\u{feff}');
-        let target = match roxmltree::Document::parse(text) {
+        let target = match yellowcode_core::service::thin::xml_tree::parse(text) {
             Ok(doc) => layout_of(doc.root_element()),
             Err(e) => return exception(400, &format!("savePanels: {e}")),
         };
@@ -213,6 +214,12 @@ impl ThinServer {
                         "",
                         None,
                         &UserSettingValue::ClientInterface(text),
+                        &mut |_, old| match old {
+                            UserSettingValue::ClientInterface(t) => brace::parse(t)
+                                .map_err(|e| e.to_string())
+                                .and_then(|n| apply(&base, &n).map(drop)),
+                            _ => Err("не настройки панелей".to_owned()),
+                        },
                     )
                     .map(|_| ()),
                 })
@@ -220,7 +227,9 @@ impl ThinServer {
         match done {
             Ok(Ok(())) => empty(200),
             Ok(Err(UserSettingsError::BadRequest(m))) => exception(400, &m),
-            Ok(Err(UserSettingsError::NotImplemented(m))) => refused(&m),
+            Ok(Err(UserSettingsError::NotImplemented(m) | UserSettingsError::Unread(m))) => {
+                refused(&m)
+            }
             Ok(Err(UserSettingsError::Internal(m))) => exception(500, &m),
             Err(ProcessError::Gone) => wire::session_gone(&req.method, &req.path, live.id),
             Err(e) => exception(e.status(), &e.to_string()),

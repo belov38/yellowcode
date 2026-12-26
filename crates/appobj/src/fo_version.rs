@@ -94,7 +94,8 @@ fn file_names(
             let Some((_, ca)) = all.iter().find(|(i, _)| i == id) else {
                 return Ok(Err(format!("разделитель {id} не в конфигурации")));
             };
-            match separator_value(ex, app, ca)? {
+            let off = crate::separation_mode::conditionally_off(app, ex, ca)?;
+            match separator_value(ex, app, ca, off)? {
                 Ok(v) => values.push(v),
                 Err(why) => return Ok(Err(why)),
             }
@@ -107,12 +108,25 @@ fn file_names(
     Ok(Ok(names))
 }
 
+pub(crate) fn session_area(ex: &mut Execution, app: &Application) -> CallResult<Option<Vec<u8>>> {
+    let mut values = Vec::new();
+    for (_, ca) in separators_of_configuration(app) {
+        let off = crate::separation_mode::condition_is_off(app, ex, &ca)?;
+        match separator_value(ex, app, &ca, off)? {
+            Ok(v) => values.push(v),
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(crate::ib_timezone::generic_values(&values)))
+}
+
 fn separator_value(
     ex: &mut Execution,
     app: &Application,
     ca: &md_model::MdObject,
+    off: bool,
 ) -> CallResult<Result<Value, String>> {
-    use crate::separation_mode::{conditionally_off, session_param_of};
+    use crate::separation_mode::session_param_of;
     let empty = || {
         let param = session_param_of(ca, "DataSeparationValue")
             .ok_or_else(|| format!("разделитель {}: нет параметра значения", ca.name))?;
@@ -128,7 +142,7 @@ fn separator_value(
             _ => return Err(format!("разделитель {}: тип значения", ca.name)),
         })
     };
-    if conditionally_off(app, ex, ca)? {
+    if off {
         return Ok(empty());
     }
     let Some(app) = app.arc() else {

@@ -253,8 +253,14 @@ impl<T: ReadTxn + ?Sized> ScopedTxn<T> {
 }
 
 impl<T: ReadTxn + ?Sized> ReadTxn for ScopedTxn<T> {
+    fn collated_indexes(&self) -> bool {
+        self.inner.collated_indexes()
+    }
     fn read_memory(&mut self, limit: u64) -> StoreResult<memory_budget::MemoryBudget> {
         self.inner.read_memory(limit)
+    }
+    fn enforces_unique(&self, table: TableId, i: IndexId) -> StoreResult<bool> {
+        self.inner.enforces_unique(table, i)
     }
     fn scan(&self, table: TableId) -> StoreResult<RowIter<'_>> {
         Ok(self.filter(table, self.inner.scan(table)?))
@@ -289,11 +295,7 @@ impl<T: ReadTxn + ?Sized> ReadTxn for ScopedTxn<T> {
         self.inner.open_blob(table, handle, field)
     }
     fn row_count_estimate(&self, table: TableId) -> StoreResult<u64> {
-        if !self.tables.contains_key(&table) {
-            return self.inner.row_count_estimate(table);
-        }
-        self.scan(table)?
-            .try_fold(0u64, |n, row| row.map(|_| n.saturating_add(1)))
+        self.inner.row_count_estimate(table)
     }
 }
 

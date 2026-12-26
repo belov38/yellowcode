@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use crate::answer::{NS_MODULES, NS_WS, boolean};
 use crate::body;
@@ -81,6 +81,8 @@ pub struct WriteRequest {
     pub mode: WriteMode,
     pub dry_run: bool,
     pub delete: bool,
+    pub form: Option<String>,
+    pub form_params: Vec<(String, Value)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,7 +344,7 @@ pub(crate) fn raw_form(body: &[u8], data: &FormData) -> Result<RawForm, ObjectEr
 
 fn raw_form_of(body: &[u8], data: Option<&FormData>) -> Result<RawForm, ObjectError> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| shape(format!("logForm/query: {e}")))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(format!("logForm/query: {e}")))?;
     let root = doc.root_element();
     let child = |local: &str| {
         root.children().find(|c| {
@@ -1536,7 +1538,7 @@ fn exception_text(root: Node) -> String {
 pub(crate) fn read_answer(status: u16, body: &[u8]) -> Result<Answer, ObjectError> {
     let text = xml::value_text(body);
     let bad = |what: String| ObjectError::WriteAnswer(what);
-    let doc = Document::parse(&text).map_err(|e| bad(format!("HTTP {status}: {e}")))?;
+    let doc = xml_tree::parse(&text).map_err(|e| bad(format!("HTTP {status}: {e}")))?;
     let root = doc.root_element();
     if root.tag_name().name() == "exception" {
         return Ok(Answer::Exception {
@@ -1617,7 +1619,7 @@ fn messages_of(body: &[u8]) -> Result<Vec<UserMessage>, ObjectError> {
         return Ok(Vec::new());
     }
     let doc =
-        Document::parse(&text).map_err(|e| ObjectError::WriteAnswer(format!("messages: {e}")))?;
+        xml_tree::parse(&text).map_err(|e| ObjectError::WriteAnswer(format!("messages: {e}")))?;
     let mut out = Vec::new();
     for m in doc
         .root_element()
@@ -1699,7 +1701,7 @@ fn outcome_of(answer: Answer, data: &FormData, r: &Ref) -> Result<Outcome, Objec
 
 fn not_applied(decoded: &[u8], data: &FormData, plan: &Plan, result: &mut WriteResult) {
     let text = xml::value_text(decoded);
-    let Ok(doc) = Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         result
             .warnings
             .push("the answer of the write was not read again".to_string());
@@ -1748,6 +1750,14 @@ fn not_applied(decoded: &[u8], data: &FormData, plan: &Plan, result: &mut WriteR
 
 impl<R: RandomSource> Session<R> {
     pub fn write_object(&mut self, w: &WriteRequest) -> Result<WriteResult, SessionError> {
+        let own_form = w.form.is_some() || !w.form_params.is_empty();
+        let new_object = matches!(&w.target, Target::New(name) if register_of(name).is_none());
+        if own_form && !new_object {
+            return Err(ObjectError::Change(
+                "the form and the parameters of its opening are those of a new object".to_string(),
+            )
+            .into());
+        }
         let (r, new) = match &w.target {
             Target::New(name) if register_of(name).is_some() => return self.write_record(w),
             Target::Record(_) => return self.write_record(w),
@@ -1769,7 +1779,19 @@ impl<R: RandomSource> Session<R> {
         let conf = self.prologue(true)?.conf;
         let types = self.session_types("the types of the values of the object")?;
         let key = form_key(&r)?;
-        let (fid, answer) = self.open_form(&key, (!new).then_some(&r))?;
+        let key = match &w.form {
+            None => key,
+            Some(f) if f.contains('.') => f.clone(),
+            Some(f) => format!(
+                "{}.Форма.{f}",
+                key.strip_suffix(".ФормаОбъекта").unwrap_or(&key)
+            ),
+        };
+        let (fid, answer) = self.open_form_of(&key, (!new).then_some(&r), None, &w.form_params)?;
+        let answer = match self.completed(&fid, answer) {
+            Ok(a) => a,
+            Err(e) => return self.closing(&fid, Err(e)),
+        };
         let work = self.write_in_form(&conf, &answer, &types, &r, new, kind, w);
         match work {
             Ok(mut result) => {
@@ -1819,6 +1841,10 @@ impl<R: RandomSource> Session<R> {
         if w.dry_run {
             let types = self.session_types("the types of the values of the object")?;
             let (fid, answer) = self.open_form(&form_key(r)?, Some(r))?;
+            let answer = match self.completed(&fid, answer) {
+                Ok(a) => a,
+                Err(e) => return self.closing(&fid, Err(e)),
+            };
             let shown = self
                 .describe_form(&conf, &answer)
                 .and_then(|(data, mut unrecognized)| {
@@ -1871,7 +1897,9 @@ impl<R: RandomSource> Session<R> {
         kind: Kind,
         w: &WriteRequest,
     ) -> Result<WriteResult, SessionError> {
-        let (data, mut unrecognized) = self.describe_form(conf, answer)?;
+        let (data, mut unrecognized) = self
+            .describe_form(conf, answer)
+            .map_err(|e| crate::object::not_the_form_of_an_object(e, answer))?;
         let asked = if new {
             Asked::New(r)
         } else {

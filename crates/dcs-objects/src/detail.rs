@@ -18,7 +18,7 @@ pub(crate) struct DetailColumn {
 pub(crate) struct DetailPlan {
     pub columns: Vec<DetailColumn>,
     pub no_fix_top: bool,
-    pub template: Option<&'static crate::appearance::Template>,
+    pub template: Option<std::sync::Arc<crate::appearance::Template>>,
 }
 
 pub(crate) fn is_detail(ex: &mut Execution, item: &Value) -> CallResult<bool> {
@@ -309,6 +309,14 @@ fn path_title(
         let [first] = steps else {
             return register_path(ex, md, &object, steps);
         };
+        if table.len() == 3
+            && ["РегистрНакопления", "РегистрБухгалтерии"]
+                .iter()
+                .any(|r| fold(r) == fold(kind))
+            && let Some(t) = period_title(first)
+        {
+            return Ok(Some(t.to_string()));
+        }
         if fold(kind) == fold("РегистрНакопления") && table.len() == 3 {
             let resources = get(ex, &object, "Ресурсы")?;
             for (suffix, text) in ACCUMULATION_COLUMNS {
@@ -339,6 +347,13 @@ fn path_title(
         steps = rest;
     }
     object_path(ex, md, object, steps, titles)
+}
+
+fn period_title(field: &str) -> Option<&'static str> {
+    crate::BALANCE_PERIODS
+        .iter()
+        .find(|(name, _)| fold(name) == fold(field))
+        .map(|(_, title)| *title)
 }
 
 fn register_path(
@@ -567,7 +582,7 @@ pub(crate) fn write(
     details: Option<&crate::details::DetailsData>,
 ) -> CallResult<()> {
     let id = || -> Option<u32> { details.map(crate::details::DetailsData::new_number) };
-    let header = match d.template {
+    let header = match d.template.as_deref() {
         Some(t) => crate::appearance::format(
             t.area("TableHeader", 0),
             &crate::appearance::Cut {
@@ -588,7 +603,7 @@ pub(crate) fn write(
         .enumerate()
         .map(|(i, n)| {
             let format = n.filter(|s| *s > 0).map(|s| format!("ЧДЦ={s}"));
-            match d.template {
+            match d.template.as_deref() {
                 Some(t) => crate::appearance::format(
                     t.area("Detail", 0),
                     &crate::appearance::Cut {
@@ -628,6 +643,10 @@ pub(crate) fn write(
             .cells
             .insert(u32::try_from(col).unwrap_or(u32::MAX), cell);
     };
+    let title_style = d
+        .template
+        .as_deref()
+        .map(|t| t.area("Title", 1).cloned().unwrap_or_default());
     let top = crate::output::head_block_styled(
         ex,
         &mut sheet,
@@ -635,7 +654,7 @@ pub(crate) fn write(
         &[],
         None,
         false,
-        d.template.and_then(|t| t.area("Title", 1)),
+        title_style.as_ref(),
     )?;
     let _group = id();
     for (i, col) in d.columns.iter().enumerate() {
@@ -672,7 +691,7 @@ pub(crate) fn write(
         r += 1;
     }
     sheet.height = r;
-    let head_face = match d.template {
+    let head_face = match d.template.as_deref() {
         Some(t) => crate::appearance::face(t.area("TableHeader", 0)),
         None => crate::widths::Face::Arial10,
     };

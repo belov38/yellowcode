@@ -105,19 +105,18 @@ impl HostObject for UsersManager {
 
 impl UsersManager {
     fn user_object(&self, user: SessionUser) -> Value {
-        let flags = if user.no_users {
-            None
-        } else {
-            self.app
-                .users()
-                .and_then(|users| users.by_uuid(&user.uuid))
-                .map(Flags::of)
-        };
+        let card = (!user.no_users)
+            .then(|| self.app.users()?.by_uuid(&user.uuid))
+            .flatten();
+        let flags = card.map(Flags::of);
+        let secrets = card.and_then(|c| c.secrets.clone());
         Value::Object(Rc::new(InfoBaseUser {
             types: self.types,
             app: Some(self.app.clone()),
             user,
             flags,
+            secrets,
+            kept: Kept::default(),
             restored: None,
             created: None,
             edits: RefCell::default(),
@@ -132,6 +131,8 @@ impl UsersManager {
             app: Some(self.app.clone()),
             user: card.user.clone(),
             flags: Some(Flags::of(card)),
+            secrets: card.secrets.clone(),
+            kept: Kept::default(),
             restored: None,
             created: None,
             edits: RefCell::default(),
@@ -153,14 +154,7 @@ impl UsersManager {
         let Some(users) = users else {
             return Err(HostError::not_implemented(MANAGER, "ПолучитьПользователей").into());
         };
-        if !crate::access_right::is_admin(&self.app, &user) {
-            if ex.effective_flags().privileged {
-                return Err(HostError::not_implemented(
-                    MANAGER,
-                    "ПолучитьПользователей: привилегированный режим сеанса без административных прав",
-                )
-                .into());
-            }
+        if !crate::access_right::administers(ex, &self.app, &user) {
             return Err(access_denied().into());
         }
         Ok(bsl_stdlib::new_array(
@@ -180,6 +174,8 @@ impl UsersManager {
                 no_users: false,
             },
             flags: None,
+            secrets: None,
+            kept: Kept::default(),
             restored: None,
             created: Some(Rc::new(RefCell::new(Vec::new()))),
             edits: RefCell::default(),
@@ -210,6 +206,8 @@ impl UsersManager {
                 no_users: false,
             },
             flags: None,
+            secrets: None,
+            kept: Kept::default(),
             restored: None,
             created: Some(Rc::new(RefCell::new(keys))),
             edits: RefCell::new(vec![
@@ -278,29 +276,26 @@ impl UsersManager {
         let Ok(found) = users.by_name(&name) else {
             return Err(refuse(": имя без ключа сравнения").into());
         };
-        let admin = crate::access_right::is_admin(&self.app, user);
-        if !admin && ex.effective_flags().privileged {
-            return Err(
-                refuse(": привилегированный режим сеанса без административных прав").into(),
-            );
-        }
+        self.found(ex, found, user, |card| card.user.uuid == user.uuid)
+    }
+
+    fn found(
+        &self,
+        ex: &Execution,
+        found: Option<&InfoBaseUserCard>,
+        user: &SessionUser,
+        own: impl Fn(&InfoBaseUserCard) -> bool,
+    ) -> CallResult<Value> {
+        let admin = crate::access_right::administers(ex, &self.app, user);
         match found {
-            Some(card) if admin || card.user.uuid == user.uuid => Ok(self.card_object(card)),
-            Some(_) => Err(access_denied().into()),
+            Some(card) if admin || own(card) => Ok(self.card_object(card)),
             None if admin => Ok(Value::Undefined),
-            None => {
-                Err(refuse(": нет такого пользователя, сеанс без административных прав").into())
-            }
+            _ => Err(access_denied().into()),
         }
     }
 
     fn find_by_uuid(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
-        if !user.no_users {
-            return Err(
-                HostError::not_implemented(MANAGER, "НайтиПоУникальномуИдентификатору").into(),
-            );
-        }
         let arg = arg_value(ex, args, 0)?;
         if matches!(arg, Value::Undefined) {
             return Err(bsl_stdlib::bind::type_mismatch(1).into());
@@ -313,6 +308,17 @@ impl UsersManager {
             )
             .into());
         };
+        if !user.no_users {
+            let Some(users) = self.app.users() else {
+                return Err(HostError::not_implemented(
+                    MANAGER,
+                    "НайтиПоУникальномуИдентификатору",
+                )
+                .into());
+            };
+            let card = users.cards().find(|c| *c.user.uuid.as_bytes() == wanted);
+            return self.found(ex, card, &user, |c| c.user.uuid == user.uuid);
+        }
         if wanted == *anonymous_uuid().as_bytes() {
             return Ok(self.user_object(user));
         }
@@ -326,7 +332,7 @@ impl UsersManager {
     }
 }
 
-fn access_denied() -> HostError {
+pub(crate) fn access_denied() -> HostError {
     let mut e = HostError::text(
         "Пользователю недостаточно прав для выполнения операции.",
         "The user doesn't have appropriate rights to perform this operation.",
@@ -368,6 +374,20 @@ pub(crate) fn user_roles(v: &Value) -> Option<(Vec<crate::model::Uuid16>, Arc<Ap
     let user = v.as_object()?.as_any().downcast_ref::<InfoBaseUser>()?;
     if user_value(v) != Some(UserValue::OfSessionWithUsers) {
         return None;
+    }
+    if let Some(items) = user.kept.roles.borrow().as_ref() {
+        let cx = user.app.as_ref()?.md_ctx()?;
+        let now: Vec<_> = items
+            .borrow()
+            .iter()
+            .filter_map(|key| match key {
+                MdKey::Path(MdPath::Other(i)) => Some(cx.model().config.objects.get(*i)?.id),
+                _ => None,
+            })
+            .collect();
+        if now != user.user.roles {
+            return None;
+        }
     }
     Some((user.user.roles.clone(), user.app.clone()?))
 }
@@ -421,6 +441,7 @@ struct Flags {
     standard_auth: bool,
     password_set: bool,
     show_in_list: bool,
+    properties: Option<crate::app::UserProperties>,
 }
 
 impl Flags {
@@ -429,7 +450,57 @@ impl Flags {
             standard_auth: card.standard_auth,
             password_set: card.password_set,
             show_in_list: card.show_in_list,
+            properties: card.properties,
         }
+    }
+
+    fn property(&self, ex: &mut Execution, ru: &str, en: &str) -> Option<CallResult<Value>> {
+        let bool = |b: bool| Some(Ok(Value::Bool(b)));
+        match en {
+            "StandardAuthentication" => return bool(self.standard_auth),
+            "PasswordIsSet" => return bool(self.password_set),
+            "ShowInList" => return bool(self.show_in_list),
+            _ => {}
+        }
+        let p = self.properties?;
+        let default = match en {
+            "OSAuthentication" => return bool(p.os_auth),
+            "OpenIDAuthentication" => return bool(p.openid_auth),
+            "OpenIDConnectAuthentication" => return bool(p.openid_connect_auth),
+            "AccessTokenAuthentication" => return bool(p.access_token_auth),
+            "QRCodeAuthentication" => return bool(p.qr_code_auth),
+            "EmailAuthentication" => return bool(p.email_auth),
+            "CannotChangePassword" => return bool(p.cannot_change_password),
+            "CannotRecoveryPassword" => return bool(p.cannot_recover_password),
+            "PasswordDoesNotSatisfyRequirements" => {
+                return bool(p.password_does_not_satisfy_requirements);
+            }
+            "DataSeparation" => !p.of_data_area,
+            "UnsafeOperationProtection" => {
+                return crate::platform_values::unsafe_protection(p.unsafe_operation_protection)
+                    .map(Ok);
+            }
+            "OSUser" => {
+                return p.no_os_user.then(|| Ok(Value::from("")));
+            }
+            "RunMode" => {
+                return p.run_mode.map(|mode| {
+                    bsl_stdlib::api::system_enum_value("РежимЗапускаКлиентскогоПриложения", mode)
+                        .ok_or_else(|| {
+                            HostError::not_implemented(USER, &format!("{ru}: {mode}")).into()
+                        })
+                });
+            }
+            "PasswordSettingDate" => return p.password_set_utc.map(|d| Ok(Value::Date(d))),
+            "PasswordHashAlgorithmType" => p.sha1_password,
+            "SecondAuthenticationFactorSettingsProcessing" => p.no_second_factor,
+            "Email" => p.no_email,
+            "PasswordPolicyName" => p.no_password_policy,
+            "Language" => p.no_language,
+            "DefaultInterface" => p.no_interface,
+            _ => false,
+        };
+        default.then(|| default_property(ex, ru, en)).flatten()
     }
 }
 
@@ -494,11 +565,24 @@ struct InfoBaseUser {
     app: Option<Arc<Application>>,
     user: SessionUser,
     flags: Option<Flags>,
+    secrets: Option<crate::app::UserSecrets>,
+    kept: Kept,
     restored: Option<[u8; 16]>,
     created: Option<Rc<RefCell<Vec<MdKey>>>>,
     edits: RefCell<Vec<(&'static str, Value)>>,
     written: Cell<Option<[u8; 16]>>,
     found: bool,
+}
+
+fn reads_secrets(ex: &mut Execution, app: &Application) -> CallResult<bool> {
+    let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
+    Ok(ex.effective_flags().privileged || crate::access_right::is_admin(app, &user))
+}
+
+#[derive(Default)]
+struct Kept {
+    roles: RefCell<Option<Rc<RefCell<Vec<MdKey>>>>>,
+    protection: RefCell<Option<Value>>,
 }
 
 impl InfoBaseUser {
@@ -515,6 +599,9 @@ impl InfoBaseUser {
     }
 
     fn roles(&self) -> CallResult<Value> {
+        if let Some(items) = self.kept.roles.borrow().as_ref() {
+            return self.created_roles(items);
+        }
         let Some(app) = &self.app else {
             return Err(HostError::not_implemented(
                 USER,
@@ -538,10 +625,15 @@ impl InfoBaseUser {
             };
             items.push(MdKey::Path(MdPath::Other(index)));
         }
+        let items = Rc::new(RefCell::new(items));
+        if self.secrets.is_some() {
+            *self.kept.roles.borrow_mut() = Some(items.clone());
+            return self.created_roles(&items);
+        }
         Ok(Value::Object(Rc::new(UserRoles {
             ty: self.types.roles,
             cx,
-            items: Rc::new(RefCell::new(items)),
+            items,
             editable: false,
         })))
     }
@@ -703,6 +795,9 @@ impl HostObject for InfoBaseUser {
         if let Some(items) = &self.created {
             roles_memory(items, true, visit)?;
         }
+        if let Some(items) = self.kept.roles.borrow().as_ref() {
+            roles_memory(items, true, visit)?;
+        }
         Ok(true)
     }
     fn type_id(&self) -> TypeId {
@@ -760,19 +855,35 @@ impl HostObject for InfoBaseUser {
             "UUID" => Ok(bsl_stdlib::values::new_uuid(self.uuid_bytes())),
             "Roles" => self.roles(),
             "OSUser" if self.user.no_users => Ok(Value::from("")),
-            _ => match (ru, self.flags) {
-                ("АутентификацияСтандартная", Some(f)) => {
-                    Ok(Value::Bool(f.standard_auth))
+            "StoredPasswordValue"
+                if let (Some(secrets), Some(app)) = (&self.secrets, &self.app) =>
+            {
+                if !reads_secrets(ex, app)? {
+                    return Err(access_denied().into());
                 }
-                ("ПарольУстановлен", Some(f)) => Ok(Value::Bool(f.password_set)),
-                ("ПоказыватьВСпискеВыбора", Some(f)) => {
-                    Ok(Value::Bool(f.show_in_list))
-                }
-                _ => Err(HostError::not_implemented(USER, ru).into()),
+                Ok(Value::from(&*secrets.stored_password))
+            }
+            "UnsafeOperationProtection" if self.kept.protection.borrow().is_some() => Ok(self
+                .kept
+                .protection
+                .borrow()
+                .clone()
+                .unwrap_or(Value::Undefined)),
+            "UnsafeOperationProtection" if self.secrets.is_some() => {
+                let value = self
+                    .flags
+                    .and_then(|f| f.property(ex, ru, en))
+                    .ok_or_else(|| HostError::not_implemented(USER, ru))??;
+                *self.kept.protection.borrow_mut() = Some(value.clone());
+                Ok(value)
+            }
+            _ => match self.flags.and_then(|f| f.property(ex, ru, en)) {
+                Some(v) => v,
+                None => Err(HostError::not_implemented(USER, ru).into()),
             },
         }
     }
-    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let (_, name) = member_of(self.types.user, m)?;
         let refuse =
             |what: &str| HostError::not_implemented(USER, &format!("{name} (запись{what})"));
@@ -780,6 +891,23 @@ impl HostObject for InfoBaseUser {
         let Some((false, _, en)) = member_name(catalog(), self.types.user, m) else {
             return Err(refuse("").into());
         };
+        if en == "StoredPasswordValue"
+            && self
+                .secrets
+                .as_ref()
+                .is_some_and(|s| s.stored_password.is_empty())
+        {
+            return Err(refuse(": пользователь без пароля").into());
+        }
+        if self.secrets.is_some()
+            && !matches!(
+                en,
+                "Password" | "Roles" | "UUID" | "UnsafeOperationProtection"
+            )
+            && bsl_vm::ops::equal(&self.get(ex, m)?, &v)
+        {
+            return Ok(());
+        }
         if !editable || matches!(en, "Password" | "Roles") {
             return Err(refuse("").into());
         }
@@ -1161,10 +1289,45 @@ impl ValueCodec for UserCodec {
             )]));
         }
         if !user.user.no_users {
-            return Err(ex.error(HostError::not_implemented(
-                USER,
-                "ЗначениеВСтрокуВнутр: пользователь таблицы",
-            )));
+            let refused = |what: &str| {
+                HostError::not_implemented(USER, &format!("ЗначениеВСтрокуВнутр: {what}"))
+            };
+            let (Some(secrets), Some(app)) = (&user.secrets, &user.app) else {
+                return Err(ex.error(refused("пользователь таблицы")));
+            };
+            let protected = user
+                .flags
+                .and_then(|f| f.properties)
+                .map(|p| p.unsafe_operation_protection);
+            if let Some(v) = user.kept.protection.borrow().as_ref()
+                && crate::platform_values::protection_of(v) != protected
+            {
+                return Err(ex.error(refused("изменённая защита от опасных действий")));
+            }
+            let mut text = (*secrets.text).clone();
+            if let Some(items) = user.kept.roles.borrow().as_ref() {
+                let Some(cx) = app.md_ctx() else {
+                    return Err(ex.error(internal("the metadata context is gone")));
+                };
+                let items = items.borrow();
+                let mut roles = vec![Node::int(items.len() as i64)];
+                for key in items.iter() {
+                    let MdKey::Path(MdPath::Other(i)) = key else {
+                        return Err(ex.error(refused("роль")));
+                    };
+                    let Some(o) = cx.model().config.objects.get(*i) else {
+                        return Err(ex.error(refused("роль")));
+                    };
+                    roles.push(Node::atom(bsl_stdlib::values::uuid_string(o.id.as_bytes())));
+                }
+                if let Node::List(f) = &mut text
+                    && let Some(slot) = f.get_mut(5)
+                {
+                    *slot = Node::list(roles);
+                }
+            }
+            w.account(ex, (USER_ITEMS + user.user.roles.len()) as u64 * 64)?;
+            return Ok(Some(vec![text]));
         }
         w.account(ex, USER_ITEMS as u64 * 64)?;
         Ok(Some(vec![user_template(&user.uuid_bytes())]))
@@ -1212,6 +1375,8 @@ impl ValueCodec for UserCodec {
                 no_users: true,
             },
             flags: None,
+            secrets: None,
+            kept: Kept::default(),
             restored: Some(uid),
             created: None,
             edits: RefCell::default(),

@@ -9,8 +9,17 @@ use ibschema::values::Uuid16;
 use query_ir::{QStr, QValue};
 
 pub fn synthetic_map(cfg: &md_model::Configuration) -> Arc<StorageMap> {
+    numbered_map(cfg, &[])
+}
+
+pub fn numbered_map(cfg: &md_model::Configuration, first: &[(&str, &str)]) -> Arc<StorageMap> {
     let seed = infobase::seed::seed();
     let mut names = seed.dbnames.clone();
+    for (purpose, qname) in first {
+        names
+            .allocate(md_of(cfg, qname), purpose)
+            .expect("a number of a synthetic model");
+    }
     let built = rules::build(cfg, &mut names, &seed.schema, &RulesOptions::default())
         .expect("rules::build of a synthetic model");
     let map = StorageMap::new(Arc::new(built.schema.clone()), &built).expect("StorageMap::new");

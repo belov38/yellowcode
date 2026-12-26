@@ -18,9 +18,12 @@ pub use qualifiers::{
     StringQualifiers,
 };
 use std::{any::Any, rc::Rc, sync::Arc};
-pub(crate) use xdto::codecs as xdto_codecs;
+pub(crate) use xdto::{
+    NS_CONFIG, UNKNOWN, codecs as xdto_codecs, types_of_set_entry, with_type_sets,
+};
+pub use xdto::{Quals, types_of_set};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct TypeDescription {
     types: Vec<TypeId>,
     keeps_undefined: bool,
@@ -29,7 +32,22 @@ pub struct TypeDescription {
     date: Option<DateQualifiers>,
     binary: Option<BinaryQualifiers>,
     sets: Vec<String>,
+    beside: Vec<TypeId>,
+    own: Quals,
 }
+
+impl PartialEq for TypeDescription {
+    fn eq(&self, o: &Self) -> bool {
+        self.types == o.types
+            && (self.keeps_undefined == o.keeps_undefined || self.types.len() > 1)
+            && self.number == o.number
+            && self.string == o.string
+            && self.date == o.date
+            && self.binary == o.binary
+    }
+}
+impl Eq for TypeDescription {}
+
 impl TypeDescription {
     pub(crate) fn session_copy(&self) -> Result<Self, std::collections::TryReserveError> {
         Ok(Self {
@@ -40,19 +58,48 @@ impl TypeDescription {
             date: self.date,
             binary: self.binary,
             sets: self.sets.clone(),
+            beside: crate::session::copy(&self.beside)?,
+            own: self.own,
         })
     }
 
-    pub(crate) fn with_sets(mut self, sets: Vec<String>) -> Self {
+    pub fn with_sets(mut self, sets: Vec<String>, beside: &[TypeId], own: Quals) -> Self {
+        self.own = own;
+        self.beside = if sets.is_empty() {
+            Vec::new()
+        } else {
+            let given = |t: &&TypeId| beside.contains(t);
+            self.types.iter().filter(given).copied().collect()
+        };
         self.sets = sets;
         self
+    }
+
+    pub(crate) fn written_types(&self) -> &[TypeId] {
+        if self.sets.is_empty() {
+            &self.types
+        } else {
+            &self.beside
+        }
+    }
+
+    pub(crate) fn written_qualifiers(&self) -> Quals {
+        if self.sets.is_empty() {
+            self.qualifiers()
+        } else {
+            self.own
+        }
+    }
+
+    pub fn qualifiers(&self) -> Quals {
+        (self.number, self.string, self.date, self.binary)
     }
 
     pub(crate) fn sets(&self) -> &[String] {
         &self.sets
     }
     pub(crate) fn backing_bytes(&self) -> u64 {
-        (self.types.capacity() as u64)
+        ((self.types.capacity() + self.beside.capacity()) as u64)
             .saturating_mul(std::mem::size_of::<TypeId>() as u64)
             .saturating_add(self.sets.iter().map(|s| s.capacity() as u64).sum::<u64>())
     }
@@ -79,6 +126,8 @@ impl TypeDescription {
             date,
             binary,
             sets: Vec::new(),
+            beside: Vec::new(),
+            own: Quals::default(),
         };
         td.normalize();
         td
@@ -337,6 +386,13 @@ fn type_list(ex: &mut Execution, v: &Value, param: usize) -> CallResult<Vec<Type
     }
 }
 
+fn changed_types(ex: &mut Execution, v: &Value, param: usize) -> CallResult<Vec<TypeId>> {
+    if type_description_of(v).is_some() {
+        return Err(type_mismatch(param).into());
+    }
+    type_list(ex, v, param)
+}
+
 fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     if args.len() > 7 {
         return Err(
@@ -346,24 +402,38 @@ fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let first = arg_value(ex, args.first())?;
     let base = type_description_of(&first);
     let mut types = type_list(ex, &first, 1)?;
-    let start = if base.is_some() {
+    let mut sets = Vec::new();
+    let mut beside = Vec::new();
+    let start = if let Some(base) = &base {
         let add = arg_value(ex, args.get(1))?;
         let sub = arg_value(ex, args.get(2))?;
-        let add = type_list(ex, &add, 2)?;
-        let sub = type_list(ex, &sub, 3)?;
-        types.extend(add);
+        let add = changed_types(ex, &add, 2)?;
+        let sub = changed_types(ex, &sub, 3)?;
+        types.extend(&add);
+        let count = types.len();
         types.retain(|t| !sub.contains(t));
+        if types.len() == count {
+            sets.clone_from(&base.sets);
+            beside.clone_from(&base.beside);
+            beside.extend(add);
+        }
         3
     } else {
         1
     };
+    let keep = (!sets.is_empty()).then(|| {
+        let base = base.as_ref();
+        let own = base.map(|b| b.own).unwrap_or_default();
+        (sets, beside, own, base.is_some_and(|b| b.keeps_undefined))
+    });
     let mut td =
         base.unwrap_or_else(|| TypeDescription::new(&[], None, None, None, None, ex.runtime()));
     td.types = types;
-    td.sets = Vec::new();
     td.types.retain(|t| *t != TypeId::UNDEFINED);
     order::sort(&mut td.types, ex.runtime());
     td.types.dedup();
+    td = td.with_sets(Vec::new(), &[], Quals::default());
+    let mut given = Quals::default();
     for (index, arg) in args.iter().enumerate().skip(start) {
         let v = arg_value(ex, Some(arg))?;
         if matches!(v, Value::Undefined) {
@@ -373,12 +443,27 @@ fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
             return Err(type_mismatch(index + 1).into());
         };
         match q {
-            Qualifier::Number(n) => td.number = Some(*n),
-            Qualifier::String(s) => td.string = Some(*s),
-            Qualifier::Date(d) => td.date = Some(*d),
-            Qualifier::Binary(b) => td.binary = Some(*b),
+            Qualifier::Number(n) => given.0 = Some(*n),
+            Qualifier::String(s) => given.1 = Some(*s),
+            Qualifier::Date(d) => given.2 = Some(*d),
+            Qualifier::Binary(b) => given.3 = Some(*b),
         }
     }
+    if let Some((sets, beside, own, keeps_undefined)) = keep {
+        let own = (
+            given.0.or(own.0),
+            given.1.or(own.1),
+            given.2.or(own.2),
+            given.3.or(own.3),
+        );
+        let mut td = with_type_sets(ex, beside, sets, own)?;
+        td.keeps_undefined = keeps_undefined;
+        return Ok(new_type_description(td));
+    }
+    td.number = given.0.or(td.number);
+    td.string = given.1.or(td.string);
+    td.date = given.2.or(td.date);
+    td.binary = given.3.or(td.binary);
     td.normalize();
     Ok(new_type_description(td))
 }

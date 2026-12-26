@@ -4,7 +4,7 @@ use super::{PExpr, RelL};
 use crate::ir::{ColSel, Expr, ExprKind, Rel, SrcId, SrcKind};
 use crate::schema::{FieldRole, Only, QFieldId, QTableId, StdRole, TableKind};
 use crate::tir;
-use crate::types::{Other, QType};
+use crate::types::QType;
 use crate::value::QValue;
 use bsl_prim::fold_name;
 use ibschema::names::StdField;
@@ -21,7 +21,7 @@ pub(super) enum Plan {
     Col(Sf),
     Not(Sf),
     NonZero(Sf),
-    SysEnum(Sf, platform_catalog::TypeIdx),
+    SysEnum(Sf, crate::schema::StoredEnum),
     PredefName(Sf, Vec<([u8; 16], String)>),
     RefType(Sf, Vec<(u32, crate::types::RefAtom)>),
     PointInTime {
@@ -92,17 +92,13 @@ pub(super) fn plan_expr(plan: &Plan, mk: &mut dyn FnMut(Sf) -> R<PExpr>) -> R<PE
                 .map(|(id, name)| (*id, crate::value::QStr::from_str(name)))
                 .collect(),
         },
-        Plan::SysEnum(s, ty) => {
+        Plan::SysEnum(s, stored) => {
             let num = |n: i64| QValue::Number(bsl_prim::Number::from_scaled_i64(n, 0));
             PExpr::Case {
                 operand: Some(Box::new(mk(*s)?)),
-                whens: (0..2u32)
-                    .map(|i| {
-                        (
-                            PExpr::Lit(num(i64::from(i))),
-                            PExpr::Lit(QValue::SysEnum(*ty, i)),
-                        )
-                    })
+                whens: stored
+                    .values()
+                    .map(|(n, v)| (PExpr::Lit(num(n)), PExpr::Lit(v)))
                     .collect(),
                 else_: None,
             }
@@ -343,16 +339,10 @@ impl Lower<'_> {
                     t.name_ru, fld.name_ru
                 ));
             }
-            (FieldRole::Std(StdRole::RecordKind), _) => {
-                match fld.ty.others.iter().find_map(|o| match o {
-                    Other::SysEnum(t) => Some(*t),
-                    _ => None,
-                }) {
-                    Some(ty) => Plan::SysEnum(sf, ty),
-                    None => Plan::Col(sf),
-                }
-            }
-            _ => Plan::Col(sf),
+            _ => match self.schema.stored_enum(fld) {
+                Some(stored) => Plan::SysEnum(sf, stored),
+                None => Plan::Col(sf),
+            },
         };
         Ok(match fld.only {
             Only::Any => base,

@@ -5,24 +5,25 @@ use ibschema::columns::{ColRole, ColType, Part};
 use ibschema::logical::TypeCode;
 use ibschema::names::StdField;
 use ibschema::storage::{FieldId, FieldInfo, IndexId, IndexInfo, TableId, TableInfo};
-use query_ir::{ExecError, PExpr, QValue, RelL};
+use query_ir::{ExecError, PExpr, QStr, QValue, RelL};
 use query_syntax::ast::CmpOp;
 
 use super::{Force, Plan, Planner, conjuncts, fatal, wrap};
+use crate::eval::fold::fold;
 use crate::key::Key;
 use crate::ops::access::{fetch_by_id, project_fields};
 use crate::ops::{Cx, Op, eval};
 use crate::source::{Row, RowIter};
 
 #[derive(Default)]
-struct Cons {
-    eq: Option<PExpr>,
+pub(super) struct Cons {
+    pub(super) eq: Option<PExpr>,
     list: Option<Vec<PExpr>>,
     lo: Option<(PExpr, bool)>,
     hi: Option<(PExpr, bool)>,
 }
 
-struct TupleBound {
+pub(super) struct TupleBound {
     f0: FieldId,
     f1: FieldId,
     k0: PExpr,
@@ -31,7 +32,7 @@ struct TupleBound {
     is_lo: bool,
 }
 
-fn field_order_exact(info: &TableInfo, f: FieldId) -> bool {
+pub(super) fn field_order_exact(info: &TableInfo, f: FieldId) -> bool {
     let Some(fi) = info.field(f) else {
         return false;
     };
@@ -80,7 +81,11 @@ fn split_cmp<'a>(fields: &[FieldId], e: &'a PExpr) -> Option<(FieldId, CmpOp, &'
     }
 }
 
-fn tuple_bounds(info: &TableInfo, fields: &[FieldId], conj: &[PExpr]) -> Vec<TupleBound> {
+pub(super) fn tuple_bounds(
+    info: &TableInfo,
+    fields: &[FieldId],
+    conj: &[PExpr],
+) -> Vec<TupleBound> {
     let mut out = Vec::new();
     let parse_pair = |strict: &PExpr, tie: &PExpr| -> Option<TupleBound> {
         let (f0, op0, k0) = split_cmp(fields, strict)?;
@@ -193,7 +198,11 @@ fn list_items(rhs: &[PExpr]) -> Option<Vec<PExpr>> {
     Some(out)
 }
 
-fn constraints(info: &TableInfo, fields: &[FieldId], conj: &[PExpr]) -> Vec<(FieldId, Cons)> {
+pub(super) fn constraints(
+    info: &TableInfo,
+    fields: &[FieldId],
+    conj: &[PExpr],
+) -> Vec<(FieldId, Cons)> {
     let mut out: Vec<(FieldId, Cons)> = Vec::new();
     let field = |e: &PExpr| match e {
         PExpr::Col(c) => fields.get(usize::from(*c)).copied(),
@@ -263,6 +272,113 @@ fn constraints(info: &TableInfo, fields: &[FieldId], conj: &[PExpr]) -> Vec<(Fie
     out
 }
 
+fn pattern_prefix(pat: &QValue, esc: Option<char>) -> Option<String> {
+    let QValue::String(s) = pat else {
+        return None;
+    };
+    let head: String = s
+        .to_string_lossy()
+        .chars()
+        .take_while(|c| {
+            !matches!(c, '%' | '_' | '[')
+                && esc.is_none_or(|e| fold(u32::from(*c)).all(|x| x != u32::from(e)))
+        })
+        .collect();
+    (!head.is_empty()).then_some(head)
+}
+
+fn index_bound(head: &str) -> String {
+    head.chars()
+        .take_while(|c| matches!(c, ' '..='~' | 'А'..='я' | 'Ё' | 'ё'))
+        .collect()
+}
+
+pub(super) fn may_lead(c: &PExpr) -> bool {
+    match c {
+        PExpr::Compare(op, ..) => *op != CmpOp::Ne,
+        PExpr::Like {
+            not: false,
+            pat,
+            esc,
+            ..
+        } => match &**pat {
+            PExpr::Lit(pat) => pattern_prefix(pat, *esc).is_some(),
+            _ => true,
+        },
+        PExpr::Or(parts) => {
+            let mut columns = HashSet::new();
+            super::walk(c, &mut |x| {
+                if let PExpr::Col(c) = x {
+                    columns.insert(*c);
+                }
+            });
+            columns.len() == 1 && parts.iter().all(may_lead)
+        }
+        PExpr::Like { .. }
+        | PExpr::Not(_)
+        | PExpr::InList { not: true, .. }
+        | PExpr::Between { not: true, .. } => false,
+        _ => true,
+    }
+}
+
+fn by_pattern(
+    collated: bool,
+    info: &TableInfo,
+    conj: &[PExpr],
+    table: TableId,
+    name: &str,
+    fields: &[FieldId],
+) -> Option<Plan> {
+    conj.iter().find_map(|c| {
+        let PExpr::Like {
+            l,
+            not: false,
+            pat,
+            esc,
+        } = c
+        else {
+            return None;
+        };
+        let (PExpr::Col(col), PExpr::Lit(pat)) = (&**l, &**pat) else {
+            return None;
+        };
+        let field = fields.get(usize::from(*col))?;
+        let head = pattern_prefix(pat, *esc)?;
+        let (k, ix) = info
+            .indexes
+            .iter()
+            .enumerate()
+            .find(|(_, ix)| !ix.absent && ix.prefix == 0 && ix.fields.first() == Some(field))?;
+        let bound = index_bound(&head);
+        if !collated || bound.is_empty() {
+            let keys = ix.fields.iter().filter_map(|f| {
+                let at = fields.iter().position(|x| x == f)?;
+                Some((PExpr::Col(u16::try_from(at).ok()?), false))
+            });
+            return Some(Plan::Sort {
+                input: Box::new(Plan::Scan {
+                    table,
+                    name: name.to_string(),
+                    fields: fields.to_vec(),
+                }),
+                keys: keys.collect(),
+            });
+        }
+        Some(Plan::IndexRange {
+            table,
+            name: name.to_string(),
+            index: IndexId::Named(u16::try_from(k).ok()?),
+            index_name: ix.name.clone(),
+            lo: Bound::Included(vec![PExpr::Lit(QValue::String(QStr::from_str(&bound)))]),
+            hi: Bound::Unbounded,
+            desc: false,
+            fields: fields.to_vec(),
+            skip: 0,
+        })
+    })
+}
+
 pub(super) fn unique_id_key(info: &TableInfo) -> Option<&IndexInfo> {
     let id = info.field_by_std(StdField::Id)?;
     info.key_index
@@ -284,7 +400,7 @@ fn with_two(prefix: &[PExpr], a: &PExpr, b: &PExpr) -> Vec<PExpr> {
     v
 }
 
-fn index_range_bounds(
+pub(super) fn index_range_bounds(
     ix: &IndexInfo,
     skip: usize,
     cons: &[(FieldId, Cons)],
@@ -393,11 +509,18 @@ impl Planner<'_> {
             let tbounds = tuple_bounds(info, fields, &pending);
             self.by_id(info, &cons, table, &name, fields)
                 .or_else(|| self.by_index(info, &cons, &tbounds, table, &name, fields))
+                .or_else(|| by_pattern(self.collated, info, &pending, table, &name, fields))
         };
         let plan = match chosen {
             Some(p) => p,
-            None => self.plain(info, table, name, fields, rep),
+            None => self.plain(table, name, fields, rep),
         };
+        if let Plan::Sort { input, keys } = plan {
+            return Ok(Plan::Sort {
+                input: Box::new(wrap(*input, pending)),
+                keys,
+            });
+        }
         Ok(wrap(plan, pending))
     }
 
@@ -594,7 +717,7 @@ impl Planner<'_> {
         Ok(Some(plan))
     }
 
-    fn best_predicate_cover(
+    pub(super) fn best_predicate_cover(
         &self,
         info: &TableInfo,
         cons: &[(FieldId, Cons)],
@@ -764,32 +887,11 @@ impl Planner<'_> {
 
     pub(super) fn plain(
         &self,
-        info: &TableInfo,
         table: TableId,
         name: String,
         fields: &[FieldId],
         rep: bool,
     ) -> Plan {
-        if rep && let Some(code) = info.field_by_std(StdField::Code) {
-            for (k, ix) in info.indexes.iter().enumerate() {
-                if ix.fields.first() == Some(&code)
-                    && !ix.absent
-                    && let Ok(k16) = u16::try_from(k)
-                {
-                    return Plan::IndexRange {
-                        table,
-                        name,
-                        index: IndexId::Named(k16),
-                        index_name: ix.name.clone(),
-                        lo: Bound::Unbounded,
-                        hi: Bound::Unbounded,
-                        desc: false,
-                        fields: fields.to_vec(),
-                        skip: 0,
-                    };
-                }
-            }
-        }
         if !rep && self.opts.force == Some(Force::Index) {
             return Plan::IndexRange {
                 table,

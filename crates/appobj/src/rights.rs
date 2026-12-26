@@ -247,6 +247,57 @@ pub(crate) enum ReadFieldScope {
     InfoRegManagerGet,
 }
 
+fn conditional(rights: &md_model::parts::Rights, object: &MdTarget, right: MdRight) -> bool {
+    rights
+        .restrictions(object, right)
+        .iter()
+        .any(|r| !r.condition.trim().is_empty() || !r.fields.is_empty())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Records {
+    Free,
+    Restricted,
+    Mixed,
+}
+
+pub(crate) fn records(
+    app: &crate::Application,
+    user: &crate::SessionUser,
+    object: &MdTarget,
+    right: MdRight,
+) -> Records {
+    let config = &app.model().config;
+    let mut found = Records::Free;
+    let mut plain = false;
+    for role in user.roles.iter().filter_map(|id| config.object(*id)) {
+        let Some(rights) = role.rights() else {
+            continue;
+        };
+        if conditional(rights, object, right) {
+            found = Records::Restricted;
+        } else if rights.value(object, right) {
+            if rights.set_for_attributes_by_default {
+                return Records::Free;
+            }
+            plain = true;
+        }
+    }
+    if found == Records::Restricted && plain {
+        return Records::Mixed;
+    }
+    found
+}
+
+pub(crate) fn records_restricted(
+    app: &crate::Application,
+    user: &crate::SessionUser,
+    object: &MdTarget,
+    right: MdRight,
+) -> bool {
+    records(app, user, object, right) == Records::Restricted
+}
+
 pub(crate) fn data_read(
     ex: &mut bsl_vm::Execution,
     app: &crate::Application,
@@ -314,17 +365,19 @@ pub(crate) fn data_read_scoped(
     }
     let check_std_attrs = scope != ReadFieldScope::InfoRegManagerGet;
     let object = MdTarget::Object(md);
+    if records_restricted(app, &user, &object, read) {
+        return Err(read_refusal("ограничение на уровне записей"));
+    }
+    if obj.kind == md_model::MdKind::DocumentJournal
+        && app.has_right(&user, RightTarget::Object(md), Right(read))
+        && crate::journal::hides_documents(app, &user, md)
+    {
+        return Err(read_refusal("журнал с видом документа без права"));
+    }
     for role in user.roles.iter().filter_map(|id| config.object(*id)) {
         let Some(rights) = role.rights() else {
             continue;
         };
-        if rights
-            .restrictions(&object, read)
-            .iter()
-            .any(|r| !r.condition.trim().is_empty() || !r.fields.is_empty())
-        {
-            return Err(read_refusal("ограничение на уровне записей"));
-        }
         let field_right = rights.objects.iter().any(|o| {
             let named = match &o.target {
                 MdTarget::Child { id, field: true } => fields.contains(id),
@@ -347,6 +400,16 @@ pub(crate) fn data_read_scoped(
             DataRead::Denied
         },
     )
+}
+
+pub(crate) fn usable(
+    ex: &mut bsl_vm::Execution,
+    app: &crate::Application,
+    obj: crate::model::ObjId,
+) -> bool {
+    let md = app.model().obj(obj).md;
+    md_model::parts::Right::from_name("Use")
+        .is_none_or(|r| app.session_md_right(ex, RightTarget::Object(md), Right(r)))
 }
 
 pub(crate) fn access_violation() -> HostError {

@@ -7,6 +7,7 @@ use query_ir::host::PresentationInput;
 use query_ir::{ExecError, QStr, QValue, RefAtom};
 use query_syntax::{INLINE_DEPTH, Lang, MAX_DEPTH};
 
+use crate::host::MissingPresentation;
 use crate::ops::present::Presenter;
 use crate::source::{DataSource, IndexPrefixes, Row, RowIter};
 
@@ -65,7 +66,7 @@ enum Resp {
     Lang(Lang),
     Text(String),
     Presented(Result<QStr, ExecError>),
-    PresentedMissing(Result<Option<QStr>, ExecError>),
+    PresentedMissing(Result<Option<MissingPresentation>, ExecError>),
 }
 
 fn gone() -> ExecError {
@@ -89,6 +90,7 @@ struct Proxy<'m> {
     tx: Sender<Req>,
     rx: Receiver<Resp>,
     vt_cache: Option<crate::vt_cache::VtCacheView>,
+    collated: bool,
 }
 
 impl Proxy<'_> {
@@ -182,6 +184,10 @@ impl Drop for ProxyIter<'_, '_> {
 }
 
 impl DataSource for Proxy<'_> {
+    fn collated_indexes(&self) -> bool {
+        self.collated
+    }
+
     fn map(&self) -> &StorageMap {
         self.map
     }
@@ -317,7 +323,7 @@ impl Presenter for Proxy<'_> {
     fn host_presentation_of_missing(
         &self,
         input: &PresentationInput,
-    ) -> Result<Option<QStr>, ExecError> {
+    ) -> Result<Option<MissingPresentation>, ExecError> {
         match self.call(Req::HostPresentationOfMissing(input.clone()))? {
             Resp::PresentedMissing(r) => r,
             _ => Err(protocol()),
@@ -479,6 +485,7 @@ pub(crate) fn with_source_and_presenter<R: Send>(
     }
     let map = src.map();
     let vt_cache = src.vt_cache();
+    let collated = src.collated_indexes();
     let has_presenter = presenter.is_some();
     let (req_tx, req_rx) = channel::<Req>();
     let (resp_tx, resp_rx) = channel::<Resp>();
@@ -496,6 +503,7 @@ pub(crate) fn with_source_and_presenter<R: Send>(
                     tx: req_tx,
                     rx: resp_rx,
                     vt_cache,
+                    collated,
                 };
                 if let Some(f) = job_ref.take() {
                     let proxy_presenter = has_presenter.then_some(&proxy as &dyn Presenter);

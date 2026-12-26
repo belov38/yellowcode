@@ -19,7 +19,7 @@ pub(crate) fn start(
     fallback: &dyn Fn(&str) -> Option<Value>,
 ) -> Result<String, QueryError> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(format!("startDetailsProcessingExecute: {e}")))?;
     let root = doc.root_element();
     let all = |name: &str| -> Vec<String> {
@@ -67,7 +67,7 @@ pub(crate) fn start(
     menu(ex, &cell)
 }
 
-fn typed(ex: &mut Execution, v: &Value) -> Result<(String, String), QueryError> {
+pub(crate) fn typed(ex: &mut Execution, v: &Value) -> Result<(String, String), QueryError> {
     let failed = |e: bsl_vm::Exception| QueryError::Code(crate::proto::exc_text(&e));
     let t = ex
         .call_global("XMLТипЗнч", &mut [Arg::Val(v.clone())])

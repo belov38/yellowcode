@@ -4,8 +4,14 @@ use ibschema::values::{RefId, Uuid16, type_code};
 use query_ir::ExecError;
 use query_ir::QValue;
 
+pub(crate) fn sys_enum_order(ty: platform_catalog::TypeIdx, place: u32) -> [u8; 4] {
+    let mut bytes = query_ir::value::sys_enum_number(ty, place).to_be_bytes();
+    bytes[0] ^= 0x80;
+    bytes
+}
+
 const NULL: u8 = 0;
-const TYPE: u8 = 9;
+const TYPE: u8 = 7;
 const SYS_ENUM: u8 = 10;
 const BINARY: u8 = 11;
 const STORAGE: u8 = 12;
@@ -101,7 +107,7 @@ pub(crate) fn key_with<C: Keys>(v: &QValue, coll: C) -> Result<Key, C::Error> {
         }
         QValue::Type(t) => {
             k.push(TYPE);
-            k.extend(format!("{t:?}").bytes());
+            k.extend_from_slice(&query_ir::value::type_order::type_key(t));
         }
         QValue::Binary(b) => {
             k.push(BINARY);
@@ -115,7 +121,7 @@ pub(crate) fn key_with<C: Keys>(v: &QValue, coll: C) -> Result<Key, C::Error> {
         QValue::SysEnum(t, i) => {
             k.push(SYS_ENUM);
             k.extend_from_slice(&t.0.to_be_bytes());
-            k.extend_from_slice(&i.to_be_bytes());
+            k.extend_from_slice(&sys_enum_order(*t, *i));
         }
         QValue::PointInTime(m) => {
             k.push(POINT_IN_TIME);

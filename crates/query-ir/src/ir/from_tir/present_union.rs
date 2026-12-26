@@ -10,7 +10,7 @@ pub(crate) enum UnionPresent {
 }
 
 pub(crate) fn is_pure_ref_type(ty: &QType) -> bool {
-    !ty.refs.is_empty() && ty.refs.len() == ty.atom_count()
+    !ty.mixed && !ty.refs.is_empty() && ty.refs.len() == ty.atom_count()
 }
 
 pub(crate) fn union_presentation(query: &Query, schema: &QuerySchema) -> Option<UnionPresent> {
@@ -68,7 +68,7 @@ fn classify_item(schema: &QuerySchema, select: &Select, item: &tir::Item) -> Ite
             f: Func::Presentation | Func::RefPresentation,
             args,
         } => match args.as_slice() {
-            [arg] if is_pure_ref_type(&arg.ty) => ItemPres::Ref,
+            [arg] if is_pure_ref_type(&arg.ty) && schema.references_alone(&arg.ty) => ItemPres::Ref,
             _ => ItemPres::Unsupported,
         },
         TKind::Field {

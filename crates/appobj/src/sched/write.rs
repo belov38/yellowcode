@@ -90,7 +90,9 @@ pub(crate) fn write(ex: &mut Execution, job: &Job) -> CallResult<()> {
                 ));
             }
             let ti = app.store().storage().table(cur.at.table).clone();
-            let row = fill(&ti, cur.at.fields.clone(), &values, Some(cur.version), now)
+            let mut fields = cur.at.fields.clone();
+            let row = forget_last_run(&ti, &mut fields)
+                .and_then(|()| fill(&ti, fields, &values, Some(cur.version), now))
                 .map_err(|why| refuse(&format!("Записать: {why}")))?;
             (cur.at.table, Some(cur.at.handle), row)
         }
@@ -116,17 +118,7 @@ pub(crate) fn write(ex: &mut Execution, job: &Job) -> CallResult<()> {
             set(&ti, &mut fields, f::ID, |old| uuid_like(old, id))
                 .and_then(|()| set(&ti, &mut fields, f::PREDEFINED, |_| FV::Bool(false)))
                 .and_then(|()| set(&ti, &mut fields, f::RESTART_ATTEMPT_NUMBER, |_| number(0)))
-                .and_then(|()| set(&ti, &mut fields, f::STATE, |_| number(0)))
-                .and_then(|()| {
-                    set(&ti, &mut fields, f::START_TIME, |_| {
-                        FV::Date(DateTime::EMPTY)
-                    })
-                })
-                .and_then(|()| {
-                    set(&ti, &mut fields, f::FINISH_TIME, |_| {
-                        FV::Date(DateTime::EMPTY)
-                    })
-                })
+                .and_then(|()| forget_last_run(&ti, &mut fields))
                 .map_err(|why| refuse(&format!("Записать: {why}")))?;
             let row = fill(&ti, fields, &values, None, now)
                 .map_err(|why| refuse(&format!("Записать: {why}")))?;
@@ -250,6 +242,12 @@ fn set(
         .ok_or_else(|| format!("нет поля {name} в строке"))?;
     *slot = value(slot);
     Ok(())
+}
+
+fn forget_last_run(ti: &TableInfo, fields: &mut [FV]) -> Result<(), String> {
+    set(ti, fields, f::STATE, |_| number(0))?;
+    set(ti, fields, f::START_TIME, |_| FV::Date(DateTime::EMPTY))?;
+    set(ti, fields, f::FINISH_TIME, |_| FV::Date(DateTime::EMPTY))
 }
 
 fn fill(

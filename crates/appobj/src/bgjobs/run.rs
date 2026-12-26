@@ -17,6 +17,8 @@ pub struct JobStart {
     pub(crate) method: String,
     pub(crate) args: Vec<SharedValue>,
     pub(crate) parent_temp: Option<Arc<std::sync::Mutex<crate::temp_storage::JobSide>>>,
+    pub(crate) safe_mode: bool,
+    pub(crate) area_zone: Option<String>,
 }
 
 impl JobStart {
@@ -90,7 +92,12 @@ fn run_body(
         computer: String::new(),
         started_at: ex.env().now_utc(),
     };
-    let mut state = match app.start_session_of(ex, start, Some(job.record.clone()), hooks) {
+    let mut state = match app.start_session_of(
+        ex,
+        start,
+        Some((job.record.clone(), job.area_zone.clone())),
+        hooks,
+    ) {
         Ok(s) => s,
         Err(e) => return (JobState::Failed, Some(SentError::text(&e.to_string()))),
     };
@@ -105,7 +112,9 @@ fn run_body(
             job: Some(JobFlags::default()),
         },
     );
+    ex.set_caller_safe_mode(job.safe_mode);
     let r = call_method(app, ex, &job);
+    ex.set_caller_safe_mode(false);
     move_messages(ex, &job.record);
     let _ = app.end_call(ex);
     match r {
@@ -214,7 +223,14 @@ impl JobHost for ThreadJobHost {
             .name("background job".into())
             .stack_size(JOB_STACK)
             .spawn(move || {
-                let mut ex = runtime.execution(env, exec);
+                let made = catch_unwind(AssertUnwindSafe(|| runtime.execution(env, exec)));
+                let Ok(mut ex) = made else {
+                    let error = SentError::text("Внутренняя ошибка реплики");
+                    job.record
+                        .finish(JobState::Failed, BslDate::EMPTY, Some(error));
+                    app.bg_jobs.notify();
+                    return;
+                };
                 run_job(&app, &mut ex, job, number, &mut NoHooks);
             })
             .map(drop)

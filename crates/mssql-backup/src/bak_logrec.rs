@@ -72,6 +72,7 @@ pub struct RowChange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatPage {
     pub page_type: u8,
+    pub type_flag_bits: u8,
     pub level: u8,
     pub flag_bits: u16,
     pub index_id: u16,
@@ -79,6 +80,7 @@ pub struct FormatPage {
     pub previous_page: PageId,
     pub next_page: PageId,
     pub min_len: u16,
+    pub start_page: PageId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +101,51 @@ pub struct SetFreeSpace {
     pub offset: u16,
     pub old: u8,
     pub new: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CountAction {
+    HobtCount,
+    RowsetCount,
+    RowsetColumnCount,
+    RowsetLobCount,
+    SlobCount,
+}
+
+impl CountAction {
+    fn from_number(number: u32) -> Option<CountAction> {
+        match number {
+            0 => Some(CountAction::HobtCount),
+            1 => Some(CountAction::RowsetCount),
+            2 => Some(CountAction::RowsetColumnCount),
+            3 => Some(CountAction::RowsetLobCount),
+            4 => Some(CountAction::SlobCount),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountField {
+    pub offset: u16,
+    pub size: u8,
+    pub value: u64,
+}
+
+pub const MAX_COUNT_FIELDS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountDelta {
+    pub action: CountAction,
+    pub rowset: u64,
+    fields: [CountField; MAX_COUNT_FIELDS],
+    count: u8,
+}
+
+impl CountDelta {
+    pub fn fields(&self) -> &[CountField] {
+        self.fields.get(..usize::from(self.count)).unwrap_or(&[])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -217,6 +264,7 @@ pub enum Payload<'a> {
     SetBits(SetBits),
     SetFreeSpace(SetFreeSpace),
     RootChange(RootChange),
+    CountDelta(CountDelta),
     CopyVersionInfo(CopyVersionInfo),
     BeginXact(BeginXact<'a>),
     EndXact(EndXact),
@@ -282,9 +330,8 @@ fn shape(operation: Operation) -> Shape {
         LockXact | XactCkpt | BufWrite | ShrinkNoop | MigrateLocks | InvalidateCache => {
             Shape::Elements(None)
         }
-        CountDelta | HobtDelta | CreateAllocChain | BeginCkpt | EndCkpt | HobtDdl => {
-            Shape::Fixed(None)
-        }
+        CountDelta => Shape::Fixed(Some(208)),
+        HobtDelta | CreateAllocChain | BeginCkpt | EndCkpt | HobtDdl => Shape::Fixed(None),
         BulkExtAllocation | RangeInsert | CsiRowgroup => Shape::Unknown,
     }
 }
@@ -355,13 +402,16 @@ pub fn parse<'a>(record: &Record<'a>) -> Result<LogRecord<'a>, Error> {
         }),
         Operation::FormatPage => Payload::FormatPage(FormatPage {
             page_type: u8_at(bytes, 48).ok_or_else(|| malformed("a field is cut off"))?,
-            level: u8_at(bytes, 49).ok_or_else(|| malformed("a field is cut off"))?,
-            flag_bits: field(50)?,
+            type_flag_bits: u8_at(bytes, 49).ok_or_else(|| malformed("a field is cut off"))?,
+            level: u8_at(bytes, 50).ok_or_else(|| malformed("a field is cut off"))?,
+            flag_bits: u16::from(u8_at(bytes, 51).ok_or_else(|| malformed("a field is cut off"))?)
+                << 8,
             index_id: field(AU_HIGH_AT)?,
             object_id: u32_at(bytes, 32).ok_or_else(|| malformed("a field is cut off"))?,
             previous_page: page_id(bytes, 52).ok_or_else(|| malformed("a field is cut off"))?,
             min_len: field(58)?,
             next_page: page_id(bytes, 60).ok_or_else(|| malformed("a field is cut off"))?,
+            start_page: page_id(bytes, 68).ok_or_else(|| malformed("a field is cut off"))?,
         }),
         Operation::DeleteSplit => Payload::DeleteSplit(DeleteSplit {
             new_page: page_id(bytes, 48).ok_or_else(|| malformed("a field is cut off"))?,
@@ -380,9 +430,15 @@ pub fn parse<'a>(record: &Record<'a>) -> Result<LogRecord<'a>, Error> {
         }),
         Operation::SetFreeSpace => Payload::SetFreeSpace(SetFreeSpace {
             offset: field(48)?,
-            old: u8_at(bytes, 50).ok_or_else(|| malformed("a field is cut off"))?,
-            new: u8_at(bytes, 51).ok_or_else(|| malformed("a field is cut off"))?,
+            new: u8_at(bytes, 50).ok_or_else(|| malformed("a field is cut off"))?,
+            old: u8_at(bytes, 51).ok_or_else(|| malformed("a field is cut off"))?,
         }),
+        Operation::CountDelta => {
+            Payload::CountDelta(count_delta(bytes).map_err(|fail| match fail {
+                Fail::Malformed(what) => malformed(what),
+                Fail::Unknown(what) => unknown(what),
+            })?)
+        }
         Operation::RootChange => {
             let number = u32_at(bytes, 48).ok_or_else(|| malformed("a field is cut off"))?;
             let kind = RootKind::from_number(number)
@@ -443,8 +499,7 @@ pub fn parse<'a>(record: &Record<'a>) -> Result<LogRecord<'a>, Error> {
                 name_utf16,
             })
         }
-        Operation::CountDelta
-        | Operation::HobtDelta
+        Operation::HobtDelta
         | Operation::LockXact
         | Operation::MigrateLocks
         | Operation::BufWrite
@@ -471,6 +526,71 @@ pub fn parse<'a>(record: &Record<'a>) -> Result<LogRecord<'a>, Error> {
         page,
         elements,
         payload,
+    })
+}
+
+enum Fail {
+    Malformed(&'static str),
+    Unknown(&'static str),
+}
+
+fn count_delta(bytes: &[u8]) -> Result<CountDelta, Fail> {
+    let cut = || Fail::Malformed("a field is cut off");
+    let number = u32_at(bytes, 48).ok_or_else(cut)?;
+    let action =
+        CountAction::from_number(number).ok_or(Fail::Unknown("the action of the count at 48"))?;
+    let rowset = u64_at(bytes, 56).ok_or_else(cut)?;
+    let empty = CountField {
+        offset: 0,
+        size: 0,
+        value: 0,
+    };
+    let mut fields = [empty; MAX_COUNT_FIELDS];
+    let mut count = 0_u8;
+    let field = |offset: u32, size: u32, value: u64| -> Result<CountField, Fail> {
+        let size = match size {
+            0 | 8 => 8,
+            4 => 4,
+            _ => return Err(Fail::Unknown("a counter of a size other than 4 or 8 bytes")),
+        };
+        Ok(CountField {
+            offset: u16::try_from(offset)
+                .map_err(|_| Fail::Unknown("a counter past the end of a row"))?,
+            size,
+            value,
+        })
+    };
+    if action == CountAction::RowsetColumnCount {
+        let value = u64_at(bytes, 88).ok_or_else(cut)?;
+        let offset = u32_at(bytes, 96).ok_or_else(cut)?;
+        let size = u32_at(bytes, 100).ok_or_else(cut)?;
+        if offset == 0 {
+            return Err(Fail::Unknown(
+                "a column count without the offset of its field",
+            ));
+        }
+        fields[0] = field(offset, size, value)?;
+        count = 1;
+    } else {
+        for (index, slot) in fields.iter_mut().enumerate() {
+            let at = 80 + 16 * index;
+            let offset = u32_at(bytes, at + 8).ok_or_else(cut)?;
+            if offset == 0 {
+                break;
+            }
+            *slot = field(
+                offset,
+                u32_at(bytes, at + 12).ok_or_else(cut)?,
+                u64_at(bytes, at).ok_or_else(cut)?,
+            )?;
+            count += 1;
+        }
+    }
+    Ok(CountDelta {
+        action,
+        rowset,
+        fields,
+        count,
     })
 }
 

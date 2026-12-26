@@ -30,6 +30,7 @@ enum Loc {
     Object(usize, usize),
     Command(usize, usize),
     Form(usize, usize),
+    Session,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +84,7 @@ pub struct AppNamesImpl {
     application_vars: application::VariableCache,
     templates: Mutex<HashMap<String, Arc<Members>>>,
     extension_commons: HashMap<String, String>,
+    session_text: Vec<u8>,
     module_ctx: Mutex<HashMap<String, Option<Arc<ModuleCtx>>>>,
     fingerprint: OnceLock<[u8; 32]>,
 }
@@ -349,7 +351,43 @@ impl AppNamesImpl {
             application_vars: Mutex::new(HashMap::new()),
             fingerprint: OnceLock::new(),
             extension_commons: HashMap::new(),
+            session_text: Vec::new(),
         }
+    }
+
+    pub fn with_extension_session(mut self) -> AppNamesImpl {
+        let at = self
+            .listed
+            .iter()
+            .position(|l| l.kind == ModuleKind::Session);
+        let mut text = at
+            .and_then(|i| self.listed.get(i))
+            .map_or(Vec::new(), |l| self.source_of(l.loc).to_vec());
+        if crate::intercepts::declares(&String::from_utf8_lossy(&text), crate::session::HANDLER) {
+            return self;
+        }
+        text.extend_from_slice(
+            format!(
+                "\nПроцедура {}(ИменаПараметров)\nКонецПроцедуры\n",
+                crate::session::HANDLER
+            )
+            .as_bytes(),
+        );
+        self.session_text = text;
+        match at.and_then(|i| self.listed.get_mut(i)) {
+            Some(l) => l.loc = Loc::Session,
+            None => self.listed.push(Listed {
+                name: match self.model.script {
+                    md_model::ScriptVariant::Russian => "МодульСеанса",
+                    md_model::ScriptVariant::English => "SessionModule",
+                }
+                .to_string(),
+                kind: ModuleKind::Session,
+                loc: Loc::Session,
+                owner: None,
+            }),
+        }
+        self
     }
 
     pub fn with_extension_commons(
@@ -368,6 +406,7 @@ impl AppNamesImpl {
     fn source_of(&self, loc: Loc) -> &[u8] {
         let cfg = &self.model.config;
         let m = match loc {
+            Loc::Session => return &self.session_text,
             Loc::Config(i) => cfg.modules.get(i),
             Loc::Object(o, m) => cfg.objects.get(o).and_then(|o| o.modules.get(m)),
             Loc::Form(o, f) => cfg

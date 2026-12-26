@@ -629,7 +629,7 @@ pub(crate) fn call(
     text: &str,
     method: &str,
 ) -> Result<String, QueryError> {
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(e.to_string()))?;
     let root = doc.root_element();
     let raw = |n: roxmltree::Node<'_, '_>| doc.input_text()[n.range()].to_string();
@@ -997,14 +997,13 @@ name=\"ЗаписатьКомментарий\" params=\"3\"/></srvWOCMtd></meth
         fid,
         form_id: HISTORY_FORM_ID.into(),
         form,
-        descr: history_descr(),
+        descr: history_descr().into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(if has_rows { FLAG_ROWS_ENABLED } else { 0 }),
         added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,

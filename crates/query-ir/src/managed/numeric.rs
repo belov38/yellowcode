@@ -310,6 +310,7 @@ fn canonical_text(arena: &CompileArena, number: &Number, digits: usize) -> AResu
     Ok(text)
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum OwnedNumericPrefix<'a> {
     Value(super::ExprValue<'a>),
     Runtime(super::ExprValue<'a>, super::ExprValue<'a>),

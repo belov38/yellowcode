@@ -20,6 +20,77 @@ pub(crate) fn uniform_union_autoorder(
     }
 }
 
+const ORDERED_PARTS_INSIDE: u32 = 80315;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartOrder {
+    None,
+    Keys,
+    Tree { desc: bool },
+}
+
+pub(crate) const TREE: &str = "ПЕРВЫЕ в части объединения с ИЕРАРХИЯ";
+
+fn one_row(part: &Select) -> bool {
+    let aggregate = |item: &tir::Item| matches!(item.expr.kind, TKind::Agg { nested: false, .. });
+    part.sources.is_empty() || part.group.is_none() && part.items.iter().any(aggregate)
+}
+
+pub(crate) fn orders_parts(
+    query: &Query,
+    schema: &QuerySchema,
+    inside: bool,
+    temp: bool,
+) -> Result<PartOrder, &'static str> {
+    if inside && schema.compatibility_code() < ORDERED_PARTS_INSIDE {
+        return Ok(PartOrder::None);
+    }
+    let cut = |part: &&Select| part.top.is_some_and(|n| n > 0) && !one_row(part);
+    let mut parts = query.parts.iter().filter(cut);
+    let differs = |part: &Select, col: usize| {
+        let constant =
+            |e: &TExpr| matches!(e.kind, TKind::Const(_) | TKind::Param(_) | TKind::Value(_));
+        (part.items.get(col)).is_some_and(|item| !constant(&item.expr))
+    };
+    let by_presentation = |part: &Select, col: usize| {
+        let refs = (part.items.get(col)).is_some_and(|item| !item.expr.ty.refs.is_empty());
+        query.autoorder && refs && differs(part, col)
+    };
+    const AUTO: &str = "ПЕРВЫЕ в части объединения с АВТОУПОРЯДОЧИВАНИЕ по ссылкам";
+    if query.order.is_empty() {
+        let auto = |part: &Select| (0..part.items.len()).any(|col| by_presentation(part, col));
+        return if parts.any(auto) {
+            Err(AUTO)
+        } else {
+            Ok(PartOrder::None)
+        };
+    }
+    let key = |part: &Select, f: &dyn Fn(&Select, usize) -> bool| {
+        let mut cols = query.order.iter().filter_map(|key| key.col);
+        cols.any(|col| f(part, col))
+    };
+    let by_tree =
+        |key: &tir::OrderKey| matches!(key.dir, OrderDir::Hierarchy | OrderDir::HierarchyDesc);
+    if query.order.iter().any(by_tree) {
+        return match (
+            parts.any(|part| key(part, &differs)),
+            query.order.as_slice(),
+        ) {
+            (false, _) => Ok(PartOrder::None),
+            (true, [key]) if !query.autoorder && !inside => Ok(PartOrder::Tree {
+                desc: key.dir == OrderDir::HierarchyDesc,
+            }),
+            (true, [_]) if !query.autoorder && !temp => Ok(PartOrder::Keys),
+            (true, _) => Err(TREE),
+        };
+    }
+    match parts.any(|part| key(part, &by_presentation)) {
+        true => Err(AUTO),
+        false if query.parts.iter().any(|part| part.top.is_some()) => Ok(PartOrder::Keys),
+        false => Ok(PartOrder::None),
+    }
+}
+
 fn direction(order: &tir::OrderKey, column: usize) -> Option<bool> {
     if order.col != Some(column) {
         return None;

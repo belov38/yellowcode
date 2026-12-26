@@ -1,11 +1,14 @@
 use super::deref::{Chain, NodeKey, Plan, Sf};
-use super::expr::true_lit;
+use super::expr::{one_plain_value, true_lit};
 use super::layout::{Offsets, R, Row, fatal, internal, later, p16};
+use super::records::Rows;
 use super::{AggL, HierSeeds, HierTable, NestedL, NestedRowsL, PExpr, RelL};
 use crate::bind::ValueRows;
 use crate::bind::{Bound, visit_expr, visit_stmt};
-use crate::ir::{ColSel, Expr, ExprKind, NestedRows, Rel, SrcId, SrcKind, StmtS};
-use crate::schema::{QFieldId, QTableId, QuerySchema, StorageBinding, TableKind};
+use crate::ir::{ColSel, Expr, ExprKind, NestedRows, RegisterVtS, Rel, SrcId, SrcKind, StmtS};
+use crate::schema::{
+    FieldRole, Periodicity, QFieldId, QTableId, QuerySchema, StorageBinding, TableKind,
+};
 use crate::value::QValue;
 use ibschema::names::StdField;
 use ibschema::storage::{StorageMap, TableId};
@@ -44,11 +47,22 @@ pub(super) struct Lower<'a> {
     pub slice_extra: HashMap<SrcId, usize>,
     pub inner: u32,
     pub membership: bool,
+    pub list_of_values: bool,
     pub requires_calculation_admission: bool,
     pub policy_depth: u32,
     pub applied_security: std::collections::HashSet<SrcId>,
     pub balance_top: Option<SrcId>,
     pub slice_top: Option<(SrcId, u64)>,
+    pub slice_sought: Option<SrcId>,
+    pub part_slice: Option<(SrcId, u64)>,
+}
+
+fn grouped(r: &Rel) -> bool {
+    match r {
+        Rel::Project { input, .. } | Rel::Filter { input, .. } => grouped(input),
+        Rel::Aggregate { keys, sets, .. } => !keys.is_empty() || sets.is_some(),
+        _ => false,
+    }
 }
 
 const LEFT: u8 = 1;
@@ -66,33 +80,26 @@ enum SemiSrc<'e> {
     HierQuery(&'e Rel),
 }
 
-fn unordered_balance_rows(r: &Rel, lower: &Lower<'_>) -> bool {
+fn unordered_registers<'r>(r: &'r Rel, out: &mut Vec<&'r RegisterVtS>) {
     match r {
-        Rel::RegisterVt(v) => {
-            if v.kind != crate::schema::VtKind::Balance {
-                return false;
-            }
-            let shape = super::vt::vt_shape(lower.schema, v.table);
-            lower.vt_used.get(v.src.0 as usize).is_some_and(|used| {
-                shape
-                    .dims
-                    .iter()
-                    .chain(shape.period.iter().map(|(field, _)| field))
-                    .any(|field| used.contains(field))
-            })
-        }
+        Rel::RegisterVt(v) => out.push(v),
         Rel::Subquery { input, .. }
         | Rel::Project { input, .. }
         | Rel::Filter { input, .. }
         | Rel::Distinct(input)
-        | Rel::Top { input, .. } => unordered_balance_rows(input, lower),
+        | Rel::Top { input, .. } => unordered_registers(input, out),
         Rel::Aggregate {
             input, keys, sets, ..
-        } => (!keys.is_empty() || sets.is_some()) && unordered_balance_rows(input, lower),
-        Rel::Join { l, r, .. } => {
-            unordered_balance_rows(l, lower) || unordered_balance_rows(r, lower)
+        } => {
+            if !keys.is_empty() || sets.is_some() {
+                unordered_registers(input, out);
+            }
         }
-        Rel::Union { parts, .. } => parts.iter().any(|part| unordered_balance_rows(part, lower)),
+        Rel::Join { l, r, .. } => {
+            unordered_registers(l, out);
+            unordered_registers(r, out);
+        }
+        Rel::Union { parts, .. } => parts.iter().for_each(|p| unordered_registers(p, out)),
         Rel::Sort { .. }
         | Rel::Hierarchy { .. }
         | Rel::Empty
@@ -100,8 +107,27 @@ fn unordered_balance_rows(r: &Rel, lower: &Lower<'_>) -> bool {
         | Rel::TempScan { .. }
         | Rel::ParamScan { .. }
         | Rel::Slice(_)
-        | Rel::RunningBalance(_) => false,
+        | Rel::RunningBalance(_) => {}
     }
+}
+
+fn read_by_dimensions(v: &RegisterVtS, lower: &Lower<'_>) -> bool {
+    let shape = super::vt::vt_shape(lower.schema, v.table);
+    lower.vt_used.get(v.src.0 as usize).is_some_and(|used| {
+        shape
+            .dims
+            .iter()
+            .chain(shape.period.iter().map(|(field, _)| field))
+            .any(|field| used.contains(field))
+    })
+}
+
+fn unordered_balance_rows(r: &Rel, lower: &Lower<'_>) -> bool {
+    let mut tables = Vec::new();
+    unordered_registers(r, &mut tables);
+    tables
+        .iter()
+        .any(|v| v.kind == crate::schema::VtKind::Balance && read_by_dimensions(v, lower))
 }
 
 fn balance_top_in_index_order(r: &Rel) -> Option<SrcId> {
@@ -126,6 +152,29 @@ fn top_leaf(r: &Rel) -> &Rel {
         }
         other => other,
     }
+}
+
+fn undated_slice(r: &Rel) -> Option<SrcId> {
+    match top_leaf(r) {
+        Rel::Slice(v) if v.bounds.iter().all(Option::is_none) => Some(v.src),
+        _ => None,
+    }
+}
+
+fn tells_rows_apart(part: &Rel, keys: &[crate::ir::SortKey]) -> bool {
+    let mut rel = part;
+    let exprs = loop {
+        match rel {
+            Rel::Project { exprs, .. } => break exprs,
+            Rel::Distinct(input) => rel = input,
+            _ => return false,
+        }
+    };
+    exprs.iter().enumerate().all(|(i, e)| {
+        let key =
+            |k: &crate::ir::SortKey| matches!(k.expr.kind, ExprKind::Out(o) if usize::from(o) == i);
+        e.ty.string.is_none() && keys.iter().any(key)
+    })
 }
 
 impl<'a> Lower<'a> {
@@ -168,11 +217,14 @@ impl<'a> Lower<'a> {
             slice_extra: HashMap::new(),
             inner: 0,
             membership: false,
+            list_of_values: false,
             requires_calculation_admission: false,
             policy_depth: 0,
             applied_security: Default::default(),
             balance_top: None,
             slice_top: None,
+            slice_sought: None,
+            part_slice: None,
         }
     }
 
@@ -183,6 +235,11 @@ impl<'a> Lower<'a> {
     pub fn run(&mut self) -> R<RelL> {
         self.collect_scan_columns()?;
         let stmt = self.stmt;
+        let to = match stmt.to_temp {
+            true => Rows::Temp,
+            false => Rows::Caller,
+        };
+        self.records_in_known_order(&stmt.root, to)?;
         Ok(self.rel(&stmt.root)?.checked().rel)
     }
 
@@ -261,8 +318,12 @@ impl<'a> Lower<'a> {
             row = self.filter_row(row, pred)?;
         }
         let mut exprs = vec![PExpr::Col(ref_col), self.expr(&r.number, &mut row)?];
-        for e in &r.exprs {
-            exprs.push(self.expr(e, &mut row)?);
+        let columns = r.exprs.len().saturating_sub(r.order.len());
+        for (i, e) in r.exprs.iter().enumerate() {
+            exprs.push(match i < columns {
+                true => self.expr(e, &mut row)?,
+                false => self.sort_key(e, &mut row)?,
+            });
         }
         if !outer.is_empty() {
             exprs.push(PExpr::Col(p16((w + width - 1) as i64)?));
@@ -400,6 +461,7 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn rel(&mut self, r: &Rel) -> R<Row> {
+        let list = std::mem::take(&mut self.list_of_values);
         match r {
             Rel::Empty => Ok(Row::empty()),
             Rel::Scan { src, table } => self.scan(*src, *table),
@@ -533,29 +595,14 @@ impl<'a> Lower<'a> {
                 })
             }
             Rel::Distinct(x) => {
-                let mut row = self.rel(x)?;
-                if let Some(signal) = row.signal {
-                    let keys = (0..p16(row.width as i64)?)
-                        .filter(|i| *i != signal)
-                        .map(PExpr::Col)
-                        .collect::<Vec<_>>();
-                    row.signal = Some(p16(keys.len() as i64)?);
-                    row.rel = RelL::Aggregate {
-                        input: row.take(),
-                        keys,
-                        sets: None,
-                        aggs: vec![super::security::min(signal)],
-                    };
-                } else {
-                    row.rel = RelL::Distinct(row.take());
-                }
-                Ok(row)
+                let row = self.rel(x)?;
+                Self::distinct(row)
             }
             Rel::Sort { input, keys } => {
                 let mut row = self.rel(input)?;
                 let mut ks = Vec::with_capacity(keys.len());
                 for k in keys {
-                    ks.push((self.expr(&k.expr, &mut row)?, k.desc));
+                    ks.push((self.sort_key(&k.expr, &mut row)?, k.desc));
                 }
                 if self.membership
                     && let Some(signal) = row.signal
@@ -584,7 +631,7 @@ impl<'a> Lower<'a> {
                 }
                 let mut ks = Vec::with_capacity(keys.len());
                 for k in keys {
-                    ks.push((self.expr(&k.expr, &mut row)?, k.desc));
+                    ks.push((self.sort_key(&k.expr, &mut row)?, k.desc));
                 }
                 row.rel = RelL::HierarchyOrder {
                     input: row.take(),
@@ -595,29 +642,31 @@ impl<'a> Lower<'a> {
                 Ok(row)
             }
             Rel::Top { input, n } => {
-                let mut index_order = None;
-                if *n > 0 && unordered_balance_rows(input, self) {
-                    index_order = balance_top_in_index_order(input);
-                    if index_order.is_none() {
-                        return later(
-                            "Q5c-BalanceTopUnordered: ПЕРВЫЕ без порядка над Остатки",
-                            "Q5d",
-                        );
-                    }
+                let index_order = match *n > 0 {
+                    true => self.top_over_registers(input)?,
+                    false => None,
+                };
+                let slice_top = match *n > 0 {
+                    true => undated_slice(input).map(|src| (src, *n)),
+                    false => None,
                 }
-                let mut slice_top = None;
-                if *n > 0
-                    && let Rel::Slice(v) = top_leaf(input)
-                    && v.bounds.iter().all(Option::is_none)
-                {
-                    slice_top = Some((v.src, *n));
-                }
+                .or(self.part_slice.take());
                 let outer = std::mem::replace(&mut self.balance_top, index_order);
                 let outer_slice = std::mem::replace(&mut self.slice_top, slice_top);
                 let row = self.rel(input);
                 self.balance_top = outer;
                 self.slice_top = outer_slice;
                 let mut row = row?;
+                if list
+                    && *n > 1
+                    && !matches!(
+                        **input,
+                        Rel::Sort { .. } | Rel::Hierarchy { .. } | Rel::Distinct(_)
+                    )
+                    && !grouped(input)
+                {
+                    row = Self::distinct(row.checked_columns()?)?;
+                }
                 row.rel = RelL::Top {
                     input: row.take(),
                     n: *n,
@@ -625,7 +674,23 @@ impl<'a> Lower<'a> {
                 Ok(row)
             }
             Rel::Union { parts, all } => {
-                let mut rows = parts.iter().map(|p| self.rel(p)).collect::<R<Vec<_>>>()?;
+                let mut rows = Vec::with_capacity(parts.len());
+                for p in parts {
+                    if let Rel::Top { input, n: n @ 1.. } = p
+                        && let Rel::Sort { input, keys } = &**input
+                        && !tells_rows_apart(input, keys)
+                    {
+                        if self.top_over_registers(input)?.is_some() {
+                            return later(
+                                "Q5c-BalanceTopUnordered: ПЕРВЫЕ части объединения над Остатки",
+                                "Q5d",
+                            );
+                        }
+                        self.part_slice = undated_slice(input).map(|src| (src, *n));
+                    }
+                    self.list_of_values = list;
+                    rows.push(self.rel(p)?);
+                }
                 let secured = rows.iter().any(|r| r.signal.is_some());
                 let mut rels = Vec::with_capacity(rows.len());
                 let width = rows
@@ -684,6 +749,25 @@ impl<'a> Lower<'a> {
                 })
             }
         }
+    }
+
+    fn distinct(mut row: Row) -> R<Row> {
+        if let Some(signal) = row.signal {
+            let keys = (0..p16(row.width as i64)?)
+                .filter(|i| *i != signal)
+                .map(PExpr::Col)
+                .collect::<Vec<_>>();
+            row.signal = Some(p16(keys.len() as i64)?);
+            row.rel = RelL::Aggregate {
+                input: row.take(),
+                keys,
+                sets: None,
+                aggs: vec![super::security::min(signal)],
+            };
+        } else {
+            row.rel = RelL::Distinct(row.take());
+        }
+        Ok(row)
     }
 
     fn type_code_param(&self, e: &Expr) -> R<Option<PExpr>> {
@@ -996,9 +1080,34 @@ impl<'a> Lower<'a> {
         Ok(mask)
     }
 
+    fn sought_slice(&self, r: &Rel, on: &Expr) -> Option<SrcId> {
+        let Rel::Slice(v) = r else {
+            return None;
+        };
+        let fields = &self.schema.table(v.table).fields;
+        let first = fields.iter().position(|f| f.role == FieldRole::Dimension)?;
+        let is_first = |e: &Expr| {
+            matches!(e.kind, ExprKind::Col { src, col: ColSel::Field(f) }
+                if src == v.src && usize::from(f.0) == first)
+        };
+        conjuncts(on)
+            .into_iter()
+            .any(|c| {
+                matches!(&c.kind, ExprKind::Compare(CmpOp::Eq, a, b) if is_first(a) || is_first(b))
+            })
+            .then_some(v.src)
+    }
+
     fn join(&mut self, kind: JoinKind, l: &Rel, r: &Rel, on: &Expr) -> R<Row> {
-        let mut lr = self.rel(l)?;
-        let mut rr = self.rel(r)?;
+        let sought = match kind {
+            JoinKind::Left => self.sought_slice(r, on),
+            JoinKind::Right => self.sought_slice(l, on),
+            _ => None,
+        };
+        let outer = std::mem::replace(&mut self.slice_sought, sought);
+        let rows = self.rel(l).and_then(|lr| Ok((lr, self.rel(r)?)));
+        self.slice_sought = outer;
+        let (mut lr, mut rr) = rows?;
         let (Some(lrep), Some(rrep)) = (lr.rep, rr.rep) else {
             return internal("a join input without a source");
         };
@@ -1167,6 +1276,9 @@ impl<'a> Lower<'a> {
                     };
                     match s.src {
                         SemiSrc::HierList(_) if tables.is_empty() => plain.push(c),
+                        SemiSrc::HierList(_) if s.not && s.l.iter().any(|x| x.ty.null) => {
+                            plain.push(c);
+                        }
                         SemiSrc::HierQuery(q) if tables.is_empty() => semis.push((
                             Semi {
                                 src: SemiSrc::Query(q),
@@ -1198,25 +1310,17 @@ impl<'a> Lower<'a> {
         for (s, tables) in semis {
             let l = self.exprs(s.l, &mut row)?;
             let (q, correlated) = match s.src {
-                SemiSrc::Query(q) => self.semi_query(q, true)?,
+                SemiSrc::Query(q) => {
+                    self.list_of_values = one_plain_value(s.l, q);
+                    self.semi_query(q, true)?
+                }
                 SemiSrc::HierQuery(q) => {
                     let (q, correlated) = self.semi_query(q, true)?;
                     let seeds = HierSeeds::Rel(Box::new(q));
                     (RelL::HierarchyClosure { tables, seeds }, correlated)
                 }
                 SemiSrc::HierList(rhs) => {
-                    let mut seeds = Vec::with_capacity(rhs.len());
-                    for x in rhs {
-                        let p = self.rhs_item(x, &mut row)?;
-                        if !matches!(p, PExpr::Lit(_) | PExpr::Set(_)) {
-                            return later(
-                                "В ИЕРАРХИИ (выражение вместо параметра или значения)",
-                                "Q3",
-                            );
-                        }
-                        seeds.push(p);
-                    }
-                    let seeds = HierSeeds::Values(seeds);
+                    let seeds = self.hier_values(rhs, &mut row)?;
                     (RelL::HierarchyClosure { tables, seeds }, false)
                 }
             };
@@ -1234,6 +1338,31 @@ impl<'a> Lower<'a> {
 }
 
 impl Lower<'_> {
+    fn top_over_registers(&mut self, input: &Rel) -> R<Option<SrcId>> {
+        self.records_in_known_order(input, Rows::First)?;
+        let mut tables = Vec::new();
+        unordered_registers(input, &mut tables);
+        for v in tables {
+            let by_periods = !matches!(v.periodicity, Periodicity::Absent | Periodicity::Auto);
+            if (by_periods || read_by_dimensions(v, self)) && self.accounting_order_unknown(v)? {
+                return Err(super::accounting_balance::balance_later(
+                    "Q6a-AccountingTopUnordered: ПЕРВЫЕ без порядка над остатками регистра бухгалтерии",
+                ));
+            }
+        }
+        if !unordered_balance_rows(input, self) {
+            return Ok(None);
+        }
+        let index_order = balance_top_in_index_order(input);
+        if index_order.is_none() {
+            return later(
+                "Q5c-BalanceTopUnordered: ПЕРВЫЕ без порядка над Остатки",
+                "Q5d",
+            );
+        }
+        Ok(index_order)
+    }
+
     pub(super) fn expr_query(&mut self, q: &Rel, membership: bool) -> R<(RelL, bool)> {
         let frozen = std::mem::replace(&mut self.frozen, false);
         let outer_log = self.chain_log.replace(Vec::new());

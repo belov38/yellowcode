@@ -448,7 +448,7 @@ fn factory_object_data(
         Value::String(t) => t.to_string_lossy(),
         _ => String::new(),
     };
-    let doc = roxmltree::Document::parse(&text).map_err(|e| fail(ex, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| fail(ex, e.to_string()))?;
     let root = doc.root_element();
     let ty = xsi_type(root).ok_or_else(|| fail(ex, "a value without its type".into()))?;
     let m = s.model().clone();
@@ -546,11 +546,13 @@ fn param_set(it: &Rc<Node>) -> bool {
     if it.prop_value(crate::node::VALUE_UNKNOWN).is_some() {
         return false;
     }
-    let initial = it
-        .prop_value(crate::node::INITIAL_VALUE)
-        .unwrap_or(Value::Undefined);
+    let initial = match it.prop_value(crate::node::INITIAL_VALUE) {
+        Some(v) => v,
+        None if it.key() == "DataCompositionSettingsParameterValue" => return true,
+        None => Value::Undefined,
+    };
     let value = it.prop_value("Value").unwrap_or(Value::Undefined);
-    !bsl_vm::ops::equal(&value, &initial)
+    !crate::node::is_initial(&value, &initial)
 }
 
 fn item_type(key: &str) -> Option<QName> {
@@ -612,7 +614,7 @@ fn raw_value_node_data(
 }
 
 fn raw_value_data(ex: &mut Execution, m: &Model, raw: &str) -> Result<XdtoData, Exception> {
-    let doc = roxmltree::Document::parse(raw).map_err(|e| {
+    let doc = xml_tree::parse(raw).map_err(|e| {
         ex.call_error(
             bsl_vm::HostError::not_implemented(
                 "НастройкиКомпоновкиДанных",
@@ -633,7 +635,7 @@ fn user_fields_data(
         return Ok(None);
     };
     let raw = raw.to_string_lossy();
-    let doc = roxmltree::Document::parse(&raw).map_err(|e| {
+    let doc = xml_tree::parse(&raw).map_err(|e| {
         ex.call_error(
             bsl_vm::HostError::not_implemented(
                 "НастройкиКомпоновкиДанных",
@@ -826,7 +828,12 @@ fn write(
     let key = node.key();
     let user = node.is_user();
     for (name, pty, required) in props {
-        if user && matches!(name.as_str(), "userSettingPresentation" | "left") {
+        if user
+            && matches!(
+                name.as_str(),
+                "userSettingPresentation" | "left" | "presentation"
+            )
+        {
             continue;
         }
         if key == "DataCompositionSettings" && name == "userFields" {
@@ -935,7 +942,7 @@ fn write(
                     match write(ex, s, &child, &pty)? {
                         Some(d) => out.push((name, vec![d])),
                         None if key == "DataCompositionConditionalAppearanceItem"
-                            && matches!(name.as_str(), "selection" | "filter") =>
+                            && matches!(name.as_str(), "selection" | "filter" | "appearance") =>
                         {
                             out.push((
                                 name,
@@ -1157,7 +1164,7 @@ impl XdtoCodec for ItemCodec {
         let Some(node) = crate::node::rc_of_obj(v).filter(|n| n.key() == self.0) else {
             return Err(s.mismatch(ex));
         };
-        let ty = item_type(self.0).ok_or_else(|| s.mismatch(ex))?;
+        let ty = user_item_type(self.0).ok_or_else(|| s.mismatch(ex))?;
         Ok(write(ex, s, &node, &ty)?.unwrap_or(XdtoData::Object {
             ty,
             props: Vec::new(),
@@ -1177,7 +1184,7 @@ impl XdtoCodec for ItemCodec {
     }
 
     fn xdto_type(&self) -> QName {
-        item_type(self.0).unwrap_or_else(|| q(SETTINGS, "Settings"))
+        user_item_type(self.0).unwrap_or_else(|| q(SETTINGS, "Settings"))
     }
 
     fn root_namespaces(&self) -> &'static [(&'static str, &'static str)] {

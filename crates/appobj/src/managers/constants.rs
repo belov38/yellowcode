@@ -50,7 +50,14 @@ pub(crate) fn get(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResu
     if crate::rights::data_read(ex, app, md)? == crate::rights::DataRead::Denied {
         return Err(crate::rights::access_violation().into());
     }
-    read_value(ex, app, obj, true)
+    read_value(ex, app, obj, Reader::Get)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reader {
+    Get,
+    Default,
+    Service,
 }
 
 fn get_by_manager(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResult<Value> {
@@ -62,14 +69,14 @@ fn get_by_manager(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResu
         )
         .into());
     }
-    read_value(ex, app, obj, false)
+    read_value(ex, app, obj, Reader::Default)
 }
 
 pub(crate) fn read_value(
     ex: &mut Execution,
     app: &Application,
     obj: ObjId,
-    get: bool,
+    by: Reader,
 ) -> CallResult<Value> {
     let model = app.model();
     let (Some(st), Some(field)) = (model.storage_of(obj), model.obj(obj).value.as_ref()) else {
@@ -103,12 +110,16 @@ pub(crate) fn read_value(
         if table.separators.is_empty() {
             return Ok(Value::Undefined);
         }
-        if !get {
+        if by == Reader::Service {
             return default_value(ex, app, field);
         }
         drop(rows);
         drop(view);
-        return first_read(ex, app, obj, field);
+        let value = first_read(ex, app, obj, field)?;
+        if by == Reader::Default && matches!(value, Value::Undefined) {
+            return default_value(ex, app, field);
+        }
+        return Ok(value);
     };
     let (_, row) = first.map_err(|e| store_call_error(ex, e))?;
     match rows.next() {
@@ -263,6 +274,7 @@ pub(crate) fn write(
         return Err(write_refusal(member, "приложение только для чтения (read_scope)").into());
     }
     crate::separation_mode::guard_conditional_constant(app, ex, &def.name)?;
+    crate::separation_mode::guard_separation_on(app, &def.name, &value)?;
     match crate::write::data_write(ex, app, def.md, &["Update"])? {
         crate::write::DataWrite::Denied => return Err(crate::rights::access_violation().into()),
         crate::write::DataWrite::NoUsers
@@ -292,7 +304,7 @@ pub(crate) fn write(
         CallTxn::of_call(ex).ok_or_else(|| internal("a write of a constant outside a call"))?;
     txn.check().map_err(|e| e.host())?;
     let registration =
-        crate::changes::Registration::for_write(app, obj, params, params.auto_fill())?;
+        crate::changes::Registration::for_write(ex, app, obj, params, params.auto_fill())?;
     let change_key = match &registration {
         Some(r) => r.changes.key_constant(def.md)?,
         None => Vec::new(),
@@ -315,6 +327,7 @@ pub(crate) fn write(
             None => value.clone(),
         };
         let cast = cast_value(ex, app, field, value)?;
+        crate::separation_mode::guard_separation_on(app, &def.name, &cast)?;
         let cell = crate::values::field::to_field(app, field, &cast)?;
         let found = txn
             .with_write(app, |w| -> StoreResult<bool> {

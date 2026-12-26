@@ -5,16 +5,17 @@ use std::{
 };
 
 use crate::{
-    bak_direct::{GateFacts, GateRefusal},
+    bak_direct::{GateFacts, GateRefusal, MapFacts},
     bak_logscan::{
         self, Context, End, Limits, Operation, Record, Summary, TransactionId, page_lsn,
     },
     bak_pagemap::PageMap,
     bak_read::ReadSet,
+    bak_record::PagePtr,
     media::{BackupHeader, LogRegion, Lsn},
 };
 
-pub const KNOWN_MAJOR_VERSIONS: [u8; 2] = [12, 16];
+pub const KNOWN_MAJOR_VERSIONS: [u8; 3] = [12, 16, 17];
 const FIRST_FILE: u16 = 1;
 const EXTENT_PAGES: u32 = 8;
 pub const MAX_FRAME_PAGES: usize = 1 << 20;
@@ -28,27 +29,44 @@ const LISTED_KINDS: usize = 6;
 pub struct WindowRules {
     pub before_first_lsn: bool,
     pub end_at_file_end: bool,
+    pub replayed: bool,
 }
 
 impl WindowRules {
     pub const BASE: WindowRules = WindowRules {
         before_first_lsn: false,
         end_at_file_end: false,
+        replayed: false,
     };
     pub const STRICT: WindowRules = WindowRules {
         before_first_lsn: true,
         end_at_file_end: true,
+        replayed: false,
+    };
+    pub const REPLAYED: WindowRules = WindowRules {
+        before_first_lsn: true,
+        end_at_file_end: true,
+        replayed: true,
     };
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Footprint {
-    pages: Vec<(u32, u32)>,
+    pages: BTreeMap<u16, Vec<(u32, u32)>>,
+    data_files: Option<BTreeSet<u16>>,
     units: HashSet<u32>,
-    frame_extents: BTreeSet<u32>,
+    frame_extents: BTreeSet<(u16, u32)>,
     unmarked: usize,
     uncopied: usize,
     structural_unprotected: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FileExtents<'a> {
+    pub file: u16,
+    pub region2: &'a [u32],
+    pub unmarked: &'a [u32],
+    pub uncopied: &'a [u32],
 }
 
 fn unit_word(auid: i64) -> u32 {
@@ -71,28 +89,66 @@ impl Footprint {
         unmarked_region2_extents: &[u32],
         uncopied_extents: &[u32],
     ) -> Footprint {
-        let pages: Vec<(u32, u32)> = read_set
-            .page_ranges()
-            .map(|run| (*run.start(), *run.end()))
-            .collect();
-        let touched = |extent: &u32| {
-            extent.checked_mul(EXTENT_PAGES).is_some_and(|first| {
-                runs_touch(&pages, first, first.saturating_add(EXTENT_PAGES - 1))
-            })
-        };
-        let mut frame_extents: BTreeSet<u32> = region2_extents
-            .iter()
-            .chain(unmarked_region2_extents)
-            .copied()
-            .filter(touched)
-            .collect();
-        for run in read_set.region2_page_ranges() {
-            frame_extents.extend(*run.start() / EXTENT_PAGES..=*run.end() / EXTENT_PAGES);
+        Footprint::of_files(
+            read_set,
+            &[FileExtents {
+                file: FIRST_FILE,
+                region2: region2_extents,
+                unmarked: unmarked_region2_extents,
+                uncopied: uncopied_extents,
+            }],
+        )
+    }
+
+    pub fn of_files(read_set: &ReadSet, files: &[FileExtents<'_>]) -> Footprint {
+        let mut pages: BTreeMap<u16, Vec<(u32, u32)>> = BTreeMap::new();
+        for file in read_set.files() {
+            let runs: Vec<(u32, u32)> = read_set
+                .page_ranges_in(file)
+                .map(|run| (*run.start(), *run.end()))
+                .collect();
+            if !runs.is_empty() {
+                pages.insert(file, runs);
+            }
         }
-        let unmarked = unmarked_region2_extents
-            .iter()
-            .filter(|extent| frame_extents.contains(extent))
-            .count();
+        let mut frame_extents: BTreeSet<(u16, u32)> = BTreeSet::new();
+        let mut unmarked = 0_usize;
+        let mut uncopied = 0_usize;
+        for lists in files {
+            let runs = pages.get(&lists.file).map_or(&[][..], Vec::as_slice);
+            let touched = |extent: &u32| {
+                extent.checked_mul(EXTENT_PAGES).is_some_and(|first| {
+                    runs_touch(runs, first, first.saturating_add(EXTENT_PAGES - 1))
+                })
+            };
+            let mut extents: BTreeSet<u32> = lists
+                .region2
+                .iter()
+                .chain(lists.unmarked)
+                .copied()
+                .filter(touched)
+                .collect();
+            for run in read_set.region2_page_ranges_in(lists.file) {
+                extents.extend(*run.start() / EXTENT_PAGES..=*run.end() / EXTENT_PAGES);
+            }
+            unmarked += lists
+                .unmarked
+                .iter()
+                .filter(|extent| extents.contains(extent))
+                .count();
+            uncopied += lists.uncopied.len();
+            frame_extents.extend(extents.into_iter().map(|extent| (lists.file, extent)));
+        }
+        for file in read_set.files() {
+            if files.iter().all(|lists| lists.file != file) {
+                for run in read_set.region2_page_ranges_in(file) {
+                    frame_extents.extend(
+                        (*run.start() / EXTENT_PAGES..=*run.end() / EXTENT_PAGES)
+                            .map(|extent| (file, extent)),
+                    );
+                }
+            }
+        }
         Footprint {
             units: read_set
                 .allocation_units()
@@ -100,21 +156,43 @@ impl Footprint {
                 .map(|auid| unit_word(*auid))
                 .collect(),
             pages,
+            data_files: (!files.is_empty()).then(|| files.iter().map(|lists| lists.file).collect()),
             frame_extents,
             unmarked,
-            uncopied: uncopied_extents.len(),
+            uncopied,
             structural_unprotected: 0,
         }
     }
 
     pub fn of_map<R: Read + Seek>(read_set: &ReadSet, map: &PageMap<R>) -> Footprint {
-        Footprint::new(
-            read_set,
-            map.region2_extents(),
-            map.region2_unmarked_extents(),
-            map.uncopied_extents(),
-        )
-        .with_structure(map.structural_page_checks().unprotected)
+        let files: Vec<FileExtents<'_>> = map
+            .data_files()
+            .into_iter()
+            .map(|file| FileExtents {
+                file,
+                region2: map.region2_extents_in(file),
+                unmarked: map.region2_unmarked_extents_in(file),
+                uncopied: map.uncopied_extents_in(file),
+            })
+            .collect();
+        Footprint::of_files(read_set, &files)
+            .with_structure(map.structural_page_checks().unprotected)
+    }
+
+    pub fn of_facts(read_set: &ReadSet, map: &MapFacts) -> Footprint {
+        let mut files = vec![FileExtents {
+            file: FIRST_FILE,
+            region2: &map.region2_extents,
+            unmarked: &map.unmarked_region2_extents,
+            uncopied: &map.uncopied_extents,
+        }];
+        files.extend(map.other_files.iter().map(|other| FileExtents {
+            file: other.file,
+            region2: &other.region2_extents,
+            unmarked: &other.unmarked_region2_extents,
+            uncopied: &other.uncopied_extents,
+        }));
+        Footprint::of_files(read_set, &files).with_structure(map.structural_page_checks.unprotected)
     }
 
     #[must_use]
@@ -123,35 +201,54 @@ impl Footprint {
         self
     }
 
+    fn runs(&self, file: u16) -> &[(u32, u32)] {
+        self.pages.get(&file).map_or(&[], Vec::as_slice)
+    }
+
     pub fn read_page(&self, page: u32) -> bool {
-        runs_touch(&self.pages, page, page)
+        self.read_page_in(FIRST_FILE, page)
+    }
+
+    pub fn read_page_in(&self, file: u16, page: u32) -> bool {
+        runs_touch(self.runs(file), page, page)
     }
 
     pub fn read_pages(&self, low: u32, high: u32) -> bool {
-        runs_touch(&self.pages, low, high)
+        self.read_pages_in(FIRST_FILE, low, high)
+    }
+
+    pub fn read_pages_in(&self, file: u16, low: u32, high: u32) -> bool {
+        runs_touch(self.runs(file), low, high)
+    }
+
+    pub fn holds_file(&self, file: u16) -> bool {
+        self.data_files
+            .as_ref()
+            .is_none_or(|files| files.contains(&file))
     }
 
     pub fn used_unit(&self, word: u32) -> bool {
         self.units.contains(&word)
     }
 
-    pub fn frame_extents(&self) -> impl Iterator<Item = u32> + '_ {
+    pub fn frame_extents(&self) -> impl Iterator<Item = (u16, u32)> + '_ {
         self.frame_extents.iter().copied()
     }
 
-    pub fn frame_pages(&self) -> impl Iterator<Item = u32> + '_ {
+    pub fn frame_pages(&self) -> impl Iterator<Item = PagePtr> + '_ {
         self.frame_extents
             .iter()
-            .flat_map(|extent| {
+            .flat_map(|&(file, extent)| {
                 let first = extent.saturating_mul(EXTENT_PAGES);
-                first..first.saturating_add(EXTENT_PAGES)
+                (first..first.saturating_add(EXTENT_PAGES)).map(move |page| PagePtr { page, file })
             })
-            .filter(|page| self.read_page(*page))
+            .filter(|at| self.read_page_in(at.file, at.page))
     }
 
     pub fn page_count(&self) -> u64 {
         self.pages
-            .iter()
+            .values()
+            .flatten()
             .map(|(start, end)| u64::from(end - start) + 1)
             .sum()
     }
@@ -190,7 +287,7 @@ impl fmt::Display for Blocker {
             Blocker::UnknownCounterUpdate => {
                 f.write_str("counter updates that this reader does not know")
             }
-            Blocker::OtherFile => f.write_str("on a data file other than the first"),
+            Blocker::OtherFile => f.write_str("on a data file the backup does not hold"),
             Blocker::TransactionBeforeWindow => {
                 f.write_str("of transactions that began before the window")
             }
@@ -393,6 +490,7 @@ pub enum LogIntegrity {
 pub enum ProofKind {
     Idle,
     OutsideTheFootprint,
+    Replayed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,7 +578,7 @@ impl fmt::Display for Refusal {
             )?,
             Reason::UnknownSoftwareVersion { major, minor, build } => write!(
                 f,
-                "the backup was made by SQL Server {major}.{minor} (build {build}); the check of the transaction log was verified on SQL Server 2014 (12) and 2022 (16) only (the log was not read)"
+                "the backup was made by SQL Server {major}.{minor} (build {build}); the check of the transaction log was verified on SQL Server 2014 (12), 2022 (16) and 2025 (17) only (the log was not read)"
             )?,
             Reason::FlaggedDamaged => f.write_str(
                 "the server flagged the backup as made from a damaged database (the log was not read)",
@@ -632,11 +730,12 @@ struct Rules<'a> {
     overflowed: bool,
     sequence: Vec<Operation>,
     idle_possible: bool,
-    frames: BTreeMap<u32, Frame>,
+    frames: BTreeMap<(u16, u32), Frame>,
     before_first_lsn: bool,
     first: Lsn,
+    replayed: bool,
     first_is_begin_ckpt: bool,
-    before_pages: BTreeMap<u32, Lsn>,
+    before_pages: BTreeMap<(u16, u32), Lsn>,
     before_live: HashMap<TransactionId, BlockedAt>,
 }
 
@@ -669,9 +768,10 @@ struct Frame {
 impl<'a> Rules<'a> {
     fn new(
         footprint: &'a Footprint,
-        frames: BTreeMap<u32, Frame>,
+        frames: BTreeMap<(u16, u32), Frame>,
         before_first_lsn: bool,
         first: Lsn,
+        replayed: bool,
     ) -> Rules<'a> {
         Rules {
             footprint,
@@ -687,6 +787,7 @@ impl<'a> Rules<'a> {
             frames,
             before_first_lsn,
             first,
+            replayed,
             first_is_begin_ckpt: false,
             before_pages: BTreeMap::new(),
             before_live: HashMap::new(),
@@ -722,10 +823,17 @@ impl<'a> Rules<'a> {
 
     fn name_frame(&mut self, record: &Record<'_>) {
         if let Some(page) = record.page
-            && let Some(frame) = self.frames.get_mut(&page.page)
+            && let Some(frame) = self.frames.get_mut(&(page.file, page.page))
         {
             frame.named = true;
             frame.identified |= record.lsn == frame.header;
+            if self.replayed {
+                if let Some(detail) = page.detail {
+                    frame.identified |= detail.previous_page_lsn == frame.header;
+                }
+                frame.identified |=
+                    record.operation == Operation::FormatPage && record.lsn > frame.header;
+            }
         }
     }
 
@@ -749,11 +857,16 @@ impl<'a> Rules<'a> {
             _ => {}
         }
         match record.page {
-            Some(page) if page.file != FIRST_FILE => self.block(Blocker::OtherFile, record),
+            Some(page) if !self.footprint.holds_file(page.file) => {
+                self.block(Blocker::OtherFile, record);
+            }
             Some(page) => {
                 self.name_frame(record);
-                if self.footprint.read_page(page.page) {
-                    let latest = self.before_pages.entry(page.page).or_insert(record.lsn);
+                if self.footprint.read_page_in(page.file, page.page) {
+                    let latest = self
+                        .before_pages
+                        .entry((page.file, page.page))
+                        .or_insert(record.lsn);
                     *latest = (*latest).max(record.lsn);
                 }
             }
@@ -793,6 +906,9 @@ impl<'a> Rules<'a> {
             self.facts.checkpoint_min_recovery = Some(lsn);
         }
         self.before_live.remove(&record.transaction);
+        if self.replayed {
+            self.name_frame(record);
+        }
         *self.facts.operations.entry(operation).or_insert(0) += 1;
         if self.idle_possible {
             self.sequence.push(operation);
@@ -824,7 +940,7 @@ impl<'a> Rules<'a> {
             }
         }
         if let Some(page) = record.page
-            && page.file != FIRST_FILE
+            && !self.footprint.holds_file(page.file)
         {
             self.block(Blocker::OtherFile, record);
             return;
@@ -863,7 +979,9 @@ impl<'a> Rules<'a> {
                 .is_some_and(|detail| footprint.used_unit(detail.allocation_unit_word))
         {
             match effect {
-                PfsEffect::Allocation { low, high } if footprint.read_pages(low, high) => {
+                PfsEffect::Allocation { low, high }
+                    if footprint.read_pages_in(page.file, low, high) =>
+                {
                     self.block(Blocker::ReadPage, record);
                 }
                 PfsEffect::Allocation { .. } | PfsEffect::Other => {
@@ -872,7 +990,7 @@ impl<'a> Rules<'a> {
             }
             return;
         }
-        if footprint.read_page(page.page) {
+        if footprint.read_page_in(page.file, page.page) {
             self.block(Blocker::ReadPage, record);
         } else if page
             .detail
@@ -897,9 +1015,9 @@ impl<'a> Rules<'a> {
     }
 }
 
-pub type PageLsns<'a> = dyn FnMut(u32) -> Result<Option<Lsn>, String> + 'a;
+pub type PageLsns<'a> = dyn FnMut(PagePtr) -> Result<Option<Lsn>, String> + 'a;
 
-fn no_page_headers(_: u32) -> Result<Option<Lsn>, String> {
+fn no_page_headers(_: PagePtr) -> Result<Option<Lsn>, String> {
     Err("no source of page headers was given to the check".to_owned())
 }
 
@@ -932,9 +1050,9 @@ pub fn check_map<R: Read + Seek, L: Read + Seek>(
     input: &LogInput<'_>,
 ) -> Verdict {
     let footprint = Footprint::of_map(read_set, map);
-    check_pages(log, input, &footprint, &mut |page| {
+    check_pages(log, input, &footprint, &mut |at: PagePtr| {
         let mut bytes = [0_u8; 8192];
-        match map.read_page(page, &mut bytes) {
+        match map.read_page_in(at.file, at.page, &mut bytes) {
             Ok(Some(_)) => page_lsn(&bytes)
                 .map(Some)
                 .ok_or_else(|| "the page is cut off".to_owned()),
@@ -944,21 +1062,30 @@ pub fn check_map<R: Read + Seek, L: Read + Seek>(
     })
 }
 
+fn show_page(at: PagePtr) -> String {
+    if at.file == FIRST_FILE {
+        at.page.to_string()
+    } else {
+        format!("{}:{}", at.file, at.page)
+    }
+}
+
 fn frame_headers(
     footprint: &Footprint,
     header_of: &mut PageLsns<'_>,
-) -> Result<BTreeMap<u32, Frame>, Reason> {
+) -> Result<BTreeMap<(u16, u32), Frame>, Reason> {
     if footprint.frame_pages().nth(MAX_FRAME_PAGES).is_some() {
         return Err(Reason::PageHeaderNotRead(format!(
             "the conversion read more than {MAX_FRAME_PAGES} pages from extents the backup copied a second time, more than the check reads the headers of"
         )));
     }
     let mut frames = BTreeMap::new();
-    for page in footprint.frame_pages() {
-        match header_of(page) {
+    for at in footprint.frame_pages() {
+        let page = show_page(at);
+        match header_of(at) {
             Ok(Some(header)) => {
                 frames.insert(
-                    page,
+                    (at.file, at.page),
                     Frame {
                         header,
                         named: false,
@@ -987,9 +1114,9 @@ struct FrameVerdict {
     unproven_count: u64,
 }
 
-fn judge_frames(frames: &BTreeMap<u32, Frame>, start: Lsn) -> FrameVerdict {
+fn judge_frames(frames: &BTreeMap<(u16, u32), Frame>, start: Lsn) -> FrameVerdict {
     let mut verdict = FrameVerdict::default();
-    for (page, frame) in frames {
+    for ((_, page), frame) in frames {
         let shown = if frame.named {
             frame.identified
         } else {
@@ -1054,7 +1181,7 @@ pub fn check_pages_with_rules<R: Read + Seek>(
     if !input.regions_complete {
         return refuse(Reason::LogRegionsIncomplete);
     }
-    if footprint.uncopied > 0 {
+    if footprint.uncopied > 0 && !window_rules.replayed {
         return refuse(Reason::UncopiedExtents {
             count: footprint.uncopied,
         });
@@ -1068,6 +1195,7 @@ pub fn check_pages_with_rules<R: Read + Seek>(
         frames,
         window_rules.before_first_lsn,
         header.first_lsn,
+        window_rules.replayed,
     );
     let end = if window_rules.end_at_file_end {
         End::AtLastLsnOrFileEnd
@@ -1131,27 +1259,34 @@ pub fn check_pages_with_rules<R: Read + Seek>(
         );
     }
     let before_first = facts.records_before_first > 0;
-    if before_first
-        && !(rules.first_is_begin_ckpt
+    let before_confirmed = if window_rules.replayed {
+        facts
+            .checkpoint_min_recovery
+            .is_some_and(|min_recovery| min_recovery >= header.first_lsn)
+    } else {
+        rules.first_is_begin_ckpt
             && header.checkpoint_lsn == header.first_lsn
-            && facts.checkpoint_min_recovery == Some(header.first_lsn))
-    {
+            && facts.checkpoint_min_recovery == Some(header.first_lsn)
+    };
+    if before_first && !before_confirmed {
         let min_recovery = facts.checkpoint_min_recovery;
         return refused(Reason::BeforeWindowNotConfirmed { min_recovery }, facts);
     }
-    if !facts.blocked.is_empty() {
+    if !facts.blocked.is_empty() && !window_rules.replayed {
         return refused(Reason::Records, facts);
     }
     if !rules.before_pages.is_empty() {
         let mut older = Vec::new();
         let mut older_count = 0_u64;
-        for (page, lsn) in &rules.before_pages {
-            match header_of(*page) {
+        for (&(file, number), lsn) in &rules.before_pages {
+            let at = PagePtr { page: number, file };
+            let page = show_page(at);
+            match header_of(at) {
                 Ok(Some(header)) if header >= *lsn => {}
                 Ok(Some(_)) => {
                     older_count += 1;
                     if older.len() < LISTED_PAGES {
-                        older.push(*page);
+                        older.push(number);
                     }
                 }
                 Ok(None) => {
@@ -1201,18 +1336,15 @@ pub fn check_pages_with_rules<R: Read + Seek>(
     if facts.scan.blocks_without_checksum > 0 {
         return refused(Reason::BusyWindowWithoutChecksums, facts);
     }
+    if window_rules.replayed {
+        return proven(ProofKind::Replayed, facts);
+    }
     proven(ProofKind::OutsideTheFootprint, facts)
 }
 
 pub fn consistency_gate() -> impl FnOnce(&GateFacts<'_>) -> Result<(), GateRefusal> {
     |facts| {
-        let footprint = Footprint::new(
-            facts.read_set,
-            &facts.map.region2_extents,
-            &facts.map.unmarked_region2_extents,
-            &facts.map.uncopied_extents,
-        )
-        .with_structure(facts.map.structural_page_checks.unprotected);
+        let footprint = Footprint::of_facts(facts.read_set, facts.map);
         let input = LogInput {
             header: facts.backup.header.as_ref(),
             regions: &facts.backup.log_regions,

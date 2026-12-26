@@ -21,6 +21,7 @@ pub mod rebuild;
 pub mod rehash;
 pub mod roles;
 pub mod secret;
+mod session;
 #[cfg(feature = "testdata")]
 pub mod testdata;
 pub mod user;

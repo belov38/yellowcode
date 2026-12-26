@@ -15,7 +15,7 @@ fn fid_of(key: &str) -> Option<String> {
 
 pub(crate) fn row_contents(forms: &[Opened], body: &[u8]) -> Result<String, QueryError> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(format!("getRowContents: {e}")))?;
     let root = doc.root_element();
     let key = root

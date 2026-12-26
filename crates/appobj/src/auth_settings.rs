@@ -628,6 +628,13 @@ fn get_count(v: Option<u32>) -> Option<CallResult<Value>> {
     v.map(|v| Ok(num(v)))
 }
 
+const READ_BY_ANY_USER: [&str; 4] = [
+    "ПолучитьМинимальнуюДлинуПаролейПользователей",
+    "ПолучитьПроверкуСложностиПаролейПользователей",
+    "ПолучитьМинимальныйСрокДействияПаролейПользователей",
+    "ПолучитьМаксимальныйСрокДействияПаролейПользователей",
+];
+
 const GETTERS: &[(&str, Get)] = &[
     (
         "ПолучитьМинимальнуюДлинуПаролейПользователей",
@@ -772,7 +779,9 @@ pub(crate) fn register(app: &Arc<crate::Application>, reg: &mut Registry) {
             ru,
             en_name(ru),
             Arc::new(move |ex, _| {
-                admit(ex, ru)?;
+                if !READ_BY_ANY_USER.contains(&ru) {
+                    admit(ex, ru)?;
+                }
                 let p = params(&state, GLOBAL, ru)?;
                 match get(&p) {
                     Some(v) => v,

@@ -147,6 +147,14 @@ fn encode_field(
     let value = if nullable {
         let (flag, value) = stored.split_first_mut().ok_or_else(outside)?;
         if matches!(v, Value::Null) {
+            let blank_from = match f.ty {
+                FieldType::NVC => 2,
+                FieldType::NC => 0,
+                _ => return Ok(()),
+            };
+            for low in value.iter_mut().skip(blank_from).step_by(2) {
+                *low = 0x20;
+            }
             return Ok(());
         }
         *flag = 1;

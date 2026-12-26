@@ -1,7 +1,9 @@
 use crate::Application;
 use crate::managers::constants;
 use crate::meta::arg_value;
-use crate::model::{FieldRole, InfoRegWriteMode, ObjId, ObjKind, Periodicity, StdAttr, TypeAtom};
+use crate::model::{
+    FieldRole, InfoRegWriteMode, ObjId, ObjKind, Periodicity, StdAttr, TypeAtom, Uuid16,
+};
 use crate::rights::{DataRead, data_read};
 use crate::select::{SelectSpec, select};
 use crate::session::call_ctx;
@@ -9,6 +11,7 @@ use crate::session_info::outside_call;
 use bsl_prim::fold_name;
 use bsl_vm::{Arg, CallResult, Category, CategorySet, Execution, HostError, Registry, Value};
 use md_model::{MdKind, MdObject, Value as MdValue};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 fn refused(what: &str) -> HostError {
@@ -143,23 +146,27 @@ fn functional_option(app: &Application, ex: &mut Execution, args: &mut [Arg]) ->
         }
         parameters = false;
     }
+    let privileged_get = matches!(option.prop("PrivilegedGetMode"), Some(MdValue::Bool(true)));
     if let Some((reg, resource)) = register_of(app, option) {
         let given = if parameters {
             Some(arg_value(ex, args, 1)?)
         } else {
             None
         };
-        return register_value(app, ex, reg, &resource, given);
+        return by_mode(ex, privileged_get, |ex| {
+            register_value(app, ex, reg, &resource, given)
+        });
     }
     if parameters {
         let Some((catalog, field)) = attribute_of(app, option) else {
             return Err(refused("параметры функциональной опции").into());
         };
         let given = arg_value(ex, args, 1)?;
-        return attribute_value(app, ex, catalog, field, &given);
+        return by_mode(ex, privileged_get, |ex| {
+            attribute_value(app, ex, catalog, field, &given)
+        });
     }
     if let Some(constant) = constant_of(app, option) {
-        let privileged_get = matches!(option.prop("PrivilegedGetMode"), Some(MdValue::Bool(true)));
         return match constant_value(ex, app, constant, privileged_get)? {
             Value::Undefined if is_boolean(app, constant) => Ok(Value::Bool(false)),
             Value::Undefined => Err(refused("константа без строки не Булево").into()),
@@ -167,7 +174,9 @@ fn functional_option(app: &Application, ex: &mut Execution, args: &mut [Arg]) ->
         };
     }
     if let Some((catalog, field)) = attribute_of(app, option) {
-        return any_element(app, ex, catalog, field);
+        return by_mode(ex, privileged_get, |ex| {
+            any_element(app, ex, catalog, field)
+        });
     }
     Err(refused("хранение не в константе").into())
 }
@@ -178,16 +187,38 @@ fn constant_value(
     constant: ObjId,
     privileged_get: bool,
 ) -> CallResult<Value> {
-    if data_read(ex, app, app.model().obj(constant).md)? == DataRead::Allowed {
-        return constants::get(ex, app, constant);
+    let by = match call_ctx(ex) {
+        Some(c) if c.options_without_rows => constants::Reader::Service,
+        _ => constants::Reader::Default,
+    };
+    let lifted = privileged_get && !ex.effective_flags().safe_mode;
+    if lifted || data_read(ex, app, app.model().obj(constant).md)? == DataRead::Allowed {
+        return constants::read_value(ex, app, constant, by);
     }
     if !privileged_get {
         return Err(refused("константа без права Чтение без привилегированного получения").into());
     }
-    if ex.effective_flags().safe_mode {
-        return Err(refused("привилегированное получение в безопасном режиме").into());
+    Err(refused("привилегированное получение в безопасном режиме").into())
+}
+
+fn by_mode<T>(
+    ex: &mut Execution,
+    privileged_get: bool,
+    read: impl FnOnce(&mut Execution) -> CallResult<T>,
+) -> CallResult<T> {
+    let flags = ex.effective_flags();
+    let users = call_ctx(ex).is_some_and(|c| !c.sess.user().no_users);
+    if !privileged_get
+        || !users
+        || flags.privileged
+        || flags.safe_mode
+        || ex.set_privileged_mode(true).is_err()
+    {
+        return read(ex);
     }
-    constants::read_value(ex, app, constant, true)
+    let value = read(ex);
+    ex.set_privileged_mode(false)?;
+    value
 }
 
 fn admit_catalog(ex: &mut Execution, app: &Application, catalog: ObjId) -> CallResult<()> {
@@ -585,57 +616,53 @@ fn is_boolean(app: &Application, constant: ObjId) -> bool {
         .is_some_and(|field| field.types.single() == Some(&TypeAtom::Bool))
 }
 
-pub(crate) fn unchecked_fields(
+pub(crate) fn unchecked_parts(
     app: &Application,
     ex: &mut Execution,
-    obj: ObjId,
-    fields: &[usize],
-) -> CallResult<Vec<usize>> {
-    let model = app.model();
-    let def = model.obj(obj);
-    let Some(md) = model.config.object(def.md) else {
-        return Ok(Vec::new());
-    };
-    let prefix = format!("{}.{}.Attribute.", md.kind.as_str(), md.name);
-    let mut out = Vec::new();
-    for &i in fields {
-        let Some(f) = def.fields.get(i).filter(|f| f.std.is_none()) else {
+    md: &MdObject,
+    parts: &[(Option<Uuid16>, String)],
+) -> CallResult<Vec<bool>> {
+    let prefix = format!("{}.{}.", md.kind.as_str(), md.name);
+    let by_id: HashMap<Uuid16, usize> = parts
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (id, _))| Some(((*id)?, k)))
+        .collect();
+    let by_path: HashMap<String, usize> = parts
+        .iter()
+        .enumerate()
+        .map(|(k, (_, path))| (fold_name(path), k))
+        .collect();
+    let mut state: Vec<Option<bool>> = vec![None; parts.len()];
+    for o in app.model().config.of_kind(MdKind::FunctionalOption) {
+        let Some(MdValue::RefList(r)) = o.prop("Content") else {
             continue;
         };
-        let covering: Vec<&MdObject> = model
-            .config
-            .of_kind(MdKind::FunctionalOption)
-            .filter(|o| match o.prop("Content") {
-                Some(MdValue::RefList(r)) => r.iter().any(|x| match (x.id, f.md) {
-                    (Some(id), Some(m)) => id == m,
-                    _ => x
-                        .name
-                        .strip_prefix(&prefix)
-                        .is_some_and(|a| fold_name(a) == fold_name(&f.name)),
-                }),
-                _ => false,
+        let mut covered: Vec<usize> = r
+            .iter()
+            .filter_map(|x| {
+                x.id.and_then(|id| by_id.get(&id))
+                    .or_else(|| by_path.get(&fold_name(x.name.strip_prefix(&prefix)?)))
+                    .copied()
             })
+            .filter(|k| state.get(*k).is_some_and(|s| *s != Some(false)))
             .collect();
-        if covering.is_empty() {
+        covered.dedup();
+        if covered.is_empty() {
             continue;
         }
-        let mut all_off = true;
-        for o in covering {
-            if constant_of(app, o).is_none() {
-                all_off = false;
-                break;
+        let is_off = constant_of(app, o).is_some()
+            && matches!(
+                functional_option(app, ex, &mut [Arg::Val(Value::from(o.name.as_str()))])?,
+                Value::Bool(false)
+            );
+        for k in covered {
+            if let Some(s) = state.get_mut(k) {
+                *s = Some(is_off);
             }
-            let v = functional_option(app, ex, &mut [Arg::Val(Value::from(o.name.as_str()))])?;
-            if !matches!(v, Value::Bool(false)) {
-                all_off = false;
-                break;
-            }
-        }
-        if all_off {
-            out.push(i);
         }
     }
-    Ok(out)
+    Ok(state.into_iter().map(|s| s == Some(true)).collect())
 }
 
 pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {

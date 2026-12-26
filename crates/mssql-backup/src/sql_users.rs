@@ -63,7 +63,14 @@ pub fn write_users<W: Write>(
 pub fn users_catalog(
     actual: &[crate::sql_catalog::SqlColumn],
 ) -> Result<(Vec<crate::sql_catalog::SqlColumn>, bool), Error> {
-    let (columns, email) = users_spr_catalog(actual)?;
+    users_catalog_typed(actual, crate::sql_catalog::ColumnTypes::Current)
+}
+
+pub fn users_catalog_typed(
+    actual: &[crate::sql_catalog::SqlColumn],
+    types: crate::sql_catalog::ColumnTypes,
+) -> Result<(Vec<crate::sql_catalog::SqlColumn>, bool), Error> {
+    let (columns, email) = users_spr_catalog_typed(actual, types)?;
     let head =
         TableHead::system(&Source::Users).ok_or(Error::Unsupported("missing Users layout"))?;
     let projection: Vec<_> = columns
@@ -74,12 +81,19 @@ pub fn users_catalog(
                 .any(|expected| expected.name.eq_ignore_ascii_case(&column.name))
         })
         .collect();
-    crate::sql_catalog::validate_columns(&head.columns, &projection)?;
+    crate::sql_catalog::validate_columns_typed(&head.columns, &projection, types)?;
     Ok((projection, email))
 }
 
 pub fn users_spr_catalog(
     actual: &[crate::sql_catalog::SqlColumn],
+) -> Result<(Vec<crate::sql_catalog::SqlColumn>, bool), Error> {
+    users_spr_catalog_typed(actual, crate::sql_catalog::ColumnTypes::Current)
+}
+
+pub fn users_spr_catalog_typed(
+    actual: &[crate::sql_catalog::SqlColumn],
+    types: crate::sql_catalog::ColumnTypes,
 ) -> Result<(Vec<crate::sql_catalog::SqlColumn>, bool), Error> {
     let mut projection = Vec::with_capacity(actual.len());
     let mut email = false;
@@ -99,7 +113,7 @@ pub fn users_spr_catalog(
     }
     let head = TableHead::system(&Source::UsersSpr)
         .ok_or(Error::Unsupported("missing UsersSpr layout"))?;
-    crate::sql_catalog::validate_columns(&head.columns, &projection)?;
+    crate::sql_catalog::validate_columns_typed(&head.columns, &projection, types)?;
     Ok((projection, email))
 }
 

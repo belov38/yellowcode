@@ -98,8 +98,12 @@ pub(crate) fn utc_to_session(ex: &Execution, utc: BslDate) -> BslDate {
     to_local_in(session_zone(ex).as_ref(), utc)
 }
 
-pub(crate) fn session_offset_of_local(ex: &Execution, local: BslDate) -> i32 {
-    session_zone(ex).map_or(0, |z| z.offsets(z.to_universal(local)).total)
+pub(crate) fn utc_to_server(ex: &Execution, utc: BslDate) -> BslDate {
+    to_local_in(server_zone(ex).as_ref(), utc)
+}
+
+pub(crate) fn server_offset_of_local(ex: &Execution, local: BslDate) -> i32 {
+    server_zone(ex).map_or(0, |z| z.offsets(z.to_universal(local)).total)
 }
 
 fn zone_arg(ex: &mut Execution, a: Option<&Arg>) -> CallResult<Zone<'static>> {
@@ -107,10 +111,10 @@ fn zone_arg(ex: &mut Execution, a: Option<&Arg>) -> CallResult<Zone<'static>> {
         let s = arg_str(ex, a)?;
         return parse_zone(s.units()).map_err(|e| intl_error(e).into());
     }
-    session_zone(ex).ok_or_else(|| {
+    server_zone(ex).ok_or_else(|| {
         intl_error(
             bsl_intl::LibError::new(bsl_intl::msg::BAD_TZ)
-                .with_suffix(format!(" '{}'", ex.session_time_zone())),
+                .with_suffix(format!(" '{}'", ex.env().time_zone())),
         )
         .into()
     })

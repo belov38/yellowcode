@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use super::calls::{Commons, calls_in, calls_of, defined_names};
 use super::code::Code;
@@ -131,7 +131,7 @@ pub(super) type RawHandler = (Option<String>, String, String, Option<String>);
 pub(super) fn read_handlers(body: &[u8]) -> Result<Vec<RawHandler>, FormError> {
     const A: &str = "logForm/elements";
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| shape(A, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(A, e.to_string()))?;
     let mut out = Vec::new();
     for e in doc.root_element().descendants().filter(|n| {
         n.is_element() && n.tag_name().namespace() == Some(NS_LF) && local(n) == "event"
@@ -195,7 +195,7 @@ pub(super) fn read_event_chains(
 ) -> Result<Vec<(Option<String>, String, FormEventChain)>, FormError> {
     const A: &str = "logForm/elements";
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| shape(A, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(A, e.to_string()))?;
     let mut out = Vec::new();
     for e in doc.root_element().descendants().filter(|n| {
         n.is_element() && n.tag_name().namespace() == Some(NS_LF) && local(n) == "event"

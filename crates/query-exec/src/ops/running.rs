@@ -233,6 +233,16 @@ impl<'a> RunningBalance<'a> {
         }
         Ok(false)
     }
+    fn moves(&self, row: &Row) -> Result<bool, ExecError> {
+        for (r, _) in &self.step.wanted {
+            for c in [raw::RECEIPT, raw::EXPENSE] {
+                if !number(row, raw::component(self.step.dims, *r, c))?.is_zero() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
     fn full_key(&self, a: &Row, b: &Row, cx: &Cx<'_>) -> Result<bool, ExecError> {
         self.equal_columns(
             a,
@@ -241,7 +251,12 @@ impl<'a> RunningBalance<'a> {
             cx,
         )
     }
-    fn movement(&mut self, mut row: Row, bytes: u64, cx: &Cx<'_>) -> Result<Row, ExecError> {
+    fn movement(
+        &mut self,
+        mut row: Row,
+        bytes: u64,
+        cx: &Cx<'_>,
+    ) -> Result<(Row, BslDate), ExecError> {
         cx.mem.grow_scratch(bytes)?;
         let g = self
             .group
@@ -250,7 +265,7 @@ impl<'a> RunningBalance<'a> {
         let Some(QValue::Date(date)) = row.get(raw::PERIOD) else {
             return Err(fatal("movement period is not a date"));
         };
-        g.last = Some(*date);
+        let date = *date;
         for r in 0..self.step.resources {
             let at = |c| raw::component(self.step.dims, r, c);
             let b = number(&g.state, at(raw::BALANCE))?;
@@ -296,7 +311,7 @@ impl<'a> RunningBalance<'a> {
             set(&mut row, at(raw::CLOSING), QValue::Number(closing))?;
         }
         self.release(bytes, cx);
-        Ok(row)
+        Ok((row, date))
     }
 }
 impl<'a> Op<'a> for RunningBalance<'a> {
@@ -328,7 +343,11 @@ impl<'a> Op<'a> for RunningBalance<'a> {
                 {
                     let row = self.boundary_row(start, start.date, cx)?;
                     let merge = match &self.pending {
-                        Some((p, _)) => self.same_group(p, cx)? && self.full_key(&row, p, cx)?,
+                        Some((p, _)) => {
+                            self.same_group(p, cx)?
+                                && self.full_key(&row, p, cx)?
+                                && self.moves(p)?
+                        }
                         None => false,
                     };
                     if !merge && self.keep(&row, false)? {
@@ -348,17 +367,30 @@ impl<'a> Op<'a> for RunningBalance<'a> {
                     .pending
                     .take()
                     .ok_or_else(|| fatal("missing running lookahead"))?;
-                let row = self.movement(row, bytes, cx)?;
+                let (row, date) = self.movement(row, bytes, cx)?;
                 if self.keep(&row, true)? {
+                    if let Some(g) = self.group.as_mut() {
+                        g.last = Some(date);
+                    }
                     return Ok(Some(row));
                 }
                 continue;
             }
-            let end = if self.step.boundaries { self.end } else { None };
+            let open = self.end.is_none() && self.step.accounting;
+            let end = match self.end {
+                _ if !self.step.boundaries => None,
+                None if open => super::register::current_point().map(|date| Boundary {
+                    date,
+                    recorder: None,
+                }),
+                end => end,
+            };
             let row = if let Some(end) = end {
                 let date = self.period(end.date, cx)?;
                 let last = self.group.as_ref().and_then(|g| g.last);
-                if last.is_none_or(|last| last.ticks() < date.ticks()) {
+                if last.is_none_or(|last| last.ticks() < date.ticks())
+                    && (!open || date.ticks() < end.date.ticks())
+                {
                     let row = self.boundary_row(end, date, cx)?;
                     self.keep(&row, false)?.then_some(row)
                 } else {

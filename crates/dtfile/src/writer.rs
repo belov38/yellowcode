@@ -45,8 +45,16 @@ fn head_diff(got: &TableHead, want: &TableHead) -> Option<String> {
 
 impl<W: Write> DtWriter<W> {
     pub fn new(w: W, header: DtHeader) -> Result<DtWriter<W>> {
-        Ok(DtWriter {
-            raw: RawWriter::new(w, header)?,
+        Ok(Self::with_raw(RawWriter::new(w, header)?))
+    }
+
+    pub fn new_threaded(w: W, header: DtHeader) -> Result<DtWriter<W>> {
+        Ok(Self::with_raw(RawWriter::new_threaded(w, header)?))
+    }
+
+    fn with_raw(raw: RawWriter<W>) -> DtWriter<W> {
+        DtWriter {
+            raw,
             db: None,
             next: 0,
             cur: None,
@@ -54,7 +62,7 @@ impl<W: Write> DtWriter<W> {
             storage: Vec::new(),
             ext: None,
             ext_next: 0,
-        })
+        }
     }
 
     pub fn event(&mut self, e: &Event) -> Result<()> {
@@ -175,6 +183,61 @@ impl<W: Write> DtWriter<W> {
             storage.push((id.clone(), schema.clone()));
         }
         raw.row_with(|w| rows::write_row(w, &head.columns, values, *chunk))
+    }
+
+    pub fn row_streamed(
+        &mut self,
+        values: &[ColumnValue],
+        streamed: &[(usize, u64)],
+        fill: &mut dyn FnMut(usize, &mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Unsupported(
+                "writer has an incomplete streamed row".into(),
+            ));
+        }
+        let DtWriter {
+            raw, cur, poisoned, ..
+        } = self;
+        let (head, chunk) = cur
+            .as_ref()
+            .ok_or_else(|| Error::Unsupported("element order: row outside a table".into()))?;
+        if !matches!(head.source, Source::DataBase | Source::Extension(_)) || *chunk == 0 {
+            return Err(Error::Unsupported(format!(
+                "{}: streamed values only in DataBase and extension tables",
+                head.phys_name
+            )));
+        }
+        let mut previous = None;
+        for &(column, _) in streamed {
+            if previous.is_some_and(|p| p >= column) {
+                return Err(Error::Unsupported(
+                    "streamed columns must be ascending".into(),
+                ));
+            }
+            previous = Some(column);
+            let fits = matches!(
+                (head.columns.get(column), values.get(column)),
+                (Some(c), Some(ColumnValue::Bytes(placeholder)))
+                    if c.role == ibschema::columns::ColRole::Binary
+                        && c.ty == ibschema::columns::ColType::I
+                        && placeholder.is_empty()
+            );
+            if !fits {
+                return Err(Error::Unsupported(format!(
+                    "{}: streamed column {column} is not an I column with an empty placeholder",
+                    head.phys_name
+                )));
+            }
+        }
+        rows::check_row(&head.phys_name, &head.columns, values)?;
+        let result = raw.row_with(|w| {
+            rows::write_row_streamed(w, &head.columns, values, *chunk, streamed, fill)
+        });
+        if result.is_err() {
+            *poisoned = true;
+        }
+        result
     }
 
     pub fn row_folder_stream(

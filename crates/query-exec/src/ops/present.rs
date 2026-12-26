@@ -1,12 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use query_ir::host::PresentationInput;
+use query_ir::totals::{HierDepSpec, HierarchyMode};
 use query_ir::{ExecError, PresentTarget, QStr, QType, QValue, RefAtom, StmtL};
-use query_syntax::Lang;
+use query_syntax::{Func, Lang};
 
 use super::{Cx, MemBudget, fatal};
-use crate::host::ExecHost;
+use crate::host::{ExecHost, MissingPresentation};
 use crate::model::{HashModel, block, value_model};
 use crate::source::{DataSource, Row};
 
@@ -17,32 +18,48 @@ pub(crate) trait Presenter {
     fn host_presentation_of_missing(
         &self,
         input: &PresentationInput,
-    ) -> Result<Option<QStr>, ExecError>;
+    ) -> Result<Option<MissingPresentation>, ExecError>;
 }
 
-pub(crate) struct HostPresenter<'a>(pub &'a dyn ExecHost);
+pub(crate) struct HostPresenter<'a> {
+    pub host: &'a dyn ExecHost,
+    pub null_tested: Vec<query_ir::QTableId>,
+    pub null_beside: std::cell::Cell<bool>,
+}
 
 impl Presenter for HostPresenter<'_> {
     fn lang(&self) -> Lang {
-        self.0.lang()
+        self.host.lang()
     }
 
     fn type_name(&self, atom: RefAtom) -> String {
-        self.0.schema().ref_info(atom).name.clone()
+        self.host.schema().ref_info(atom).name.clone()
     }
 
     fn host_presentation(&self, input: &PresentationInput) -> Result<QStr, ExecError> {
-        self.0.presentation(input).map_err(ExecError::Host)
+        self.host.presentation(input).map_err(ExecError::Host)
     }
 
     fn host_presentation_of_missing(
         &self,
         input: &PresentationInput,
-    ) -> Result<Option<QStr>, ExecError> {
-        self.0
-            .presentation_of_missing(input)
-            .transpose()
-            .map_err(ExecError::Host)
+    ) -> Result<Option<MissingPresentation>, ExecError> {
+        let given =
+            (self.host.presentation_of_missing(input).transpose()).map_err(ExecError::Host)?;
+        if matches!(given, Some(MissingPresentation::NullBesideReference { .. })) {
+            self.null_beside.set(true);
+            if input.table.is_some_and(|t| self.null_tested.contains(&t)) {
+                return Err(null_beside_tested());
+            }
+        }
+        Ok(given)
+    }
+}
+
+pub(crate) fn null_beside_tested() -> ExecError {
+    ExecError::Later {
+        what: "ЕСТЬ NULL от представления из подзапроса или временной таблицы, когда обработчик полей назвал «Ссылка» не первой",
+        stage: "Q3",
     }
 }
 
@@ -87,7 +104,12 @@ impl PresentCache {
     }
 }
 
-pub(crate) fn eval_inline(v: &QValue, cx: &Cx<'_>) -> Result<QValue, ExecError> {
+pub(crate) fn eval_inline(
+    f: Func,
+    ty: &QType,
+    v: &QValue,
+    cx: &Cx<'_>,
+) -> Result<QValue, ExecError> {
     let Some(presenter) = cx.presenter else {
         return Err(ExecError::Later {
             what: "ПРЕДСТАВЛЕНИЕ без хоста",
@@ -97,8 +119,13 @@ pub(crate) fn eval_inline(v: &QValue, cx: &Cx<'_>) -> Result<QValue, ExecError> 
     let Some(cache_cell) = cx.present.as_ref() else {
         return Err(fatal("inline presentation without cache"));
     };
+    let kept = f == Func::RefPresentation && ty.atom_count() > 0;
     Ok(match v {
         QValue::Null => QValue::Null,
+        QValue::Undefined if ty.references_alone() => QValue::Null,
+        QValue::Undefined | QValue::Bool(_) | QValue::Number(_) | QValue::Date(_) if kept => {
+            v.clone()
+        }
         QValue::Undefined => string(""),
         QValue::String(_) => v.clone(),
         QValue::Bool(_) | QValue::Number(_) | QValue::Date(_) => {
@@ -199,6 +226,26 @@ pub(crate) fn eval_inline(v: &QValue, cx: &Cx<'_>) -> Result<QValue, ExecError> 
     })
 }
 
+pub(crate) fn is_null(
+    f: Func,
+    ty: &QType,
+    v: &QValue,
+    not: bool,
+    cx: &Cx<'_>,
+) -> Result<bool, ExecError> {
+    if eval_inline(f, ty, v, cx)? != QValue::Null {
+        return Ok(not);
+    }
+    if let (QValue::Ref { table, .. }, Some(presenter)) = (v, cx.presenter) {
+        let target = cx.present_targets.iter().find(|t| t.number == *table);
+        let given = presenter.host_presentation_of_missing(&missing_input(v, target))?;
+        if let Some(MissingPresentation::NullBesideReference { is_null }) = given {
+            return Ok(not || is_null);
+        }
+    }
+    Ok(!not)
+}
+
 fn inline_reference(
     v: &QValue,
     table: u32,
@@ -259,9 +306,12 @@ fn missing_input(v: &QValue, target: Option<&PresentTarget>) -> PresentationInpu
     }
 }
 
-fn string_or(handler: Option<QStr>, own: String) -> QValue {
-    match handler {
-        Some(s) => QValue::String(s),
+fn string_or(given: Option<MissingPresentation>, own: String) -> QValue {
+    match given {
+        Some(MissingPresentation::Text(text)) => QValue::String(text),
+        Some(MissingPresentation::Null | MissingPresentation::NullBesideReference { .. }) => {
+            QValue::Null
+        }
         None => string(&own),
     }
 }
@@ -277,29 +327,112 @@ pub fn not_found(lang: Lang, table: u32, id: &[u8; 16]) -> String {
 
 pub fn apply(
     stmt: &StmtL,
+    forms: &[Form],
     rows: &mut [Row],
     host: &dyn ExecHost,
     src: &dyn DataSource,
     mem: &mut MemBudget<'_>,
-) -> Result<(), ExecError> {
-    apply_columns(stmt, rows, &stmt.present, host, src, mem)
+) -> Result<bool, ExecError> {
+    let columns: Vec<(u16, Form)> = columns(stmt, forms).collect();
+    apply_columns(stmt, rows, &columns, host, src, mem)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Form {
+    Function,
+    Field,
+    Mixed,
+}
+
+fn is_enumeration(target: &PresentTarget) -> bool {
+    matches!(target.fields.as_slice(), [(query_ir::StdRole::Order, _)])
+}
+
+pub(crate) fn forms(compiled: &query_ir::CompiledStmt, stmt: &StmtL) -> Vec<Form> {
+    use query_ir::tir::{Deref, StmtKind, TKind};
+    use query_syntax::Func;
+    let StmtKind::Query(query) = &compiled.typed.kind else {
+        return Vec::new();
+    };
+    let enumerations = |derefs: &[Deref]| {
+        derefs.last().is_some_and(|d| {
+            d.targets.iter().all(|(table, _)| {
+                (stmt.present_targets.iter())
+                    .find(|t| t.table == Some(*table))
+                    .is_some_and(is_enumeration)
+            })
+        })
+    };
+    let form = |column: u16| {
+        let mut parts = query.parts.iter().map(|part| {
+            match part
+                .items
+                .get(usize::from(column))
+                .map(|item| &item.expr.kind)
+            {
+                Some(TKind::Func {
+                    f: Func::Presentation | Func::RefPresentation,
+                    ..
+                }) => Form::Function,
+                Some(TKind::Field { derefs, .. } | TKind::Cast { derefs, .. })
+                    if enumerations(derefs) =>
+                {
+                    Form::Function
+                }
+                _ => Form::Field,
+            }
+        });
+        let first = parts.next().unwrap_or(Form::Mixed);
+        match parts.all(|other| other == first) {
+            true => first,
+            false => Form::Mixed,
+        }
+    };
+    stmt.present.iter().map(|c| form(*c)).collect()
+}
+
+pub(crate) fn check_denied(stmt: &StmtL, forms: &[Form]) -> Result<(), ExecError> {
+    if columns(stmt, forms).all(|(_, form)| form == Form::Function) {
+        return Ok(());
+    }
+    let denied = (stmt.present_targets.iter())
+        .flat_map(|t| &t.restrictions)
+        .find_map(|r| r.denied_error());
+    denied.map_or(Ok(()), Err)
+}
+
+fn columns<'a>(stmt: &'a StmtL, forms: &'a [Form]) -> impl Iterator<Item = (u16, Form)> + 'a {
+    (stmt.present.iter().enumerate())
+        .map(|(i, c)| (*c, forms.get(i).copied().unwrap_or(Form::Mixed)))
+}
+
+fn hidden_outcome(form: Form, allowed: bool) -> Result<(), ExecError> {
+    match (form, allowed) {
+        (_, false) => Err(super::security::denied()),
+        (Form::Function | Form::Field, true) => Ok(()),
+        (Form::Mixed, true) => Err(ExecError::Later {
+            what: "Q7b-HiddenPresentation",
+            stage: "Q7b",
+        }),
+    }
 }
 
 pub fn apply_totals(
     stmt: &StmtL,
+    forms: &[Form],
     tree: &mut crate::totals::TotalsTree,
+    rows: &[Row],
     host: &dyn ExecHost,
     src: &dyn DataSource,
     mem: &mut MemBudget<'_>,
 ) -> Result<(), ExecError> {
-    if stmt.present.is_empty() || tree.totals.is_empty() {
+    if (stmt.present.is_empty() && stmt.present_inline.is_empty()) || tree.totals.is_empty() {
         return Ok(());
     }
-    let cols: Vec<u16> = stmt
-        .present
-        .iter()
-        .copied()
-        .filter(|c| {
+    let inline = stmt.present_inline.iter().map(|c| (*c, Form::Mixed));
+    let cols: Vec<(u16, Form)> = columns(stmt, forms)
+        .chain(inline)
+        .filter(|(c, _)| {
             !tree
                 .spec
                 .items
@@ -307,27 +440,65 @@ pub fn apply_totals(
                 .any(|(_, col)| *col == usize::from(*c))
         })
         .collect();
-    apply_columns(stmt, &mut tree.totals, &cols, host, src, mem)
+    for &(c, _) in &cols {
+        blank_roots(tree, rows, usize::from(c));
+    }
+    apply_columns(stmt, &mut tree.totals, &cols, host, src, mem).map(|_| ())
+}
+
+fn blank_roots(tree: &mut crate::totals::TotalsTree, rows: &[Row], c: usize) {
+    let empty = |v: Option<&QValue>| match v {
+        Some(QValue::Ref { table, id }) if *id == [0; 16] => Some(*table),
+        _ => None,
+    };
+    let point = tree.spec.points.iter().find(|p| {
+        p.hierarchy != HierarchyMode::No
+            && p.dependent
+                .iter()
+                .any(|d| d.column == c && d.hier == Some(HierDepSpec::SelfRef))
+    });
+    let Some(of) = point.and_then(|p| p.column) else {
+        return;
+    };
+    let mut held: Vec<(u32, bool)> = Vec::new();
+    for total in &mut tree.totals {
+        let Some(table) = empty(total.get(c)) else {
+            continue;
+        };
+        let known = held.iter().find(|h| h.0 == table).map(|h| h.1);
+        let found = known.unwrap_or_else(|| {
+            let found = rows.iter().any(|r| empty(r.get(of)) == Some(table));
+            held.push((table, found));
+            found
+        });
+        if !found && let Some(cell) = total.get_mut(c) {
+            *cell = QValue::Null;
+        }
+    }
 }
 
 fn apply_columns(
     stmt: &StmtL,
     rows: &mut [Row],
-    columns: &[u16],
+    columns: &[(u16, Form)],
     host: &dyn ExecHost,
     src: &dyn DataSource,
     mem: &mut MemBudget<'_>,
-) -> Result<(), ExecError> {
+) -> Result<bool, ExecError> {
     if columns.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let env = host.env();
+    let hidden = Hidden::of(stmt, rows, columns, host, src, mem)?;
     let mut step = Step {
         stmt,
+        hidden: &hidden,
         host,
         src,
         lang: host.lang(),
         cache: HashMap::new(),
+        missing: HashSet::new(),
+        null_beside: std::cell::Cell::new(false),
         cache_model: HashModel::new(
             (std::mem::size_of::<(u32, [u8; 16])>() + crate::model::VALUE_SIZE) as u64,
         ),
@@ -342,11 +513,17 @@ fn apply_columns(
         if n.is_multiple_of(1024) && env.cancel.load(Ordering::Relaxed) {
             return Err(ExecError::Fatal("выполнение прервано".to_string()));
         }
-        for &c in columns {
+        for &(c, form) in columns {
             let Some(v) = row.get_mut(usize::from(c)) else {
                 return Err(fatal("a presentation column outside the row"));
             };
-            let new = step.value(v, mem)?;
+            let new = match v {
+                v if !matches!(v, QValue::Ref { .. }) && stmt.present_inline.contains(&c) => {
+                    continue;
+                }
+                QValue::Undefined if stmt.present_null.contains(&c) => QValue::Null,
+                _ => step.value(v, form, mem)?,
+            };
             *v = new;
             let (bytes, old) = shared.value_model_charged(v, &mut |n| mem.grow(n))?;
             mem.grow(bytes)?;
@@ -354,15 +531,80 @@ fn apply_columns(
         }
     }
     mem.shrink(shared.table());
-    Ok(())
+    mem.shrink(hidden.held);
+    Ok(step.null_beside.get())
+}
+
+#[derive(Default)]
+struct Hidden {
+    refs: HashSet<(u32, [u8; 16])>,
+    held: u64,
+}
+
+impl Hidden {
+    const PORTION: usize = 500;
+
+    fn of(
+        stmt: &StmtL,
+        rows: &[Row],
+        columns: &[(u16, Form)],
+        host: &dyn ExecHost,
+        src: &dyn DataSource,
+        mem: &MemBudget<'_>,
+    ) -> Result<Hidden, ExecError> {
+        let mut out = Hidden::default();
+        for target in (stmt.present_targets.iter()).filter(|t| !t.restrictions.is_empty()) {
+            let mut asked: Vec<&QValue> = Vec::new();
+            for v in (rows.iter())
+                .flat_map(|row| (columns.iter()).filter_map(|&(c, _)| row.get(usize::from(c))))
+            {
+                if let QValue::Ref { table, id } = v
+                    && *table == target.number
+                    && *id != [0; 16]
+                    && !out.refs.contains(&(*table, *id))
+                {
+                    let entry = block(std::mem::size_of::<(u32, [u8; 16])>() as u64 + 1) * 2
+                        + std::mem::size_of::<&QValue>() as u64;
+                    mem.grow(entry)?;
+                    out.held = out.held.saturating_add(entry);
+                    out.refs.insert((*table, *id));
+                    asked.push(v);
+                }
+            }
+            let ctx = crate::access::quiet_host(host);
+            for portion in asked.chunks(Self::PORTION) {
+                let refs: Vec<QValue> = portion.iter().map(|v| (*v).clone()).collect();
+                let mut left: Option<HashSet<[u8; 16]>> = None;
+                for restriction in &target.restrictions {
+                    let mut seen = HashSet::new();
+                    for predicate in &restriction.predicates {
+                        let found =
+                            crate::access::visible(restriction, predicate, &refs, src, host, &ctx)?;
+                        seen.extend(found);
+                    }
+                    left = Some(match left {
+                        Some(left) => &left & &seen,
+                        None => seen,
+                    });
+                }
+                for id in left.unwrap_or_default() {
+                    out.refs.remove(&(target.number, id));
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 struct Step<'a> {
     stmt: &'a StmtL,
+    hidden: &'a Hidden,
     host: &'a dyn ExecHost,
     src: &'a dyn DataSource,
     lang: Lang,
     cache: HashMap<(u32, [u8; 16]), QValue>,
+    missing: HashSet<(u32, [u8; 16])>,
+    null_beside: std::cell::Cell<bool>,
     cache_model: HashModel,
     sys_cache: HashMap<(platform_catalog::TypeIdx, u32), QValue>,
     sys_model: HashModel,
@@ -386,7 +628,27 @@ fn cache_insert<K: std::hash::Hash + Eq>(
 }
 
 impl Step<'_> {
-    fn value(&mut self, v: &QValue, mem: &mut MemBudget<'_>) -> Result<QValue, ExecError> {
+    fn no_object(&self, v: &QValue) -> bool {
+        match v {
+            QValue::Undefined
+            | QValue::String(_)
+            | QValue::Bool(_)
+            | QValue::Number(_)
+            | QValue::Date(_) => true,
+            QValue::Ref { table, .. } => self.target(*table).is_some_and(is_enumeration),
+            _ => false,
+        }
+    }
+
+    fn value(
+        &mut self,
+        v: &QValue,
+        form: Form,
+        mem: &mut MemBudget<'_>,
+    ) -> Result<QValue, ExecError> {
+        if form == Form::Field && self.no_object(v) {
+            return Ok(QValue::Null);
+        }
         Ok(match v {
             QValue::Null => QValue::Null,
             QValue::Undefined => string(""),
@@ -395,11 +657,24 @@ impl Step<'_> {
                 QValue::String(QStr(crate::eval::text_of_charged(v, mem)?.into()))
             }
             QValue::Ref { table, id } => {
+                if self.hidden.refs.contains(&(*table, *id)) {
+                    self.check_hidden(v, *table, form)?;
+                }
                 let key = (*table, *id);
+                if form == Form::Field && (*id == [0; 16] || self.missing.contains(&key)) {
+                    return Ok(QValue::Null);
+                }
                 if let Some(s) = self.cache.get(&key) {
                     return Ok(s.clone());
                 }
-                let s = self.reference(v, *table, id, mem)?;
+                let (s, found) = self.reference(v, *table, id, form, mem)?;
+                if !found {
+                    mem.grow(block(std::mem::size_of::<(u32, [u8; 16])>() as u64 + 1) * 2)?;
+                    self.missing.insert(key);
+                    if form == Form::Field {
+                        return Ok(QValue::Null);
+                    }
+                }
                 cache_insert(&mut self.cache, &mut self.cache_model, key, &s, mem)?;
                 s
             }
@@ -453,25 +728,44 @@ impl Step<'_> {
             .find(|t| t.number == number)
     }
 
+    fn check_hidden(&self, v: &QValue, table: u32, form: Form) -> Result<(), ExecError> {
+        let Some(target) = self.target(table) else {
+            return Ok(());
+        };
+        let allowed = target.restrictions.iter().all(|r| r.allowed);
+        let outcome = hidden_outcome(form, allowed);
+        if outcome.is_ok() || self.src.get_by_id_fields(target.storage, v, &[])?.is_none() {
+            return Ok(());
+        }
+        outcome
+    }
+
     fn reference(
         &mut self,
         v: &QValue,
         table: u32,
         id: &[u8; 16],
+        form: Form,
         mem: &MemBudget<'_>,
-    ) -> Result<QValue, ExecError> {
+    ) -> Result<(QValue, bool), ExecError> {
         let target = self.target(table).cloned();
         if target.as_ref().is_some_and(|t| t.route_point) {
-            return Ok(string("<>"));
+            return Ok((string("<>"), true));
         }
-        let missing = |own: String| -> Result<QValue, ExecError> {
+        let missing = |own: String| -> Result<(QValue, bool), ExecError> {
+            if form == Form::Field {
+                return Ok((QValue::Null, false));
+            }
             mem.grow(block(64) + FIXED_PRESENT)?;
             let presented = self
                 .host
                 .presentation_of_missing(&missing_input(v, target.as_ref()))
                 .transpose()
                 .map_err(ExecError::Host)?;
-            Ok(string_or(presented, own))
+            if let Some(MissingPresentation::NullBesideReference { .. }) = presented {
+                self.null_beside.set(true);
+            }
+            Ok((string_or(presented, own), false))
         };
         if *id == [0; 16] {
             return missing(String::new());
@@ -479,6 +773,9 @@ impl Step<'_> {
         let Some(target) = target.clone() else {
             return missing(not_found(self.lang, table, id));
         };
+        if self.hidden.refs.contains(&(table, *id)) {
+            return missing(not_found(self.lang, table, id));
+        }
         let wanted: Vec<ibschema::storage::FieldId> =
             target.fields.iter().map(|(_, f)| *f).collect();
         let Some(row) = self.src.get_by_id_fields(target.storage, v, &wanted)? else {
@@ -501,6 +798,6 @@ impl Step<'_> {
             fields,
         };
         let s = self.host.presentation(&input).map_err(ExecError::Host)?;
-        Ok(QValue::String(s))
+        Ok((QValue::String(s), true))
     }
 }

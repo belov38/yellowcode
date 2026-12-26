@@ -354,14 +354,14 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
             }],
             collections: Vec::new(),
             trees: Vec::new(),
-        },
+        }
+        .into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
         added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,
@@ -400,8 +400,7 @@ pub(crate) fn read_output(body: &[u8]) -> Result<OutputAsk, QueryError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| QueryError::Request("outputUL: not UTF-8".into()))?
         .trim_start_matches('\u{feff}');
-    let doc = roxmltree::Document::parse(text)
-        .map_err(|e| QueryError::Request(format!("outputUL: {e}")))?;
+    let doc = xml_tree::parse(text).map_err(|e| QueryError::Request(format!("outputUL: {e}")))?;
     let r = doc.root_element();
     let refuse = |what: &str| QueryError::Unobserved(format!("outputUL {what}"));
     let kid = |n: roxmltree::Node, tag: &str| {

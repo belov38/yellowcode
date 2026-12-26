@@ -1307,7 +1307,7 @@ pub(crate) fn open_filter(
     tokens: &Tokens,
 ) -> Result<(String, Opened), QueryError> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(e.to_string()))?;
     let prms = child(doc.root_element(), "prms").ok_or_else(|| {
         QueryError::Unobserved("DataHistoryVersionsFilterDialog without parameters".into())
@@ -1575,14 +1575,13 @@ xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\">\
         fid,
         form_id: FILTER_FORM_ID.into(),
         form,
-        descr: filter_descr(),
+        descr: filter_descr().into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
         added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,
@@ -1610,7 +1609,7 @@ pub(crate) fn call_filter(
         )));
     }
     let cfg = &app.model().config;
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(e.to_string()))?;
     let root = doc.root_element();
     let raw = |n: roxmltree::Node<'_, '_>| doc.input_text()[n.range()].to_string();
@@ -1853,7 +1852,7 @@ pub(crate) fn open_users(
     tokens: &Tokens,
 ) -> Result<(String, Opened), QueryError> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(e.to_string()))?;
     let prms = child(doc.root_element(), "prms").ok_or_else(|| {
         QueryError::Unobserved("DataHistoryUsersChooseDialog without parameters".into())
@@ -2029,14 +2028,13 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
         fid,
         form_id: USERS_FORM_ID.into(),
         form,
-        descr: users_descr(),
+        descr: users_descr().into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
         added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,

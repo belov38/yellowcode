@@ -1,14 +1,21 @@
 mod cast;
 mod compare;
 pub(crate) mod dates;
-mod like;
+pub(crate) mod fold;
+pub(crate) mod like;
 mod logic;
 mod strings;
 
 pub(crate) use cast::load_cast_with_budget;
 pub use cast::{cast, load_cast};
 pub(crate) use compare::compare_cmp_with;
-pub use compare::{cmp, compare, eq3, rank, try_cmp, try_compare, try_eq3};
+pub use compare::{
+    BY_TYPE, BY_VALUE, IN_ORDER, UNKNOWN_CELL, cmp, compare, eq3, rank, try_cmp, try_compare,
+    try_eq3,
+};
+pub(crate) use compare::{
+    ListTruth, known_null, no_order, same_by_type, unknown_cells, unordered_cells,
+};
 pub use dates::{unit_arg, unit_of, week_begin, week_call};
 pub use like::{LIKE_CP_KEY, like_cost};
 pub use like::{LikePattern, like, try_like};

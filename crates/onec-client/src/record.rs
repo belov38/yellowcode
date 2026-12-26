@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use crate::answer::NS_WS;
 use crate::formdescr::{FormData, FormField, NS_UO, Slot};
@@ -189,7 +189,7 @@ fn record_form_key(kind: &MdKind, name: &str) -> String {
 
 pub(crate) fn manager_of(body: &[u8]) -> Result<(String, Option<String>), ObjectError> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| ObjectError::Shape(e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| ObjectError::Shape(e.to_string()))?;
     let m = doc
         .root_element()
         .children()
@@ -244,7 +244,7 @@ fn delete_answer(
         };
     }
     let text = xml::value_text(body);
-    let doc = Document::parse(&text)
+    let doc = xml_tree::parse(&text)
         .map_err(|e| ObjectError::WriteAnswer(format!("misc/delete: {e}")))?;
     let root = doc.root_element();
     if status != 200 || root.tag_name().name() != "request" {
@@ -460,7 +460,7 @@ fn read_shown(
     types: &[MdType],
 ) -> Result<Shown, ObjectError> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| ObjectError::Shape(e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| ObjectError::Shape(e.to_string()))?;
     let root = doc.root_element();
     fn ws<'a, 'i>(root: Node<'a, 'i>, local: &'static str) -> impl Iterator<Item = Node<'a, 'i>> {
         root.children().filter(move |c| {
@@ -595,7 +595,7 @@ fn record_plan(
                 .and_then(|all| all.get(place))
                 .and_then(|text| {
                     let wrapped = format!("<r xmlns:uo=\"{NS_UO}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:cfg=\"{NS_CONFIG}\">{text}</r>");
-                    let doc = Document::parse(&wrapped).ok()?;
+                    let doc = xml_tree::parse(&wrapped).ok()?;
                     let n = doc.root_element().first_element_child()?;
                     cell(n, f, implied.as_ref()).ok()
                 });
@@ -655,7 +655,7 @@ fn written_key(
     types: &[MdType],
 ) -> Result<Option<Vec<(usize, Value)>>, ObjectError> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| ObjectError::WriteAnswer(e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| ObjectError::WriteAnswer(e.to_string()))?;
     match answer_slot(doc.root_element(), layout.key_slot) {
         Some(n) => shown_key(n, data, layout, types).map(Some),
         None => Ok(None),

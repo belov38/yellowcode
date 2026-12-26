@@ -445,7 +445,7 @@ xmlns:v8ui=\"{NS_V8UI}\" xmlns:web=\"{NS_WEB_COLORS}\"><userSettings>{items}</us
 
 pub fn user_setting_types(query: &[u8]) -> Option<Vec<Vec<String>>> {
     let text = utf8(query);
-    let doc = Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let root = doc.root_element();
     let composer = uo_child(root, NS_WS, "props")?
         .descendants()
@@ -509,7 +509,7 @@ pub const CHECK_BACKGROUND: &str = "controller::checkBackgroundExecution";
 
 pub fn generating(answer: &[u8]) -> bool {
     let text = utf8(answer);
-    let Ok(doc) = Document::parse(text.trim_start_matches('\u{feff}')) else {
+    let Ok(doc) = xml_tree::parse(text.trim_start_matches('\u{feff}')) else {
         return false;
     };
     doc.root_element()
@@ -2736,7 +2736,7 @@ fn utf8(body: &[u8]) -> String {
 }
 
 fn parse<'i>(answer: &'static str, text: &'i str) -> Result<Document<'i>, AnswerError> {
-    Document::parse(text).map_err(|e| AnswerError::Parse {
+    xml_tree::parse(text).map_err(|e| AnswerError::Parse {
         answer,
         message: e.to_string(),
     })

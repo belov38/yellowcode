@@ -1,4 +1,5 @@
 pub(crate) mod tags {
+    pub(crate) const UNDEFINED: u64 = 10;
     pub(crate) const NULL: u64 = 11;
     pub(crate) const BOOL: u64 = 12;
     pub(crate) const INT: u64 = 13;
@@ -26,7 +27,7 @@ pub(crate) enum Field {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Val {
     Bool(bool),
-    Int(u64),
+    Int(i64),
     Str(String),
     Date(u64),
     Uuid([u8; 16]),
@@ -34,6 +35,7 @@ pub(crate) enum Val {
     Ref { id: [u8; 16], table: u32 },
     EmptyRef { table: u32 },
     Storage(Vec<u8>),
+    Undefined,
     Null,
 }
 
@@ -112,7 +114,7 @@ fn value(v: &Val) -> Vec<u8> {
     let mut out = Vec::new();
     match v {
         Val::Bool(b) => number(&mut out, tags::BOOL, u64::from(*b)),
-        Val::Int(n) => number(&mut out, tags::INT, *n),
+        Val::Int(n) => number(&mut out, tags::INT, u64::from_ne_bytes(n.to_ne_bytes())),
         Val::Str(s) => bytes(&mut out, tags::STR, s.as_bytes()),
         Val::Date(t) => number(&mut out, tags::DATE, *t),
         Val::Uuid(u) => bytes(&mut out, tags::UUID, u),
@@ -129,6 +131,7 @@ fn value(v: &Val) -> Vec<u8> {
             bytes(&mut out, tags::REF, &r);
         }
         Val::Storage(b) => bytes(&mut out, tags::STORAGE, b),
+        Val::Undefined => number(&mut out, tags::UNDEFINED, 1),
         Val::Null => number(&mut out, tags::NULL, 1),
     }
     out

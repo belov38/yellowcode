@@ -92,10 +92,21 @@ fn source(schema: &QuerySchema, table: QTableId) -> Result<Option<SourceTable>, 
     }))
 }
 
+pub(crate) fn denied_table(full_name: &str) -> ExecError {
+    let detail = QueryError::new(MsgId::SELECT_ERROR_ACCESSDENIEDTABLE, None)
+        .with_quoted(MsgArg::Text(full_name.to_owned().into()));
+    ExecError::Rights(RuntimeError {
+        chain: vec![
+            QueryError::new(MsgId::SELECT_ERROR_RUNTIMEERROR, None),
+            detail,
+        ],
+    })
+}
+
 fn check(
     accesses: &[(SourceTable, FieldSet)],
     ctx: &BindCtx<'_>,
-    keys: &[Occurrence],
+    (keys, presents_denied): (&[Occurrence], bool),
     temp_scan_seen: bool,
     mut proof: Option<&mut provenance::Proof>,
     aliases: &std::collections::HashMap<SrcId, SrcId>,
@@ -103,23 +114,20 @@ fn check(
 ) -> Result<Vec<Access>, ExecError> {
     let mut decisions = Vec::with_capacity(accesses.len());
     let mut restricted_standard = false;
-    for (table, fields) in accesses {
-        let decision = ctx
+    for (index, (table, fields)) in accesses.iter().enumerate() {
+        let mut decision = ctx
             .security
             .access
             .read_policy(table, fields)
             .map_err(ExecError::Host)?;
+        if presents_denied
+            && matches!(decision, Access::Deny)
+            && matches!(keys.get(index), Some(Occurrence::Presentation(..)))
+        {
+            decision = Access::Restricted(Vec::new());
+        }
         match &decision {
-            Access::Deny => {
-                let detail = QueryError::new(MsgId::SELECT_ERROR_ACCESSDENIEDTABLE, None)
-                    .with_quoted(MsgArg::Text(table.full_name.clone().into()));
-                return Err(ExecError::Rights(RuntimeError {
-                    chain: vec![
-                        QueryError::new(MsgId::SELECT_ERROR_RUNTIMEERROR, None),
-                        detail,
-                    ],
-                }));
-            }
+            Access::Deny => return Err(denied_table(&table.full_name)),
             Access::Restricted(_) => {
                 restricted_standard |= matches!(table.part, TablePart::Standard(_));
             }
@@ -358,11 +366,12 @@ fn check(
                     stage: "Q7c",
                 });
             }
-        } else if ctx
-            .storage
-            .table(table.table)
-            .and_then(|id| ctx.map.try_table(id))
-            .is_some_and(|physical| !physical.separators.is_empty())
+        } else if table.part != TablePart::Virtual(VtKind::RecordsWithExtDimensions)
+            && ctx
+                .storage
+                .table(table.table)
+                .and_then(|id| ctx.map.try_table(id))
+                .is_some_and(|physical| !physical.separators.is_empty())
         {
             return Err(ExecError::Later {
                 what: areas,
@@ -560,6 +569,7 @@ struct Collector<'a, 'p> {
     uses: Vec<Use>,
     index: std::collections::HashMap<Occurrence, usize>,
     opaque: u64,
+    presents_denied: bool,
     aliases: std::collections::HashMap<SrcId, SrcId>,
     balance_with_ext_arg: std::collections::HashSet<SrcId>,
     record_bounds: Vec<(SrcId, QTableId)>,
@@ -588,6 +598,7 @@ impl<'a, 'p> Collector<'a, 'p> {
             turnovers_roles_seen: Default::default(),
             accounting_params: Vec::new(),
             temp_scan_seen: false,
+            presents_denied: false,
             proof: None,
             temp_origins: None,
         }
@@ -708,6 +719,17 @@ impl<'a, 'p> Collector<'a, 'p> {
                     table,
                     crate::schema::StdRole::Period,
                 )?;
+            } else if crate::lower::is_accounting_balance(self.schema, table)
+                && let Some(crate::ParamValue::Value(value)) = params.get(&name)
+            {
+                use crate::value::register_bounds::{Bnd, bound_of};
+                if bound_of(Some(&value)) != Bnd::None {
+                    self.role(
+                        Occurrence::Direct(src),
+                        table,
+                        crate::schema::StdRole::Period,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -1001,6 +1023,7 @@ impl<'a, 'p> Collector<'a, 'p> {
                     }
                     crate::schema::PeriodField::Recorder => StdRole::Recorder,
                     crate::schema::PeriodField::LineNumber => StdRole::LineNumber,
+                    crate::schema::PeriodField::Adjustment => StdRole::PeriodAdjustment,
                 };
                 if used.standard.insert(period_role) {
                     used.fields.standard.push(period_role);
@@ -1328,7 +1351,10 @@ impl<'a, 'p> Collector<'a, 'p> {
         let decisions = check(
             &accesses,
             ctx,
-            &keys.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
+            (
+                &keys.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
+                self.presents_denied,
+            ),
             self.temp_scan_seen,
             self.proof,
             &self.aliases,
@@ -1625,6 +1651,7 @@ fn discover(
     let mut collector = query_syntax::with_deep_stack(stmt.max_depth, || {
         let mut c = Collector::with_phase(schema, phase);
         c.temp_origins = temps;
+        c.presents_denied = !crate::lower::has_inline_present(stmt);
         if stmt.totals.is_some() || !stmt.nested.is_empty() {
             proof.disable();
         }

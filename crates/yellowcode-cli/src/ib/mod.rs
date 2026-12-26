@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 
+pub(crate) mod check;
 pub(crate) mod query;
 pub(crate) mod serve;
 pub(crate) mod table;
@@ -18,6 +19,10 @@ pub(crate) const EXAMPLES: &str = "\
   # Список пользователей базы
   yellowcode ib users list base
 
+  # Проверить файл базы; исправить пустые строковые поля в новом файле
+  yellowcode ib check base
+  yellowcode ib repair base --output repaired.1CD
+
   # HTTP-сервис запросов на 127.0.0.1:8080
   yellowcode ib serve base
 
@@ -35,6 +40,14 @@ pub(crate) enum Command {
         after_help = users::EXAMPLES
     )]
     Users(users::Command),
+    #[command(
+        about = "Проверить файл базы: повреждения и пустые строковые поля, записанные не так, как в 1С (только чтение)"
+    )]
+    Check(check::CheckArgs),
+    #[command(
+        about = "Исправить пустые строковые поля в новом файле базы; исходный файл не меняется"
+    )]
+    Repair(check::RepairArgs),
     #[command(about = "HTTP-сервис запросов и постраничного чтения таблиц (только чтение)")]
     Serve(serve::Args),
 }
@@ -46,11 +59,14 @@ pub(crate) fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
     tty: bool,
+    report: yellowcode_core::service::query::Report<'_>,
 ) -> yellowcode_core::Result<i32> {
     match command {
-        Command::Query(args) => query::run(args, input, out, err, tty),
-        Command::Table(args) => table::run(args, out, err, tty),
+        Command::Query(args) => query::run(args, input, out, err, tty, report),
+        Command::Table(args) => table::run(args, out, err, tty, report),
         Command::Users(command) => users::run(command, out, tty).map(|()| 0),
+        Command::Check(args) => check::check(args, out, tty),
+        Command::Repair(args) => check::repair(args, out, err, tty),
         Command::Serve(args) => serve::run(args, platform_build, err).map(|()| 0),
     }
 }

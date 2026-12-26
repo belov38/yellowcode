@@ -242,6 +242,7 @@ struct Node {
     path: String,
     shown: String,
     tooltip: String,
+    picture: Option<PictureRef>,
     commands: Vec<Command>,
     search: Vec<Command>,
     children: Vec<Node>,
@@ -253,6 +254,19 @@ struct Node {
 impl Node {
     fn hidden_by(&self, hidden: &HashSet<String>) -> bool {
         hidden.contains(&self.id.to_ascii_lowercase())
+    }
+
+    fn no_nested_pictures(&self, hidden: &HashSet<String>) -> Result<(), String> {
+        for child in self.children.iter().filter(|n| !n.hidden_by(hidden)) {
+            if child.picture.is_some() {
+                return Err(format!(
+                    "the picture of the nested subsystem {}",
+                    child.path
+                ));
+            }
+            child.no_nested_pictures(hidden)?;
+        }
+        Ok(())
     }
 }
 
@@ -416,6 +430,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 return Ok(Some(empty_func_menu()));
             }
             let root = self.root.as_ref().map_err(|r| r.0.clone())?;
+            root.no_nested_pictures(hidden)?;
             let shown = |c: &&Command, g: Group| c.group == g && c.visible && !c.hidden_by(hidden);
             let mut nav = Vec::new();
             for group in [Group::Important, Group::Navigator] {
@@ -480,7 +495,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 id: id.to_owned(),
                 kind,
                 text: text.to_owned(),
-                picture,
+                picture: picture.map(|u| format!("<picture tx=\"0\" ty=\"0\" url=\"{u}\"/>")),
                 items,
             })
         };
@@ -514,7 +529,10 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 id: node.id.clone(),
                 kind: "Section",
                 text: node.shown.clone(),
-                picture: None,
+                picture: node
+                    .picture
+                    .as_ref()
+                    .map(|p| p.xml(PicContext::FuncMenuCommand)),
                 items,
             })
         }
@@ -809,7 +827,7 @@ enum MenuItem {
         id: String,
         kind: &'static str,
         text: String,
-        picture: Option<&'static str>,
+        picture: Option<String>,
         items: Vec<MenuItem>,
     },
 }
@@ -853,7 +871,8 @@ impl MenuItem {
                 items,
             } => {
                 let picture = picture
-                    .map(|u| format!("<picture tx=\"0\" ty=\"0\" url=\"{u}\"/>"))
+                    .as_ref()
+                    .map(|p| func_menu_picture(p, depth + 1, true))
                     .unwrap_or_default();
                 out.push_str(&format!(
                     "<group><id xsi:type=\"v8:UUID\">{id}</id><type>{kind}</type><text>{}</text>{picture}",
@@ -1269,6 +1288,9 @@ fn node_body_cats_v85(
     hidden: &HashSet<String>,
     cats: u8,
 ) -> Result<Option<String>, String> {
+    if cats & 1 != 0 {
+        node.no_nested_pictures(hidden)?;
+    }
     if cats == 1 {
         return node_body_nav_v85(node, hidden, None);
     }
@@ -1305,9 +1327,14 @@ fn node_body_cats(
             }
             if let Some(body) = node_body_cats(child, hidden, false, 1)? {
                 let (shown, tooltip) = (esc(&child.shown), super::wire::esc_text(&child.tooltip));
+                let pic = child
+                    .picture
+                    .as_ref()
+                    .map(|p| p.xml(PicContext::Commands))
+                    .unwrap_or_default();
                 out.push_str(&format!(
                     "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"{}><cmi:text>{shown}</cmi:text>\
-<cmi:tooltip>{tooltip}</cmi:tooltip>{body}</cmi:section>",
+<cmi:tooltip>{tooltip}</cmi:tooltip>{pic}{body}</cmi:section>",
                     child.id,
                     esc(&child.path),
                     one_command_attr(child.one_command)
@@ -1995,14 +2022,6 @@ fn parse_picture_prop(prop: Option<&Value>, what: &str) -> Result<Option<Picture
     .ok_or_else(|| Refusal(format!("{what} (not a common picture)")))
 }
 
-pub(crate) fn picture(s: &MdObject) -> Result<Option<String>, Refusal> {
-    Ok(parse_picture_prop(
-        s.prop("Picture"),
-        &format!("the picture of the subsystem {}", s.name),
-    )?
-    .map(|p| p.name))
-}
-
 fn by_name(a: &MdObject, b: &MdObject) -> std::cmp::Ordering {
     (fold(&a.name), &a.name).cmp(&(fold(&b.name), &b.name))
 }
@@ -2019,11 +2038,6 @@ fn node(
     if nested {
         if !flag(s, "IncludeInCommandInterface") {
             return Ok(None);
-        }
-        if picture(s)?.is_some() {
-            return Err(Refusal(format!(
-                "the picture of the nested subsystem {path}"
-            )));
         }
     }
     let mut commands = Vec::new();
@@ -2146,6 +2160,14 @@ fn node(
         id: s.id.to_string(),
         path: path.to_owned(),
         tooltip: explanation(s, lang).unwrap_or_else(|| shown.clone()),
+        picture: if nested {
+            parse_picture_prop(
+                s.prop("Picture"),
+                &format!("the picture of the nested subsystem {path}"),
+            )?
+        } else {
+            None
+        },
         shown,
         commands,
         search,
@@ -3036,7 +3058,9 @@ impl MainSection {
                 id: g.id.clone(),
                 kind,
                 text: g.text.clone(),
-                picture: g.picture,
+                picture: g
+                    .picture
+                    .map(|u| format!("<picture tx=\"0\" ty=\"0\" url=\"{u}\"/>")),
                 items,
             };
             if panel {

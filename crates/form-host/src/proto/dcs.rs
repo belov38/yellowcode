@@ -53,7 +53,7 @@ fn parse(body: &[u8]) -> Result<roxmltree::Document<'_>, QueryError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| QueryError::Request("dcs: not UTF-8".into()))?
         .trim_start_matches('\u{feff}');
-    roxmltree::Document::parse(text).map_err(|e| QueryError::Request(format!("dcs: {e}")))
+    xml_tree::parse(text).map_err(|e| QueryError::Request(format!("dcs: {e}")))
 }
 
 fn kid<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
@@ -451,7 +451,7 @@ fn bar_items<'a, 'i>(n: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
 }
 
 fn bar_again(elements: &str, from: usize) -> Result<(String, String), QueryError> {
-    let d = roxmltree::Document::parse(elements.trim_start_matches('\u{feff}'))
+    let d = xml_tree::parse(elements.trim_start_matches('\u{feff}'))
         .map_err(|e| unobserved(format!("the items of the settings form: {e}")))?;
     let bar = d
         .descendants()
@@ -2374,6 +2374,85 @@ pub(super) enum Kind {
     RecordType,
     PointInTime,
     Characteristic(String),
+    Mixed(Box<Mixed>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Mixed {
+    pub(super) types: Vec<String>,
+    pub(super) sets: Vec<String>,
+    pub(super) number: Option<(u32, u32, bool)>,
+    pub(super) string: Option<(u32, bool)>,
+    pub(super) date: Option<&'static str>,
+}
+
+impl Mixed {
+    fn of(t: &TypeDescription) -> Option<Self> {
+        let mut m = Mixed::default();
+        for ty in &t.types {
+            let name = ty.name.to_string();
+            match (name.as_str(), name.strip_prefix("cfg:")) {
+                (_, Some(set)) if ty.set && !set.contains('.') && set.ends_with("Ref") => {
+                    m.sets.push(set.to_string());
+                }
+                (_, Some(r)) if !ty.set && r.contains("Ref.") => m.types.push(r.to_string()),
+                ("xs:boolean", _) => m.types.push(name),
+                ("xs:string", _) => {
+                    m.string = Some(t.string.map_or((0, false), |q| (q.length, q.fixed)));
+                    m.types.push(name);
+                }
+                ("xs:decimal", _) => {
+                    let q = t.number?;
+                    m.number = Some((q.digits, q.fraction, q.nonnegative));
+                    m.types.push(name);
+                }
+                ("xs:dateTime", _) => {
+                    m.date = Some(match t.date {
+                        Some(md_model::DateFractions::Date) => "Date",
+                        Some(md_model::DateFractions::Time) => "Time",
+                        _ => "DateTime",
+                    });
+                    m.types.push(name);
+                }
+                _ => return None,
+            }
+        }
+        (m.types.len() + m.sets.len() > 1 || !m.sets.is_empty()).then_some(m)
+    }
+
+    pub(super) fn refs(&self) -> Vec<&str> {
+        self.types
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !t.starts_with("xs:"))
+            .collect()
+    }
+
+    pub(super) fn has_refs(&self) -> bool {
+        !self.sets.is_empty() || self.types.iter().any(|t| !t.starts_with("xs:"))
+    }
+
+    fn compare_kind(&self) -> u32 {
+        let one = |k: &Kind| compare_kind_of(k, false);
+        let mut out = 0;
+        if self.has_refs() {
+            out |= one(&Kind::Ref(String::new()));
+        }
+        if let Some((length, _)) = self.string {
+            let mask = one(&Kind::Str(length));
+            if length == 0 {
+                return mask;
+            }
+            out |= mask;
+        }
+        if self.number.is_some() || self.date.is_some() {
+            out |= one(&Kind::Date("Date"));
+        }
+        if self.types.iter().any(|t| t == "xs:boolean") {
+            out |= one(&Kind::Bool);
+        }
+        out
+    }
 }
 
 pub(super) struct Field {
@@ -2431,7 +2510,16 @@ pub(crate) fn child_fields(
     let parent = kid_text(r, "parentFieldPath");
     let sort = order_type == "1";
     let mut out = String::new();
-    collect_list_child_fields(cfg, t, field_use, parent, level_count, sort, &mut out)?;
+    collect_list_child_fields(
+        cfg,
+        t,
+        field_use,
+        parent,
+        level_count,
+        sort,
+        false,
+        &mut out,
+    )?;
     Ok(answer(&out))
 }
 
@@ -2442,7 +2530,7 @@ pub(crate) fn list_level(
     parent: &str,
 ) -> Result<String, QueryError> {
     let mut out = String::new();
-    collect_list_child_fields(cfg, t, field_use, parent, 1, true, &mut out)?;
+    collect_list_child_fields(cfg, t, field_use, parent, 1, true, true, &mut out)?;
     Ok(answer(&out))
 }
 
@@ -2476,6 +2564,10 @@ fn eq_ci(a: &str, b: &str) -> bool {
     bsl_prim::fold_name(a) == bsl_prim::fold_name(b)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the request of one level of the fields"
+)]
 fn collect_list_child_fields(
     cfg: &Configuration,
     t: &MainTable,
@@ -2483,13 +2575,14 @@ fn collect_list_child_fields(
     parent: &str,
     level_count: usize,
     sort: bool,
+    for_code: bool,
     out: &mut String,
 ) -> Result<(), QueryError> {
     let mut added: Vec<(String, bool)> = Vec::new();
     let usage = field_use_kind(field_use);
     if parent.is_empty() {
         if field_use != 6 {
-            let mut fields = fields_of(cfg, t)?;
+            let mut fields = fields_for(cfg, t, for_code)?;
             retain_by_field_use(&mut fields, field_use);
             if sort {
                 fields.sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
@@ -2516,7 +2609,7 @@ fn collect_list_child_fields(
             write_criterion_param(out, ty);
         }
     } else if let Some((base_path, folder_kind)) = parse_date_folder_suffix(parent) {
-        let root_fields = fields_of(cfg, t)?;
+        let root_fields = fields_for(cfg, t, for_code)?;
         if let Some(resolved) = resolve_field_path(cfg, Some(t.object), &root_fields, base_path)?
             && let Kind::Date(fr) = resolved.kind
         {
@@ -2531,7 +2624,7 @@ fn collect_list_child_fields(
             );
         }
     } else {
-        let root_fields = fields_of(cfg, t)?;
+        let root_fields = fields_for(cfg, t, for_code)?;
         if let Some(resolved) = resolve_field_path(cfg, Some(t.object), &root_fields, parent)? {
             write_resolved_children(cfg, &resolved, field_use, sort, out, &mut added)?;
         }
@@ -2539,7 +2632,16 @@ fn collect_list_child_fields(
     if level_count > 1 {
         for (path, is_leaf) in added {
             if !is_leaf {
-                collect_list_child_fields(cfg, t, field_use, &path, level_count - 1, sort, out)?;
+                collect_list_child_fields(
+                    cfg,
+                    t,
+                    field_use,
+                    &path,
+                    level_count - 1,
+                    sort,
+                    for_code,
+                    out,
+                )?;
             }
         }
     }
@@ -2819,7 +2921,7 @@ fn tabular_section_fields(
         if matches!(ty.types.as_slice(), [one] if one.name.to_string() == "v8:ValueStorage") {
             continue;
         }
-        let Ok(kind) = attribute_kind(&c.name, ty) else {
+        let Ok(kind) = attribute_kind(cfg, &c.name, ty) else {
             continue;
         };
         let title = c
@@ -2852,6 +2954,7 @@ fn tabular_section_fields(
                     Some(folders),
                 )
             }
+            Kind::Mixed(m) => mixed_choice(cfg, m, c).unwrap_or((false, None)),
             _ => (false, None),
         };
         out.push(Field {
@@ -3066,7 +3169,7 @@ pub(super) fn field_is_leaf(kind: &Kind) -> bool {
             | Kind::Uuid
             | Kind::RecordType
             | Kind::PointInTime
-    )
+    ) || matches!(kind, Kind::Mixed(m) if !m.has_refs() && m.date.is_none())
 }
 
 pub(super) fn compare_kind_of(kind: &Kind, predefined_name: bool) -> u32 {
@@ -3082,6 +3185,7 @@ pub(super) fn compare_kind_of(kind: &Kind, predefined_name: bool) -> u32 {
         Kind::Bool => 49155,
         Kind::PointInTime => 0,
         Kind::Table | Kind::Characteristic(_) | Kind::RefOrFixedStr(..) => 1_048_575,
+        Kind::Mixed(m) => m.compare_kind(),
     }
 }
 
@@ -3141,6 +3245,45 @@ fn write_kind_value_type(out: &mut String, kind: &Kind, cache: bool) {
 <{v}AllowedLength>Fixed</{v}AllowedLength></{v}StringQualifiers></valueType>"
             ));
         }
+        Kind::Mixed(m) => {
+            out.push_str("<valueType>");
+            for t in &m.types {
+                if t.starts_with("xs:") {
+                    out.push_str(&format!("<{v}Type{core}>{t}</{v}Type>"));
+                } else {
+                    reference(out, t);
+                }
+            }
+            for s in &m.sets {
+                if cache {
+                    out.push_str(&format!("<v8:TypeSet>cfg:{s}</v8:TypeSet>"));
+                } else {
+                    out.push_str(&format!(
+                        "<TypeSet{core} xmlns:d4p1=\"{NS_CFG}\">d4p1:{s}</TypeSet>"
+                    ));
+                }
+            }
+            if let Some((digits, fraction, nonnegative)) = m.number {
+                out.push_str(&format!(
+                    "<{v}NumberQualifiers{core}><{v}Digits>{digits}</{v}Digits><{v}FractionDigits>{fraction}</{v}FractionDigits>\
+<{v}AllowedSign>{}</{v}AllowedSign></{v}NumberQualifiers>",
+                    if nonnegative { "Nonnegative" } else { "Any" }
+                ));
+            }
+            if let Some((length, fixed)) = m.string {
+                out.push_str(&format!(
+                    "<{v}StringQualifiers{core}><{v}Length>{length}</{v}Length><{v}AllowedLength>{}</{v}AllowedLength>\
+</{v}StringQualifiers>",
+                    if fixed { "Fixed" } else { "Variable" }
+                ));
+            }
+            if let Some(parts) = m.date {
+                out.push_str(&format!(
+                    "<{v}DateQualifiers{core}><{v}DateFractions>{parts}</{v}DateFractions></{v}DateQualifiers>"
+                ));
+            }
+            out.push_str("</valueType>");
+        }
         Kind::DocType(_) => out.push_str(&format!(
             "<valueType><{v}Type{core}>{v}Type</{v}Type></valueType>"
         )),
@@ -3196,6 +3339,9 @@ pub(crate) fn cached_filter_fields(
                 "a cached available field of the value of a characteristic",
             ));
         }
+        if matches!(f.kind, Kind::Mixed(_)) {
+            return Err(unobserved("a cached available field of a composite type"));
+        }
         if matches!(f.kind, Kind::RefOrFixedStr(..)) {
             return Err(unobserved(
                 "a cached available field of a reference or a fixed string",
@@ -3230,7 +3376,7 @@ pub(crate) fn cached_fields(
         if fields.iter().any(|f| {
             matches!(
                 f.kind,
-                Kind::Uuid | Kind::Characteristic(_) | Kind::RefOrFixedStr(..)
+                Kind::Uuid | Kind::Characteristic(_) | Kind::RefOrFixedStr(..) | Kind::Mixed(_)
             ) || (u == 0
                 && (matches!(f.kind, Kind::Str(0) | Kind::DocType(_)) || f.predefined_name))
         }) {
@@ -3337,7 +3483,12 @@ pub(super) fn write_field_prefixed(
     if field_is_leaf(&f.kind) {
         out.push_str("<isLeaf>true</isLeaf>");
     }
-    if usage == FieldUse::Selection && matches!(f.kind, Kind::Date(_)) {
+    let dated = match &f.kind {
+        Kind::Date(_) => true,
+        Kind::Mixed(m) => m.date.is_some(),
+        _ => false,
+    };
+    if usage == FieldUse::Selection && dated {
         out.push_str(
             "<isDateAdditionAvailable xsi:type=\"xs:boolean\">true</isDateAdditionAvailable>",
         );
@@ -3554,6 +3705,34 @@ pub(super) fn quick_choice(
     quick_choice_refs(cfg, &[r], own)
 }
 
+pub(super) fn mixed_choice(
+    cfg: &Configuration,
+    m: &Mixed,
+    c: &md_model::Child,
+) -> Result<(bool, Option<String>), QueryError> {
+    if !m.has_refs() {
+        return Ok((false, None));
+    }
+    let own = match c.prop("QuickChoice") {
+        Some(MdValue::Text(t)) => Some(t.trim()),
+        _ => None,
+    };
+    let folders = match c.prop("ChoiceFoldersAndItems") {
+        Some(MdValue::Text(t)) => t.trim().to_string(),
+        _ => "Items".to_string(),
+    };
+    let quick = match (m.sets.as_slice(), own) {
+        ([], _) => quick_choice_refs(cfg, &m.refs(), own)?,
+        (_, None | Some("Auto" | "DontUse")) => false,
+        (_, Some(v)) => {
+            return Err(unobserved(format!(
+                "the quick choice {v} of an available field of a set of types"
+            )));
+        }
+    };
+    Ok((quick, Some(folders)))
+}
+
 fn owner_refs(o: &MdObject) -> Result<Vec<String>, QueryError> {
     let Some(MdValue::RefList(list)) = o.prop("Owners") else {
         return Err(unobserved(
@@ -3580,7 +3759,26 @@ fn owner_refs(o: &MdObject) -> Result<Vec<String>, QueryError> {
     Ok(refs)
 }
 
-fn attribute_kind(name: &str, t: &TypeDescription) -> Result<Kind, QueryError> {
+fn defined<'a>(cfg: &'a Configuration, t: &'a TypeDescription) -> &'a TypeDescription {
+    let [one] = t.types.as_slice() else {
+        return t;
+    };
+    let name = one.name.to_string();
+    name.strip_prefix("cfg:DefinedType.")
+        .and_then(|n| cfg.find(MdKind::DefinedType, n))
+        .and_then(|d| match d.prop("Type") {
+            Some(MdValue::Type(inner)) => Some(inner),
+            _ => None,
+        })
+        .unwrap_or(t)
+}
+
+fn attribute_kind(
+    cfg: &Configuration,
+    name: &str,
+    t: &TypeDescription,
+) -> Result<Kind, QueryError> {
+    let t = defined(cfg, t);
     if let [a, b] = t.types.as_slice() {
         let (a, b) = (a.name.to_string(), b.name.to_string());
         let reference = [&a, &b]
@@ -3598,6 +3796,9 @@ fn attribute_kind(name: &str, t: &TypeDescription) -> Result<Kind, QueryError> {
 }
 
 pub(super) fn kind_of(name: &str, t: &TypeDescription) -> Result<Kind, QueryError> {
+    if let Some(m) = Mixed::of(t) {
+        return Ok(Kind::Mixed(Box::new(m)));
+    }
     let [one] = t.types.as_slice() else {
         return Err(unobserved(format!(
             "an available field {name} of a composite type"
@@ -3687,6 +3888,14 @@ pub(super) fn links(
 }
 
 fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryError> {
+    fields_for(cfg, t, false)
+}
+
+fn fields_for(
+    cfg: &Configuration,
+    t: &MainTable,
+    for_code: bool,
+) -> Result<Vec<Field>, QueryError> {
     if t.object.kind == MdKind::DocumentJournal {
         return journal_fields(cfg, t);
     }
@@ -3697,7 +3906,7 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
         t.object.kind,
         MdKind::InformationRegister | MdKind::AccumulationRegister
     ) {
-        return register_fields(cfg, t.object);
+        return register_fields(cfg, t.object, for_code);
     }
     let o = t.object;
     let own_ref = t
@@ -3813,7 +4022,7 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
                 {
                     continue;
                 }
-                let kind = attribute_kind(&c.name, ty)?;
+                let kind = attribute_kind(cfg, &c.name, ty)?;
                 let own = match c.prop("QuickChoice") {
                     Some(MdValue::Text(t)) => Some(t.trim()),
                     _ => None,
@@ -3834,6 +4043,7 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
                         let refs: Vec<&str> = rs.iter().map(String::as_str).collect();
                         (quick_choice_refs(cfg, &refs, own)?, Some(folders))
                     }
+                    Kind::Mixed(m) => mixed_choice(cfg, m, c)?,
                     _ => (false, None),
                 };
                 out.push(Field {
@@ -3844,7 +4054,7 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
                     predefined_name: false,
                     quick,
                     folders,
-                    links: links(o, c)?,
+                    links: if for_code { Vec::new() } else { links(o, c)? },
                     inputs: true,
                     type_link: None,
                 });
@@ -3867,7 +4077,11 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
     Ok(out)
 }
 
-fn register_fields(cfg: &Configuration, o: &MdObject) -> Result<Vec<Field>, QueryError> {
+fn register_fields(
+    cfg: &Configuration,
+    o: &MdObject,
+    for_code: bool,
+) -> Result<Vec<Field>, QueryError> {
     let std = |int: &str, rus: &'static str, title: &str, kind: Kind| Field {
         int: int.to_string(),
         rus: Some(rus),
@@ -3889,7 +4103,9 @@ fn register_fields(cfg: &Configuration, o: &MdObject) -> Result<Vec<Field>, Quer
         }
         match text_of(o, "InformationRegisterPeriodicity") {
             Some("Nonperiodical") | None => {}
-            Some("Day") => out.push(std("Period", "Период", "Период", Kind::Date("Date"))),
+            Some("Year" | "Quarter" | "Month" | "Day") => {
+                out.push(std("Period", "Период", "Период", Kind::Date("Date")));
+            }
             Some("Second") => out.push(std("Period", "Период", "Период", Kind::Date("DateTime"))),
             Some(p) => {
                 return Err(unobserved(format!(
@@ -3967,7 +4183,10 @@ fn register_fields(cfg: &Configuration, o: &MdObject) -> Result<Vec<Field>, Quer
         let ty = c
             .type_desc()
             .ok_or_else(|| unobserved(format!("an available field {} without a type", c.name)))?;
-        let kind = register_kind(&c.name, ty)?;
+        if matches!(ty.types.as_slice(), [one] if one.name.to_string() == "v8:ValueStorage") {
+            continue;
+        }
+        let kind = register_kind(cfg, &c.name, ty)?;
         let own = match c.prop("QuickChoice") {
             Some(MdValue::Text(t)) => Some(t.trim()),
             _ => None,
@@ -3982,6 +4201,7 @@ fn register_fields(cfg: &Configuration, o: &MdObject) -> Result<Vec<Field>, Quer
                 let refs: Vec<&str> = rs.iter().map(String::as_str).collect();
                 (quick_choice_refs(cfg, &refs, own)?, Some(folders()))
             }
+            Kind::Mixed(m) => mixed_choice(cfg, m, c)?,
             Kind::Characteristic(_) => match own.unwrap_or("Auto") {
                 "Auto" | "DontUse" => (false, Some(folders())),
                 v => {
@@ -4000,35 +4220,34 @@ fn register_fields(cfg: &Configuration, o: &MdObject) -> Result<Vec<Field>, Quer
             predefined_name: false,
             quick,
             folders,
-            links: links(o, c)?,
+            links: if for_code { Vec::new() } else { links(o, c)? },
             inputs: true,
-            type_link: type_link(o, c)?,
+            type_link: if for_code { None } else { type_link(o, c)? },
         });
     }
     Ok(out)
 }
 
-fn register_kind(name: &str, t: &TypeDescription) -> Result<Kind, QueryError> {
+fn register_kind(cfg: &Configuration, name: &str, t: &TypeDescription) -> Result<Kind, QueryError> {
+    let t = defined(cfg, t);
     match t.types.as_slice() {
         [one] if one.set => match one.name.to_string().strip_prefix("cfg:Characteristic.") {
             Some(c) => Ok(Kind::Characteristic(format!("Characteristic.{c}"))),
-            None => Err(unobserved(format!(
-                "an available field {name} of the set of types {}",
-                one.name
-            ))),
+            None => kind_of(name, t),
         },
         [_] => kind_of(name, t),
-        many => many
-            .iter()
-            .map(|r| match r.name.to_string().strip_prefix("cfg:") {
-                Some(n) if !r.set && n.contains("Ref.") => Ok(n.to_string()),
-                _ => Err(unobserved(format!(
-                    "an available field {name} of a composite type with {}",
-                    r.name
-                ))),
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(Kind::Refs),
+        many => {
+            let refs: Option<Vec<String>> = many
+                .iter()
+                .map(|r| {
+                    let n = r.name.to_string();
+                    n.strip_prefix("cfg:")
+                        .filter(|n| !r.set && n.contains("Ref."))
+                        .map(str::to_string)
+                })
+                .collect();
+            refs.map_or_else(|| kind_of(name, t), |r| Ok(Kind::Refs(r)))
+        }
     }
 }
 
@@ -4091,7 +4310,7 @@ fn criterion_fields(cfg: &Configuration, o: &MdObject) -> Result<Vec<Field>, Que
     }])
 }
 
-fn journal_fields(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryError> {
+pub(super) fn journal_fields(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryError> {
     let o = t.object;
     let mut docs = super::dlist::journal_documents(cfg, o);
     docs.sort_by_cached_key(|d| {
@@ -4201,6 +4420,10 @@ fn journal_fields(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, Quer
             .map_or_else(|| c.name.clone(), |(_, t)| t.clone());
         let (quick, folders) = match &kind {
             Kind::Ref(r) => (quick_choice(cfg, r, None)?, Some("FoldersAndItems")),
+            Kind::Mixed(m) if m.has_refs() => (
+                quick_choice_refs(cfg, &m.refs(), None)?,
+                Some("FoldersAndItems"),
+            ),
             Kind::Refs(rs) => {
                 let refs: Vec<&str> = rs.iter().map(String::as_str).collect();
                 (

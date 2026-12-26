@@ -1061,6 +1061,11 @@ d:, u:, s:, undef), --param-json Имя=JSON (типизированный JSON,
     --set 'Товары[+1].Номенклатура=<uuid>' --set 'Товары[+1].Количество=2' \\
     --set 'Товары[+2].Номенклатура=<uuid>' --set 'Товары[+2].Количество=1' --post
 
+  # Документ, у которого форма по умолчанию — выбор вида операции: форма и параметры открытия названы
+  yellowcode remote create http://server/base --user Администратор --password-env YC_PASSWORD --object Документ.Счет \\
+    --form ФормаСчетаНаТовары \\
+    --param-json 'ЗначенияЗаполнения={\"st\":{\"ВидОперации\":{\"enum\":[\"cfg:EnumRef.ВидыОпераций\",\"Товары\"]}}}'
+
   # Изменения из файла JSON
   yellowcode remote create http://server/base --user Администратор --password-env YC_PASSWORD --object Документ.Счет --data invoice.json")
         )
@@ -1148,6 +1153,28 @@ d:, b:, u:, undef или ссылку. Поле типа ОписаниеТип�
 бизнес-процессы и задачи, а также записи регистров сведений (РегистрСведений.Имя)"
         )]
         object: WriteTarget,
+        #[arg(
+            long,
+            value_name = "ФОРМА",
+            help = "Форма нового объекта вместо формы объекта по умолчанию: имя формы (ФормаСчетаНаТовары) или полное имя. \
+Нужна, когда форма по умолчанию — выбор вида операции, а не форма объекта: отказ тогда перечисляет формы"
+        )]
+        form: Option<String>,
+        #[arg(
+            long = "param",
+            value_name = "ИМЯ=ЗНАЧЕНИЕ",
+            value_parser = FormParam::parse,
+            help = "Параметр открытия формы: имя и значение, как у remote call --param; для нескольких повторите флаг"
+        )]
+        params: Vec<FormParam>,
+        #[arg(
+            long = "param-json",
+            value_name = "ИМЯ=JSON",
+            value_parser = FormParam::parse_json,
+            help = "Параметр открытия формы: имя и значение в типизированном JSON, как у remote call --param-json, например \
+ЗначенияЗаполнения={\"st\":{\"ВидОперации\":{\"enum\":[\"cfg:EnumRef.ВидыОпераций\",\"Товары\"]}}}"
+        )]
+        params_json: Vec<FormParam>,
     },
     #[command(
         about = "Изменить объект по ссылке через форму объекта или запись регистра сведений по ключу через форму записи, как тонкий клиент — ИЗМЕНЯЕТ ДАННЫЕ",
@@ -1372,7 +1399,8 @@ default или timeout. ОткрытьФорму, ПолучитьФорму и 
 приходит вызывающему коду как «Непредвиденная ошибка», а печатается исходный текст с модулем и строкой (callback \
 failed:). Команда закончена, когда ждать нечего или ближайший срок дальше --idle-horizon: оставшиеся обработчики — \
 работа сеанса, они печатаются (idle left:) и не выполняются; --idle skip не ждёт (idle skipped:), --idle refuse \
-отказывает; --timeout, --max-idle-runs и --max-callbacks ограничивают команду (отказ, client refused:). \
+отказывает; пока подключён обработчик УведомленияКлиента, команда ждёт уведомления ещё --notification-wait секунд; \
+--timeout, --max-idle-runs и --max-callbacks ограничивают команду (отказ, client refused:). \
 Перед первым клиентским обработчиком клиент стартует, как тонкий клиент (--client-start auto, строки client: start): \
 обработчики ПередНачаломРаботыСистемы и ПриНачалеРаботыСистемы модуля приложения с их колбэками и формами; \
 экспортные переменные модуля приложения (ПараметрыПриложения у БСП) живут, пока работает клиент, и видны \
@@ -1620,6 +1648,15 @@ skip — не ждать (перечислить и закончить кома�
 не выполняется, перечисляется (idle left:)"
         )]
         idle_horizon: f64,
+        #[arg(
+            long = "notification-wait",
+            value_name = "СЕКУНД",
+            default_value_t = 15.0,
+            value_parser = parse_seconds,
+            help = "Сколько ждать уведомления сервера (УведомленияКлиента) после конца очереди, пока подключён его \
+обработчик; без обработчика команда не ждёт"
+        )]
+        notification_wait: f64,
         #[arg(
             long,
             value_name = "СЕКУНД",
@@ -2884,6 +2921,9 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             dry_run,
             json,
             object,
+            form,
+            params,
+            params_json,
         } => Request::Write(WriteCommand {
             login: login.login(stdin_terminal)?,
             target: object,
@@ -2898,6 +2938,8 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             delete: false,
             dry_run,
             json,
+            form,
+            form_params: params.into_iter().chain(params_json).collect(),
         }),
         Command::Write {
             login,
@@ -2933,6 +2975,8 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             delete: delete_record,
             dry_run,
             json,
+            form: None,
+            form_params: Vec::new(),
         }),
         Command::Form {
             login,
@@ -2960,6 +3004,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             idle,
             client_start,
             idle_horizon,
+            notification_wait,
             timeout,
             max_idle_runs,
             max_callbacks,
@@ -3027,6 +3072,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                         IdleArg::Refuse => IdleMode::Refuse,
                     },
                     horizon: std::time::Duration::from_secs_f64(idle_horizon),
+                    notification_wait: std::time::Duration::from_secs_f64(notification_wait),
                     timeout: std::time::Duration::from_secs_f64(timeout),
                     max_idle_runs,
                     max_callbacks,

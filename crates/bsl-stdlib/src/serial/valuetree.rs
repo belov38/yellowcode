@@ -198,13 +198,8 @@ fn read_tree(
         let width = fields
             .get(2)
             .and_then(unsigned_field)
-            .and_then(|n| usize::try_from(n).ok());
-        if width.is_some_and(|n| n > cols.len()) {
-            return Err(ex.error(HostError::not_implemented(
-                "ДеревоЗначений",
-                "Строка с ячейками сверх колонок",
-            )));
-        }
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n < fields.len());
         let (Some(id), Some(width)) = (id, width) else {
             return Err(r.format_error(ex));
         };
@@ -239,11 +234,13 @@ fn read_tree(
             id,
             parent,
             children.len(),
-            width == cols.len() && width != 0,
+            width >= cols.len() && width != 0,
         )? {
             return Err(r.format_error(ex));
         }
-        for (i, node) in fields[3..3 + width].iter().enumerate() {
+        let stored = &fields[3..3 + width];
+        let own = width.min(cols.len());
+        for (i, node) in stored[..own].iter().enumerate() {
             let value = r.read_value(ex, node)?;
             if matches!(value, Value::Undefined)
                 && !matches!(node.as_list(), Some([tag, ..]) if tag.as_str() == Some("U"))
@@ -254,6 +251,15 @@ fn read_tree(
                 )));
             }
             tree.serial_restore_cell(ex, id, i, value)?;
+        }
+        for node in &stored[own..] {
+            drop(r.read_value(ex, node)?);
+            if !matches!(node.as_list(), Some([tag]) if tag.as_str() == Some("U")) {
+                return Err(ex.error(HostError::not_implemented(
+                    "ДеревоЗначений",
+                    "Строка с ячейками сверх колонок",
+                )));
+            }
         }
         if partial {
             tree.serial_materialize(ex, id)?;

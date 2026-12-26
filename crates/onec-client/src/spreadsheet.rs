@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use crate::answer::{NS_CORE, NS_WS};
 
@@ -303,7 +303,7 @@ pub fn read_row_contents(
     count: &mut CellCount,
 ) -> Result<(), SheetError> {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let doc = Document::parse(&text).map_err(|e| SheetError::Rows(e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| SheetError::Rows(e.to_string()))?;
     let root = doc.root_element();
     if root.tag_name().namespace() != Some(NS_WS) || root.tag_name().name() != "response" {
         return Err(SheetError::Rows(format!(

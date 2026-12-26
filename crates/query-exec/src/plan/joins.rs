@@ -22,7 +22,6 @@ impl Planner<'_> {
         pending: Vec<PExpr>,
     ) -> Result<Plan, ExecError> {
         let lw = width(l);
-        let rw = width(r);
         let (left, rest): (Vec<PExpr>, Vec<PExpr>) =
             if matches!(kind, JoinKind::Inner | JoinKind::Left) {
                 pending.into_iter().partition(|e| cols_end(e) <= lw)
@@ -39,7 +38,26 @@ impl Planner<'_> {
             return Ok(wrap(p, pending));
         }
         let lp = self.rel(l, rep, left)?;
-        let plan = match self.index_join(kind, &lp, r, on, eq, by_id) {
+        Ok(wrap(
+            self.joined(kind, lp, lw, r, on, eq, by_id, rep)?,
+            rest,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn joined(
+        &self,
+        kind: JoinKind,
+        lp: Plan,
+        lw: usize,
+        r: &RelL,
+        on: &PExpr,
+        eq: &Eq,
+        by_id: bool,
+        rep: bool,
+    ) -> Result<Plan, ExecError> {
+        let rw = width(r);
+        Ok(match self.index_join(kind, &lp, r, on, eq, by_id) {
             Some(p) => p,
             None => {
                 let rp = self.rel(r, rep, Vec::new())?;
@@ -66,8 +84,7 @@ impl Planner<'_> {
                     }
                 }
             }
-        };
-        Ok(wrap(plan, rest))
+        })
     }
 
     fn values_join(&self, l: &RelL, r: &RelL, on: &PExpr, eq: &Eq) -> Option<Plan> {

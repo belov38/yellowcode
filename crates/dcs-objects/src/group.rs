@@ -147,11 +147,16 @@ pub(crate) struct GroupPlan {
     pub typed_format: bool,
     pub table_total: bool,
     pub no_fix_top: bool,
+    pub empty_filter: bool,
     pub grand_at: GrandAt,
     pub text_color: Option<String>,
-    pub template: Option<&'static crate::appearance::Template>,
+    pub template: Option<std::sync::Arc<crate::appearance::Template>>,
     pub level_looks: Vec<Option<ItemLook>>,
     pub detail_look: Option<ItemLook>,
+    pub balance: Option<crate::balance::Balance>,
+    pub null_skips: Vec<(usize, usize)>,
+    pub query_order: bool,
+    pub supplement: bool,
 }
 
 fn resource_levels(
@@ -177,19 +182,29 @@ fn resource_levels(
 }
 
 impl GroupPlan {
-    fn level_template(&self, depth: usize) -> Option<&'static crate::appearance::Template> {
+    pub(crate) fn sorted_by_query(&self) -> bool {
+        self.details.as_ref().is_some_and(|d| !d.is_empty())
+            && !self
+                .levels
+                .iter()
+                .any(|l| l.order.iter().any(|o| matches!(o, LevelSort::Resource(..))))
+    }
+
+    fn level_template(&self, depth: usize) -> Option<std::sync::Arc<crate::appearance::Template>> {
         self.level_looks
             .get(depth)
-            .copied()
+            .cloned()
             .flatten()
-            .unwrap_or(self.template)
+            .unwrap_or_else(|| self.template.clone())
     }
 
-    fn detail_template(&self) -> Option<&'static crate::appearance::Template> {
-        self.detail_look.unwrap_or(self.template)
+    fn detail_template(&self) -> Option<std::sync::Arc<crate::appearance::Template>> {
+        self.detail_look
+            .clone()
+            .unwrap_or_else(|| self.template.clone())
     }
 
-    fn top_template(&self) -> Option<&'static crate::appearance::Template> {
+    fn top_template(&self) -> Option<std::sync::Arc<crate::appearance::Template>> {
         if self.levels.is_empty() {
             self.detail_template()
         } else {
@@ -201,7 +216,7 @@ impl GroupPlan {
         if self.levels.is_empty() {
             self.detail_look.is_some()
         } else {
-            self.level_looks.first().copied().flatten().is_some()
+            self.level_looks.first().is_some_and(Option::is_some)
         }
     }
 
@@ -522,7 +537,7 @@ fn plain_rest(ex: &mut Execution, item: &Value, what: &str) -> CallResult<Option
     Ok(own)
 }
 
-pub(crate) type ItemLook = Option<&'static crate::appearance::Template>;
+pub(crate) type ItemLook = Option<std::sync::Arc<crate::appearance::Template>>;
 
 fn own_template(ex: &mut Execution, p: &Value, name: &str) -> CallResult<Option<ItemLook>> {
     if fold(name) != fold("МакетОформления") && fold(name) != fold("AppearanceTemplate")
@@ -534,9 +549,9 @@ fn own_template(ex: &mut Execution, p: &Value, name: &str) -> CallResult<Option<
     if value.trim() == "Основной" {
         return Ok(Some(None));
     }
-    match crate::appearance::by_name(&value) {
-        Ok(t) if t.name != "Main" => Ok(Some(Some(t))),
-        _ => Err(no(&format!("МакетОформления элемента структуры {value}"))),
+    match crate::appearance::by_name(ex, &value)? {
+        Some(t) => Ok(Some(Some(t))),
+        None => Err(no(&format!("МакетОформления элемента структуры {value}"))),
     }
 }
 
@@ -658,6 +673,7 @@ fn plan_of(
         own: Vec::new(),
         look: None,
     };
+    let mut supplement = false;
     let mut cur = item.clone();
     let top_details = !table && crate::detail::is_detail(ex, item)?;
     loop {
@@ -691,6 +707,10 @@ fn plan_of(
             if enum_name(&get(ex, &g, "ТипГруппировки")?) != Some("Items") {
                 return Err(no("группировка с иерархией"));
             }
+            supplement |= !matches!(
+                enum_name(&get(ex, &g, "ТипДополнения")?),
+                None | Some("None")
+            );
             let path = path_of(&get(ex, &g, "Поле")?, Kind::Field).unwrap_or_default();
             let f = field_of(&path, "поле группировки")?;
             cols.push(GroupColumn {
@@ -953,11 +973,16 @@ fn plan_of(
         typed_format: true,
         table_total: true,
         no_fix_top: false,
+        empty_filter: false,
         grand_at: GrandAt::default(),
         text_color: None,
         template: None,
         level_looks,
         detail_look,
+        balance: None,
+        null_skips: Vec::new(),
+        query_order: false,
+        supplement,
     })
 }
 
@@ -1122,29 +1147,53 @@ pub(crate) struct SortKey {
 
 #[derive(Clone, Debug)]
 enum Typed {
+    Null,
+    Undefined,
+    Bool(bool),
     Num(bsl_prim::Number),
     Date(bsl_prim::BslDate),
-    Bool(bool),
     Text,
     Ref(Box<RefOrder>),
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct RefOrder {
-    filled: bool,
     attr: Typed,
     attr_text: Vec<u8>,
+    table: u32,
     id: String,
 }
 
-pub(crate) type RefCache = std::collections::HashMap<(bsl_vm::TypeId, String), RefOrder>;
+#[derive(Default)]
+pub(crate) struct RefCache {
+    refs: std::collections::HashMap<(bsl_vm::TypeId, String), RefOrder>,
+    tables: std::collections::HashMap<bsl_vm::TypeId, u32>,
+}
+
+impl RefCache {
+    fn table(&mut self, ex: &mut Execution, v: &Value) -> CallResult<u32> {
+        let ty = v.type_id();
+        if let Some(n) = self.tables.get(&ty) {
+            return Ok(*n);
+        }
+        let t = ex.call_global("ЗначениеВСтрокуВнутр", &mut [Arg::Val(v.clone())])?;
+        let t = ex.present(&t)?.to_string_lossy();
+        let n = t
+            .rsplit_once(':')
+            .and_then(|(head, _)| head.rsplit(',').next())
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or(u32::MAX);
+        self.tables.insert(ty, n);
+        Ok(n)
+    }
+}
 
 impl SortKey {
     pub(crate) fn of(ex: &mut Execution, v: &Value, text: &str) -> CallResult<SortKey> {
         let typed = typed_of(v);
         Ok(SortKey {
+            text: order_text(ex, v, text)?,
             typed,
-            text: text_key(ex, text)?,
         })
     }
 
@@ -1159,27 +1208,44 @@ impl SortKey {
             None => typed_of(v),
         };
         Ok(SortKey {
+            text: order_text(ex, v, text)?,
             typed,
-            text: text_key(ex, text)?,
         })
     }
 
-    fn cmp(&self, other: &SortKey) -> std::cmp::Ordering {
-        match (&self.typed, &other.typed) {
-            (Typed::Ref(a), Typed::Ref(b)) => a
-                .filled
-                .cmp(&b.filled)
-                .then_with(|| {
-                    typed_cmp(&a.attr, &b.attr).unwrap_or_else(|| a.attr_text.cmp(&b.attr_text))
-                })
-                .then_with(|| a.id.cmp(&b.id)),
-            (a, b) => typed_cmp(a, b).unwrap_or_else(|| self.text.cmp(&other.text)),
+    fn first(&self) -> (&Typed, &[u8]) {
+        match &self.typed {
+            Typed::Ref(r) => (&r.attr, &r.attr_text),
+            t => (t, &self.text),
         }
+    }
+
+    pub(crate) fn cmp(&self, other: &SortKey) -> std::cmp::Ordering {
+        let ((a, at), (b, bt)) = (self.first(), other.first());
+        typed_cmp(a, b).unwrap_or_else(|| at.cmp(bt)).then_with(|| {
+            match (&self.typed, &other.typed) {
+                (Typed::Ref(a), Typed::Ref(b)) => (a.table, &a.id).cmp(&(b.table, &b.id)),
+                (a, b) => a.rank().cmp(&b.rank()),
+            }
+        })
+    }
+}
+
+fn order_text(ex: &mut Execution, v: &Value, text: &str) -> CallResult<Vec<u8>> {
+    match v {
+        Value::String(_) => {
+            let s = bsl_prim::Str::from(text);
+            ex.charge(s.len().max(1) as u64)?;
+            Ok(crate::aggregate::string_key(ex, &s))
+        }
+        _ => text_key(ex, text),
     }
 }
 
 fn typed_of(v: &Value) -> Typed {
     match v {
+        Value::Null => Typed::Null,
+        Value::Undefined => Typed::Undefined,
         Value::Number(n) => Typed::Num(n.clone()),
         Value::Date(d) => Typed::Date(*d),
         Value::Bool(b) => Typed::Bool(*b),
@@ -1187,13 +1253,28 @@ fn typed_of(v: &Value) -> Typed {
     }
 }
 
-fn typed_cmp(a: &Typed, b: &Typed) -> Option<std::cmp::Ordering> {
-    match (a, b) {
-        (Typed::Num(a), Typed::Num(b)) => Some(a.cmp(b)),
-        (Typed::Date(a), Typed::Date(b)) => Some(a.cmp(b)),
-        (Typed::Bool(a), Typed::Bool(b)) => Some(a.cmp(b)),
-        _ => None,
+impl Typed {
+    fn rank(&self) -> u8 {
+        match self {
+            Typed::Null => 0,
+            Typed::Undefined => 1,
+            Typed::Bool(_) => 2,
+            Typed::Num(_) => 3,
+            Typed::Date(_) => 4,
+            Typed::Text => 5,
+            Typed::Ref(_) => 6,
+        }
     }
+}
+
+fn typed_cmp(a: &Typed, b: &Typed) -> Option<std::cmp::Ordering> {
+    Some(match (a, b) {
+        (Typed::Num(a), Typed::Num(b)) => a.cmp(b),
+        (Typed::Date(a), Typed::Date(b)) => a.cmp(b),
+        (Typed::Bool(a), Typed::Bool(b)) => a.cmp(b),
+        (Typed::Text, Typed::Text) => return None,
+        (a, b) => a.rank().cmp(&b.rank()),
+    })
 }
 
 fn order_field(kind: &str) -> Option<&'static str> {
@@ -1219,6 +1300,42 @@ fn idrref_order(uuid: &str) -> String {
     }
 }
 
+fn caught<T>(r: Result<T, impl Into<bsl_vm::CallError>>) -> CallResult<Option<T>> {
+    match r.map_err(Into::into) {
+        Ok(v) => Ok(Some(v)),
+        Err(e @ bsl_vm::CallError::Exc(bsl_vm::Exception::Fatal(_))) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+fn order_attr(ex: &mut Execution, v: &Value, field: &str) -> CallResult<Value> {
+    let version = ex.get_member(v, "ВерсияДанных")?;
+    let version = ex.present(&version)?.to_string_lossy();
+    if version.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(ex.get_member(v, field)?)
+}
+
+fn allowed_attr(ex: &mut Execution, v: &Value, table: &str, field: &str) -> CallResult<Value> {
+    let q = ex.construct_by_name("Запрос", &mut [])?;
+    let text =
+        format!("ВЫБРАТЬ РАЗРЕШЕННЫЕ Т.{field} КАК Поле ИЗ {table} КАК Т ГДЕ Т.Ссылка = &Ссылка");
+    ex.set_member(&q, "Текст", Value::from(text.as_str()))?;
+    ex.call_method(
+        &q,
+        "УстановитьПараметр",
+        &mut [Arg::Val(Value::from("Ссылка")), Arg::Val(v.clone())],
+        false,
+    )?;
+    let result = ex.call_method(&q, "Выполнить", &mut [], true)?;
+    let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
+    match ex.call_method(&sel, "Следующий", &mut [], true)? {
+        Value::Bool(true) => Ok(ex.get_member(&sel, "Поле")?),
+        _ => Ok(Value::Null),
+    }
+}
+
 fn ref_order(ex: &mut Execution, v: &Value, cache: &mut RefCache) -> CallResult<Option<RefOrder>> {
     if !matches!(v, Value::Object(_)) {
         return Ok(None);
@@ -1234,64 +1351,81 @@ fn ref_order(ex: &mut Execution, v: &Value, cache: &mut RefCache) -> CallResult<
     let Some(field) = order_field(&kind) else {
         return Ok(None);
     };
+    if field == "Порядок" {
+        let empty = matches!(
+            ex.call_method(v, "Пустая", &mut [], true)?,
+            Value::Bool(true)
+        );
+        let at = if empty {
+            Value::Null
+        } else {
+            let managers = ex.global_property("Перечисления")?;
+            let manager = ex.get_member(&managers, &name)?;
+            caught(ex.call_method(&manager, "Индекс", &mut [Arg::Val(v.clone())], true))?
+                .unwrap_or(Value::Null)
+        };
+        return Ok(Some(RefOrder {
+            attr: typed_of(&at),
+            attr_text: Vec::new(),
+            table: cache.table(ex, v)?,
+            id: String::new(),
+        }));
+    }
     let uuid = ex.call_method(v, "УникальныйИдентификатор", &mut [], true)?;
     let uuid = ex.present(&uuid)?.to_string_lossy();
-    if let Some(r) = cache.get(&(ty, uuid.clone())) {
+    if let Some(r) = cache.refs.get(&(ty, uuid.clone())) {
         return Ok(Some(r.clone()));
     }
-    let id = idrref_order(&uuid);
     let empty = matches!(
         ex.call_method(v, "Пустая", &mut [], true)?,
         Value::Bool(true)
     );
-    let (filled, attr) = if empty {
-        (false, Value::Null)
-    } else if field == "Порядок" {
-        let managers = ex.global_property("Перечисления")?;
-        let manager = ex.get_member(&managers, &name)?;
-        let i = ex.call_method(&manager, "Индекс", &mut [Arg::Val(v.clone())], true)?;
-        (true, i)
+    let attr = if empty {
+        Value::Null
     } else {
-        let version = ex.get_member(v, "ВерсияДанных")?;
-        let version = ex.present(&version)?.to_string_lossy();
-        if version.trim().is_empty() {
-            (false, Value::Null)
-        } else {
-            (true, ex.get_member(v, field)?)
+        match caught(order_attr(ex, v, field))? {
+            Some(attr) => attr,
+            None => match caught(allowed_attr(
+                ex,
+                v,
+                &format!("{}.{name}", kind.trim_end_matches("Ссылка")),
+                field,
+            ))? {
+                Some(attr) => attr,
+                None => Value::Null,
+            },
         }
     };
     let attr_text = match &attr {
         Value::String(_) => {
             let t = ex.present(&attr)?.to_string_lossy();
-            text_key(ex, &t)?
+            order_text(ex, &attr, &t)?
         }
         _ => Vec::new(),
     };
     let r = RefOrder {
-        filled,
         attr: typed_of(&attr),
         attr_text,
-        id,
+        table: cache.table(ex, v)?,
+        id: idrref_order(&uuid),
     };
-    cache.insert((ty, uuid), r.clone());
+    cache.refs.insert((ty, uuid), r.clone());
     Ok(Some(r))
 }
 
-fn group_id(v: &Value, text: &str) -> String {
-    match v {
-        Value::String(_) => text.to_lowercase(),
-        _ => text.to_string(),
-    }
+fn identity(met: &mut crate::table::KeyIndex, v: &Value) -> String {
+    met.insert(v.clone(), String::new()).to_string()
 }
 
-struct RawNode {
-    texts: Vec<String>,
-    ids: Vec<String>,
-    sort: Vec<SortKey>,
-    totals: Vec<Acc>,
-    children: Vec<RawNode>,
-    rows: Vec<RawRow>,
-    rank: usize,
+pub(crate) struct RawNode {
+    pub texts: Vec<String>,
+    pub ids: Vec<String>,
+    pub sort: Vec<SortKey>,
+    pub totals: Vec<Acc>,
+    pub children: Vec<RawNode>,
+    pub rows: Vec<RawRow>,
+    pub rank: usize,
+    pub carried: bool,
 }
 
 type RawRow = (Vec<String>, Vec<Acc>, Vec<SortKey>, usize);
@@ -1315,6 +1449,11 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, gp: &GroupPlan) -> CallRe
         level_scales.push(s);
         level_dates.push(d);
     }
+    let mut identities: Vec<Vec<crate::table::KeyIndex>> = gp
+        .levels
+        .iter()
+        .map(|l| l.fields.iter().map(|_| Default::default()).collect())
+        .collect();
     let detail_cols: &[GroupColumn] = gp.details.as_deref().unwrap_or_default();
     let mut detail_scales = Vec::with_capacity(detail_cols.len());
     let mut detail_dates = Vec::with_capacity(detail_cols.len());
@@ -1338,7 +1477,8 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, gp: &GroupPlan) -> CallRe
     }
     let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
     let mut records = Vec::new();
-    let mut refs = RefCache::new();
+    let mut refs = RefCache::default();
+    let mut balance_state = BalanceState::default();
     let mut run = 0usize;
     let mut last: Option<Vec<Value>> = None;
     while matches!(
@@ -1348,18 +1488,24 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, gp: &GroupPlan) -> CallRe
         let mut keys = Vec::with_capacity(gp.levels.len());
         let mut ids = Vec::with_capacity(gp.levels.len());
         let mut sort = Vec::with_capacity(gp.levels.len());
-        for ((l, scales), dates) in gp.levels.iter().zip(&level_scales).zip(&level_dates) {
+        for (((l, scales), dates), met) in gp
+            .levels
+            .iter()
+            .zip(&level_scales)
+            .zip(&level_dates)
+            .zip(&mut identities)
+        {
             let mut k = Vec::with_capacity(l.fields.len());
             let mut id = Vec::with_capacity(l.fields.len());
             let mut so = Vec::with_capacity(l.fields.len());
-            for ((c, scale), d) in l.fields.iter().zip(scales).zip(dates) {
+            for (((c, scale), d), met) in l.fields.iter().zip(scales).zip(dates).zip(met) {
                 let v = ex.get_member(&sel, c.presentation.as_deref().unwrap_or(&c.path))?;
                 let t = cell_text(ex, &v, *scale, *d)?;
                 let raw = match &c.presentation {
                     Some(_) => ex.get_member(&sel, &c.path)?,
                     None => v.clone(),
                 };
-                id.push(group_id(&raw, &t));
+                id.push(identity(met, &raw));
                 so.push(SortKey::of_value(ex, &raw, &t, &mut refs)?);
                 k.push(t);
             }
@@ -1371,6 +1517,31 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, gp: &GroupPlan) -> CallRe
             ids.push(id);
             sort.push(so);
         }
+        let mut null_at = None;
+        for (i, j) in &gp.null_skips {
+            let Some(c) = gp.levels.get(*i).and_then(|l| l.fields.get(*j)) else {
+                continue;
+            };
+            if null_at.is_none_or(|n| *i < n)
+                && matches!(ex.get_member(&sel, &c.path)?, Value::Null)
+            {
+                null_at = Some(*i);
+            }
+        }
+        let balance = match &gp.balance {
+            Some(b) => {
+                let paths = gp.resources.iter().map(|c| c.path.as_str());
+                Some(balance_keys(
+                    ex,
+                    &sel,
+                    b,
+                    paths,
+                    &mut refs,
+                    &mut balance_state,
+                )?)
+            }
+            None => None,
+        };
         let mut details = Vec::with_capacity(detail_cols.len());
         let mut detail_raw: Vec<Value> = Vec::new();
         for ((c, scale), d) in detail_cols.iter().zip(&detail_scales).zip(&detail_dates) {
@@ -1433,6 +1604,8 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, gp: &GroupPlan) -> CallRe
             detail_sort,
             values,
             rank,
+            null_at,
+            balance,
         });
     }
     let mut c = build(ex, gp, &res_scales, records)?;
@@ -1448,6 +1621,100 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, gp: &GroupPlan) -> CallRe
     Ok(c)
 }
 
+#[derive(Default)]
+struct BalanceState {
+    kinds: std::collections::HashMap<usize, crate::balance::Kind>,
+    accounts: crate::table::KeyIndex,
+    dims: Vec<crate::table::KeyIndex>,
+    periods: Vec<crate::table::KeyIndex>,
+}
+
+fn account_kind(
+    ex: &mut Execution,
+    sel: &Value,
+    field: &str,
+    known: &mut BalanceState,
+) -> CallResult<crate::balance::Kind> {
+    use crate::balance::Kind;
+    let v = ex.get_member(sel, field)?;
+    if !matches!(v, Value::Object(_)) {
+        return Ok(Kind::Both);
+    }
+    let id = known.accounts.insert(v.clone(), String::new());
+    if let Some(k) = known.kinds.get(&id) {
+        return Ok(*k);
+    }
+    let k = match enum_name(&ex.get_member(&v, "Вид")?) {
+        Some("Active") => Kind::Active,
+        Some("Passive") => Kind::Passive,
+        _ => Kind::Both,
+    };
+    known.kinds.insert(id, k);
+    Ok(k)
+}
+
+fn balance_keys<'p>(
+    ex: &mut Execution,
+    sel: &Value,
+    b: &crate::balance::Balance,
+    paths: impl Iterator<Item = &'p str>,
+    refs: &mut RefCache,
+    state: &mut BalanceState,
+) -> CallResult<crate::balance::Keys> {
+    let mut dims = Vec::with_capacity(b.dims.len());
+    state.dims.resize_with(b.dims.len(), Default::default);
+    for (p, met) in b.dims.iter().zip(&mut state.dims) {
+        let v = ex.get_member(sel, p)?;
+        dims.push(identity(met, &v));
+    }
+    let mut periods = Vec::with_capacity(b.periods.len());
+    let mut period_ids = Vec::with_capacity(b.periods.len());
+    state.periods.resize_with(b.periods.len(), Default::default);
+    for (p, met) in b.periods.iter().zip(&mut state.periods) {
+        let v = ex.get_member(sel, p)?;
+        let t = ex.present(&v)?.to_string_lossy();
+        periods.push(SortKey::of_value(ex, &v, &t, refs)?);
+        period_ids.push(identity(met, &v));
+    }
+    let count = b.resources.len();
+    let (mut own, mut pairs) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    let mut kinds = Vec::with_capacity(count);
+    for (r, path) in b.resources.iter().zip(paths) {
+        let mut kind = crate::balance::Kind::Both;
+        let (mut v, mut pair) = (Value::Null, Value::Null);
+        if let Some(s) = r {
+            v = ex.get_member(sel, path)?;
+            if let Some(p) = &s.pair {
+                pair = ex.get_member(sel, p)?;
+            }
+            if let Some(a) = &s.account {
+                let signed = |own: &Value, other: &Value| match a.credit {
+                    true => crate::balance::difference(other, own),
+                    false => crate::balance::difference(own, other),
+                };
+                v = signed(&v, &ex.get_member(sel, &a.other)?)?;
+                if let Some(p) = &a.other_pair {
+                    pair = signed(&pair, &ex.get_member(sel, p)?)?;
+                }
+                if let Some((field, _)) = &a.field {
+                    kind = account_kind(ex, sel, field, state)?;
+                }
+            }
+        }
+        own.push(v);
+        pairs.push(pair);
+        kinds.push(kind);
+    }
+    Ok(crate::balance::Keys {
+        dims,
+        periods,
+        period_ids,
+        own,
+        pairs,
+        kinds,
+    })
+}
+
 pub(crate) struct Record {
     pub keys: Vec<Vec<String>>,
     pub ids: Vec<Vec<String>>,
@@ -1456,6 +1723,8 @@ pub(crate) struct Record {
     pub details: Vec<String>,
     pub values: Vec<Value>,
     pub rank: usize,
+    pub null_at: Option<usize>,
+    pub balance: Option<crate::balance::Keys>,
 }
 
 pub(crate) fn build(
@@ -1464,6 +1733,10 @@ pub(crate) fn build(
     res_scales: &[Option<u32>],
     records: Vec<Record>,
 ) -> CallResult<Computed> {
+    if let Some(b) = &gp.balance {
+        let (roots, grand) = crate::balance::Tree::build(ex, gp, b, &records)?;
+        return computed(ex, gp, res_scales, roots, &grand);
+    }
     let new_accs = || -> Vec<Acc> { gp.aggs.iter().map(|a| Acc::new(*a)).collect() };
     let aggregated = !gp.resources.is_empty();
     let mut roots: Vec<RawNode> = Vec::new();
@@ -1477,18 +1750,21 @@ pub(crate) fn build(
             children: Vec::new(),
             rows: Vec::new(),
             rank: 0,
+            carried: false,
         });
     }
     let mut grand = new_accs();
     for rec in records {
-        for (a, v) in grand.iter_mut().zip(&rec.values) {
-            a.add(ex, v)?;
+        if rec.null_at != Some(0) {
+            for (a, v) in grand.iter_mut().zip(&rec.values) {
+                a.add(ex, v)?;
+            }
         }
         let node = match roots.first_mut().filter(|_| flat) {
             Some(root) => Some(root),
             None => descend(ex, &mut roots, &rec, &new_accs, 0)?,
         };
-        if gp.details.is_some() {
+        if gp.details.is_some() && rec.null_at.is_none() {
             let Some(n) = node else {
                 return Err(no("группировка: детальные записи без группы"));
             };
@@ -1513,6 +1789,16 @@ pub(crate) fn build(
             }
         }
     }
+    computed(ex, gp, res_scales, roots, &grand)
+}
+
+fn computed(
+    ex: &mut Execution,
+    gp: &GroupPlan,
+    res_scales: &[Option<u32>],
+    roots: Vec<RawNode>,
+    grand: &[Acc],
+) -> CallResult<Computed> {
     let mut groups = Vec::with_capacity(roots.len());
     finish(ex, gp, res_scales, 0, roots, &mut groups)?;
     for (i, c) in gp.details.iter().flatten().enumerate() {
@@ -1546,6 +1832,9 @@ fn descend<'a>(
     let (Some(k), Some(id)) = (rec.keys.get(depth), rec.ids.get(depth)) else {
         return Ok(None);
     };
+    if rec.null_at == Some(depth) {
+        return Ok(None);
+    }
     let vals = &rec.values;
     let at = match list.iter().position(|n| n.ids == *id) {
         Some(i) => i,
@@ -1558,6 +1847,7 @@ fn descend<'a>(
                 children: Vec::new(),
                 rows: Vec::new(),
                 rank: rec.rank,
+                carried: false,
             });
             list.len() - 1
         }
@@ -1630,6 +1920,9 @@ fn finish(
     keyed.sort_by(|(ra, a), (rb, b)| {
         if by_set && a.rank != b.rank {
             return a.rank.cmp(&b.rank);
+        }
+        if gp.query_order && a.carried != b.carried {
+            return a.carried.cmp(&b.carried);
         }
         for o in order {
             let (ord, desc) = match o {
@@ -1757,14 +2050,14 @@ impl Formats {
 
 struct Paint<'t> {
     fields: Option<&'t crate::appearance::Style>,
-    resources: Option<&'t crate::appearance::Style>,
+    resources: Option<crate::appearance::Style>,
 }
 
 impl<'t> Paint<'t> {
     fn new(t: &'t crate::appearance::Template, fields: &str, resources: &str, level: u32) -> Self {
         Paint {
             fields: t.area(fields, level),
-            resources: t.area(resources, level),
+            resources: t.resource(fields, resources, level),
         }
     }
 
@@ -1805,7 +2098,7 @@ impl<'t> Paint<'t> {
 
     fn total(&self) -> Rc<sheet_doc::model::Format> {
         crate::appearance::format(
-            self.resources,
+            self.resources.as_ref(),
             &crate::appearance::Cut {
                 right: true,
                 placement: Some("Block"),
@@ -1815,7 +2108,7 @@ impl<'t> Paint<'t> {
     }
 
     fn blank(&self) -> Rc<sheet_doc::model::Format> {
-        crate::appearance::format(self.resources, &crate::appearance::Cut::default())
+        crate::appearance::format(self.resources.as_ref(), &crate::appearance::Cut::default())
     }
 }
 
@@ -1893,7 +2186,7 @@ impl Out<'_> {
         if template.is_some() {
             self.painted.push(self.r);
         }
-        let (first, other, num, total, blank) = match template {
+        let (first, other, num, total, blank) = match template.as_deref() {
             Some(t) => {
                 let level = if has_inner {
                     u32::try_from(depth + 1).unwrap_or(u32::MAX)
@@ -1966,7 +2259,7 @@ impl Out<'_> {
             self.painted
                 .extend(self.r..self.r + u32::try_from(rows.len()).unwrap_or(0));
         }
-        let (first, empty, other, num, serial, total, blank) = match template {
+        let (first, empty, other, num, serial, total, blank) = match template.as_deref() {
             Some(t) => {
                 let p = Paint::new(t, "Detail", "ResourcesDetail", 0);
                 (
@@ -2052,15 +2345,19 @@ pub(crate) fn write(
     for line in filter_lines(ex, &plan.filters)? {
         head_lines.push(("Отбор:", line));
     }
+    if gp.empty_filter {
+        head_lines.push(("Отбор:", String::new()));
+    }
     if gp.top_has_look() && (plan.title.is_some() || !head_lines.is_empty()) {
         return Err(no(
             "МакетОформления верхнего элемента структуры при заголовке или параметрах",
         ));
     }
-    let head = match (plan.title.as_deref(), gp.template) {
+    let head = match (plan.title.as_deref(), gp.template.as_deref()) {
         (title, Some(t)) if title.is_some() || !head_lines.is_empty() => {
             let mut sheet = Sheet::default();
             let font = t.area("Information", 0).and_then(|s| s.font.clone());
+            let title_style = t.area("Title", 1).cloned().unwrap_or_default();
             let top = crate::output::head_block_styled(
                 ex,
                 &mut sheet,
@@ -2068,7 +2365,7 @@ pub(crate) fn write(
                 &head_lines,
                 font.as_ref(),
                 false,
-                t.area("Title", 1),
+                Some(&title_style),
             )?;
             Some((sheet, top))
         }
@@ -2103,7 +2400,7 @@ fn layout_under(
     head: Option<(Sheet, u32)>,
 ) -> Sheet {
     let f = match gp.top_template() {
-        Some(t) => Formats::of(t),
+        Some(t) => Formats::of(&t),
         None => Formats {
             header: format_of(&Look {
                 font: true,

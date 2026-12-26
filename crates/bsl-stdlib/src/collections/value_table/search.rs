@@ -53,75 +53,23 @@ fn compare_units(value: &Value, needle: &Value) -> u64 {
     strings.saturating_add(number_work(value).saturating_add(number_work(needle)) / 64)
 }
 
-fn column_not_in_collection() -> HostError {
-    super::super::columns::column_not_in_collection_at(1)
-}
-
 impl TableState {
-    pub(super) fn search_column(
-        &self,
-        ex: &mut Execution,
-        key: &Value,
-        live: u64,
-    ) -> CallResult<Rc<ColumnRecord>> {
-        let units = match key {
-            Value::String(s) => s.len() as u64,
-            _ => 0,
-        };
-        ex.reserve(
-            live.saturating_add(units.saturating_mul(40))
-                .saturating_add(2048),
-        )?;
-        self.columns.cell_column(ex, key)
-    }
-
-    fn total_column(
-        &self,
-        ex: &mut Execution,
-        key: &Value,
-        live: u64,
-    ) -> CallResult<Rc<ColumnRecord>> {
-        match key {
-            Value::String(name) => {
-                ex.reserve(
-                    live.saturating_add((name.len() as u64).saturating_mul(40))
-                        .saturating_add(2048),
-                )?;
-                match self.columns.named_cell_column(ex, name)? {
-                    Some(column) => Ok(column),
-                    None => Err(column_not_in_collection().into()),
-                }
-            }
-            Value::Number(n)
-                if n.is_integer()
-                    && !n.is_negative()
-                    && position(n).is_none_or(|i| i >= self.columns.len()) =>
-            {
-                Err(column_not_in_collection().into())
-            }
-            Value::Bool(_) => Err(type_mismatch(1).into()),
-            _ => self.search_column(ex, key, live),
-        }
-    }
-
     pub(super) fn single_column(
         &self,
         ex: &mut Execution,
         key: &Value,
         live: u64,
         param: usize,
-    ) -> CallResult<Rc<ColumnRecord>> {
-        if let Value::String(name) = key {
-            ex.reserve(
-                live.saturating_add((name.len() as u64).saturating_mul(40))
-                    .saturating_add(2048),
-            )?;
-            return match self.columns.named_cell_column(ex, name)? {
-                Some(column) => Ok(column),
-                None => Err(super::super::columns::column_not_in_collection_at(param).into()),
-            };
-        }
-        self.search_column(ex, key, live)
+    ) -> CallResult<Option<Rc<ColumnRecord>>> {
+        let units = match key {
+            Value::String(name) => name.len() as u64,
+            _ => 0,
+        };
+        ex.reserve(
+            live.saturating_add(units.saturating_mul(40))
+                .saturating_add(2048),
+        )?;
+        self.columns.argument_column(ex, key, param)
     }
 
     pub(super) fn search_columns(
@@ -195,8 +143,11 @@ impl TableState {
         let live = self.live(ex)?;
         let key = arg_value_cached(ex, args.first(), live)?;
         let live = live.saturating_add(scalar_clone_bytes(&key));
-        let column = self.total_column(ex, &key, live)?;
+        let column = self.single_column(ex, &key, live, 1)?;
         self.check_revision(rev, schema)?;
+        let Some(column) = column else {
+            return Ok(Value::from(0));
+        };
         ex.charge(self.len() as u64)?;
         let types: Vec<bsl_vm::TypeId> = column
             .value_type()

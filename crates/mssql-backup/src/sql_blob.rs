@@ -3,7 +3,8 @@ use std::{
     io::{BufWriter, Read, Seek, SeekFrom, Write},
 };
 
-const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BLOB_BYTES: u64 = i32::MAX as u64;
+const MAX_HELD_BYTES: u64 = crate::sql_values::MAX_VALUE_BYTES as u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageRef {
@@ -63,17 +64,23 @@ impl StorageAccounting {
         Ok(data)
     }
 
-    pub fn finish(&self, source_rows: u64) -> Result<(), Error> {
-        if u64::try_from(self.keys.len()).ok() != Some(source_rows) {
-            return Err(Error("unaccounted binary storage rows"));
-        }
-        Ok(())
+    pub fn finish(&self, source_rows: u64) -> Result<u64, Error> {
+        u64::try_from(self.keys.len())
+            .ok()
+            .and_then(|resolved| source_rows.checked_sub(resolved))
+            .ok_or(Error("more binary storage rows resolved than there are"))
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("unsupported or inconsistent SQL binary storage: {0}")]
 pub struct Error(&'static str);
+
+impl Error {
+    pub(crate) fn mismatch() -> Error {
+        Error("key, part or payload size mismatch")
+    }
+}
 
 pub fn parse_reference(value: &[u8]) -> Result<Option<StorageRef>, Error> {
     if value.len() != 64 || !value.starts_with(b"STORHDR\0") {
@@ -127,7 +134,7 @@ struct WirePart {
 }
 
 pub fn read_blob_parts(input: impl Read, reference: &StorageRef) -> Result<Vec<BlobPart>, Error> {
-    if reference.size > MAX_BLOB_BYTES {
+    if reference.size > MAX_HELD_BYTES {
         return Err(Error("payload limit exceeded"));
     }
     let max_row = reference
@@ -153,6 +160,16 @@ pub fn read_blob_parts(input: impl Read, reference: &StorageRef) -> Result<Vec<B
 
 fn wire_part(row: &[u8]) -> Result<BlobPart, String> {
     let wire: WirePart = serde_json::from_slice(row).map_err(|e| e.to_string())?;
+    let (key, offset, number) = wire_head(&wire)?;
+    Ok(BlobPart {
+        key,
+        offset,
+        number,
+        data: crate::sql_json_row::binary(&wire.data).map_err(|e| e.to_string())?,
+    })
+}
+
+fn wire_head(wire: &WirePart) -> Result<([u8; 16], u64, u64), String> {
     let key: [u8; 16] = crate::sql_json_row::binary(&wire.key)
         .map_err(|e| e.to_string())?
         .try_into()
@@ -164,12 +181,7 @@ fn wire_part(row: &[u8]) -> Result<BlobPart, String> {
         s.parse::<u64>()
             .map_err(|_| "storage number out of range".to_string())
     };
-    Ok(BlobPart {
-        key,
-        offset: number(&wire.offset)?,
-        number: number(&wire.number)?,
-        data: crate::sql_json_row::binary(&wire.data).map_err(|e| e.to_string())?,
-    })
+    Ok((key, number(&wire.offset)?, number(&wire.number)?))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -182,6 +194,8 @@ pub enum SpoolError {
     Io(#[from] std::io::Error),
     #[error("binary storage index: {0}")]
     Budget(#[from] memory_budget::BudgetError),
+    #[error("writing a binary storage payload: {0}")]
+    Sink(std::io::Error),
 }
 
 #[derive(Clone, Copy)]
@@ -256,16 +270,47 @@ pub fn read_spool(
     expected: u64,
     budget: &memory_budget::MemoryBudget,
 ) -> Result<Spool, SpoolError> {
+    read_spool_large(input, directory, expected, budget, &mut |_, _, _| {
+        Err("a payload left in the storage table".to_owned())
+    })
+}
+
+pub(crate) type LargePayload<'a> =
+    dyn FnMut(u64, &[u8; 8], &mut dyn Write) -> Result<(), String> + 'a;
+
+pub(crate) fn read_spool_large(
+    input: impl Read,
+    directory: &std::path::Path,
+    expected: u64,
+    budget: &memory_budget::MemoryBudget,
+    fetch: &mut LargePayload<'_>,
+) -> Result<Spool, SpoolError> {
     let mut builder = SpoolBuilder::new(directory, expected, budget)?;
     let mut frames = crate::sql_rows::Frames::new(input);
     crate::sql_batch::begin(&mut frames, 1)?;
-    let max_row = MAX_BLOB_BYTES
+    let max_row = MAX_HELD_BYTES
         .checked_mul(2)
         .and_then(|n| n.checked_add(4096))
         .and_then(|n| usize::try_from(n).ok())
         .ok_or(Error("row limit overflow"))?;
     let rows = frames.rows(max_row, |row| {
         builder.check_room()?;
+        let wire: WirePart = serde_json::from_slice(row).map_err(|e| e.to_string())?;
+        if wire.data.starts_with(crate::sql_json_row::LARGE_MARKER) {
+            let (len, physloc) =
+                crate::sql_json_row::large_marker(&wire.data).map_err(|e| e.to_string())?;
+            let (key, offset, number) = wire_head(&wire)?;
+            let taken = builder.push_streamed(key, offset, number, |sink| {
+                fetch(len, &physloc, sink).map(|()| true)
+            });
+            return match taken {
+                Ok(_) if builder.last_len() != Some(len) => {
+                    Err(Error("key, part or payload size mismatch").to_string())
+                }
+                Ok(_) => Ok(()),
+                Err(StreamFailure::Fill(text) | StreamFailure::Spool(text)) => Err(text),
+            };
+        }
         builder.push(wire_part(row)?)
     })?;
     crate::sql_batch::end(&mut frames, 1, rows)?;
@@ -314,7 +359,7 @@ impl SpoolBuilder {
 
     pub(crate) fn push(&mut self, part: BlobPart) -> Result<(), String> {
         self.check_room()?;
-        if u64::try_from(part.data.len()).map_or(true, |len| len > MAX_BLOB_BYTES) {
+        if u64::try_from(part.data.len()).map_or(true, |len| len > MAX_HELD_BYTES) {
             return Err(Error("payload limit exceeded").to_string());
         }
         let len = u64::try_from(part.data.len()).map_err(|_| "payload size overflow")?;
@@ -332,6 +377,59 @@ impl SpoolBuilder {
             .map_err(|e| e.to_string())?;
         self.at += len;
         Ok(())
+    }
+
+    pub(crate) fn push_streamed<E>(
+        &mut self,
+        key: [u8; 16],
+        offset: u64,
+        number: u64,
+        fill: impl FnOnce(&mut dyn Write) -> Result<bool, E>,
+    ) -> Result<bool, StreamFailure<E>> {
+        self.check_room().map_err(StreamFailure::Spool)?;
+        let mut sink = Counted {
+            inner: &mut self.writer,
+            written: 0,
+            failed: None,
+        };
+        let filled = fill(&mut sink);
+        let Counted {
+            written, failed, ..
+        } = sink;
+        let at = self.at;
+        self.at = self.at.saturating_add(written);
+        if let Some(e) = failed {
+            return Err(StreamFailure::Spool(format!(
+                "binary storage staging file: {e}"
+            )));
+        }
+        if !filled.map_err(StreamFailure::Fill)? {
+            if written != 0 {
+                return Err(StreamFailure::Spool(
+                    Error("a NULL payload with bytes").to_string(),
+                ));
+            }
+            return Ok(false);
+        }
+        if written > MAX_BLOB_BYTES {
+            return Err(StreamFailure::Spool(
+                Error("payload limit exceeded").to_string(),
+            ));
+        }
+        self.index
+            .try_push(Stored {
+                key,
+                offset,
+                number,
+                at,
+                len: written,
+            })
+            .map_err(|e| StreamFailure::Spool(e.to_string()))?;
+        Ok(true)
+    }
+
+    pub(crate) fn last_len(&self) -> Option<u64> {
+        self.index.as_slice().last().map(|stored| stored.len)
     }
 
     pub(crate) fn finish(self, rows: u64) -> Result<Spool, SpoolError> {
@@ -354,6 +452,41 @@ impl SpoolBuilder {
     }
 }
 
+pub(crate) enum StreamFailure<E> {
+    Fill(E),
+    Spool(String),
+}
+
+struct Counted<'a> {
+    inner: &'a mut BufWriter<std::fs::File>,
+    written: u64,
+    failed: Option<std::io::Error>,
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        match self.inner.write(data) {
+            Ok(n) => {
+                self.written = self
+                    .written
+                    .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                Ok(n)
+            }
+            Err(e) => {
+                let again = std::io::Error::new(e.kind(), e.to_string());
+                if self.failed.is_none() && e.kind() != std::io::ErrorKind::Interrupted {
+                    self.failed = Some(e);
+                }
+                Err(again)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Spool {
     pub fn rows(&self) -> u64 {
         self.rows
@@ -371,7 +504,7 @@ impl Spool {
     }
 
     pub fn parts(&mut self, reference: &StorageRef) -> Result<Vec<BlobPart>, SpoolError> {
-        if reference.size > MAX_BLOB_BYTES {
+        if reference.size > MAX_HELD_BYTES {
             return Err(Error("payload limit exceeded").into());
         }
         let mut parts = Vec::new();
@@ -403,15 +536,47 @@ impl Spool {
         Ok(data)
     }
 
-    pub fn finish(&self, source_rows: u64) -> Result<(), Error> {
+    pub fn copy(&mut self, reference: &StorageRef, sink: &mut dyn Write) -> Result<(), SpoolError> {
+        let range = self.range(&reference.key);
+        let stored = match self.index.get(range.clone()).unwrap_or_default() {
+            [only] => *only,
+            _ => return Err(Error("expected exactly one part").into()),
+        };
+        if stored.offset != 0 || stored.number != 0 || stored.len != reference.size {
+            return Err(Error("key, part or payload size mismatch").into());
+        }
+        self.file.seek(SeekFrom::Start(stored.at))?;
+        let mut left = stored.len;
+        let mut buffer = vec![0_u8; 64 * 1024];
+        while left != 0 {
+            let take = usize::try_from(left.min(buffer.len() as u64))
+                .map_err(|_| Error("payload size overflow"))?;
+            let piece = buffer
+                .get_mut(..take)
+                .ok_or(Error("payload size overflow"))?;
+            self.file.read_exact(piece)?;
+            sink.write_all(piece).map_err(SpoolError::Sink)?;
+            left -= take as u64;
+        }
+        let word = self
+            .resolved
+            .get_mut(range.start / 64)
+            .ok_or(Error("storage row outside the index"))?;
+        *word |= 1 << (range.start % 64);
+        Ok(())
+    }
+
+    pub fn finish(&self, source_rows: u64) -> Result<u64, Error> {
         let resolved: u64 = self
             .resolved
             .iter()
             .map(|word| u64::from(word.count_ones()))
             .sum();
-        if self.rows != source_rows || resolved != source_rows {
+        if self.rows != source_rows {
             return Err(Error("unaccounted binary storage rows"));
         }
-        Ok(())
+        source_rows
+            .checked_sub(resolved)
+            .ok_or(Error("more binary storage rows resolved than there are"))
     }
 }

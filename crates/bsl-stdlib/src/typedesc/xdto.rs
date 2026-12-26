@@ -51,7 +51,8 @@ fn write_admission(
     s.account(ex, bytes)
 }
 
-const NS_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+pub(crate) const UNKNOWN: &str = "{#}";
+pub(crate) const NS_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
 
 const REF_KINDS: [&str; 10] = [
     "CatalogRef",
@@ -145,6 +146,24 @@ fn set_types(ex: &mut Execution, clark: &str) -> Result<Option<SetTypes>, Except
     }
 }
 
+pub(crate) fn types_of_set_entry(
+    ex: &mut Execution,
+    clark: &str,
+) -> Result<Vec<TypeId>, Exception> {
+    let local = clark.rsplit_once('}').map_or(clark, |(_, l)| l);
+    if local.contains('.')
+        && let Some(ty) = type_from_qname(ex, clark)
+    {
+        return Ok(vec![ty]);
+    }
+    Ok(set_types(ex, clark)?.map_or_else(Vec::new, |set| set.types))
+}
+
+pub fn types_of_set(ex: &mut Execution, name: &str) -> Result<Option<Vec<TypeId>>, Exception> {
+    let set = set_types(ex, &format!("{{{NS_CONFIG}}}{name}"))?;
+    Ok(set.map(|s| s.types))
+}
+
 fn object_type(
     ex: &mut Execution,
     collection: &str,
@@ -180,17 +199,17 @@ impl XdtoCodec for Description {
             return Err(s.mismatch(ex));
         };
         write_admission(ex, td, s)?;
+        if td.sets().iter().any(|set| set.starts_with(UNKNOWN)) {
+            return Err(ex.error(bsl_vm::HostError::not_implemented(
+                "ОписаниеТипов",
+                "XDTO описания с неизвестным набором типов",
+            )));
+        }
         let mut props = Vec::with_capacity(6);
         let mut types = Vec::with_capacity(td.types().len());
-        let mut of_sets = Vec::new();
-        for set in td.sets() {
-            if let Some(set) = set_types(ex, set)? {
-                of_sets.extend(set.types);
-            }
-        }
-        ex.charge((td.types().len() as u64).saturating_mul(of_sets.len() as u64 + 1))?;
-        for &ty in td.types() {
-            if ty != TypeId::UNDEFINED && !of_sets.contains(&ty) {
+        ex.charge(td.types().len() as u64)?;
+        for &ty in td.written_types() {
+            if ty != TypeId::UNDEFINED {
                 types.push(XdtoData::Value {
                     projection: None,
                     ty: QName::new(crate::xdto::XS, "QName"),
@@ -221,16 +240,23 @@ impl XdtoCodec for Description {
                 .collect();
             props.push(("TypeSet".into(), sets));
         }
+        let (number, string, date, binary) = td.written_qualifiers();
         for (ty, q) in [
-            (TypeId::NUMBER, Qualifier::Number(td.number())),
-            (TypeId::STRING, Qualifier::String(td.string())),
-            (TypeId::DATE, Qualifier::Date(td.date())),
+            (
+                TypeId::NUMBER,
+                Qualifier::Number(number.unwrap_or_default()),
+            ),
+            (
+                TypeId::STRING,
+                Qualifier::String(string.unwrap_or_default()),
+            ),
+            (TypeId::DATE, Qualifier::Date(date.unwrap_or_default())),
             (
                 TypeId::of_catalog(idx("BinaryData")),
-                Qualifier::Binary(td.binary()),
+                Qualifier::Binary(binary.unwrap_or_default()),
             ),
         ] {
-            if td.contains(ty) {
+            if td.written_types().contains(&ty) {
                 props.push((q.id().into(), vec![qualifier_data(q)]));
             }
         }
@@ -278,6 +304,7 @@ impl XdtoCodec for Description {
             types.push(ty);
         }
         let direct = types.len();
+        let mut beside = types.clone();
         let set_entries = prop(props, "TypeSet").unwrap_or_default();
         ex.charge(set_entries.len() as u64)?;
         let mut sets = Vec::new();
@@ -296,6 +323,7 @@ impl XdtoCodec for Description {
             {
                 types.try_reserve(1).map_err(|_| ex.out_of_memory())?;
                 types.push(ty);
+                beside.push(ty);
                 continue;
             }
             if let Some(set) = set_types(ex, lexical)? {
@@ -350,31 +378,28 @@ impl XdtoCodec for Description {
                 }
             }
         }
-        let (number, string, date, binary) = widened(
-            &types[..direct],
-            &patterns,
-            (
-                number.and_then(|q| match q {
-                    Qualifier::Number(q) => Some(q),
-                    _ => None,
-                }),
-                string.and_then(|q| match q {
-                    Qualifier::String(q) => Some(q),
-                    _ => None,
-                }),
-                date.and_then(|q| match q {
-                    Qualifier::Date(q) => Some(q),
-                    _ => None,
-                }),
-                binary.and_then(|q| match q {
-                    Qualifier::Binary(q) => Some(q),
-                    _ => None,
-                }),
-            ),
+        let own = (
+            number.and_then(|q| match q {
+                Qualifier::Number(q) => Some(q),
+                _ => None,
+            }),
+            string.and_then(|q| match q {
+                Qualifier::String(q) => Some(q),
+                _ => None,
+            }),
+            date.and_then(|q| match q {
+                Qualifier::Date(q) => Some(q),
+                _ => None,
+            }),
+            binary.and_then(|q| match q {
+                Qualifier::Binary(q) => Some(q),
+                _ => None,
+            }),
         );
+        let (number, string, date, binary) = widened(&types[..direct], &patterns, own);
         Ok(new_type_description(
             TypeDescription::new(&types, number, string, date, binary, ex.runtime())
-                .with_sets(sets),
+                .with_sets(sets, &beside, own),
         ))
     }
 
@@ -383,7 +408,33 @@ impl XdtoCodec for Description {
     }
 }
 
-type Quals = (
+pub(crate) fn with_type_sets(
+    ex: &mut Execution,
+    mut types: Vec<TypeId>,
+    sets: Vec<String>,
+    own: Quals,
+) -> Result<TypeDescription, Exception> {
+    let direct = types.len();
+    let mut names = Vec::new();
+    let mut patterns = Vec::new();
+    for clark in sets {
+        let Some(set) = set_types(ex, &clark)? else {
+            names.push(clark);
+            continue;
+        };
+        ex.charge(set.types.len() as u64)?;
+        ex.reserve((set.types.len() as u64).saturating_mul(4 * size_of::<TypeId>() as u64))?;
+        types.extend(set.types);
+        names.push(set.name);
+        patterns.extend(set.pattern);
+    }
+    let beside = types.get(..direct).unwrap_or_default();
+    let (number, string, date, binary) = widened(beside, &patterns, own);
+    let td = TypeDescription::new(&types, number, string, date, binary, ex.runtime());
+    Ok(td.with_sets(names, beside, own))
+}
+
+pub type Quals = (
     Option<NumberQualifiers>,
     Option<StringQualifiers>,
     Option<DateQualifiers>,

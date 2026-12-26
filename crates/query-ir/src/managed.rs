@@ -601,6 +601,8 @@ pub(crate) fn type_result(
                     fixed: false,
                 }),
             );
+            (output.value.boolean, output.value.number, output.value.date) =
+                (value.boolean, value.number, value.date);
             output.value.refs = copy(scope, &value.refs)?;
             let count = value
                 .others

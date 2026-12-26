@@ -219,6 +219,7 @@ pub struct RuntimeProcess {
         )>,
     >,
     notice: OnceLock<Notice>,
+    told_roles: Mutex<std::collections::HashSet<brace::Guid>>,
     idle_clock_offset_ns: std::sync::atomic::AtomicU64,
     separation: OnceLock<LogSeparation>,
     extension_logic: yellowcode_core::service::thin::ExtensionLogic,
@@ -333,6 +334,7 @@ impl RuntimeProcess {
                 _jobs: jobs,
                 planner: Mutex::new(planner),
                 notice: OnceLock::new(),
+                told_roles: Mutex::default(),
                 idle_clock_offset_ns: std::sync::atomic::AtomicU64::new(0),
                 separation: OnceLock::new(),
                 extension_logic: yellowcode_core::service::thin::ExtensionLogic::default(),
@@ -625,7 +627,9 @@ impl RuntimeProcess {
     ) -> Result<SessionHandle, Started> {
         let user = self.admit(context, credentials)?;
         let number = self.next_number()?;
-        if let Some(credentials) = credentials {
+        if let Some(credentials) = credentials
+            && self.app.serves(&user)
+        {
             self.rehash(credentials, login, number, app);
         }
         let handle = SessionHandle(opaque_id()?);
@@ -644,6 +648,22 @@ impl RuntimeProcess {
             (Ok(Err(error)), Ok(None), Ok(())) => return Err(error),
             _ => return Err(ProcessError::Internal.into()),
         };
+        let outside = self.app.roles_outside(&user);
+        if !outside.is_empty()
+            && let Some(notice) = self.notice.get()
+            && self
+                .told_roles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(user.uuid)
+        {
+            let ids: Vec<String> = outside.iter().map(ToString::to_string).collect();
+            notice(&format!(
+                "the user {} has roles the configuration does not have, they give it no rights: {}",
+                user.name,
+                ids.join(", ")
+            ));
+        }
         let mut sessions = self.lock();
         if !sessions.accepting {
             return Err(ProcessError::Stopped.into());
@@ -990,7 +1010,10 @@ impl RuntimeProcess {
     ) -> Result<crate::service::ResponseData, WsError> {
         let service = self.ws.service(&request.path)?;
         if request.method == "GET" {
-            self.admit(context, credentials)?;
+            let user = self.admit(context, credentials)?;
+            if !self.app.serves(&user) {
+                return Err(ProcessError::Unauthorized.into());
+            }
             return Ok(ws::page(request)?);
         }
         if service.reuse != "DontUse" {

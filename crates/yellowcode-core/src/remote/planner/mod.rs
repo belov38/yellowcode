@@ -85,13 +85,11 @@ fn arg(ex: &mut Execution, args: &[Arg], i: usize) -> Result<Value, Exception> {
 
 fn parse_default(def: &str, ns: &str, xml: &str) -> X {
     let src = wrapped(def, &[]);
-    let parsed = onec_client::roxmltree::Document::parse(&src)
-        .ok()
-        .and_then(|d| {
-            d.root_element()
-                .first_element_child()
-                .map(|n| X::from_node(n, false))
-        });
+    let parsed = onec_client::xml_tree::parse(&src).ok().and_then(|d| {
+        d.root_element()
+            .first_element_child()
+            .map(|n| X::from_node(n, false))
+    });
     let mut x = parsed.unwrap_or_else(|| X::new("", "d")).renamed(ns, xml);
     x.inherit(ns);
     x
@@ -882,7 +880,7 @@ impl Leaves for VmLeaves {
             Value::String(s) => s.to_string_lossy(),
             _ => String::new(),
         };
-        let doc = onec_client::roxmltree::Document::parse(&text).map_err(|e| {
+        let doc = onec_client::xml_tree::parse(&text).map_err(|e| {
             ex.error(HostError::text(
                 &format!("XML значения планировщика: {e}"),
                 &format!("the XML of a value of a planner: {e}"),

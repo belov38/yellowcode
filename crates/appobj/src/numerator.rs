@@ -286,6 +286,10 @@ pub(crate) struct Token {
 }
 
 impl Token {
+    pub(crate) fn same(&self, other: &Token) -> bool {
+        self.key == other.key && self.order == other.order && self.first == other.first
+    }
+
     pub(crate) fn number(&self) -> u128 {
         self.first
     }
@@ -423,6 +427,7 @@ struct Inner {
     freed: std::collections::HashSet<SeriesKey>,
     pool: HashMap<SeriesKey, VecDeque<Pooled>>,
     pooled: usize,
+    numbered: HashMap<SeriesKey, Vec<Holder>>,
     closed: std::collections::HashSet<SeriesKey>,
 }
 
@@ -817,6 +822,73 @@ impl Numerator {
         self.deletions.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
+    pub(crate) fn failed_write(
+        &self,
+        holder: &Holder,
+        had: Option<&Token>,
+        call: Option<u64>,
+        free: bool,
+    ) {
+        let mut taken = Vec::new();
+        lock(&self.kept).retain(|(t, h, _, _)| {
+            let of_write = h.same(holder) && !had.is_some_and(|x| x.same(t));
+            if of_write {
+                taken.push(t.clone());
+            }
+            !of_write
+        });
+        if !free {
+            return;
+        }
+        let mut state = self.state();
+        for t in &taken {
+            state.give_back(t, (t.first..=t.last).rev(), call, Given::InCall);
+        }
+    }
+
+    pub(crate) fn pool_of(&self, key: SeriesKey) -> Vec<String> {
+        self.state()
+            .pool
+            .get(&key)
+            .map(|q| q.iter().map(Pooled::code).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn drop_pooled(&self, key: SeriesKey, code: &str) {
+        let mut state = self.state();
+        let at = state
+            .pool
+            .get(&key)
+            .and_then(|q| q.iter().position(|p| p.code() == code));
+        if let Some(at) = at {
+            let _ = state.take_pooled(&key, at);
+        }
+    }
+
+    pub(crate) fn note_numbered(&self, key: SeriesKey, holder: Holder) {
+        let mut state = self.state();
+        let all = state.numbered.entry(key).or_default();
+        if all.len() >= 16 && all.len().is_power_of_two() {
+            all.retain(Holder::alive);
+        }
+        all.push(holder);
+    }
+
+    pub(crate) fn number_deleted(&self, key: SeriesKey) {
+        let mut state = self.state();
+        if state
+            .numbered
+            .get(&key)
+            .is_some_and(|all| all.iter().any(Holder::alive))
+        {
+            return;
+        }
+        state.numbered.remove(&key);
+        if let Some(s) = state.series.remove(&key) {
+            state.runs = state.runs.saturating_sub(s.runs.len());
+        }
+    }
+
     pub(crate) fn deletions(&self) -> u64 {
         self.deletions.load(AtomicOrdering::Relaxed)
     }
@@ -959,19 +1031,6 @@ impl Numerator {
             && let Some(m) = &max
         {
             let family = fold(split(m).head);
-            let above_base = |c: &str| {
-                base.as_ref()
-                    .is_none_or(|b| compare(c, b) == Ordering::Greater)
-            };
-            if let Some(q) = state.pool.get_mut(&key) {
-                let before = q.len();
-                q.retain(|p| {
-                    !(p.head_key == family && fold(&p.code()).starts_with(&folded))
-                        || above_base(&p.code())
-                });
-                let dropped = before - q.len();
-                state.pooled = state.pooled.saturating_sub(dropped);
-            }
             let at = state.pool.get(&key).and_then(|q| {
                 q.iter()
                     .enumerate()
@@ -1101,7 +1160,8 @@ impl Numerator {
         if ctx.pool && state.closed.contains(&key) {
             return Err(IssueError::Full);
         }
-        if ctx.pool {
+        let document = ctx.number.is_some();
+        if ctx.pool && !document {
             state.purge(&key, ctx.call);
             if state.unobserved(&key, "") {
                 return Err(IssueError::Unobserved);
@@ -1109,10 +1169,16 @@ impl Numerator {
         }
         let base = in_base().map_err(IssueError::Read)?;
         if ctx.pool
+            && document
+            && let Some(q) = state.pool.get_mut(&key)
+        {
+            q.make_contiguous().sort_by_key(|p| p.n);
+        }
+        if ctx.pool
             && let Some(at) = state.pooled_first(&key, "", "")
             && let Some(p) = state.pool.get(&key).and_then(|q| q.get(at)).cloned()
         {
-            if p.unseen {
+            if p.unseen && !document {
                 return Err(IssueError::Unobserved);
             }
             let _ = state.take_pooled(&key, at);

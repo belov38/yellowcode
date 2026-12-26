@@ -80,6 +80,27 @@ impl HostObject for UnsafeProtection {
     }
 }
 
+pub(crate) fn unsafe_protection(warnings: bool) -> Option<Value> {
+    let ty = catalog().find_type(TYPE)?;
+    let (warnings_id, _) = member_of(catalog(), ty, WARNINGS)?;
+    Some(Value::Object(Rc::new(UnsafeProtection {
+        ty,
+        warnings_id,
+        warnings: Cell::new(warnings),
+        hash: creation_number() as i32,
+    })))
+}
+
+pub(crate) fn protection_of(v: &Value) -> Option<bool> {
+    let o = v.as_object()?;
+    Some(
+        o.as_any()
+            .downcast_ref::<UnsafeProtection>()?
+            .warnings
+            .get(),
+    )
+}
+
 pub(crate) fn register(reg: &mut Registry) {
     let catalog = catalog();
     let Some(ty) = catalog.find_type(TYPE) else {

@@ -13,6 +13,7 @@ pub mod hier;
 pub mod join;
 pub(crate) mod msvc_sort;
 pub mod nested;
+pub(crate) mod portion;
 pub mod present;
 pub mod register;
 pub mod running;

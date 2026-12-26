@@ -1,6 +1,6 @@
 use bsl_vm::{Execution, HostError as VmHostError, Value};
 use ibschema::storage::{StorageMap, TableId};
-use query_exec::{DataSource, ExecEnv};
+use query_exec::{DataSource, ExecEnv, MissingPresentation};
 use query_ir::host::{AccessPolicy, HostError, PresentationInput, SessionValues, TxnId};
 use query_ir::{BindHost, QStr, QValue, StorageBinding};
 use query_syntax::Lang;
@@ -21,6 +21,9 @@ pub trait QueryHost: BindHost {
         Ok(())
     }
     fn schema(&self) -> &query_ir::schema::SchemaOwner;
+    fn several_defined_types(&self) -> std::sync::Arc<std::collections::HashSet<[u8; 16]>> {
+        std::sync::Arc::default()
+    }
     fn storage(&self) -> &StorageBinding;
     fn map(&self) -> &StorageMap;
     fn access(&self) -> &dyn AccessPolicy;
@@ -35,7 +38,7 @@ pub trait QueryHost: BindHost {
         &self,
         _: &mut Execution,
         _: &PresentationInput,
-    ) -> Option<Result<QStr, HostError>> {
+    ) -> Option<Result<MissingPresentation, HostError>> {
         None
     }
     fn lock_for_update(&self, tables: &[TableId]) -> Result<(), HostError>;
@@ -46,6 +49,9 @@ pub trait QueryHost: BindHost {
     fn to_value(&self, ex: &mut Execution, v: &QValue) -> Result<Value, VmHostError>;
     #[allow(clippy::wrong_self_convention)]
     fn from_value(&self, ex: &mut Execution, v: &Value) -> Result<Option<QValue>, VmHostError>;
+    fn lines_table(&self, _: &mut Execution, _: &Value) -> bsl_vm::CallResult<Option<Value>> {
+        Ok(None)
+    }
     fn take_exception(&self) -> Option<bsl_vm::Exception> {
         None
     }
@@ -138,7 +144,10 @@ impl ExecHost for VmExecHost<'_> {
         })?;
         self.host.presentation(&mut ex, p)
     }
-    fn presentation_of_missing(&self, p: &PresentationInput) -> Option<Result<QStr, HostError>> {
+    fn presentation_of_missing(
+        &self,
+        p: &PresentationInput,
+    ) -> Option<Result<MissingPresentation, HostError>> {
         let mut ex = match self.ex.try_borrow_mut() {
             Ok(ex) => ex,
             Err(_) => {

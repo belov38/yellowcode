@@ -127,22 +127,58 @@ fn conjuncts(e: Expr, of_section: &dyn Fn(&Expr) -> bool, out: &mut Vec<Expr>) {
     match e.kind {
         ExprKind::And(v) => v.into_iter().for_each(|x| conjuncts(x, of_section, out)),
         ExprKind::Between { not: false, .. } if of_section(&e) => {
-            conjuncts(between(e), of_section, out);
+            conjuncts(meaning(e), of_section, out);
         }
         _ => out.push(e),
     }
 }
 
-fn between(e: Expr) -> Expr {
-    let ExprKind::Between { l, not, lo, hi } = e.kind else {
-        return e;
-    };
-    let low = boolean(ExprKind::Compare(CmpOp::Ge, l.clone(), lo));
-    let high = boolean(ExprKind::Compare(CmpOp::Le, l, hi));
-    let both = boolean(ExprKind::And(vec![low, high]));
-    match not {
-        true => boolean(ExprKind::Not(Box::new(both))),
-        false => both,
+fn meaning(e: Expr) -> Expr {
+    let negated = |kind| boolean(ExprKind::Not(Box::new(boolean(kind))));
+    match e.kind {
+        ExprKind::Between { l, not, lo, hi } => {
+            let low = boolean(ExprKind::Compare(CmpOp::Ge, l.clone(), lo));
+            let high = boolean(ExprKind::Compare(CmpOp::Le, l, hi));
+            let both = ExprKind::And(vec![low, high]);
+            match not {
+                true => negated(both),
+                false => boolean(both),
+            }
+        }
+        ExprKind::InList {
+            l,
+            not: true,
+            hierarchy,
+            rhs,
+        } => negated(ExprKind::InList {
+            l,
+            not: false,
+            hierarchy,
+            rhs,
+        }),
+        ExprKind::InQuery {
+            l,
+            not: true,
+            hierarchy,
+            q,
+        } => negated(ExprKind::InQuery {
+            l,
+            not: false,
+            hierarchy,
+            q,
+        }),
+        ExprKind::Like {
+            l,
+            not: true,
+            pat,
+            esc,
+        } => negated(ExprKind::Like {
+            l,
+            not: false,
+            pat,
+            esc,
+        }),
+        kind => Expr { kind, ty: e.ty },
     }
 }
 
@@ -615,7 +651,7 @@ impl Pass<'_> {
         if Self::reads(&e, sections).is_empty() {
             return Ok(e);
         }
-        let e = between(e);
+        let e = meaning(e);
         let ty = e.ty.clone();
         let kind = match e.kind {
             ExprKind::And(_) => {

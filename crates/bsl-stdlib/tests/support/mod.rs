@@ -77,10 +77,25 @@ pub fn env_compat(compat: CompatMode) -> Arc<dyn SessionEnv> {
     env_full("ru_RU", Lang::Ru, "ru", compat)
 }
 
+pub fn env_on(y: u32, m: u32, d: u32) -> Arc<dyn SessionEnv> {
+    let now = BslDate::from_parts(y, m, d, 0, 0, 0).expect("valid date");
+    env_at(now, "ru_RU", Lang::Ru, "ru", CompatMode::DontUse)
+}
+
 fn env_full(locale: &str, lang: Lang, config: &str, compat: CompatMode) -> Arc<dyn SessionEnv> {
     let now = BslDate::from_parts(2025, 1, 15, 0, 0, 0)
         .expect("valid date")
         .add_seconds(&Number::parse("0.5").expect("number"));
+    env_at(now, locale, lang, config, compat)
+}
+
+fn env_at(
+    now: BslDate,
+    locale: &str,
+    lang: Lang,
+    config: &str,
+    compat: CompatMode,
+) -> Arc<dyn SessionEnv> {
     Arc::new(TestEnv {
         locale: locale.into(),
         lang,

@@ -170,6 +170,10 @@ fn hash_single_column(col: &Column, v: &QValue) -> u32 {
         },
         ColRole::Number => match v {
             QValue::Number(n) => hv_numeric(n),
+            QValue::SysEnum(t, i) => hv_numeric(&Number::from_scaled_i64(
+                i64::from(query_ir::value::sys_enum_number(*t, *i)),
+                0,
+            )),
             _ => 0,
         },
         ColRole::DateTime => match v {

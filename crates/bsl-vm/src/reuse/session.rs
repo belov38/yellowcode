@@ -161,7 +161,8 @@ fn save(ex: &mut Execution) -> Result<ReuseStore, Exception> {
     };
     let scratch =
         (roots.capacity() * size_of::<Value>()) as u64 + roots.iter().map(value_bytes).sum::<u64>();
-    memory::transfer(ex, scratch, true, |visit| store.retained_memory(visit))?;
+    let live = ex.measures_memory();
+    memory::transfer(ex, scratch, live, |visit| store.retained_memory(visit))?;
     store.bytes = memory::transfer(ex, scratch, false, |visit| store.retained_memory(visit))?;
     Ok(store)
 }
@@ -243,6 +244,10 @@ fn load(ex: &mut Execution, store: &ReuseStore) -> Result<(), Exception> {
                 expires: Some(entry.expires),
             },
         );
+        ex.request_reuse.expires_at(entry.expires);
+    }
+    if !ex.measures_memory() {
+        return Ok(());
     }
     memory::transfer(
         ex,

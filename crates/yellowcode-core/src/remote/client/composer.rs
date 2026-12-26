@@ -245,7 +245,7 @@ fn additional_properties(
     section: &str,
 ) -> VmValue {
     let wrapped_doc = wrap_xml(raw);
-    let Ok(doc) = Document::parse(&wrapped_doc) else {
+    let Ok(doc) = onec_client::xml_tree::parse(&wrapped_doc) else {
         return bsl_stdlib::new_structure(Vec::new());
     };
     let sec = doc
@@ -537,7 +537,7 @@ fn find_settings_child<'a, 'i>(doc: &'a Document<'i>, child: &str) -> Option<Nod
 
 fn find_param_item(raw: &str, id: &str) -> Option<VmValue> {
     let wrapped = wrap_xml(raw);
-    let doc = Document::parse(&wrapped).ok()?;
+    let doc = onec_client::xml_tree::parse(&wrapped).ok()?;
     let dp = find_settings_child(&doc, "dataParameters")?;
     let target = fold_name(id);
     for item in dp
@@ -571,7 +571,7 @@ fn find_param_item(raw: &str, id: &str) -> Option<VmValue> {
 
 fn filter_is_empty(raw: &str) -> bool {
     let wrapped = wrap_xml(raw);
-    let Ok(doc) = Document::parse(&wrapped) else {
+    let Ok(doc) = onec_client::xml_tree::parse(&wrapped) else {
         return false;
     };
     if !doc
@@ -588,7 +588,7 @@ fn filter_is_empty(raw: &str) -> bool {
 
 fn find_filter_item(raw: &str, id: &str) -> Option<VmValue> {
     let wrapped = wrap_xml(raw);
-    let doc = Document::parse(&wrapped).ok()?;
+    let doc = onec_client::xml_tree::parse(&wrapped).ok()?;
     let flt = find_settings_child(&doc, "filter")?;
     for item in flt
         .descendants()

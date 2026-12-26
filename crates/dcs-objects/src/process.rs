@@ -321,7 +321,7 @@ fn compute(ex: &mut Execution, plan: &Plan) -> CallResult<Charts> {
             for row in &records {
                 let v = row.get(si).cloned().unwrap_or(Value::Undefined);
                 match &series_value {
-                    Some((known, _)) if bsl_vm::ops::equal(known, &v) => {}
+                    Some((known, _)) if crate::table::same_group(known, &v) => {}
                     Some(_) => {
                         return Err(HostError::not_implemented(
                             "ПроцессорКомпоновкиДанных",
@@ -350,7 +350,7 @@ fn compute(ex: &mut Execution, plan: &Plan) -> CallResult<Charts> {
             let g = row.get(gi).cloned().unwrap_or(Value::Undefined);
             let k = match points
                 .iter()
-                .position(|(v, _, _)| bsl_vm::ops::equal(v, &g))
+                .position(|(v, _, _)| crate::table::same_group(v, &g))
             {
                 Some(k) => k,
                 None => {

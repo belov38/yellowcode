@@ -523,7 +523,7 @@ clearEvents=\"true\"/>",
 }
 
 fn form_prop(text: &str, name: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(text).ok()?;
+    let doc = xml_tree::parse(text).ok()?;
     doc.root_element()
         .children()
         .find(|n| n.tag_name().name() == name)
@@ -1364,14 +1364,10 @@ pub(crate) fn update_user_settings_elchs(
     ) {
         return Ok(None);
     }
-    if let Some((_, handler)) = o
-        .events
-        .iter()
-        .find(|(ev, _)| ev == "OnUpdateUserSettingSetAtServer")
-    {
+    if let Some(handler) = o.form.form.handler("OnUpdateUserSettingSetAtServer") {
         let std_place = bsl_vm::Place::temp(Value::Bool(true));
         o.form
-            .call(ex, handler, &mut [Arg::Place(std_place.clone())])
+            .call(ex, &handler, &mut [Arg::Place(std_place.clone())])
             .map_err(|e| QueryError::Code(super::exc_text(&e)))?;
         if matches!(std_place.temp_value(), Some(Value::Bool(false))) {
             return Ok(None);

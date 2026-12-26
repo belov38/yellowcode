@@ -95,7 +95,7 @@ pub(super) fn home_tab_title_85(cfg: &Configuration) -> Option<String> {
     let (_, guid_str) = home_form_ids(cfg).into_iter().next()?;
     let id = brace::Guid::parse(&guid_str)?;
     if let Some(xml) = crate::proto::descr::form_xml_text(cfg, id)
-        && let Ok(doc) = roxmltree::Document::parse(&xml)
+        && let Ok(doc) = xml_tree::parse(&xml)
     {
         let root = doc.root_element();
         let show_title = root
@@ -837,7 +837,7 @@ fn list_command_title(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
 }
 
 fn free_search_string(text: &str, table: &str) -> bool {
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return false;
     };
     doc.descendants()
@@ -1468,7 +1468,7 @@ fn list_refs(raw: &str) -> Option<Vec<onec_client::Ref>> {
          xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" \
          xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">{raw}</r>"
     );
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let v = doc.root_element().first_element_child()?;
     v.children().find(|n| n.has_tag_name((CORE, "valueType")))?;
     v.children()
@@ -1594,7 +1594,7 @@ fn fdom_text(raw: &str) -> Option<String> {
         "<r xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
          xmlns:xsi=\"{XSI}\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">{raw}</r>"
     );
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let document = doc
         .descendants()
         .find(|n| n.has_tag_name((FDI, "document")))?;
@@ -1926,7 +1926,7 @@ fn raw_list_items(raw: &str) -> Option<(bool, Vec<(Value, String)>)> {
          xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" \
          xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">{raw}</r>"
     );
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let v = doc.root_element().first_element_child()?;
     let value_type = v.children().find(|n| n.has_tag_name((CORE, "valueType")))?;
     let typed = value_type.children().any(|n| n.is_element());
@@ -2039,7 +2039,7 @@ fn formatted_value_text(view: &FormView, path: &str) -> Option<String> {
          xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:xsi=\"{XSI}\" \
          xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">{raw}</r>"
     );
-    if let Ok(doc) = roxmltree::Document::parse(&text)
+    if let Ok(doc) = xml_tree::parse(&text)
         && let Some(v) = doc.root_element().first_element_child()
     {
         let ty = v.attribute((XSI, "type"))?;
@@ -2155,7 +2155,7 @@ fn type_description_text(p: &Presenter<'_>, view: &FormView, path: &str) -> Opti
          xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" \
          xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">{raw}</r>"
     );
-    let doc = roxmltree::Document::parse(&wrapped).ok()?;
+    let doc = xml_tree::parse(&wrapped).ok()?;
     let mut parts = Vec::new();
     for node in doc
         .root_element()
@@ -2222,7 +2222,7 @@ fn user_setting_text(view: &FormView, path: &str) -> Option<String> {
          xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
          xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\">{raw}</w>"
     );
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let local = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
     let settings = doc.descendants().find(|n| local(n, "userSettings"))?;
     let top: Vec<_> = settings.children().filter(|n| local(n, "item")).collect();
@@ -2468,185 +2468,8 @@ fn standard_period_text(variant: &str, start: Option<&str>, end: Option<&str>) -
     }
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = i64::from((m + 9) % 12);
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, d)
-}
-
-fn days_in_month(y: i64, m: u32) -> u32 {
-    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    (days_from_civil(ny, nm, 1) - days_from_civil(y, m, 1)) as u32
-}
-
-fn add_months_day(z: i64, delta: i64) -> i64 {
-    let (y, m, d) = civil_from_days(z);
-    let idx = y * 12 + i64::from(m) - 1 + delta;
-    let ny = idx.div_euclid(12);
-    let nm = (idx.rem_euclid(12) + 1) as u32;
-    days_from_civil(ny, nm, d.min(days_in_month(ny, nm)))
-}
-
-#[derive(Clone, Copy)]
-enum PeriodUnit {
-    Week,
-    TenDays,
-    Month,
-    Quarter,
-    HalfYear,
-    Year,
-}
-
-impl PeriodUnit {
-    fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "Week" => Self::Week,
-            "TenDays" => Self::TenDays,
-            "Month" => Self::Month,
-            "Quarter" => Self::Quarter,
-            "HalfYear" => Self::HalfYear,
-            "Year" => Self::Year,
-            _ => return None,
-        })
-    }
-    fn months(self) -> Option<i64> {
-        match self {
-            Self::Month => Some(1),
-            Self::Quarter => Some(3),
-            Self::HalfYear => Some(6),
-            Self::Year => Some(12),
-            Self::Week | Self::TenDays => None,
-        }
-    }
-    fn beg(self, z: i64) -> i64 {
-        let (y, m, d) = civil_from_days(z);
-        match self {
-            Self::Week => z - (z + 3).rem_euclid(7),
-            Self::TenDays => days_from_civil(
-                y,
-                m,
-                if d <= 10 {
-                    1
-                } else if d <= 20 {
-                    11
-                } else {
-                    21
-                },
-            ),
-            Self::Month => days_from_civil(y, m, 1),
-            Self::Quarter => days_from_civil(y, ((m - 1) / 3) * 3 + 1, 1),
-            Self::HalfYear => days_from_civil(y, ((m - 1) / 6) * 6 + 1, 1),
-            Self::Year => days_from_civil(y, 1, 1),
-        }
-    }
-    fn end(self, z: i64) -> i64 {
-        let (y, m, d) = civil_from_days(z);
-        match self {
-            Self::Week => self.beg(z) + 6,
-            Self::TenDays => days_from_civil(
-                y,
-                m,
-                if d <= 10 {
-                    10
-                } else if d <= 20 {
-                    20
-                } else {
-                    days_in_month(y, m)
-                },
-            ),
-            Self::Month => days_from_civil(y, m, days_in_month(y, m)),
-            Self::Quarter => {
-                let em = ((m - 1) / 3) * 3 + 3;
-                days_from_civil(y, em, days_in_month(y, em))
-            }
-            Self::HalfYear => {
-                let em = if m <= 6 { 6 } else { 12 };
-                days_from_civil(y, em, days_in_month(y, em))
-            }
-            Self::Year => days_from_civil(y, 12, 31),
-        }
-    }
-}
-
-fn relative_period_days(variant: &str, ref_day: i64) -> Option<(i64, i64)> {
-    match variant {
-        "Today" => return Some((ref_day, ref_day)),
-        "Yesterday" => return Some((ref_day - 1, ref_day - 1)),
-        "Tomorrow" => return Some((ref_day + 1, ref_day + 1)),
-        "Last7Days" => return Some((ref_day - 6, ref_day)),
-        "Next7Days" => return Some((ref_day, ref_day + 6)),
-        "Month" => return Some((add_months_day(ref_day + 1, -1), ref_day)),
-        _ => {}
-    }
-    if let Some(u) = variant.strip_prefix("This").and_then(PeriodUnit::parse) {
-        return Some((u.beg(ref_day), u.end(ref_day)));
-    }
-    if let Some(u) = variant
-        .strip_prefix("FromBeginningOfThis")
-        .and_then(PeriodUnit::parse)
-    {
-        return Some((u.beg(ref_day), ref_day));
-    }
-    if let Some(u) = variant
-        .strip_prefix("TillEndOfThis")
-        .and_then(PeriodUnit::parse)
-    {
-        return Some((ref_day, u.end(ref_day)));
-    }
-    for (prefix, sign) in [("Last", -1i64), ("Next", 1i64)] {
-        let Some(rest) = variant.strip_prefix(prefix) else {
-            continue;
-        };
-        let (unit, till) = match ["TillSameWeekDay", "TillSameDayNumber", "TillSameDate"]
-            .iter()
-            .find_map(|s| rest.strip_suffix(s))
-        {
-            Some(u) => (PeriodUnit::parse(u)?, true),
-            None => (PeriodUnit::parse(rest)?, false),
-        };
-        let shifted = match unit {
-            PeriodUnit::Week => ref_day + sign * 7,
-            PeriodUnit::TenDays => {
-                if sign < 0 {
-                    unit.beg(ref_day) - 1
-                } else {
-                    unit.end(ref_day) + 1
-                }
-            }
-            _ => add_months_day(ref_day, sign * unit.months()?),
-        };
-        let start = unit.beg(shifted);
-        if !till {
-            return Some((start, unit.end(shifted)));
-        }
-        let end = match unit.months() {
-            Some(_) => shifted,
-            None => (start + (ref_day - unit.beg(ref_day))).min(unit.end(start)),
-        };
-        return Some((start, end));
-    }
-    None
-}
-
-fn format_bound_day(z: i64, is_end: bool) -> String {
-    let (y, m, d) = civil_from_days(z);
+fn format_bound_day(day: bsl_stdlib::YearMonthDay, is_end: bool) -> String {
+    let (y, m, d) = day;
     if is_end {
         format!("{d:02}.{m:02}.{y:04} 23:59:59")
     } else {
@@ -2673,8 +2496,7 @@ fn period_bound_text(
             format!("{d} 0:00:00")
         });
     }
-    let ref_day = days_from_civil(today.0, today.1, today.2);
-    let (s, e) = relative_period_days(variant, ref_day)?;
+    let (s, e) = bsl_stdlib::standard_period_days(variant, today)?;
     Some(format_bound_day(if is_end { e } else { s }, is_end))
 }
 
@@ -2747,7 +2569,7 @@ fn raw_period(raw: &str) -> Option<onec_client::Period> {
         "<w xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
          xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{raw}</w>"
     );
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let v = doc.root_element().first_element_child()?;
     let part = |name: &str| {
         v.children()
@@ -2834,7 +2656,7 @@ fn ca_unused(n: roxmltree::Node<'_, '_>) -> bool {
 
 fn hidden_cells(text: &str) -> Vec<HiddenCells> {
     let mut out = Vec::new();
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return out;
     };
     for ca in doc
@@ -2929,7 +2751,7 @@ fn cell_hidden(
 
 fn group_props(text: &str) -> std::collections::HashMap<String, (Option<String>, bool)> {
     let mut out = std::collections::HashMap::new();
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return out;
     };
     for g in doc.descendants().filter(|n| n.has_tag_name("UsualGroup")) {
@@ -5651,7 +5473,7 @@ pub(super) fn opening_mode(cfg: &Configuration, name: &str) -> Option<String> {
             .map(|f| f.id)
     })?;
     let text = crate::proto::descr::form_xml_text(cfg, id)?;
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     doc.root_element()
         .children()
         .find(|n| n.tag_name().name() == "WindowOpeningMode")
@@ -5682,7 +5504,7 @@ fn writes_constants(cfg: &Configuration, name: &str) -> bool {
     let Some(text) = form_text(cfg, name) else {
         return false;
     };
-    let Ok(doc) = roxmltree::Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return false;
     };
     let main = |a: &roxmltree::Node| {

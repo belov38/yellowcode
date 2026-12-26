@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use crate::value::Value;
 use crate::xml;
@@ -27,7 +27,7 @@ const VAL_DEPTH: usize = 4;
 
 pub(super) fn settings_val(raw: &str, name: &str, ty: &str) -> Result<Option<String>, String> {
     let wrapped = format!("<r {ANSWER_PREFIXES}>{raw}</r>");
-    let doc = Document::parse(&wrapped).map_err(|e| format!("the value of the composer: {e}"))?;
+    let doc = xml_tree::parse(&wrapped).map_err(|e| format!("the value of the composer: {e}"))?;
     let Some(el) = doc.root_element().descendants().find(|n| {
         n.is_element()
             && n.tag_name().name() == name

@@ -1144,7 +1144,7 @@ fn chart_body(ex: &mut Execution, v: &Value, p: &str) -> Option<String> {
 }
 
 fn trendline_xml(xml: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(xml).ok()?;
+    let doc = xml_tree::parse(xml).ok()?;
     let tl = doc
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "trendLine")?;
@@ -1213,7 +1213,7 @@ fn write_node(out: &mut String, n: roxmltree::Node<'_, '_>) -> Option<()> {
 }
 
 fn scale_children(xml: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(xml).ok()?;
+    let doc = xml_tree::parse(xml).ok()?;
     let mut out = String::new();
     for c in doc.root_element().children().filter(|c| c.is_element()) {
         write_node(&mut out, c)?;
@@ -1226,7 +1226,7 @@ fn label_orientation(xml: &str) -> Option<String> {
 }
 
 fn scale_text(xml: &str, name: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(xml).ok()?;
+    let doc = xml_tree::parse(xml).ok()?;
     doc.root_element()
         .children()
         .find(|c| c.is_element() && c.tag_name().name() == name)

@@ -17,6 +17,7 @@ bsl-vm = { path = "../bsl-vm" }
 bsl-stdlib = { path = "../bsl-stdlib" }
 bsl-prim = { path = "../bsl-prim" }
 platform-catalog = { path = "../platform-catalog" }
+xml-tree = { path = "../xml-tree" }
 
 [lints.clippy]
 dbg_macro = "warn"

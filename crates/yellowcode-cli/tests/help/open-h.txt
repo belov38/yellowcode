@@ -2,27 +2,10 @@ exit 0
 --- stdout
 Открыть источник в окне приложения (yellowcode-desktop)
 
-Usage: yellowcode open [OPTIONS] [SOURCE]
+yellowcode open [OPTIONS] [SOURCE]
 
-Arguments:
-  [SOURCE]  Что открыть: CF, DT, файл 1Cv8.1CD или каталог базы
+  yellowcode open demo.cf
+Нужен пакет с приложением — https://yellowcode.dev/start/install/
 
-Options:
-      --lang <LANG>                  Язык интерфейса [possible values: ru, en]
-      --platform-build <BUILD>       Точная версия эмулируемой платформы (не режим совместимости конфигурации) [default: 8.5.1.1529]
-      --names <NAMES>                Готовая выгрузка конфигурации в XML для проверки модулей; без параметра приложение делает её само
-      --progress <MODE>              Ход работы в stderr: auto — строка на терминале, always — строки для журнала, never — без него (по умолчанию переменная YELLOWCODE_PROGRESS, иначе auto) [possible values: auto, always, never]
-      --memory-limit <MEMORY_LIMIT>  Бюджет памяти на чтение конфигурации из DT; память самой модели расходуется сверх него
-      --smoke                        Проверочный запуск: открыть источник и выйти
-  -h, --help                         Print help
-
-Примеры:
-  # Открыть конфигурацию
-  yellowcode open configuration.cf
-
-  # Открыть файловую базу с английским интерфейсом
-  yellowcode open base --lang en
-
-  # Открыть DT, выделив 3 ГиБ на чтение конфигурации
-  yellowcode open backup.dt --memory-limit 3GiB
+Все параметры и примеры — yellowcode open --help
 --- stderr

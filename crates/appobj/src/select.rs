@@ -99,7 +99,7 @@ fn cant_order() -> HostError {
     l5(keys::CANT_ORDER_BY_THIS_FIELD, &[])
 }
 
-fn wrong_attribute() -> HostError {
+pub(crate) fn wrong_attribute() -> HostError {
     l5(keys::WRONG_ATTRIBUTE, &[])
 }
 

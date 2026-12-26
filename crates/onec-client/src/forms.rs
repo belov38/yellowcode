@@ -161,11 +161,7 @@ impl<R: RandomSource> Session<R> {
         let mut views = Vec::with_capacity(runs.len());
         let mut kept = Vec::new();
         for r in runs {
-            let locked = r.view().calls.iter().any(|c| {
-                c.method == "form::forceLockProperties"
-                    && matches!(c.outcome, crate::formcall::CallOutcome::Done { .. })
-            });
-            if locked && self.closes.is_some() {
+            if r.locked() && self.closes.is_some() {
                 let closes = self.closes.take();
                 views.extend(self.forms_close_at_once(vec![r]));
                 self.closes = closes;

@@ -158,7 +158,7 @@ pub(super) fn is_planner_field(f: &onec_client::FormField) -> bool {
 
 pub(super) fn of_raw(raw: &str) -> Option<VmValue> {
     let text = planner::xml::wrapped(raw, &[]);
-    let doc = onec_client::roxmltree::Document::parse(&text).ok()?;
+    let doc = onec_client::xml_tree::parse(&text).ok()?;
     let v = doc.root_element().first_element_child()?;
     Some(planner::from_xml(Rc::new(ClientLeaves), v))
 }

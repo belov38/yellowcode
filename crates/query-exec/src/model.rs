@@ -400,7 +400,7 @@ fn totals_spec_capacity(
                 bytes,
                 size_vec(
                     cap(hier.keys.len(), hier.keys.capacity()),
-                    std::mem::size_of::<Option<(ibschema::storage::FieldId, bool)>>(),
+                    std::mem::size_of::<Option<query_ir::totals::HierKey>>(),
                 )?,
             )?;
         }
@@ -1575,7 +1575,7 @@ pub fn key_bound(v: &QValue) -> u64 {
         QValue::Uuid(_) => 16,
         QValue::Ref { .. } => 20,
         QValue::Binary(b) | QValue::Storage(b) => b.len() as u64,
-        QValue::Type(t) => 64 + 40 * (t.refs.len() + t.others.len()) as u64,
+        QValue::Type(_) => 5,
         QValue::SysEnum(..) => 6,
         QValue::PointInTime(_) => 30,
         QValue::Boundary(b) => 1 + key_bound(&b.point),

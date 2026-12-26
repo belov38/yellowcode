@@ -218,6 +218,14 @@ pub struct Intercept {
 }
 
 impl ExtensionFacts {
+    pub fn intercepts_on_server(&self) -> bool {
+        !self.intercepts.is_empty()
+            || self
+                .adopted_forms
+                .iter()
+                .any(|f| form_intercepts_on_server(&f.source))
+    }
+
     fn leaves_unchanged(&self, top: &ExtensionTop) -> bool {
         let same = |kind: &str, object: &str| kind == top.kind && object == top.name;
         let changed = match &self.structure {
@@ -537,16 +545,7 @@ fn collect(
         {
             let module = module.map_err(|e| format!("{kind}.{name}: {e}"))?;
             let path = format!("{kind}.{name}.{}", module.name());
-            let text = match module.read() {
-                Ok(text) => text,
-                Err(e) if matches!(e.source, ModuleReadFailure::NoSource) => {
-                    return Err(format!("{path}: the module keeps no source text"));
-                }
-                Err(e) => return Err(format!("{path}: {e}")),
-            };
-            let text = std::str::from_utf8(text.as_ref())
-                .map_err(|_| format!("{path}: the module text is not UTF-8"))?;
-            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+            let text = &*module_text(&module, &path)?;
             if module.name() == "ManagerModule" {
                 keep_manager(
                     &mut managers,
@@ -575,22 +574,36 @@ fn collect(
                     (MAX_MANAGERS, MAX_MANAGER_BYTES),
                 );
             }
-            for (annotation, method, target) in
-                scan_intercepts(text).map_err(|why| format!("{path}: {why}"))?
-            {
-                if facts.intercepts.len() == MAX_INTERCEPTS {
-                    return Err(format!("more than {MAX_INTERCEPTS} intercepts"));
-                }
-                facts.intercepts.push(Intercept {
-                    module: path.clone(),
-                    annotation,
-                    method,
-                    target,
-                });
-            }
+            keep_intercepts(&mut facts.intercepts, &path, text)?;
         }
     }
     drop(objects);
+    let root_modules = root
+        .modules(&source, budget)
+        .map_err(|e| format!("the root of the extension: {e}"))?;
+    for module in root_modules {
+        let module = module.map_err(|e| format!("the extension: {e}"))?;
+        let name = module.name();
+        if !matches!(name, "SessionModule" | "ManagedApplicationModule") {
+            continue;
+        }
+        let text = module_text(&module, name)?;
+        if name == "SessionModule" {
+            keep_intercepts(&mut facts.intercepts, name, &text)?;
+        }
+        keep_module(
+            &mut modules,
+            &mut module_bytes,
+            ModuleSource {
+                entry_id: root.manifest().root_id,
+                kind: ROOT_KIND.to_string(),
+                object: String::new(),
+                module: name.to_string(),
+                text,
+            },
+            (MAX_MANAGERS, MAX_MANAGER_BYTES),
+        );
+    }
     let names: Vec<String> = root
         .manifest()
         .entries
@@ -904,6 +917,41 @@ fn keep_manager(
     }
 }
 
+fn module_text(
+    module: &mdconf::extension_objects::ExtensionModule<'_>,
+    path: &str,
+) -> Result<String, String> {
+    let text = match module.read() {
+        Ok(text) => text,
+        Err(e) if matches!(e.source, ModuleReadFailure::NoSource) => {
+            return Err(format!("{path}: the module keeps no source text"));
+        }
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    let text = std::str::from_utf8(text.as_ref())
+        .map_err(|_| format!("{path}: the module text is not UTF-8"))?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_string())
+}
+
+fn keep_intercepts(list: &mut Vec<Intercept>, path: &str, text: &str) -> Result<(), String> {
+    for (annotation, method, target) in
+        scan_intercepts(text).map_err(|why| format!("{path}: {why}"))?
+    {
+        if list.len() == MAX_INTERCEPTS {
+            return Err(format!("more than {MAX_INTERCEPTS} intercepts"));
+        }
+        list.push(Intercept {
+            module: path.to_string(),
+            annotation,
+            method,
+            target,
+        });
+    }
+    Ok(())
+}
+
+pub const ROOT_KIND: &str = "Configuration";
+
 const BORROWED_MODULES: [&str; 4] = [
     "Module",
     "ObjectModule",
@@ -1193,6 +1241,34 @@ fn is_ident_char(c: char) -> bool {
 
 fn fold(s: &str) -> String {
     s.chars().flat_map(char::to_lowercase).collect()
+}
+
+fn form_intercepts_on_server(text: &str) -> bool {
+    let (mut client, mut intercept) = (false, false);
+    for line in text.lines() {
+        let t = line.trim_start().trim_start_matches('\u{feff}');
+        if let Some(rest) = t.strip_prefix('&') {
+            let word: String = rest.chars().take_while(|c| c.is_alphanumeric()).collect();
+            match word.to_lowercase().as_str() {
+                "наклиенте" | "atclient" => client = true,
+                "перед"
+                | "before"
+                | "после"
+                | "after"
+                | "вместо"
+                | "around"
+                | "изменениеиконтроль"
+                | "changeandvalidate" => intercept = true,
+                _ => {}
+            }
+        } else if !t.is_empty() && !t.starts_with("//") {
+            if intercept && !client {
+                return true;
+            }
+            (client, intercept) = (false, false);
+        }
+    }
+    false
 }
 
 pub fn scan_intercepts(text: &str) -> Result<Vec<(&'static str, String, String)>, String> {

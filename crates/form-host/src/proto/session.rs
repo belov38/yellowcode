@@ -1031,15 +1031,29 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
     let mut in_method = false;
     let mut pending: Option<bool> = None;
     let mut out = String::with_capacity(text.len());
-    for (i, (line, end)) in source_lines(text).into_iter().enumerate() {
+    let lines = source_lines(text);
+    for (i, (line, end)) in lines.iter().enumerate() {
         if blanked.get(i).copied().unwrap_or(false) {
             if keep || !in_method {
-                out.push_str(&line);
+                out.push_str(line);
             }
-            out.push_str(&end);
+            out.push_str(end);
             continue;
         }
         let t = line.trim().trim_start_matches('\u{feff}').to_lowercase();
+        if t == "&ignore" {
+            let of_part = lines
+                .iter()
+                .skip(i + 1)
+                .map(|(l, _)| l.trim().to_lowercase())
+                .take_while(|l| l.starts_with('&'))
+                .any(|l| want.contains(&&*l));
+            if of_part {
+                out.push_str(line);
+            }
+            out.push_str(end);
+            continue;
+        }
         let starts = t.starts_with("процедура ")
             || t.starts_with("функция ")
             || t.starts_with("procedure ")
@@ -1078,10 +1092,10 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
             if line[indent..].starts_with("//") {
                 out.push_str(&line[..indent]);
             } else {
-                out.push_str(&line);
+                out.push_str(line);
             }
         }
-        out.push_str(&end);
+        out.push_str(end);
         if t.starts_with("конецпроцедуры")
             || t.starts_with("конецфункции")
             || t.starts_with("endprocedure")
@@ -1151,6 +1165,24 @@ fn parse_md_module_id(id: &str) -> Option<(brace::Guid, &str, Option<&str>)> {
         Some(ext_val)
     };
     Some((guid, prop, ext))
+}
+
+pub(crate) fn form_source(cfg: &Configuration, id: brace::Guid) -> Option<String> {
+    let source = cfg.objects.iter().find_map(|o| {
+        if o.kind == MdKind::CommonForm && o.id == id {
+            return o
+                .modules
+                .iter()
+                .find(|m| m.kind == ModuleKind::FormModule)
+                .map(|m| &m.source[..]);
+        }
+        o.forms
+            .iter()
+            .find(|f| f.kind == SubKind::Form && f.id == id)
+            .and_then(|f| f.module.as_ref())
+            .map(|m| &m.source[..])
+    })?;
+    Some(String::from_utf8_lossy(source).into_owned())
 }
 
 pub fn form_module_src(cfg: &Configuration, id: &str) -> Option<Vec<u8>> {

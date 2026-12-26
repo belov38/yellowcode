@@ -69,6 +69,7 @@ pub struct AccountingTurnoversL {
     pub period: Option<FieldId>,
     pub recorder: Option<AccountingTurnoversRecorderL>,
     pub line: Option<FieldId>,
+    pub zero_row: bool,
 }
 
 impl AccountingTurnoversL {
@@ -1707,6 +1708,8 @@ impl TurnoversInputs<'_> {
         };
         let line = if need_line {
             Some(Self::resolve_line_field(main_info)?)
+        } else if periodicity == Periodicity::Recorder {
+            main_info.field_by_std(StdField::PeriodAdjustment)
         } else {
             None
         };
@@ -1901,6 +1904,7 @@ impl Lower<'_> {
                 (PeriodField::Unit(kw), _) => cut(begin(*kw, PExpr::Col(raw::PERIOD as u16))),
                 (PeriodField::Recorder, _) => PExpr::Col(raw::RECORDER as u16),
                 (PeriodField::LineNumber, _) => PExpr::Col(raw::LINE as u16),
+                (PeriodField::Adjustment, _) => return Err(later("Q6b-TurnoversPeriodFields")),
             };
             let col = p16(keys.len() as i64)?;
             keys.push(expr);
@@ -1909,6 +1913,10 @@ impl Lower<'_> {
                     .get_mut(usize::from(output.0))
                     .ok_or_else(|| fatal("period projection offset"))? = PExpr::Col(col);
             }
+        }
+        let has = |field| used_period.iter().any(|(_, p)| *p == field);
+        if line.is_some() && !has(PeriodField::LineNumber) {
+            keys.push(PExpr::Col(raw::LINE as u16));
         }
         if account_outer {
             let col = p16(keys.len() as i64)?;
@@ -1944,6 +1952,7 @@ impl Lower<'_> {
             }
         }
         let agg_keys = keys.len();
+        let resource_outputs: Vec<[QFieldId; 3]> = resources.iter().map(|r| r.outputs).collect();
         let mut aggs = Vec::with_capacity(resources.len().saturating_mul(3));
         let mut wanted = Vec::with_capacity(outer_used.len());
         for (r, resource) in resources.iter().enumerate() {
@@ -1958,6 +1967,14 @@ impl Lower<'_> {
                     *projection
                         .get_mut(usize::from(output.0))
                         .ok_or_else(|| fatal("resource projection offset"))? = PExpr::Col(column);
+                }
+                let read = resources.iter().any(|other| {
+                    other
+                        .outputs
+                        .get(index)
+                        .is_some_and(|f| outer_used.contains(f))
+                });
+                if read && resource.outputs.iter().any(|f| outer_used.contains(f)) {
                     wanted.push(PExpr::Compare(
                         CmpOp::Ne,
                         Box::new(PExpr::Col(column)),
@@ -2015,26 +2032,56 @@ impl Lower<'_> {
         } else {
             None
         };
-        let rows_rel = RelL::RegisterRows(Box::new(RegisterRowsL {
-            register,
-            kind: view.kind,
-            view: view.span,
-            rows: RegisterRowsKindL::AccountingTurnovers(AccountingTurnoversL {
-                inputs,
-                areas,
-                account: account_raw,
-                account_filter,
-                dims,
-                ext_dims,
-                resources,
-                dates,
-                period,
-                recorder,
-                line,
-                policy_fields,
-                secured,
-            }),
-        }));
+        let read = |index: usize| {
+            let mut outputs = resource_outputs.iter();
+            outputs.any(|o| o.get(index).is_some_and(|f| outer_used.contains(f)))
+        };
+        let by_accounts = view.cond.as_ref().is_some_and(|cond| {
+            let mut all = super::accounting_balance_and_turnovers::bt_conjuncts(cond).into_iter();
+            all.any(|c| {
+                super::accounting_balance_and_turnovers::is_pure_account_conjunct(
+                    c,
+                    view.inner,
+                    inputs.account_output,
+                )
+            })
+        });
+        let nonbalanced = resources.iter().any(|r| {
+            r.main.first() != r.main.last() && r.outputs.iter().any(|f| outer_used.contains(f))
+        });
+        let one_side =
+            agg_keys == 0 && !by_accounts && !nonbalanced && !read(0) && read(1) != read(2);
+        let step = AccountingTurnoversL {
+            inputs,
+            areas,
+            account: account_raw,
+            account_filter,
+            dims,
+            ext_dims,
+            resources,
+            dates,
+            period,
+            recorder,
+            line,
+            policy_fields,
+            secured,
+            zero_row: false,
+        };
+        let of_step = |step| {
+            RelL::RegisterRows(Box::new(RegisterRowsL {
+                register,
+                kind: view.kind,
+                view: view.span,
+                rows: RegisterRowsKindL::AccountingTurnovers(step),
+            }))
+        };
+        let zero_row = one_side.then(|| {
+            of_step(AccountingTurnoversL {
+                zero_row: true,
+                ..step.clone()
+            })
+        });
+        let rows_rel = of_step(step);
         let (rows_rel, base_for_secure, cond_signal) = if let Some(cond) = &view.cond {
             self.slice_cols.insert(view.inner, raw_cols);
             self.set_level(view.inner);
@@ -2059,6 +2106,29 @@ impl Lower<'_> {
             (rows_rel, base, None)
         };
         let rows = self.accounting_secure(view, rows_rel, base_for_secure, cond_signal)?;
+        let mut rows = rows;
+        if let Some(zero_row) = zero_row {
+            let sums = raw::DIMS + raw_nk..base;
+            let zeros: Vec<PExpr> = (0..rows.width)
+                .map(|i| {
+                    PExpr::Lit(if sums.contains(&i) {
+                        QValue::Number(bsl_prim::Number::zero())
+                    } else if rows.signal.is_some_and(|s| usize::from(s) == i) {
+                        QValue::Bool(true)
+                    } else {
+                        QValue::Null
+                    })
+                })
+                .collect();
+            let zeros = RelL::Project {
+                input: Box::new(zero_row),
+                exprs: zeros,
+            };
+            rows.rel = RelL::Union {
+                parts: vec![*rows.take(), zeros],
+                all: vec![true],
+            };
+        }
         if let Some(signal) = rows.signal {
             projection.push(PExpr::Col(p16((agg_keys + aggs.len()) as i64)?));
             aggs.push(super::security::min(signal));
@@ -2067,11 +2137,39 @@ impl Lower<'_> {
             .signal
             .map(|_| p16((projection.len() - 1) as i64))
             .transpose()?;
+        if agg_keys == 0 {
+            let count = p16(aggs.len() as i64)?;
+            aggs.push(super::accounting::row_count());
+            if !one_side {
+                for id in resource_outputs.iter().flatten() {
+                    if let Some(slot) = projection.get_mut(usize::from(id.0))
+                        && outer_used.contains(id)
+                    {
+                        super::accounting::without_rows(
+                            slot,
+                            count,
+                            QValue::Number(bsl_prim::Number::zero()),
+                        );
+                    }
+                }
+            }
+            if let Some(slot) = signal.and_then(|s| projection.get_mut(usize::from(s))) {
+                super::accounting::without_rows(slot, count, QValue::Bool(true));
+            }
+        }
         let grouped = RelL::Aggregate {
             input: Box::new(rows.rel),
             keys,
             sets: None,
             aggs,
+        };
+        let kept = if agg_keys == 0 {
+            grouped
+        } else {
+            RelL::Filter {
+                input: Box::new(grouped),
+                pred: PExpr::Or(wanted),
+            }
         };
         self.added = self.added.saturating_add(3);
         self.set_level(view.src);
@@ -2079,10 +2177,7 @@ impl Lower<'_> {
             signal,
             width: projection.len(),
             rel: RelL::Project {
-                input: Box::new(RelL::Filter {
-                    input: Box::new(grouped),
-                    pred: PExpr::Or(wanted),
-                }),
+                input: Box::new(kept),
                 exprs: projection,
             },
             rep: Some(view.src),

@@ -24,9 +24,11 @@ pub(crate) struct ListAttr {
     pub(crate) table_own: bool,
     pub(crate) main_table: Option<String>,
     pub(crate) query_text: Option<String>,
+    pub(crate) declared: Vec<(String, String)>,
     pub(crate) use_always: Vec<String>,
     pub(crate) list_settings: Vec<Setting>,
     pub(crate) order_items: Vec<(String, String, String)>,
+    pub(crate) order_unused: Vec<usize>,
     pub(crate) group_items: Vec<GroupItem>,
     pub(crate) user_filter_items: Vec<UserFilterItem>,
     pub(crate) appearance: Vec<CellAppearance>,
@@ -35,6 +37,20 @@ pub(crate) struct ListAttr {
     pub(crate) server_state_items: u32,
     pub(crate) code_values: Vec<(String, bsl_vm::Value)>,
     pub(crate) no_auto_fill: bool,
+}
+
+impl ListAttr {
+    pub(super) fn named_query(&self) -> Option<String> {
+        (self.query_text.as_deref()).map(|q| super::dlist_names::named(q, &self.declared))
+    }
+
+    fn renamed_settings<'f>(&self, t: &MainTable, file: &'f [u8]) -> std::borrow::Cow<'f, [u8]> {
+        let standard = t.standard.iter().map(|(en, ru)| (*en, *ru));
+        match super::dlist_names::renamed_settings(file, &self.declared, standard) {
+            Some(new) if self.table_own || self.manual_query => new.into(),
+            _ => file.into(),
+        }
+    }
 }
 
 fn schema_param_value(
@@ -298,7 +314,7 @@ fn has_user_settings(attr: &ListAttr) -> bool {
 
 pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
     let mut out = ListAttr::default();
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return out;
     };
     let Some(a) = doc
@@ -344,6 +360,7 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
     out.main_table = child("MainTable")
         .filter(|t| !t.is_empty())
         .map(str::to_string);
+    out.declared = super::dlist_names::declared(s);
     out.server_state_items = s
         .children()
         .filter(|c| {
@@ -474,8 +491,9 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
                     let comparison = text("comparisonType").unwrap_or_else(|| "Equal".into());
                     let right_xml = it
                         .children()
-                        .find(|c| c.tag_name().name() == "right")
-                        .map(dcs_xml);
+                        .filter(|c| c.tag_name().name() == "right")
+                        .map(dcs_xml)
+                        .reduce(|all, one| all + &one);
                     let presentation = super::list_quick::child_string_value(it, "presentation");
                     let user_setting_presentation =
                         super::list_quick::child_string_value(it, "userSettingPresentation");
@@ -504,6 +522,9 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
                             .trim()
                             .to_string()
                     };
+                    if text("use") == "false" {
+                        out.order_unused.push(out.order_items.len());
+                    }
                     out.order_items.push((ty, text("field"), text("orderType")));
                 }
             }
@@ -2585,7 +2606,13 @@ fn fields_of(
     let ids: Vec<u32> = used
         .iter()
         .zip(ids)
-        .map(|(f, id)| stored_number(stored, f.name_en(), id))
+        .map(|(f, id)| {
+            let unmapped = || stored.and_then(|m| unmapped_number(m, t, f.name_en()));
+            match stored_number(stored, f.name_en(), stored_number(stored, &f.ru, 0)) {
+                0 => unmapped().unwrap_or(id),
+                n => n,
+            }
+        })
         .collect();
     let mut out: Vec<ListField> = used
         .into_iter()
@@ -2629,7 +2656,11 @@ pub(crate) fn find_table<'i>(
 ) -> Option<&'i form_model::Item> {
     for it in items {
         if matches!(it.kind, form_model::ItemKind::Table)
-            && it.props.data_path.as_deref() == Some(attr)
+            && it
+                .props
+                .data_path
+                .as_deref()
+                .is_some_and(|d| crate::names::same(d, attr))
         {
             return Some(it);
         }
@@ -2856,7 +2887,7 @@ pub(crate) fn table_representation<'i>(
 }
 
 fn table_text(form_text: &str, attr: &str, tag: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(form_text).ok()?;
+    let doc = xml_tree::parse(form_text).ok()?;
     let text = |n: roxmltree::Node, t: &str| {
         n.children()
             .find(|c| c.tag_name().name() == t)
@@ -3247,18 +3278,52 @@ pub(crate) fn loaded_user_settings(
     form_text: &str,
     name: &str,
 ) -> Option<LoadedVariant> {
-    let attr = list_attr(form_text, name);
-    if attr.manual_query
-        || !attr.user_filter_items.is_empty()
-        || !attr
+    let table = item_named(items, table_id(items, name)?)?;
+    if !reads_user_settings(cfg, &list_attr(form_text, name), form_id) {
+        return None;
+    }
+    kept_user_settings(
+        app,
+        ex,
+        cfg,
+        (form, &table, purpose),
+        form_id,
+        form_text,
+        name,
+    )
+    .ok()?
+    .filter(|v| !v.order.is_empty() || v.wire.is_some())
+}
+
+fn reads_user_settings(cfg: &Configuration, attr: &ListAttr, form: brace::Guid) -> bool {
+    !attr.manual_query
+        && attr.user_filter_items.is_empty()
+        && attr
             .list_settings
             .iter()
             .any(|s| s.name == "order" && s.user_id.is_some())
-    {
-        return None;
-    }
-    let table = table_id(items, name)?;
-    let table_name = item_named(items, table)?;
+        && !super::call::list_settings_events(cfg, form)
+}
+
+pub(crate) struct Unread {
+    pub(crate) order_alone: bool,
+    pub(crate) file: Option<Vec<u8>>,
+}
+
+pub(crate) fn kept_user_settings(
+    app: &appobj::Application,
+    ex: &mut bsl_vm::Execution,
+    cfg: &Configuration,
+    (form, table_name, purpose): (&str, &str, &str),
+    form_id: brace::Guid,
+    form_text: &str,
+    name: &str,
+) -> Result<Option<LoadedVariant>, Unread> {
+    const UNKNOWN: Unread = Unread {
+        order_alone: false,
+        file: None,
+    };
+    let attr = list_attr(form_text, name);
     let object = if purpose.is_empty() {
         format!("{form}.{table_name}/ТекущиеПользовательскиеНастройки")
     } else {
@@ -3266,32 +3331,61 @@ pub(crate) fn loaded_user_settings(
     };
     let user = match ex.call_global("ИмяПользователя", &mut []) {
         Ok(bsl_vm::Value::String(s)) => s.to_string_lossy(),
-        _ => return None,
+        _ => return Err(UNKNOWN),
     };
-    let main = main_table(cfg, attr.main_table.as_deref()?).ok()?;
-    let files = match appobj::system_settings_files(app, &object, "", &user).ok()? {
+    let files = match appobj::system_settings_files(app, &object, "", &user).map_err(|_| UNKNOWN)? {
         Some(f) => f,
         None => {
             let key_object = object.replace(
                 "/ТекущиеПользовательскиеНастройки",
                 "/КлючТекущихПользовательскихНастроек",
             );
-            let record = appobj::system_settings_record(app, &key_object, "", &user).ok()??;
-            let key = record
-                .text?
-                .strip_prefix("{\"S\",\"")?
-                .strip_suffix("\"}")?
-                .to_string();
-            appobj::settings_files_in(
+            let record =
+                appobj::system_settings_record(app, &key_object, "", &user).map_err(|_| UNKNOWN)?;
+            let Some(text) = record.and_then(|r| r.text).filter(|t| t != "{\"U\"}") else {
+                return Ok(None);
+            };
+            let key = text
+                .strip_prefix("{\"S\",\"")
+                .and_then(|t| t.strip_suffix("\"}"))
+                .ok_or(UNKNOWN)?
+                .replace("\"\"", "\"");
+            let variant = appobj::settings_files_in(
                 app,
                 "DynListSettings",
                 &format!("{form}.{table_name}"),
                 &key,
                 &user,
             )
-            .ok()??
+            .map_err(|_| UNKNOWN)?;
+            match variant {
+                Some(files) => files,
+                None => return Ok(None),
+            }
         }
     };
+    let applied = || {
+        if !reads_user_settings(cfg, &attr, form_id) {
+            return None;
+        }
+        let main = main_table(cfg, attr.main_table.as_deref()?).ok()?;
+        applied_user_settings(cfg, &attr, &main, &files)
+    };
+    applied().map(Some).ok_or_else(|| {
+        let file = files.iter().find(|(n, _)| n == "f0000000001");
+        Unread {
+            order_alone: file.is_some_and(|f| super::rows::stored_order_items(&f.1).is_some()),
+            file: file.map(|f| f.1.clone()),
+        }
+    })
+}
+
+fn applied_user_settings(
+    cfg: &Configuration,
+    attr: &ListAttr,
+    main: &MainTable,
+    files: &[(String, Vec<u8>)],
+) -> Option<LoadedVariant> {
     let stream = files.iter().find(|(n, _)| n == "$Stream$")?;
     let head = std::str::from_utf8(&stream.1).ok()?;
     if !head.starts_with("{\"#\",f099bb57-e8a1-4f0e-928a-13f46a57e9b0,")
@@ -3300,15 +3394,16 @@ pub(crate) fn loaded_user_settings(
         return None;
     }
     let file = files.iter().find(|(n, _)| n == "f0000000001")?;
-    let all = super::rows::wire_user_settings_of(&file.1).ok()?;
+    let file = attr.renamed_settings(main, &file.1);
+    let all = super::rows::wire_user_settings_of(&file).ok()?;
     let (parts, _) = super::rows::variant_parts(&all).ok()?;
     let uses = cache_uses(&parts).ok()?;
-    let mut v = match super::rows::stored_user_order(&file.1) {
+    let mut v = match super::rows::stored_user_order(&file) {
         Some(order) => LoadedVariant {
             order,
             ..LoadedVariant::default()
         },
-        None => variant_settings(&attr, &main, &file.1).ok()?,
+        None => variant_settings(attr, main, &file).ok()?,
     };
     let valid = v.order.iter().all(|(field, kind)| {
         matches!(kind.as_str(), "Asc" | "Desc")
@@ -3316,13 +3411,10 @@ pub(crate) fn loaded_user_settings(
             && !field.contains('.')
             && !main.missing(field)
     });
-    if !valid
-        || (v.order.is_empty() && v.filter.is_empty())
-        || super::call::list_settings_events(cfg, form_id)
-    {
+    if !valid {
         return None;
     }
-    super::dcs::cached_fields(cfg, &main, &uses).ok()?;
+    super::dcs::cached_fields(cfg, main, &uses).ok()?;
     v.cache_uses = uses;
     v.all = all;
     Some(v)
@@ -3420,6 +3512,15 @@ pub(crate) fn write(
         Some(k) => Some(k.to_vec()),
         None => super::descr::stored_field_map(cfg, form_id, name)?,
     };
+    if (keyless::is_keyless(&attr) || !attr.manual_query)
+        && list.is_some_and(|v| {
+            !crate::items::list_required(v).is_empty() || crate::items::list_fields_matter(v)
+        })
+    {
+        return Err(unobserved(
+            "the required use of a field the code set to a dynamic list that is not of a catalog with a query of its own",
+        ));
+    }
     if keyless::is_keyless(&attr) {
         return keyless::write(
             out,
@@ -3454,7 +3555,10 @@ pub(crate) fn write(
                 .cloned()
                 .collect();
         }
-        l.stored = stored;
+        l.set_map(stored, || {
+            let described = super::elements::without_added_columns(&desc.items);
+            Ok(manual_list(ex, cfg, &described, form_text, name, None)?.ids())
+        })?;
         l.connected = connected;
         return write_manual(
             out,
@@ -3519,7 +3623,13 @@ pub(crate) fn write(
     let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
     open(out, "uo:v", &a, false);
     let named: Vec<(String, u32)> = match &stored {
-        Some(m) => m.clone(),
+        Some(m) => {
+            let more = used
+                .iter()
+                .filter(|f| !m.iter().any(|(_, id)| *id == f.id))
+                .map(|f| (f.name_en().to_string(), f.id));
+            m.iter().cloned().chain(more).collect()
+        }
         None => used
             .iter()
             .map(|f| (f.name_en().to_string(), f.id))
@@ -3569,26 +3679,15 @@ pub(crate) fn write(
             fixed: fixed_data_params.clone(),
         },
     );
-    let mut fixed_inner = String::new();
-    if !open_filter.is_empty() {
-        fixed_inner.push_str("<dcsset:filter>");
-        for (i, (field, ty, val)) in open_filter.iter().enumerate() {
-            fixed_inner.push_str(&format!(
-                "<dcsset:item xsi:type=\"dcsset:FilterItemComparison\" iID=\"{}\">\
-<dcsset:left xsi:type=\"dcscor:Field\">",
-                i + 1
-            ));
-            escape(field, &mut fixed_inner);
-            fixed_inner.push_str(
-                "</dcsset:left><dcsset:comparisonType>Equal</dcsset:comparisonType><dcsset:right xsi:type=\"",
-            );
-            escape(ty, &mut fixed_inner);
-            fixed_inner.push_str("\">");
-            escape(val, &mut fixed_inner);
-            fixed_inner.push_str("</dcsset:right></dcsset:item>");
-        }
-        fixed_inner.push_str("</dcsset:filter>");
-    }
+    let code_filter = match list.filter(|_| t.object.kind != MdKind::FilterCriterion) {
+        Some(v) => super::query::list_code_filter(ex, v, design_filter_items(&attr), open_filter)?,
+        None => super::query::CodeFilter::default(),
+    };
+    let mut fixed_inner = match (&code_filter.fixed, open_filter.is_empty()) {
+        (Some(f), _) => f.clone(),
+        (None, true) => String::new(),
+        (None, false) => open_filter_xml(open_filter),
+    };
     let filled_fixed: Vec<&ListDataParam> = fixed_data_params
         .iter()
         .filter(|p| p.used || !matches!(p.value, bsl_vm::Value::Undefined))
@@ -3681,6 +3780,7 @@ pub(crate) fn write(
     if let Some(o) = &code_order {
         apply_code_order(&mut settings, &attr, o)?;
     }
+    apply_code_filter(&mut settings, &code_filter)?;
     out.push_str(&settings);
     out.push_str("<dl:AdditionalData>");
     let rows = if connected {
@@ -3991,7 +4091,8 @@ fn write_manual(
                     sp.name
                 )));
             };
-            if !tn.starts_with("cfg:EnumRef.") && tn != "xs:string" {
+            let catalog = tn.starts_with("cfg:CatalogRef.");
+            if !catalog && !tn.starts_with("cfg:EnumRef.") && tn != "xs:string" {
                 return Err(unobserved(format!(
                     "a list of values of the parameter {} of a dynamic list of the type {tn}",
                     sp.name
@@ -4004,7 +4105,11 @@ fn write_manual(
             let empty_ref = default_text
                 .as_deref()
                 .is_none_or(|x| x.is_empty() || x == "00000000-0000-0000-0000-000000000000");
-            if empty_ref {
+            if empty_ref && catalog {
+                cache.push_str(&format!(
+                    "<v8:value xsi:type=\"{tn}\">00000000-0000-0000-0000-000000000000</v8:value>"
+                ));
+            } else if empty_ref {
                 cache.push_str(&format!("<v8:value xsi:type=\"{tn}\"/>"));
             } else {
                 cache.push_str(&format!("<v8:value xsi:type=\"{tn}\">"));
@@ -4058,6 +4163,9 @@ fn write_manual(
         fixed.push_str("<dcsset:filter>");
         write_unused_filter_items(&mut fixed, &l.fixed_unused);
         fixed.push_str("</dcsset:filter>");
+    }
+    if let Some(f) = &l.code_filter.fixed {
+        fixed.push_str(f);
     }
     if !l.filter.is_empty() || !l.filter_groups.is_empty() {
         fixed.push_str("<dcsset:filter>");
@@ -4261,6 +4369,7 @@ fn write_manual(
         })?;
         settings.insert_str(at + open.len(), &user);
     }
+    apply_code_filter(&mut settings, &l.code_filter)?;
     out.push_str(&settings);
     out.push_str("<dl:AdditionalData>");
     out.push_str(&base64_lines(&manual_additional_data(l, table)));
@@ -4612,6 +4721,35 @@ fn stored_number(stored: Option<&[(String, u32)]>, name: &str, id: u32) -> u32 {
         .map_or(id, |(_, n)| *n)
 }
 
+pub(crate) fn unmapped_number(map: &[(String, u32)], t: &MainTable, name: &str) -> Option<u32> {
+    let all: Vec<(&str, &str)> = match &t.own {
+        Some(own) => own
+            .columns
+            .iter()
+            .map(|c| (c.en.unwrap_or(c.name.as_str()), c.name.as_str()))
+            .collect(),
+        None => own_data(t)
+            .into_iter()
+            .map(|n| (n, standard_pair(t, n).unwrap_or(n)))
+            .collect(),
+    };
+    unmapped_among(map, &all, name)
+}
+
+fn unmapped_among(map: &[(String, u32)], all: &[(&str, &str)], name: &str) -> Option<u32> {
+    let max = map.iter().map(|(_, n)| *n).max()?;
+    let mapped = |n: &str| map.iter().any(|(m, _)| crate::names::same(m, n));
+    let (sought, _) = all
+        .iter()
+        .find(|(a, b)| crate::names::same(a, name) || crate::names::same(b, name))?;
+    let key = collation_key(sought);
+    let before = all
+        .iter()
+        .filter(|(a, b)| !mapped(a) && !mapped(b) && collation_key(a) < key)
+        .count();
+    Some(max + 1 + u32::try_from(before).ok()?)
+}
+
 fn implicit_name(l: &ManualList, c: &str) -> (String, Option<&'static str>) {
     if l.implicit_named {
         return (c.to_string(), None);
@@ -4893,8 +5031,10 @@ pub(crate) fn current_user_settings(
     form_text: &str,
     l: &super::rows::ListRef,
 ) -> Result<String, QueryError> {
-    if let Some(xml) = l.user_settings_xml.borrow().as_ref() {
-        return Ok(xml.clone());
+    for whole in [&l.sent_settings, &l.variant_xml] {
+        if let Some(xml) = whole.borrow().as_ref() {
+            return Ok(xml.clone());
+        }
     }
     let attr = list_attr(form_text, &l.attr);
     let t = main_table(cfg, &l.main)?;
@@ -5013,7 +5153,7 @@ pub(crate) fn stored_variant(
 ) -> Result<LoadedVariant, QueryError> {
     let attr = list_attr(form_text, &l.attr);
     let t = main_table(cfg, &l.main)?;
-    variant_settings(&attr, &t, file)
+    variant_settings(&attr, &t, &attr.renamed_settings(&t, file))
 }
 
 fn variant_settings(
@@ -5025,9 +5165,11 @@ fn variant_settings(
     let (parts, reduced) = super::rows::variant_parts(&wire)?;
     let mut order = Vec::new();
     let mut filter = Vec::new();
+    let mut whole = false;
     for p in &parts {
         match p.kind.as_str() {
             "Order" => {
+                whole |= p.items != p.order.len() || (p.items > 0 && !p.plain);
                 for (field, kind) in &p.order {
                     if !matches!(kind.as_str(), "Asc" | "Desc")
                         || field.is_empty()
@@ -5041,7 +5183,10 @@ fn variant_settings(
                     order.push((field.clone(), kind.clone()));
                 }
             }
-            "Filter" => filter = p.filter.clone(),
+            "Filter" => {
+                filter = p.filter.clone();
+                whole |= p.items > 0;
+            }
             _ => {}
         }
     }
@@ -5056,7 +5201,7 @@ fn variant_settings(
     Ok(LoadedVariant {
         order,
         filter: filter.clone(),
-        wire: (!filter.is_empty()).then(|| wire.clone()),
+        wire: whole.then(|| wire.clone()),
         all: wire,
         cache_uses: Vec::new(),
     })
@@ -5197,7 +5342,7 @@ pub(crate) fn user_settings_elchs(
     if compat_code < 80303 || form_text.is_empty() {
         return (String::new(), made);
     }
-    let Ok(doc) = roxmltree::Document::parse(form_text) else {
+    let Ok(doc) = xml_tree::parse(form_text) else {
         return (String::new(), made);
     };
     let v85 = super::session::window_interface(cfg) == "Версия8_5";
@@ -5418,7 +5563,7 @@ pub(crate) struct ManualList<'a> {
     pub(crate) description_std: bool,
     pub(crate) code: Option<String>,
     pub(crate) std_shown: Vec<(String, &'static str, &'static str)>,
-    pub(crate) rows_order: Option<(String, bool)>,
+    pub(crate) rows_order: Vec<(String, bool)>,
     pub(crate) implicit_service: bool,
     pub(crate) mark_selected: bool,
     pub(crate) filter: Vec<ListFilter>,
@@ -5429,13 +5574,18 @@ pub(crate) struct ManualList<'a> {
     pub(crate) group_field: Option<String>,
     pub(crate) aliased: bool,
     pub(crate) hidden: Vec<String>,
+    pub(crate) always_hidden: Vec<String>,
     pub(crate) code_restricted: Vec<String>,
     pub(crate) has_user_settings: bool,
     pub(crate) server_state_items: u32,
     pub(crate) bsl_changes: u32,
+    pub(crate) required: Vec<String>,
+    pub(crate) text_changed: bool,
     pub(crate) extra: Vec<(String, String, String)>,
     pub(crate) on_get: Option<(String, String)>,
     pub(crate) settings_filter: Option<SettingsFilter>,
+    pub(crate) code_filter: super::query::CodeFilter,
+    pub(crate) filter_conds: Vec<String>,
     pub(crate) settings_unused: Vec<UnusedFilterItem>,
     pub(crate) settings_groups: Vec<String>,
     pub(crate) fixed_unused: Vec<UnusedFilterItem>,
@@ -5503,17 +5653,59 @@ impl ManualList<'_> {
             .into_iter()
             .zip(ids)
             .map(|(name, id)| {
-                (
-                    name.to_string(),
-                    stored_number(self.stored.as_deref(), name, id),
-                )
+                let number = match stored_number(self.stored.as_deref(), name, 0) {
+                    0 => self.stored.as_deref().and_then(|m| {
+                        let names = self.names.iter().map(|n| (n.as_str(), n.as_str()));
+                        unmapped_among(m, &names.collect::<Vec<_>>(), name)
+                    }),
+                    n => Some(n),
+                };
+                (name.to_string(), number.unwrap_or(id))
             })
             .collect()
     }
 
+    pub(crate) fn set_map(
+        &mut self,
+        stored: Option<Vec<(String, u32)>>,
+        described: impl FnOnce() -> Result<Vec<(String, u32)>, QueryError>,
+    ) -> Result<(), QueryError> {
+        self.stored = stored;
+        if self.required.is_empty() && !self.text_changed {
+            return Ok(());
+        }
+        let mut map = match &self.stored {
+            Some(m) => m.clone(),
+            None => described()?,
+        };
+        for name in &self.required {
+            if map.iter().any(|(n, _)| crate::names::same(n, name)) {
+                continue;
+            }
+            let id = map
+                .iter()
+                .map(|(_, id)| *id)
+                .max()
+                .map_or(2, |m| m.max(1) + 1);
+            map.push((name.clone(), id));
+            self.bsl_changes += 1;
+        }
+        self.stored = Some(map);
+        Ok(())
+    }
+
     pub(crate) fn used_fields(&self) -> Vec<(String, u32)> {
         match &self.stored {
-            Some(m) => m.clone(),
+            Some(m) => {
+                let max = m.iter().map(|(_, id)| *id).max().unwrap_or(0);
+                let mut out = m.clone();
+                for (name, id) in self.ids() {
+                    if id > max && !m.iter().any(|(n, _)| same_word(n, &name)) {
+                        out.push((name, id));
+                    }
+                }
+                out
+            }
             None => self.ids(),
         }
     }
@@ -5672,6 +5864,18 @@ fn color_text(ex: &mut bsl_vm::Execution, v: &bsl_vm::Value) -> Option<String> {
     }
 }
 
+pub(crate) fn appearance_not_applied(
+    ex: &mut bsl_vm::Execution,
+    attr: &ListAttr,
+    list: &bsl_vm::Value,
+) -> bool {
+    let items = ex
+        .get_member(list, "УсловноеОформление")
+        .ok()
+        .and_then(|ca| collection_items(ex, &ca).ok());
+    items.is_some_and(|i| !i.is_empty() && i.len() != attr.appearance.len())
+}
+
 fn code_appearance_of(
     ex: &mut bsl_vm::Execution,
     list: &bsl_vm::Value,
@@ -5822,6 +6026,86 @@ fn code_appearance_of(
         });
     }
     Ok(out)
+}
+
+pub(crate) fn design_filter_items(attr: &ListAttr) -> usize {
+    let Some(f) = attr.list_settings.iter().find(|s| s.name == "filter") else {
+        return 0;
+    };
+    let text = format!(
+        "<r xmlns:dcsset=\"s\" xmlns:dcscor=\"c\" xmlns:xsi=\"x\" xmlns:v8=\"v\" xmlns:xs=\"t\" xmlns:cfg=\"g\" \
+xmlns:ent=\"e\" xmlns:v8ui=\"u\">{}</r>",
+        f.xml
+    );
+    xml_tree::parse(&text).map_or(0, |d| {
+        d.root_element()
+            .first_element_child()
+            .into_iter()
+            .flat_map(|n| n.children())
+            .filter(|c| c.is_element() && c.tag_name().name() == "item")
+            .count()
+    })
+}
+
+fn open_filter_xml(open_filter: &[(String, String, String)]) -> String {
+    let mut out = String::from("<dcsset:filter>");
+    for (i, (field, ty, val)) in open_filter.iter().enumerate() {
+        out.push_str(&format!(
+            "<dcsset:item xsi:type=\"dcsset:FilterItemComparison\" iID=\"{}\">\
+<dcsset:left xsi:type=\"dcscor:Field\">",
+            i + 1
+        ));
+        escape(field, &mut out);
+        out.push_str(
+            "</dcsset:left><dcsset:comparisonType>Equal</dcsset:comparisonType><dcsset:right xsi:type=\"",
+        );
+        escape(ty, &mut out);
+        out.push_str("\">");
+        escape(val, &mut out);
+        out.push_str("</dcsset:right></dcsset:item>");
+    }
+    out.push_str("</dcsset:filter>");
+    out
+}
+
+fn apply_code_filter(
+    settings: &mut String,
+    f: &super::query::CodeFilter,
+) -> Result<(), QueryError> {
+    let refused = || unobserved("the filter the code put into the settings of a dynamic list");
+    if !f.settings.is_empty() {
+        let end = settings.find("</dcsset:settings>").ok_or_else(refused)?;
+        let part = settings[..end].find("<dcsset:filter>");
+        if let Some(from) = part {
+            let to = from
+                + settings[from..end]
+                    .find("</dcsset:filter>")
+                    .ok_or_else(refused)?;
+            let at = settings[from..to]
+                .rfind("</dcsset:item>")
+                .map_or(from + "<dcsset:filter>".len(), |i| {
+                    from + i + "</dcsset:item>".len()
+                });
+            settings.insert_str(at, &f.settings);
+        } else {
+            let at = settings.find("<dcsset:settings").ok_or_else(refused)?;
+            let at = at + settings[at..].find('>').ok_or_else(refused)? + 1;
+            settings.insert_str(
+                at,
+                &format!("<dcsset:filter>{}</dcsset:filter>", f.settings),
+            );
+        }
+    }
+    if !f.user.is_empty() {
+        let at = settings.find("<dcsset:userSettings").ok_or_else(refused)?;
+        let end = at + settings[at..].find('>').ok_or_else(refused)?;
+        if settings[..end].ends_with('/') {
+            settings.replace_range(end - 1..=end, &format!(">{}</dcsset:userSettings>", f.user));
+        } else {
+            settings.insert_str(end + 1, &f.user);
+        }
+    }
+    Ok(())
 }
 
 fn apply_code_order(
@@ -6212,7 +6496,7 @@ pub(crate) const MANUAL_SERVICE: [(&str, &str); 4] = [
     ("IsFolder", "ЭтоГруппа"),
 ];
 
-fn words(text: &str) -> Vec<String> {
+pub(super) fn words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
@@ -6231,11 +6515,11 @@ fn words(text: &str) -> Vec<String> {
     out
 }
 
-fn same_word(a: &str, b: &str) -> bool {
+pub(super) fn same_word(a: &str, b: &str) -> bool {
     bsl_prim::fold_name(a) == bsl_prim::fold_name(b)
 }
 
-fn is_ident(tok: &str) -> bool {
+pub(super) fn is_ident(tok: &str) -> bool {
     !tok.is_empty()
         && tok
             .chars()
@@ -6243,7 +6527,7 @@ fn is_ident(tok: &str) -> bool {
             .is_some_and(|c| c.is_alphabetic() || c == '_')
 }
 
-fn strip_query_comments(text: &str) -> String {
+pub(super) fn strip_query_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_str = false;
@@ -6611,19 +6895,46 @@ fn explicit_alias_of(tokens: &[String], alias: Option<&str>, field: &str) -> Opt
     })
 }
 
+const STANDARD_FIELDS: [&str; 20] = [
+    "Ссылка",
+    "Ref",
+    "Код",
+    "Code",
+    "Наименование",
+    "Description",
+    "Родитель",
+    "Parent",
+    "Владелец",
+    "Owner",
+    "ЭтоГруппа",
+    "IsFolder",
+    "ПометкаУдаления",
+    "DeletionMark",
+    "Предопределенный",
+    "Predefined",
+    "ВерсияДанных",
+    "DataVersion",
+    "ТипЗначения",
+    "ValueType",
+];
+
 fn explicit_aliases(tokens: &[String], alias: Option<&str>) -> Option<bool> {
     let mut with = false;
     let mut without = false;
+    let mut plain_attribute = false;
     for item in select_items(tokens) {
-        if item_field_and_alias(item, alias).is_some() {
+        if let Some((field, _)) = item_field_and_alias(item, alias) {
             let rest = if alias.is_some() { &item[2..] } else { item };
             if rest.len() > 1 {
                 with = true;
-            } else {
+            } else if STANDARD_FIELDS.iter().any(|s| same_word(s, field)) {
                 without = true;
+            } else {
+                plain_attribute = true;
             }
         }
     }
+    without |= plain_attribute && !with;
     match (with, without) {
         (true, true) => None,
         (w, _) => Some(w),
@@ -6984,6 +7295,12 @@ pub(crate) fn column_sources(query: &str, column: &str) -> Vec<(String, String)>
     out
 }
 
+fn with_key(order: &[(String, bool)]) -> Vec<(&str, bool)> {
+    let mut fields: Vec<(&str, bool)> = order.iter().map(|(f, desc)| (f.as_str(), *desc)).collect();
+    fields.push(("Ссылка", fields.last().is_some_and(|(_, desc)| *desc)));
+    fields
+}
+
 fn field_of_column(tokens: &[String], alias: Option<&str>, column: &str) -> Option<String> {
     for item in select_items(tokens) {
         if let Some((f, col)) = item_field_and_alias(item, alias)
@@ -6993,6 +7310,49 @@ fn field_of_column(tokens: &[String], alias: Option<&str>, column: &str) -> Opti
         }
     }
     None
+}
+
+fn expression_of_column(tokens: &[String], column: &str) -> Option<String> {
+    let item = select_items(tokens)
+        .into_iter()
+        .find(|i| i.last().is_some_and(|c| same_word(c, column)))?;
+    let [expr @ .., kw, _] = item else {
+        return None;
+    };
+    let refused = [
+        "\"",
+        "ВЫБРАТЬ",
+        "SELECT",
+        "СУММА",
+        "SUM",
+        "КОЛИЧЕСТВО",
+        "COUNT",
+        "МАКСИМУМ",
+        "MAX",
+        "МИНИМУМ",
+        "MIN",
+        "СРЕДНЕЕ",
+        "AVG",
+    ];
+    if expr.is_empty()
+        || !(same_word(kw, "КАК") || same_word(kw, "AS"))
+        || expr.iter().any(|t| refused.iter().any(|r| same_word(t, r)))
+    {
+        return None;
+    }
+    let mut out = String::from("(");
+    let mut last = ".";
+    for t in expr {
+        let joined =
+            t == "." || last == "." || matches!((last, t.as_str()), ("<", "=" | ">") | (">", "="));
+        if !joined {
+            out.push(' ');
+        }
+        out.push_str(t);
+        last = t;
+    }
+    out.push(')');
+    Some(out)
 }
 
 type ParamValues = Vec<(String, bsl_vm::Value)>;
@@ -7427,7 +7787,7 @@ fn main_rows_query(l: &ManualList) -> (String, usize) {
         Some(a) => format!("{a}.{f}"),
         None => f.to_string(),
     };
-    let filter = if l.filter.is_empty() {
+    let filter = if l.filter.is_empty() && l.filter_conds.is_empty() {
         String::new()
     } else {
         let conds: Vec<String> = l
@@ -7441,6 +7801,7 @@ fn main_rows_query(l: &ManualList) -> (String, usize) {
                 };
                 format!("{} {op} &{}", qual(&f.field), f.param)
             })
+            .chain(l.filter_conds.iter().cloned())
             .collect();
         if l.folders_unfiltered {
             format!("({})\n\tИЛИ {}", conds.join("\n\tИ "), qual("ЭтоГруппа"))
@@ -7502,11 +7863,7 @@ fn main_rows_query(l: &ManualList) -> (String, usize) {
         if !l.mark_selected {
             push_service("ПометкаУдаления");
         }
-        let mut order_fields: Vec<(&str, bool)> = Vec::new();
-        if let Some((field, desc)) = &l.rows_order {
-            order_fields.push((field.as_str(), *desc));
-        }
-        order_fields.push(("Ссылка", false));
+        let order_fields = with_key(&l.rows_order);
         ensure_distinct_order_fields(&order_fields, &mut add, &mut added_fields);
         let head = format!(" {},", add.join(", "));
         return (
@@ -7517,8 +7874,8 @@ fn main_rows_query(l: &ManualList) -> (String, usize) {
             add.len(),
         );
     }
-    if let Some((field, desc)) = &l.rows_order {
-        let order_fields = [(field.as_str(), *desc), ("Ссылка", false)];
+    if !l.rows_order.is_empty() {
+        let order_fields = with_key(&l.rows_order);
         ensure_distinct_order_fields(&order_fields, &mut add, &mut added_fields);
         let head = if add.is_empty() {
             String::new()
@@ -7551,9 +7908,10 @@ fn main_rows_query(l: &ManualList) -> (String, usize) {
     }
     for (en, ru) in MANUAL_SERVICE {
         let selected = match en {
+            "IsFolder" if l.items_hierarchy => true,
             _ if l.aliased => column_of(select, l.alias.as_deref(), ru).is_some(),
             "Ref" => l.ref_selected,
-            "IsFolder" => l.folder_selected || l.items_hierarchy,
+            "IsFolder" => l.folder_selected,
             _ => l.service_selected.contains(&ru),
         };
         if !selected {
@@ -7619,17 +7977,49 @@ fn main_rows_query(l: &ManualList) -> (String, usize) {
 }
 
 pub(crate) fn on_hidden_page(items: &[form_model::Item], all: &bsl_vm::Value, attr: &str) -> bool {
+    tables_on_pages(items, all, attr)
+        .first()
+        .is_some_and(|(_, hidden)| *hidden)
+}
+
+pub(crate) fn by_table(dsfd: &str) -> String {
+    const OPEN: &str = "<dsfd id=\"";
+    let mut parts: Vec<(i32, &str)> = Vec::new();
+    let mut rest = dsfd;
+    while let Some(at) = rest.find(OPEN) {
+        let next = rest[at + OPEN.len()..]
+            .find(OPEN)
+            .map_or(rest.len(), |n| at + OPEN.len() + n);
+        let id = rest[at + OPEN.len()..]
+            .split('"')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(i32::MAX);
+        parts.push((id, &rest[at..next]));
+        rest = &rest[next..];
+    }
+    parts.sort_by_key(|(id, _)| *id);
+    parts.into_iter().map(|(_, p)| p).collect()
+}
+
+pub(crate) fn tables_on_pages(
+    items: &[form_model::Item],
+    all: &bsl_vm::Value,
+    attr: &str,
+) -> Vec<(i32, bool)> {
     use crate::items::{ItemObject, ItemsObject};
     fn walk(
         items: &[form_model::Item],
         all: Option<&ItemsObject>,
         attr: &str,
         hidden: bool,
-    ) -> Option<bool> {
+        out: &mut Vec<(i32, bool)>,
+    ) {
         for it in items {
             if it.kind == form_model::ItemKind::Table && it.props.data_path.as_deref() == Some(attr)
             {
-                return Some(hidden);
+                out.push((it.id, hidden));
+                continue;
             }
             let current = if it.kind == form_model::ItemKind::Pages {
                 all.and_then(|a| a.by_name(&it.name))
@@ -7654,17 +8044,16 @@ pub(crate) fn on_hidden_page(items: &[form_model::Item], all: &bsl_vm::Value, at
                 let off = current
                     .as_ref()
                     .is_some_and(|cur| c.kind == form_model::ItemKind::Page && c.name != *cur);
-                if let Some(h) = walk(std::slice::from_ref(c), all, attr, hidden || off) {
-                    return Some(h);
-                }
+                walk(std::slice::from_ref(c), all, attr, hidden || off, out);
             }
         }
-        None
     }
     let all = all
         .as_object()
         .and_then(|o| o.as_any().downcast_ref::<ItemsObject>());
-    walk(items, all, attr, false).unwrap_or(false)
+    let mut out = Vec::new();
+    walk(items, all, attr, false, &mut out);
+    out
 }
 
 pub(crate) fn write_dsfd_not_shown(out: &mut String, table: i32) {
@@ -7675,6 +8064,29 @@ level=\"-1\"><normalizeKeys>true</normalizeKeys></answer></dsfd>"
 }
 
 pub(crate) fn run_query(
+    ex: &mut bsl_vm::Execution,
+    text: &str,
+    values: &[(String, bsl_vm::Value)],
+) -> Result<bsl_vm::Value, QueryError> {
+    let q = query_of(ex, text, values)?;
+    execute(ex, &q)
+}
+
+pub(crate) fn execute(
+    ex: &mut bsl_vm::Execution,
+    q: &bsl_vm::Value,
+) -> Result<bsl_vm::Value, QueryError> {
+    ex.call_method(q, "Выполнить", &mut [], true).map_err(|e| {
+        let text = super::exc_text(&e);
+        if appobj::query_rows_failed(q) {
+            QueryError::Rows(text)
+        } else {
+            QueryError::Code(text)
+        }
+    })
+}
+
+fn query_of(
     ex: &mut bsl_vm::Execution,
     text: &str,
     values: &[(String, bsl_vm::Value)],
@@ -7695,7 +8107,28 @@ pub(crate) fn run_query(
         )
         .map_err(code)?;
     }
-    ex.call_method(&q, "Выполнить", &mut [], true).map_err(code)
+    Ok(q)
+}
+
+pub(crate) fn query_columns(
+    ex: &mut bsl_vm::Execution,
+    text: &str,
+    values: &[(String, bsl_vm::Value)],
+    has_allowed: bool,
+) -> Result<bsl_vm::Value, QueryError> {
+    let q = query_of(ex, text, values)?;
+    match appobj::query_columns(ex, &q) {
+        Ok(columns) => Ok(columns),
+        Err(e) => {
+            let call = platform_catalog::messages::text_key("bsl:IDS_RTE_CONTEXTCALL", ex.lang())
+                .unwrap_or_default();
+            let why = super::exc_text(&ex.call_error(e));
+            checked(
+                Err(QueryError::Code(format!("{call} (Выполнить) <- {why}"))),
+                has_allowed,
+            )
+        }
+    }
 }
 
 pub(crate) fn run_query_checked(
@@ -7704,7 +8137,14 @@ pub(crate) fn run_query_checked(
     values: &[(String, bsl_vm::Value)],
     has_allowed: bool,
 ) -> Result<bsl_vm::Value, QueryError> {
-    match run_query(ex, text, values) {
+    checked(run_query(ex, text, values), has_allowed)
+}
+
+fn checked(
+    result: Result<bsl_vm::Value, QueryError>,
+    has_allowed: bool,
+) -> Result<bsl_vm::Value, QueryError> {
+    match result {
         Ok(v) => Ok(v),
         Err(QueryError::Code(msg)) if has_allowed && msg.contains("P6-RecordLevelRestriction") => {
             Err(unobserved(
@@ -7734,7 +8174,60 @@ pub(crate) fn manual_list<'a>(
     name: &str,
     list: Option<&bsl_vm::Value>,
 ) -> Result<ManualList<'a>, QueryError> {
-    let attr = list_attr(form_text, name);
+    let mut attr = list_attr(form_text, name);
+    let mut text_changed = false;
+    if let Some(v) = list
+        && let Ok(bsl_vm::Value::String(s)) = ex.get_member(v, "ТекстЗапроса")
+    {
+        let text = s.to_string_lossy();
+        if !text.trim().is_empty() {
+            let lines = |t: &str| t.replace("\r\n", "\n");
+            text_changed = attr.query_text.as_deref().map(lines) != Some(lines(&text));
+            attr.query_text = Some(text);
+        }
+    }
+    if list.is_some_and(crate::items::list_fields_matter) {
+        return Err(unobserved(
+            "the fields the code added to a dynamic list that name one of its query or restrict its use",
+        ));
+    }
+    let required = list.map(crate::items::list_required).unwrap_or_default();
+    for (n, on) in &required {
+        let at = attr.use_always.iter().position(|f| same_word(f, n));
+        match (at, on) {
+            (None, true) => attr.use_always.push(n.clone()),
+            (Some(k), false) => {
+                attr.use_always.remove(k);
+            }
+            _ => {}
+        }
+    }
+    let set_by_code = (
+        required.into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        text_changed,
+    );
+    let described = attr.named_query() != attr.query_text;
+    let named = manual_list_of(ex, cfg, items, form_text, name, list, &attr, &set_by_code);
+    match named {
+        Err(QueryError::Unobserved(_)) if described => {
+            attr.declared.clear();
+            manual_list_of(ex, cfg, items, form_text, name, list, &attr, &set_by_code).or(named)
+        }
+        named => named,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn manual_list_of<'a>(
+    ex: &mut bsl_vm::Execution,
+    cfg: &'a Configuration,
+    items: &[form_model::Item],
+    form_text: &str,
+    name: &str,
+    list: Option<&bsl_vm::Value>,
+    attr: &ListAttr,
+    set_by_code: &(Vec<String>, bool),
+) -> Result<ManualList<'a>, QueryError> {
     let main = attr
         .main_table
         .as_deref()
@@ -7756,7 +8249,7 @@ pub(crate) fn manual_list<'a>(
     };
     let owned = matches!(table.object.prop("Owners"), Some(MdValue::RefList(l)) if !l.is_empty());
     let plain = !table.hierarchical;
-    let batch = attr.query_text.clone().unwrap_or_default();
+    let batch = attr.named_query().unwrap_or_default();
     let (prelude, query) = split_batch(&batch)?;
     let clean_query = strip_query_comments(&query);
     let tokens = words(&clean_query);
@@ -7810,6 +8303,11 @@ pub(crate) fn manual_list<'a>(
             "a dynamic list whose query reads its main table {full} not once under an alias"
         )));
     };
+    let query = without_section_stars(&query, alias.as_deref(), &sections_of(table.object));
+    let batch = format!("{prelude}{query}");
+    let clean_query = strip_query_comments(&query);
+    let tokens = words(&clean_query);
+    let by_form = attr.named_query() != attr.query_text;
     let select = selection(&tokens);
     let computed_description = !plain
         && select_items(select).into_iter().any(|item| {
@@ -7859,12 +8357,18 @@ pub(crate) fn manual_list<'a>(
             && column_of(select, alias.as_deref(), "Предопределенный")
                 .is_none_or(|c| c == "Предопределенный")
     };
+    let items_hierarchy = matches!(
+        table.object.prop("HierarchyType"),
+        Some(MdValue::Text(t)) if t == "HierarchyOfItems"
+    );
     let hier_aliased = !plain
         && explicit_aliases(select, alias.as_deref()) == Some(true)
         && MANUAL_SERVICE
             .iter()
             .all(|(_, ru)| match column_of(select, alias.as_deref(), ru) {
-                None => *ru == "ПометкаУдаления",
+                None => {
+                    matches!(*ru, "ПометкаУдаления" | "ЭтоГруппа") || by_form && *ru == "Родитель"
+                }
                 Some(c) => {
                     c == *ru && explicit_alias_of(select, alias.as_deref(), ru) == Some(true)
                 }
@@ -8072,10 +8576,14 @@ pub(crate) fn manual_list<'a>(
                 "the parameter {n} of the query of a dynamic list the code did not set"
             )));
         };
-        let Some(v) = schema_param_value(ex, sp)? else {
-            return Err(unobserved(format!(
-                "the parameter {n} of a dynamic list kept by the form without a value and not set"
-            )));
+        let v = match schema_param_value(ex, sp)? {
+            Some(v) => v,
+            None if !sp.value_absent && sp.value_type.is_empty() => bsl_vm::Value::Undefined,
+            None => {
+                return Err(unobserved(format!(
+                    "the parameter {n} of a dynamic list kept by the form without a value and not set"
+                )));
+            }
         };
         schema_values.push((n.clone(), v));
     }
@@ -8094,57 +8602,98 @@ pub(crate) fn manual_list<'a>(
                 "a grouped dynamic list with a query of its own over a hierarchical catalog",
             ));
         }
-        single_group_field(&attr)?
+        single_group_field(attr)?
     };
     let by_code = matches!(
         table.object.prop("DefaultPresentation"),
         Some(MdValue::Text(t)) if t == "AsCode"
     );
-    let rows_order = if plain && implicit_service && attr.order_items.is_empty() {
-        field_of_column(select, alias.as_deref(), &description).map(|f| (f, false))
-    } else if plain && !own_owner && attr.order_items.is_empty() {
+    let in_use: Vec<_> = attr
+        .order_items
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| !attr.order_unused.contains(k))
+        .map(|(_, item)| item)
+        .collect();
+    let mut rows_order: Vec<(String, bool)> = if !plain {
+        Vec::new()
+    } else if in_use.is_empty() {
+        if implicit_service || !own_owner {
+            if by_code && !implicit_service {
+                return Err(unobserved(
+                    "a dynamic list with a query of its own of a catalog without folders presented by its code without \
+                     an item of order in its settings",
+                ));
+            }
+            field_of_column(select, alias.as_deref(), &description)
+                .map(|f| (f, false))
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        in_use
+            .into_iter()
+            .map(|(ty, field, order)| {
+                if ty != "OrderItemField" || !(order == "Asc" || order == "Desc") {
+                    return Err(unobserved(format!(
+                        "the order item {ty} {order} of a dynamic list with a query of its own"
+                    )));
+                }
+                let f = field_of_column(select, alias.as_deref(), field).ok_or_else(|| {
+                    unobserved(format!(
+                        "the order of a dynamic list with a query of its own by {field}, not a field of its main table"
+                    ))
+                })?;
+                Ok((f, order == "Desc"))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    if let Some(at) = rows_order.iter().position(|(f, _)| f == "Ссылка") {
+        let desc = rows_order.get(at).is_some_and(|(_, d)| *d);
+        rows_order.truncate(at);
         if by_code {
             return Err(unobserved(
-                "a dynamic list with a query of its own of a catalog without folders presented by its code without \
-                 an item of order in its settings",
+                "a dynamic list with a query of its own of a catalog presented by its code ordered by the reference",
             ));
         }
-        field_of_column(select, alias.as_deref(), &description).map(|f| (f, false))
-    } else if plain && own_owner && attr.order_items.is_empty() {
-        None
-    } else if plain {
-        let [(ty, field, order)] = attr.order_items.as_slice() else {
-            return Err(unobserved(
-                "a dynamic list with a query of its own of a catalog without folders without one item of order in \
-                 its settings",
-            ));
-        };
-        if ty != "OrderItemField" || !(order == "Asc" || order == "Desc") {
-            return Err(unobserved(format!(
-                "the order item {ty} {order} of a dynamic list with a query of its own"
-            )));
-        }
-        let f = field_of_column(select, alias.as_deref(), field).ok_or_else(|| {
-            unobserved(format!(
-                "the order of a dynamic list with a query of its own by {field}, not a field of its main table"
-            ))
+        let shown = field_of_column(select, alias.as_deref(), &description).ok_or_else(|| {
+            unobserved(
+                "a dynamic list with a query of its own ordered by the reference without the description in it",
+            )
         })?;
-        Some((f, order == "Desc"))
-    } else {
-        None
-    };
+        rows_order.push((shown, desc));
+    }
+    let mut any_filter = false;
     let fixed_unused = match list {
         Some(list) => {
             let f = ex
                 .get_member(list, "Отбор")
                 .map_err(|e| QueryError::Code(super::exc_text(&e)))?;
-            unused_filter_items(ex, &f)?.unwrap_or_default()
+            match unused_filter_items(ex, &f) {
+                Ok(items) => items.unwrap_or_default(),
+                Err(QueryError::Unobserved(_)) => {
+                    any_filter = true;
+                    Vec::new()
+                }
+                Err(e) => return Err(e),
+            }
         }
         None => Vec::new(),
     };
     let (filter, filter_values, filter_groups) = match list {
-        Some(list) if fixed_unused.is_empty() => code_filter(ex, list, select, alias.as_deref())?,
-        _ => (Vec::new(), Vec::new(), Vec::new()),
+        Some(list) if fixed_unused.is_empty() && !any_filter => {
+            match code_filter(ex, list, select, alias.as_deref()) {
+                Ok(simple) => simple,
+                Err(QueryError::Unobserved(_)) => {
+                    any_filter = true;
+                    Default::default()
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        _ => Default::default(),
     };
     let code_order = match list.filter(|_| !plain && !aliased) {
         Some(list) => {
@@ -8207,10 +8756,6 @@ pub(crate) fn manual_list<'a>(
         })
         .collect()
     };
-    let items_hierarchy = matches!(
-        table.object.prop("HierarchyType"),
-        Some(MdValue::Text(t)) if t == "HierarchyOfItems"
-    );
     let tree_no_expand = !plain
         && !aliased
         && table_representation(items, name) == Some("Tree")
@@ -8267,13 +8812,18 @@ pub(crate) fn manual_list<'a>(
         group_field: None,
         aliased,
         hidden: Vec::new(),
+        always_hidden: Vec::new(),
         code_restricted: Vec::new(),
-        has_user_settings: has_user_settings(&attr),
+        has_user_settings: has_user_settings(attr),
         server_state_items: attr.server_state_items,
         bsl_changes: list.map(crate::items::list_changes_delta).unwrap_or(0),
+        required: set_by_code.0.clone(),
+        text_changed: set_by_code.1,
         extra: Vec::new(),
         on_get: None,
         settings_filter: None,
+        code_filter: super::query::CodeFilter::default(),
+        filter_conds: Vec::new(),
         settings_unused: Vec::new(),
         settings_groups: Vec::new(),
         fixed_unused,
@@ -8328,84 +8878,138 @@ pub(crate) fn manual_list<'a>(
                 .all(|it| group_type.is_some_and(|t| it.type_id() == t))
         {
             for it in &items {
-                l.settings_groups.push(unused_filter_group(ex, it)?);
+                match unused_filter_group(ex, it) {
+                    Ok(g) => l.settings_groups.push(g),
+                    Err(QueryError::Unobserved(_)) => any_filter = true,
+                    Err(e) => return Err(e),
+                }
             }
         }
-        let unused = if !l.settings_groups.is_empty() {
+        let unused = if any_filter || !l.settings_groups.is_empty() {
             None
         } else if design == 0 && !items.is_empty() {
             let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
             let c = ex.get_member(list, "КомпоновщикНастроек").map_err(code)?;
             let st = ex.get_member(&c, "Настройки").map_err(code)?;
             let f = ex.get_member(&st, "Отбор").map_err(code)?;
-            unused_filter_items(ex, &f)?
+            match unused_filter_items(ex, &f) {
+                Err(QueryError::Unobserved(_)) => {
+                    any_filter = true;
+                    None
+                }
+                other => other?,
+            }
         } else {
             None
         };
         if let Some(u) = unused {
             l.settings_unused = u;
-        } else if l.settings_groups.is_empty() && items.len() > design {
-            if design > 0 || items.len() != 1 {
-                return Err(unobserved(
-                    "filter items the code put into the settings of a dynamic list with a query of its own beside \
-                     others",
-                ));
-            }
-            let item = &items[0];
-            let enum_name = |v: &bsl_vm::Value| {
-                v.as_object()
-                    .and_then(|o| o.as_any().downcast_ref::<bsl_stdlib::enums::EnumValue>())
-                    .map(bsl_stdlib::enums::EnumValue::name_en)
-                    .unwrap_or("")
-                    .to_string()
-            };
-            let catalog = platform_catalog::catalog();
-            let comparison_type = catalog
-                .find_type("DataCompositionFilterItem")
-                .or_else(|| catalog.find_type(&bsl_prim::fold_name("DataCompositionFilterItem")));
-            if !comparison_type.is_some_and(|t| item.type_id() == bsl_vm::TypeId::of_catalog(t)) {
-                return Err(unobserved(
-                    "a group of items the code put into the filter of the settings of a dynamic list",
-                ));
-            }
-            let member =
-                |ex: &mut bsl_vm::Execution, n: &str| ex.get_member(item, n).map_err(code_err);
-            let left = member(ex, "ЛевоеЗначение")?;
-            let field = match ex.call_global("Строка", &mut [bsl_vm::Arg::Val(left)]) {
-                Ok(bsl_vm::Value::String(s)) => s.to_string_lossy(),
-                _ => String::new(),
-            };
-            let comparison = enum_name(&member(ex, "ВидСравнения")?);
-            let mode = enum_name(&member(ex, "РежимОтображения")?);
-            let used = matches!(member(ex, "Использование")?, bsl_vm::Value::Bool(true));
-            let user_id = match member(ex, "ИдентификаторПользовательскойНастройки")?
-            {
-                bsl_vm::Value::String(s) => s.to_string_lossy(),
-                _ => String::new(),
-            };
-            let column =
-                column_of(select, l.alias.as_deref(), &field).filter(|c| same_word(c, &field));
-            match (
-                comparison.as_str(),
-                mode.as_str(),
-                used,
-                user_id.is_empty(),
-                column,
-            ) {
-                ("NotFilled", "Normal", true, false, Some(c)) => {
-                    l.settings_filter = Some(SettingsFilter {
-                        column: c,
-                        comparison,
-                        user_setting_id: user_id,
+        } else if any_filter || design > 0 && !items.is_empty() || items.len() > 1 {
+            any_filter |= l.settings_groups.is_empty();
+        } else if let ([item], true) = (items.as_slice(), l.settings_groups.is_empty()) {
+            'simple: {
+                let enum_name = |v: &bsl_vm::Value| {
+                    v.as_object()
+                        .and_then(|o| o.as_any().downcast_ref::<bsl_stdlib::enums::EnumValue>())
+                        .map(bsl_stdlib::enums::EnumValue::name_en)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let catalog = platform_catalog::catalog();
+                let comparison_type =
+                    catalog.find_type("DataCompositionFilterItem").or_else(|| {
+                        catalog.find_type(&bsl_prim::fold_name("DataCompositionFilterItem"))
                     });
+                if !comparison_type.is_some_and(|t| item.type_id() == bsl_vm::TypeId::of_catalog(t))
+                {
+                    any_filter = true;
+                    break 'simple;
                 }
-                _ => {
-                    return Err(unobserved(format!(
-                        "the filter item {field} {comparison} ({mode}) the code put into the settings of a dynamic \
-                         list with a query of its own"
-                    )));
+                let member =
+                    |ex: &mut bsl_vm::Execution, n: &str| ex.get_member(item, n).map_err(code_err);
+                let left = member(ex, "ЛевоеЗначение")?;
+                let field = match ex.call_global("Строка", &mut [bsl_vm::Arg::Val(left)]) {
+                    Ok(bsl_vm::Value::String(s)) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                let comparison = enum_name(&member(ex, "ВидСравнения")?);
+                let mode = enum_name(&member(ex, "РежимОтображения")?);
+                let used = matches!(member(ex, "Использование")?, bsl_vm::Value::Bool(true));
+                let user_id = match member(ex, "ИдентификаторПользовательскойНастройки")?
+                {
+                    bsl_vm::Value::String(s) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                let column =
+                    column_of(select, l.alias.as_deref(), &field).filter(|c| same_word(c, &field));
+                match (
+                    comparison.as_str(),
+                    mode.as_str(),
+                    used,
+                    user_id.is_empty(),
+                    column,
+                ) {
+                    ("NotFilled", "Normal", true, false, Some(c)) => {
+                        l.settings_filter = Some(SettingsFilter {
+                            column: c,
+                            comparison,
+                            user_setting_id: user_id,
+                        });
+                    }
+                    _ => any_filter = true,
                 }
             }
+        }
+        if any_filter {
+            let f = super::query::list_code_filter(ex, list, design, &[])?;
+            let main = attr.main_table.as_deref().ok_or_else(|| {
+                unobserved("the filter the code set to a dynamic list without a main table")
+            })?;
+            let t = main_table(cfg, main)?;
+            let mut params = Vec::new();
+            let alias = l.alias.clone();
+            let column = |path: &str| -> Result<(String, String), QueryError> {
+                let (first, rest) = path.split_at(path.find('.').unwrap_or(path.len()));
+                let field = field_of_column(select, alias.as_deref(), first).or_else(|| {
+                    let other = standard_pair(&t, first)?;
+                    field_of_column(select, alias.as_deref(), other)
+                });
+                if field.is_none()
+                    && rest.is_empty()
+                    && let Some(e) = expression_of_column(select, first)
+                {
+                    return Ok((first.to_string(), e));
+                }
+                let field = field.ok_or_else(|| {
+                        unobserved(format!(
+                            "the filter the code set to a dynamic list by {path}, not a field of its main table"
+                        ))
+                })?;
+                let col = match &alias {
+                    Some(a) => format!("{a}.{field}{rest}"),
+                    None => format!("{field}{rest}"),
+                };
+                Ok((format!("{field}{rest}"), col))
+            };
+            let mut conds = Vec::new();
+            for nodes in [&f.settings_nodes, &f.fixed_nodes] {
+                conds.extend(super::rows::filter_conditions(
+                    ex,
+                    &t,
+                    nodes,
+                    &mut params,
+                    &column,
+                )?);
+            }
+            l.filter.clear();
+            l.filter_groups.clear();
+            l.fixed_unused.clear();
+            l.settings_filter = None;
+            l.settings_unused.clear();
+            l.settings_groups.clear();
+            l.filter_conds = conds;
+            l.values.extend(params);
+            l.code_filter = f;
         }
     }
     if let Some(list) = list {
@@ -8451,8 +9055,7 @@ pub(crate) fn manual_list<'a>(
     }
     let (rq, added) = rows_query_with_added(&l);
     let added = if l.aliased { 0 } else { added };
-    let result = run_query_checked(ex, &rq, &l.values, has_allowed)?;
-    let cols = ex.get_member(&result, "Колонки").map_err(code_err)?;
+    let cols = query_columns(ex, &rq, &l.values, has_allowed)?;
     let n = match ex
         .call_method(&cols, "Количество", &mut [], true)
         .map_err(code_err)?
@@ -8598,6 +9201,9 @@ pub(crate) fn manual_list<'a>(
             continue;
         }
         let Some(c) = l.names.iter().find(|c| same_word(c, field)) else {
+            if l.text_changed {
+                continue;
+            }
             return Err(unobserved(format!(
                 "the field {field} of a dynamic list with a query of its own that is not a column of its query"
             )));
@@ -8615,23 +9221,34 @@ pub(crate) fn manual_list<'a>(
                 "a dynamic list whose query names its fields with КАК that does not show its description",
             ));
         }
-        if !l.shown.iter().any(|c| c == "Ссылка") {
-            return Err(unobserved(
-                "a dynamic list whose query names its fields with КАК that does not show Ссылка",
-            ));
-        }
         let mut always = Vec::new();
         for f in &l.always {
-            if l.shown.iter().any(|c| same_word(c, f)) {
+            if let Some(c) = l.shown.iter().find(|c| same_word(c, f)) {
+                if l.hidden.contains(c)
+                    && *c != l.description
+                    && !MANUAL_SERVICE.iter().any(|(_, ru)| ru == c)
+                {
+                    l.always_hidden.push(c.clone());
+                }
                 continue;
             }
             let Some(c) = l.names.iter().find(|c| same_word(c, f)) else {
+                if l.text_changed || l.required.iter().any(|r| same_word(r, f)) {
+                    continue;
+                }
                 return Err(unobserved(format!(
                     "the field {f} of a dynamic list used always that is not a column of its query"
                 )));
             };
             if c == "ЭтоГруппа" && l.table.hierarchical && l.names.iter().any(|n| n == "Родитель")
             {
+                continue;
+            }
+            if c == "Родитель"
+                && l.table.hierarchical
+                && table_representation(items, name) == Some("List")
+            {
+                always.push(c.clone());
                 continue;
             }
             if MANUAL_SERVICE.iter().any(|(_, ru)| ru == c)
@@ -8705,10 +9322,16 @@ pub(crate) fn manual_list<'a>(
                 continue;
             }
             let Some(c) = l.names.iter().find(|c| same_word(c, f)) else {
+                if l.text_changed || l.required.iter().any(|r| same_word(r, f)) {
+                    continue;
+                }
                 return Err(unobserved(format!(
                     "the field {f} of a dynamic list used always that is not a column of its query"
                 )));
             };
+            if l.shown.contains(c) && l.required.iter().any(|r| same_word(r, f)) {
+                continue;
+            }
             if l.shown.contains(c) || PLAIN_SERVICE.iter().any(|(_, ru)| ru == c) {
                 return Err(unobserved(format!(
                     "the field {f} of a dynamic list used always and shown"
@@ -8748,6 +9371,11 @@ pub(crate) fn manual_list<'a>(
         };
         l.group_field = Some(c.clone());
     }
+    if l.text_changed {
+        let named = |f: &String| l.names.iter().any(|c| same_word(c, f));
+        let standard = |f: &String| l.table.standard.iter().any(|(en, _)| *en == f.as_str());
+        l.always.retain(|f| named(f) || standard(f));
+    }
     for (c, ty) in l.names.clone().into_iter().zip(types) {
         if c == l.description
             || l.shown.contains(&c)
@@ -8760,11 +9388,11 @@ pub(crate) fn manual_list<'a>(
         }
     }
     if l.aliased
-        && let Some((f, _)) = &l.rows_order
-        && let Some(c) = column_of(select, l.alias.as_deref(), f)
-        && l.columns
+        && let Some(c) = l
+            .rows_order
             .iter()
-            .any(|(n, t)| *n == c && unlimited_string(t))
+            .filter_map(|(f, _)| column_of(select, l.alias.as_deref(), f))
+            .find(|c| l.columns.iter().any(|(n, t)| n == c && unlimited_string(t)))
     {
         return Err(unobserved(format!(
             "a dynamic list whose query names its fields with КАК ordered by the string of unlimited length {c}"
@@ -8821,7 +9449,7 @@ pub(crate) fn with_own_query(
     if !attr.table_own {
         return Ok(());
     }
-    let query = attr.query_text.clone().unwrap_or_default();
+    let query = attr.named_query().unwrap_or_default();
     let (prelude, main) = split_batch(&query)?;
     let batch_tokens = words(&strip_query_comments(&query));
     let clean = strip_query_comments(&main);
@@ -8937,7 +9565,7 @@ pub(crate) fn with_own_query(
     let (clean_after_select, nested_tables) = if mods.distinct {
         (after_select.to_string(), Vec::new())
     } else {
-        strip_nested_tables(after_select)
+        strip_nested_tables(after_select, alias.as_deref(), &sections_of(t.object))
     };
     let inner_prefix = mods.inner_prefix();
     let inner_base = format!("{inner_prefix}{clean_after_select}");
@@ -8956,8 +9584,7 @@ pub(crate) fn with_own_query(
             ""
         }
     );
-    let result = run_query_checked(ex, &probe, &params, has_allowed)?;
-    let cols = ex.get_member(&result, "Колонки").map_err(code)?;
+    let cols = query_columns(ex, &probe, &params, has_allowed)?;
     let n = match ex
         .call_method(&cols, "Количество", &mut [], true)
         .map_err(code)?
@@ -9314,7 +9941,70 @@ pub(crate) fn with_own_query(
     Ok(())
 }
 
-fn strip_nested_tables(after_select: &str) -> (String, Vec<String>) {
+fn sections_of(o: &MdObject) -> Vec<&str> {
+    (o.children.iter())
+        .filter(|c| c.tag == ChildTag::TabularSection)
+        .map(|c| c.name.as_str())
+        .collect()
+}
+
+fn without_section_stars(query: &str, alias: Option<&str>, sections: &[&str]) -> String {
+    let mut out = String::with_capacity(query.len());
+    for (i, part) in query.split('"').enumerate() {
+        if i > 0 {
+            out.push('"');
+        }
+        let mut from = 0;
+        for (at, _) in part.match_indices(".*") {
+            let path = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+            let start = part[..at]
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| path(*c))
+                .last()
+                .map_or(at, |(i, _)| i);
+            let section = match alias {
+                Some(a) => part[start..at]
+                    .split_once('.')
+                    .filter(|(t, _)| same_word(t, a))
+                    .map(|(_, s)| s),
+                None => Some(&part[start..at]),
+            };
+            if i % 2 == 0 && section.is_some_and(|s| sections.iter().any(|x| same_word(x, s))) {
+                out.push_str(&part[from..at]);
+                from = at + ".*".len();
+            }
+        }
+        out.push_str(&part[from..]);
+    }
+    out
+}
+
+fn whole_section(item: &[String], alias: Option<&str>, sections: &[&str]) -> Option<String> {
+    let path = match (alias, item) {
+        (Some(a), [t, dot, rest @ ..]) if same_word(t, a) && dot == "." => rest,
+        (Some(_), _) => return None,
+        (None, _) => item,
+    };
+    let (name, rest) = path.split_first()?;
+    let rest = match rest {
+        [dot, star, rest @ ..] if dot == "." && star == "*" => rest,
+        rest => rest,
+    };
+    let whole = match rest {
+        [] => true,
+        [kw, _] => same_word(kw, "КАК") || same_word(kw, "AS"),
+        [_] => rest.iter().all(|w| is_ident(w)),
+        _ => false,
+    };
+    (whole && sections.iter().any(|s| same_word(s, name))).then(|| name.clone())
+}
+
+fn strip_nested_tables(
+    after_select: &str,
+    alias: Option<&str>,
+    sections: &[&str],
+) -> (String, Vec<String>) {
     let bytes = after_select.as_bytes();
     let mut depth = 0usize;
     let mut in_str = false;
@@ -9406,6 +10096,10 @@ fn strip_nested_tables(after_select: &str) -> (String, Vec<String>) {
                 d = d.saturating_sub(1);
             }
         }
+        if !has_nested && let Some(section) = whole_section(&item_toks, alias, sections) {
+            has_nested = true;
+            nested_prefix = Some(section);
+        }
         if has_nested {
             let mut top_alias: Option<String> = None;
             let mut ad = 0usize;
@@ -9454,7 +10148,7 @@ fn journal_documents_has_number(
 }
 
 pub(crate) fn form_appearance_fields(form_text: &str, attr: &str) -> Vec<String> {
-    let Ok(doc) = roxmltree::Document::parse(form_text.trim_start_matches('\u{feff}')) else {
+    let Ok(doc) = xml_tree::parse(form_text.trim_start_matches('\u{feff}')) else {
         return Vec::new();
     };
     let Some(ca) = doc.root_element().descendants().find(|n| {

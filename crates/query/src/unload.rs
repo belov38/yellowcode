@@ -65,6 +65,67 @@ pub(crate) fn unload(ex: &mut Execution, data: &ResultData, walk: Walk) -> CallR
     }
     Ok(out)
 }
+pub(crate) fn as_lines(ex: &mut Execution, v: &Value) -> CallResult<Option<Value>> {
+    let Some((data, cursor)) = crate::selection::records(v) else {
+        return Ok(None);
+    };
+    let Some(cursor) = cursor else {
+        let walk = if data.result.totals.is_some() {
+            Walk::ByGroups
+        } else {
+            Walk::Direct
+        };
+        let out = unload(ex, &data, walk)?;
+        if walk == Walk::Direct {
+            return Ok(Some(out));
+        }
+        let table = ex.construct(columns::idx("ValueTable")?, &mut [])?;
+        add_columns(ex, &data, &table)?;
+        let rows = ex.get_member(&out, "Rows")?;
+        copy(ex, &data, &rows, &table)?;
+        return Ok(Some(table));
+    };
+    let count = cursor.count();
+    ex.reserve(
+        (count as u64)
+            .saturating_mul(256u64.saturating_add((data.names.len() as u64).saturating_mul(128))),
+    )?;
+    let table = ex.construct(columns::idx("ValueTable")?, &mut [])?;
+    add_columns(ex, &data, &table)?;
+    let records = crate::selection::new(data.clone(), cursor)?;
+    while matches!(
+        ex.call_method(&records, "Next", &mut [], true)?,
+        Value::Bool(true)
+    ) {
+        ex.charge(1)?;
+        let row = ex.call_method(&table, "Add", &mut [], true)?;
+        for i in 0..data.names.len() {
+            let at = Value::from(i as i64);
+            let mut args = [Arg::Val(at.clone())];
+            let value = ex.call_method(&records, "Get", &mut args, true)?;
+            if !crate::result_obj::is_result(&value) {
+                ex.index_set(&row, &at, value)?;
+            }
+        }
+    }
+    Ok(Some(table))
+}
+fn copy(ex: &mut Execution, data: &ResultData, rows: &Value, table: &Value) -> CallResult<()> {
+    let rows = rows
+        .as_object()
+        .ok_or_else(|| errors::internal("rows of a tree"))?;
+    for i in 0..rows.iter_len(ex).unwrap_or(0) {
+        ex.charge(1)?;
+        let from = rows.iter_get(ex, i)?;
+        let row = ex.call_method(table, "Add", &mut [], true)?;
+        for i in 0..data.names.len() {
+            let at = Value::from(i as i64);
+            let value = ex.index_get(&from, &at)?;
+            ex.index_set(&row, &at, value)?;
+        }
+    }
+    Ok(())
+}
 fn add_columns(ex: &mut Execution, data: &ResultData, out: &Value) -> CallResult<()> {
     let cols = ex.get_member(out, "Columns")?;
     for (i, name) in data.names.iter().enumerate() {
@@ -94,12 +155,10 @@ fn add_columns(ex: &mut Execution, data: &ResultData, out: &Value) -> CallResult
                 ex.runtime(),
             ));
         }
-        ex.call_method(
-            &cols,
-            "Add",
-            &mut [Arg::Val(Value::from(name.as_str())), Arg::Val(td)],
-            true,
-        )?;
+        let name = Value::from(name.as_str());
+        let width = ex.get_member(&col, "Width")?;
+        let mut args = [name.clone(), td, name, width].map(Arg::Val);
+        ex.call_method(&cols, "Add", &mut args, true)?;
     }
     Ok(())
 }

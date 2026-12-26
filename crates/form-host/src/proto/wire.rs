@@ -286,7 +286,7 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
             st.forms.keep(ex);
             match r {
                 Ok(body) => xml(200, body),
-                Err(QueryError::Code(t)) => code_failed(&t),
+                Err(QueryError::Code(t) | QueryError::Rows(t)) => code_failed(&t),
                 Err(QueryError::Raised(b)) => xml(400, b),
                 Err(QueryError::Cancelled) => code_failed("Отказ"),
                 Err(QueryError::Request(t) | QueryError::Unobserved(t)) => text(
@@ -463,7 +463,7 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
             st.forms.keep(ex);
             match r {
                 Ok(body) => xml(200, body),
-                Err(QueryError::Code(t)) => code_failed(&t),
+                Err(QueryError::Code(t) | QueryError::Rows(t)) => code_failed(&t),
                 Err(QueryError::Raised(b)) => xml(400, b),
                 Err(QueryError::Cancelled) => code_failed("Отказ"),
                 Err(QueryError::Request(t) | QueryError::Unobserved(t)) => text(
@@ -482,7 +482,7 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                     st.searches.insert(id, fetch_body);
                     xml(200, super::gsearch::query_answer())
                 }
-                Err(QueryError::Code(t)) => code_failed(&t),
+                Err(QueryError::Code(t) | QueryError::Rows(t)) => code_failed(&t),
                 Err(e) => text(
                     501,
                     format!("not implemented in the replica: misc?cmd=gsQuery: {e:?}").into_bytes(),
@@ -509,7 +509,7 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
             };
             match super::call::refs(app, ex, &req.body) {
                 Ok(body) => xml(200, body),
-                Err(QueryError::Code(t)) => code_failed(&t),
+                Err(QueryError::Code(t) | QueryError::Rows(t)) => code_failed(&t),
                 Err(e) => text(
                     501,
                     format!("not implemented in the replica: misc?cmd=refs: {e:?}").into_bytes(),

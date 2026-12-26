@@ -134,6 +134,10 @@ fn prefix_cmp(k: &[Key], p: &[Key]) -> std::cmp::Ordering {
 }
 
 impl DataSource for MemSource {
+    fn collated_indexes(&self) -> bool {
+        true
+    }
+
     fn map(&self) -> &StorageMap {
         &self.map
     }

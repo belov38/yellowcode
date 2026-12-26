@@ -419,6 +419,18 @@ impl<'scope> Analyzer<'scope> {
         Ok(level)
     }
 
+    pub(crate) fn declare_implied(&mut self, named: &ast::FromClause) -> R<Level<'scope>> {
+        let mut level = Level::new(self.memory)?;
+        for s in &named.sources {
+            let mut d = self.source_of(&s.table)?;
+            if d.table.is_some() {
+                d.default_alias = None;
+            }
+            self.declare_alias(&mut level, s, d)?;
+        }
+        Ok(level)
+    }
+
     fn declare_source(
         &mut self,
         level: &mut Level<'scope>,
@@ -655,7 +667,7 @@ impl<'scope> Analyzer<'scope> {
         };
         let shape = self.params.shape(name)?;
         match (shape.as_deref(), self.opts.mode) {
-            (Some(ParamShape::Table(t)), _) => {
+            (Some(ParamShape::Table(t) | ParamShape::Lines(t)), _) => {
                 let cols = Columns::of_temp(self.memory, t, true)?.ok_or_else(|| {
                     self.unsupported("more than 65536 parameter table columns", p.span.start)
                 })?;
@@ -802,6 +814,7 @@ impl<'scope> Analyzer<'scope> {
                                 ty: None,
                                 unknown: true,
                                 stored: None,
+                                balance: Default::default(),
                             }),
                     )?;
                 }
@@ -924,7 +937,7 @@ impl<'scope> Analyzer<'scope> {
         let Some(max) = parts.len().checked_sub(1) else {
             return Ok(None);
         };
-        for (index, level) in self.levels.iter().enumerate().rev() {
+        for (index, level) in self.levels.iter().enumerate().skip(self.closed).rev() {
             if let Some((source, count)) =
                 level.find_source(self.memory, self.schema, parts, max)?
             {
@@ -936,7 +949,7 @@ impl<'scope> Analyzer<'scope> {
 
     fn bare_field(&mut self, name: &Ident) -> R<Option<FieldRef>> {
         let key = mem::NameKey::folded(self.memory, &name.text)?;
-        for li in (0..self.levels.len()).rev() {
+        for li in (self.closed..self.levels.len()).rev() {
             let Some(level) = self.levels.get(li) else {
                 continue;
             };

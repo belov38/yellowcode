@@ -645,6 +645,10 @@ impl HostObject for Color {
         })
     }
 
+    fn is_empty_value(&self) -> bool {
+        self.kind == ColorKind::Abs(0, 0, 0)
+    }
+
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
         let o = other.as_any().downcast_ref::<Color>()?;
         Some(o.kind == self.kind)

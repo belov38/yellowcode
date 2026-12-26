@@ -38,7 +38,24 @@ pub(crate) struct Flags {
 
 pub const VERIFIED_IB_VERSION: (i64, i64) = (7, 80313);
 
-fn version_text(flags: &Flags) -> String {
+pub const PUBLIC_IB_VERSIONS: &[(i64, i64)] = &[
+    (0, 80214),
+    (2, 80306),
+    (3, 80308),
+    (4, 80310),
+    (5, 80311),
+    (6, 80312),
+    VERIFIED_IB_VERSION,
+];
+
+pub fn public_ib_version(rows: i64, version: Option<i64>, required: Option<i64>) -> bool {
+    rows == 1
+        && PUBLIC_IB_VERSIONS
+            .iter()
+            .any(|&(v, r)| version == Some(v) && required == Some(r))
+}
+
+fn version_text(flags: &Flags, accepted: &[(i64, i64)]) -> String {
     let Some(rows) = flags.ib_version_rows else {
         return "infobase version is not verified".to_owned();
     };
@@ -56,13 +73,24 @@ fn version_text(flags: &Flags) -> String {
             value(flags.platform_version_req)
         ),
     };
-    format!(
-        "{found}, а поддерживается только одна строка \
-с IBVersion = {} и PlatformVersionReq = {}: так у всех проверенных копий, и все они записаны платформой 8.5.1. \
+    if let [(version, required)] = accepted {
+        return format!(
+            "{found}, а поддерживается только одна строка \
+с IBVersion = {version} и PlatformVersionReq = {required}: так у всех проверенных копий, и все они записаны платформой 8.5.1. \
 По названиям полей это версия формата хранения базы и наименьшая версия платформы, которая её откроет \
 (80313 = 8.3.13); что значат другие значения, не установлено. Копии с платформы 8.3.x пока не проверены, \
-с другими значениями IBVersion они не поддерживаются",
-        VERIFIED_IB_VERSION.0, VERIFIED_IB_VERSION.1
+с другими значениями IBVersion они не поддерживаются"
+        );
+    }
+    let pairs: Vec<String> = accepted
+        .iter()
+        .map(|(version, required)| format!("{version}/{required}"))
+        .collect();
+    format!(
+        "{found}, а поддерживается только одна строка, и только с теми парами IBVersion/PlatformVersionReq, \
+для которых DT сверен с нативной выгрузкой базы: {}. По названиям полей это версия формата хранения базы и \
+наименьшая версия платформы, которая её откроет (80306 = 8.3.6); с другими значениями DT не проверен",
+        pairs.join(", ")
     )
 }
 
@@ -87,7 +115,13 @@ pub struct PublicSupportPresence {
     pub legacy_users_present: bool,
     pub config_cas_present: bool,
     pub password_policies_present: bool,
+    pub legacy_column_types: bool,
+    pub format_82: bool,
 }
+
+pub const FORMAT_82_IB_VERSION: i64 = 0;
+
+pub const LEGACY_TYPES_IB_VERSION: i64 = 2;
 
 pub fn read_support_findings(input: impl Read) -> Result<Result<UsersPresence, Error>, Error> {
     found_as_value(read_support_for_separated_users(input))
@@ -182,12 +216,12 @@ fn read_flags(input: impl Read) -> Result<Flags, Error> {
     Ok(flags)
 }
 
-fn common_findings(flags: &Flags, carry_policies: bool) -> Vec<String> {
+fn common_findings(flags: &Flags, public: bool) -> Vec<String> {
     let mut found = Vec::new();
     for (text, flag) in [
         (
             "в базе заданы политики паролей (таблица V8USERPWDPLCS не пуста)",
-            if carry_policies { 0 } else { flags.policies },
+            if public { 0 } else { flags.policies },
         ),
         (
             "в базе есть список скомпрометированных паролей (таблица V8CMSDPWDS не пуста)",
@@ -199,11 +233,11 @@ fn common_findings(flags: &Flags, carry_policies: bool) -> Vec<String> {
         ),
         (
             "в базе есть данные хранилища двоичных данных (таблица BinaryDataStorageContent не пуста)",
-            flags.storage_content,
+            if public { 0 } else { flags.storage_content },
         ),
         (
             "в базе есть версии хранилища двоичных данных (таблица BinaryDataStorageVersion не пуста)",
-            flags.storage_version,
+            if public { 0 } else { flags.storage_version },
         ),
         (
             "в базе описаны внешние хранилища двоичных данных (таблица ExternalBinDataStrgsList не пуста)",
@@ -262,8 +296,12 @@ fn support_public(
                 .to_owned(),
         );
     }
-    if flags.version_unverified != 0 {
-        found.push(version_text(&flags));
+    let version_unverified = match flags.ib_version_rows {
+        Some(rows) => !public_ib_version(rows, flags.ib_version, flags.platform_version_req),
+        None => flags.version_unverified != 0,
+    };
+    if version_unverified {
+        found.push(version_text(&flags, PUBLIC_IB_VERSIONS));
     }
     if let Some(last) = found.last_mut() {
         last.push_str("; DT для такой базы пока не поддерживается");
@@ -274,6 +312,8 @@ fn support_public(
         legacy_users_present: flags.legacy_users != 0,
         config_cas_present: flags.config_cas != 0,
         password_policies_present: flags.policies != 0,
+        legacy_column_types: flags.ib_version == Some(LEGACY_TYPES_IB_VERSION),
+        format_82: flags.ib_version == Some(FORMAT_82_IB_VERSION),
     })
 }
 
@@ -299,7 +339,7 @@ pub fn read_support_for_separated_users(input: impl Read) -> Result<UsersPresenc
         );
     }
     if flags.version_unverified != 0 {
-        found.push(version_text(&flags));
+        found.push(version_text(&flags, &[VERIFIED_IB_VERSION]));
     }
     if let Some(last) = found.last_mut() {
         last.push_str("; DT для такой базы пока не поддерживается");

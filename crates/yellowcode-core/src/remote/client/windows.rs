@@ -241,6 +241,14 @@ fn bridge(ex: &mut Execution) -> CallResult<Shared> {
     })
 }
 
+fn failed_on_server(ex: &mut Execution, text: &str) -> Exception {
+    let other = HostError::text(text, text);
+    match host_data(ex).map(|d| d.bridge.clone()) {
+        Some(b) => super::host::server_exception(ex, &b, other),
+        None => ex.error(other),
+    }
+}
+
 fn is_open(b: &super::Bridge, k: usize) -> bool {
     match k {
         0 => !b.main_closed,
@@ -998,7 +1006,7 @@ fn save_on_close(ex: &mut Execution, k: usize) -> CallResult<bool> {
             }
             Ok(!refused)
         }
-        Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text)).into()),
+        Ok(CallOutcome::Failed { text, .. }) => Err(failed_on_server(ex, &text).into()),
         Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
         Err(e) => Err(stop(ex, &format!("Записать: {e}"), false).into()),
     }
@@ -1496,7 +1504,7 @@ fn write(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<VmValue> 
             ret,
             Some(onec_client::Cell::Value(Value::Bool(true)))
         ))),
-        Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text)).into()),
+        Ok(CallOutcome::Failed { text, .. }) => Err(failed_on_server(ex, &text).into()),
         Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
         Err(e) => Err(stop(ex, &format!("Записать: {e}"), false).into()),
     }
@@ -1580,7 +1588,7 @@ fn set_fo_params(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<(
     };
     match outcome {
         Ok(CallOutcome::Done { .. }) => Ok(()),
-        Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text)).into()),
+        Ok(CallOutcome::Failed { text, .. }) => Err(failed_on_server(ex, &text).into()),
         Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
         Err(e) => Err(stop(ex, &format!("{method}: {e}"), false).into()),
     }
@@ -1642,7 +1650,7 @@ fn fill_check(ex: &mut Execution, k: usize) -> CallResult<VmValue> {
             true,
         )
         .into()),
-        Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text)).into()),
+        Ok(CallOutcome::Failed { text, .. }) => Err(failed_on_server(ex, &text).into()),
         Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
         Err(e) => Err(stop(ex, &format!("ПроверитьЗаполнение: {e}"), false).into()),
     }
@@ -1801,7 +1809,7 @@ fn run_command(ex: &mut Execution, b: &Shared, k: usize, c: &str) -> CallResult<
                         .push(ClientEvent::FormCall { form: k, call: at });
                     match outcome {
                         Some(CallOutcome::Failed { text, .. }) => {
-                            Err(CallError::Exc(ex.error(HostError::text(&text, &text))))
+                            Err(CallError::Exc(failed_on_server(ex, &text)))
                         }
                         Some(CallOutcome::Unknown(t)) => Err(CallError::Exc(stop(ex, &t, true))),
                         _ => Ok(()),

@@ -1609,7 +1609,7 @@ pub(crate) fn variants(
     };
     let text = std::str::from_utf8(&xml).map_err(|_| refuse("the schema is not UTF-8"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let doc = roxmltree::Document::parse(text).map_err(|e| refuse(format!("the schema: {e}")))?;
+    let doc = xml_tree::parse(text).map_err(|e| refuse(format!("the schema: {e}")))?;
     let mut out = Vec::new();
     for v in doc
         .root_element()
@@ -1642,7 +1642,7 @@ pub(crate) struct ParameterInfo {
 pub(crate) fn parameter_info(xml: &[u8], name: &str) -> Result<Option<ParameterInfo>, QueryError> {
     let text = std::str::from_utf8(xml).map_err(|_| refuse("the schema is not UTF-8"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let doc = roxmltree::Document::parse(text).map_err(|e| refuse(format!("the schema: {e}")))?;
+    let doc = xml_tree::parse(text).map_err(|e| refuse(format!("the schema: {e}")))?;
     let Some(p) = doc.root_element().children().find(|c| {
         c.is_element()
             && c.tag_name().name() == "parameter"
@@ -1677,7 +1677,7 @@ pub(crate) fn params_with(
 ) -> Result<String, QueryError> {
     let text = std::str::from_utf8(xml).map_err(|_| refuse("the schema is not UTF-8"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let doc = roxmltree::Document::parse(text).map_err(|e| refuse(format!("the schema: {e}")))?;
+    let doc = xml_tree::parse(text).map_err(|e| refuse(format!("the schema: {e}")))?;
     let mut out =
         String::from("<ccd xsi:type=\"DCSAvailableSettingsInfoCache\"><item><setupObject/>");
     let parameters: Vec<_> = doc
@@ -1863,7 +1863,7 @@ fn schema_params_for_uf(schema: &[u8]) -> Vec<SchemaParam> {
         return Vec::new();
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -2006,6 +2006,27 @@ fn uf_types_from_kind(kind: &Kind) -> Vec<UfType> {
         Kind::Uuid => vec![UfType::Uuid],
         Kind::RecordType => vec![UfType::SysEnum("ent:AccumulationRecordType".to_string())],
         Kind::PointInTime => vec![UfType::Other("ent:PointOfTime".to_string())],
+        Kind::Mixed(m) => m
+            .types
+            .iter()
+            .map(|t| match t.as_str() {
+                "xs:boolean" => UfType::Bool,
+                "xs:string" => {
+                    let (len, fixed) = m.string.unwrap_or_default();
+                    UfType::Str { len, fixed }
+                }
+                "xs:decimal" => {
+                    let (digits, fraction, nonnegative) = m.number.unwrap_or_default();
+                    UfType::Num {
+                        digits,
+                        fraction,
+                        nonnegative,
+                    }
+                }
+                "xs:dateTime" => UfType::Date(m.date.unwrap_or("DateTime").to_string()),
+                r => UfType::Ref(r.to_string()),
+            })
+            .collect(),
         Kind::DocType(_) | Kind::Table | Kind::Characteristic(_) => Vec::new(),
     }
 }
@@ -2360,6 +2381,7 @@ struct UfParser<'a> {
     params: &'a [SchemaParam],
     toks: &'a [UfTok],
     pos: usize,
+    depth: usize,
 }
 
 fn kw(s: &str, ru: &str, en: &str) -> bool {
@@ -2408,6 +2430,16 @@ impl<'a> UfParser<'a> {
         Some(t)
     }
 
+    fn inner(&mut self, read: fn(&mut Self) -> Result<EvalExpr, ()>) -> Result<EvalExpr, ()> {
+        if self.depth >= super::report_fields::MAX_EXPRESSION_DEPTH {
+            return Err(());
+        }
+        self.depth += 1;
+        let read = read(self);
+        self.depth -= 1;
+        read
+    }
+
     fn parse_or(&mut self) -> Result<EvalExpr, ()> {
         let mut lhs = self.parse_and()?;
         while self.peek_ident("ИЛИ", "OR") {
@@ -2447,7 +2479,7 @@ impl<'a> UfParser<'a> {
             let Some(UfTok::Ident(op)) = self.bump() else {
                 return Err(());
             };
-            let rhs = self.parse_not()?;
+            let rhs = self.inner(Self::parse_not)?;
             return Ok(EvalExpr {
                 norm: format!("{op} {}", rhs.norm),
                 pres: format!("{op} {}", rhs.pres),
@@ -2582,7 +2614,7 @@ impl<'a> UfParser<'a> {
         {
             let op = op.clone();
             self.bump();
-            let rhs = self.parse_unary()?;
+            let rhs = self.inner(Self::parse_unary)?;
             return Ok(EvalExpr {
                 norm: format!("{op}{}", rhs.norm),
                 pres: format!("{op}{}", rhs.pres),
@@ -2601,7 +2633,7 @@ impl<'a> UfParser<'a> {
         match self.peek() {
             Some(UfTok::LParen) => {
                 self.bump();
-                let inner = self.parse_or()?;
+                let inner = self.inner(Self::parse_or)?;
                 if self.bump() != Some(&UfTok::RParen) {
                     return Err(());
                 }
@@ -2704,14 +2736,14 @@ impl<'a> UfParser<'a> {
             let Some(UfTok::Ident(when_kw)) = self.bump() else {
                 return Err(());
             };
-            let cond = self.parse_or()?;
+            let cond = self.inner(Self::parse_or)?;
             if !self.peek_ident("ТОГДА", "THEN") {
                 return Err(());
             }
             let Some(UfTok::Ident(then_kw)) = self.bump() else {
                 return Err(());
             };
-            let val = self.parse_or()?;
+            let val = self.inner(Self::parse_or)?;
             has_agg = has_agg || cond.has_agg || val.has_agg;
             types = merge_uf_types(types, val.types);
             norm.push_str(&format!(" {when_kw} {} {then_kw} {}", cond.norm, val.norm));
@@ -2724,7 +2756,7 @@ impl<'a> UfParser<'a> {
             let Some(UfTok::Ident(else_kw)) = self.bump() else {
                 return Err(());
             };
-            let val = self.parse_or()?;
+            let val = self.inner(Self::parse_or)?;
             has_agg = has_agg || val.has_agg;
             types = merge_uf_types(types, val.types);
             norm.push_str(&format!(" {else_kw} {}", val.norm));
@@ -2757,7 +2789,7 @@ impl<'a> UfParser<'a> {
         let mut args = Vec::new();
         if self.peek() != Some(&UfTok::RParen) {
             loop {
-                args.push(self.parse_or()?);
+                args.push(self.inner(Self::parse_or)?);
                 if self.peek() == Some(&UfTok::Comma) {
                     self.bump();
                 } else {
@@ -2949,6 +2981,7 @@ fn eval_uf_expr(
         params,
         toks: &toks,
         pos: 0,
+        depth: 0,
     };
     let res = parser.parse_or()?;
     if parser.pos != toks.len() {

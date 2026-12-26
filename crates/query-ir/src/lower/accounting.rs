@@ -9,7 +9,7 @@ use crate::ir::{RegisterVtS, raw_layout as raw};
 use crate::schema::{
     FieldRole, QFieldId, QTableId, QuerySchema, Side, StdRole, StorageBinding, TableKind, VtKind,
 };
-use crate::{ExecError, QType, QValue};
+use crate::{ExecError, NumQ, QType, QValue};
 use brace::Guid;
 use ibschema::logical::{LType, TypeCode, VAR};
 use ibschema::names::{Side as StorageSide, StdField, role};
@@ -711,6 +711,34 @@ impl DrCrInputs<'_> {
     }
 }
 
+pub(super) fn row_count() -> AggL {
+    AggL {
+        f: Func::Count,
+        distinct: false,
+        arg: None,
+        ty: QType::num(NumQ {
+            digits: 10,
+            scale: 0,
+            nonneg: true,
+        }),
+        arg_dec: Dec::UNKNOWN,
+    }
+}
+
+pub(super) fn without_rows(slot: &mut PExpr, count: u16, value: QValue) {
+    let sum = std::mem::replace(slot, PExpr::Lit(QValue::Null));
+    let none = PExpr::Compare(
+        CmpOp::Eq,
+        Box::new(PExpr::Col(count)),
+        Box::new(PExpr::Lit(QValue::Number(bsl_prim::Number::zero()))),
+    );
+    *slot = PExpr::Case {
+        operand: None,
+        whens: vec![(none, PExpr::Lit(value))],
+        else_: Some(Box::new(sum)),
+    };
+}
+
 impl Lower<'_> {
     pub(super) fn accounting_date_bounds(
         &mut self,
@@ -898,27 +926,26 @@ impl Lower<'_> {
             sets: None,
             aggs,
         };
-        let having = PExpr::Or(
-            (0..nr)
-                .map(|i| {
-                    Ok(PExpr::Compare(
-                        CmpOp::Ne,
-                        Box::new(PExpr::Col(p16((n_dims + i) as i64)?)),
-                        Box::new(PExpr::Lit(QValue::Number(bsl_prim::Number::zero()))),
-                    ))
-                })
-                .collect::<R<Vec<_>>>()?,
-        );
+        let kept = if n_dims == 0 {
+            grouped
+        } else {
+            let zero = || PExpr::Lit(QValue::Number(bsl_prim::Number::zero()));
+            let wanted = (0..nr).map(|i| {
+                let sum = PExpr::Col(p16((n_dims + i) as i64)?);
+                Ok(PExpr::Compare(CmpOp::Ne, Box::new(sum), Box::new(zero())))
+            });
+            RelL::Filter {
+                input: Box::new(grouped),
+                pred: PExpr::Or(wanted.collect::<R<Vec<_>>>()?),
+            }
+        };
         self.added = self.added.saturating_add(3);
         self.set_level(v.src);
         Ok(Row {
             signal: None,
             width: projection.len(),
             rel: RelL::Project {
-                input: Box::new(RelL::Filter {
-                    input: Box::new(grouped),
-                    pred: having,
-                }),
+                input: Box::new(kept),
                 exprs: projection,
             },
             rep: Some(v.src),

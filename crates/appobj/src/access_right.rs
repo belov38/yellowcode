@@ -1,7 +1,7 @@
 use crate::Application;
 use crate::meta::{MdKey, MdPath, arg_value, full_name, key_with_app, type_idx};
-use crate::model::{AppModel, Uuid16};
-use crate::rights::Right;
+use crate::model::{AccumRegType, AppModel, ObjKind, StdAttr, Uuid16};
+use crate::rights::{MatrixTarget, Right};
 use crate::session::{call_ctx, internal};
 use crate::session_info::outside_call;
 use crate::users::{UserValue, user_roles, user_value};
@@ -248,6 +248,10 @@ pub(crate) fn is_admin(app: &Application, user: &crate::SessionUser) -> bool {
     admin == Some(true)
 }
 
+pub(crate) fn administers(ex: &Execution, app: &Application, user: &crate::SessionUser) -> bool {
+    ex.effective_flags().privileged || is_admin(app, user)
+}
+
 pub(crate) fn session_has_right(
     app: &Application,
     user: &crate::SessionUser,
@@ -307,9 +311,11 @@ fn third_parameter(who: &Value) -> Result<Whom, &'static str> {
                     .map(|o| Whom::Role(o.id, owner.clone())),
                 _ => None,
             })
-            .ok_or("пользователь или роль"),
+            .ok_or(NEITHER),
     }
 }
+
+const NEITHER: &str = "пользователь или роль";
 
 fn kind_label(app: &Application, key: MdKey) -> String {
     let Some(cx) = app.md_ctx() else {
@@ -341,20 +347,310 @@ fn type_mismatch_2() -> HostError {
     e
 }
 
+fn bad_attribute(ex: &mut Execution, number: usize, value: &Value) -> CallResult<HostError> {
+    let shown = match value {
+        Value::Null => String::new(),
+        v if matches!(key_with_app(v), Some((MdKey::Std(..), _))) => {
+            "ОписаниеСтандартногоРеквизита".to_string()
+        }
+        v => match ex.call_global("Строка", &mut [Arg::Val(v.clone())])? {
+            Value::String(s) => s.to_string_lossy(),
+            _ => String::new(),
+        },
+    };
+    let shown = if shown.is_empty() {
+        shown
+    } else {
+        format!(" ({shown})")
+    };
+    Ok(HostError::text(
+        &format!("Недопустимое значение параметра (параметр номер '{number}'){shown}"),
+        &format!("Invalid parameter value (parameter number '{number}'){shown}"),
+    ))
+}
+
+fn attribute_names(def: &crate::model::ObjDef) -> Option<Vec<StdAttr>> {
+    use StdAttr as S;
+    Some(match def.kind {
+        ObjKind::Catalog => vec![
+            S::Ref,
+            S::DeletionMark,
+            S::Predefined,
+            S::PredefinedDataName,
+            S::Code,
+            S::Description,
+            S::Owner,
+            S::Parent,
+            S::IsFolder,
+        ],
+        ObjKind::Document => vec![S::Ref, S::DeletionMark, S::Date, S::Number, S::Posted],
+        ObjKind::DocumentJournal => vec![
+            S::Ref,
+            S::DeletionMark,
+            S::Date,
+            S::Number,
+            S::Posted,
+            S::DocumentType,
+        ],
+        ObjKind::ChartOfCharacteristicTypes => vec![
+            S::Ref,
+            S::DeletionMark,
+            S::Predefined,
+            S::PredefinedDataName,
+            S::Code,
+            S::Description,
+            S::Parent,
+            S::IsFolder,
+            S::ValueType,
+        ],
+        ObjKind::ChartOfAccounts => vec![
+            S::Ref,
+            S::DeletionMark,
+            S::Predefined,
+            S::PredefinedDataName,
+            S::Code,
+            S::Description,
+            S::Parent,
+            S::Order,
+            S::AccountType,
+            S::OffBalance,
+        ],
+        ObjKind::ChartOfCalculationTypes => vec![
+            S::Ref,
+            S::DeletionMark,
+            S::Predefined,
+            S::PredefinedDataName,
+            S::Code,
+            S::Description,
+            S::ActionPeriodIsBasic,
+        ],
+        ObjKind::ExchangePlan => {
+            let mut v = vec![
+                S::Ref,
+                S::DeletionMark,
+                S::Code,
+                S::Description,
+                S::ThisNode,
+                S::SentNo,
+                S::ReceivedNo,
+            ];
+            if def.fields.iter().any(|f| f.std == Some(S::ExchangeDate)) {
+                v.push(S::ExchangeDate);
+            }
+            v
+        }
+        ObjKind::InformationRegister => vec![S::Period, S::Recorder, S::LineNumber, S::Active],
+        ObjKind::AccumulationRegister => {
+            let mut v = vec![S::Period, S::Recorder, S::LineNumber, S::Active];
+            if def.behavior.register_type != Some(AccumRegType::Turnovers) {
+                v.push(S::RecordType);
+            }
+            v
+        }
+        ObjKind::AccountingRegister => {
+            let mut v = vec![S::Period, S::Recorder, S::LineNumber, S::Active, S::Account];
+            if !def.behavior.correspondence {
+                v.push(S::RecordType);
+            }
+            v
+        }
+        ObjKind::CalculationRegister => vec![
+            S::Recorder,
+            S::LineNumber,
+            S::Active,
+            S::ActionPeriod,
+            S::BegOfActionPeriod,
+            S::EndOfActionPeriod,
+            S::BegOfBasePeriod,
+            S::EndOfBasePeriod,
+            S::RegistrationPeriod,
+            S::CalculationType,
+            S::ReversingEntry,
+        ],
+        ObjKind::Task => vec![
+            S::Ref,
+            S::DeletionMark,
+            S::Date,
+            S::Number,
+            S::Description,
+            S::Executed,
+            S::BusinessProcess,
+            S::RoutePoint,
+        ],
+        ObjKind::BusinessProcess => vec![
+            S::Ref,
+            S::DeletionMark,
+            S::Date,
+            S::Number,
+            S::Completed,
+            S::Started,
+            S::HeadTask,
+        ],
+        ObjKind::Enum | ObjKind::Constant => Vec::new(),
+        ObjKind::Sequence | ObjKind::DataProcessor | ObjKind::Report => return None,
+    })
+}
+
+fn standard_attribute_right(
+    ex: &mut Execution,
+    user: &crate::SessionUser,
+    whom: &Whom,
+    (key, owner): (MdKey, &Arc<Application>),
+    (name, right): (&str, &'static str),
+    (attribute, number): (&Value, usize),
+) -> CallResult<Value> {
+    let model = owner.model();
+    if matches!(key, MdKey::Path(MdPath::Field(..))) {
+        return Err(bad_attribute(ex, number, attribute)?.into());
+    }
+    let MdKey::Path(path @ MdPath::Object(id)) = key else {
+        return Err(refused(&format!(
+            "стандартный реквизит вида «{}»",
+            kind_label(owner, key)
+        ))
+        .into());
+    };
+    let def = model.obj(id);
+    let Some(names) = attribute_names(def) else {
+        return Err(refused(&format!(
+            "стандартный реквизит вида «{}»",
+            kind_label(owner, key)
+        ))
+        .into());
+    };
+    let found = match attribute {
+        Value::String(s) => {
+            let wanted = fold_name(&s.to_string_lossy());
+            names
+                .iter()
+                .map(|n| n.names())
+                .find(|(ru, en)| fold_name(ru) == wanted || fold_name(en) == wanted)
+        }
+        _ => None,
+    };
+    let Some((_, attribute)) = found else {
+        let numbered = |s: &str| {
+            let word = s.trim_end_matches(|c: char| c.is_ascii_digit());
+            word.len() < s.len()
+                && [
+                    "ВидСубконто",
+                    "Субконто",
+                    "ExtDimensionType",
+                    "ExtDimension",
+                ]
+                .iter()
+                .any(|w| fold_name(w) == fold_name(word))
+        };
+        if let Value::String(s) = attribute
+            && def.kind == ObjKind::AccountingRegister
+            && numbered(&s.to_string_lossy())
+        {
+            return Err(refused("стандартный реквизит субконто").into());
+        }
+        if let Value::String(s) = attribute {
+            let sections: &[&str] = match def.kind {
+                ObjKind::ChartOfAccounts => &["ВидыСубконто", "ExtDimensionTypes"],
+                ObjKind::ChartOfCalculationTypes => &[
+                    "ВедущиеВидыРасчета",
+                    "LeadingCalculationTypes",
+                    "ВытесняющиеВидыРасчета",
+                    "DisplacingCalculationTypes",
+                    "БазовыеВидыРасчета",
+                    "BaseCalculationTypes",
+                ],
+                _ => &[],
+            };
+            let s = s.to_string_lossy();
+            let first = fold_name(s.split('.').next().unwrap_or(&s));
+            if sections.iter().any(|w| fold_name(w) == first) {
+                return Err(refused("стандартная табличная часть").into());
+            }
+        }
+        return Err(bad_attribute(ex, number, attribute)?.into());
+    };
+    if !matches!(right, "View" | "Edit") {
+        let cx = owner
+            .md_ctx()
+            .ok_or_else(|| internal("the metadata context is gone"))?;
+        return Err(inapplicable(name, &full_name(&cx, path)).into());
+    }
+    let right = md_model::parts::Right::from_name(right)
+        .map(Right)
+        .ok_or_else(|| internal("a right without a name"))?;
+    let gives = |roles: &[Uuid16]| {
+        let on = MatrixTarget::StandardAttribute {
+            owner: def.md,
+            name: attribute,
+        };
+        owner.rights.any_role_target(roles, on, right)
+            && owner
+                .rights
+                .any_role_target(roles, MatrixTarget::Object(def.md), right)
+    };
+    whom_has((ex, false), owner, user, whom, gives)
+}
+
+fn whom_has(
+    (ex, command): (&Execution, bool),
+    owner: &Arc<Application>,
+    user: &crate::SessionUser,
+    whom: &Whom,
+    gives: impl Fn(&[Uuid16]) -> bool,
+) -> CallResult<Value> {
+    let answer = match whom {
+        Whom::Session if user.no_users => {
+            let main = owner.rights.default_roles();
+            main.is_empty() || gives(main)
+        }
+        Whom::Session if ex.effective_flags().privileged => {
+            if command && !gives(&user.roles) {
+                return Err(refused(
+                    "привилегированный режим: право команды, которого нет без него",
+                )
+                .into());
+            }
+            true
+        }
+        Whom::Session => gives(&user.roles),
+        Whom::Role(role, of) if Arc::ptr_eq(of, owner) => gives(std::slice::from_ref(role)),
+        Whom::Role(..) => return Err(refused("роль другой конфигурации").into()),
+        Whom::User(roles, of) => {
+            if !Arc::ptr_eq(of, owner) {
+                return Err(refused("пользователь другой конфигурации").into());
+            }
+            if !administers(ex, owner, user) {
+                return Err(not_admin().into());
+            }
+            gives(roles)
+        }
+    };
+    Ok(Value::Bool(answer))
+}
+
 fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    let no_users = call_ctx(ex).ok_or_else(outside_call)?.sess.user().no_users;
     let whom = if given(args, 2) {
-        third_parameter(&arg_value(ex, args, 2)?).map_err(refused)?
+        let who = arg_value(ex, args, 2)?;
+        match third_parameter(&who) {
+            Ok(w) => w,
+            Err(NEITHER) if no_users && matches!(arg_value(ex, args, 3)?, Value::Undefined) => {
+                if key_with_app(&who).is_some() {
+                    return Ok(Value::Bool(false));
+                }
+                Whom::Session
+            }
+            Err(what) => return Err(refused(what).into()),
+        }
     } else {
         Whom::Session
     };
     let third = !matches!(whom, Whom::Session);
-    if given(args, 3) {
-        return Err(refused("стандартный реквизит").into());
-    }
+    let attribute = arg_value(ex, args, 3)?;
+    let attribute = (!matches!(attribute, Value::Undefined)).then_some(attribute);
     let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
     let object = arg_value(ex, args, 1)?;
     let named = matches!(arg_value(ex, args, 0)?, Value::String(_));
-    if user.no_users
+    if (user.no_users || matches!(object, Value::Undefined))
         && named
         && (!given(args, 2) || matches!(whom, Whom::Role(..)))
         && key_with_app(&object).is_none()
@@ -365,20 +661,15 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     {
         return Err(type_mismatch_2().into());
     }
-    if ex.effective_flags().privileged && (!user.no_users || matches!(whom, Whom::User(..))) {
-        return Err(refused(if user.no_users {
-            "привилегированный режим с пользователем третьим параметром"
-        } else {
-            "привилегированный режим сеанса с пользователями"
-        })
-        .into());
+    if ex.effective_flags().privileged && user.no_users && matches!(whom, Whom::User(..)) {
+        return Err(refused("привилегированный режим с пользователем третьим параметром").into());
     }
     let Value::String(name) = arg_value(ex, args, 0)? else {
         return Err(refused("право не строка").into());
     };
     let name = name.to_string_lossy();
     let Some(right) = known_right(&name) else {
-        if third {
+        if third && (attribute.is_none() || matches!(whom, Whom::User(..))) {
             return Err(refused(&format!("неизвестное право {name} с третьим параметром")).into());
         }
         return Err(HostError::text(
@@ -390,6 +681,25 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let Some((key, owner)) = key_with_app(&object) else {
         return Err(refused("объект не из Метаданные").into());
     };
+    if let Some(attribute) = attribute {
+        return standard_attribute_right(
+            ex,
+            &user,
+            &whom,
+            (key, owner),
+            (&name, right),
+            (&attribute, 4),
+        );
+    }
+    if matches!(
+        key,
+        MdKey::Path(MdPath::Field(..) | MdPath::Tabular(..) | MdPath::Command(..))
+    ) {
+        return child_right(ex, owner, &user, &whom, key, (&name, right));
+    }
+    if matches!(key, MdKey::Std(..)) {
+        return Err(type_mismatch_2().into());
+    }
     if let MdKey::Path(MdPath::Object(id)) = key
         && owner.model().obj(id).kind == crate::model::ObjKind::Enum
         && ENUM_RIGHTS.iter().any(|r| known_right(r) == Some(right))
@@ -411,6 +721,7 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         (Some(true), _) => {
             let answer = match &whom {
                 Whom::Session if user.no_users => session_right(owner, key, right),
+                Whom::Session if ex.effective_flags().privileged => Some(true),
                 Whom::Session => roles_right(owner, &user.roles, key, right),
                 Whom::Role(role, of) => {
                     if !Arc::ptr_eq(of, owner) {
@@ -422,7 +733,7 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
                     if !Arc::ptr_eq(of, owner) {
                         return Err(refused("пользователь другой конфигурации").into());
                     }
-                    if !is_admin(owner, &user) {
+                    if !administers(ex, owner, &user) {
                         return Err(not_admin().into());
                     }
                     roles_right(owner, roles, key, right)
@@ -440,14 +751,77 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
                 .md_ctx()
                 .ok_or_else(|| internal("the metadata context is gone"))?;
             let object = full_name(&cx, path);
-            Err(HostError::text(
-                &format!("Право {name} неприменимо к {object}"),
-                &format!("Cannot apply the {name} right to {object}"),
-            )
-            .into())
+            Err(inapplicable(&name, &object).into())
         }
         _ => Err(unknown().into()),
     }
+}
+
+fn inapplicable(name: &str, object: &str) -> HostError {
+    HostError::text(
+        &format!("Право {name} неприменимо к {object}"),
+        &format!("Cannot apply the {name} right to {object}"),
+    )
+}
+
+fn child_right(
+    ex: &Execution,
+    app: &Arc<Application>,
+    user: &crate::SessionUser,
+    whom: &Whom,
+    key: MdKey,
+    (name, right): (&str, &'static str),
+) -> CallResult<Value> {
+    let model = app.model();
+    let MdKey::Path(path) = key else {
+        return Err(type_mismatch_2().into());
+    };
+    let cx = app
+        .md_ctx()
+        .ok_or_else(|| internal("the metadata context is gone"))?;
+    let (ids, rights): (Vec<Option<Uuid16>>, &[&str]) = match path {
+        MdPath::Field(o, tab, i) => {
+            let def = model.obj(o);
+            let mut ids = vec![Some(def.md)];
+            let fields = match tab {
+                Some(t) => {
+                    let section = def.tabular.get(t);
+                    ids.push(section.map(|t| t.md));
+                    section.map(|t| &t.fields)
+                }
+                None => Some(&def.fields),
+            };
+            ids.push(fields.and_then(|f| f.get(i)).and_then(|f| f.md));
+            (ids, &["View", "Edit"])
+        }
+        MdPath::Tabular(o, t) => {
+            let def = model.obj(o);
+            let section = def.tabular.get(t).map(|t| t.md);
+            (vec![Some(def.md), section], &["View", "Edit"])
+        }
+        MdPath::Command(o, i) => {
+            let command = crate::meta::command_id(&cx, o, i);
+            (vec![Some(model.obj(o).md), command], &["View"])
+        }
+        _ => return Err(type_mismatch_2().into()),
+    };
+    let ids: Vec<Uuid16> = ids
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(|| refused("объект без идентификатора"))?;
+    if !rights.contains(&right) {
+        return Err(inapplicable(name, &full_name(&cx, path)).into());
+    }
+    let right = md_model::parts::Right::from_name(right)
+        .map(Right)
+        .ok_or_else(|| internal("a right without a name"))?;
+    let command = matches!(key, MdKey::Path(MdPath::Command(..)));
+    whom_has((ex, command), app, user, whom, |roles| {
+        ids.iter().all(|target| {
+            app.rights
+                .any_role_target(roles, MatrixTarget::Object(*target), right)
+        })
+    })
 }
 
 fn verify_access_rights(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
@@ -457,9 +831,7 @@ fn verify_access_rights(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Valu
             &format!("ВыполнитьПроверкуПравДоступа: {what}"),
         )
     };
-    if given(args, 2) {
-        return Err(refused_here("стандартный реквизит").into());
-    }
+    let attribute = arg_value(ex, args, 2)?;
     let Value::String(name) = arg_value(ex, args, 0)? else {
         return Err(refused_here("право не строка").into());
     };
@@ -477,6 +849,26 @@ fn verify_access_rights(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Valu
             kind_label(owner, key)
         ))
         .into());
+    }
+    if !matches!(attribute, Value::Undefined) {
+        let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
+        if !matches!(right, "View" | "Edit") || (ex.effective_flags().privileged && !user.no_users)
+        {
+            return Err(refused_here(&format!("стандартный реквизит, право {name}")).into());
+        }
+        let asked = (name.as_str(), right);
+        let on = (key, owner);
+        return match standard_attribute_right(
+            ex,
+            &user,
+            &Whom::Session,
+            on,
+            asked,
+            (&attribute, 3),
+        )? {
+            Value::Bool(true) => Ok(Value::Undefined),
+            _ => Err(crate::rights::access_violation().into()),
+        };
     }
     let mut two = [
         Arg::Val(Value::String(bsl_prim::Str::from(name.as_str()))),

@@ -93,6 +93,25 @@ pub struct IdleRun {
     pub touched_forms: Vec<(usize, usize)>,
 }
 
+impl IdleRun {
+    fn end(&mut self, outcome: onec_client::ClientOutcome) -> Result<(), String> {
+        match outcome {
+            onec_client::ClientOutcome::Done | onec_client::ClientOutcome::NeedsAnswer { .. } => {
+                Ok(())
+            }
+            onec_client::ClientOutcome::Failed {
+                text, module, line, ..
+            } => {
+                self.errors.push((text, module, line));
+                Ok(())
+            }
+            onec_client::ClientOutcome::Refused { text, .. }
+            | onec_client::ClientOutcome::Unsupported { text, .. }
+            | onec_client::ClientOutcome::Unknown(text) => Err(text),
+        }
+    }
+}
+
 pub struct Opened {
     pub index: usize,
     pub shown: bool,
@@ -271,21 +290,18 @@ impl LiveForms {
         self.state
             .idle_handlers
             .retain(|h| !matches!(&h.owner, IdleOwner::Form(id) if id == fid));
+        self.state.notification_handlers.retain(|h| {
+            super::client::notify::owner_form(&h.notify).is_none_or(|(id, _)| id != fid)
+        });
+    }
+
+    pub fn take_notification_errors(&mut self) -> Vec<super::client::NotificationError> {
+        std::mem::take(&mut self.state.notification_errors)
     }
 
     pub fn run_due_idle(&mut self, now: std::time::Instant) -> Result<IdleRun, String> {
         let mut out = IdleRun::default();
-        let opts = ClientOptions {
-            answers: self.opts.answers.clone(),
-            in_form: Vec::new(),
-            selections: Vec::new(),
-            idle: self.opts.idle.clone(),
-            coverage: self.opts.coverage.clone(),
-            observe: true,
-            start: self.opts.start,
-            connection: self.opts.connection.clone(),
-            documents: false,
-        };
+        let opts = self.idle_options();
         for _ in 0..64 {
             self.state.idle_handlers.retain(|h| match &h.owner {
                 IdleOwner::Global => true,
@@ -334,34 +350,7 @@ impl LiveForms {
             }
             out.ran = true;
             let outcome = if kind == 0 {
-                self.note_windows(None);
-                let mut state = std::mem::take(&mut self.state);
-                state.keep_opened = true;
-                state.host_closed_indices.clear();
-                state.host_open_forms.clear();
-                for (i, slot) in self.forms.iter_mut().enumerate() {
-                    if let Some(live) = slot.take() {
-                        state.host_open_forms.push((i, live));
-                    }
-                }
-                let session = self.take().map_err(|e| e.to_string())?;
-                let (session, outcome, events) =
-                    idle_global_live(session, &name, &opts, &mut state);
-                self.session = Some(session);
-                for (i, live) in std::mem::take(&mut state.host_open_forms) {
-                    if let Some(slot) = self.forms.get_mut(i) {
-                        *slot = Some(live);
-                    }
-                }
-                let closed_indices = std::mem::take(&mut state.host_closed_indices);
-                state.keep_opened = false;
-                self.adopt(&mut state, &opts, None);
-                self.state = state;
-                for ck in closed_indices {
-                    self.closed_by_code(ck);
-                }
-                out.events.extend(events);
-                outcome
+                self.run_global(&name, &opts, &mut out)?
             } else {
                 let before_clients = self
                     .forms
@@ -389,22 +378,102 @@ impl LiveForms {
                 }
                 outcome
             };
-            match outcome {
-                onec_client::ClientOutcome::Done
-                | onec_client::ClientOutcome::NeedsAnswer { .. } => {}
-                onec_client::ClientOutcome::Failed {
-                    text, module, line, ..
-                } => {
-                    out.errors.push((text, module, line));
-                }
-                onec_client::ClientOutcome::Refused { text, .. }
-                | onec_client::ClientOutcome::Unsupported { text, .. }
-                | onec_client::ClientOutcome::Unknown(text) => {
-                    return Err(text);
-                }
-            }
+            out.end(outcome)?;
         }
         Ok(out)
+    }
+
+    fn run_global(
+        &mut self,
+        handler: &str,
+        opts: &ClientOptions,
+        out: &mut IdleRun,
+    ) -> Result<onec_client::ClientOutcome, String> {
+        self.note_windows(None);
+        let mut state = std::mem::take(&mut self.state);
+        state.keep_opened = true;
+        state.host_closed_indices.clear();
+        state.host_open_forms.clear();
+        for (i, slot) in self.forms.iter_mut().enumerate() {
+            if let Some(live) = slot.take() {
+                state.host_open_forms.push((i, live));
+            }
+        }
+        let session = self.take().map_err(|e| e.to_string())?;
+        let (session, outcome, events) = idle_global_live(session, handler, opts, &mut state);
+        self.session = Some(session);
+        for (i, live) in std::mem::take(&mut state.host_open_forms) {
+            if let Some(slot) = self.forms.get_mut(i) {
+                *slot = Some(live);
+            }
+        }
+        let closed_indices = std::mem::take(&mut state.host_closed_indices);
+        state.keep_opened = false;
+        self.adopt(&mut state, opts, None);
+        self.state = state;
+        for ck in closed_indices {
+            self.closed_by_code(ck);
+        }
+        out.events.extend(events);
+        Ok(outcome)
+    }
+
+    pub fn notified(&self, wait: std::time::Duration) -> bool {
+        !self.state.late_notifications.is_empty()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.client_notification_came(wait))
+    }
+
+    pub fn subscribed(&self) -> bool {
+        !self.state.notification_handlers.is_empty()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.client_notifications_registered())
+    }
+
+    pub fn step_wait_or_notified(&self, t: std::time::Instant) -> bool {
+        let left = t.saturating_duration_since(self.step_now());
+        if self.opts.idle.step_clock.is_none()
+            && !left.is_zero()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.waits_in_background())
+        {
+            return self.notified(left);
+        }
+        self.step_wait_until(t);
+        self.notified(std::time::Duration::ZERO)
+    }
+
+    pub fn run_notifications(&mut self) -> Result<IdleRun, String> {
+        let mut out = IdleRun::default();
+        if !self.notified(std::time::Duration::ZERO) {
+            return Ok(out);
+        }
+        out.ran = true;
+        let opts = self.idle_options();
+        let outcome = self.run_global("", &opts, &mut out)?;
+        self.state.late_notifications.clear();
+        out.end(outcome)?;
+        Ok(out)
+    }
+
+    fn idle_options(&self) -> ClientOptions {
+        ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        }
     }
 
     fn note_windows(&mut self, current: Option<usize>) {

@@ -19,8 +19,7 @@ use crate::{
     sql_schema_storage, sql_schema_wire, sql_server::SqlPlan, sql_support, sql_users,
 };
 
-pub(crate) type Resolve<'a> =
-    dyn FnMut(&sql_blob::StorageRef) -> Result<Vec<sql_blob::BlobPart>, String> + 'a;
+pub(crate) type Resolve<'a> = sql_dt::Storage<'a>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
@@ -41,7 +40,10 @@ pub(crate) trait DtSource {
     fn support(
         &mut self,
         has_extension_storage: bool,
+        compromised_table: bool,
+        config_cas_tables: bool,
     ) -> Result<sql_support::PublicSupportPresence, Error>;
+    fn column_types(&mut self, types: sql_catalog::ColumnTypes);
     fn extensions_ngs(&mut self, tables: &[&str]) -> Result<Vec<String>, Error>;
     fn config(
         &mut self,
@@ -136,7 +138,7 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
     } else {
         None
     };
-    let (depot_files, ignored_extra_tables) = {
+    let (depot_files, compromised_table, config_cas_tables, ignored_extra_tables) = {
         let ext_ref = extension_storage
             .as_ref()
             .map(|ext| (ext.schema_id, &ext.schema));
@@ -154,19 +156,15 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
                         &found.ignored_extra_tables,
                     );
                 }
-                (found.depot_files, found.ignored_extra_tables)
+                (
+                    found.depot_files,
+                    found.compromised_passwords,
+                    found.config_cas_tables,
+                    found.ignored_extra_tables,
+                )
             }
             Err(sql_inventory::Error::Mismatch(mismatch)) => {
-                let text = public_inventory_refusal(&schema.schema, ext_ref, &mismatch);
-                return Err(err(if S::SQL.is_empty() {
-                    text.replacen(
-                        "invalid SQL table inventory",
-                        "the tables of the database do not match its schema",
-                        1,
-                    )
-                } else {
-                    text
-                }));
+                return Err(inventory_refusal::<S>(&schema.schema, ext_ref, &mismatch));
             }
             Err(sql_inventory::Error::UnexpectedExtensionTwins(twins)) => {
                 trace_unexpected_extension_twins(&schema.schema, ext_ref, &twins);
@@ -184,7 +182,19 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
         }
         None => Vec::new(),
     };
-    let public = source.support(extension_storage.is_some())?;
+    let public = source.support(
+        extension_storage.is_some(),
+        compromised_table,
+        config_cas_tables,
+    )?;
+    let types = if public.format_82 {
+        sql_catalog::ColumnTypes::Format82
+    } else if public.legacy_column_types {
+        sql_catalog::ColumnTypes::Legacy
+    } else {
+        sql_catalog::ColumnTypes::Current
+    };
+    source.column_types(types);
     if public.config_cas_present || extension_storage.is_some() {
         let ngs_tables: Vec<&str> = heads
             .iter()
@@ -217,30 +227,69 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
             max_total_bytes: 16 * 1024 * 1024 * 1024,
         };
         let builder = sql_config_spool::Builder::new_in(schema.year_offset, limits, staging)
-            .map_err(|e| err(format!("creating CONFIG staging file: {e}")))?;
+            .map_err(|e| err(format!("creating CONFIG staging file: {e}")))?
+            .allow_empty();
         Some(source.config(builder)?)
     };
-    let (layout, strict_compatibility) = {
+    let configuration = staged
+        .as_ref()
+        .is_some_and(|spool| !spool.rows().is_empty());
+    let profile = {
         let spool = staged
             .as_mut()
             .ok_or_else(|| err("missing CONFIG staging"))?;
-        let profile = sql_metadata::dt_profile_staged(spool, sql_metadata::PROFILE_BUDGET_BYTES)
-            .map_err(|e| err(e.to_string()))?;
-        (profile.layout, profile.compatibility)
+        if !configuration {
+            sql_metadata::DtProfile::WITHOUT_CONFIGURATION
+        } else {
+            sql_metadata::dt_profile_staged(spool, sql_metadata::PROFILE_BUDGET_BYTES)
+                .map_err(|e| err(e.to_string()))?
+        }
     };
-    let (compatibility, use_mvcc) = match layout {
+    let layout = profile.layout;
+    match layout {
         sql_metadata::UsersLayout::Users8 => {
             ordinary_users_admitted(true, presence.users_present, presence.legacy_users_present)
                 .map_err(err)?;
-            (strict_compatibility, true)
         }
         sql_metadata::UsersLayout::UsersSpr11 => {
             if presence.legacy_users_present && !presence.users_present {
                 return Err(err("legacy users without user rows"));
             }
-            (strict_compatibility, true)
         }
-    };
+    }
+    if (profile.version == DtVersion::F2) != (types == sql_catalog::ColumnTypes::Format82) {
+        return Err(err(format!(
+            "{}system data check failed: режим совместимости конфигурации {} не соответствует формату хранения базы (IBVersion {}); такая база не проверена",
+            S::SQL,
+            sql_metadata::compatibility_name(profile.compatibility),
+            if types == sql_catalog::ColumnTypes::Format82 {
+                "0, формат 8.2"
+            } else {
+                "8.3 и новее"
+            }
+        )));
+    }
+    let config_cas_folders = config_cas_tables;
+    match profile.version {
+        DtVersion::F3 if !config_cas_tables => {
+            let ext_ref = extension_storage
+                .as_ref()
+                .map(|ext| (ext.schema_id, &ext.schema));
+            return Err(inventory_refusal::<S>(
+                &schema.schema,
+                ext_ref,
+                &sql_inventory::missing_config_cas(),
+            ));
+        }
+        DtVersion::F2 if public.config_cas_present || extension_storage.is_some() => {
+            return Err(err(format!(
+                "{}system data check failed: в базе режима совместимости {} есть расширения конфигурации (не пусты таблицы ConfigCAS или SchemaStorage расширений); DT формата F2 с расширениями не сверен",
+                S::SQL,
+                sql_metadata::compatibility_name(profile.compatibility)
+            )));
+        }
+        _ => {}
+    }
     let (storage_catalog, catalogs, ext_catalogs) = {
         let names: Vec<&str> = std::iter::once("BINARYDATA")
             .chain(heads.iter().map(|head| head.phys_name.as_str()))
@@ -268,20 +317,21 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
         }
         storage = Some(spool);
     }
-    let mut dt = DtWriter::new(
+    let mut dt = DtWriter::new_threaded(
         &mut *out,
         DtHeader {
-            version: DtVersion::F3,
+            version: profile.version,
             ev: false,
         },
     )
     .map_err(|e| err(e.to_string()))?;
-    dt.compatibility_mode(i64::from(compatibility))
+    dt.compatibility_mode(profile.dt_compatibility)
         .map_err(|e| err(e.to_string()))?;
     for (flag, value) in [
-        ("IndexCompatibility", 1),
-        ("UseMVCC", if use_mvcc { 1 } else { 0 }),
+        ("IndexCompatibility", profile.index_compatibility),
+        ("UseMVCC", profile.use_mvcc),
     ] {
+        let value = if value { 1 } else { 0 };
         dt.custom_flag(flag, &BinNode::Atom(Atom::int(value)))
             .map_err(|e| err(e.to_string()))?;
     }
@@ -298,10 +348,13 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
         if name == sql_inventory::OPTIONAL_SYSTEM_TABLE && !depot_files {
             continue;
         }
+        if sql_inventory::CONFIG_CAS_TABLES.contains(&name) && !config_cas_folders {
+            continue;
+        }
         let head = TableHead::system(&Source::Folder(name.into()))
             .ok_or_else(|| err("missing DT folder layout"))?;
         let actual = source.catalog(&head.phys_name)?;
-        let columns = sql_folder::source_columns(&head).map_err(|e| err(e.to_string()))?;
+        let columns = sql_folder::folder_columns(&head, types).map_err(|e| err(e.to_string()))?;
         if name == "Config" {
             if actual.len() != columns.len() {
                 return Err(err(format!(
@@ -309,7 +362,7 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
                     S::SQL
                 )));
             }
-            sql_catalog::validate_columns(&columns, &actual)
+            sql_catalog::validate_columns_typed(&columns, &actual, types)
                 .map_err(|e| err(format!("{}folder catalog failed: {e}", S::SQL)))?;
             let mut spool = staged.take().ok_or_else(|| err("missing CONFIG staging"))?;
             let count = sql_folder::write_staged_config(&mut dt, &mut spool)
@@ -340,8 +393,8 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
         } else {
             let actual = source.catalog(&head.phys_name)?;
             let (columns, email) = match users_source {
-                Source::Users => sql_users::users_catalog(&actual),
-                _ => sql_users::users_spr_catalog(&actual),
+                Source::Users => sql_users::users_catalog_typed(&actual, types),
+                _ => sql_users::users_spr_catalog_typed(&actual, types),
             }
             .map_err(|e| err(e.to_string()))?;
             let with_email = if email {
@@ -361,7 +414,7 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
         let head = TableHead::system(&policy).ok_or_else(|| err("missing DT system layout"))?;
         if policy == Source::PasswordPolicies && public.password_policies_present {
             let actual = source.catalog(&head.phys_name)?;
-            sql_catalog::validate_columns(&head.columns, &actual)
+            sql_catalog::validate_columns_typed(&head.columns, &actual, types)
                 .map_err(|e| err(format!("{}password policies catalog failed: {e}", S::SQL)))?;
             let count =
                 source.write_password_policies(&mut dt, &head, &actual, schema.year_offset)?;
@@ -370,26 +423,22 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
             }
             continue;
         }
+        if policy == Source::CompromisedPasswords && !compromised_table {
+            continue;
+        }
         dt.begin_table(&head)
             .and_then(|()| dt.end_table())
             .map_err(|e| err(e.to_string()))?;
     }
     dt.begin_database(&schema.schema)
         .map_err(|e| err(e.to_string()))?;
-    let mut resolve = |reference: &sql_blob::StorageRef| {
-        let data = match storage.as_mut() {
-            Some(spool) => spool.resolve(reference).map_err(|e| e.to_string())?,
-            None => {
-                sql_blob::resolve_single_part(reference, Vec::new()).map_err(|e| e.to_string())?
-            }
+    let mut resolve =
+        |reference: &sql_blob::StorageRef, sink: &mut dyn Write| match storage.as_mut() {
+            Some(spool) => spool.copy(reference, sink).map_err(|e| e.to_string()),
+            None => sql_blob::resolve_single_part(reference, Vec::new())
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
         };
-        Ok(vec![sql_blob::BlobPart {
-            key: reference.key,
-            offset: 0,
-            number: 0,
-            data,
-        }])
-    };
     let mut rows = source.write_tables(
         &mut dt,
         &heads,
@@ -426,18 +475,18 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
     }
     dt.end_database().map_err(|e| err(e.to_string()))?;
     drop(resolve);
-    match &storage {
+    let unreferenced_storage_rows = match &storage {
         Some(spool) => spool
             .finish(storage_count)
             .map_err(|e| err(e.to_string()))?,
-        None if storage_count == 0 => {}
+        None if storage_count == 0 => 0,
         None => {
             return Err(err(format!(
                 "{}data export failed: binary storage: no spool",
                 S::SQL
             )));
         }
-    }
+    };
     dt.finish().map_err(|e| err(e.to_string()))?;
     out.flush().map_err(|e| err(format!("writing DT: {e}")))?;
     Ok(DtReport {
@@ -447,7 +496,27 @@ pub(crate) fn export_strict<S: DtSource, W: Write>(
         files,
         users,
         users_with_email,
+        unreferenced_storage_rows,
         ignored_extra_tables,
+        f2: profile.version == DtVersion::F2,
+        configuration,
+    })
+}
+
+fn inventory_refusal<S: DtSource>(
+    schema: &ibschema::logical::LogicalSchema,
+    extension: Option<(u32, &ibschema::logical::LogicalSchema)>,
+    mismatch: &sql_inventory::Mismatch,
+) -> Error {
+    let text = public_inventory_refusal(schema, extension, mismatch);
+    err(if S::SQL.is_empty() {
+        text.replacen(
+            "invalid SQL table inventory",
+            "the tables of the database do not match its schema",
+            1,
+        )
+    } else {
+        text
     })
 }
 
@@ -463,6 +532,7 @@ pub(crate) struct SqlSource<'a> {
     pub(crate) plan: &'a SqlPlan,
     pub(crate) framed: bool,
     pub(crate) progress: Option<&'a mut dyn Write>,
+    pub(crate) types: sql_catalog::ColumnTypes,
 }
 
 impl SqlSource<'_> {
@@ -535,13 +605,22 @@ impl DtSource for SqlSource<'_> {
     fn support(
         &mut self,
         has_extension_storage: bool,
+        compromised_table: bool,
+        config_cas_tables: bool,
     ) -> Result<sql_support::PublicSupportPresence, Error> {
-        run(self.request, &self.plan.support_script(), |stdout| {
+        let script = self
+            .plan
+            .support_script_with(compromised_table, config_cas_tables);
+        run(self.request, &script, |stdout| {
             sql_support::read_support_findings_public(stdout, has_extension_storage)
                 .map_err(|e| e.to_string())
         })
         .map_err(|e| err(format!("SQL system data check failed: {}", e.message)))?
         .map_err(|found| err(format!("SQL system data check failed: {found}")))
+    }
+
+    fn column_types(&mut self, types: sql_catalog::ColumnTypes) {
+        self.types = types;
     }
 
     fn extensions_ngs(&mut self, tables: &[&str]) -> Result<Vec<String>, Error> {
@@ -559,7 +638,8 @@ impl DtSource for SqlSource<'_> {
         &mut self,
         builder: sql_config_spool::Builder,
     ) -> Result<sql_config_spool::Spool, Error> {
-        run(self.request, &self.plan.framed_config_script(), |stdout| {
+        let script = self.plan.framed_config_script_for(self.types);
+        run(self.request, &script, |stdout| {
             sql_config_spool::read_framed(stdout, builder, 128 * 1024 * 1024)
                 .map_err(|e| e.to_string())
         })
@@ -590,8 +670,24 @@ impl DtSource for SqlSource<'_> {
             .map_err(|e| err(e.to_string()))?;
         let (storage_request, limit) = storage_limit(self.request, storage.pages);
         let directory = super::parent(&self.request.output);
+        let data = storage
+            .columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case("f_data"))
+            .ok_or_else(|| err("SQL data export failed: binary storage: no payload column"))?;
+        let (request, plan) = (self.request, self.plan);
+        let mut fetch = |len: u64, physloc: &[u8; 8], sink: &mut dyn Write| {
+            let script = plan
+                .large_value_script("BINARYDATA", data, len, physloc)
+                .map_err(|e| e.to_string())?;
+            run(request, &script, |out| {
+                crate::sql_large::read_value(out, len, sink)
+            })
+            .map_err(|e| format!("reading a large payload: {}", e.message))
+        };
         run_limited(&storage_request, &limit, &script, |out| {
-            sql_blob::read_spool(out, directory, count, &memory.ledger).map_err(|e| e.to_string())
+            sql_blob::read_spool_large(out, directory, count, &memory.ledger, &mut fetch)
+                .map_err(|e| e.to_string())
         })
         .map_err(|e| {
             err(format!(
@@ -610,11 +706,19 @@ impl DtSource for SqlSource<'_> {
     ) -> Result<u64, Error> {
         let script = self
             .plan
-            .folder_table_script(head, actual)
+            .folder_table_script_typed(head, actual, self.types)
             .map_err(|e| err(e.to_string()))?;
+        let types = self.types;
         run(self.request, &script, |stdout| {
-            sql_folder::write_sql_folder_multipart(dt, head, actual, stdout, year_offset)
-                .map_err(|e| e.to_string())
+            sql_folder::write_sql_folder_multipart_typed(
+                dt,
+                head,
+                actual,
+                stdout,
+                year_offset,
+                types,
+            )
+            .map_err(|e| e.to_string())
         })
         .map_err(|e| err(format!("SQL folder export failed: {}", e.message)))
     }
@@ -635,7 +739,7 @@ impl DtSource for SqlSource<'_> {
     ) -> Result<u64, Error> {
         let script = self
             .plan
-            .data_table_script(&head.phys_name, &head.columns, columns)
+            .data_table_script_typed(&head.phys_name, &head.columns, columns, self.types)
             .map_err(|e| err(e.to_string()))?;
         run(self.request, &script, |stdout| {
             match head.source {
@@ -656,7 +760,7 @@ impl DtSource for SqlSource<'_> {
     ) -> Result<u64, Error> {
         let script = self
             .plan
-            .data_table_script(&head.phys_name, &head.columns, columns)
+            .data_table_script_typed(&head.phys_name, &head.columns, columns, self.types)
             .map_err(|e| err(e.to_string()))?;
         run(self.request, &script, |stdout| {
             sql_users::write_password_policies(dt, head, stdout, year_offset)
@@ -696,7 +800,16 @@ impl DtSource for SqlSource<'_> {
                         head,
                         stdout,
                         year_offset,
-                        &mut *resolve,
+                        |reference| {
+                            let mut data = Vec::new();
+                            resolve(reference, &mut data)?;
+                            Ok(vec![sql_blob::BlobPart {
+                                key: reference.key,
+                                offset: 0,
+                                number: 0,
+                                data,
+                            }])
+                        },
                     )
                     .map_err(|e| e.to_string())
                 })
@@ -729,7 +842,7 @@ impl DtSource for SqlSource<'_> {
                 .collect();
             let script = self
                 .plan
-                .data_batch_script(
+                .data_batch_script_large(
                     &members
                         .iter()
                         .map(|(index, head, table)| crate::sql_batch::Table {
@@ -739,12 +852,31 @@ impl DtSource for SqlSource<'_> {
                             actual: &table.columns,
                         })
                         .collect::<Vec<_>>(),
+                    self.types,
                 )
                 .map_err(|e| err(e.to_string()))?;
+            let (request, plan) = (self.request, self.plan);
             let count = run(self.request, &script, |stdout| {
                 let mut frames = crate::sql_rows::Frames::new(stdout);
                 let mut count = 0_u64;
-                for (index, head, _) in &members {
+                for (index, head, table) in &members {
+                    let mut fetch = |column: &ibschema::columns::Column,
+                                     len: u64,
+                                     physloc: &[u8; 8],
+                                     sink: &mut dyn Write| {
+                        let actual = table
+                            .columns
+                            .iter()
+                            .find(|actual| actual.name.eq_ignore_ascii_case(&column.name))
+                            .ok_or_else(|| format!("no SQL column {}", column.name))?;
+                        let script = plan
+                            .large_value_script(&head.phys_name, actual, len, physloc)
+                            .map_err(|e| e.to_string())?;
+                        run(request, &script, |out| {
+                            crate::sql_large::read_value(out, len, sink)
+                        })
+                        .map_err(|e| format!("reading a large value: {}", e.message))
+                    };
                     let at = |e: String| match section {
                         Section::Main => {
                             format!("table {index} of {} ({}): {e}", heads.len(), head.phys_name)
@@ -756,12 +888,13 @@ impl DtSource for SqlSource<'_> {
                         ),
                     };
                     crate::sql_batch::begin(&mut frames, *index).map_err(|e| at(e.to_string()))?;
-                    let rows = sql_dt::write_sql_section_with_resolver(
+                    let rows = sql_dt::write_sql_section_large(
                         dt,
                         head,
                         &mut frames,
                         year_offset,
                         &mut *resolve,
+                        &mut fetch,
                     )
                     .map_err(|e| at(e.to_string()))?;
                     crate::sql_batch::end(&mut frames, *index, rows)

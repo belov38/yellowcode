@@ -119,14 +119,24 @@ pub struct BalanceValueCheckL {
 }
 impl PartialEq for BalanceValueCheckL {
     fn eq(&self, other: &Self) -> bool {
-        self.nullable == other.nullable
-            && self.undefined == other.undefined
-            && self.boolean == other.boolean
-            && self.number == other.number
-            && self.string == other.string
-            && self.date == other.date
-            && self.uuid == other.uuid
-            && self.reference_tags.as_slice() == other.reference_tags.as_slice()
+        let Self {
+            nullable,
+            undefined,
+            boolean,
+            number,
+            string,
+            date,
+            uuid,
+            reference_tags,
+        } = self;
+        *nullable == other.nullable
+            && *undefined == other.undefined
+            && *boolean == other.boolean
+            && *number == other.number
+            && *string == other.string
+            && *date == other.date
+            && *uuid == other.uuid
+            && *reference_tags == other.reference_tags
     }
 }
 #[derive(Debug, PartialEq)]
@@ -174,20 +184,34 @@ pub struct BalanceExt1L {
 }
 impl PartialEq for BalanceExt1L {
     fn eq(&self, other: &Self) -> bool {
-        self.section == other.section
-            && self.owner == other.owner
-            && self.ordinal == other.ordinal
-            && self.turnover_only == other.turnover_only
-            && self.dim_kind == other.dim_kind
-            && self.kind_ref_table == other.kind_ref_table
-            && self.requested_kinds.as_ref().map(|v| v.as_slice())
-                == other.requested_kinds.as_ref().map(|v| v.as_slice())
-            && self.physical_values.as_slice() == other.physical_values.as_slice()
-            && self.ed == other.ed
-            && self.ext_flag_fields.as_slice() == other.ext_flag_fields.as_slice()
-            && self.slots.as_slice() == other.slots.as_slice()
-            && self.value_check == other.value_check
-            && self.shared_checks.as_slice() == other.shared_checks.as_slice()
+        let Self {
+            section,
+            owner,
+            ordinal,
+            turnover_only,
+            dim_kind,
+            kind_ref_table,
+            requested_kinds,
+            physical_values,
+            ed,
+            ext_flag_fields,
+            slots,
+            value_check,
+            shared_checks,
+        } = self;
+        *section == other.section
+            && *owner == other.owner
+            && *ordinal == other.ordinal
+            && *turnover_only == other.turnover_only
+            && *dim_kind == other.dim_kind
+            && *kind_ref_table == other.kind_ref_table
+            && *requested_kinds == other.requested_kinds
+            && *physical_values == other.physical_values
+            && *ed == other.ed
+            && *ext_flag_fields == other.ext_flag_fields
+            && *slots == other.slots
+            && *value_check == other.value_check
+            && *shared_checks == other.shared_checks
     }
 }
 

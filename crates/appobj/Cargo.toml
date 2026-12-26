@@ -18,6 +18,7 @@ thiserror = "2"
 brace = { path = "../brace" }
 bsl-compiler = { path = "../bsl-compiler" }
 bsl-prim = { path = "../bsl-prim", default-features = false, features = ["icu"] }
+bsl-lib = { path = "../bsl-lib" }
 bsl-stdlib = { path = "../bsl-stdlib" }
 bsl-syntax = { path = "../bsl-syntax" }
 bsl-vm = { path = "../bsl-vm" }

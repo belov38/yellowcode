@@ -131,10 +131,72 @@ xsi:type=\"d1p1:RuntimeException\" clsid=\"8d366056-4d5a-4d88-a207-0ae535b7d28e\
     xml(400, body)
 }
 
+fn standard_method(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    text.split_once("<prm")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .and_then(|(tag, _)| tag.split_once(" name=\""))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .is_some_and(|(name, _)| name.contains("::"))
+}
+
+fn of_standard_method(mut r: Response) -> Response {
+    const CORE: &str = "xmlns=\"http://v8.1c.ru/8.1/data/core\"";
+    const VRS: &str = "xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\"";
+    const EMPTY: &str = "00000000000000000000000000";
+    let body = String::from_utf8_lossy(&r.body).into_owned();
+    let Some((prolog, rest)) = body.split_once("<exception ") else {
+        return r;
+    };
+    let Some((attributes, inside)) = rest.split_once('>') else {
+        return r;
+    };
+    let Some((inside, _)) = inside.rsplit_once("</exception>") else {
+        return r;
+    };
+    if r.status != 400 || !attributes.contains(":RuntimeException\"") {
+        return r;
+    }
+    let inner = attributes.replacen(VRS, CORE, 1);
+    r.body = format!(
+        "{prolog}<exception {VRS} \
+xmlns:lfexc=\"http://v8.1c.ru/8.2/managed-application/logformexception\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"lfexc:LogFormException\" \
+clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"-52\"><descr {CORE}/><inner {inner}>{inside}</inner>\
+<lfexc:string0/><lfexc:string1/><lfexc:string2/><lfexc:string3/><category {CORE}>{EMPTY}</category>\
+<creationStack {CORE}/></exception>"
+    )
+    .into_bytes();
+    r
+}
+
+fn list_failed(text: &str) -> Response {
+    const CORE: &str = "xmlns=\"http://v8.1c.ru/8.1/data/core\"";
+    let mut told = String::new();
+    super::xml::escape(text, &mut told);
+    let mut body = String::from(super::xml::PROLOG);
+    body.push_str(&format!(
+        "<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \
+xmlns:lfexc=\"http://v8.1c.ru/8.2/managed-application/logformexception\" xmlns:d3p1=\"http://v8.1c.ru/8.2/bsl\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+xsi:type=\"lfexc:UniversalListException\" clsid=\"eece8795-ccc9-4865-8779-0482cfe4a31e\" reason=\"1\">\
+<descr {CORE}>Ошибка при выполнении запроса. {told}</descr>\
+<inner {CORE} xsi:type=\"d3p1:RuntimeException\" clsid=\"8d366056-4d5a-4d88-a207-0ae535b7d28e\" reason=\"36\">\
+<descr>{told}</descr><d3p1:source/><d3p1:message>{told}</d3p1:message>\
+<category>00000000000000000010100000</category>\
+<uiHelperUUID>0e0832cd-62d9-46f9-8635-3173f9cf7bba</uiHelperUUID><d3p1:code/><d3p1:additionalInfo/></inner></exception>"
+    ));
+    xml(400, body)
+}
+
 fn added_refused(what: &str) -> Response {
-    code_failed(&format!(
+    layout_refused(&format!(
         "Добавление полей в «Настройке формы» не поддерживается сервером Yellowcode: {what}"
     ))
+}
+
+fn layout_refused(text: &str) -> Response {
+    of_standard_method(code_failed(text))
 }
 
 fn form_unavailable() -> Response {
@@ -269,6 +331,38 @@ fn catalog_standard_synonym(cfg: &Configuration, table: &str, field: &str) -> Op
     }
 }
 
+struct FormRecord {
+    version: String,
+    text: String,
+    parts: Vec<Vec<u8>>,
+}
+
+fn form_record(app: &Application, object: &str, user: &str) -> Result<Option<FormRecord>, String> {
+    let Some(record) = appobj::system_settings_record(app, object, "", user)? else {
+        return Ok(None);
+    };
+    let Some(files) = appobj::system_settings_files(app, object, "", user)? else {
+        return Ok(None);
+    };
+    let (mut text, mut parts) = (None, Vec::new());
+    for (name, bytes) in files {
+        if name == "$Stream$" {
+            let t = String::from_utf8(bytes).map_err(|_| "a value that is not a text")?;
+            text = Some(t.replace("\r\n", "\n"));
+        } else {
+            if name != format!("f{:010}", parts.len() + 1) {
+                return Err(format!("the file {name} of the value"));
+            }
+            parts.push(bytes);
+        }
+    }
+    Ok(Some(FormRecord {
+        version: record.version,
+        text: text.ok_or("a value without its text")?,
+        parts,
+    }))
+}
+
 fn stored_settings(
     app: &Application,
     customizations: &mut Vec<super::customize::Customization>,
@@ -291,15 +385,16 @@ fn stored_settings(
     let object = format!("{name}/НастройкиФормы");
     let users: &[&str] = if user.is_empty() { &[""] } else { &[user, ""] };
     for u in users {
-        let Ok(record) = appobj::system_settings_record(app, &object, "", u) else {
+        let Ok(record) = form_record(app, &object, u) else {
             return None;
         };
         let Some(record) = record else {
             continue;
         };
-        let c = record
-            .text
-            .and_then(|text| super::customize::stored(id, &record.version, &text).ok())?;
+        let c = super::customize::stored(id, &record.version, &record.text).ok()?;
+        if !c.changes_the_form() {
+            return None;
+        }
         customizations.push(c.clone());
         return Some(c);
     }
@@ -347,7 +442,7 @@ fn not_implemented(what: &str) -> Response {
 
 fn failed(e: QueryError, what: &str, cancelled: &str) -> Response {
     match e {
-        QueryError::Code(t) => code_failed(&t),
+        QueryError::Code(t) | QueryError::Rows(t) => code_failed(&t),
         QueryError::Raised(b) => xml(400, b),
         QueryError::Cancelled => code_failed(cancelled),
         QueryError::Request(t) | QueryError::Unobserved(t) => {
@@ -359,7 +454,7 @@ fn failed(e: QueryError, what: &str, cancelled: &str) -> Response {
 fn read_element_setting(body: &[u8]) -> Result<ElementSetting, String> {
     let text = String::from_utf8_lossy(body);
     let text = text.trim_start_matches('\u{feff}');
-    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
+    let doc = xml_tree::parse(text).map_err(|e| e.to_string())?;
     let root = doc.root_element();
     let child = |name: &str| root.children().find(|c| c.tag_name().name() == name);
     let form_id = child("id")
@@ -377,18 +472,21 @@ fn read_element_setting(body: &[u8]) -> Result<ElementSetting, String> {
         .unwrap_or_default()
         .trim()
         .to_string();
+    let place = format!("the item {element} of the form {form_id}");
     let sv = child("sv").ok_or("no sv")?;
     let ty = sv
         .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
         .unwrap_or("");
     if !ty.ends_with(":TableExtensionSettings") {
-        return Err(format!("a setting {ty} (not observed)"));
+        return Err(format!("{place}: a setting {ty} (not observed)"));
     }
     let children: Vec<_> = sv.children().filter(|c| c.is_element()).collect();
     if sv.attribute("applyOnStartUp") == Some("true")
         && children.iter().any(|c| c.tag_name().name() == "period")
     {
-        return Err("a period of a list to apply at the opening (not applied)".into());
+        return Err(format!(
+            "{place}: a period of a list to apply at the opening (not applied)"
+        ));
     }
     let representation = if sv.attribute("restoreRepresentation") == Some("true") {
         let r = children
@@ -399,7 +497,7 @@ fn read_element_setting(body: &[u8]) -> Result<ElementSetting, String> {
             .trim()
             .to_string();
         if !matches!(r.as_str(), "Tree" | "HierarchicalList" | "List") {
-            return Err(format!("the representation {r} (not observed)"));
+            return Err(format!("{place}: the representation {r} (not observed)"));
         }
         Some(r)
     } else {
@@ -619,6 +717,7 @@ impl FormSession {
         body: &[u8],
         seq: u64,
         settings: bool,
+        choice: Option<&super::form_choice::Choice>,
     ) -> Result<(String, Opened), Result<QueryError, Response>> {
         let ex = match exs.execution(app) {
             Ok(ex) => ex,
@@ -655,8 +754,27 @@ impl FormSession {
             &mut stored,
             &self.common_pictures,
             &mut pooled,
+            choice,
         );
         self.keep_messages(app, exs);
+        r.map_err(Ok)
+    }
+
+    fn choose_form(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        body: &[u8],
+        batch: bool,
+    ) -> Result<super::form_choice::Choice, Result<QueryError, Response>> {
+        let ex = match exs.execution(app) {
+            Ok(ex) => ex,
+            Err(e) => return Err(Err(text(500, e.into_bytes()))),
+        };
+        let r = super::form_choice::chosen(app, ex, body, batch);
+        if r.is_err() {
+            self.keep_messages(app, exs);
+        }
         r.map_err(Ok)
     }
 
@@ -885,7 +1003,7 @@ impl FormSession {
                     let rewritten_body = replace_query_key(body, &orig_key, &internal_key);
                     let _guard =
                         super::extmd::ActiveExtGuard::enter(Some(std::sync::Arc::clone(&ext)));
-                    return match self.open(app, exs, &rewritten_body, seq, true) {
+                    return match self.open(app, exs, &rewritten_body, seq, true, None) {
                         Ok((body, opened)) => {
                             let custom_form = opened
                                 .form_id
@@ -916,6 +1034,14 @@ impl FormSession {
                         Err(Err(r)) => r,
                     };
                 }
+                let choice = match self.choose_form(app, exs, body, false) {
+                    Ok(c) => c,
+                    Err(Ok(e)) => {
+                        return failed(e, "logForm?cmd=query", "Отказ при открытии формы");
+                    }
+                    Err(Err(r)) => return r,
+                };
+                let body = choice.body.as_deref().unwrap_or(body);
                 if let Ok(ex) = exs.execution(app)
                     && let Some(denied) = super::query::view_denied(app, ex, body)
                 {
@@ -926,7 +1052,7 @@ impl FormSession {
                 {
                     return failed(e, "logForm?cmd=query", "Отказ при открытии формы");
                 }
-                match self.open(app, exs, body, seq, true) {
+                match self.open(app, exs, body, seq, true, Some(&choice)) {
                     Ok((body, opened)) => {
                         let key = opened.settings_key.clone();
                         self.forms.push(opened);
@@ -958,13 +1084,19 @@ impl FormSession {
                 let mut answers = Vec::with_capacity(bodies.len());
                 let mut opened = Vec::with_capacity(bodies.len());
                 for b in &bodies {
+                    let choice = match self.choose_form(app, exs, b, true) {
+                        Ok(c) => c,
+                        Err(Ok(e)) => return failed(e, what, "Отказ при открытии формы"),
+                        Err(Err(r)) => return r,
+                    };
+                    let b = choice.body.as_deref().unwrap_or(b);
                     if self.native
                         && let Err(e) = super::query::native_scope(cfg, b)
                     {
                         return failed(e, what, "Отказ при открытии формы");
                     }
                     let seq = self.next_seq(opened.len());
-                    match self.open(app, exs, b, seq, false) {
+                    match self.open(app, exs, b, seq, false, Some(&choice)) {
                         Ok((a, o)) => {
                             answers.push(a);
                             opened.push(o);
@@ -1043,6 +1175,8 @@ impl FormSession {
                     .then(|| (o.fid.clone(), o.main.clone()));
                 let call_fid_lc = (cmd == "call").then(|| o.fid.to_lowercase());
                 let mut counters = o.counters;
+                o.form.form.begin_attributes_of_call();
+                let attributes = super::call::CodeAttributes::of(&o.form.form);
                 let r = if cmd == "call" {
                     super::call::call(app, ex, o, &mut counters, body, &self.common_pictures)
                 } else {
@@ -1054,8 +1188,14 @@ impl FormSession {
                     }
                     None => body,
                 });
+                let changed = r.is_err()
+                    && cmd == "call"
+                    && o.form.form.attribute_changes().uo_first.is_some();
+                if changed {
+                    super::call::describe_after_failure(app, ex, o, &attributes);
+                }
                 o.counters = if r.is_err() && cmd == "call" {
-                    super::call::counters_after_failure(body, o.counters)
+                    super::call::counters_after_failure(body, o.counters, changed)
                 } else {
                     counters
                 };
@@ -1072,7 +1212,14 @@ impl FormSession {
                 }
                 let mut answer = match r {
                     Ok(body) => xml(200, body),
-                    Err(e) => failed(e, &format!("logForm?cmd={cmd}"), "Отказ"),
+                    Err(e) => {
+                        let r = failed(e, &format!("logForm?cmd={cmd}"), "Отказ");
+                        if standard_method(body) {
+                            of_standard_method(r)
+                        } else {
+                            r
+                        }
+                    }
                 };
                 if matches!(answer.status, 200 | 400) && !self.messages.is_empty() {
                     answer.headers.push(("vrs-messages".into(), "1".into()));
@@ -1161,6 +1308,20 @@ impl FormSession {
                     Err(e) => failed(e, "logForm?cmd=queryValuesList", "Отказ"),
                 }
             }
+            (
+                "POST",
+                "/e1cib/logForm",
+                Some(cmd @ ("queryEnumValuesList" | "queryEnumSearchResult")),
+            ) => {
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                match super::choice::enum_list(ex, app, body, cmd) {
+                    Ok(b) => xml(200, b),
+                    Err(e) => failed(e, &format!("logForm?cmd={cmd}"), "Отказ"),
+                }
+            }
             ("POST", "/e1cib/logForm", Some("queryTypeRestriction")) => {
                 let ex = match exs.execution(app) {
                     Ok(ex) => ex,
@@ -1243,20 +1404,44 @@ impl FormSession {
                     .find(|o| o.fid.eq_ignore_ascii_case(&req.fid))
                     .and_then(|o| o.settings_key.clone());
                 let mut kept_source = None;
+                let object = settings_key
+                    .as_deref()
+                    .map(|k| format!("{k}/НастройкиФормы"));
                 let (standard, usver) = if is_config_form {
+                    let (mut elements, mut kept_parts) = (None, Vec::new());
+                    if let Some(obj) = &object {
+                        let read = form_record(app, obj, &self.settings_user).and_then(|r| {
+                            let Some(r) = r else { return Ok(None) };
+                            Ok(
+                                super::customize::stored_whole(&req.id, &r.version, &r.text)?
+                                    .map(|(_, e)| (e, r.parts)),
+                            )
+                        });
+                        match read {
+                            Ok(Some((e, parts))) => (elements, kept_parts) = (e, parts),
+                            Ok(None) => {}
+                            Err(why) => {
+                                eprintln!(
+                                    "yellowcode: {what}: {obj} is not read, not replaced: {why}"
+                                );
+                                return layout_refused(
+                                    "Настройка формы не сохранена: прежние настройки этой формы не прочитаны, сохранение \
+удалило бы их. Команда «Установить стандартные настройки» удаляет их и позволяет настроить форму заново.",
+                                );
+                            }
+                        }
+                    }
                     let prev_source = prev.as_ref().and_then(|p| p.source.clone());
                     let encoded = match super::customize_store::encode_config_form_settings(
                         cfg,
                         &req.id,
                         &custom,
                         prev_source.as_deref(),
+                        elements.as_ref(),
                     ) {
                         Ok(v) => v,
                         Err(e) => return not_implemented(&format!("{what}: {e}")),
                     };
-                    let object = settings_key
-                        .as_deref()
-                        .map(|k| format!("{k}/НастройкиФормы"));
                     let writable = app.options().read_only_scope.is_none()
                         && app
                             .store()
@@ -1271,13 +1456,14 @@ impl FormSession {
                                     Ok(ex) => ex,
                                     Err(e) => return text(500, e.into_bytes()),
                                 };
-                                match appobj::save_system_settings_text(
+                                match appobj::save_system_settings_parts(
                                     app,
                                     ex,
                                     &obj,
                                     "",
                                     &self.settings_user,
                                     &payload,
+                                    &kept_parts,
                                 ) {
                                     Ok(v) => v,
                                     Err(e) => return not_implemented(&format!("{what}: {e}")),
@@ -1566,6 +1752,7 @@ impl FormSession {
                 };
                 match super::rows::dlist_answer(app, ex, l, &ask, &o.form, &o.spec_items) {
                     Ok(body) => xml(200, body),
+                    Err(QueryError::Code(t) | QueryError::Rows(t)) => list_failed(&t),
                     Err(e) => failed(e, "dlist?cmd=query", "Отказ"),
                 }
             }
@@ -1619,7 +1806,10 @@ impl FormSession {
                             Some((ext, _)) => super::extmd::rewrite_elements_answer(ext, &body),
                             None => body,
                         };
-                        xml(200, body)
+                        match exs.execution(app) {
+                            Ok(ex) => xml(200, super::elements::fill_predefined(ex, body)),
+                            Err(e) => text(500, e.into_bytes()),
+                        }
                     }
                     Err(DescrError::UnknownForm) => xml(400, unknown_form_body(BASE)),
                     Err(DescrError::Unobserved(what)) => {
@@ -2056,8 +2246,7 @@ impl FormSession {
         }
         let text = body.trim_start_matches('\u{feff}');
         let lead = body.len() - text.len();
-        let doc =
-            roxmltree::Document::parse(text).map_err(|e| format!("the items of the form: {e}"))?;
+        let doc = xml_tree::parse(text).map_err(|e| format!("the items of the form: {e}"))?;
         let mut next = doc
             .descendants()
             .filter_map(|n| n.attribute("id").and_then(|i| i.parse::<i64>().ok()))
@@ -2124,7 +2313,7 @@ impl FormSession {
             return layout;
         }
         let widths: Vec<(String, String)> =
-            match roxmltree::Document::parse(elements.trim_start_matches('\u{feff}')) {
+            match xml_tree::parse(elements.trim_start_matches('\u{feff}')) {
                 Ok(doc) => {
                     let mut tables: Vec<&str> =
                         cols.iter().map(|c| c.table_name.as_str()).collect();
@@ -2322,7 +2511,7 @@ impl FormSession {
             .collect();
         let id = brace::Guid::parse(form.form_id.rsplit(':').next()?)?;
         let xml = super::descr::form_xml_text(cfg, id)?;
-        let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')).ok()?;
+        let doc = xml_tree::parse(xml.trim_start_matches('\u{feff}')).ok()?;
         let name = doc
             .descendants()
             .filter(|n| n.tag_name().name() == "Attribute")
@@ -2395,7 +2584,7 @@ fn extract_query_key(body: &[u8]) -> Option<String> {
 
 fn extract_xml_tag_text(body: &[u8], tag: &str) -> Option<String> {
     let text = std::str::from_utf8(body).ok()?;
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')).ok()?;
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}')).ok()?;
     doc.descendants()
         .find(|n| n.tag_name().name() == tag)
         .and_then(|n| n.text())

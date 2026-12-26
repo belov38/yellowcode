@@ -118,7 +118,7 @@ pub fn parse_location(location: &str) -> Option<(String, String)> {
 
 pub fn parse_security_exception(body: &[u8]) -> Option<ExternalUpload> {
     let text = std::str::from_utf8(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)).ok()?;
-    let doc = roxmltree::Document::parse(text).ok()?;
+    let doc = xml_tree::parse(text).ok()?;
     let root = doc.root_element();
     if root.tag_name().name() != "exception" {
         return None;

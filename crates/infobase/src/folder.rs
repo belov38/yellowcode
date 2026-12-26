@@ -308,6 +308,57 @@ pub(crate) fn insert_new_part(
     result
 }
 
+pub(crate) fn whole_file_table(parts: &TableDescr) -> TableDescr {
+    let mut d = parts.clone();
+    d.fields.retain(|f| f.name != "PARTNO");
+    for f in &mut d.fields {
+        if f.name == "DATASIZE" {
+            f.length = 10;
+        }
+    }
+    for index in &mut d.indexes {
+        index.name = "BYNAME".into();
+        index.fields.retain(|f| f.name != "PARTNO");
+    }
+    d
+}
+
+pub(crate) fn insert_whole_file(
+    txn: &mut WriteTxn<'_>,
+    table: &str,
+    f: &FolderFile,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    let result = (|| {
+        let descr = txn.read_table(table)?.descr().clone();
+        if unsigned(&f.data_size, table)? != bytes.len() as u64 {
+            return Err(bad(table, "invalid folder file length"));
+        }
+        let mut data = Some(bytes);
+        let row = descr
+            .fields
+            .iter()
+            .map(|field| {
+                Ok(match field.name.as_str() {
+                    "FILENAME" => Value::VarChar(f.name.clone()),
+                    "CREATION" => Value::DateTime(f.creation),
+                    "MODIFIED" => Value::DateTime(f.modified),
+                    "ATTRIBUTES" => Value::Numeric(f.attributes.clone()),
+                    "DATASIZE" => Value::Numeric(f.data_size.clone()),
+                    "BINARYDATA" => Value::Image(BlobVal::Data(data.take().unwrap_or_default())),
+                    _ => return Err(bad(table, "not a table of whole files")),
+                })
+            })
+            .collect::<Result<Row>>()?;
+        txn.table(table)?.insert(&row)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        txn.abort();
+    }
+    result
+}
+
 pub fn rewrite_single_part(
     txn: &mut WriteTxn<'_>,
     table: &str,

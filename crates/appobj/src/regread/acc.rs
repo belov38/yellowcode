@@ -1,14 +1,15 @@
 use super::{AccumFilter, AccumFilterItem, FIELD_BASE, recorder_of, template_member, type_of};
 use crate::Application;
 use crate::model::{FieldDef, FieldRole, ObjDef, ObjId, ObjKind, StdAttr};
+use crate::predefined::AreaKey;
 use crate::read_budget as budget;
 use crate::session::internal;
 use crate::types::Category;
 use crate::values::field::default_of;
-use crate::values::refs::{RefValue, as_ref};
-use bsl_prim::{BslDate, fold_name};
+use crate::values::refs::{RefValue, as_ref, ref_value};
+use bsl_prim::{BslDate, Str, fold_name};
 use bsl_vm::{
-    Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, MemberKind,
+    Arg, CallError, CallResult, Exception, Execution, HostError, HostObject, MemberId, MemberKind,
     RetainedMemory, TypeId, Value,
 };
 use md_model::MdKind;
@@ -17,13 +18,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-mod edhash;
+pub(crate) mod edhash;
 
 const SET: &str = "РегистрБухгалтерииНаборЗаписей";
 const RECORD: &str = "РегистрБухгалтерииЗапись";
 const EXT_DIMENSIONS: &str = "РегистрБухгалтерииСубконто";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Side {
     Dt,
     Ct,
@@ -37,6 +38,8 @@ impl Side {
         }
     }
 }
+
+const COLUMN_WIDTH: i64 = 10;
 
 #[derive(Clone, Debug)]
 struct Col {
@@ -215,8 +218,10 @@ pub(crate) struct AccSet {
     records: RefCell<Vec<Rc<AccRecord>>>,
     movements: bool,
     posting: Rc<Cell<bool>>,
+    posted: Cell<Option<RefValue>>,
     state: Rc<AccState>,
     module: RefCell<Option<bsl_vm::ModuleInstanceRef>>,
+    extra: RefCell<Option<Value>>,
     exchange: RefCell<Option<Rc<crate::exchange_params::ExchangeParams>>>,
     me: std::rc::Weak<AccSet>,
 }
@@ -259,40 +264,24 @@ impl AccSet {
             app: app.clone(),
             obj,
             ty,
-            filter: Rc::new(AccumFilter { ty: fty, item }),
             layout: Rc::new(layout),
             records: RefCell::new(Vec::new()),
             movements,
+            posted: Cell::new(
+                posting
+                    .get()
+                    .then(|| as_ref(&item.value.borrow()))
+                    .flatten(),
+            ),
             posting,
             state: Rc::default(),
             module: RefCell::new(None),
+            extra: RefCell::new(None),
             exchange: RefCell::new(None),
             me: me.clone(),
+            filter: Rc::new(AccumFilter { ty: fty, item }),
         });
-        if let Some(m) = app
-            .modules()
-            .of_object(obj, md_model::ModuleKind::RecordSetModule)
-        {
-            let compiled = app
-                .modules()
-                .compiled_or_fatal(m, ex.lang())
-                .map_err(bsl_vm::CallError::Exc)?;
-            let ctx: bsl_vm::ObjRef = Rc::new(AccSetCtx {
-                set: Rc::downgrade(&set),
-                ty,
-            });
-            let mi = ex
-                .instantiate_weighted(
-                    &compiled,
-                    bsl_vm::ModuleContext::Object(ctx.clone()),
-                    crate::objects::BODY_WEIGHT,
-                )
-                .map_err(bsl_vm::CallError::Exc)?;
-            app.modules()
-                .attach_layers(ex, m, &mi, &bsl_vm::ModuleContext::Object(ctx))
-                .map_err(bsl_vm::CallError::Exc)?;
-            *set.module.borrow_mut() = Some(mi);
-        }
+        *set.module.borrow_mut() = super::set_events::instance(ex, app, obj, &set, ty)?;
         Ok(Value::Object(set))
     }
 
@@ -301,9 +290,6 @@ impl AccSet {
             return Err(refuse_set(&format!(
                 "{name}: набор после записи не наблюдён"
             )));
-        }
-        if self.movements && !self.posting.get() && !self.state.writing.get() {
-            return Err(refuse_set(&format!("{name}: набор движений документа")));
         }
         Ok(())
     }
@@ -369,34 +355,72 @@ impl AccSet {
         if !self.layout.correspondence {
             return Err(refuse_set(&format!("{member}: регистр без корреспонденции")).into());
         }
-        if self.layout.dimensions {
-            return Err(refuse_set(&format!("{member}: регистр с измерениями")).into());
+        if self.layout.dimensions && self.layout.max_ext > 0 {
+            return Err(refuse_set(&format!("{member}: регистр с измерениями и субконто")).into());
         }
         let table = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
         let list = ex.get_member(&table, "Колонки")?;
         for c in &self.layout.cols {
-            let any = ex.construct_by_name("ОписаниеТипов", &mut [])?;
-            let mut a = [Arg::Val(Value::from(c.name.as_str())), Arg::Val(any)];
+            let def = self.app.model().obj(self.obj);
+            let field = def
+                .fields
+                .get(c.field)
+                .ok_or_else(|| internal("a column without a field"))?;
+            let account = matches!(
+                field.std,
+                Some(StdAttr::Account | StdAttr::AccountDr | StdAttr::AccountCr)
+            );
+            let ty = match chart(&self.app, def).filter(|_| account) {
+                Some(coa) => crate::values::typedesc::ref_to(&self.app, ex, coa)?,
+                None => crate::recordset::field_column_type(&self.app, ex, self.obj, c.field)?,
+            };
+            let title = match (c.side, field.std) {
+                (_, Some(StdAttr::AccountDr)) => "Счет Дт".to_string(),
+                (_, Some(StdAttr::AccountCr)) => "Счет Кт".to_string(),
+                (Some(side), _) => format!(
+                    "{} {}",
+                    crate::readtab::set_column_title(field),
+                    side.suffix()
+                ),
+                _ => crate::readtab::set_column_title(field),
+            };
+            let mut a = [
+                Arg::Val(Value::from(c.name.as_str())),
+                Arg::Val(ty),
+                Arg::Val(Value::from(title.as_str())),
+                Arg::Val(Value::from(COLUMN_WIDTH)),
+            ];
             ex.call_method(&list, "Добавить", &mut a, true)?;
         }
         let mut a = [Arg::Val(Value::from("МоментВремени"))];
         let moment = ex.construct_by_name("ОписаниеТипов", &mut a)?;
-        let mut a = [Arg::Val(Value::from("МоментВремени")), Arg::Val(moment)];
+        let mut a = [
+            Arg::Val(Value::from("МоментВремени")),
+            Arg::Val(moment),
+            Arg::Val(Value::from("Момент времени")),
+            Arg::Val(Value::from(COLUMN_WIDTH)),
+        ];
         ex.call_method(&list, "Добавить", &mut a, true)?;
-        for name in self.ext_columns() {
+        for (name, title) in self.ext_columns() {
             let any = ex.construct_by_name("ОписаниеТипов", &mut [])?;
-            let mut a = [Arg::Val(Value::from(name.as_str())), Arg::Val(any)];
+            let mut a = [
+                Arg::Val(Value::from(name.as_str())),
+                Arg::Val(any),
+                Arg::Val(Value::from(title.as_str())),
+                Arg::Val(Value::from(COLUMN_WIDTH)),
+            ];
             ex.call_method(&list, "Добавить", &mut a, true)?;
         }
         Ok(table)
     }
 
-    fn ext_columns(&self) -> Vec<String> {
+    fn ext_columns(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for side in [Side::Dt, Side::Ct] {
+            let s = side.suffix();
             for i in 1..=self.layout.max_ext {
-                out.push(format!("ВидСубконто{}{i}", side.suffix()));
-                out.push(format!("Субконто{}{i}", side.suffix()));
+                out.push((format!("ВидСубконто{s}{i}"), format!("Вид субконто{i} {s}")));
+                out.push((format!("Субконто{s}{i}"), format!("Субконто{i} {s}")));
             }
         }
         out
@@ -406,13 +430,24 @@ impl AccSet {
         let table = self.columns(ex, "Выгрузить")?;
         let empty_kind = match self.layout.kinds {
             Some(k) => crate::values::refs::empty_ref(&self.app, k)?,
+            None if self.layout.max_ext == 0 => Value::Undefined,
             None => return Err(refuse_set("Выгрузить: план счетов без видов субконто").into()),
         };
+        let number = self
+            .app
+            .model()
+            .obj(self.obj)
+            .fields
+            .iter()
+            .position(|f| f.std == Some(StdAttr::LineNumber));
         let records: Vec<Rc<AccRecord>> = self.records.borrow().clone();
-        for record in records {
+        for (place, record) in records.into_iter().enumerate() {
             let row = ex.call_method(&table, "Добавить", &mut [], true)?;
             let values = record.cells.borrow().clone();
-            for (c, v) in self.layout.cols.iter().zip(values) {
+            for (c, mut v) in self.layout.cols.iter().zip(values) {
+                if number == Some(c.field) {
+                    v = crate::recordset::number_or_place(v, place);
+                }
                 ex.set_member(&row, &c.name, v)?;
             }
             let empty = bsl_stdlib::api::new_point_in_time(ex, BslDate::EMPTY, &Value::Undefined)?;
@@ -456,6 +491,18 @@ impl HostObject for AccSet {
                 let e: Rc<dyn HostObject> = self.exchange()?;
                 Ok(Value::Object(e))
             }
+            Some((false, "Записывать")) => {
+                self.usable("Записывать")?;
+                Ok(Value::Bool(self.state.selected.get()))
+            }
+            Some((false, "ДополнительныеСвойства")) => {
+                if let Some(v) = self.extra.borrow().clone() {
+                    return Ok(v);
+                }
+                let v = bsl_stdlib::new_structure(Vec::new());
+                *self.extra.borrow_mut() = Some(v.clone());
+                Ok(v)
+            }
             Some((_, ru)) => Err(refuse_set(ru).into()),
             None => Err(refuse_set(&m.0.to_string()).into()),
         }
@@ -464,31 +511,68 @@ impl HostObject for AccSet {
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let name =
             template_member(ex, self.ty, m).map_or_else(|| m.0.to_string(), |n| n.1.to_string());
-        if name == "Записывать" && self.movements && self.posting.get() && !self.state.done.get()
-        {
-            return match v {
-                Value::Bool(true) => {
-                    self.state.selected.set(true);
-                    Ok(())
-                }
-                _ => Err(refuse_set("Записывать: значение не Истина в ОбработкаПроведения").into()),
-            };
+        if name == "Записывать" && !self.state.done.get() {
+            let on = super::as_flag(self.state.selected.get(), &v)
+                .ok_or_else(|| refuse_set("Записывать: значение не Булево"))?;
+            self.state.selected.set(on);
+            return Ok(());
         }
         Err(refuse_set(&format!("{name} (запись)")).into())
     }
 
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        crate::set_exports::find(self.module.borrow().clone(), name)
+    }
+
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        crate::set_exports::kind(self.module.borrow().clone(), m)
+    }
+
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        if let Some(answer) = crate::set_exports::call(ex, || self.module.borrow().clone(), m, args)
+        {
+            return answer;
+        }
         let member = template_member(ex, self.ty, m);
         let name = member.map_or_else(|| m.0.to_string(), |n| n.1.to_string());
         self.usable(&name)?;
         match member {
-            Some((true, "Записать")) if !self.movements => {
-                write_manager(ex, self, args)?;
+            Some((true, "Записать")) => {
+                if self.movements {
+                    write_own(ex, self, args)?;
+                } else {
+                    write_manager(ex, self, args)?;
+                }
                 Ok(Value::Undefined)
+            }
+            Some((true, "Метаданные")) if args.is_empty() => {
+                let cx = self
+                    .app
+                    .md_ctx()
+                    .ok_or_else(|| internal("no Метаданные context"))?;
+                Ok(crate::meta::value_of(
+                    &cx,
+                    ex,
+                    crate::meta::MdKey::Path(crate::meta::MdPath::Object(self.obj)),
+                ))
             }
             Some((true, "Количество")) if args.is_empty() => Ok(Value::from(
                 i64::try_from(self.records.borrow().len()).unwrap_or(i64::MAX),
             )),
+            Some((true, "Модифицированность")) if args.is_empty() => {
+                Ok(Value::Bool(self.state.modified.get()))
+            }
+            Some((true, "Метаданные")) if args.is_empty() => {
+                let cx = self
+                    .app
+                    .md_ctx()
+                    .ok_or_else(|| internal("no Метаданные context"))?;
+                Ok(crate::meta::value_of(
+                    &cx,
+                    ex,
+                    crate::meta::MdKey::Path(crate::meta::MdPath::Object(self.obj)),
+                ))
+            }
             Some((true, "Добавить")) if args.is_empty() => self.add(ex),
             Some((true, "ДобавитьДебет" | "ДобавитьКредит"))
                 if args.is_empty() && self.layout.correspondence =>
@@ -555,6 +639,9 @@ impl HostObject for AccSet {
             let r: Rc<dyn HostObject> = r.clone();
             visit.value(&Value::Object(r))?;
         }
+        if let Some(extra) = &*self.extra.borrow() {
+            visit.value(extra)?;
+        }
         Ok(true)
     }
 }
@@ -565,7 +652,6 @@ pub(crate) struct AccRecord {
     ty: TypeId,
     layout: Rc<Layout>,
     cells: RefCell<Vec<Value>>,
-    recorder: Option<RefValue>,
     dt: Rc<ExtDims>,
     ct: Rc<ExtDims>,
     state: Rc<AccState>,
@@ -573,6 +659,8 @@ pub(crate) struct AccRecord {
 
 const EXT_DT: u32 = 0;
 const EXT_CT: u32 = 1;
+
+const KIND_BASE: u32 = 1 << 21;
 
 impl AccRecord {
     fn new(ex: &mut Execution, set: &AccSet) -> CallResult<Rc<AccRecord>> {
@@ -584,6 +672,7 @@ impl AccRecord {
         let ext_ty = type_of(&set.app, set.obj, Category::ExtDimensions)?;
         let ext = || {
             Rc::new(ExtDims {
+                app: set.app.clone(),
                 ty: ext_ty,
                 kinds: set.layout.kinds,
                 entries: RefCell::new(Vec::new()),
@@ -596,7 +685,6 @@ impl AccRecord {
             ty: type_of(&set.app, set.obj, Category::Record)?,
             layout: set.layout.clone(),
             cells: RefCell::new(cells),
-            recorder: set.recorder(),
             dt: ext(),
             ct: ext(),
             state: set.state.clone(),
@@ -616,7 +704,10 @@ impl AccRecord {
             out.push(match f.std {
                 Some(StdAttr::Period) => Value::Date(BslDate::EMPTY),
                 Some(StdAttr::Active) => Value::Bool(true),
-                Some(StdAttr::RecordType) => Value::Undefined,
+                Some(StdAttr::RecordType) => {
+                    bsl_stdlib::api::system_enum_value("ВидДвиженияБухгалтерии", "Дебет")
+                        .ok_or_else(|| internal("no kind of a movement"))?
+                }
                 Some(StdAttr::Recorder) if f.types.single().is_none() => Value::Undefined,
                 Some(StdAttr::AccountDr | StdAttr::AccountCr | StdAttr::Account) => match coa {
                     Some(c) => crate::values::refs::empty_ref(&set.app, c)?,
@@ -701,34 +792,35 @@ impl AccRecord {
         }
     }
 
+    fn stamp(&self, line: usize, recorder: &Value) {
+        let def = self.app.model().obj(self.obj);
+        for (c, cell) in self
+            .layout
+            .cols
+            .iter()
+            .zip(self.cells.borrow_mut().iter_mut())
+        {
+            match def.fields.get(c.field).and_then(|f| f.std) {
+                Some(StdAttr::Recorder) => *cell = recorder.clone(),
+                Some(StdAttr::LineNumber) => {
+                    *cell = Value::from(i64::try_from(line).unwrap_or(i64::MAX))
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn read(&self, col: usize) -> CallResult<Value> {
-        let (f, name) = self.field(col)?;
-        let v = self
-            .cells
+        self.cells
             .borrow()
             .get(col)
             .cloned()
-            .ok_or_else(|| internal("a cell of a record"))?;
-        let unread = match f.std {
-            Some(StdAttr::Recorder) => f.types.single().is_none(),
-            Some(StdAttr::RecordType) => matches!(v, Value::Undefined),
-            _ => false,
-        };
-        if unread {
-            return Err(self.refuse(&format!("{name}: новая запись")).into());
-        }
-        Ok(v)
+            .ok_or_else(|| internal("a cell of a record").into())
     }
 
     fn assign(&self, ex: &mut Execution, col: usize, v: Value) -> CallResult<()> {
         let (f, name) = self.field(col)?;
         let cast = match f.std {
-            Some(StdAttr::Recorder) if self.recorder.is_some() && as_ref(&v) == self.recorder => v,
-            Some(StdAttr::Recorder) => {
-                return Err(self
-                    .refuse(&format!("{name}: значение не регистратор набора"))
-                    .into());
-            }
             Some(StdAttr::LineNumber) => {
                 return Err(self.refuse(&format!("{name} (запись)")).into());
             }
@@ -736,21 +828,10 @@ impl AccRecord {
                 let kind = platform_catalog::catalog().find_type("ВидДвиженияБухгалтерии");
                 match bsl_stdlib::enums::as_enum_value(&v) {
                     Some(e) if Some(e.type_idx()) == kind => v,
-                    _ => {
-                        return Err(self
-                            .refuse(&format!("{name}: значение не ВидДвиженияБухгалтерии"))
-                            .into());
-                    }
+                    _ => bsl_stdlib::api::system_enum_value("ВидДвиженияБухгалтерии", "Дебет")
+                        .ok_or_else(|| internal("no kind of a movement"))?,
                 }
             }
-            Some(StdAttr::Period) => match v {
-                Value::Date(_) => v,
-                _ => return Err(self.refuse(&format!("{name}: значение не Дата")).into()),
-            },
-            Some(StdAttr::Active) => match v {
-                Value::Bool(_) => v,
-                _ => return Err(self.refuse(&format!("{name}: значение не Булево")).into()),
-            },
             _ => crate::values::typedesc::cast_to_field(&self.app, ex, f, v)?,
         };
         budget::reserve(ex, budget::value_heap(&cast))?;
@@ -793,6 +874,16 @@ impl HostObject for AccRecord {
         self
     }
 
+    fn property_names(&self, ex: &mut Execution, retained: u64) -> CallResult<Option<Vec<Str>>> {
+        let cols = &self.layout.cols;
+        let bytes = cols.iter().fold(budget::slots::<Str>(cols.len()), |n, c| {
+            n.saturating_add((c.name.len() as u64).saturating_mul(2).saturating_add(64))
+        });
+        budget::reserve(ex, retained.saturating_add(bytes))?;
+        let names = cols.iter().map(|c| Str::from(c.name.as_str()));
+        Ok(Some(names.collect()))
+    }
+
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         match self.member(ex, m)? {
             Member::Col(col) => self.read(col),
@@ -818,6 +909,28 @@ impl HostObject for AccRecord {
         let name =
             template_member(ex, self.ty, m).map_or_else(|| m.0.to_string(), |n| n.1.to_string());
         Err(self.refuse(&name).into())
+    }
+
+    fn lacks_property(&self, name: &str) -> bool {
+        let names = [
+            "ВидДвижения",
+            "RecordType",
+            "Счет",
+            "Account",
+            "СчетДт",
+            "AccountDr",
+            "СчетКт",
+            "AccountCr",
+            "Субконто",
+            "ExtDimensions",
+            "СубконтоДт",
+            "ExtDimensionsDr",
+            "СубконтоКт",
+            "ExtDimensionsCr",
+            "УточнениеПериода",
+            "PeriodAdjustment",
+        ];
+        self.find_member(name).is_none() && names.iter().any(|n| fold_name(n) == fold_name(name))
     }
 
     fn find_member(&self, name: &str) -> Option<MemberId> {
@@ -858,6 +971,7 @@ impl HostObject for AccRecord {
 }
 
 pub(crate) struct ExtDims {
+    app: Arc<Application>,
     state: Rc<AccState>,
     ty: TypeId,
     kinds: Option<ObjId>,
@@ -877,11 +991,70 @@ impl ExtDims {
         Ok(r)
     }
 
+    fn place(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let r = self.kind(key, "вид")?;
+        budget::reserve(ex, budget::value_heap(&v))?;
+        match self.find(r) {
+            Some(i) => {
+                if let Some(e) = self.entries.borrow_mut().get_mut(i) {
+                    e.1 = v;
+                }
+            }
+            None => {
+                budget::reserve(ex, budget::value_heap(key))?;
+                let mut entries = self.entries.borrow_mut();
+                let before = |k: &Value| as_ref(k).is_some_and(|k| k.id.0 < r.id.0);
+                let at = entries.partition_point(|(k, _)| before(k));
+                entries.insert(at, (key.clone(), v));
+            }
+        }
+        self.state.modified.set(true);
+        Ok(())
+    }
+
     fn find(&self, kind: RefValue) -> Option<usize> {
         self.entries
             .borrow()
             .iter()
             .position(|(k, _)| as_ref(k) == Some(kind))
+    }
+
+    fn value_of(&self, r: RefValue) -> Value {
+        self.find(r)
+            .and_then(|i| self.entries.borrow().get(i).map(|(_, v)| v.clone()))
+            .unwrap_or(Value::Undefined)
+    }
+
+    fn named_kind(&self, ex: &mut Execution, m: MemberId) -> CallResult<Option<Value>> {
+        let (Some(chart), Some(i)) = (self.kinds, m.0.checked_sub(KIND_BASE)) else {
+            return Ok(None);
+        };
+        let Some(name) = crate::predefined::item_name(&self.app, chart, i as usize) else {
+            return Ok(None);
+        };
+        let own = crate::txn::CallTxn::of_call(ex);
+        let r = self.app.predefined().by_name(
+            &self.app,
+            chart,
+            &AreaKey::default(),
+            &name,
+            own.as_deref(),
+        )?;
+        Ok(Some(ref_value(&self.app, r)?))
+    }
+
+    fn put(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let v = match self
+            .kinds
+            .and_then(|k| crate::objects::chart_type_set(&self.app, k))
+        {
+            Some(set) => {
+                let types = crate::values::typedesc::description_of(&self.app, ex, &set)?;
+                bsl_stdlib::cast_value(ex, &types, v).map_err(CallError::Exc)?
+            }
+            None => v,
+        };
+        self.place(ex, key, v)
     }
 }
 
@@ -895,12 +1068,18 @@ impl HostObject for ExtDims {
     }
 
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if let Some(kind) = self.named_kind(ex, m)? {
+            return Ok(self.value_of(self.kind(&kind, "Вид")?));
+        }
         let name =
             template_member(ex, self.ty, m).map_or_else(|| m.0.to_string(), |n| n.1.to_string());
         Err(self.refuse(&name).into())
     }
 
-    fn set(&self, ex: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        if let Some(kind) = self.named_kind(ex, m)? {
+            return self.put(ex, &kind, v);
+        }
         let name =
             template_member(ex, self.ty, m).map_or_else(|| m.0.to_string(), |n| n.1.to_string());
         Err(self.refuse(&format!("{name} (запись)")).into())
@@ -916,28 +1095,32 @@ impl HostObject for ExtDims {
             Some((true, "Количество")) if args.is_empty() => Ok(Value::from(
                 i64::try_from(self.entries.borrow().len()).unwrap_or(i64::MAX),
             )),
-            Some((true, "Вставить")) if args.len() == 2 => {
+            Some((true, "Вставить")) if matches!(args.len(), 1 | 2) => {
                 let kind = crate::meta::arg_value(ex, args, 0)?;
-                let value = crate::meta::arg_value(ex, args, 1)?;
-                let r = self.kind(&kind, "Вставить")?;
-                if self.find(r).is_some() {
-                    return Err(self.refuse("Вставить: вид уже вставлен").into());
-                }
-                budget::reserve(
-                    ex,
-                    budget::value_heap(&kind).saturating_add(budget::value_heap(&value)),
-                )?;
-                self.entries.borrow_mut().push((kind, value));
-                self.state.modified.set(true);
+                let value = match args.len() {
+                    1 => Value::Undefined,
+                    _ => crate::meta::arg_value(ex, args, 1)?,
+                };
+                self.kind(&kind, "Вставить")?;
+                self.place(ex, &kind, value)?;
                 Ok(Value::Undefined)
             }
             Some((true, "Получить")) if args.len() == 1 => {
                 let kind = crate::meta::arg_value(ex, args, 0)?;
-                let r = self.kind(&kind, "Получить")?;
-                Ok(self
-                    .find(r)
-                    .and_then(|i| self.entries.borrow().get(i).map(|(_, v)| v.clone()))
-                    .unwrap_or(Value::Undefined))
+                Ok(self.value_of(self.kind(&kind, "Получить")?))
+            }
+            Some((true, "Удалить")) if args.len() == 1 => {
+                let kind = crate::meta::arg_value(ex, args, 0)?;
+                if let Some(i) = self.find(self.kind(&kind, "Удалить")?) {
+                    self.entries.borrow_mut().remove(i);
+                    self.state.modified.set(true);
+                }
+                Ok(Value::Undefined)
+            }
+            Some((true, "Очистить")) if args.is_empty() => {
+                self.entries.borrow_mut().clear();
+                self.state.modified.set(true);
+                Ok(Value::Undefined)
             }
             Some((_, ru)) => Err(self.refuse(ru).into()),
             None => Err(self.refuse(&m.0.to_string()).into()),
@@ -947,9 +1130,19 @@ impl HostObject for ExtDims {
     fn find_member(&self, name: &str) -> Option<MemberId> {
         (fold_name(name) == fold_name("Получить") || fold_name(name) == fold_name("Get"))
             .then_some(MemberId(FIELD_BASE))
+            .or_else(|| {
+                let i = crate::predefined::item_position(&self.app, self.kinds?, name)?;
+                KIND_BASE.checked_add(u32::try_from(i).ok()?).map(MemberId)
+            })
     }
 
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if m.0 >= KIND_BASE {
+            return Some(MemberKind::Property {
+                readable: true,
+                writable: true,
+            });
+        }
         (m.0 == FIELD_BASE).then_some(MemberKind::Method {
             is_function: true,
             min_args: 1,
@@ -958,28 +1151,39 @@ impl HostObject for ExtDims {
     }
 
     fn index_get(&self, _: &mut Execution, key: &Value) -> CallResult<Value> {
-        let r = self.kind(key, "[]")?;
-        self.find(r)
-            .and_then(|i| self.entries.borrow().get(i).map(|(_, v)| v.clone()))
-            .ok_or_else(|| self.refuse("[]: вид не вставлен").into())
+        if matches!(key, Value::String(_) | Value::Number(_)) {
+            return Ok(Value::Undefined);
+        }
+        Ok(self.value_of(self.kind(key, "[]")?))
     }
 
     fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
-        let r = self.kind(key, "[] (запись)")?;
-        budget::reserve(ex, budget::value_heap(&v))?;
-        match self.find(r) {
-            Some(i) => {
-                if let Some(e) = self.entries.borrow_mut().get_mut(i) {
-                    e.1 = v;
-                }
-            }
-            None => {
-                budget::reserve(ex, budget::value_heap(key))?;
-                self.entries.borrow_mut().push((key.clone(), v));
+        if matches!(key, Value::String(_)) {
+            return Ok(());
+        }
+        self.kind(key, "[] (запись)")?;
+        self.put(ex, key, v)
+    }
+
+    fn iter_len(&self, _: &mut Execution) -> Option<usize> {
+        Some(self.entries.borrow().len())
+    }
+
+    fn iter_keys(&self, ex: &mut Execution) -> CallResult<Option<Vec<Value>>> {
+        let entries = self.entries.borrow().clone();
+        let mut pairs = Vec::with_capacity(entries.len());
+        for pair in entries {
+            ex.charge(1)?;
+            match bsl_stdlib::new_map_of(ex, vec![pair]) {
+                Value::Object(map) => pairs.push(map.iter_get(ex, 0)?),
+                _ => return Err(internal("a map is not an object").into()),
             }
         }
-        self.state.modified.set(true);
-        Ok(())
+        Ok(Some(pairs))
+    }
+
+    fn iter_value(&self, _: &mut Execution, pair: &Value) -> CallResult<Option<Value>> {
+        Ok(Some(pair.clone()))
     }
 
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
@@ -1012,18 +1216,29 @@ struct Rule {
     field: usize,
     balance: bool,
     flag: Option<ibschema::storage::FieldId>,
+    ext_flag: Option<ibschema::storage::FieldId>,
 }
 
 struct AccountData {
     off_balance: bool,
     flags: Vec<(ibschema::storage::FieldId, bool)>,
     kinds: Vec<(ibschema::fields::FieldValue, bool)>,
+    kinds_off: Vec<Vec<ibschema::storage::FieldId>>,
+}
+
+impl AccountData {
+    fn off(&self, rule: &Rule) -> u64 {
+        let Some(flag) = rule.ext_flag else { return 0 };
+        let bits = self.kinds_off.iter().zip(0u32..64);
+        bits.filter(|(off, _)| off.contains(&flag))
+            .fold(0, |mask, (_, i)| mask | 1 << i)
+    }
 }
 
 struct Chart {
     main: ibschema::storage::TableId,
     number: u32,
-    ext: ibschema::storage::TableId,
+    ext: Option<ibschema::storage::TableId>,
     area_main: Vec<ibschema::fields::FieldValue>,
     area_ext: Vec<ibschema::fields::FieldValue>,
 }
@@ -1041,17 +1256,16 @@ pub(super) fn area_of(
         .map_err(|_| internal("invalid bound data area"))
 }
 
-pub(crate) fn ext_flagged(app: &Application, def: &ObjDef) -> Option<String> {
-    let md = md_of(app, def)?;
-    def.fields.iter().find_map(|f| {
-        let (Some(id), None) = (f.md, f.std) else {
-            return None;
-        };
-        let child = md.children.iter().find(|c| c.id == id)?;
-        matches!(child.prop("ExtDimensionAccountingFlag"),
-            Some(md_model::Value::Ref(r)) if r.id.is_some() || !r.name.is_empty())
-        .then(|| f.name.clone())
-    })
+fn flag_reference(child: &md_model::Child, name: &str) -> Result<Option<md_model::MdRef>, ()> {
+    use md_model::Value;
+    match child.prop(name) {
+        None => Ok(None),
+        Some(Value::Ref(r)) if r.id.is_none() && r.name.is_empty() => Ok(None),
+        Some(Value::Ref(r)) => Ok(Some(r.clone())),
+        Some(Value::Text(t)) if t.is_empty() => Ok(None),
+        Some(Value::RefList(list)) if list.is_empty() => Ok(None),
+        Some(_) => Err(()),
+    }
 }
 
 fn rules(
@@ -1059,6 +1273,7 @@ fn rules(
     def: &ObjDef,
     coa: ObjId,
     chart_main: &ibschema::storage::TableInfo,
+    chart_ext: Option<&ibschema::storage::TableInfo>,
 ) -> Result<Vec<Rule>, HostError> {
     let md = md_of(app, def).ok_or_else(|| internal("the metadata of the register"))?;
     let chart_md =
@@ -1069,38 +1284,44 @@ fn rules(
             continue;
         };
         let child = md.children.iter().find(|c| c.id == id);
-        let reference = |name: &str| match child.and_then(|c| c.prop(name)) {
-            Some(md_model::Value::Ref(r)) if r.id.is_some() || !r.name.is_empty() => {
-                Some(r.clone())
-            }
-            _ => None,
+        let flag_of = |name: &str, tag, table: Option<&ibschema::storage::TableInfo>| {
+            let what = if tag == md_model::ChildTag::AccountingFlag {
+                "признак учёта"
+            } else {
+                "признак учёта субконто"
+            };
+            let reference = child.map_or(Ok(None), |c| flag_reference(c, name));
+            let reference =
+                reference.map_err(|()| refuse_write(&format!("вид: {what} поля {}", f.name)))?;
+            let Some(r) = reference else {
+                return Ok(None);
+            };
+            let flag = chart_md
+                .children
+                .iter()
+                .find(|c| {
+                    c.tag == tag
+                        && (r.id == Some(c.id) || r.name.ends_with(&format!(".{}", c.name)))
+                })
+                .ok_or_else(|| refuse_write(&format!("{what} поля {}", f.name)))?;
+            table
+                .and_then(|t| t.fields.iter().position(|x| x.md == Some(flag.id)))
+                .and_then(|p| u16::try_from(p).ok())
+                .map(|p| Some(ibschema::storage::FieldId(p)))
+                .ok_or_else(|| refuse_write(&format!("{what} поля {} не хранится", f.name)))
         };
-        let flag = match reference("AccountingFlag") {
-            None => None,
-            Some(r) => {
-                let flag = chart_md
-                    .children
-                    .iter()
-                    .find(|c| {
-                        c.tag == md_model::ChildTag::AccountingFlag
-                            && (r.id == Some(c.id) || r.name.ends_with(&format!(".{}", c.name)))
-                    })
-                    .ok_or_else(|| refuse_write(&format!("признак учёта поля {}", f.name)))?;
-                let pos = chart_main
-                    .fields
-                    .iter()
-                    .position(|x| x.md == Some(flag.id))
-                    .and_then(|p| u16::try_from(p).ok())
-                    .ok_or_else(|| {
-                        refuse_write(&format!("признак учёта поля {} не хранится", f.name))
-                    })?;
-                Some(ibschema::storage::FieldId(pos))
-            }
-        };
+        use md_model::ChildTag;
+        let flag = flag_of("AccountingFlag", ChildTag::AccountingFlag, Some(chart_main))?;
+        let ext_flag = flag_of(
+            "ExtDimensionAccountingFlag",
+            ChildTag::ExtDimensionAccountingFlag,
+            chart_ext,
+        )?;
         out.push(Rule {
             field: i,
             balance: balance(app, def, f),
             flag,
+            ext_flag,
         });
     }
     Ok(out)
@@ -1115,12 +1336,18 @@ fn chart_tables(app: &Application, coa: ObjId) -> Result<Chart, HostError> {
         .store()
         .storage()
         .object(model.obj(coa).md)
-        .and_then(|o| o.list(ibschema::storage::StdList::ExtDimensionTypes))
-        .ok_or_else(|| refuse_write("план счетов без видов субконто"))?;
+        .and_then(|o| o.list(ibschema::storage::StdList::ExtDimensionTypes));
+    if ext.is_none() && max_ext(app, coa) != 0 {
+        return Err(internal("the kinds of the ext dimensions of a chart"));
+    }
     let map = app.store().storage();
     let area_main = area_of(app, map.table(st.main), "разделённый план счетов")?;
-    let area_ext = area_of(app, map.table(ext), "разделённый план счетов")?;
-    for (t, area) in [(st.main, &area_main), (ext, &area_ext)] {
+    let area_ext = match ext {
+        Some(t) => area_of(app, map.table(t), "разделённый план счетов")?,
+        None => Vec::new(),
+    };
+    for (t, area) in [(Some(st.main), &area_main), (ext, &area_ext)] {
+        let Some(t) = t else { continue };
         if map
             .table(t)
             .key_index
@@ -1185,7 +1412,15 @@ fn read_account(
             flags.push((f, matches!(cell(f), Some(FV::Bool(true)))));
         }
     }
-    let ext = map.table(chart.ext);
+    let Some(ext_table) = chart.ext else {
+        return Ok(Some(AccountData {
+            off_balance,
+            flags,
+            kinds: Vec::new(),
+            kinds_off: Vec::new(),
+        }));
+    };
+    let ext = map.table(ext_table);
     let (Some(line), Some(kind), Some(only)) = (
         ext.field_by_std(StdField::LineNo),
         ext.field_by_std(StdField::DimKind),
@@ -1195,13 +1430,14 @@ fn read_account(
             off_balance,
             flags,
             kinds: Vec::new(),
+            kinds_off: Vec::new(),
         }));
     };
     let mut kinds = Vec::new();
     let mut key = chart.area_ext.clone();
     key.push(account);
     for item in rd.range(
-        chart.ext,
+        ext_table,
         IndexId::Id,
         Bound::Included(&key),
         Bound::Included(&key),
@@ -1216,13 +1452,19 @@ fn read_account(
             n,
             r.get(usize::from(kind.0)).cloned().unwrap_or(FV::Null),
             matches!(r.get(usize::from(only.0)), Some(FV::Bool(true))),
+            rules
+                .iter()
+                .filter_map(|rule| rule.ext_flag)
+                .filter(|f| !matches!(r.get(usize::from(f.0)), Some(FV::Bool(true))))
+                .collect::<Vec<_>>(),
         ));
     }
     kinds.sort_by_key(|k| k.0);
     Ok(Some(AccountData {
         off_balance,
         flags,
-        kinds: kinds.into_iter().map(|(_, k, o)| (k, o)).collect(),
+        kinds_off: kinds.iter().map(|(_, _, _, off)| off.clone()).collect(),
+        kinds: kinds.into_iter().map(|(_, k, o, _)| (k, o)).collect(),
     }))
 }
 
@@ -1230,6 +1472,206 @@ struct Prepared {
     cells: Vec<Value>,
     filled: Vec<bool>,
     ext: [Vec<(ibschema::fields::FieldValue, Value, String)>; 2],
+}
+
+struct EmptyKinds {
+    values: Vec<(ibschema::fields::FieldValue, Value)>,
+    accounts: Vec<(ibschema::values::RefId, Vec<ibschema::fields::FieldValue>)>,
+    scale: usize,
+}
+
+fn ext_value(
+    app: &Application,
+    recorder_def: &FieldDef,
+    entries: &[(ibschema::fields::FieldValue, Value, String)],
+    kind: &ibschema::fields::FieldValue,
+    empty: &EmptyKinds,
+) -> Result<ibschema::fields::FieldValue, HostError> {
+    let given = entries.iter().find(|(k, _, _)| k == kind);
+    let value = given.map(|(_, v, _)| v);
+    let value = value.or_else(|| {
+        let mut values = empty.values.iter();
+        values.find(|(k, _)| k == kind).map(|(_, v)| v)
+    });
+    let value = value.unwrap_or(&Value::Undefined);
+    let stored = crate::values::field::to_field(app, recorder_def, value)?;
+    Ok(match stored {
+        ibschema::fields::FieldValue::Number(n) => {
+            ibschema::fields::FieldValue::Number(with_scale(n, empty.scale))
+        }
+        other => other,
+    })
+}
+
+fn with_scale(n: ibschema::Numeric, scale: usize) -> ibschema::Numeric {
+    let has = usize::try_from(n.scale()).unwrap_or(usize::MAX);
+    if has >= scale {
+        return n;
+    }
+    let digits = n.digits();
+    let (int, frac) = digits.split_at(digits.len().saturating_sub(has));
+    let text = |d: &[u8]| -> String { d.iter().map(|d| char::from(b'0' + d)).collect() };
+    let sign = if n.is_negative() { "-" } else { "" };
+    let padded = format!("{sign}{}.{:0<scale$}", text(int), text(frac));
+    ibschema::Numeric::parse(&padded).unwrap_or(n)
+}
+
+struct KindGone;
+
+fn description_error(e: CallError) -> CallResult<()> {
+    match e {
+        CallError::Exc(Exception::Fatal(_)) => Err(e),
+        CallError::Exc(Exception::Catchable(_)) | CallError::Host(_) => Ok(()),
+    }
+}
+
+fn empty_kinds(
+    ex: &mut Execution,
+    set: &AccSet,
+    txn: &Rc<crate::txn::CallTxn>,
+    chart: &Chart,
+    rules: &[Rule],
+    prepared: &[Prepared],
+    columns: &[Option<usize>; 3],
+) -> CallResult<Result<EmptyKinds, KindGone>> {
+    use ibschema::fields::FieldValue as FV;
+    use ibschema::names::StdField;
+    use ibschema::storage::IndexId;
+    use ibschema::store::Direction;
+    use std::ops::Bound;
+    let (app, loading) = (&set.app, set.loading());
+    let map = app.store().storage();
+    let mut wanted: Vec<(ibschema::values::RefId, Vec<usize>)> = Vec::new();
+    for (n, p) in prepared.iter().enumerate() {
+        let accounts = columns.iter().flatten().filter_map(|c| p.cells.get(*c));
+        for account in accounts.filter_map(as_ref).filter(|r| !r.is_empty()) {
+            match wanted.iter_mut().find(|(id, _)| *id == account.id) {
+                Some((_, records)) => records.push(n),
+                None => wanted.push((account.id, vec![n])),
+            }
+        }
+    }
+    let mut view = txn.view(&**app).map_err(|e| e.call_error(ex))?;
+    let rd: &dyn ibschema::store::ReadTxn = view.txn();
+    let read = || -> ibschema::store::StoreResult<_> {
+        let mut kinds: Vec<(FV, bool)> = Vec::new();
+        let mut accounts = Vec::with_capacity(wanted.len());
+        for (id, records) in &wanted {
+            let Some(data) = read_account(rd, map, chart, rules, *id)? else {
+                continue;
+            };
+            accounts.push((*id, data.kinds.iter().map(|(k, _)| k.clone()).collect()));
+            for (kind, _) in &data.kinds {
+                let missing = records.iter().filter_map(|n| prepared.get(*n)).any(|p| {
+                    let sides = columns.iter().enumerate().filter(|(_, c)| {
+                        let cell = c.and_then(|c| p.cells.get(c)).and_then(as_ref);
+                        cell.is_some_and(|a| a.id == *id)
+                    });
+                    sides.into_iter().any(|(i, _)| {
+                        let of = |s: usize| {
+                            p.ext
+                                .get(s)
+                                .is_some_and(|e| e.iter().any(|(k, _, _)| k == kind))
+                        };
+                        match i {
+                            0 => !of(side_index(Side::Dt)),
+                            1 => !of(side_index(Side::Ct)),
+                            _ => !of(side_index(Side::Dt)) || !of(side_index(Side::Ct)),
+                        }
+                    })
+                });
+                match kinds.iter_mut().find(|(k, _)| k == kind) {
+                    Some((_, m)) => *m |= missing,
+                    None => kinds.push((kind.clone(), missing)),
+                }
+            }
+        }
+        Ok((kinds, accounts))
+    };
+    let (kinds, accounts) = read().map_err(|e| crate::read::store_call_error(ex, e))?;
+    drop(view);
+    let mut out = Vec::with_capacity(kinds.len());
+    let register = &app.model().obj(set.obj).name;
+    for (kind, missing) in kinds {
+        let untyped = |why: &str| {
+            if missing {
+                eprintln!(
+                    "yellowcode: {register}: an ext dimension left out is written with Неопределено, the type of its \
+                     kind is not known: {why}"
+                );
+            }
+        };
+        if loading && !missing {
+            continue;
+        }
+        let FV::Ref { table, .. } = &kind else {
+            untyped("not a reference");
+            continue;
+        };
+        let Some(obj) = app.model().obj_of_ref_number(*table) else {
+            untyped("its chart is not known");
+            continue;
+        };
+        let Some(main) = app.model().storage_of(obj).map(|s| s.main) else {
+            untyped("its chart is not stored");
+            continue;
+        };
+        let info = map.table(main);
+        let fields = &app.model().obj(obj).fields;
+        let def = fields.iter().find(|f| f.std == Some(StdAttr::ValueType));
+        let (Some(column), Some(def)) = (info.field_by_std(StdField::Type), def) else {
+            untyped("its chart has no types");
+            continue;
+        };
+        if !info.separators.is_empty() && app.options().area().is_none() {
+            untyped("its chart is separated and the area is not set");
+            continue;
+        }
+        let mut key = area_of(app, info, "разделённый план видов характеристик")?;
+        key.push(kind.clone());
+        let mut view = txn.view(&**app).map_err(|e| e.call_error(ex))?;
+        let at = Bound::Included(key.as_slice());
+        let row = view
+            .txn()
+            .range(main, IndexId::Id, at, at, Direction::Forward)
+            .and_then(|mut found| found.next().transpose())
+            .map_err(|e| crate::read::store_call_error(ex, e))?;
+        drop(view);
+        let Some((_, row)) = row else {
+            if loading {
+                untyped("it is not in its chart");
+                continue;
+            }
+            return Ok(Err(KindGone));
+        };
+        if !missing {
+            continue;
+        }
+        let Some(stored) = row.get(usize::from(column.0)) else {
+            untyped("its type is not stored");
+            continue;
+        };
+        let ty = match crate::values::field::stored_value(ex, app, def, stored) {
+            Ok(ty) => ty,
+            Err(e) => {
+                description_error(e)?;
+                untyped("its type cannot be read");
+                continue;
+            }
+        };
+        if bsl_stdlib::type_description_of(&ty).is_none() {
+            untyped("its type is not set");
+            continue;
+        }
+        let mut args = [Arg::Val(Value::Undefined)];
+        let value = ex.call_method(&ty, "ПривестиЗначение", &mut args, true)?;
+        out.push((kind, value));
+    }
+    Ok(Ok(EmptyKinds {
+        values: out,
+        accounts,
+        scale: 0,
+    }))
 }
 
 fn ed_hash_side(name: &str) -> Option<Option<bool>> {
@@ -1246,6 +1688,7 @@ struct EdHashKey<'a> {
     def: &'a ObjDef,
     rules: &'a [Rule],
     corr: bool,
+    fixed_values: bool,
 }
 
 impl EdHashKey<'_> {
@@ -1267,9 +1710,9 @@ impl EdHashKey<'_> {
         row: &ibschema::Row,
         side: Side,
         account: Option<&AccountData>,
+        values: &[ibschema::fields::FieldValue],
     ) -> Result<i32, HostError> {
         use ibschema::fields::FieldValue as FV;
-        use ibschema::names::StdField;
         let dims: Vec<&Rule> = self
             .rules
             .iter()
@@ -1292,20 +1735,7 @@ impl EdHashKey<'_> {
                 );
             }
         }
-        let value_std = match (self.corr, side) {
-            (true, Side::Dt) => StdField::ValueDt,
-            (true, Side::Ct) => StdField::ValueCt,
-            (false, _) => StdField::Value,
-        };
-        let value_fields: Vec<usize> = self
-            .info
-            .fields
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.std == Some(value_std))
-            .map(|(i, _)| i)
-            .collect();
-        let mut kinds: Vec<(&[u8; 16], usize)> = Vec::new();
+        let mut kinds: Vec<(&[u8; 16], Option<&FV>)> = Vec::new();
         for (i, (kind, _)) in account
             .map(|d| d.kinds.as_slice())
             .unwrap_or(&[])
@@ -1315,11 +1745,7 @@ impl EdHashKey<'_> {
             let FV::Ref { id, .. } = kind else {
                 return Err(refuse_write("EDHash: вид субконто не ссылка"));
             };
-            let f = value_fields
-                .get(i)
-                .copied()
-                .ok_or_else(|| refuse_write("EDHash: поле значения субконто"))?;
-            kinds.push((&id.0, f));
+            kinds.push((&id.0, values.get(i)));
         }
         let mut flagged: Vec<Option<usize>> = Vec::new();
         for r in dims.iter().filter(|r| r.flag.is_some()) {
@@ -1339,7 +1765,6 @@ impl EdHashKey<'_> {
         let places: Vec<Option<usize>> = plain
             .iter()
             .map(|p| Some(*p))
-            .chain(kinds.iter().map(|(_, f)| Some(*f)))
             .chain(flagged.iter().copied())
             .collect();
         for place in places.iter().flatten() {
@@ -1349,14 +1774,14 @@ impl EdHashKey<'_> {
                         .any(|c| matches!(c.ty, ibschema::columns::ColType::NC(_)))
                 })
             });
-            if fixed {
+            if fixed || self.fixed_values && !kinds.is_empty() {
                 return Err(refuse_write("EDHash: строка фиксированной длины"));
             }
         }
         let at = |place: Option<usize>| place.and_then(|i| row.get(i));
         key_hash(
             &plain.into_iter().map(|p| at(Some(p))).collect::<Vec<_>>(),
-            kinds.into_iter().map(|(k, f)| (k, at(Some(f)))).collect(),
+            kinds,
             &flagged.into_iter().map(at).collect::<Vec<_>>(),
         )
     }
@@ -1367,8 +1792,6 @@ fn key_hash(
     mut kinds: Vec<(&[u8; 16], Option<&ibschema::fields::FieldValue>)>,
     flagged: &[Option<&ibschema::fields::FieldValue>],
 ) -> Result<i32, HostError> {
-    use edhash::EdHashValue as H;
-    use ibschema::fields::FieldValue as FV;
     kinds.sort_by(|a, b| a.0.cmp(b.0));
     let mut values = Vec::with_capacity(plain.len() + kinds.len() + flagged.len());
     let all = plain
@@ -1377,24 +1800,26 @@ fn key_hash(
         .chain(kinds.iter().map(|(_, v)| *v))
         .chain(flagged.iter().copied());
     for v in all {
-        values.push(match v {
-            Some(FV::Undefined) => H::Undefined,
-            Some(FV::Null) | None => H::Null,
-            Some(FV::Bool(b)) => H::Bool(*b),
-            Some(FV::Number(n)) => H::Number(n),
-            Some(FV::String(s)) => H::Str(s),
-            Some(FV::Ref { table, id }) => H::Ref {
-                table: *table,
-                rrref: &id.0,
-            },
-            Some(FV::Date(_)) => H::Date,
-            Some(_) => return Err(refuse_write("EDHash: значение другого типа")),
-        });
+        if matches!(v, Some(ibschema::fields::FieldValue::Date(_))) {
+            return Err(refuse_write("EDHash: дата"));
+        }
+        values.push(
+            edhash::EdHashValue::stored(v)
+                .ok_or_else(|| refuse_write("EDHash: значение другого типа"))?,
+        );
     }
     edhash::ed_hash(values).map_err(|e| match e {
-        edhash::Unobserved::Date => refuse_write("EDHash: дата"),
         edhash::Unobserved::Fraction => refuse_write("EDHash: число с дробной частью"),
     })
+}
+
+fn same_ext<H, T>(old: &[(T, H, ibschema::Row)], new: &[(T, ibschema::Row)]) -> bool {
+    let mut left: Vec<&ibschema::Row> = old.iter().map(|(_, _, row)| row).collect();
+    old.len() == new.len()
+        && new.iter().all(|(_, row)| {
+            let found = (left.iter()).position(|x| super::accum::same_row(x, row));
+            found.map(|i| left.remove(i)).is_some()
+        })
 }
 
 fn side_index(side: Side) -> usize {
@@ -1416,6 +1841,52 @@ struct Stored<'a> {
     info: &'a ibschema::storage::TableInfo,
     rules: &'a [Rule],
     corr: bool,
+    apart: Option<Apart<'a>>,
+}
+
+type Apart<'a> = std::collections::HashMap<
+    (i64, Option<Side>),
+    Vec<(
+        &'a ibschema::fields::FieldValue,
+        &'a ibschema::fields::FieldValue,
+    )>,
+>;
+
+fn small(v: Option<&ibschema::fields::FieldValue>) -> Option<i64> {
+    match v {
+        Some(ibschema::fields::FieldValue::Number(n)) => query_ir::convert::number_to_q(n).to_i64(),
+        _ => None,
+    }
+}
+
+fn apart<'r>(
+    info: &ibschema::storage::TableInfo,
+    rows: impl Iterator<Item = &'r ibschema::Row>,
+) -> Result<Apart<'r>, HostError> {
+    use ibschema::names::StdField;
+    let mut out = Apart::new();
+    for row in rows {
+        let get = |s: StdField| info.field_by_std(s).and_then(|f| row.get(usize::from(f.0)));
+        let side = match small(get(StdField::Correspond)) {
+            Some(0) => Some(Side::Dt),
+            Some(1) => Some(Side::Ct),
+            None if info.field_by_std(StdField::Correspond).is_none() => None,
+            _ => {
+                return Err(refuse_write(
+                    "сторона значения субконто записи, которая снимается",
+                ));
+            }
+        };
+        let (Some(line), Some(kind), Some(value)) = (
+            small(get(StdField::LineNo)),
+            get(StdField::Kind),
+            get(StdField::Value),
+        ) else {
+            return Err(refuse_write("значение субконто записи, которая снимается"));
+        };
+        out.entry((line, side)).or_default().push((kind, value));
+    }
+    Ok(out)
 }
 
 impl Stored<'_> {
@@ -1472,6 +1943,7 @@ impl Stored<'_> {
         };
         let mut dims = Vec::new();
         let mut res = Vec::new();
+        let mut off = Vec::new();
         for rule in self.rules {
             let Some(f) = self.def.fields.get(rule.field) else {
                 continue;
@@ -1484,6 +1956,15 @@ impl Stored<'_> {
             let on = rule
                 .flag
                 .is_none_or(|flag| d.flags.iter().any(|(g, v)| *g == flag && *v));
+            if !on && !matches!(column(f.md, s), Some(FV::Null)) {
+                return Err(refuse_write(&format!(
+                    "признак учёта поля {} у счёта записи, которая снимается, выключен после записи",
+                    f.name
+                )));
+            }
+            if f.role == FieldRole::Resource {
+                off.push(d.off(rule));
+            }
             match f.role {
                 FieldRole::Dimension => dims.push(if on {
                     column(f.md, s)
@@ -1523,25 +2004,41 @@ impl Stored<'_> {
                 .map(|(i, _)| row.get(i).cloned().unwrap_or(FV::Null))
                 .collect()
         };
-        let (stored_values, stored_kinds) = (of(vs), of(ks));
-        let changed = stored_kinds.len() < d.kinds.len()
-            || d.kinds
-                .iter()
-                .zip(&stored_kinds)
-                .any(|((kind, _), stored)| kind != stored)
-            || stored_kinds
-                .iter()
-                .skip(d.kinds.len())
-                .any(|k| *k != FV::Null);
-        if changed {
-            return Err(refuse_write(
-                "виды субконто счёта записи, которая снимается, изменились",
-            ));
-        }
+        let changed = || refuse_write("виды субконто счёта записи, которая снимается, изменились");
+        let stored: Vec<FV> = match &self.apart {
+            Some(apart) => {
+                let line = small(self.get(row, StdField::LineNo))
+                    .ok_or_else(|| refuse_write("номер строки записи, которая снимается"))?;
+                let rows = apart
+                    .get(&(line, self.corr.then_some(side)))
+                    .map_or(&[][..], Vec::as_slice);
+                if rows.len() != d.kinds.len() {
+                    return Err(changed());
+                }
+                (d.kinds.iter())
+                    .map(|(kind, _)| {
+                        (rows.iter())
+                            .find(|(k, _)| *k == kind)
+                            .map(|(_, v)| (*v).clone())
+                            .ok_or_else(changed)
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+            None => {
+                let (values, kinds) = (of(vs), of(ks));
+                if kinds.len() < d.kinds.len()
+                    || (d.kinds.iter().zip(&kinds)).any(|((kind, _), stored)| kind != stored)
+                    || kinds.iter().skip(d.kinds.len()).any(|k| *k != FV::Null)
+                {
+                    return Err(changed());
+                }
+                values
+            }
+        };
         let mut values = Vec::with_capacity(d.kinds.len());
         let mut turnover_values = Vec::with_capacity(d.kinds.len());
         for (i, (_, only)) in d.kinds.iter().enumerate() {
-            let v = stored_values.get(i).cloned().unwrap_or(FV::Null);
+            let v = stored.get(i).cloned().unwrap_or(FV::Null);
             values.push(if *only { FV::Null } else { v.clone() });
             turnover_values.push(v);
         }
@@ -1556,6 +2053,7 @@ impl Stored<'_> {
                 dims,
                 values,
                 res,
+                off,
                 period,
                 debit: side == Side::Dt,
                 turnover_values,
@@ -1601,8 +2099,15 @@ pub(crate) fn store(
     let st = model
         .storage_of(set.obj)
         .ok_or_else(|| internal("the register has no storage"))?;
-    if st.service.iter().any(|(p, _)| p == role::CHANGE_RECORDS) {
-        return Err(refuse_write("регистрация изменений регистра").into());
+    let own_exchange = || {
+        st.service.iter().any(|(p, _)| p == role::CHANGE_RECORDS)
+            && set.exchange.borrow().as_ref().is_some_and(|e| {
+                !e.auto_fill() || e.sender_ref().is_some() || e.recipients_cleared()
+            })
+    };
+    let unregistered = || refuse_write("регистрация изменений регистра");
+    if own_exchange() {
+        return Err(unregistered().into());
     }
     let map = app.store().storage();
     let info = map
@@ -1611,7 +2116,13 @@ pub(crate) fn store(
     let area = area_of(app, info, "разделённые данные")?;
     let coa = chart(app, def).ok_or_else(|| refuse_write("регистр без плана счетов"))?;
     let chart = chart_tables(app, coa)?;
-    let rules = rules(app, def, coa, map.table(chart.main))?;
+    let rules = rules(
+        app,
+        def,
+        coa,
+        map.table(chart.main),
+        chart.ext.map(|t| map.table(t)),
+    )?;
     let recorder_def = def
         .fields
         .iter()
@@ -1664,6 +2175,9 @@ pub(crate) fn store(
         }
     };
     set.events(ex, def, crate::events::Event::BeforeWrite)?;
+    if own_exchange() {
+        return Err(unregistered().into());
+    }
     let records: Vec<Rc<AccRecord>> = set.records.borrow().clone();
     let mut prepared = Vec::with_capacity(records.len());
     for record in &records {
@@ -1720,8 +2234,43 @@ pub(crate) fn store(
     if crate::data_lock::lock_for_write(app, txn, def).is_err() {
         return Err(crate::data_lock::conflict().into());
     }
+    let registration = crate::changes::of_records(ex, app, set.obj)?;
+    let change_key = match &registration {
+        Some(g) => g.changes.key_recorder(&recorder)?,
+        None => Vec::new(),
+    };
     let corr = set.layout.correspondence;
     let loading = set.loading();
+    if !corr {
+        for p in &mut prepared {
+            let kind = std_col(StdAttr::RecordType).and_then(|c| p.cells.get(c));
+            if kind.is_some_and(|k| same(&credit, k)) {
+                p.ext.swap(side_index(Side::Dt), side_index(Side::Ct));
+            }
+        }
+    }
+    let account_columns = [StdAttr::AccountDr, StdAttr::AccountCr, StdAttr::Account].map(std_col);
+    let scale = ed.map(|t| map.table(t)).and_then(|t| {
+        let at = t.field_by_std(StdField::Value)?;
+        let field = t.fields.get(usize::from(at.0))?;
+        let mut columns = t.columns.get(field.columns.clone())?.iter();
+        columns.find_map(|c| match c.ty {
+            ibschema::columns::ColType::N(_, scale) => usize::try_from(scale).ok(),
+            _ => None,
+        })
+    });
+    let fixed_values = ed.map(|t| map.table(t)).is_some_and(|t| {
+        let field = (t.field_by_std(StdField::Value)).and_then(|f| t.fields.get(usize::from(f.0)));
+        let columns = field.and_then(|f| t.columns.get(f.columns.clone()));
+        columns
+            .is_some_and(|c| (c.iter()).any(|c| matches!(c.ty, ibschema::columns::ColType::NC(_))))
+    });
+    let empty = empty_kinds(ex, set, txn, &chart, &rules, &prepared, &account_columns)?;
+    let Ok(mut empty) = empty else {
+        let what = "В записях используется счета со ссылками на несуществующие виды субконто";
+        return Err(invalid(app, def, what, None).into());
+    };
+    empty.scale = scale.unwrap_or(0);
     let written = txn.with_write(
         &**app,
         |w| -> ibschema::store::StoreResult<Result<Written, HostError>> {
@@ -1747,17 +2296,49 @@ pub(crate) fn store(
                     Bound::Included(ed_key),
                     Direction::Forward,
                 )? {
-                    old_ed.push((*t, x?.0));
+                    let (h, row) = x?;
+                    old_ed.push((*t, h, row));
                 }
             }
+            if !(old_main.is_empty() && records.is_empty())
+                && let Err(e) = crate::totals::check_accounting(app, &*w, def)
+            {
+                return Ok(Err(e));
+            }
+            let values_apart = ed.map(|t| map.table(t)).filter(|_| {
+                let of = [StdField::ValueDt, StdField::ValueCt, StdField::Value];
+                !of.iter().any(|s| info.field_by_std(*s).is_some())
+            });
+            let stored_apart = match values_apart {
+                Some(einfo) => match apart(einfo, old_ed.iter().map(|(_, _, row)| row)) {
+                    Ok(a) => Some(a),
+                    Err(e) => return Ok(Err(e)),
+                },
+                None => None,
+            };
             let stored = Stored {
                 def,
                 info,
                 rules: &rules,
                 corr: set.layout.correspondence,
+                apart: stored_apart,
             };
             let mut removed = Vec::new();
-            for (_, row) in &old_main {
+            let active = |row: &ibschema::Row| match stored.get(row, StdField::Active) {
+                Some(FV::Bool(b)) => Some(*b),
+                _ => None,
+            };
+            let old_active = match old_main.first() {
+                Some((_, row)) => active(row),
+                None => Some(true),
+            };
+            if old_active.is_none() || old_main.iter().any(|(_, row)| active(row) != old_active) {
+                return Ok(Err(refuse_write(
+                    "разная активность записей, которые снимаются",
+                )));
+            }
+            let in_totals = old_active == Some(true);
+            for (_, row) in old_main.iter().filter(|_| in_totals) {
                 let plan = match stored.accounts(row) {
                     Ok(p) => p,
                     Err(e) => return Ok(Err(e)),
@@ -1785,13 +2366,6 @@ pub(crate) fn store(
                     }
                 }
             }
-            for (h, _) in &old_main {
-                w.delete(st.main, *h)?;
-            }
-            for (t, h) in &old_ed {
-                w.delete(*t, *h)?;
-            }
-            let removed_rows: Vec<ibschema::Row> = old_main.into_iter().map(|(_, r)| r).collect();
             let mut main_rows = Vec::new();
             let mut ed_rows = Vec::new();
             let mut sides = Vec::new();
@@ -2021,16 +2595,7 @@ pub(crate) fn store(
                                             .get(side_index(side))
                                             .map(Vec::as_slice)
                                             .unwrap_or(&[]);
-                                        let value = entries
-                                            .iter()
-                                            .find(|(k, _, _)| k == kind)
-                                            .map(|(_, v, _)| v.clone())
-                                            .unwrap_or(Value::Undefined);
-                                        match crate::values::field::to_field(
-                                            app,
-                                            recorder_def,
-                                            &value,
-                                        ) {
+                                        match ext_value(app, recorder_def, entries, kind, &empty) {
                                             Ok(v) => v,
                                             Err(e) => return Ok(Err(e)),
                                         }
@@ -2091,13 +2656,20 @@ pub(crate) fn store(
                         .iter()
                         .find(|(x, _)| *x == side)
                         .and_then(|(_, a)| data_of(a));
-                    let hashed = EdHashKey {
-                        info,
-                        def,
-                        rules: &rules,
-                        corr,
-                    }
-                    .hash(&row, side, account);
+                    let entries = (p.ext.get(side_index(side))).map_or(&[][..], Vec::as_slice);
+                    let values = (account.map_or(&[][..], |d| d.kinds.as_slice()).iter())
+                        .map(|(kind, _)| ext_value(app, recorder_def, entries, kind, &empty))
+                        .collect::<Result<Vec<FV>, HostError>>();
+                    let hashed = values.and_then(|values| {
+                        EdHashKey {
+                            info,
+                            def,
+                            rules: &rules,
+                            corr,
+                            fixed_values,
+                        }
+                        .hash(&row, side, account, &values)
+                    });
                     match hashed {
                         Ok(h) => {
                             if let Some(slot) = row.get_mut(fi) {
@@ -2155,16 +2727,7 @@ pub(crate) fn store(
                                     ),
                                     Some(StdField::Kind) => kind.clone(),
                                     Some(StdField::Value) => {
-                                        let value = entries
-                                            .iter()
-                                            .find(|(k, _, _)| k == kind)
-                                            .map(|(_, v, _)| v.clone())
-                                            .unwrap_or(Value::Undefined);
-                                        match crate::values::field::to_field(
-                                            app,
-                                            recorder_def,
-                                            &value,
-                                        ) {
+                                        match ext_value(app, recorder_def, entries, kind, &empty) {
                                             Ok(v) => v,
                                             Err(e) => return Ok(Err(e)),
                                         }
@@ -2196,6 +2759,7 @@ pub(crate) fn store(
                     };
                     let mut dims = Vec::new();
                     let mut res = Vec::new();
+                    let mut off = Vec::new();
                     for rule in &rules {
                         let Some(f) = def.fields.get(rule.field) else {
                             continue;
@@ -2225,6 +2789,7 @@ pub(crate) fn store(
                                 FV::Null
                             }),
                             FieldRole::Resource => {
+                                off.push(d.off(rule));
                                 if !on {
                                     res.push(None);
                                     continue;
@@ -2235,7 +2800,7 @@ pub(crate) fn store(
                                         f.name
                                     ))));
                                 };
-                                if rule.balance {
+                                if rule.balance && !d.off_balance {
                                     let i = res.len();
                                     if balance.len() <= i {
                                         balance.resize(
@@ -2277,12 +2842,7 @@ pub(crate) fn store(
                                     .get(side_index(*side))
                                     .map(Vec::as_slice)
                                     .unwrap_or(&[]);
-                                let value = entries
-                                    .iter()
-                                    .find(|(k, _, _)| k == kind)
-                                    .map(|(_, v, _)| v.clone())
-                                    .unwrap_or(Value::Undefined);
-                                crate::values::field::to_field(app, recorder_def, &value)
+                                ext_value(app, recorder_def, entries, kind, &empty)
                             })
                             .collect::<Result<_, HostError>>()
                     };
@@ -2304,6 +2864,7 @@ pub(crate) fn store(
                             dims,
                             values,
                             res,
+                            off,
                             period,
                             debit: *side == Side::Dt,
                             turnover_values,
@@ -2319,11 +2880,47 @@ pub(crate) fn store(
                     invalid(app, def, "Нарушен баланс", None)
                 }));
             }
-            for row in &main_rows {
-                w.insert(st.main, row)?;
+            let hashless = |row: &ibschema::Row| -> ibschema::Row {
+                (row.iter().zip(&info.fields))
+                    .map(|(v, f)| match ed_hash_side(&f.name) {
+                        Some(_) => FV::Null,
+                        None => v.clone(),
+                    })
+                    .collect()
+            };
+            let same = old_main.len() == main_rows.len()
+                && old_main
+                    .iter()
+                    .zip(&main_rows)
+                    .all(|((_, a), b)| super::accum::same_row(&hashless(a), &hashless(b)))
+                && (values_apart.is_none() || same_ext(&old_ed, &ed_rows));
+            if same {
+                removed.clear();
+                sides.clear();
+                main_rows.clear();
+                old_main.clear();
+            } else {
+                for (h, _) in &old_main {
+                    w.delete(st.main, *h)?;
+                }
+                for (t, h, _) in &old_ed {
+                    w.delete(*t, *h)?;
+                }
+                for row in &main_rows {
+                    w.insert(st.main, row)?;
+                }
+                for (t, row) in &ed_rows {
+                    w.insert(*t, row)?;
+                }
             }
-            for (t, row) in &ed_rows {
-                w.insert(*t, row)?;
+            let removed_rows: Vec<ibschema::Row> = old_main
+                .into_iter()
+                .filter(|_| in_totals)
+                .map(|(_, r)| r)
+                .collect();
+            if let Some(g) = &registration {
+                let nodes = g.nodes(&*w)?;
+                g.apply(w, &nodes, &change_key)?;
             }
             Ok(Ok((removed, removed_rows, sides, main_rows)))
         },
@@ -2348,6 +2945,40 @@ pub(crate) fn store(
         })
         .map_err(|e| e.call_error(ex))??;
     crate::totals::apply(txn, app, &plan).map_err(|e| e.call_error(ex))?;
+    for (record, p) in records.iter().zip(&prepared) {
+        for (column, side) in account_columns.iter().zip([Side::Dt, Side::Ct, Side::Dt]) {
+            let Some(account) = column.and_then(|c| p.cells.get(c)).and_then(as_ref) else {
+                continue;
+            };
+            let kind = std_col(StdAttr::RecordType).and_then(|c| p.cells.get(c));
+            let side = if !corr && kind.is_some_and(|k| same(&credit, k)) {
+                Side::Ct
+            } else {
+                side
+            };
+            let of = empty.accounts.iter().find(|(id, _)| *id == account.id);
+            let given = p
+                .ext
+                .get(side_index(side))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for kind in of.into_iter().flat_map(|(_, kinds)| kinds) {
+                if given.iter().any(|(k, _, _)| k == kind) {
+                    continue;
+                }
+                if let Some((_, value)) = empty.values.iter().find(|(k, _)| k == kind) {
+                    let kind = crate::values::field::from_field(app, recorder_def, kind)?;
+                    let shown = if corr { side } else { Side::Dt };
+                    record.ext(shown).place(ex, &kind, value.clone())?;
+                }
+            }
+        }
+    }
+    let recorder = crate::values::refs::ref_value(app, r)?;
+    for (n, record) in records.iter().enumerate() {
+        record.stamp(n + 1, &recorder);
+    }
+    set.state.modified.set(false);
     set.events(ex, def, crate::events::Event::OnWrite)?;
     crate::commit_guard::guard(app, txn, set.obj);
     Ok(())
@@ -2378,6 +3009,38 @@ fn write_manager(ex: &mut Execution, set: &AccSet, args: &[Arg]) -> CallResult<(
     Ok(())
 }
 
+fn write_own(ex: &mut Execution, set: &AccSet, args: &[Arg]) -> CallResult<()> {
+    let replacing = match args.len() {
+        0 => true,
+        1 => matches!(super::arg_value(ex, args, 0)?, Value::Bool(true)),
+        _ => false,
+    };
+    if !replacing {
+        return Err(refuse_write("параметр Замещать").into());
+    }
+    let Some(r) = set.posted.get().filter(|_| set.posting.get()) else {
+        return Err(refuse_write("набор движений вне обработки проведения").into());
+    };
+    if !set.filter.item.used.get() || set.recorder() != Some(r) {
+        return Err(refuse_write("отбор изменён").into());
+    }
+    let app = set.app.clone();
+    let txn = crate::txn::CallTxn::of_call(ex)
+        .ok_or_else(|| internal("the write of a record set outside a call"))?;
+    txn.check().map_err(|e| e.host())?;
+    txn.begin();
+    let ended = match store(ex, &app, &txn, set, r, true) {
+        Ok(()) => crate::fo_version::commit(ex, &app, &txn),
+        Err(e) => {
+            let _ = txn.rollback(&*app);
+            Err(e)
+        }
+    };
+    ended?;
+    set.state.modified.set(false);
+    Ok(())
+}
+
 fn set_subscriptions(app: &Application, def: &ObjDef) -> Vec<(String, usize)> {
     let kind = "cfg:AccountingRegisterRecordSet";
     let mut out: Vec<(String, usize)> = Vec::new();
@@ -2402,24 +3065,6 @@ fn set_subscriptions(app: &Application, def: &ObjDef) -> Vec<(String, usize)> {
     out
 }
 
-fn cancelled(app: &Application, def: &ObjDef) -> HostError {
-    use platform_catalog::messages::Lang;
-    let synonym = crate::types::synonym(&def.synonym, &def.name, &app.model().lang_code);
-    let text = |lang| {
-        format!(
-            "{}: \"{synonym}\"!",
-            crate::errors::render(crate::errors::keys::INFOREG_CANT_SAVE, &[], lang)
-        )
-    };
-    let mut e = HostError::text(&text(Lang::Ru), &text(Lang::En));
-    e.categories = Some(bsl_vm::CategorySet::of(&[
-        bsl_vm::Category::AllErrors,
-        bsl_vm::Category::StoredDataError,
-        bsl_vm::Category::OtherError,
-    ]));
-    e
-}
-
 impl AccSet {
     fn events(
         &self,
@@ -2438,78 +3083,8 @@ impl AccSet {
             source: Value::Object(source),
             category: "RecordSet",
         };
-        let cancel = bsl_vm::Place::temp(Value::Bool(false));
         let replacing = bsl_vm::Place::temp(Value::Bool(true));
-        let params = [
-            crate::events::Param::Ref(cancel.clone()),
-            crate::events::Param::Ref(replacing),
-        ];
-        self.state.writing.set(true);
-        let ran = crate::events::run_for(ex, &owner, event, &params, Some(&cancel));
-        self.state.writing.set(false);
-        if ran? {
-            return Err(cancelled(&self.app, def).into());
-        }
-        Ok(())
-    }
-}
-
-struct AccSetCtx {
-    set: std::rc::Weak<AccSet>,
-    ty: TypeId,
-}
-
-impl AccSetCtx {
-    fn target(&self) -> Result<Rc<AccSet>, HostError> {
-        self.set
-            .upgrade()
-            .ok_or_else(|| internal("the record set is gone"))
-    }
-}
-
-impl HostObject for AccSetCtx {
-    fn type_id(&self) -> TypeId {
-        self.ty
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
-        self.target()?.get(ex, m)
-    }
-
-    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
-        self.target()?.set(ex, m, v)
-    }
-
-    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
-        self.target()?.call(ex, m, args)
-    }
-
-    fn iter_len(&self, ex: &mut Execution) -> Option<usize> {
-        self.set.upgrade()?.iter_len(ex)
-    }
-
-    fn iter_get(&self, ex: &mut Execution, i: usize) -> CallResult<Value> {
-        self.target()?.iter_get(ex, i)
-    }
-
-    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
-        self.target()?.index_get(ex, key)
-    }
-
-    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
-        let set = self.set.upgrade()?;
-        let any = other.as_any();
-        Some(
-            any.downcast_ref::<AccSet>()
-                .is_some_and(|o| std::ptr::eq(o, &*set))
-                || any
-                    .downcast_ref::<AccSetCtx>()
-                    .is_some_and(|o| o.set.as_ptr() == self.set.as_ptr()),
-        )
+        super::set_events::run(ex, &owner, event, &replacing, &self.state.writing)
     }
 }
 
@@ -2580,14 +3155,58 @@ pub(crate) fn remove_records(
     reg: ObjId,
     r: RefValue,
 ) -> CallResult<()> {
-    if !has_records(ex, app, txn, reg, r)? {
-        return Ok(());
+    let handled = super::set_has_handlers(app, reg);
+    if !handled && !has_records(ex, app, txn, reg, r)? {
+        return register(ex, app, txn, reg, r);
     }
     let recorder = crate::values::refs::ref_value(app, r)?;
-    let v = AccSet::create(ex, app, reg, None, Rc::new(Cell::new(false)))?;
+    let v = AccSet::create(ex, app, reg, None, Rc::default())?;
     let set = of(&v).ok_or_else(|| internal("an accounting set"))?;
     *set.filter.item.value.borrow_mut() = recorder;
-    store(ex, app, txn, set, r, true)
+    empty(ex, app, txn, set, r)
+}
+
+pub(crate) fn empty(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    txn: &Rc<crate::txn::CallTxn>,
+    set: &AccSet,
+    r: RefValue,
+) -> CallResult<()> {
+    set.records.borrow_mut().clear();
+    set.state.modified.set(true);
+    store(ex, app, txn, set, r, true)?;
+    set.state.modified.set(false);
+    Ok(())
+}
+
+fn register(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    txn: &Rc<crate::txn::CallTxn>,
+    reg: ObjId,
+    r: RefValue,
+) -> CallResult<()> {
+    let Some(g) = crate::changes::of_records(ex, app, reg)? else {
+        return Ok(());
+    };
+    let recorder_def = app
+        .model()
+        .obj(reg)
+        .fields
+        .iter()
+        .find(|f| f.std == Some(StdAttr::Recorder))
+        .ok_or_else(|| internal("a register without a recorder"))?;
+    let key = g.changes.key_recorder(&crate::values::field::to_field(
+        app,
+        recorder_def,
+        &crate::values::refs::ref_value(app, r)?,
+    )?)?;
+    txn.with_write(&**app, |w| {
+        let nodes = g.nodes(&*w)?;
+        g.apply(w, &nodes, &key)
+    })
+    .map_err(|e| e.call_error(ex))
 }
 
 pub(crate) fn of(v: &Value) -> Option<&AccSet> {
@@ -2595,10 +3214,6 @@ pub(crate) fn of(v: &Value) -> Option<&AccSet> {
 }
 
 impl AccSet {
-    pub(crate) fn obj(&self) -> ObjId {
-        self.obj
-    }
-
     pub(crate) fn modified(&self) -> bool {
         self.state.modified.get()
     }
@@ -2607,8 +3222,17 @@ impl AccSet {
         self.state.selected.get()
     }
 
-    pub(crate) fn select(&self) {
-        self.state.selected.set(true);
+    pub(crate) fn select(&self, on: bool) {
+        self.state.selected.set(on);
+    }
+
+    pub(crate) fn wrote(&self) {
+        self.state.modified.set(false);
+    }
+
+    pub(crate) fn empty(&self) {
+        self.records.borrow_mut().clear();
+        self.state.modified.set(false);
     }
 
     pub(crate) fn begin_posting(&self, r: RefValue) -> CallResult<()> {
@@ -2616,7 +3240,7 @@ impl AccSet {
             return Err(refuse_write("набор после записи не наблюдён").into());
         }
         *self.filter.item.value.borrow_mut() = crate::values::refs::ref_value(&self.app, r)?;
-        self.state.selected.set(false);
+        self.posted.set(Some(r));
         Ok(())
     }
 

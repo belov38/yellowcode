@@ -616,15 +616,19 @@ pub(crate) fn complete_group(op: &mut Operator) {
     if op.group.is_some() {
         return;
     }
-    let exprs: Vec<&Expr> = op
-        .fields
+    let listed = op.listed();
+    let exprs: Vec<&Expr> = listed
         .iter()
+        .filter_map(|l| match l {
+            crate::model::Listed::Column(c) => op.fields.get(*c),
+            crate::model::Listed::Displaced(f) => Some(f),
+        })
         .filter_map(|it| match &it.kind {
             ItemKind::Expr(e) => Some(e),
             _ => None,
         })
         .collect();
-    if !exprs.iter().any(|e| has_aggregate(e)) {
+    if !exprs.iter().any(|e| has_aggregate(e)) && !op.having.iter().any(has_aggregate) {
         return;
     }
     let group: Vec<Expr> = exprs
@@ -633,6 +637,10 @@ pub(crate) fn complete_group(op: &mut Operator) {
         .map(expr)
         .collect();
     if !group.is_empty() {
+        let (mut group, exprs): (Vec<Expr>, Vec<Expr>) = group
+            .into_iter()
+            .partition(|e| matches!(e.kind, ExprKind::Path(_)));
+        group.extend(exprs);
         op.group = Some(GroupKind::Exprs(group));
     }
 }

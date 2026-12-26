@@ -8,6 +8,7 @@ fn expr(e: &E) -> u32 {
         | E::Refs { l: x, .. }
         | E::Cast { x, .. }
         | E::TypeOf { x, .. }
+        | E::TypeOrder { x, .. }
         | E::PredefName { x, .. }
         | E::StoredSize { x, .. } => expr(x),
         E::Compare(_, a, b) | E::Like { l: a, pat: b, .. } => expr(a).max(expr(b)),

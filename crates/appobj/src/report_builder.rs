@@ -13,15 +13,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 const BUILDER: &str = "ПостроительОтчета";
-const FILTER: &str = "Отбор";
-const ITEM: &str = "ЭлементОтбора";
-const BAD_VALUE_KIND: (&str, &str) = ("Неверный тип значения", "Bad value type");
+pub(crate) const FILTER: &str = "Отбор";
+pub(crate) const ITEM: &str = "ЭлементОтбора";
+pub(crate) const BAD_VALUE_KIND: (&str, &str) = ("Неверный тип значения", "Bad value type");
 
-fn refuse(ty: &str, member: &str) -> CallError {
+pub(crate) fn refuse(ty: &str, member: &str) -> CallError {
     HostError::not_implemented(ty, member).into()
 }
 
-fn ru(t: TypeIdx, m: MemberId) -> String {
+pub(crate) fn ru(t: TypeIdx, m: MemberId) -> String {
     member_name(catalog(), t, m).map_or_else(|| m.0.to_string(), |(_, r, _)| r.to_string())
 }
 
@@ -30,18 +30,38 @@ fn en(t: TypeIdx, m: MemberId) -> &'static str {
 }
 
 #[derive(Clone)]
-struct Field {
-    expr: String,
-    name: String,
+pub(crate) struct Field {
+    pub(crate) expr: String,
+    pub(crate) name: String,
     star: bool,
+    pub(crate) kind: FieldKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldKind {
+    Path,
+    Text(u32),
+    Other,
+}
+
+fn field_kind(e: &ast::Expr) -> FieldKind {
+    match &e.kind {
+        ExprKind::Path(_) => FieldKind::Path,
+        ExprKind::Lit(ast::Lit::String(s)) => {
+            FieldKind::Text(u32::try_from(s.encode_utf16().count()).unwrap_or(u32::MAX))
+        }
+        _ => FieldKind::Other,
+    }
 }
 
 #[derive(Clone, Default)]
-struct Parsed {
-    text: String,
+pub(crate) struct Parsed {
+    pub(crate) text: String,
     where_at: usize,
     has_where: bool,
-    fields: Vec<Field>,
+    where_or: bool,
+    pub(crate) fields: Vec<Field>,
+    pub(crate) selected: Option<Vec<Field>>,
     sources: Vec<(String, Vec<String>)>,
 }
 
@@ -61,7 +81,7 @@ fn add_sources(src: &ast::Source, out: &mut Vec<(String, Vec<String>)>) {
     }
 }
 
-fn parse(text: &str) -> CallResult<Parsed> {
+pub(crate) fn parse(text: &str) -> CallResult<Parsed> {
     if text.trim().is_empty() {
         return Err(syntax(
             text,
@@ -107,6 +127,7 @@ fn parse(text: &str) -> CallResult<Parsed> {
                 expr,
                 name,
                 star: it.star.is_some(),
+                kind: field_kind(&it.expr),
             });
         }
         cuts.push((b.span.start as usize, b.span.end as usize));
@@ -154,12 +175,42 @@ fn parse(text: &str) -> CallResult<Parsed> {
         add_sources(src, &mut sources);
     }
     Ok(Parsed {
+        selected: selected(sel, text),
         sources,
         where_at,
         has_where,
+        where_or: sel.where_.as_ref().is_some_and(|w| {
+            matches!(&w.expr.kind, ExprKind::Chain { rest, .. } if rest.iter().any(|o| o.op == ast::BinOp::Or))
+        }),
         fields,
         text: out,
     })
+}
+
+fn selected(sel: &ast::Select, text: &str) -> Option<Vec<Field>> {
+    if sel.distinct.is_some() || sel.top.is_some() || sel.group_by.is_some() || sel.having.is_some()
+    {
+        return None;
+    }
+    sel.items
+        .iter()
+        .map(|it| {
+            let ast::ItemKind::Expr(e) = &it.kind else {
+                return None;
+            };
+            let name = match (&it.alias, &e.kind) {
+                (Some(a), _) => a.name.text.to_string(),
+                (None, ExprKind::Path(p)) => p.parts.last()?.text.to_string(),
+                _ => return None,
+            };
+            Some(Field {
+                expr: e.span.text(text).to_string(),
+                name,
+                star: false,
+                kind: field_kind(e),
+            })
+        })
+        .collect()
 }
 
 fn syntax(text: &str, e: Option<query_syntax::diag::SyntaxError>) -> CallError {
@@ -198,14 +249,14 @@ pub(crate) struct Item {
     types: Value,
 }
 
-fn comparison(name: &str) -> Value {
+pub(crate) fn comparison(name: &str) -> Value {
     catalog()
         .find_type("ComparisonType")
         .and_then(|t| bsl_stdlib::enums::enum_value(t, name))
         .unwrap_or(Value::Undefined)
 }
 
-fn comparison_name(v: &Value) -> Option<&'static str> {
+pub(crate) fn comparison_name(v: &Value) -> Option<&'static str> {
     bsl_stdlib::enums::as_enum_value(v).map(|e| e.name_en())
 }
 
@@ -268,39 +319,14 @@ impl Builder {
         for it in self.filter.items.borrow().iter().filter(|i| i.used.get()) {
             let n = params.len() + 1;
             let cond = match comparison_name(&it.kind.borrow()) {
-                Some("Equal") => format!("{} = &Параметр{n}", it.expr),
-                Some("InList") => format!("{} В (&Параметр{n})", it.expr),
+                Some("Equal") => (it.expr.clone(), false),
+                Some("InList") => (it.expr.clone(), true),
                 _ => return Err(refuse(ITEM, "ВидСравнения: кроме Равно и ВСписке")),
             };
             conds.push(cond);
             params.push((format!("Параметр{n}"), it.value.borrow().clone()));
         }
-        let mut text = parsed.text.clone();
-        if !conds.is_empty() {
-            let add = if parsed.has_where {
-                format!("\n\tИ {}", conds.join("\n\tИ "))
-            } else {
-                format!("\nГДЕ\n\t{}", conds.join("\n\tИ "))
-            };
-            text.insert_str(parsed.where_at.min(text.len()), &add);
-        }
-        let mut text = formatted(ex, &text)?;
-        for (n, it) in self
-            .filter
-            .items
-            .borrow()
-            .iter()
-            .filter(|i| i.used.get())
-            .enumerate()
-        {
-            if comparison_name(&it.kind.borrow()) == Some("InList") {
-                let n = n + 1;
-                text = text.replace(
-                    &format!("{} В(&Параметр{n})", it.expr),
-                    &format!("{} В (&Параметр{n})", it.expr),
-                );
-            }
-        }
+        let text = compose(ex, &parsed, &conds)?;
         let q = ex
             .construct_by_name("Запрос", &mut [Arg::Val(Value::from(text.as_str()))])
             .map_err(CallError::Exc)?;
@@ -314,6 +340,46 @@ impl Builder {
         }
         Ok(q)
     }
+}
+
+pub(crate) fn compose(
+    ex: &mut Execution,
+    parsed: &Parsed,
+    conds: &[(String, bool)],
+) -> CallResult<String> {
+    let mut text = parsed.text.clone();
+    if !conds.is_empty() {
+        if parsed.where_or {
+            return Err(refuse(FILTER, "условие запроса с ИЛИ"));
+        }
+        let lines: Vec<String> = conds
+            .iter()
+            .enumerate()
+            .map(|(i, (expr, list))| {
+                let n = i + 1;
+                if *list {
+                    format!("{expr} В (&Параметр{n})")
+                } else {
+                    format!("{expr} = &Параметр{n}")
+                }
+            })
+            .collect();
+        let add = if parsed.has_where {
+            format!("\n\tИ {}", lines.join("\n\tИ "))
+        } else {
+            format!("\nГДЕ\n\t{}", lines.join("\n\tИ "))
+        };
+        text.insert_str(parsed.where_at.min(text.len()), &add);
+    }
+    let mut text = formatted(ex, &text)?;
+    for (i, (expr, _)) in conds.iter().enumerate().filter(|(_, (_, list))| *list) {
+        let n = i + 1;
+        text = text.replace(
+            &format!("{expr} В(&Параметр{n})"),
+            &format!("{expr} В (&Параметр{n})"),
+        );
+    }
+    Ok(text)
 }
 
 fn formatted(ex: &mut Execution, text: &str) -> CallResult<String> {
@@ -451,7 +517,7 @@ impl Filter {
     }
 }
 
-fn value_mismatch_1() -> HostError {
+pub(crate) fn value_mismatch_1() -> HostError {
     let key = bsl_stdlib::bind::msg::VALUE_MISMATCH;
     let mut e = HostError::key(key);
     e.msg = bsl_vm::error::MsgRef::Key(bsl_vm::error::MsgKey {
@@ -462,12 +528,11 @@ fn value_mismatch_1() -> HostError {
     e
 }
 
-fn field_type(
-    ex: &mut Execution,
+pub(crate) fn field_qtype(
     app: &crate::Application,
     parsed: &Parsed,
     expr: &str,
-) -> CallResult<Value> {
+) -> CallResult<query_ir::QType> {
     let ctx = app.query_ctx().map_err(CallError::from)?;
     let schema = ctx.schema.as_schema();
     let unknown = || refuse(ITEM, "ТипЗначения: поле не в схеме запроса");
@@ -510,7 +575,33 @@ fn field_type(
         }
         ty = Some(found.ok_or_else(unknown)?);
     }
-    let ty = ty.ok_or_else(unknown)?;
+    ty.ok_or_else(unknown)
+}
+
+fn field_type(
+    ex: &mut Execution,
+    app: &crate::Application,
+    parsed: &Parsed,
+    expr: &str,
+) -> CallResult<Value> {
+    let ty = field_qtype(app, parsed, expr)?;
+    let array = ex
+        .construct_by_name("Массив", &mut [])
+        .map_err(CallError::Exc)?;
+    for t in field_types(ex, app, &ty)? {
+        ex.call_method(&array, "Добавить", &mut [Arg::Val(t)], false)?;
+    }
+    ex.construct_by_name("ОписаниеТипов", &mut [Arg::Val(array)])
+        .map_err(CallError::Exc)
+}
+
+pub(crate) fn field_types(
+    ex: &mut Execution,
+    app: &crate::Application,
+    ty: &query_ir::QType,
+) -> CallResult<Vec<Value>> {
+    let ctx = app.query_ctx().map_err(CallError::from)?;
+    let schema = ctx.schema.as_schema();
     let mut names: Vec<String> = Vec::new();
     if ty.boolean {
         names.push("Булево".into());
@@ -531,17 +622,13 @@ fn field_type(
         ));
     }
     names.extend(ty.refs.iter().map(|r| schema.ref_info(*r).xml_name.clone()));
-    let array = ex
-        .construct_by_name("Массив", &mut [])
-        .map_err(CallError::Exc)?;
-    for n in names {
-        let t = ex
-            .call_global("Тип", &mut [Arg::Val(Value::from(n.as_str()))])
-            .map_err(CallError::Exc)?;
-        ex.call_method(&array, "Добавить", &mut [Arg::Val(t)], false)?;
-    }
-    ex.construct_by_name("ОписаниеТипов", &mut [Arg::Val(array)])
-        .map_err(CallError::Exc)
+    names
+        .iter()
+        .map(|n| {
+            ex.call_global("Тип", &mut [Arg::Val(Value::from(n.as_str()))])
+                .map_err(CallError::Exc)
+        })
+        .collect()
 }
 
 impl HostObject for Item {

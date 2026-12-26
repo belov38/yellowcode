@@ -471,7 +471,7 @@ pub(crate) fn control_of(v: &Value) -> Option<LockControl> {
     }
 }
 
-fn managed_locks(app: &Application, txn: &CallTxn) -> bool {
+pub(crate) fn managed_locks(app: &Application, txn: &CallTxn) -> bool {
     match app.model().config.data_lock_control_mode() {
         DataLockControlMode::Managed => true,
         DataLockControlMode::Automatic => false,

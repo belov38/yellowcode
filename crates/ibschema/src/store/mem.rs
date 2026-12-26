@@ -30,6 +30,13 @@ struct Inner {
     order: Order,
     state: Mutex<Arc<State>>,
     gate: Arc<WriterGate>,
+    duplicates: std::sync::atomic::AtomicBool,
+}
+
+impl Inner {
+    fn duplicates(&self) -> bool {
+        self.duplicates.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone)]
@@ -147,6 +154,13 @@ impl MemStore {
         MemStore::build(map, Order::Utf16)
     }
 
+    #[doc(hidden)]
+    pub fn with_duplicates(self) -> MemStore {
+        let on = std::sync::atomic::Ordering::Relaxed;
+        self.inner.duplicates.store(true, on);
+        self
+    }
+
     pub fn with_collate(map: Arc<StorageMap>, collate: Arc<dyn Collate>, locale: &str) -> MemStore {
         MemStore::build(
             map,
@@ -174,6 +188,7 @@ impl MemStore {
                 order,
                 state: Mutex::new(Arc::new(state)),
                 gate: WriterGate::new(),
+                duplicates: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -624,6 +639,19 @@ macro_rules! impl_read {
                     self.memory.as_ref(),
                 )
             }
+            fn enforces_unique(&self, t: TableId, i: IndexId) -> StoreResult<bool> {
+                let ti = table_of(&self.inner, t)?;
+                Ok(match i {
+                    IndexId::Id => ti.key_index.is_some(),
+                    IndexId::Named(n) => {
+                        !self.inner.duplicates()
+                            && ti.indexes.get(usize::from(n)).is_some_and(|ix| ix.unique)
+                    }
+                })
+            }
+            fn collated_indexes(&self) -> bool {
+                matches!(self.inner.order, Order::Icu { .. })
+            }
             fn get(&self, t: TableId, h: RowHandle) -> StoreResult<Row> {
                 let row = &stored_of(&self.inner, &self.state, t, h)?.row;
                 let mut held = self.last_get.lock().unwrap_or_else(PoisonError::into_inner);
@@ -689,6 +717,7 @@ fn prepare(inner: &Inner, ti: &TableInfo, row: &Row) -> StoreResult<Prepared> {
 }
 
 fn check_unique(
+    inner: &Inner,
     t: TableId,
     ti: &TableInfo,
     rows: &BTreeMap<u64, Arc<Stored>>,
@@ -708,7 +737,7 @@ fn check_unique(
         return Err(violation(IndexId::Id, &ix.name));
     }
     for (k, ix) in ti.indexes.iter().enumerate() {
-        if !ix.unique {
+        if !ix.unique || inner.duplicates() {
             continue;
         }
         let Some(mine) = p.keys.get(k) else { continue };
@@ -731,7 +760,7 @@ impl MemWrite {
             return Err(not_found(format!("row {} of {}", h.0, ti.logical)));
         }
         let p = prepare(&inner, ti, row)?;
-        check_unique(t, ti, rows, h.map(|h| h.0), &p)?;
+        check_unique(&inner, t, ti, rows, h.map(|h| h.0), &p)?;
         let c = self.state.next_version;
         self.state.next_version = c.checked_add(1).ok_or(StoreError::TxnTooLarge)?;
         let handle = match h {

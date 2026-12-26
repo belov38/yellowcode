@@ -319,6 +319,9 @@ impl Printer<'_> {
                             a.resources,
                             a.date
                         );
+                        if let Some(end) = &a.end {
+                            let _ = write!(self.out, " end={end:?}");
+                        }
                         if let Some(ext1) = &a.ext1 {
                             let _ = write!(
                                 self.out,
@@ -639,6 +642,11 @@ impl Printer<'_> {
             }
             PExpr::TypeOf { x, .. } => {
                 self.w("(ТИПЗНАЧЕНИЯ ");
+                self.expr(x);
+                self.w(")");
+            }
+            PExpr::TypeOrder { x, .. } => {
+                self.w("(type-order ");
                 self.expr(x);
                 self.w(")");
             }

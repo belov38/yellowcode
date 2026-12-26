@@ -159,8 +159,26 @@ impl L {
         }
     }
 
+    fn order_by(&mut self, o: &query_syntax::ast::OrderBy, r: usize, b: usize) {
+        if !self.ordinary_query || r == b {
+            self.blank(b);
+        }
+        self.nl(r);
+        self.kws(&[Kw::Order, Kw::By]);
+        self.lines(&o.items, r + 1, |t, it| {
+            t.expr(&it.expr);
+            t.dir(it.dir, false);
+        });
+    }
+
     pub(crate) fn query(&mut self, q: &Query, r: usize, b: usize) {
         if q.parts.first().is_none_or(|p| p.items.is_empty()) {
+            if let Some(o) = q.order_by.as_ref().filter(|_| r == 0) {
+                if !self.out.is_empty() {
+                    self.raw("\n");
+                }
+                self.order_by(o, r, b);
+            }
             return;
         }
         let expression_base = self.expression_base.take();
@@ -196,15 +214,7 @@ impl L {
             self.select(part, r, b, i == last && index_late);
         }
         if let Some(o) = &q.order_by {
-            if !self.ordinary_query || r == b {
-                self.blank(b);
-            }
-            self.nl(r);
-            self.kws(&[Kw::Order, Kw::By]);
-            self.lines(&o.items, r + 1, |t, it| {
-                t.expr(&it.expr);
-                t.dir(it.dir, false);
-            });
+            self.order_by(o, r, b);
         }
         if let Some(tot) = &q.totals {
             self.totals(tot, r);

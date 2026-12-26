@@ -360,6 +360,7 @@ pub struct Session<R: RandomSource = OsRandom> {
     vrs: Option<String>,
     sync: u32,
     notifications_registered: bool,
+    notification_poll: Option<crate::notification_poll::NotificationPoll>,
     conf_caption: Option<String>,
     home_page: bool,
     desktop_avail_form_count: u32,
@@ -385,6 +386,7 @@ pub struct Session<R: RandomSource = OsRandom> {
     start_sent: bool,
     pub(crate) next_form_params: Vec<String>,
     last_exception: Option<xml::ExceptionInfo>,
+    last_error: Option<xml::ServerError>,
     pub(crate) picture_lib: Option<std::sync::Arc<[crate::picture_lib::LibPicture]>>,
     module_sources: std::collections::HashMap<String, ModuleSource>,
     module_members: std::collections::HashMap<String, Vec<u8>>,
@@ -451,6 +453,7 @@ impl<R: RandomSource> Session<R> {
             vrs: None,
             sync: 0,
             notifications_registered: false,
+            notification_poll: None,
             conf_caption: None,
             home_page: false,
             desktop_avail_form_count: 0,
@@ -476,6 +479,7 @@ impl<R: RandomSource> Session<R> {
             start_sent: false,
             next_form_params: Vec::new(),
             last_exception: None,
+            last_error: None,
             picture_lib: None,
             module_sources: Default::default(),
             module_members: Default::default(),
@@ -484,6 +488,14 @@ impl<R: RandomSource> Session<R> {
 
     pub fn last_exception(&self) -> Option<&xml::ExceptionInfo> {
         self.last_exception.as_ref()
+    }
+
+    pub fn last_error(&self) -> Option<&xml::ServerError> {
+        self.last_error.as_ref()
+    }
+
+    pub(crate) fn set_last_error(&mut self, error: Option<xml::ServerError>) {
+        self.last_error = error;
     }
 
     pub(crate) fn set_last_exception(&mut self, info: Option<xml::ExceptionInfo>) {
@@ -571,6 +583,7 @@ impl<R: RandomSource> Session<R> {
     ) -> Result<Response, SessionError> {
         if !matches!(name, "messages" | "logForm/synchException") {
             self.last_exception = None;
+            self.last_error = None;
         }
         let with_pfc = self
             .closes
@@ -589,6 +602,7 @@ impl<R: RandomSource> Session<R> {
                 body::decode(&resp.body, resp.header("content-encoding")).unwrap_or_default();
             if xml::is_exception(&decoded) {
                 self.last_exception = Some(xml::parse_exception_info(&decoded));
+                self.last_error = xml::parse_server_error(&decoded);
             }
             if resp.header("vrs-messages").is_some() && !self.logging_in && name != "messages" {
                 self.stray_messages = self.user_messages().unwrap_or_default();
@@ -662,6 +676,13 @@ impl<R: RandomSource> Session<R> {
                     self.enum_texts = enum_texts;
                 }
                 self.sync = 0;
+                let seance = self.info.as_ref().and_then(|i| i.seance.clone());
+                if std::mem::take(&mut self.notifications_registered) {
+                    if let (Some(p), Some(id)) = (&self.notification_poll, seance) {
+                        p.set_seance(id);
+                    }
+                    let _ = self.register_client_notifications();
+                }
                 Ok(())
             }
             Err(e) => {
@@ -814,6 +835,7 @@ impl<R: RandomSource> Session<R> {
         };
         if !matches!(name, "messages" | "logForm/synchException") {
             self.last_exception = None;
+            self.last_error = None;
         }
         let h = self.headers("application/xml", true, true);
         let resp = self
@@ -831,6 +853,7 @@ impl<R: RandomSource> Session<R> {
                 });
             }
             self.last_exception = Some(xml::parse_exception_info(&decoded));
+            self.last_error = xml::parse_server_error(&decoded);
             return Err(SessionError::Step {
                 step: name,
                 status: resp.status,
@@ -1571,7 +1594,46 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         let h = self.headers("*/*", false, false);
         self.step("cn", "POST", "/e1cib/cn?cmd=register", &h, &[], &[200])?;
         self.notifications_registered = true;
+        let seance = self.info.as_ref().and_then(|i| i.seance.clone());
+        if let (Some(seance), None) = (seance, &self.notification_poll)
+            && let Some(wire) = self.tr.second()
+        {
+            self.notification_poll = Some(crate::notification_poll::NotificationPoll::open(
+                wire, seance,
+            )?);
+        }
         Ok(())
+    }
+
+    pub fn client_notification(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<crate::notification_poll::Received> {
+        self.notification_poll.as_ref()?.take(wait)
+    }
+
+    pub fn client_notification_came(&self, wait: std::time::Duration) -> bool {
+        self.notification_poll
+            .as_ref()
+            .is_some_and(|p| p.wait(wait))
+    }
+
+    pub fn waits_in_background(&self) -> bool {
+        self.notification_poll.is_some()
+    }
+
+    fn end_notifications(&mut self) {
+        let Some(mut poll) = self.notification_poll.take() else {
+            return;
+        };
+        poll.ask_to_stop();
+        let h = self.headers("*/*", false, false);
+        if self
+            .exchange_step("cn", "DELETE", "/e1cib/cn?cmd=poll", &h, &[], &[200, 204])
+            .is_ok_and(|r| r.status < 400)
+        {
+            poll.finish();
+        }
     }
 
     pub fn client_notifications_registered(&self) -> bool {
@@ -2156,7 +2218,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         let body = Self::decoded(&resp)?;
         let text = String::from_utf8_lossy(&body);
         let text = text.trim_start_matches('\u{feff}');
-        let doc = roxmltree::Document::parse(text)
+        let doc = xml_tree::parse(text)
             .map_err(|e| SessionError::Protocol(format!("logForm/id: {e}")))?;
         doc.root_element()
             .text()
@@ -2185,7 +2247,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         )?;
         let answer = Self::decoded(&resp)?;
         let text = String::from_utf8_lossy(&answer);
-        let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+        let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
             .map_err(|e| SessionError::Protocol(format!("queryTypesAvailability: {e}")))?;
         doc.descendants()
             .find(|n| n.tag_name().name() == "avail")
@@ -2257,7 +2319,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         let body = Self::decoded(&resp)?;
         let text = String::from_utf8_lossy(&body);
         let text = text.trim_start_matches('\u{feff}');
-        let doc = roxmltree::Document::parse(text)
+        let doc = xml_tree::parse(text)
             .map_err(|e| SessionError::Protocol(format!("cmi/handlerEx: {e}")))?;
         fn child<'a, 'i>(
             n: roxmltree::Node<'a, 'i>,
@@ -2371,7 +2433,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         let bytes = Self::decoded(&resp)?;
         let text = String::from_utf8_lossy(&bytes);
         let xml = text.trim_start_matches('\u{feff}');
-        let Ok(doc) = roxmltree::Document::parse(xml) else {
+        let Ok(doc) = xml_tree::parse(xml) else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
@@ -3397,6 +3459,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         if self.timed_out {
             self.tr.set_answer_timeout(Some(LOGOUT_AFTER_TIMEOUT));
         }
+        self.end_notifications();
         let mut h = self.headers("*/*", true, false);
         h.push((
             "Content-Type".into(),
@@ -3499,7 +3562,7 @@ pub struct CommandLink {
 }
 
 pub(crate) fn command_link(text: &str) -> Result<CommandLink, SessionError> {
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| SessionError::Protocol(format!("cmi/url: {e}")))?;
     let root = doc.root_element();
     let id = root
@@ -3639,7 +3702,7 @@ fn clear_history_body() -> &'static str {
 
 fn desktop_avail_form_count(body: &[u8]) -> u32 {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let Ok(doc) = roxmltree::Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return 0;
     };
     doc.descendants()
@@ -3651,13 +3714,13 @@ fn desktop_avail_form_count(body: &[u8]) -> u32 {
 
 fn root_attr_of(body: &[u8], name: &str) -> Option<String> {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     doc.root_element().attribute(name).map(str::to_string)
 }
 
 fn interface_variant_of(body: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     doc.root_element()
         .attribute("clientInterfaceVariant")
         .map(str::to_string)
@@ -3665,7 +3728,7 @@ fn interface_variant_of(body: &[u8]) -> Option<String> {
 
 fn desktop_has_forms(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let Ok(doc) = roxmltree::Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return false;
     };
     doc.descendants()
@@ -3685,7 +3748,7 @@ struct MessageTemplate {
 
 fn message_templates(body: &[u8]) -> Vec<MessageTemplate> {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let Ok(doc) = roxmltree::Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return Vec::new();
     };
     let child = |n: roxmltree::Node<'_, '_>, name: &str| {
@@ -3892,6 +3955,6 @@ fn formatted_text(s: &str) -> String {
 
 fn conf_name_of(body: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     doc.root_element().attribute("confName").map(str::to_string)
 }

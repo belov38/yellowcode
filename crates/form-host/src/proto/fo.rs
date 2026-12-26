@@ -145,7 +145,7 @@ pub(crate) fn hidden(
     let mut hidden_attrs: BTreeSet<String> = BTreeSet::new();
     let mut list_prefixes: Vec<(String, String)> = Vec::new();
     if form_text.contains("FunctionalOptions")
-        && let Ok(doc) = Document::parse(&form_text)
+        && let Ok(doc) = xml_tree::parse(&form_text)
     {
         for attr in doc
             .descendants()
@@ -174,7 +174,7 @@ pub(crate) fn hidden(
     }
     let mut off_commands: BTreeSet<String> = BTreeSet::new();
     if form_text.contains("FunctionalOptions")
-        && let Ok(doc) = Document::parse(&form_text)
+        && let Ok(doc) = xml_tree::parse(&form_text)
     {
         for cmd in doc.descendants().filter(|n| {
             n.tag_name().name() == "Command"
@@ -209,7 +209,7 @@ pub(crate) fn hidden(
             .chain(desc.auto_command_bar.iter())
             .collect();
         while let Some(it) = stack.pop() {
-            stack.extend(it.children.iter());
+            stack.extend(it.children.iter().chain(it.parts.iter()));
             if let Some(c) = it.props.command_name.as_deref()
                 && let Some(name) = c.strip_prefix("Form.Command.")
                 && off_commands.contains(&bsl_prim::fold_name(name))
@@ -567,7 +567,7 @@ pub(crate) fn hidden_commands(
     if options.is_empty() && hidden.is_empty() {
         return out;
     }
-    let Ok(doc) = Document::parse(elements) else {
+    let Ok(doc) = xml_tree::parse(elements) else {
         return out;
     };
     let mut cache: BTreeMap<String, bool> = BTreeMap::new();
@@ -726,11 +726,33 @@ pub(crate) fn fop_of(
         let Ok(v) = ex.get_member(params, &p.name) else {
             continue;
         };
-        if let Some(text) = ref_text(cfg, ex, &v) {
+        if let Some(text) = value_of_fop(cfg, ex, &v) {
             out.push((p.name.clone(), text));
         }
     }
     out
+}
+
+const SIMPLE: [(&str, &str); 4] = [
+    (super::descr::STRING, "Строка"),
+    (super::descr::DATE, "Дата"),
+    (super::descr::NUMBER, "Число"),
+    (super::descr::BOOLEAN, "Булево"),
+];
+
+fn value_of_fop(cfg: &Configuration, ex: &mut Execution, v: &Value) -> Option<String> {
+    let id = match v {
+        Value::Undefined => return Some(format!("{}:", super::descr::UNDEFINED_UUID)),
+        Value::String(_) => super::descr::STRING,
+        Value::Date(_) => super::descr::DATE,
+        Value::Number(_) => super::descr::NUMBER,
+        Value::Bool(_) => super::descr::BOOLEAN,
+        _ => return ref_text(cfg, ex, v),
+    };
+    match ex.call_global("XMLСтрока", &mut [Arg::Val(v.clone())]) {
+        Ok(Value::String(text)) => Some(format!("{id}:{}", text.to_string_lossy())),
+        _ => None,
+    }
 }
 
 fn ref_text(cfg: &Configuration, ex: &mut Execution, v: &Value) -> Option<String> {
@@ -777,11 +799,20 @@ pub(crate) fn params_of_query(
         let Some((type_id, uuid)) = value.split_once(':') else {
             continue;
         };
-        let Some(type_name) = super::call::ref_type_name(cfg, type_id) else {
-            continue;
-        };
-        let Ok(v) = super::call::xml_value(ex, &type_name, uuid) else {
-            continue;
+        let v = if type_id == super::descr::UNDEFINED_UUID {
+            Value::Undefined
+        } else {
+            let simple = SIMPLE.iter().find(|(id, _)| *id == type_id);
+            let Some(type_name) = simple
+                .map(|(_, name)| name.to_string())
+                .or_else(|| super::call::ref_type_name(cfg, type_id))
+            else {
+                continue;
+            };
+            let Ok(v) = super::call::xml_value(ex, &type_name, uuid) else {
+                continue;
+            };
+            v
         };
         let _ = ex.call_method(
             &s,
@@ -829,7 +860,7 @@ fn items_of(elements: &str) -> Vec<Laid> {
         }
     }
     let mut out = Vec::new();
-    if let Ok(doc) = Document::parse(elements) {
+    if let Ok(doc) = xml_tree::parse(elements) {
         walk(doc.root_element(), None, &mut out);
     }
     out
@@ -951,34 +982,36 @@ pub(crate) fn tri_of(full: &str) -> String {
 
 pub(crate) fn form_tri(
     cfg: &Configuration,
+    ex: &mut Execution,
+    rights: &super::rights::FormRights,
     form_id: &str,
     hidden: &BTreeSet<String>,
     pictures: &std::collections::BTreeMap<String, String>,
 ) -> String {
-    static CACHE: super::descr::ConfigCache<(String, Vec<String>), std::sync::Arc<str>> =
+    static CACHE: super::descr::ConfigCache<(String, Vec<String>), Option<std::sync::Arc<str>>> =
         super::descr::ConfigCache::new();
     let key = (form_id.to_string(), hidden.iter().cloned().collect());
-    CACHE
-        .get_or_insert_with(cfg, key, || {
-            let Ok(elements) = super::elements::elements(cfg, form_id) else {
-                return std::sync::Arc::from("");
-            };
-            let mut hidden = hidden.clone();
-            hidden.extend(super::elements::user_hidden(cfg, form_id));
-            let titles = super::elements::field_titles(cfg, form_id);
-            let form = super::hippo::Form {
-                titles: &titles,
-                hidden: &hidden,
-                cfg,
-                id: form_id,
-                pictures,
-            };
-            let tri = super::hippo::layouter(&elements, &form)
-                .map(|f| tri_of(&f))
-                .unwrap_or_default();
-            std::sync::Arc::from(tri)
-        })
-        .to_string()
+    let of_all = CACHE.get_or_insert_with(cfg, key, || {
+        let elements = super::elements::elements(cfg, form_id).ok()?;
+        let mut hidden = hidden.clone();
+        hidden.extend(super::elements::user_hidden(cfg, form_id));
+        let titles = super::elements::field_titles(cfg, form_id);
+        let form = super::hippo::Form {
+            titles: &titles,
+            hidden: &hidden,
+            cfg,
+            id: form_id,
+            pictures,
+        };
+        let layout = super::hippo::layouter(&elements, &form).ok()?;
+        Some(std::sync::Arc::from(tri_of(&layout)))
+    });
+    match of_all {
+        Some(tri) => tri.to_string(),
+        None => super::query::opening_layout_in(cfg, ex, form_id, pictures, rights)
+            .map(|(_, layout)| tri_of(&layout))
+            .unwrap_or_default(),
+    }
 }
 
 fn created_parent(doc: &Document, parent: &str, created: &BTreeSet<&str>) -> bool {
@@ -1014,7 +1047,7 @@ pub(crate) fn client_changes(
         pictures,
     };
     let full = super::hippo::layouter(&elements, &form).unwrap_or_default();
-    let doc = Document::parse(full.trim_start_matches('\u{feff}')).ok();
+    let doc = xml_tree::parse(full.trim_start_matches('\u{feff}')).ok();
     let mut items = String::new();
     for (name, visible, bar) in changes {
         let laid = doc.as_ref().and_then(|doc| {
@@ -1049,7 +1082,7 @@ fn created_from(full: &str, of: &str, created: &BTreeSet<&str>) -> Vec<(String, 
     const HL: &str = "http://v8.1c.ru/8.3/managed-application/logform/hippo";
     const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
     let full = full.trim_start_matches('\u{feff}');
-    let Ok(doc) = Document::parse(full) else {
+    let Ok(doc) = xml_tree::parse(full) else {
         return Vec::new();
     };
     let mut out = Vec::new();

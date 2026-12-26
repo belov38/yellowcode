@@ -4,8 +4,8 @@ use super::data::{
 };
 use super::io_xml::ReadMode;
 use super::{
-    PropCache, any_type, args_error, check_structure, is_any, object_type, plain_error,
-    single_value, unsupported, value_type,
+    PropCache, any_type, args_error, check_structure, is_any, is_descendant, object_type,
+    plain_error, single_value, unsupported, value_type,
 };
 use crate::bind::{lib_error, msg};
 use crate::serial::cycle_fatal;
@@ -16,21 +16,140 @@ use bsl_prim::Number;
 use bsl_vm::{CallError, CallResult, Execution, HostError, Value};
 
 const NS_CORE: &str = "http://v8.1c.ru/8.1/data/core";
-const NS_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
-const NS_UI: &str = "http://v8.1c.ru/8.1/data/ui";
 
 fn le(e: bsl_lib::LibError) -> CallError {
     lib_error(e).into()
 }
 
-fn type_text(ty: &QName) -> String {
-    match ty.ns.as_str() {
-        super::XS => format!("jxs:{}", ty.name),
-        NS_CORE => format!("jv8:{}", ty.name),
-        NS_CONFIG => format!("jcfg:{}", ty.name),
-        NS_UI => format!("jv8ui:{}", ty.name),
-        _ => ty.clark(),
+const PREFIXES: &[(&str, &str)] = &[
+    ("jxs", "http://www.w3.org/2001/XMLSchema"),
+    ("jextm", "http://v8.1c.ru/8.3/data/ext"),
+    ("jv8", "http://v8.1c.ru/8.1/data/core"),
+    (
+        "jdcsdet",
+        "http://v8.1c.ru/8.1/data-composition-system/details",
+    ),
+    (
+        "jdcsset",
+        "http://v8.1c.ru/8.1/data-composition-system/settings",
+    ),
+    (
+        "jdcscor",
+        "http://v8.1c.ru/8.1/data-composition-system/core",
+    ),
+    ("jv8ui", "http://v8.1c.ru/8.1/data/ui"),
+    ("japp", "http://v8.1c.ru/8.2/managed-application/core"),
+    ("jent", "http://v8.1c.ru/8.1/data/enterprise"),
+    ("jbsch", "http://v8.1c.ru/8.2/data/bsl"),
+    ("jxdm", "http://v8.1c.ru/8.1/xdto"),
+    (
+        "jus",
+        "http://v8.1c.ru/8.2/managed-application/user-settings",
+    ),
+    ("jxen", "http://v8.1c.ru/8.3/xcf/enums"),
+    ("jscript", "http://v8.1c.ru/8.2/bsl"),
+    (
+        "jolexc",
+        "http://v8.1c.ru/8.2/managed-application/objectlocksexception",
+    ),
+    ("jtxt", "http://v8.1c.ru/8.1/data/txtedt"),
+    ("jlf", "http://v8.1c.ru/8.2/managed-application/logform"),
+    ("juo", "http://v8.1c.ru/8.2/uobjects"),
+    ("jmxl", "http://v8.1c.ru/8.2/data/spreadsheet"),
+    (
+        "jdcscom",
+        "http://v8.1c.ru/8.1/data-composition-system/common",
+    ),
+    ("jchm", "http://v8.1c.ru/8.2/data/chart"),
+    (
+        "jlfl",
+        "http://v8.1c.ru/8.2/managed-application/logform/layouter",
+    ),
+    (
+        "jlfexc",
+        "http://v8.1c.ru/8.2/managed-application/logformexception",
+    ),
+    ("jvrs", "http://v8.1c.ru/8.2/virtual-resource-system"),
+    (
+        "jedbexc",
+        "http://v8.1c.ru/8.2/managed-application/edbexception",
+    ),
+    ("jm", "http://v8.1c.ru/8.2/managed-application/modules"),
+    (
+        "jremoteex",
+        "http://v8.1c.ru/8.2/managed-application/remoteexception",
+    ),
+    (
+        "jscexc",
+        "http://v8.1c.ru/8.2/managed-application/seancecontextexception",
+    ),
+    (
+        "jdcsct",
+        "http://v8.1c.ru/8.1/data-composition-system/composition-template",
+    ),
+    (
+        "jdcsat",
+        "http://v8.1c.ru/8.1/data-composition-system/area-template",
+    ),
+    ("jsch", "http://v8.1c.ru/8.2/data/graphscheme"),
+    ("jda", "http://v8.1c.ru/8.2/data/data-analysis"),
+    ("jcmi", "http://v8.1c.ru/8.2/managed-application/cmi"),
+    ("jgeo", "http://v8.1c.ru/8.2/data/geo"),
+    ("jrole", "http://v8.1c.ru/8.2/roles"),
+    ("jxr", "http://v8.1c.ru/8.3/xcf/readable"),
+    (
+        "jdcssch",
+        "http://v8.1c.ru/8.1/data-composition-system/schema",
+    ),
+    (
+        "jdcsapt",
+        "http://v8.1c.ru/8.1/data-composition-system/appearance-template",
+    ),
+    (
+        "jdcsres",
+        "http://v8.1c.ru/8.1/data-composition-system/result",
+    ),
+    ("jcfg", "http://v8.1c.ru/8.1/data/enterprise/current-config"),
+];
+
+fn prefix_of(ns: &str) -> Option<&'static str> {
+    PREFIXES.iter().find(|(_, n)| *n == ns).map(|(p, _)| *p)
+}
+
+fn split_prefix(text: &str) -> Option<(&'static str, &str)> {
+    let (prefix, name) = text.split_once(':')?;
+    PREFIXES
+        .iter()
+        .find(|(p, _)| p.eq_ignore_ascii_case(prefix))
+        .map(|(_, ns)| (*ns, name))
+}
+
+struct Wrapper<'a> {
+    ns: Option<&'a JVal>,
+    ty: Option<&'a JVal>,
+    value: &'a JVal,
+}
+
+fn wrapper(v: &JVal) -> Option<Wrapper<'_>> {
+    let JVal::Object(pairs) = v else {
+        return None;
+    };
+    let at = |i: usize, name: &str| {
+        pairs.get(i).filter(|(k, _)| {
+            k.len() == name.len()
+                && k.iter()
+                    .zip(name.bytes())
+                    .all(|(u, b)| u8::try_from(*u).is_ok_and(|u| u.eq_ignore_ascii_case(&b)))
+        })
+    };
+    let ns = at(0, "#ns").map(|(_, v)| v);
+    let from = usize::from(ns.is_some());
+    let ty = at(from, "#type").map(|(_, v)| v);
+    if ns.is_some() && ty.is_none() {
+        return None;
     }
+    let (_, value) = at(from + usize::from(ty.is_some()), "#value")?;
+    Some(Wrapper { ns, ty, value })
 }
 
 struct Out<'a> {
@@ -94,8 +213,7 @@ fn write_json_impl(
         && (f.explicit_type || union_root)
         && !f.untyped
     {
-        out.name("#type")?;
-        out.string(&type_text(ty))?;
+        out.type_name(ty)?;
     }
     out.name("#value")?;
     out.body(d)?;
@@ -153,8 +271,8 @@ impl Out<'_> {
     }
 
     fn scalar(&mut self, ty: &QName, lexical: &str, value: &Value) -> CallResult<()> {
-        match super::builtin_root(self.m, ty).as_deref() {
-            Some("decimal") => {
+        match (ty.ns == super::XS).then_some(ty.name.as_str()) {
+            Some("decimal" | "double" | "float") => {
                 if self.live_bytes != 0 {
                     let scratch = match value {
                         Value::Number(n) => {
@@ -247,6 +365,17 @@ impl Out<'_> {
         self.close(true)
     }
 
+    fn type_name(&mut self, ty: &QName) -> CallResult<()> {
+        if let Some(prefix) = prefix_of(&ty.ns) {
+            self.name("#type")?;
+            return self.string(&format!("{prefix}:{}", ty.name));
+        }
+        self.name("#ns")?;
+        self.string(&ty.ns)?;
+        self.name("#type")?;
+        self.string(&ty.name)
+    }
+
     fn typed(&mut self, declared: &QName, d: &XdtoData) -> CallResult<()> {
         let actual = match d {
             XdtoData::Value { ty, .. } | XdtoData::Object { ty, .. } => Some(ty),
@@ -256,8 +385,7 @@ impl Out<'_> {
         match actual {
             Some(ty) if (ty != declared || forced_child) && !self.f.untyped => {
                 self.open(false)?;
-                self.name("#type")?;
-                self.string(&type_text(ty))?;
+                self.type_name(ty)?;
                 self.name("#value")?;
                 self.body(d)?;
                 self.close(false)
@@ -528,16 +656,16 @@ fn read_json_mode_impl(
         cache_bound: 0,
     };
     let declared = expect.cloned().unwrap_or_else(any_type);
+    let wrapped = wrapper(&t);
     let result = match &t {
-        JVal::Object(pairs) if member(pairs, "#value").is_some() => {
-            let ty = match member(pairs, "#type") {
-                Some(tt) => inp.type_of(tt)?,
+        _ if let Some(w) = &wrapped => {
+            let ty = match w.ty {
+                Some(tt) => inp.root_type(w.ns, tt, expect)?,
                 None => declared,
             };
             inp.context_slot()?;
             inp.ctx.push((String::new(), ty.clone()));
-            let v = member(pairs, "#value").unwrap_or(&JVal::Null);
-            inp.body(&ty, v, member(pairs, "#type").is_some())
+            inp.body(&ty, w.value, w.ty.is_some())
         }
         _ if expect.is_some() => {
             inp.context_slot()?;
@@ -671,40 +799,64 @@ impl In<'_> {
             .ok_or_else(|| self.ex.out_of_memory())?;
         Ok(())
     }
-    fn type_of(&mut self, v: &JVal) -> CallResult<QName> {
+    fn root_type(
+        &mut self,
+        ns: Option<&JVal>,
+        ty: &JVal,
+        expect: Option<&QName>,
+    ) -> CallResult<QName> {
+        let own = self.type_of(ns, ty)?;
+        let Some(asked) = expect.filter(|q| {
+            self.mode == ReadMode::Objects
+                && !is_any(q)
+                && **q != own
+                && object_type(self.m, q).is_some()
+                && object_type(self.m, &own).is_some()
+        }) else {
+            return Ok(own);
+        };
+        if is_descendant(self.m, &own, asked) || is_descendant(self.m, asked, &own) {
+            return Ok(asked.clone());
+        }
+        Err(plain_error(msg::XDTOJSON_INVALID_TYPE).into())
+    }
+
+    fn type_of(&mut self, ns: Option<&JVal>, v: &JVal) -> CallResult<QName> {
+        let ns = match ns {
+            None => String::new(),
+            Some(JVal::String(u)) => {
+                self.admit((u.capacity() as u64).saturating_mul(3))?;
+                String::from_utf16_lossy(u)
+            }
+            Some(_) => return Err(plain_error(msg::XDTOJSON_INVALID_TYPE).into()),
+        };
         let JVal::String(u) = v else {
             return Err(plain_error(msg::XDTOJSON_INVALID_TYPE).into());
         };
         self.admit((u.capacity() as u64).saturating_mul(16).saturating_add(512))?;
         let text = String::from_utf16_lossy(u);
-        let known = [
-            ("jxs:", super::XS),
-            ("jv8:", NS_CORE),
-            ("jcfg:", NS_CONFIG),
-            ("jv8ui:", NS_UI),
-        ];
-        for (p, ns) in known {
-            if let Some(name) = text.strip_prefix(p) {
+        let (ns, name) = if !ns.is_empty() {
+            (ns, text.clone())
+        } else if let Some((ns, name)) = split_prefix(&text) {
+            (ns.to_string(), name.to_string())
+        } else {
+            let old = text.strip_prefix('{').and_then(|r| r.split_once('}'));
+            if let Some((ns, name)) = old
+                .filter(|(ns, _)| !matches!(prefix_of(ns), Some("jxs" | "jv8" | "jcfg" | "jv8ui")))
+            {
                 let q = QName::new(ns, name);
-                return if self.m.type_def(&q).is_some() || is_any(&q) {
-                    Ok(q)
-                } else {
-                    Err(
-                        args_error(msg::XDTOJSON_UNKNOWN_TYPE, vec![format!("{name} ({ns})")])
-                            .into(),
-                    )
-                };
+                if self.m.type_def(&q).is_some() {
+                    return Ok(q);
+                }
             }
+            return Err(args_error(msg::XDTOJSON_UNKNOWN_TYPE, vec![text]).into());
+        };
+        let q = QName::new(&ns, &name);
+        if self.m.type_def(&q).is_some() || is_any(&q) {
+            Ok(q)
+        } else {
+            Err(args_error(msg::XDTOJSON_UNKNOWN_TYPE, vec![format!("{name} ({ns})")]).into())
         }
-        if let Some((ns, name)) = text.strip_prefix('{').and_then(|r| r.split_once('}'))
-            && ![super::XS, NS_CORE, NS_CONFIG, NS_UI].contains(&ns)
-        {
-            let q = QName::new(ns, name);
-            if self.m.type_def(&q).is_some() {
-                return Ok(q);
-            }
-        }
-        Err(args_error(msg::XDTOJSON_UNKNOWN_TYPE, vec![text]).into())
     }
 
     fn untyped_error(&mut self, v: &JVal) -> CallResult<CallError> {
@@ -790,17 +942,10 @@ impl In<'_> {
     fn guess(&self, v: &JVal) -> QName {
         match v {
             JVal::Object(p) => match member(p, "#type") {
-                Some(JVal::String(u)) => {
-                    let t = String::from_utf16_lossy(u);
-                    let split = t.split_once(':');
-                    match split {
-                        Some(("jxs", n)) => QName::new(super::XS, n),
-                        Some(("jv8", n)) => QName::new(NS_CORE, n),
-                        Some(("jcfg", n)) => QName::new(NS_CONFIG, n),
-                        Some(("jv8ui", n)) => QName::new(NS_UI, n),
-                        _ => any_type(),
-                    }
-                }
+                Some(JVal::String(u)) => match split_prefix(&String::from_utf16_lossy(u)) {
+                    Some((ns, name)) => QName::new(ns, name),
+                    None => any_type(),
+                },
                 _ => any_type(),
             },
             JVal::Number(_) => QName::new(super::XS, "double"),
@@ -811,13 +956,18 @@ impl In<'_> {
     }
 
     fn item(&mut self, declared: &QName, v: &JVal) -> CallResult<XdtoData> {
-        if let JVal::Object(p) = v
-            && let (Some(t), Some(inner)) = (member(p, "#type"), member(p, "#value"))
-        {
-            let ty = self.type_of(t)?;
-            return self.body(&ty, inner, true);
+        match wrapper(v) {
+            Some(Wrapper {
+                ns,
+                ty: Some(t),
+                value,
+            }) => {
+                let ty = self.type_of(ns, t)?;
+                self.body(&ty, value, true)
+            }
+            Some(w) => self.body(declared, w.value, false),
+            None => self.body(declared, v, false),
         }
-        self.body(declared, v, false)
     }
 
     fn scalar_text(v: &JVal) -> Option<String> {
@@ -898,7 +1048,7 @@ impl In<'_> {
             && target.name == "QName"
             && matches!(self.ctx.as_slice(), [.., (_, owner), (name, declared)]
                 if owner.ns == NS_CORE && owner.name == "TypeDescription"
-                    && name == "Type" && declared.ns == super::XS && declared.name == "QName");
+                    && matches!(name.as_str(), "Type" | "TypeSet") && declared.ns == super::XS && declared.name == "QName");
         let valid_clark = type_description_type
             && text
                 .strip_prefix('{')
@@ -1059,7 +1209,20 @@ impl In<'_> {
                 )?;
             }
             let name = String::from_utf16_lossy(k);
-            let Some(i) = eps.iter().position(|p| p.json_name() == name) else {
+            let mut found = eps.iter().position(|p| p.json_name() == name);
+            if found.is_none() {
+                self.ex.charge((eps.len() as u64).saturating_mul(2))?;
+                let folded = bsl_prim::fold_name(&name);
+                found = eps
+                    .iter()
+                    .position(|p| bsl_prim::fold_name(p.json_name()) == folded)
+                    .or_else(|| {
+                        eps.iter().position(|p| {
+                            p.prop.form != bsl_lib::xdto::Form::Text && p.xml_name() == name
+                        })
+                    });
+            }
+            let Some(i) = found else {
                 return Err(args_error(msg::XDTO_UNKNOWN_PROPERTY, vec![name]).into());
             };
             self.context_slot()?;

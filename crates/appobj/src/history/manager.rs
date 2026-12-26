@@ -1062,9 +1062,8 @@ impl Manager {
         let refused = |what: &str| -> CallError { refusal(&format!("{member}: {what}")).into() };
         Ok(match v {
             Val::Bool(b) => Value::Bool(*b),
-            Val::Int(n) => Value::Number(Number::from_i64(
-                i64::try_from(*n).map_err(|_| refused("целое версии"))?,
-            )),
+            Val::Undefined => Value::Undefined,
+            Val::Int(n) => Value::Number(Number::from_i64(*n)),
             Val::Decimal(t) => {
                 Value::Number(Number::parse(t).ok_or_else(|| refused("число версии"))?)
             }
@@ -1368,7 +1367,9 @@ impl HostObject for Manager {
         if self.app.modules().compat() < bsl_prim::CompatMode::Version(8, 3, 11) {
             return Err(old_mode(ru, en).into());
         }
-        self.admit(ex, ru)?;
+        if en != "GetSettings" {
+            self.admit(ex, ru)?;
+        }
         match en {
             "GetSettings" => self.get_settings(ex, args, ru),
             "SelectVersions" => self.select_versions(ex, args, ru),
@@ -1403,12 +1404,9 @@ fn data_ref(app: &Application, obj: ObjId, data: &[u8; 20]) -> Result<Value, Hos
 }
 
 fn local_date(ex: &mut Execution, d: &DateTime, member: &str) -> CallResult<BslDate> {
-    let zone = ex.env().time_zone().to_string();
+    let zone = ex.session_time_zone().to_string();
     if zone.is_empty() {
-        return Err(refusal(&format!("{member}: пояс сервера не задан")).into());
-    }
-    if ex.session_time_zone() != zone {
-        return Err(refusal(&format!("{member}: пояс сеанса не равен поясу сервера")).into());
+        return Err(refusal(&format!("{member}: пояс сеанса не задан")).into());
     }
     let utc = seconds(d)
         .filter(|s| *s != 0)
@@ -1420,7 +1418,7 @@ fn local_date(ex: &mut Execution, d: &DateTime, member: &str) -> CallResult<BslD
     ];
     match ex.call_global("МестноеВремя", &mut args) {
         Ok(Value::Date(local)) => Ok(local),
-        _ => Err(refusal(&format!("{member}: пояс сервера {zone}")).into()),
+        _ => Err(refusal(&format!("{member}: пояс сеанса {zone}")).into()),
     }
 }
 

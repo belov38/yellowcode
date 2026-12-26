@@ -145,6 +145,8 @@ pub struct WriteCommand {
     pub delete: bool,
     pub dry_run: bool,
     pub json: bool,
+    pub form: Option<String>,
+    pub form_params: Vec<super::FormParam>,
 }
 
 fn change_of_json(text: &str) -> std::result::Result<ObjectChange, String> {
@@ -420,6 +422,7 @@ pub(super) fn run(
         _ => {}
     }
     let change = change_of(&r, input)?;
+    let form_params = super::form_params(r.form_params.clone())?;
     let target = match &r.target {
         WriteTarget::New(name) => Target::New(name.clone()),
         WriteTarget::Existing(r) => Target::Existing(r.clone()),
@@ -432,6 +435,8 @@ pub(super) fn run(
         mode: r.mode,
         dry_run: r.dry_run,
         delete: r.delete,
+        form: r.form.clone(),
+        form_params,
     };
     let (mut session, login) = open_session(&r.login, input)?;
     let outcome = login.and_then(|()| session.write_object(&req));

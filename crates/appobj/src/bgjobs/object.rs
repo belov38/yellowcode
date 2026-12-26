@@ -95,9 +95,9 @@ impl JobObject {
             "Description" => Value::from(r.description.as_str()),
             "MethodName" => Value::from(r.method.as_str()),
             "State" => return state_value(self.live.state),
-            "Begin" => Value::Date(self.live.begin),
+            "Begin" => Value::Date(bsl_stdlib::api::server_to_session(ex, self.live.begin)),
             "End" if self.live.state == JobState::Active => Value::Undefined,
-            "End" => Value::Date(self.live.end),
+            "End" => Value::Date(bsl_stdlib::api::server_to_session(ex, self.live.end)),
             "Location" => Value::from(""),
             "DataSeparation" if !r.separated => bsl_stdlib::new_structure(Vec::new()),
             "ErrorInfo" => match &self.live.error {

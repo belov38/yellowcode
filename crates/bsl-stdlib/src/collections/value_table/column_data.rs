@@ -29,6 +29,9 @@ impl TableState {
         let live = live.saturating_add(value_bytes(&key));
         let column = self.single_column(ex, &key, live, 1)?;
         self.check_revision(revision, schema)?;
+        let Some(column) = column else {
+            return Ok(Value::Undefined);
+        };
         let count = self.len();
         ex.charge(count as u64)?;
         let mut live = live
@@ -67,6 +70,9 @@ impl TableState {
         let live = live.saturating_add(value_bytes(&key));
         let column = self.single_column(ex, &key, live, 2)?;
         self.check_revision(revision, schema)?;
+        let Some(column) = column else {
+            return Ok(Value::Undefined);
+        };
         if values.is_empty() || self.len() == 0 {
             return Ok(Value::Undefined);
         }

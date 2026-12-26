@@ -464,6 +464,13 @@ impl Dd {
         })
     }
 
+    pub(super) fn locked(&self) -> Option<bool> {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::M { .. }))
+            .then(|| self.m_attr("dl") == Some("true"))
+    }
+
     pub(super) fn read(dd: Node) -> Dd {
         Dd::read_typed(dd, &[])
     }
@@ -1143,7 +1150,7 @@ pub(super) fn form_add_prop_values(root: Node, ids: &[u32]) -> Vec<(u32, Value)>
 
 pub(super) fn elements_add_prop_values(body: &[u8], ids: &[u32]) -> Vec<(u32, Value)> {
     let text = xml::value_text(body);
-    let Ok(doc) = roxmltree::Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1393,7 +1400,7 @@ const FULL_ADDITIONS: [(&str, &str); 3] = [
 
 pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     let text = xml::value_text(body);
-    let doc = roxmltree::Document::parse(&text).map_err(|e| e.to_string())?;
+    let doc = xml_tree::parse(&text).map_err(|e| e.to_string())?;
     let root = doc.root_element();
     if root.tag_name().namespace() != Some(NS_WS) {
         return Err(format!("the root is <{}>", root.tag_name().name()));
@@ -2836,7 +2843,7 @@ impl FormRun {
                 }
                 let head = raw[..raw.find('>')?].trim_end_matches('/');
                 let text = format!("{head}/>");
-                let doc = roxmltree::Document::parse(&text).ok()?;
+                let doc = xml_tree::parse(&text).ok()?;
                 doc.root_element().attribute(name).map(str::to_string)
             }),
             _ => None,
@@ -2856,7 +2863,7 @@ impl FormRun {
                 if n != "dlp" {
                     return None;
                 }
-                let doc = roxmltree::Document::parse(raw).ok()?;
+                let doc = xml_tree::parse(raw).ok()?;
                 doc.root_element()
                     .children()
                     .filter(|c| c.is_element() && c.tag_name().name() == "di")
@@ -3703,7 +3710,7 @@ impl FormRun {
     }
 
     pub(super) fn answer_layout(&mut self, text: &str) {
-        if let Ok(doc) = roxmltree::Document::parse(text) {
+        if let Ok(doc) = xml_tree::parse(text) {
             let fop = crate::report::fop_of(doc.root_element());
             if !fop.is_empty() {
                 self.form.fop = fop;
@@ -3715,7 +3722,7 @@ impl FormRun {
     }
 
     pub(super) fn answer_items(&mut self, text: &str, warnings: &mut Vec<String>) {
-        let Ok(doc) = roxmltree::Document::parse(text) else {
+        let Ok(doc) = xml_tree::parse(text) else {
             return;
         };
         let changes = elchs_of(doc.root_element());
@@ -3942,7 +3949,7 @@ impl FormRun {
 
 fn tree_tables(body: &[u8]) -> Vec<String> {
     let text = crate::xml::value_text(body);
-    let Ok(doc) = roxmltree::Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return Vec::new();
     };
     doc.descendants()
@@ -3953,7 +3960,7 @@ fn tree_tables(body: &[u8]) -> Vec<String> {
 
 fn form_title(body: &[u8]) -> Option<(String, bool)> {
     let text = xml::value_text(body);
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let root = doc.root_element();
     let auto = root.attribute("autoTitle") != Some("false");
     let title = root
@@ -3966,13 +3973,12 @@ fn form_title(body: &[u8]) -> Option<(String, bool)> {
 
 fn no_auto_title(body: &[u8]) -> bool {
     let text = xml::value_text(body);
-    roxmltree::Document::parse(&text)
-        .is_ok_and(|d| d.root_element().attribute("autoTitle") == Some("false"))
+    xml_tree::parse(&text).is_ok_and(|d| d.root_element().attribute("autoTitle") == Some("false"))
 }
 
 fn auto_save_settings(body: &[u8]) -> bool {
     let text = xml::value_text(body);
-    roxmltree::Document::parse(&text)
+    xml_tree::parse(&text)
         .is_ok_and(|d| d.root_element().attribute("autoSaveFormDataInSettings") == Some("Use"))
 }
 

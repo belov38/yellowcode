@@ -39,7 +39,7 @@ pub fn archive_request(storage_id: &str, files: &[(String, String)]) -> String {
 
 pub fn read_string_answer(body: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)).ok()?;
-    let doc = roxmltree::Document::parse(text).ok()?;
+    let doc = xml_tree::parse(text).ok()?;
     let root = doc.root_element();
     (root.tag_name().name() == "response").then(|| root.text().unwrap_or("").to_string())
 }
@@ -135,7 +135,7 @@ pub fn temp_storage_path(address: &str) -> Result<String, SessionError> {
 
 pub fn read_temp_storage_answer(body: &[u8]) -> Option<crate::RawValue> {
     let text = std::str::from_utf8(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)).ok()?;
-    let doc = roxmltree::Document::parse(text).ok()?;
+    let doc = xml_tree::parse(text).ok()?;
     let root = doc.root_element();
     (root.tag_name().name() == "response").then(|| crate::xml::raw_value_of(root))
 }

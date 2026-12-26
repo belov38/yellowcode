@@ -10,6 +10,8 @@
 )]
 
 pub mod build;
+pub mod cf_patch;
+pub mod cfe_build;
 pub mod external;
 mod facade;
 mod selected_codecs;

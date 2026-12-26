@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use super::FormRun;
 use crate::session::{RandomSource, Session};
@@ -91,7 +91,7 @@ impl FormLayout {
     pub fn read(body: &[u8]) -> Option<FormLayout> {
         let text =
             std::str::from_utf8(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)).ok()?;
-        let doc = Document::parse(text).ok()?;
+        let doc = xml_tree::parse(text).ok()?;
         let hippo = doc
             .root_element()
             .children()
@@ -233,7 +233,7 @@ impl FormLayout {
     }
 
     pub fn apply_answer(&mut self, text: &str) {
-        let Ok(doc) = Document::parse(text) else {
+        let Ok(doc) = xml_tree::parse(text) else {
             return;
         };
         for hippo in doc

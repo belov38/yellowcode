@@ -28,6 +28,7 @@ pub mod metadata;
 pub mod modules;
 pub mod native;
 pub mod navcmd;
+pub mod notification_poll;
 pub mod object;
 pub mod picture_lib;
 pub mod recipe;
@@ -108,4 +109,7 @@ pub use write::{
     Applied, Assign, Input, ObjectChange, Outcome, RowEdit, TableEdit, Target, UserMessage,
     WriteMode, WriteRequest, WriteResult,
 };
-pub use xml::{CallValues, ExceptionInfo, RawValue};
+pub use xml::{
+    CallValues, ExceptionInfo, RawValue, ServerError, error_category, parse_server_error,
+};
+pub use xml_tree;

@@ -1,7 +1,6 @@
 use crate::body;
 use crate::session::{RandomSource, Session, SessionError};
 use crate::xml::escape_text;
-use roxmltree::Document;
 
 const NS_WS: &str = "http://v8.1c.ru/8.2/mngsrv/ws";
 
@@ -93,7 +92,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><rKey>{}</rKey><formuuid
 
 pub fn read_write_answer(body: &[u8]) -> Result<Vec<(String, String)>, SheetFileError> {
     let text = String::from_utf8_lossy(body);
-    let doc = Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| SheetFileError::Parse(e.to_string()))?;
     let child = |n: roxmltree::Node, name: &str| {
         n.children()

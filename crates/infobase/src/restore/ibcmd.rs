@@ -20,13 +20,15 @@ pub(super) fn check_metadata(ib: &Infobase) -> Result<()> {
     if ib.raw().dbnames_text()? != include_bytes!("ibcmd-dbnames.txt") {
         return Err(bad("unqualified no-config object mappings"));
     }
-    for folder in [
-        "CONFIG",
-        "CONFIGSAVE",
-        "DEPOTFILES",
-        "CONFIGCAS",
-        "CONFIGCASSAVE",
-    ] {
+    for folder in ["CONFIG", "DEPOTFILES", "CONFIGCAS", "CONFIGCASSAVE"] {
+        if folder == "DEPOTFILES"
+            && matches!(
+                ib.raw().db().read().table(folder),
+                Err(onecd::Error::NotFound(_))
+            )
+        {
+            continue;
+        }
         if !ib.raw().folder_index(folder)?.entries.is_empty() {
             return Err(bad("unqualified no-config application metadata"));
         }

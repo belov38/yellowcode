@@ -236,7 +236,7 @@ pub fn parse_request(body: &[u8]) -> Result<Vec<(Uuid, Vec<Uuid>)>, AnswerError>
         value: value.to_string(),
     };
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let doc = roxmltree::Document::parse(&text).map_err(|e| AnswerError::Parse {
+    let doc = xml_tree::parse(&text).map_err(|e| AnswerError::Parse {
         answer: "refs request",
         message: e.to_string(),
     })?;

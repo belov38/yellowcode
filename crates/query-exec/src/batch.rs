@@ -91,6 +91,34 @@ pub fn run_batch(
         .collect())
 }
 
+pub fn batch_columns(
+    host: &dyn ExecHost,
+    text: &str,
+    params: &dyn ParamSource,
+) -> Result<Option<Vec<query_ir::ColumnInfo>>, BatchError> {
+    let mut temp = TempTables::new();
+    let runs = run_batch_as(host, text, params, &mut temp, How::Columns, None, None)?;
+    Ok(runs.into_iter().next_back().and_then(|r| match r.outcome {
+        StmtOutcome::Result(result) => Some(result.columns.clone()),
+        StmtOutcome::Count(_) | StmtOutcome::Dropped => None,
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    Rows(RunMode),
+    Columns,
+}
+
+impl How {
+    fn mode(self) -> RunMode {
+        match self {
+            How::Rows(mode) => mode,
+            How::Columns => RunMode::One,
+        }
+    }
+}
+
 pub fn run_batch_detailed(
     host: &dyn ExecHost,
     text: &str,
@@ -460,6 +488,18 @@ fn run_batch_inner(
     mem: Option<&BatchMem<'_>>,
     observations: Option<&mut Vec<crate::observe::ObservationSession>>,
 ) -> Result<Vec<StmtRun>, BatchError> {
+    run_batch_as(host, text, params, temp, How::Rows(mode), mem, observations)
+}
+
+fn run_batch_as(
+    host: &dyn ExecHost,
+    text: &str,
+    params: &dyn ParamSource,
+    temp: &mut TempTables,
+    how: How,
+    mem: Option<&BatchMem<'_>>,
+    observations: Option<&mut Vec<crate::observe::ObservationSession>>,
+) -> Result<Vec<StmtRun>, BatchError> {
     forget(host, temp);
     let call = mem.map(|mem| CompileCall {
         mem,
@@ -484,7 +524,7 @@ fn run_batch_inner(
             params,
             &values,
             temp,
-            mode,
+            how,
             call.as_ref(),
             charges.as_ref(),
             observations,
@@ -509,11 +549,12 @@ fn run_batch_leased(
     params: &dyn ParamSource,
     values: &ParamValuesSnapshot<'_>,
     temp: &mut TempTables,
-    mode: RunMode,
+    how: How,
     mem: Option<&CompileCall<'_, '_>>,
     snapshot_charges: Option<&SnapshotCharges<'_, '_, '_>>,
     mut observations: Option<&mut Vec<crate::observe::ObservationSession>>,
 ) -> Result<Vec<StmtRun>, BatchError> {
+    let mode = how.mode();
     let (batch, stages) = match mem {
         None => (
             query_ir::compile_batch(text, ParseMode::Query, host.schema())
@@ -567,7 +608,7 @@ fn run_batch_leased(
             params,
             values,
             temp,
-            mode,
+            how,
             stage.as_ref(),
             snapshot_charges,
             metadata.as_ref(),
@@ -992,7 +1033,7 @@ fn prepare(
     params: &dyn ParamSource,
     values: &ParamValuesSnapshot<'_>,
     temp: &TempTables,
-    mode: RunMode,
+    how: How,
     stage: Option<&Stage<'_, '_>>,
     leased: &mut u64,
     policy_inputs: &Cell<u64>,
@@ -1005,7 +1046,7 @@ fn prepare(
         temp_tables: temp.schemas(),
         params,
         mode: AnalyzeMode::Execute,
-        inter: mode == RunMode::Intermediate,
+        inter: how.mode() == RunMode::Intermediate,
     };
     let mut take = |bytes: u64| -> Result<(), Failure> {
         if let Some(st) = stage {
@@ -1157,11 +1198,14 @@ fn prepare(
     )
     .map_err(exec);
     values.check().map_err(exec)?;
-    let lowered = lowered?;
+    let lowered = match lowered {
+        Err(BatchError::Exec(ExecError::Runtime(_))) if how == How::Columns => None,
+        lowered => Some(lowered?),
+    };
     Ok(Prepared {
         compiled,
         ordered: is_ordered(&ir.root),
-        lowered: Some(lowered),
+        lowered,
     })
 }
 
@@ -1174,7 +1218,7 @@ fn step(
     params: &dyn ParamSource,
     values: &ParamValuesSnapshot<'_>,
     temp: &mut TempTables,
-    mode: RunMode,
+    how: How,
     stage: Option<&Stage<'_, '_>>,
     snapshot_charges: Option<&SnapshotCharges<'_, '_, '_>>,
     metadata: Option<&MemBudget<'_>>,
@@ -1192,7 +1236,7 @@ fn step(
             params,
             values,
             temp,
-            mode,
+            how,
             stage,
             &mut leased,
             metadata,
@@ -1225,12 +1269,13 @@ fn step_prepared(
     params: &dyn ParamSource,
     values: &ParamValuesSnapshot<'_>,
     temp: &mut TempTables,
-    mode: RunMode,
+    how: How,
     stage: Option<&Stage<'_, '_>>,
     leased: &mut u64,
     metadata: Option<&MemBudget<'_>>,
     observation: Option<&crate::observe::ObservationSession>,
 ) -> Result<StmtRun, Failure> {
+    let mode = how.mode();
     let env = host.env();
     let origin_owner = OriginCompileOwner {
         call: stage.map(|s| s.mem),
@@ -1251,7 +1296,7 @@ fn step_prepared(
         params,
         values,
         temp,
-        mode,
+        how,
         stage,
         leased,
         &policy_inputs.bytes,
@@ -1271,11 +1316,12 @@ fn step_prepared(
         temp.drop_table(name);
         return done(StmtOutcome::Dropped, None);
     }
-    let Some(bound) = &p.lowered else {
+    let lowered = p.lowered.as_ref().map(|bound| bound.statement());
+    if lowered.is_none() && how != How::Columns {
         return Err(exec(ExecError::Fatal("statement without a plan".into())).into());
-    };
-    let lowered = bound.statement();
+    }
     if env.memory.is_some()
+        && let Some(lowered) = lowered
         && query_syntax::with_deep_stack(lowered.max_depth, || {
             crate::accounting_inputs::has_balance_columns(&lowered.root)
         })
@@ -1300,8 +1346,16 @@ fn step_prepared(
             Ok::<_, Failure>(name.clone())
         })
         .transpose()?;
-    take_locks(host, &p.compiled, lowered)?;
-    let res = {
+    let forms = lowered.map(|lowered| present::forms(&p.compiled, lowered));
+    if let (Some(lowered), Some(forms)) = (lowered, &forms) {
+        present::check_denied(lowered, forms).map_err(exec)?;
+    }
+    let computed = how != How::Columns;
+    if computed && let Some(lowered) = lowered {
+        take_locks(host, &p.compiled, lowered)?;
+    }
+    let mut null_beside = false;
+    let res = if let (Some(lowered), Some(forms)) = (lowered, &forms) {
         let src = host.read_source();
         let refused = crate::register::check_totals_use_for_execution(
             lowered,
@@ -1314,21 +1368,48 @@ fn step_prepared(
         if let Some(e) = refused {
             return Err(BatchError::Compile(e).into());
         }
-        let mut presentation_mem = (!lowered.present.is_empty()).then(|| MemBudget::of_env(&env));
-        let host_presenter = present::HostPresenter(host);
+        let mut presentation_mem = (computed
+            && (!lowered.present.is_empty() || !lowered.present_inline.is_empty()))
+        .then(|| MemBudget::of_env(&env));
+        let host_presenter = present::HostPresenter {
+            host,
+            null_tested: match lowered.has_inline_present || temp.any_null_beside() {
+                true => {
+                    null_tested_presentations(host.schema(), temp, &p.compiled).map_err(exec)?
+                }
+                false => Vec::new(),
+            },
+            null_beside: Cell::new(false),
+        };
         let presenter = lowered
             .has_inline_present
             .then_some(&host_presenter as &dyn present::Presenter);
-        let result = execute_temps_with_presenter(
-            lowered,
-            &*src,
-            &env,
-            Some(&*temp),
-            host.plan_options(),
-            observation,
-            presenter,
-        )
-        .map_err(exec)?;
+        let result = if computed {
+            execute_temps_with_presenter(
+                lowered,
+                &*src,
+                &env,
+                Some(&*temp),
+                host.plan_options(),
+                observation,
+                presenter,
+            )
+            .map_err(exec)?
+        } else {
+            let planned =
+                crate::plan::plan_temps(lowered, &*src, Some(&*temp), host.plan_options());
+            let refused =
+                query_syntax::with_deep_stack(lowered.max_depth, move || planned.map(drop).err());
+            match refused {
+                None | Some(ExecError::Runtime(_)) => {}
+                Some(e) => return Err(exec(e).into()),
+            }
+            QueryResult {
+                columns: lowered.columns.clone(),
+                rows: Vec::new(),
+                totals: None,
+            }
+        };
         let charge = if env.lease.is_some() {
             crate::exec::result_model(&result)
         } else {
@@ -1355,11 +1436,14 @@ fn step_prepared(
                     return Err(exec(e).into());
                 }
             }
-            if let Err(e) = present::apply(lowered, &mut res.rows, host, &*src, mem) {
-                return Err(exec(e).into());
+            match present::apply(lowered, forms, &mut res.rows, host, &*src, mem) {
+                Ok(true) => host_presenter.null_beside.set(true),
+                Ok(false) => {}
+                Err(e) => return Err(exec(e).into()),
             }
             if let Some(tree) = res.totals.as_mut()
-                && let Err(e) = present::apply_totals(lowered, tree, host, &*src, mem)
+                && let Err(e) =
+                    present::apply_totals(lowered, forms, tree, &res.rows, host, &*src, mem)
             {
                 return Err(exec(e).into());
             }
@@ -1375,7 +1459,14 @@ fn step_prepared(
             .take()
             .ok_or_else(|| exec(ExecError::Fatal("missing pending result".into())))?;
         owner.charge = 0;
+        null_beside |= host_presenter.null_beside.get();
         result
+    } else {
+        QueryResult {
+            columns: p.compiled.columns.clone(),
+            rows: Vec::new(),
+            totals: None,
+        }
     };
     let Some(out) = &p.compiled.temp_out else {
         return done(StmtOutcome::Result(Arc::new(res)), None);
@@ -1456,6 +1547,11 @@ fn step_prepared(
     }
     .map_err(exec)?;
     pending.rows_charge = 0;
+    let name = match out {
+        TempOut::Put(schema) => &schema.name,
+        TempOut::Add(name) => name,
+    };
+    note_null_beside(host.schema(), temp, &p.compiled, null_beside, name);
     let outcome = if let (true, TempOut::Add(name)) = (intermediate, out) {
         let table = temp
             .table(name)
@@ -1607,14 +1703,204 @@ fn select_update_tables<'a>(
     }
 }
 
+fn null_tested_presentations(
+    schema: &query_ir::QuerySchema,
+    temp: &TempTables,
+    c: &CompiledStmt,
+) -> Result<Vec<query_ir::QTableId>, ExecError> {
+    let mut out = Vec::new();
+    let StmtKind::Query(q) = &c.typed.kind else {
+        return Ok(out);
+    };
+    let mut kept = false;
+    let mut todo: Vec<(&Query, Levels)> = vec![(q, Levels::default())];
+    while let Some((q, outer)) = todo.pop() {
+        for (n, part) in q.parts.iter().enumerate() {
+            let sources = flat_sources(part);
+            let order = (q.order.iter()).filter(|k| n == 0 && k.col.is_none());
+            let mut exprs: Vec<&TExpr> = (part.items.iter().map(|i| &i.expr))
+                .chain(part.where_.iter())
+                .chain(part.having.iter())
+                .chain(part.group.iter().flatten().flatten())
+                .chain(order.map(|k| &k.expr))
+                .collect();
+            for source in &sources {
+                exprs.extend(source.joins.iter().map(|j| &j.on));
+                if let TFrom::Subquery(q) = &source.from {
+                    todo.push((&**q, outer.clone()));
+                }
+            }
+            let mut levels = outer.to_vec();
+            levels.push(sources);
+            let levels = Levels::from(levels);
+            for e in exprs {
+                visit_expr(e, &mut |e| match &e.kind {
+                    TKind::InQuery { q, .. } => todo.push((&**q, levels.clone())),
+                    TKind::IsNull { l, .. } if !matches!(l.kind, TKind::Func { .. }) => {
+                        kept |= presented_tables(schema, temp, &levels, l, &mut out);
+                    }
+                    _ => {}
+                });
+            }
+        }
+    }
+    match kept {
+        true => Err(present::null_beside_tested()),
+        false => Ok(out),
+    }
+}
+
+fn note_null_beside(
+    schema: &query_ir::QuerySchema,
+    temp: &mut TempTables,
+    c: &CompiledStmt,
+    met: bool,
+    name: &str,
+) {
+    if !met && !temp.any_null_beside() {
+        return;
+    }
+    let StmtKind::Query(q) = &c.typed.kind else {
+        return;
+    };
+    let mut columns = Vec::new();
+    for part in &q.parts {
+        let levels = Levels::from(vec![flat_sources(part)]);
+        for (i, item) in part.items.iter().enumerate() {
+            let mut tables = Vec::new();
+            let kept = presented_tables(schema, temp, &levels, &item.expr, &mut tables);
+            if kept || met && !tables.is_empty() {
+                columns.push(i);
+            }
+        }
+    }
+    let width = q.parts.iter().map(|part| part.items.len()).max();
+    for i in (0..width.unwrap_or(0)).filter(|_| met) {
+        let mut tables = Vec::new();
+        field_beside_others(
+            schema,
+            q.parts.iter().filter_map(|p| p.items.get(i)),
+            &mut tables,
+        );
+        if !tables.is_empty() {
+            columns.push(i);
+        }
+    }
+    for column in columns {
+        temp.note_null_beside(name, column);
+    }
+}
+
+fn flat_sources(part: &Select) -> Vec<&query_ir::tir::Source> {
+    let mut out = Vec::new();
+    let mut todo: Vec<_> = part.sources.iter().rev().collect();
+    while let Some(source) = todo.pop() {
+        out.push(source);
+        todo.extend(source.joins.iter().rev().map(|j| &j.right));
+    }
+    out
+}
+
+type Levels<'a> = std::rc::Rc<[Vec<&'a query_ir::tir::Source>]>;
+
+fn presented_tables<'a>(
+    schema: &query_ir::QuerySchema,
+    temp: &TempTables,
+    levels: &Levels<'a>,
+    e: &'a TExpr,
+    out: &mut Vec<query_ir::QTableId>,
+) -> bool {
+    let mut kept = false;
+    let mut seen: std::collections::HashSet<*const TExpr> = std::collections::HashSet::new();
+    let mut todo = vec![(levels.clone(), e)];
+    while let Some((levels, e)) = todo.pop() {
+        if !seen.insert(std::ptr::from_ref(e)) {
+            continue;
+        }
+        match &e.kind {
+            TKind::Func {
+                f: query_syntax::Func::Presentation | query_syntax::Func::RefPresentation,
+                args,
+            } => {
+                let refs = args.iter().flat_map(|a| &a.ty.refs);
+                out.extend(refs.map(|r| schema.ref_info(*r).table));
+            }
+            TKind::Field {
+                level,
+                source,
+                col: query_ir::tir::Col::Column(i),
+                derefs,
+            } if derefs.is_empty() => {
+                let i = usize::from(*i);
+                let source = (levels.iter().rev().nth(usize::from(*level)))
+                    .and_then(|sources| sources.get(usize::from(*source)));
+                match source.map(|s| &s.from) {
+                    Some(TFrom::Subquery(q)) => {
+                        field_beside_others(
+                            schema,
+                            q.parts.iter().filter_map(|p| p.items.get(i)),
+                            out,
+                        );
+                        todo.extend(q.parts.iter().filter_map(|part| {
+                            let item = part.items.get(i)?;
+                            Some((Levels::from(vec![flat_sources(part)]), &item.expr))
+                        }));
+                    }
+                    Some(TFrom::Temp(table)) => kept |= temp.has_null_beside(&table.name, i),
+                    _ => {}
+                }
+            }
+            TKind::Case { whens, else_, .. } => {
+                let branches = whens.iter().map(|(_, t)| t).chain(else_.as_deref());
+                todo.extend(branches.map(|e| (levels.clone(), e)));
+            }
+            _ => {}
+        }
+    }
+    kept
+}
+
+fn field_beside_others<'a>(
+    schema: &query_ir::QuerySchema,
+    items: impl Iterator<Item = &'a query_ir::tir::Item>,
+    out: &mut Vec<query_ir::QTableId>,
+) {
+    let fields: Vec<_> = (items.map(|item| presentation_field(schema, &item.expr))).collect();
+    if fields.iter().any(Option::is_none) {
+        out.extend(fields.into_iter().flatten().flatten());
+    }
+}
+
+fn presentation_field(
+    schema: &query_ir::QuerySchema,
+    e: &TExpr,
+) -> Option<Vec<query_ir::QTableId>> {
+    let (TKind::Field { derefs, .. } | TKind::Cast { derefs, .. }) = &e.kind else {
+        return None;
+    };
+    let targets = &derefs.last()?.targets;
+    let presentation = |(table, field): &(query_ir::QTableId, query_ir::QFieldId)| {
+        (schema.table(*table).fields.get(usize::from(field.0)))
+            .is_some_and(|f| f.role == query_ir::FieldRole::Virtual && f.name_ru == "Представление")
+    };
+    (!targets.is_empty() && targets.iter().all(presentation))
+        .then(|| targets.iter().map(|(table, _)| *table).collect())
+}
+
 fn expr_queries<'a>(e: &'a TExpr, f: &mut dyn FnMut(&'a Query)) {
+    visit_expr(e, &mut |e| {
+        if let TKind::InQuery { q, .. } = &e.kind {
+            f(q);
+        }
+    });
+}
+
+fn visit_expr<'a>(e: &'a TExpr, f: &mut dyn FnMut(&'a TExpr)) {
     let mut todo: Vec<&'a TExpr> = vec![e];
     while let Some(e) = todo.pop() {
+        f(e);
         match &e.kind {
-            TKind::InQuery { l, q, .. } => {
-                f(q);
-                todo.extend(l.iter().rev());
-            }
+            TKind::InQuery { l, .. } => todo.extend(l.iter().rev()),
             TKind::Neg(x) | TKind::Not(x) => todo.push(x),
             TKind::Arith { first, steps } => {
                 todo.extend(steps.iter().rev().map(|s| &s.rhs));
@@ -1721,7 +2007,7 @@ pub fn explain_last(
             params,
             &values,
             temp,
-            RunMode::Batch,
+            How::Rows(RunMode::Batch),
             None,
             None,
             None,
@@ -1745,7 +2031,7 @@ pub fn explain_last(
         params,
         &values,
         temp,
-        RunMode::Batch,
+        How::Rows(RunMode::Batch),
         None,
         &mut 0,
         &Cell::new(0),

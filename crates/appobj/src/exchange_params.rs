@@ -54,6 +54,10 @@ impl ExchangeParams {
         self.kept.borrow().clone()
     }
 
+    pub(crate) fn recipients_cleared(&self) -> bool {
+        self.cleared.get()
+    }
+
     pub(crate) fn take_cleared(&self) -> bool {
         let cleared = self.cleared.replace(false);
         if cleared {

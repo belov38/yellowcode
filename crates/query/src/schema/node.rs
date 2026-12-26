@@ -1,11 +1,12 @@
-use super::expr::{FieldPlace, QueryExpression, arg_text, has_aggregate};
+use super::expr::{FieldAt, FieldPlace, QueryExpression, arg_text, has_aggregate};
+use super::filter::{self, FilterCell, Place};
 use super::{AliasCell, QuerySchemaSource, State};
 use crate::query_obj::member;
 use bsl_prim::{Str, fold_name};
 use bsl_stdlib::bind::{arg_bool, arg_i64, arg_str, arg_value, msg, type_mismatch};
 use bsl_vm::{Arg, CallResult, Execution, HostError, HostObject, MemberId, TypeId, TypeIdx, Value};
-use query_builder::model::{SelectQuery, Source, Stmt, Table};
-use query_builder::ops::{Direction, JoinType, Op, QueryRef};
+use query_builder::model::{Listed, SelectQuery, Source, Stmt, Table};
+use query_builder::ops::{Direction, JoinType, Op, OpError, QueryRef};
 use query_builder::view::{self, View};
 use query_syntax::ast;
 use std::any::Any;
@@ -30,6 +31,9 @@ pub(crate) struct Types {
     pub expression: Option<TypeIdx>,
     pub columns: Option<TypeIdx>,
     pub column: Option<TypeIdx>,
+    pub column_fields: Option<TypeIdx>,
+    pub dcs_filters: Option<TypeIdx>,
+    pub dcs_filter: Option<TypeIdx>,
     pub order: Option<TypeIdx>,
     pub order_item: Option<TypeIdx>,
     pub for_update: Option<TypeIdx>,
@@ -67,6 +71,9 @@ pub(crate) fn types() -> &'static Types {
             expression: f("QuerySchemaExpression"),
             columns: f("QuerySchemaColumns"),
             column: f("QuerySchemaColumn"),
+            column_fields: f("QuerySchemaColumnFields"),
+            dcs_filters: f("QuerySchemaDataCompositionFilterExpressions"),
+            dcs_filter: f("QuerySchemaDataCompositionFilterExpression"),
             order: f("QuerySchemaOrderExpressions"),
             order_item: f("QuerySchemaOrderExpression"),
             for_update: f("QuerySchemaTablesForUpdate"),
@@ -106,26 +113,43 @@ pub(crate) enum Kind {
     Expressions(QueryRef, usize, List),
     Columns(QueryRef),
     Column(QueryRef, usize),
+    ColumnFields(QueryRef, usize),
     Order(QueryRef),
     OrderItem(QueryRef, usize),
     ForUpdate(QueryRef, usize),
+    DcsFilters(QueryRef, usize),
+    DcsFilter(Rc<FilterCell>),
+    Gone,
 }
 
+#[derive(Clone)]
 pub(crate) struct Node {
     state: Rc<State>,
     kind: Kind,
+    since: usize,
 }
 
 pub(crate) fn new_schema(source: Arc<dyn QuerySchemaSource>) -> Value {
     Value::Object(Rc::new(Node {
         state: State::new(source),
         kind: Kind::Schema,
+        since: 0,
     }))
 }
 
 const DROP_PLACEHOLDER: &str = "ВременнаяТаблица";
 
-fn range() -> HostError {
+fn value_mismatch(param: u32) -> HostError {
+    let mut e = HostError::key(msg::VALUE_MISMATCH);
+    e.msg = bsl_vm::error::MsgRef::Key(bsl_vm::error::MsgKey {
+        key: msg::VALUE_MISMATCH,
+        args: vec![param.to_string()],
+        suffix: String::new(),
+    });
+    e
+}
+
+pub(super) fn range() -> HostError {
     HostError::key(msg::RANGE)
 }
 
@@ -187,9 +211,36 @@ fn find<'a>(sources: &'a [Source], alias: &str) -> Option<&'a Source> {
         .find(|s| fold_name(&shown_alias(s)) == key)
 }
 
-fn is_null_filler(it: &ast::SelectItem) -> bool {
-    it.alias.is_none()
-        && matches!(&it.kind, ast::ItemKind::Expr(e) if matches!(e.kind, ast::ExprKind::Lit(ast::Lit::Null)))
+fn leads_with(e: &ast::Expr, key: &str) -> bool {
+    match &e.kind {
+        ast::ExprKind::Path(p) => p.parts.first().is_some_and(|f| fold_name(&f.text) == key),
+        ast::ExprKind::Paren(x) => leads_with(x, key),
+        _ => false,
+    }
+}
+
+const MAX_NESTED: usize = 100;
+
+fn nested_levels(batch: &[Stmt]) -> usize {
+    let mut most = 0;
+    let mut stack: Vec<(&SelectQuery, usize)> = batch
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::Select(q) => Some((q, 0)),
+            Stmt::Drop(_) => None,
+        })
+        .collect();
+    while let Some((q, level)) = stack.pop() {
+        most = most.max(level);
+        let mut sources: Vec<&Source> = q.operators.iter().flat_map(|o| &o.sources).collect();
+        while let Some(s) = sources.pop() {
+            sources.extend(s.joins.iter().map(|j| &j.right));
+            if let Table::Subquery(inner) = &s.table {
+                stack.push((inner, level + 1));
+            }
+        }
+    }
+    most
 }
 
 fn is_or(e: &ast::Expr) -> bool {
@@ -208,8 +259,8 @@ pub(super) fn index_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> Ca
     usize::try_from(arg_i64(ex, Some(&Arg::Val(v)), param)?).map_err(|_| range().into())
 }
 
-fn node_of(v: &Value) -> Option<&Node> {
-    v.as_object()?.as_any().downcast_ref::<Node>()
+fn node_of(v: &Value) -> Option<Node> {
+    Some(v.as_object()?.as_any().downcast_ref::<Node>()?.current())
 }
 
 impl Node {
@@ -217,7 +268,49 @@ impl Node {
         Value::Object(Rc::new(Node {
             state: self.state.clone(),
             kind,
+            since: self.state.now(),
         }))
+    }
+
+    fn current(&self) -> Node {
+        let mut n = self.clone();
+        n.since = self.state.now();
+        let here = match &mut n.kind {
+            Kind::Schema | Kind::Batch | Kind::Gone => true,
+            Kind::Source(c) | Kind::Table(c) | Kind::Joins(c) | Kind::Join(c, ..) => !c.is_gone(),
+            Kind::DcsFilter(c) => !c.is_gone(),
+            kind => self.state.since(self.since, |c| match kind {
+                Kind::Drop(stmt) => {
+                    let mut q = stmt_ref(*stmt);
+                    let here = c.query(&mut q);
+                    *stmt = q.stmt;
+                    here
+                }
+                Kind::Select(q) | Kind::Operators(q) | Kind::Columns(q) | Kind::Order(q) => {
+                    c.query(q)
+                }
+                Kind::Operator(q, op)
+                | Kind::Sources(q, op)
+                | Kind::Expressions(q, op, _)
+                | Kind::ForUpdate(q, op)
+                | Kind::DcsFilters(q, op) => c.operator(q, op),
+                Kind::Column(q, i) | Kind::ColumnFields(q, i) => c.column(q, i),
+                Kind::OrderItem(q, i) => c.order(q, i),
+                _ => true,
+            }),
+        };
+        if !here {
+            n.kind = Kind::Gone;
+        }
+        n
+    }
+
+    fn now(&self) -> CallResult<Node> {
+        let n = self.current();
+        if matches!(n.kind, Kind::Gone) {
+            return Err(ni(self.type_name(), "обращение к удалённому элементу"));
+        }
+        Ok(n)
     }
 
     fn same_state(&self, other: &Node) -> bool {
@@ -262,11 +355,12 @@ impl Node {
             Kind::Source(_) => t.source,
             Kind::Table(c) => {
                 let table = self.state.model.try_borrow().ok().and_then(|m| {
-                    let sq = view::select_query(&m, &c.q).ok()?;
-                    let op = sq.operators.get(c.op)?;
+                    let sq = view::select_query(&m, &c.q()).ok()?;
+                    let op = sq.operators.get(c.op())?;
                     let s = find(&op.sources, &c.name.borrow())?;
                     Some(match &s.table {
                         Table::Subquery(_) => t.nested,
+                        Table::Param(_) => t.temp,
                         t2 if t2.is_temp() => t.temp,
                         _ => t.table,
                     })
@@ -281,6 +375,10 @@ impl Node {
             Kind::Order(_) => t.order,
             Kind::OrderItem(..) => t.order_item,
             Kind::ForUpdate(..) => t.for_update,
+            Kind::ColumnFields(..) => t.column_fields,
+            Kind::DcsFilters(..) => t.dcs_filters,
+            Kind::DcsFilter(_) => t.dcs_filter,
+            Kind::Gone => None,
         }
     }
 
@@ -344,8 +442,8 @@ impl Node {
                     .collect())
             }
             Kind::Joins(c) => {
-                let rights = self.query(&c.q, |sq| {
-                    let o = sq.operators.get(c.op)?;
+                let rights = self.query(&c.q(), |sq| {
+                    let o = sq.operators.get(c.op())?;
                     let s = find(&o.sources, &c.name.borrow())?;
                     Some(
                         s.joins
@@ -357,93 +455,54 @@ impl Node {
                 Ok(rights
                     .iter()
                     .flat_map(|(r, n)| {
-                        let cell = self.state.alias(&c.q, c.op, r);
+                        let cell = self.state.alias(&c.q(), c.op(), r);
                         (0..*n).map(move |k| (cell.clone(), k))
                     })
                     .map(|(cell, k)| self.child(Kind::Join(c.clone(), cell, k)))
                     .collect())
             }
             Kind::Expressions(q, op, list) => {
-                let v = self.view(q, *op)?;
-                let columns = self.field_columns(q, *op)?;
-                let model = self.state.model.try_borrow().ok();
-                let depth = model.as_ref().map_or(0, |m| m.max_depth);
-                let aggs: (Vec<bool>, Vec<bool>) = model
-                    .as_ref()
-                    .and_then(|m| {
-                        let sq = view::select_query(m, q).ok()?;
-                        let o = sq.operators.get(*op)?;
-                        Some(query_syntax::with_deep_stack(depth, || match list {
-                            List::Fields => o
-                                .fields
-                                .iter()
-                                .map(|it| match &it.kind {
-                                    ast::ItemKind::Expr(e) => has_aggregate(e),
-                                    _ => false,
-                                })
-                                .collect(),
-                            List::Filter => o
-                                .filter
-                                .iter()
-                                .chain(o.having.iter())
-                                .map(has_aggregate)
-                                .collect(),
-                            List::Group => Vec::new(),
-                        }))
-                        .map(|a: Vec<bool>| {
-                            (
-                                a,
-                                o.filter
-                                    .iter()
-                                    .chain(o.having.iter())
-                                    .map(is_or)
-                                    .collect::<Vec<_>>(),
-                            )
-                        })
-                    })
-                    .unwrap_or_default();
-                let (aggs, ors) = aggs;
-                drop(model);
-                let items: Vec<(String, Option<bool>)> = match list {
-                    List::Fields => columns
-                        .iter()
-                        .filter_map(|&c| {
-                            let r = v.tabs.fields.get(c)?;
-                            Some((r.expr_text.clone(), aggs.get(c).copied()))
-                        })
-                        .collect(),
-                    List::Filter => v
-                        .tabs
-                        .conditions
-                        .filter
-                        .into_iter()
-                        .chain(v.tabs.conditions.having)
-                        .enumerate()
-                        .map(|(i, r)| {
-                            let text = if ors.get(i).copied().unwrap_or(false)
-                                && !r.text.starts_with('(')
-                            {
-                                format!("({})", r.text)
-                            } else {
-                                r.text
-                            };
-                            (text, aggs.get(i).copied())
-                        })
-                        .collect(),
-                    List::Group => v
-                        .tabs
-                        .group
-                        .rows
-                        .into_iter()
-                        .map(|r| (r.text, None))
-                        .collect(),
-                };
-                Ok(items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (t, a))| {
-                        let column = columns.get(i).filter(|_| *list == List::Fields);
-                        QueryExpression::placed(t, *a, column.map(|c| self.field_place(q, *op, *c)))
+                let rows = self.read(|m| {
+                    let o = view::select_query(m, q).ok()?.operators.get(*op)?;
+                    let script = m.script;
+                    Some(query_syntax::with_deep_stack(m.max_depth, || match list {
+                        List::Fields => o
+                            .listed()
+                            .iter()
+                            .filter_map(|l| {
+                                let (it, column) = match l {
+                                    Listed::Column(c) => (o.fields.get(*c)?, Some(*c)),
+                                    Listed::Displaced(it) => (it, None),
+                                };
+                                let agg =
+                                    matches!(&it.kind, ast::ItemKind::Expr(e) if has_aggregate(e));
+                                Some((view::item_text(it, script), Some(agg), column))
+                            })
+                            .collect::<Vec<_>>(),
+                        List::Filter => o
+                            .filter
+                            .iter()
+                            .chain(&o.having)
+                            .map(|e| {
+                                let mut text = view::expr_text(e, script);
+                                if is_or(e) && !text.starts_with('(') {
+                                    text = format!("({text})");
+                                }
+                                (text, Some(has_aggregate(e)), None)
+                            })
+                            .collect(),
+                        List::Group => view::group_texts(o.group.as_ref(), script)
+                            .into_iter()
+                            .map(|(_, text)| (text, None, None))
+                            .collect(),
+                    }))
+                })?;
+                Ok(rows
+                    .into_iter()
+                    .map(|(text, agg, column)| {
+                        let place =
+                            (*list == List::Fields).then(|| self.field_place(q, *op, column));
+                        QueryExpression::placed(&text, agg, place)
                     })
                     .collect())
             }
@@ -453,6 +512,7 @@ impl Node {
                     .map(|i| self.child(Kind::Column(q.clone(), i)))
                     .collect())
             }
+            Kind::ColumnFields(q, i) => self.column_fields(q, *i),
             Kind::Order(q) => {
                 let n = self.query(q, |sq| Some(sq.order.len()))?;
                 Ok((0..n)
@@ -464,6 +524,12 @@ impl Node {
                 Ok(v.for_update
                     .iter()
                     .map(|t| Value::from(t.as_str()))
+                    .collect())
+            }
+            Kind::DcsFilters(q, op) => {
+                let n = self.query(q, |sq| Some(filter::items(sq.operators.get(*op)?).count()))?;
+                Ok((0..n)
+                    .map(|i| self.child(Kind::DcsFilter(self.state.filter_cell(q, *op, i))))
                     .collect())
             }
             _ => Err(ni(self.type_name(), "Для Каждого")),
@@ -481,6 +547,8 @@ impl Node {
                 | Kind::Columns(_)
                 | Kind::Order(_)
                 | Kind::ForUpdate(..)
+                | Kind::DcsFilters(..)
+                | Kind::ColumnFields(..)
         )
     }
 
@@ -494,28 +562,40 @@ impl Node {
 
     fn index_of(&self, ex: &mut Execution, a: Option<&Arg>) -> CallResult<Value> {
         let v = arg_value(ex, a)?;
-        if let (Kind::Expressions(q, op, List::Fields), Value::Object(o)) = (&self.kind, &v)
+        if let (Kind::Expressions(_, _, List::Fields) | Kind::ColumnFields(..), Value::Object(o)) =
+            (&self.kind, &v)
             && let Some(p) = o
                 .as_any()
                 .downcast_ref::<QueryExpression>()
                 .and_then(QueryExpression::place)
         {
-            let here = Rc::ptr_eq(&p.state, &self.state) && p.query == *q && p.op == *op;
-            let pos = self
-                .field_columns(q, *op)?
-                .iter()
-                .position(|c| *c == p.column);
+            let pos = if Rc::ptr_eq(&p.state, &self.state) {
+                self.field_index(p)?
+            } else {
+                None
+            };
             return Ok(Value::from(
-                pos.filter(|_| here)
-                    .and_then(|p| i64::try_from(p).ok())
-                    .unwrap_or(-1),
+                pos.and_then(|p| i64::try_from(p).ok()).unwrap_or(-1),
             ));
+        }
+        if let Kind::DcsFilters(q, op) = &self.kind {
+            let n = node_of(&v);
+            let at = match n.as_ref().map(|n| &n.kind) {
+                Some(Kind::DcsFilter(c)) => match &*c.place.borrow() {
+                    Place::At(i) if c.is(q, *op) => i64::try_from(*i).ok(),
+                    _ => None,
+                },
+                Some(Kind::Gone) => None,
+                _ => return Err(type_mismatch(1).into()),
+            };
+            let here = n.is_some_and(|n| self.same_state(&n));
+            return Ok(Value::from(at.filter(|_| here).unwrap_or(-1)));
         }
         let items = self.items()?;
         let pos = match node_of(&v) {
-            Some(n) if self.same_state(n) => items
+            Some(n) if self.same_state(&n) => items
                 .iter()
-                .position(|it| node_of(it).is_some_and(|x| x.same_place(n))),
+                .position(|it| node_of(it).is_some_and(|x| x.same_place(&n))),
             _ => None,
         };
         Ok(Value::from(
@@ -523,9 +603,96 @@ impl Node {
         ))
     }
 
+    fn order_of(&self, q: &QueryRef, text: &str) -> CallResult<Option<usize>> {
+        let mode = self.read(|m| Some(m.mode))?;
+        let Ok(tree) = query_syntax::parse_expr(text, mode) else {
+            return Ok(None);
+        };
+        self.read(|m| {
+            let sq = view::select_query(m, q).ok()?;
+            let depth = m.max_depth.max(tree.max_depth);
+            Some(query_syntax::with_deep_stack(depth, || {
+                let key = |e: &ast::Expr| fold_name(&view::expr_text(e, m.script));
+                let want = key(&tree.expr);
+                sq.order.iter().position(|o| key(&o.expr) == want)
+            }))
+        })
+    }
+
+    fn check_renamed(&self, q: &QueryRef, column: usize, to: &str) -> CallResult<()> {
+        let old = self
+            .view(q, 0)?
+            .tabs
+            .fields
+            .get(column)
+            .and_then(|f| f.alias.clone());
+        let Some(key) = old.map(|o| fold_name(&o)).filter(|o| *o != fold_name(to)) else {
+            return Ok(());
+        };
+        let named = self.read(|m| {
+            let sq = view::select_query(m, q).ok()?;
+            Some(query_syntax::with_deep_stack(m.max_depth, || {
+                let is = |a: &Option<ast::Alias>| {
+                    a.as_ref().is_some_and(|a| fold_name(&a.name.text) == key)
+                };
+                let totals = sq.totals.as_ref().is_some_and(|t| {
+                    t.items.iter().any(|i| is(&i.alias))
+                        || t.points.iter().any(|p| match p {
+                            ast::ControlPoint::Overall(_) => false,
+                            ast::ControlPoint::Field { expr, alias, .. } => {
+                                is(alias) || leads_with(expr, &key)
+                            }
+                        })
+                });
+                let blocks = sq
+                    .dcs
+                    .iter()
+                    .chain(sq.operators.iter().flat_map(|o| &o.dcs))
+                    .filter_map(|b| match &b.kind {
+                        ast::DcsKind::Select(l)
+                        | ast::DcsKind::OrderBy(l)
+                        | ast::DcsKind::GroupBy(l)
+                        | ast::DcsKind::Totals(l) => Some(l),
+                        ast::DcsKind::Where(_) | ast::DcsKind::Characteristics(_) => None,
+                    })
+                    .flat_map(|l| &l.items)
+                    .any(|i| is(&i.alias) || leads_with(&i.expr, &key));
+                totals || blocks
+            }))
+        })?;
+        if named {
+            return Err(ni(
+                self.type_name(),
+                "Псевдоним: колонка названа в контрольной точке итогов или в блоке {…}",
+            ));
+        }
+        Ok(())
+    }
+
+    fn field_index(&self, p: &FieldPlace) -> CallResult<Option<usize>> {
+        let (q, op, column) = match p.now() {
+            FieldAt::Column(q, op, column) => (q, op, column),
+            FieldAt::Gone => return Ok(None),
+            FieldAt::Displaced => {
+                return Err(ni(
+                    self.type_name(),
+                    "Индекс: поле, место которого в колонке заняло другое",
+                ));
+            }
+        };
+        match &self.kind {
+            Kind::Expressions(at, oi, _) if *at == q && *oi == op => self.query(&q, |sq| {
+                let listed = sq.operators.get(op)?.listed();
+                Some(listed.iter().position(|l| *l == Listed::Column(column)))
+            }),
+            Kind::ColumnFields(at, i) if *at == q && *i == column => Ok(Some(op)),
+            _ => Ok(None),
+        }
+    }
+
     fn same_place(&self, o: &Node) -> bool {
         let alias_eq = |a: &AliasCell, b: &AliasCell| {
-            a.q == b.q && a.op == b.op && fold_name(&a.name.borrow()) == fold_name(&b.name.borrow())
+            b.is(&a.q(), a.op()) && fold_name(&a.name.borrow()) == fold_name(&b.name.borrow())
         };
         match (&self.kind, &o.kind) {
             (Kind::Select(a), Kind::Select(b)) => a == b,
@@ -562,34 +729,106 @@ impl Node {
         }
     }
 
-    fn field_columns(&self, q: &QueryRef, op: usize) -> CallResult<Vec<usize>> {
-        self.query(q, |sq| {
-            let o = sq.operators.get(op)?;
-            Some(
-                o.fields
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, it)| !is_null_filler(it))
-                    .map(|(i, _)| i)
-                    .collect(),
-            )
-        })
+    fn column_fields(&self, q: &QueryRef, i: usize) -> CallResult<Vec<Value>> {
+        let depth = self.read(|m| Some(m.max_depth))?;
+        let marks = self.query(q, |sq| {
+            sq.operators
+                .iter()
+                .map(|o| {
+                    let it = o.fields.get(i)?;
+                    Some(match &it.kind {
+                        ast::ItemKind::Expr(e) => {
+                            let agg = query_syntax::with_deep_stack(depth, || has_aggregate(e));
+                            Some((o.sets(i), agg))
+                        }
+                        _ => None,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()
+        })?;
+        let mut out = Vec::with_capacity(marks.len());
+        for (op, mark) in marks.into_iter().enumerate() {
+            let (set, aggregate) =
+                mark.ok_or_else(|| ni("КолонкаСхемыЗапроса", "Поля: вложенная таблица"))?;
+            out.push(if set {
+                QueryExpression::placed(
+                    &self.field_text(q, op, i)?,
+                    Some(aggregate),
+                    Some(self.field_place(q, op, Some(i))),
+                )
+            } else {
+                Value::Undefined
+            });
+        }
+        Ok(out)
     }
 
-    fn field_place(&self, q: &QueryRef, op: usize, column: usize) -> FieldPlace {
+    fn set_column_field(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let Kind::ColumnFields(q, column) = &self.kind else {
+            return Err(ni(self.type_name(), "Set"));
+        };
+        let number = arg_value(ex, args.first())?;
+        if !matches!(number, Value::Number(_)) {
+            return Err(type_mismatch(1).into());
+        }
+        let number = arg_i64(ex, Some(&Arg::Val(number)), 1)?;
+        let (mut from, mut expr) = (None, None);
+        match arg_value(ex, args.get(1))? {
+            Value::Undefined => {}
+            Value::Object(o) => {
+                let Some(e) = o.as_any().downcast_ref::<QueryExpression>() else {
+                    return Err(HostError::key(msg::PROPERTY_TYPE_MISMATCH).into());
+                };
+                if let Some(p) = e.place() {
+                    let own = Rc::ptr_eq(&p.state, &self.state);
+                    match p.now() {
+                        FieldAt::Column(of, op, c)
+                            if own && of == *q && i64::try_from(op) == Ok(number) =>
+                        {
+                            from = Some(c);
+                        }
+                        FieldAt::Column(of, op, c) => expr = Some(p.state.field_text(&of, op, c)?),
+                        FieldAt::Displaced => {
+                            return Err(ni(
+                                self.type_name(),
+                                "Установить: поле, место которого в колонке заняло другое",
+                            ));
+                        }
+                        FieldAt::Gone => expr = Some(e.text()),
+                    }
+                }
+            }
+            _ => return Err(HostError::key(msg::PROPERTY_TYPE_MISMATCH).into()),
+        }
+        let Some(op) = usize::try_from(number)
+            .ok()
+            .filter(|n| self.items().is_ok_and(|l| *n < l.len()))
+        else {
+            return Ok(Value::Undefined);
+        };
+        let set = Op::SetCell {
+            q: top(q),
+            op,
+            column: *column,
+            from,
+            expr: expr.clone(),
+        };
+        self.apply(ex, set, expr.as_deref())?;
+        Ok(Value::Undefined)
+    }
+
+    fn field_text(&self, q: &QueryRef, op: usize, column: usize) -> CallResult<String> {
+        self.state.field_text(q, op, column)
+    }
+
+    fn field_place(&self, q: &QueryRef, op: usize, column: Option<usize>) -> FieldPlace {
         FieldPlace {
             state: self.state.clone(),
             query: q.clone(),
             op,
             column,
+            since: self.state.now(),
         }
-    }
-
-    fn field_column(&self, q: &QueryRef, op: usize, i: usize) -> CallResult<usize> {
-        self.field_columns(q, op)?
-            .get(i)
-            .copied()
-            .ok_or_else(|| range().into())
     }
 
     fn count(&self) -> CallResult<Value> {
@@ -618,13 +857,85 @@ impl Node {
         name: &str,
         args: &mut [Arg],
     ) -> CallResult<Value> {
+        if matches!(self.kind, Kind::ColumnFields(..)) {
+            return match name {
+                "Count" => self.count(),
+                "Get" => {
+                    let v = arg_value(ex, args.first())?;
+                    if !matches!(v, Value::Number(_)) {
+                        return Err(type_mismatch(1).into());
+                    }
+                    let i = usize::try_from(arg_i64(ex, Some(&Arg::Val(v)), 1)?).ok();
+                    Ok(i.and_then(|i| self.items().ok()?.into_iter().nth(i))
+                        .unwrap_or_default())
+                }
+                "IndexOf" => self.index_of(ex, args.first()),
+                "Set" => self.set_column_field(ex, args),
+                _ => Err(ni(self.type_name(), name)),
+            };
+        }
         match name {
             "Count" => return self.count(),
+            "Get" if matches!(self.kind, Kind::DcsFilters(..)) => {
+                let i = index_arg(ex, args.first(), 1)?;
+                return Ok(self.items()?.into_iter().nth(i).unwrap_or(Value::Undefined));
+            }
             "Get" => return self.get_item(ex, args.first()),
             "IndexOf" => return self.index_of(ex, args.first()),
             _ => {}
         }
         match (&self.kind, name) {
+            (
+                Kind::Sources(..)
+                | Kind::Joins(_)
+                | Kind::Expressions(_, _, List::Filter | List::Group)
+                | Kind::Columns(_)
+                | Kind::Order(_),
+                "Clear",
+            ) => {
+                let mut left = self.items()?.len();
+                while left > 0 {
+                    self.call_collection(ex, "Delete", &mut [Arg::Val(Value::from(0i64))])?;
+                    let now = self.items()?.len();
+                    if now >= left {
+                        return Err(ni(self.type_name(), "Очистить: поле выборки без агрегата"));
+                    }
+                    left = now;
+                }
+                if let Kind::Sources(q, op) = &self.kind {
+                    let filter = Node {
+                        kind: Kind::Expressions(q.clone(), *op, List::Filter),
+                        ..self.clone()
+                    };
+                    for _ in 0..filter.items()?.len() {
+                        let first = Op::RemoveCondition {
+                            q: top(q),
+                            op: *op,
+                            index: 0,
+                        };
+                        self.apply(ex, first, None)?;
+                    }
+                    self.apply(ex, Op::ClearFields { q: top(q), op: *op }, None)?;
+                }
+                if let Kind::Columns(q) = &self.kind {
+                    let operators = Node {
+                        kind: Kind::Operators(q.clone()),
+                        ..self.clone()
+                    };
+                    for op in 0..operators.items()?.len() {
+                        self.apply(ex, Op::ClearFields { q: top(q), op }, None)?;
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            (Kind::Batch, "Clear") => {
+                let old = self.items()?.len();
+                self.apply(ex, Op::AddSelect { at: None }, None)?;
+                for _ in 0..old {
+                    self.apply(ex, Op::RemoveStmt { stmt: 0 }, None)?;
+                }
+                Ok(Value::Undefined)
+            }
             (Kind::Batch, "Add") => {
                 let drop = match args.first() {
                     None => false,
@@ -674,11 +985,65 @@ impl Node {
                 Ok(Value::Undefined)
             }
             (Kind::Operators(q), "Add") => {
-                self.apply(ex, Op::AddOperator { q: top(q) }, None)?;
+                let source = match args.first() {
+                    None => Value::Undefined,
+                    Some(a) => arg_value(ex, Some(a))?,
+                };
+                match (&source, node_of(&source)) {
+                    (_, Some(n)) if matches!(n.kind, Kind::Gone) => {
+                        return Err(ni(self.type_name(), "Добавить: удалённый оператор"));
+                    }
+                    (Value::Undefined, _) => {
+                        self.apply(ex, Op::AddOperator { q: top(q) }, None)?;
+                    }
+                    (_, Some(n)) if matches!(n.kind, Kind::Operator(..)) => {
+                        if let Kind::Operator(from, op) = &n.kind {
+                            self.state
+                                .copy_operator(ex, &top(q), &n.state, &top(from), *op)?;
+                        }
+                    }
+                    _ => return Err(type_mismatch(1).into()),
+                }
                 self.items()?.pop().ok_or_else(|| range().into())
+            }
+            (Kind::Operators(q), "Clear") => {
+                if self.items()?.len() > 1 {
+                    self.apply(ex, Op::KeepLastOperator { q: top(q) }, None)?;
+                }
+                Ok(Value::Undefined)
+            }
+            (Kind::Operators(q), "Move" | "MoveTo") => {
+                let i = self.element_index(ex, args.first(), 1)?;
+                let to = if name == "Move" {
+                    let off = arg_i64(ex, args.get(1), 2)?;
+                    i64::try_from(i)
+                        .ok()
+                        .and_then(|i| i.checked_add(off))
+                        .and_then(|t| usize::try_from(t).ok())
+                        .ok_or_else(|| value_mismatch(2))?
+                } else {
+                    index_arg(ex, args.get(1), 2)?
+                };
+                if to >= self.items()?.len() {
+                    return Err(value_mismatch(2).into());
+                }
+                self.apply(
+                    ex,
+                    Op::MoveOperator {
+                        q: top(q),
+                        op: i,
+                        to,
+                    },
+                    None,
+                )?;
+                Ok(Value::Undefined)
             }
             (Kind::Operators(q), "Delete") => {
                 let i = self.element_index(ex, args.first(), 1)?;
+                let n = self.items()?.len();
+                if n == 1 || i >= n {
+                    return Ok(Value::Undefined);
+                }
                 self.apply(ex, Op::RemoveOperator { q: top(q), op: i }, None)?;
                 Ok(Value::Undefined)
             }
@@ -690,7 +1055,10 @@ impl Node {
                     _ => {
                         let i = self.element_index(ex, Some(&Arg::Val(v)), 1)?;
                         let items = self.items()?;
-                        match items.get(i).and_then(node_of).map(|n| &n.kind) {
+                        if i >= items.len() {
+                            return Ok(Value::Undefined);
+                        }
+                        match items.get(i).and_then(node_of).map(|n| n.kind) {
                             Some(Kind::Source(c)) => c.name.borrow().clone(),
                             _ => return Err(range().into()),
                         }
@@ -736,7 +1104,7 @@ impl Node {
             },
             (Kind::Joins(c), "Add") => {
                 let v = arg_value(ex, args.first())?;
-                let right = match (&v, node_of(&v).map(|n| &n.kind)) {
+                let right = match (&v, node_of(&v).map(|n| n.kind)) {
                     (Value::String(s), _) => s.to_string_lossy(),
                     (_, Some(Kind::Source(r) | Kind::Table(r))) => r.name.borrow().clone(),
                     _ => return Err(type_mismatch(1).into()),
@@ -757,8 +1125,8 @@ impl Node {
                 self.apply(
                     ex,
                     Op::AddJoin {
-                        q: c.q.clone(),
-                        op: c.op,
+                        q: c.q(),
+                        op: c.op(),
                         left,
                         right: right.clone(),
                         kind: JoinType::Left,
@@ -771,7 +1139,7 @@ impl Node {
             (Kind::Joins(c), "Delete") => {
                 let i = self.element_index(ex, args.first(), 1)?;
                 let items = self.items()?;
-                let right = match items.get(i).and_then(node_of).map(|n| &n.kind) {
+                let right = match items.get(i).and_then(node_of).map(|n| n.kind) {
                     Some(Kind::Join(_, r, _)) => r.name.borrow().clone(),
                     _ => return Err(range().into()),
                 };
@@ -789,8 +1157,8 @@ impl Node {
                 self.apply(
                     ex,
                     Op::RemoveJoin {
-                        q: c.q.clone(),
-                        op: c.op,
+                        q: c.q(),
+                        op: c.op(),
                         right,
                     },
                     None,
@@ -798,29 +1166,37 @@ impl Node {
                 Ok(Value::Undefined)
             }
             (Kind::Expressions(q, op, list), "Add") => {
+                if *list == List::Fields
+                    && let Value::Object(o) = arg_value(ex, args.first())?
+                    && o.as_any().is::<QueryExpression>()
+                {
+                    return Err(type_mismatch(1).into());
+                }
                 let text = arg_text(ex, args.first(), 1)?;
-                let place = match list {
-                    List::Fields => {
-                        let column = self.query(q, |sq| {
-                            let fields = &sq.operators.get(*op)?.fields;
-                            Some(
-                                fields
-                                    .iter()
-                                    .position(is_null_filler)
-                                    .unwrap_or(fields.len()),
-                            )
-                        })?;
-                        Some(self.field_place(q, *op, column))
+                let column = match (list, args.get(1)) {
+                    (_, None | Some(Arg::Omitted)) => None,
+                    (List::Fields, Some(a)) => {
+                        let v = arg_value(ex, Some(a))?;
+                        if !matches!(v, Value::Number(_)) {
+                            return Err(type_mismatch(2).into());
+                        }
+                        match arg_i64(ex, Some(&Arg::Val(v)), 2)? {
+                            -1 => None,
+                            n => Some(usize::try_from(n).map_err(|_| {
+                                ni("ВыраженияСхемыЗапроса", "Добавить: номер колонки меньше -1")
+                            })?),
+                        }
                     }
-                    List::Filter | List::Group => None,
+                    _ => return Err(HostError::key("bsl:IDS_RTE_PARAMS_TOOMANY").into()),
                 };
-                let (q, op) = (top(q), *op);
+                let (qr, q, op) = (q, top(q), *op);
                 let o = match list {
                     List::Fields => Op::AddField {
                         q,
                         op,
                         expr: text.clone(),
                         alias: None,
+                        column,
                     },
                     List::Filter => Op::AddCondition {
                         q,
@@ -834,19 +1210,18 @@ impl Node {
                     },
                 };
                 self.apply(ex, o, Some(&text))?;
-                let Some(place) = place else {
+                if *list != List::Fields {
                     return Ok(Value::Undefined);
-                };
-                let shown = self
-                    .view(&place.query, place.op)?
-                    .tabs
-                    .fields
-                    .get(place.column)
-                    .map(|r| r.expr_text.clone());
+                }
+                let column =
+                    self.query(qr, |sq| match sq.operators.get(op)?.listed().last()? {
+                        Listed::Column(c) => Some(*c),
+                        Listed::Displaced(_) => None,
+                    })?;
                 Ok(QueryExpression::placed(
-                    &shown.unwrap_or(text),
+                    &self.field_text(qr, op, column)?,
                     None,
-                    Some(place),
+                    Some(self.field_place(qr, op, Some(column))),
                 ))
             }
             (Kind::Expressions(q, op, list), "Set") => {
@@ -854,10 +1229,10 @@ impl Node {
                 let text = arg_text(ex, args.get(1), 2)?;
                 let (q, op) = (top(q), *op);
                 let o = match list {
-                    List::Fields => Op::SetField {
-                        q: q.clone(),
+                    List::Fields => Op::SetListed {
+                        q,
                         op,
-                        column: self.field_column(&q, op, i)?,
+                        index: i,
                         expr: text.clone(),
                     },
                     List::Filter => Op::SetCondition {
@@ -875,27 +1250,77 @@ impl Node {
             }
             (Kind::Expressions(q, op, list), "Delete") => {
                 let i = index_arg(ex, args.first(), 1)?;
+                if *list == List::Fields && i >= self.items()?.len() {
+                    return Ok(Value::Undefined);
+                }
                 let (q, op) = (top(q), *op);
                 let o = match list {
-                    List::Fields => Op::RemoveField {
-                        column: self.field_column(&q, op, i)?,
-                        q,
-                        op,
-                    },
+                    List::Fields => Op::RemoveListed { q, op, index: i },
                     List::Filter => Op::RemoveCondition { q, op, index: i },
                     List::Group => Op::RemoveGroup { q, op, index: i },
                 };
                 self.apply(ex, o, None)?;
                 Ok(Value::Undefined)
             }
+            (Kind::Expressions(q, op, List::Fields), "Clear") => {
+                self.apply(ex, Op::ClearFields { q: top(q), op: *op }, None)?;
+                Ok(Value::Undefined)
+            }
+            (Kind::DcsFilters(q, op), "Add") => self.add_dcs_filter(ex, q, *op, args),
+            (Kind::DcsFilters(q, op), "Delete") => {
+                let i = index_arg(ex, args.first(), 1)?;
+                self.state.remove_filter_item(q, *op, i)?;
+                Ok(Value::Undefined)
+            }
+            (Kind::DcsFilters(q, op), "Clear") => {
+                for _ in 0..self.items()?.len() {
+                    self.state.remove_filter_item(q, *op, 0)?;
+                }
+                Ok(Value::Undefined)
+            }
+            (Kind::DcsFilters(..), "Find") => {
+                let v = arg_value(ex, args.first())?;
+                if !matches!(v, Value::String(_)) {
+                    return Err(type_mismatch(1).into());
+                }
+                let sought = arg_str(ex, Some(&Arg::Val(v)))?.to_string_lossy();
+                let (mode, script) = self.read(|m| Some((m.mode, m.script)))?;
+                let Ok(tree) = query_syntax::parse_expr(&sought, mode) else {
+                    return Ok(Value::Undefined);
+                };
+                let depth = tree.max_depth;
+                let want = query_syntax::with_deep_stack(depth, move || {
+                    let it = filter::item(tree.expr.clone(), false, None);
+                    drop(tree);
+                    fold_name(&filter::text(&it, script, depth))
+                });
+                for it in self.items()? {
+                    if let Some(Kind::DcsFilter(c)) = node_of(&it).map(|n| n.kind)
+                        && fold_name(&self.state.filter_item(&c, filter::text)?) == want
+                    {
+                        return Ok(it);
+                    }
+                }
+                Ok(Value::Undefined)
+            }
             (Kind::Columns(q), "Find") => {
                 if let Value::Object(o) = arg_value(ex, args.first())?
                     && let Some(e) = o.as_any().downcast_ref::<QueryExpression>()
                 {
-                    let column = e
+                    let at = e
                         .place()
-                        .filter(|p| Rc::ptr_eq(&p.state, &self.state) && p.query == *q)
-                        .map(|p| p.column);
+                        .filter(|p| Rc::ptr_eq(&p.state, &self.state))
+                        .map(FieldPlace::now);
+                    let column = match at {
+                        Some(FieldAt::Column(of, _, i)) => (of == *q).then_some(i),
+                        Some(FieldAt::Displaced) => {
+                            return Err(ni(
+                                self.type_name(),
+                                "Найти: поле, место которого в колонке заняло другое",
+                            ));
+                        }
+                        Some(FieldAt::Gone) | None => None,
+                    };
                     return Ok(
                         column.map_or(Value::Undefined, |i| self.child(Kind::Column(q.clone(), i)))
                     );
@@ -948,6 +1373,7 @@ impl Node {
             }
             (Kind::Order(q), "Add") => {
                 let text = arg_text(ex, args.first(), 1)?;
+                let before = self.query(q, |sq| Some(sq.order.len()))?;
                 self.apply(
                     ex,
                     Op::AddOrder {
@@ -957,7 +1383,19 @@ impl Node {
                     },
                     Some(&text),
                 )?;
-                self.items()?.pop().ok_or_else(|| range().into())
+                let after = self.query(q, |sq| Some(sq.order.len()))?;
+                let at = if after > before {
+                    after.checked_sub(1)
+                } else {
+                    self.order_of(q, &text)?
+                };
+                let at = at.ok_or_else(|| {
+                    ni(
+                        self.type_name(),
+                        "Добавить: элемент порядка с этим выражением не найден",
+                    )
+                })?;
+                Ok(self.child(Kind::OrderItem(q.clone(), at)))
             }
             (Kind::Order(q), "Delete") => {
                 let i = self.element_index(ex, args.first(), 1)?;
@@ -988,6 +1426,53 @@ impl Node {
         }
     }
 
+    fn add_dcs_filter(
+        &self,
+        ex: &mut Execution,
+        q: &QueryRef,
+        op: usize,
+        args: &mut [Arg],
+    ) -> CallResult<Value> {
+        let text = arg_text(ex, args.first(), 1)?;
+        if text.is_empty() {
+            return Ok(Value::Undefined);
+        }
+        let mode = self.read(|m| Some(m.mode))?;
+        let script = self.read(|m| Some(m.script))?;
+        let mut tree = query_syntax::parse_expr(&text, mode)
+            .map_err(|e| super::op_error(ex, OpError::Expr(e), Some(&text), script))?;
+        let added = tree.max_depth;
+        let null = ast::Expr {
+            kind: ast::ExprKind::Lit(ast::Lit::Null),
+            span: query_syntax::Span { start: 0, end: 0 },
+        };
+        let e = std::mem::replace(&mut tree.expr, null);
+        let e = query_syntax::with_deep_stack(added, || filter::without_aggregate(e));
+        if let ast::ExprKind::Path(p) = &e.kind
+            && let [one] = p.parts.as_slice()
+            && self.query(q, |sq| {
+                let key = fold_name(&one.text);
+                Some(sq.names.iter().flatten().any(|n| fold_name(n) == key))
+            })?
+        {
+            return Err(ni(self.type_name(), "Добавить: имя колонки запроса"));
+        }
+        let star = self.state.is_reference(ex, q, op, &e, &text)?;
+        let i = self.query(q, |sq| Some(filter::items(sq.operators.get(op)?).count()))?;
+        {
+            let mut m = self
+                .state
+                .model
+                .try_borrow_mut()
+                .map_err(|_| super::busy())?;
+            m.max_depth = m.max_depth.max(added);
+            let o = query_builder::ops::operator_mut(&mut m, q, op).map_err(|_| range())?;
+            let name = filter::new_name(o, &e, script);
+            filter::push(o, filter::item(e, star, name));
+        }
+        Ok(self.child(Kind::DcsFilter(self.state.filter_cell(q, op, i))))
+    }
+
     fn add_source(
         &self,
         ex: &mut Execution,
@@ -1006,6 +1491,10 @@ impl Node {
             }
         };
         let t = types();
+        let temp = matches!(&first, Value::Type(ty) if Some(*ty) == t.temp.map(TypeId::of_catalog));
+        if !temp && args.get(2).is_some_and(|a| !matches!(a, Arg::Omitted)) {
+            return Err(ni("ИсточникиСхемыЗапроса", "Добавить: третий параметр"));
+        }
         let (o, expr) = match &first {
             Value::String(s) => {
                 let table = s.to_string_lossy();
@@ -1136,6 +1625,22 @@ impl Node {
             (Kind::Operator(q, op), "Group") => {
                 Ok(self.child(Kind::Expressions(q.clone(), *op, List::Group)))
             }
+            (Kind::Operator(q, op), "DataCompositionFilterExpressions") => {
+                Ok(self.child(Kind::DcsFilters(q.clone(), *op)))
+            }
+            (Kind::DcsFilter(c), "Expression") => {
+                let text = self.state.filter_item(c, filter::text)?;
+                Ok(QueryExpression::value(&text, None))
+            }
+            (Kind::DcsFilter(c), "Alias") => {
+                let name = self.state.filter_item(c, |it, _, _| {
+                    it.alias.as_ref().map(|a| a.name.text.to_string())
+                })?;
+                Ok(Value::from(name.unwrap_or_default().as_str()))
+            }
+            (Kind::DcsFilter(c), "UseAttributes") => Ok(Value::Bool(
+                self.state.filter_item(c, |it, _, _| it.star.is_some())?,
+            )),
             (Kind::Operator(q, op), "TablesForUpdate") => {
                 Ok(self.child(Kind::ForUpdate(q.clone(), *op)))
             }
@@ -1167,29 +1672,52 @@ impl Node {
             (Kind::Source(c), "Source") => Ok(self.child(Kind::Table(c.clone()))),
             (Kind::Source(c), "Joins") => Ok(self.child(Kind::Joins(c.clone()))),
             (Kind::Table(c), "Alias") => {
-                let a = self.query(&c.q, |sq| {
-                    find(&sq.operators.get(c.op)?.sources, &c.name.borrow()).map(shown_alias)
+                let a = self.query(&c.q(), |sq| {
+                    find(&sq.operators.get(c.op())?.sources, &c.name.borrow()).map(shown_alias)
                 })?;
                 Ok(Value::from(a.as_str()))
             }
             (Kind::Table(c), "TableName") => {
-                let t = self.query(&c.q, |sq| {
-                    match &find(&sq.operators.get(c.op)?.sources, &c.name.borrow())?.table {
+                let t = self.query(&c.q(), |sq| {
+                    match &find(&sq.operators.get(c.op())?.sources, &c.name.borrow())?.table {
                         Table::Named { path, .. } => Some(path_text(path)),
-                        _ => None,
+                        Table::Param(p) => Some(format!("&{}", p.name.text)),
+                        Table::Subquery(_) => None,
                     }
                 })?;
                 Ok(Value::from(t.as_str()))
             }
+            (Kind::Table(c), "AvailableFields") => {
+                let table = self.query(&c.q(), |sq| {
+                    let source = find(&sq.operators.get(c.op())?.sources, &c.name.borrow())?;
+                    match &source.table {
+                        Table::Named { path, args: None } => {
+                            Some(Some((path_text(path), shown_alias(source).to_string())))
+                        }
+                        _ => Some(None),
+                    }
+                })?;
+                let fields = match table {
+                    Some((table, alias)) => super::available::source_fields(
+                        ex,
+                        &self.state,
+                        c.q().stmt,
+                        &table,
+                        &alias,
+                    )?,
+                    None => None,
+                };
+                fields.ok_or_else(|| ni(self.type_name(), name))
+            }
             (Kind::Table(c), "Query") => {
-                let mut q = c.q.clone();
-                q.nested.push((c.op, c.name.borrow().clone()));
+                let mut q = c.q();
+                q.nested.push((c.op(), c.name.borrow().clone()));
                 self.query(&q, |_| Some(()))?;
                 Ok(self.child(Kind::Select(q)))
             }
             (Kind::Join(l, r, _), "RequiredJoin") => {
-                let optional = self.query(&l.q, |sq| {
-                    let s = find(&sq.operators.get(l.op)?.sources, &l.name.borrow())?;
+                let optional = self.query(&l.q(), |sq| {
+                    let s = find(&sq.operators.get(l.op())?.sources, &l.name.borrow())?;
                     let rk = fold_name(&r.name.borrow());
                     s.joins
                         .iter()
@@ -1200,21 +1728,26 @@ impl Node {
             }
             (Kind::Join(_, r, _), "Source") => Ok(self.child(Kind::Source(r.clone()))),
             (Kind::Join(l, r, k), "Condition") => {
-                let v = self.view(&l.q, l.op)?;
-                let rk = fold_name(&r.name.borrow());
-                let lk = fold_name(&l.name.borrow());
-                let row = v
-                    .tabs
-                    .links
-                    .iter()
-                    .find(|x| fold_name(&x.right) == rk && fold_name(&x.left) == lk)
-                    .ok_or_else(range)?;
-                let text = row.on.get(*k).cloned().unwrap_or_default();
+                let text = self.read(|m| {
+                    let sq = view::select_query(m, &l.q()).ok()?;
+                    let left = find(&sq.operators.get(l.op())?.sources, &l.name.borrow())?;
+                    let rk = fold_name(&r.name.borrow());
+                    let join = left
+                        .joins
+                        .iter()
+                        .find(|j| fold_name(&shown_alias(&j.right)) == rk)?;
+                    Some(query_syntax::with_deep_stack(m.max_depth, || {
+                        join.on
+                            .get(*k)
+                            .map(|c| view::expr_text(&c.expr, m.script))
+                            .unwrap_or_default()
+                    }))
+                })?;
                 Ok(QueryExpression::value(&text, None))
             }
             (Kind::Join(l, r, _), "JoinType") => {
-                let kind = self.query(&l.q, |sq| {
-                    let s = find(&sq.operators.get(l.op)?.sources, &l.name.borrow())?;
+                let kind = self.query(&l.q(), |sq| {
+                    let s = find(&sq.operators.get(l.op())?.sources, &l.name.borrow())?;
                     let rk = fold_name(&r.name.borrow());
                     s.joins
                         .iter()
@@ -1229,6 +1762,7 @@ impl Node {
                 };
                 enum_value(types().join_type, name)
             }
+            (Kind::Column(q, i), "Fields") => Ok(self.child(Kind::ColumnFields(q.clone(), *i))),
             (Kind::Column(q, i), "Alias") => {
                 let v = self.view(q, 0)?;
                 let a = v
@@ -1253,9 +1787,13 @@ impl Node {
                 enum_value(types().order_direction, name)
             }
             (Kind::OrderItem(q, i), "Item") => {
-                let v = self.view(q, 0)?;
-                let row = v.tabs.order.rows.get(*i).ok_or_else(range)?;
-                Ok(QueryExpression::value(&row.expr_text, None))
+                let text = self.read(|m| {
+                    let it = view::select_query(m, q).ok()?.order.get(*i)?;
+                    Some(query_syntax::with_deep_stack(m.max_depth, || {
+                        view::expr_text(&it.expr, m.script)
+                    }))
+                })?;
+                Ok(QueryExpression::value(&text, None))
             }
             _ => Err(ni(self.type_name(), name)),
         }
@@ -1351,14 +1889,14 @@ impl Node {
                 self.apply(
                     ex,
                     Op::SetSourceAlias {
-                        q: c.q.clone(),
-                        op: c.op,
+                        q: c.q(),
+                        op: c.op(),
                         alias: from.clone(),
                         to: to.clone(),
                     },
                     None,
                 )?;
-                self.state.renamed(&c.q, c.op, &from, &to);
+                self.state.renamed(&c.q(), c.op(), &from, &to);
                 Ok(())
             }
             (Kind::Join(..), "RequiredJoin") => {
@@ -1380,8 +1918,8 @@ impl Node {
                 self.apply(
                     ex,
                     Op::SetJoin {
-                        q: l.q.clone(),
-                        op: l.op,
+                        q: l.q(),
+                        op: l.op(),
                         right: r.name.borrow().clone(),
                         kind: None,
                         on: Some(text.clone()),
@@ -1402,8 +1940,8 @@ impl Node {
                 self.apply(
                     ex,
                     Op::SetJoin {
-                        q: l.q.clone(),
-                        op: l.op,
+                        q: l.q(),
+                        op: l.op(),
                         right: r.name.borrow().clone(),
                         kind: Some(kind),
                         on: None,
@@ -1411,8 +1949,30 @@ impl Node {
                     None,
                 )
             }
+            (Kind::DcsFilter(c), "Alias") => {
+                let Value::String(name) = &v else {
+                    return Err(HostError::key(msg::PROPERTY_TYPE_MISMATCH).into());
+                };
+                let name = name.to_string_lossy();
+                self.state.edit_filter_item(c, |it| {
+                    it.alias = (!name.is_empty()).then(|| filter::alias_of(name));
+                })
+            }
+            (Kind::DcsFilter(c), "UseAttributes") => {
+                let mut on = arg_bool(ex, Some(&arg))?;
+                if on {
+                    let (e, text) = self.state.filter_item(c, |it, script, depth| {
+                        (it.expr.clone(), filter::text(it, script, depth))
+                    })?;
+                    on = self.state.is_reference(ex, &c.q(), c.op(), &e, &text)?;
+                }
+                self.state.edit_filter_item(c, |it| {
+                    it.star = on.then_some(query_syntax::Span { start: 0, end: 0 });
+                })
+            }
             (Kind::Column(q, i), "Alias") => {
                 let alias = arg_str(ex, Some(&arg))?.to_string_lossy();
+                self.check_renamed(q, *i, &alias)?;
                 self.apply(
                     ex,
                     Op::SetAlias {
@@ -1465,6 +2025,7 @@ impl Node {
                             mode,
                             script,
                             max_depth: depth,
+                            unlinked: Default::default(),
                         };
                         one.to_text()
                     }))
@@ -1473,6 +2034,25 @@ impl Node {
             }
             "SetQueryText" => {
                 let text = arg_str(ex, args.first())?.to_string_lossy();
+                let mode = self.read(|m| Some(m.mode))?;
+                let parsed = query_builder::parse(&text, mode).ok();
+                if let Some(p) = &parsed
+                    && q.nested.len() + nested_levels(&p.batch) > MAX_NESTED
+                {
+                    return Err(ni(
+                        "ЗапросВыбораСхемыЗапроса",
+                        "УстановитьТекстЗапроса: вложенность запросов больше 100",
+                    ));
+                }
+                if let Some(p) = &parsed
+                    && !matches!(p.batch.as_slice(), [Stmt::Select(_)])
+                {
+                    return Err(HostError::text(
+                        "Ожидается запрос выбора",
+                        "Query for selection is expected",
+                    )
+                    .into());
+                }
                 self.apply(
                     ex,
                     Op::SetQueryText {
@@ -1506,43 +2086,63 @@ impl HostObject for Node {
         if name.is_empty() {
             return Err(self.unavailable(m, false));
         }
-        self.get_prop(ex, name)
+        self.now()?.get_prop(ex, name)
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let name = self.member_name(m, false);
         if name.is_empty() {
             return Err(self.unavailable(m, false));
         }
-        self.set_prop(ex, name, v)
+        self.now()?.set_prop(ex, name, v)
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let name = self.member_name(m, true);
         if name.is_empty() {
             return Err(self.unavailable(m, true));
         }
-        match &self.kind {
-            Kind::Schema => self.call_schema(ex, name, args),
+        let n = self.now()?;
+        match &n.kind {
+            Kind::Schema => n.call_schema(ex, name, args),
             Kind::Select(q) => {
                 let q = q.clone();
-                self.call_select(ex, &q, name, args)
+                n.call_select(ex, &q, name, args)
             }
-            _ => self.call_collection(ex, name, args),
+            _ => n.call_collection(ex, name, args),
         }
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
         if !self.is_collection() {
             return Err(HostError::key(msg::INDEX_OFFBOUND).raw().into());
         }
-        self.get_item(ex, Some(&Arg::Val(key.clone())))
+        let n = self.now()?;
+        if let (Kind::DcsFilters(..), Value::Number(_)) = (&self.kind, key) {
+            let i = arg_i64(ex, Some(&Arg::Val(key.clone())), 1)?;
+            return usize::try_from(i)
+                .ok()
+                .and_then(|i| n.items().ok()?.into_iter().nth(i))
+                .ok_or_else(|| HostError::key(msg::INDEX_OFFBOUND).raw().into());
+        }
+        if matches!(self.kind, Kind::ColumnFields(..)) {
+            let i = match key {
+                Value::Number(_) => arg_i64(ex, Some(&Arg::Val(key.clone())), 1)?,
+                _ => return Err(ni(self.type_name(), "[ключ не число]")),
+            };
+            return usize::try_from(i)
+                .ok()
+                .and_then(|i| n.items().ok()?.into_iter().nth(i))
+                .ok_or_else(|| HostError::key(msg::INDEX_OFFBOUND).raw().into());
+        }
+        n.get_item(ex, Some(&Arg::Val(key.clone())))
     }
     fn iter_len(&self, _: &mut Execution) -> Option<usize> {
         if !self.is_collection() {
             return None;
         }
-        self.items().ok().map(|v| v.len())
+        self.now().ok()?.items().ok().map(|v| v.len())
     }
     fn iter_get(&self, _: &mut Execution, i: usize) -> CallResult<Value> {
-        self.items()?
+        self.now()?
+            .items()?
             .into_iter()
             .nth(i)
             .ok_or_else(|| range().into())

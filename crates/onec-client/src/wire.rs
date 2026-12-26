@@ -45,6 +45,10 @@ pub trait Wire: Send {
     fn base_location(&self) -> Option<&str> {
         None
     }
+
+    fn second(&self) -> Option<Box<dyn Wire>> {
+        None
+    }
 }
 
 impl Wire for HttpTransport {
@@ -77,6 +81,10 @@ impl Wire for HttpTransport {
     fn base_location(&self) -> Option<&str> {
         Some(HttpTransport::base_location(self))
     }
+
+    fn second(&self) -> Option<Box<dyn Wire>> {
+        Some(Box::new(self.another()))
+    }
 }
 
 impl<W: Wire + ?Sized> Wire for Box<W> {
@@ -108,6 +116,10 @@ impl<W: Wire + ?Sized> Wire for Box<W> {
         body: &[u8],
     ) -> Result<Response, SessionError> {
         (**self).exchange_call(method, path, headers, body)
+    }
+
+    fn second(&self) -> Option<Box<dyn Wire>> {
+        (**self).second()
     }
 
     fn set_version(&mut self, build: &str) {

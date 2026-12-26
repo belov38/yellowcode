@@ -2,55 +2,11 @@ exit 0
 --- stdout
 HTTP-сервис запросов и постраничного чтения таблиц (только чтение)
 
-Usage: yellowcode ib serve [OPTIONS] <BASE>
+yellowcode ib serve [OPTIONS] <BASE>
 
-Arguments:
-  <BASE>  Неизменяемая копия базы: каталог или файл 1Cv8.1CD; открывается один раз только для чтения
+  yellowcode ib serve base-copy --listen 127.0.0.1:8080
+Сервис не видит изменений базы после запуска. Работайте с неизменной копией.
+Сверяйте результаты /query с 1С. Возможны расхождения без сообщения об ошибке.
 
-Options:
-      --memory-limit <MEMORY_LIMIT>
-          Общий бюджет памяти: auto или целое число байт (можно с суффиксом B/KiB/MiB/GiB, от 256MiB; по умолчанию переменная YELLOWCODE_MEMORY_LIMIT, иначе auto). В режиме auto — 70% лимита контейнера или памяти хоста (до 16GiB), иначе 1GiB; для УНФ нужно от 1792MiB, для ERP — около 3GiB
-      --platform-build <BUILD>
-          Точная версия эмулируемой платформы (не режим совместимости конфигурации) [default: 8.5.1.1529]
-      --cache-limit <CACHE_LIMIT>
-          Предел кэша страниц; 0 отключает кэш (переменная YELLOWCODE_CACHE_LIMIT)
-      --progress <MODE>
-          Ход работы в stderr: auto — строка на терминале, always — строки для журнала, never — без него (по умолчанию переменная YELLOWCODE_PROGRESS, иначе auto) [possible values: auto, always, never]
-      --query-memory-limit <QUERY_MEMORY_LIMIT>
-          Предел памяти на компиляцию, выполнение, пакет и временные таблицы запроса (переменная YELLOWCODE_QUERY_MEMORY_LIMIT)
-      --result-memory-limit <RESULT_MEMORY_LIMIT>
-          Предел памяти на хранимые результаты всех операторов запроса (переменная YELLOWCODE_RESULT_MEMORY_LIMIT)
-      --response-limit <RESPONSE_LIMIT>
-          Предел размера всего ответа, включая экранирование и схему (переменная YELLOWCODE_RESPONSE_LIMIT)
-      --listen <LISTEN>
-          Адрес HTTP (контроль доступа и TLS — на стороне инфраструктуры) [default: 127.0.0.1:8080]
-      --schema-notes
-          Все замечания о расхождении схемы базы с правилами вместо одной итоговой строки (stderr)
-  -h, --help
-          Print help
-
-Сервис открывает базу один раз и не видит последующих изменений: запускайте его на неизменной копии
-и перезапускайте после её обновления. Запросы выполняются по одному (при занятости — 503).
-
-Эндпоинты:
-  POST /query        — JSON: text (обязательно), params, sessionParams, timeout (по умолчанию 60),
-                       maxRows (по умолчанию 10000), lang (ru|en)
-  GET /table/{kind}  — query-параметры: name (обязательно), limit (1..10000, по умолчанию 1000),
-                       cursor, index, eq (JSON-массив), range (JSON {gt,gte,lt,lte}), order (asc|desc),
-                       posted (true|false), deletionMark (true|false)
-
-Примеры:
-  # Сервис на 127.0.0.1:8080
-  yellowcode ib serve base
-
-  # Другой адрес и порт, 3 ГиБ памяти (конфигурации уровня ERP)
-  yellowcode ib serve base --listen 0.0.0.0:9000 --memory-limit 3GiB
-
-  # Запрос к сервису
-  curl http://127.0.0.1:8080/query -H "Content-Type: application/json" \
-    --data '{"text": "ВЫБРАТЬ &Число * 2 КАК Ответ", "params": [{"name": "Число", "repr": "21"}]}'
-
-  # Страница таблицы справочника
-  curl --get http://127.0.0.1:8080/table/Справочник \
-    --data-urlencode "name=Контрагенты" --data-urlencode "limit=100"
+Все параметры и примеры — yellowcode ib serve --help
 --- stderr

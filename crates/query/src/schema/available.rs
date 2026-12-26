@@ -15,8 +15,8 @@ enum Kind {
     Group(Rc<Vec<TableGroup>>, usize),
     Table(AvailableTable),
     Nested(AvailableTable),
-    Fields(Rc<Vec<AvailableField>>),
-    Field(AvailableField),
+    Fields(Rc<Vec<AvailableField>>, Option<Rc<str>>),
+    Field(AvailableField, Option<Rc<str>>),
     NestedField(AvailableField),
 }
 
@@ -30,9 +30,38 @@ pub(crate) fn tables(ex: &mut Execution, state: &Rc<State>, stmt: usize) -> Call
     Ok(value(state, Kind::Groups(groups)))
 }
 
+pub(crate) fn source_fields(
+    ex: &mut Execution,
+    state: &Rc<State>,
+    stmt: usize,
+    table: &str,
+    alias: &str,
+) -> CallResult<Option<Value>> {
+    let groups = state.available(ex, stmt)?;
+    let owner = state.owner(ex)?;
+    let key = fold_name(table);
+    let found = groups
+        .iter()
+        .rev()
+        .find_map(|g| find_in(owner.as_schema(), &g.tables, &key));
+    Ok(found.map(|t| {
+        value(
+            state,
+            Kind::Fields(Rc::new(t.fields), Some(Rc::from(alias))),
+        )
+    }))
+}
+
 pub(crate) fn table_name(v: &Value) -> Option<String> {
     match &v.as_object()?.as_any().downcast_ref::<Available>()?.kind {
         Kind::Table(t) => Some(t.name.clone()),
+        _ => None,
+    }
+}
+
+pub(crate) fn field_path(v: &Value) -> Option<String> {
+    match &v.as_object()?.as_any().downcast_ref::<Available>()?.kind {
+        Kind::Field(f, Some(of)) => Some(format!("{of}.{}", f.name)),
         _ => None,
     }
 }
@@ -74,8 +103,8 @@ impl Available {
             Kind::Group(..) => t.available_group,
             Kind::Table(_) => t.available_table,
             Kind::Nested(_) | Kind::NestedField(_) => t.available_nested,
-            Kind::Fields(_) => t.available_fields,
-            Kind::Field(_) => t.available_field,
+            Kind::Fields(..) => t.available_fields,
+            Kind::Field(..) => t.available_field,
         }
     }
 
@@ -94,7 +123,7 @@ impl Available {
         match &self.kind {
             Kind::Groups(g) => Some(g.len()),
             Kind::Tables(g, i) => g.get(*i).map(|g| g.tables.len()),
-            Kind::Fields(f) => Some(f.len()),
+            Kind::Fields(f, _) => Some(f.len()),
             _ => None,
         }
     }
@@ -103,7 +132,7 @@ impl Available {
         let kind = match &self.kind {
             Kind::Groups(g) => (i < g.len()).then(|| Kind::Group(g.clone(), i)),
             Kind::Tables(g, k) => g.get(*k)?.tables.get(i).cloned().map(Kind::Table),
-            Kind::Fields(f) => f.get(i).cloned().map(field_kind),
+            Kind::Fields(f, of) => f.get(i).cloned().map(|f| field_kind(f, of)),
             _ => None,
         };
         Some(value(&self.state, kind?))
@@ -122,15 +151,15 @@ impl Available {
     }
 
     fn fields_of(&self, t: &AvailableTable) -> Value {
-        value(&self.state, Kind::Fields(Rc::new(t.fields.clone())))
+        value(&self.state, Kind::Fields(Rc::new(t.fields.clone()), None))
     }
 }
 
-fn field_kind(f: AvailableField) -> Kind {
+fn field_kind(f: AvailableField, of: &Option<Rc<str>>) -> Kind {
     if f.nested.is_some() {
         Kind::NestedField(f)
     } else {
-        Kind::Field(f)
+        Kind::Field(f, of.clone())
     }
 }
 
@@ -149,7 +178,7 @@ impl HostObject for Available {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let name = self.name(m, false);
         match (&self.kind, name) {
             (Kind::Group(g, i), "Presentation") => Ok(Value::from(
@@ -158,7 +187,11 @@ impl HostObject for Available {
             (Kind::Group(g, i), "Content") => Ok(value(&self.state, Kind::Tables(g.clone(), *i))),
             (Kind::Table(t) | Kind::Nested(t), "Name") => Ok(Value::from(t.name.as_str())),
             (Kind::Table(t) | Kind::Nested(t), "Fields") => Ok(self.fields_of(t)),
-            (Kind::Field(f) | Kind::NestedField(f), "Name") => Ok(Value::from(f.name.as_str())),
+            (Kind::Field(f, _) | Kind::NestedField(f), "Name") => Ok(Value::from(f.name.as_str())),
+            (Kind::Field(f, _), "ValueType") => {
+                let ty = f.ty.clone().unwrap_or_default();
+                self.state.source.type_description(ex, &ty)
+            }
             _ => Err(ni(self.type_name(), name)),
         }
     }
@@ -197,12 +230,12 @@ impl HostObject for Available {
                     )
                 }))
             }
-            ("Find", Kind::Fields(f)) => {
+            ("Find", Kind::Fields(f, of)) => {
                 let key = name_arg(ex, args.first())?;
                 Ok(f.iter()
                     .find(|f| fold_name(&f.name) == key)
                     .map_or(Value::Undefined, |f| {
-                        value(&self.state, field_kind(f.clone()))
+                        value(&self.state, field_kind(f.clone(), of))
                     }))
             }
             _ => Err(ni(self.type_name(), name)),

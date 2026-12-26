@@ -23,6 +23,7 @@ const SYSCOLPARS: i32 = 41;
 const SYSRSCOLS: i32 = 3;
 const SYSROWSETS: i32 = 5;
 const SYSALLOCUNITS: i32 = 7;
+pub const TABLES_READ: [i32; 5] = [SYSRSCOLS, SYSROWSETS, SYSALLOCUNITS, SYSSCHOBJS, SYSCOLPARS];
 pub const DBO_SCHEMA_ID: i32 = 1;
 pub const MAX_COLUMNS: usize = 4096;
 pub const MAX_TABLES: usize = 1 << 17;
@@ -492,6 +493,142 @@ impl Catalog {
     }
 }
 
+pub const MAX_ALLOCATION_UNITS: usize = MAX_TABLES * 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitOwner {
+    pub unit: AllocUnit,
+    pub object: i32,
+    pub index: i32,
+}
+
+impl Catalog {
+    pub fn allocation_units<S: PageSource>(
+        &self,
+        reader: &mut PageReader<S>,
+    ) -> Result<Vec<UnitOwner>, Error> {
+        let mut rowsets: HashMap<i64, (i32, i32)> = HashMap::new();
+        for_each_catalog_record(reader, SYSROWSETS, &self.rowsets, |record| {
+            let rowset = Rowset::from_fixed(record.fixed)?;
+            if rowsets.len() >= MAX_ALLOCATION_UNITS {
+                return Err(Error::Limit("rowsets of a database"));
+            }
+            if rowsets
+                .insert(rowset.id, (rowset.object, rowset.index))
+                .is_some()
+            {
+                return Err(Error::Inconsistent("sysrowsets lists a rowset twice"));
+            }
+            Ok(())
+        })?;
+        let mut units = Vec::new();
+        for_each_allocation_unit(reader, self.first_allocation_page, |record| {
+            if u8_at(record.fixed, 8) == Some(0) {
+                return Ok(());
+            }
+            let unit = AllocUnit::from_fixed(record.fixed)?;
+            let &(object, index) = rowsets.get(&unit.owner).ok_or(Error::Inconsistent(
+                "sysallocunits has a unit whose rowset sysrowsets does not list",
+            ))?;
+            if units.len() >= MAX_ALLOCATION_UNITS {
+                return Err(Error::Limit("allocation units of a database"));
+            }
+            units.push(UnitOwner {
+                unit,
+                object,
+                index,
+            });
+            Ok(())
+        })?;
+        Ok(units)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyColumn {
+    pub position: u16,
+    pub storage: Option<Storage>,
+    pub null_bit: u16,
+    pub uniquifier: bool,
+}
+
+impl Catalog {
+    pub fn clustered_keys<S: PageSource>(
+        &self,
+        reader: &mut PageReader<S>,
+    ) -> Result<HashMap<i64, Vec<KeyColumn>>, Error> {
+        let mut clustered: HashSet<i64> = HashSet::new();
+        for_each_catalog_record(reader, SYSROWSETS, &self.rowsets, |record| {
+            let rowset = Rowset::from_fixed(record.fixed)?;
+            if rowset.index == 1 {
+                if clustered.len() >= MAX_ALLOCATION_UNITS {
+                    return Err(Error::Limit("clustered rowsets of a database"));
+                }
+                clustered.insert(rowset.id);
+            }
+            Ok(())
+        })?;
+        let mut keys: HashMap<i64, Vec<KeyColumn>> = HashMap::new();
+        for_each_catalog_record(reader, SYSRSCOLS, &self.layouts, |record| {
+            let fixed = record.fixed;
+            let cut = || Error::Inconsistent("a sysrscols record is cut off");
+            let rowset = i64_at(fixed, 0).ok_or_else(cut)?;
+            if !clustered.contains(&rowset) {
+                return Ok(());
+            }
+            let Some(position) = i16_at(fixed, 32)
+                .ok_or_else(cut)
+                .map(|ordinal| u16::try_from(ordinal).ok().filter(|ordinal| *ordinal > 0))?
+            else {
+                return Ok(());
+            };
+            let column = phys_column(fixed)?;
+            if column.dropped {
+                return Err(Error::Inconsistent(
+                    "a dropped column is in a clustered key",
+                ));
+            }
+            let storage = if column.leaf_offset < 0 {
+                column
+                    .leaf_offset
+                    .checked_neg()
+                    .and_then(|ordinal| u16::try_from(ordinal).ok())
+                    .map(|ordinal| Storage::Variable { ordinal })
+            } else {
+                let xtype = u8::try_from(column.ti & 0xff).unwrap_or(0);
+                column_type(xtype, column.ti)
+                    .ok()
+                    .and_then(|found| storage_of(&column, found).ok())
+                    .filter(|storage| *storage != UNUSED)
+            };
+            let known = keys.entry(rowset).or_default();
+            if known.len() >= MAX_COLUMNS {
+                return Err(Error::Limit("key columns of a rowset"));
+            }
+            known.push(KeyColumn {
+                position,
+                storage,
+                null_bit: column.null_bit,
+                uniquifier: column.column_id == 0,
+            });
+            Ok(())
+        })?;
+        for columns in keys.values_mut() {
+            columns.sort_by_key(|column| column.position);
+            if columns
+                .iter()
+                .enumerate()
+                .any(|(index, column)| usize::from(column.position) != index + 1)
+            {
+                return Err(Error::Inconsistent(
+                    "the key ordinals of a clustered rowset are not 1 to N",
+                ));
+            }
+        }
+        Ok(keys)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CatalogIndex {
     tables: Vec<TableName>,
@@ -714,7 +851,7 @@ fn boot_pointer<S: PageSource>(reader: &mut PageReader<S>) -> Result<PagePtr, Er
     }
     let pointer = PagePtr::from_bytes(&page, BOOT_SYSALLOCUNITS_AT)
         .ok_or(Error::Inconsistent("the boot page is cut off"))?;
-    if pointer.is_null() || pointer.file != 1 {
+    if pointer.is_null() || pointer.file == 0 {
         return Err(Error::Inconsistent(
             "the boot page does not point at the first page of sysallocunits",
         ));

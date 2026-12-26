@@ -48,7 +48,7 @@ pub fn choose(
         return Ok(None);
     };
     let text = String::from_utf8_lossy(&manifest);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("MANIFEST.XML: {e}"))?;
     let root = doc.root_element();
     if !root.has_tag_name((NS_BUNDLE, "bundle")) {

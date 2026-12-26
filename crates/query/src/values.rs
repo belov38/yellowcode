@@ -1,7 +1,8 @@
 use crate::{QueryHost, errors};
 use bsl_prim::Str;
 use bsl_stdlib::{AllowedLength, AllowedSign, DateParts, TypeDescription};
-use bsl_vm::{CallResult, Execution, HostError, TypeId, Value};
+use bsl_vm::{CallError, CallResult, Execution, HostError, TypeId, Value};
+use query_exec::eval::{BY_TYPE, BY_VALUE, IN_ORDER, UNKNOWN_CELL};
 use query_ir::{
     DateQ, NumQ, Other, ParamShape, ParamValue, QStr, QType, QValue, StrQ, TempColumn, TempSchema,
 };
@@ -11,7 +12,7 @@ pub struct ConvertedParam {
     pub value: Option<ParamValue>,
     pub shape: ParamShape,
 }
-fn unsupported(what: &str) -> bsl_vm::CallError {
+fn unsupported(what: &str) -> CallError {
     HostError::not_implemented("Запрос", what).into()
 }
 fn type_name(ex: &Execution, ty: TypeId) -> String {
@@ -24,6 +25,11 @@ fn query_type(ex: &mut Execution, host: &dyn QueryHost, ty: TypeId) -> CallResul
     }
     if let Some(r) = host.schema().ref_by_name(&name) {
         return Ok(QType::reference(r));
+    }
+    if let Some(process) = name.strip_prefix(ROUTE_POINT)
+        && let Some(r) = (host.schema()).ref_by_name(&format!("BusinessProcessRef.{process}"))
+    {
+        return Ok(QType::other(Other::RoutePoint(r)));
     }
     match host.from_value(ex, &Value::Type(ty))? {
         Some(QValue::Type(q)) => Ok(q),
@@ -78,11 +84,26 @@ fn scalar(ex: &mut Execution, host: &dyn QueryHost, v: &Value) -> CallResult<Opt
                 QValue::Binary(b.to_vec().into())
             } else if let Some(b) = bsl_stdlib::value_storage_bytes(v) {
                 QValue::Storage(b.into())
+            } else if let Some(q) = system_enumeration(host, v) {
+                q
             } else {
                 return Ok(host.from_value(ex, v)?);
             }
         }
     }))
+}
+fn system_enumeration(host: &dyn QueryHost, v: &Value) -> Option<QValue> {
+    let e = bsl_stdlib::enums::as_enum_value(v)?;
+    let t = e.type_idx();
+    let name = &platform_catalog::catalog()
+        .types()
+        .get(usize::from(t.0))?
+        .name_en;
+    let known = host.schema().type_by_name(&[name.as_str()])?;
+    (known == QType::other(Other::SysEnum(t)))
+        .then(|| u32::try_from(e.index()).ok())
+        .flatten()
+        .map(|i| QValue::SysEnum(t, i))
 }
 fn limit_string(ty: &mut QType, v: &Value) {
     if let Value::String(s) = v {
@@ -113,23 +134,42 @@ pub fn from_value(
         ex.reserve((list.len() as u64).saturating_mul(128))?;
         let mut values = Vec::with_capacity(list.len());
         let mut ty = QType::undefined();
+        let mut kinds: Vec<QType> = Vec::new();
+        let mut enumeration = false;
         for v in list {
             ex.charge(1)?;
             let q =
                 scalar(ex, host, &v)?.ok_or_else(|| unsupported("элемент списка параметров"))?;
             let mut item = value_type(host, &q)?;
+            enumeration |= matches!(q, QValue::SysEnum(..));
+            if !matches!(q, QValue::Null) && kinds.len() < 2 && !kinds.contains(&item) {
+                kinds.push(item.clone());
+            }
             limit_string(&mut item, &v);
             ty = ty.merge(&item);
             values.push(q);
+        }
+        if enumeration && kinds.len() > 1 {
+            return Err(unsupported("элемент списка параметров"));
         }
         return Ok(ConvertedParam {
             shape: ParamShape::List(ty),
             value: Some(ParamValue::List(values)),
         });
     }
-    let name = type_name(ex, v.type_id());
-    if name == "ValueTable" {
-        return table_param(ex, host, v);
+    match type_name(ex, v.type_id()).as_str() {
+        "ValueTable" => return table_param(ex, host, v, v),
+        "ValueTree" => {
+            let rows = ex.get_member(v, "Rows")?;
+            return Ok(source_only(table_param(ex, host, v, &rows)?));
+        }
+        _ => {}
+    }
+    if let Some(table) = crate::unload::as_lines(ex, v)? {
+        return Ok(source_only(table_param(ex, host, &table, &table)?));
+    }
+    if let Some(table) = host.lines_table(ex, v)? {
+        return table_param(ex, host, &table, &table);
     }
     Ok(ConvertedParam {
         value: None,
@@ -142,7 +182,18 @@ pub fn from_value(
         },
     })
 }
-fn table_param(ex: &mut Execution, host: &dyn QueryHost, v: &Value) -> CallResult<ConvertedParam> {
+fn source_only(mut table: ConvertedParam) -> ConvertedParam {
+    if let ParamShape::Table(schema) = table.shape {
+        table.shape = ParamShape::Lines(schema);
+    }
+    table
+}
+fn table_param(
+    ex: &mut Execution,
+    host: &dyn QueryHost,
+    v: &Value,
+    lines: &Value,
+) -> CallResult<ConvertedParam> {
     let cols = ex.get_member(v, "Columns")?;
     let co = cols
         .as_object()
@@ -152,7 +203,7 @@ fn table_param(ex: &mut Execution, host: &dyn QueryHost, v: &Value) -> CallResul
         .ok_or_else(|| errors::internal("table columns iterator"))?;
     ex.reserve((n as u64).saturating_mul(256))?;
     let mut columns = Vec::with_capacity(n);
-    let mut opaque = Vec::with_capacity(n);
+    let mut points = Vec::new();
     for i in 0..n {
         ex.charge(1)?;
         let c = co.iter_get(ex, i)?;
@@ -162,21 +213,23 @@ fn table_param(ex: &mut Execution, host: &dyn QueryHost, v: &Value) -> CallResul
         let td = ex.get_member(&c, "ValueType")?;
         let td = bsl_stdlib::type_description_of(&td)
             .ok_or_else(|| errors::internal("column type description"))?;
-        let single_opaque = matches!(td.types(), [t] if type_name(ex, *t) == "MetadataObject");
-        opaque.push(single_opaque);
-        let ty = if td.types().is_empty() || single_opaque {
-            None
-        } else {
+        let ty = if selectable(ex, host, &td) {
             Some(description_type(ex, host, &td)?)
+        } else {
+            None
         };
+        if only_route_point(ex, &td) {
+            points.push(i);
+        }
         columns.push(TempColumn {
             name: name.to_string_lossy(),
             ty,
             unknown: false,
             stored: None,
+            balance: Default::default(),
         });
     }
-    let o = v
+    let o = lines
         .as_object()
         .ok_or_else(|| errors::internal("value table object"))?;
     let n = o
@@ -195,15 +248,23 @@ fn table_param(ex: &mut Execution, host: &dyn QueryHost, v: &Value) -> CallResul
         let mut cells = Vec::with_capacity(columns.len());
         for j in 0..columns.len() {
             ex.charge(1)?;
-            if opaque.get(j).copied().unwrap_or(false) {
-                cells.push(QValue::Undefined);
-                continue;
-            }
             let v = ex.index_get(&row, &Value::from(j as i64))?;
-            cells.push(
-                scalar(ex, host, &v)?
-                    .ok_or_else(|| unsupported("значение ячейки таблицы параметра"))?,
-            );
+            let untyped = columns.get(j).is_some_and(|c| c.ty.is_none());
+            cells.push(match scalar(ex, host, &v) {
+                Ok(Some(QValue::Undefined)) if points.contains(&j) => empty_point(),
+                Ok(Some(
+                    q @ (QValue::PointInTime(_) | QValue::Boundary(_) | QValue::Nested(_)),
+                )) if untyped => opaque_cell(ex, &v, Some(&q))?,
+                Ok(Some(cell)) => cell,
+                Ok(None) if untyped || type_name(ex, v.type_id()).starts_with(ROUTE_POINT) => {
+                    opaque_cell(ex, &v, None)?
+                }
+                Ok(None) => return Err(unsupported("значение ячейки таблицы параметра")),
+                Err(CallError::Host(_)) if untyped && matches!(v, Value::Type(_)) => {
+                    opaque_cell(ex, &v, None)?
+                }
+                Err(e) => return Err(e),
+            });
         }
         rows.push(cells);
     }
@@ -215,6 +276,76 @@ fn table_param(ex: &mut Execution, host: &dyn QueryHost, v: &Value) -> CallResul
         })),
         value: Some(ParamValue::Table { columns, rows }),
     })
+}
+fn opaque_cell(ex: &mut Execution, v: &Value, known: Option<&QValue>) -> CallResult<QValue> {
+    let name = type_name(ex, v.type_id());
+    let told_by = match (v, known) {
+        (_, Some(QValue::PointInTime(m))) => {
+            let mut by = m.date.ticks().to_be_bytes().to_vec();
+            if let Some((table, id)) = &m.reference {
+                by.extend(table.to_be_bytes());
+                by.extend(id);
+            }
+            Some(by)
+        }
+        (Value::Type(t), _) => Some(type_name(ex, *t).into_bytes()),
+        _ if name.starts_with(ROUTE_POINT) => {
+            let Value::String(name) = ex.get_member(v, "Name")? else {
+                return Err(errors::internal("route point name"));
+            };
+            Some(name.to_string_lossy().into_bytes())
+        }
+        _ => None,
+    };
+    let mark = match (&told_by, known) {
+        (None, _) => BY_TYPE,
+        (_, Some(QValue::PointInTime(_))) => IN_ORDER,
+        _ => BY_VALUE,
+    };
+    let told_by = told_by.unwrap_or_default();
+    Ok(QValue::Storage(
+        [UNKNOWN_CELL, &[mark], name.as_bytes(), b"\0", &told_by]
+            .concat()
+            .into(),
+    ))
+}
+fn empty_point() -> QValue {
+    QValue::Storage(
+        [UNKNOWN_CELL, &[BY_VALUE], ROUTE_POINT.as_bytes()]
+            .concat()
+            .into(),
+    )
+}
+const ROUTE_POINT: &str = "BusinessProcessRoutePointRef.";
+fn only_route_point(ex: &Execution, td: &TypeDescription) -> bool {
+    matches!(td.types(), [t] if type_name(ex, *t).starts_with(ROUTE_POINT))
+}
+fn selectable(ex: &Execution, host: &dyn QueryHost, td: &TypeDescription) -> bool {
+    let schema = host.schema();
+    let mut values = false;
+    let taken = td.types().iter().all(|t| {
+        let name = type_name(ex, *t);
+        if matches!(name.as_str(), "Null" | "Undefined") {
+            return true;
+        }
+        values = true;
+        if name.starts_with(ROUTE_POINT) {
+            return !only_route_point(ex, td);
+        }
+        let known = schema.type_by_name(&[&name]).or_else(|| {
+            let r = schema.ref_by_name(&name)?;
+            Some(QType::reference(r))
+        });
+        known.is_some_and(|q| {
+            !q.others.iter().any(|o| {
+                !matches!(
+                    o,
+                    Other::Uuid | Other::Binary | Other::Storage | Other::SysEnum(_)
+                )
+            })
+        })
+    });
+    taken && values
 }
 fn description_type(
     ex: &mut Execution,
@@ -321,6 +452,9 @@ pub fn to_value(ex: &mut Execution, host: &dyn QueryHost, v: &QValue) -> CallRes
             }
         }
         QValue::Nested(n) => crate::result_obj::new(ex, host, &n.columns, &n.rows)?,
+        QValue::Storage(b) if b.starts_with(UNKNOWN_CELL) => {
+            return Err(unsupported("значение ячейки таблицы параметра"));
+        }
         _ => host.to_value(ex, v)?,
     })
 }

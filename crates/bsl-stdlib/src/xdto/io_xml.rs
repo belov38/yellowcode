@@ -282,7 +282,13 @@ impl Out<'_> {
         let depth = self.w.depth() + 1;
         let mut gen_n = 0u32;
         let ns_opt = (!ns.is_empty()).then_some(ns);
-        self.w.start_element(self.ex, local, ns_opt)?;
+        if !ns.is_empty() && self.w.prefix_of(ns).is_none() && self.w.hidden_default(ns) {
+            gen_n += 1;
+            let prefix = format!("d{depth}p{gen_n}");
+            self.w.start_element_prefixed(self.ex, local, ns, &prefix)?;
+        } else {
+            self.w.start_element(self.ex, local, ns_opt)?;
+        }
         if root && ns.is_empty() && self.w.lookup_uri("").is_none() {
             self.w.namespace(self.ex, "", "")?;
         }
@@ -294,6 +300,15 @@ impl Out<'_> {
             }
         }
         let qn = self.qualified_names(d, depth, &mut gen_n)?;
+        let mut type_text = None;
+        if root
+            && self.f.explicit_type
+            && !self.f.untyped
+            && let XdtoData::Value { ty, .. } | XdtoData::Object { ty, .. } = d
+            && ty.ns != NS_XS
+        {
+            type_text = Some(self.qname_text(depth, &mut gen_n, &ty.clark())?);
+        }
         if root {
             let xs_missing = if ns == NS_XS {
                 self.w.is_fast_infoset() && self.w.prefix_of(NS_XS).is_none_or(str::is_empty)
@@ -324,7 +339,10 @@ impl Out<'_> {
                 declared != Some(ty) || forced_child
             })
         {
-            let text = self.qname_text(depth, &mut gen_n, &ty.clark())?;
+            let text = match type_text {
+                Some(text) => text,
+                None => self.qname_text(depth, &mut gen_n, &ty.clark())?,
+            };
             self.put_attribute(&ctx, "type", Some(NS_XSI), &text)?;
         }
         match d {

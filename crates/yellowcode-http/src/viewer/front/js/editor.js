@@ -3,6 +3,8 @@ import { bsl, query } from "./bsl-lang.js";
 import { T } from "./i18n.js";
 import { api } from "./api.js";
 
+export const runShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? "Cmd+Enter" : "Ctrl+Enter";
+
 let stylePromise;
 let showLineNumbers = false;
 const lineSettings = new Map();

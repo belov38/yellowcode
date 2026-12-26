@@ -204,9 +204,18 @@ pub fn record_spans(
             .map_err(|_| malformed("a slot lost its record"))?;
         let end = by_offset.get(index + 1).map_or(free_data, |next| next.0);
         let status = u8_at(bytes, offset).ok_or_else(|| malformed("an empty record"))?;
+        let kind = if status & crate::bak_cd::CD_FORMAT != 0 {
+            match crate::bak_cd::cd_kind(status)? {
+                crate::bak_cd::CdKind::Row => RecordKind::Primary,
+                crate::bak_cd::CdKind::Ghost => RecordKind::GhostData,
+                crate::bak_cd::CdKind::Index => RecordKind::Index,
+            }
+        } else {
+            RecordKind::from_status(status)
+        };
         out.push(RecordSpan {
             slot,
-            kind: RecordKind::from_status(status),
+            kind,
             start: offset,
             end,
         });

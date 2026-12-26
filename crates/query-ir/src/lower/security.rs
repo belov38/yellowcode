@@ -59,6 +59,22 @@ impl Row {
         }
         self
     }
+    pub(super) fn checked_columns(mut self) -> R<Self> {
+        let Some(signal) = self.signal else {
+            return Ok(self);
+        };
+        let exprs = (0..p16(self.width as i64)?)
+            .filter(|i| *i != signal)
+            .map(PExpr::Col)
+            .collect::<Vec<_>>();
+        self = self.checked();
+        self.width = exprs.len();
+        self.rel = RelL::Project {
+            input: self.take(),
+            exprs,
+        };
+        Ok(self)
+    }
 }
 impl Lower<'_> {
     pub(super) fn secure_raw(&mut self, mut row: Row, from: SrcId, to: SrcId) -> R<Row> {

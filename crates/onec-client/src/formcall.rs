@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use std::collections::HashMap;
 
@@ -317,7 +317,7 @@ fn ws_children<'a, 'i>(n: Node<'a, 'i>, local: &'a str) -> impl Iterator<Item = 
 
 fn read_commands_with_ids(body: &[u8]) -> Result<Vec<(String, String, Vec<String>)>, FormError> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
     let mut out = Vec::new();
     for c in ws_children(doc.root_element(), "command") {
         let id = attr(c, "id").unwrap_or_default();
@@ -345,7 +345,7 @@ pub fn read_commands(body: &[u8]) -> Result<Vec<(String, Vec<String>)>, FormErro
 
 pub fn read_command_ids(body: &[u8]) -> Vec<(String, String)> {
     let text = xml::value_text(body);
-    let Ok(doc) = Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return Vec::new();
     };
     ws_children(doc.root_element(), "command")
@@ -355,7 +355,7 @@ pub fn read_command_ids(body: &[u8]) -> Vec<(String, String)> {
 
 pub fn read_command_chains(body: &[u8]) -> Result<Vec<(String, FormEventChain)>, FormError> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
     let mut out = Vec::new();
     for c in ws_children(doc.root_element(), "command") {
         let name = attr(c, "name").ok_or_else(|| shape(QUERY, "a command without its name"))?;
@@ -366,7 +366,7 @@ pub fn read_command_chains(body: &[u8]) -> Result<Vec<(String, FormEventChain)>,
 
 pub fn read_modifying(body: &[u8]) -> Result<Vec<String>, FormError> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
     Ok(ws_children(doc.root_element(), "command")
         .filter(|c| attr(*c, "modifiesData").as_deref() == Some("true"))
         .filter_map(|c| attr(c, "name"))
@@ -644,7 +644,7 @@ struct Opened {
 
 fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
     let root = doc.root_element();
     let fid = ws_children(root, "fid")
         .next()
@@ -1016,7 +1016,7 @@ fn state_of(
     types: &[MdType],
 ) -> Result<FormState, FormError> {
     let text = xml::value_text(answer);
-    let doc = Document::parse(&text).map_err(|e| shape(what, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(what, e.to_string()))?;
     let root = doc.root_element();
     let (values, properties): (Vec<Option<Node>>, Vec<(String, bool)>) =
         if properties.is_empty() && !d.attributes.is_empty() {
@@ -1251,7 +1251,7 @@ fn settings_have_chart(raw: &str) -> Option<bool> {
          xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
          xmlns:hlfl=\"http://v8.1c.ru/8.3/managed-application/logform/hippo\">{raw}</r>"
     );
-    let doc = Document::parse(&wrapped).ok()?;
+    let doc = xml_tree::parse(&wrapped).ok()?;
     let kind = |n: &roxmltree::Node| {
         n.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
             .map(|t| t.rsplit(':').next().unwrap_or(t).to_string())
@@ -1679,6 +1679,12 @@ pub(crate) fn shown_title(form: Option<&(String, bool)>, data: Option<String>) -
     })
 }
 
+fn answered_lock(text: &str) -> Option<bool> {
+    let doc = xml_tree::parse(text).ok()?;
+    let dd = ws_children(doc.root_element(), "dd").next()?;
+    items::Dd::read(dd).locked()
+}
+
 fn dd_title(root: Node) -> Option<String> {
     ws_children(root, "dd")
         .next()
@@ -1732,7 +1738,7 @@ fn ret_of<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
 
 fn read_answer(status: u16, body: &[u8]) -> Result<Answer, FormError> {
     let text = xml::value_text(body);
-    let doc = match Document::parse(&text) {
+    let doc = match xml_tree::parse(&text) {
         Ok(d) => d,
         Err(_) if status != 200 => {
             let first: String = text
@@ -1786,7 +1792,7 @@ fn read_answer(status: u16, body: &[u8]) -> Result<Answer, FormError> {
 
 fn returned_params(body: &[u8]) -> Vec<Option<Value>> {
     let text = xml::value_text(body);
-    let Ok(doc) = Document::parse(&text) else {
+    let Ok(doc) = xml_tree::parse(&text) else {
         return Vec::new();
     };
     let root = doc.root_element();
@@ -1830,7 +1836,7 @@ fn changes_of(
     types: &[MdType],
 ) -> Result<Vec<Changed>, FormError> {
     let text = xml::value_text(answer);
-    let doc = Document::parse(&text).map_err(|e| shape(CALL, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(CALL, e.to_string()))?;
     let Some(structure) = ws_children(doc.root_element(), "pchs")
         .next()
         .and_then(|p| uo_children(p).find(|c| c.tag_name().name() == "structure"))
@@ -1923,7 +1929,7 @@ fn table_changed(n: Node) -> bool {
 
 fn redescribe(run: &mut FormRun, answer: &[u8]) -> Result<Option<Vec<Changed>>, FormError> {
     let text = xml::value_text(answer);
-    let doc = Document::parse(&text).map_err(|e| shape(CALL, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(CALL, e.to_string()))?;
     let Some(pdchs) = ws_children(doc.root_element(), "pdchs").next() else {
         return Ok(None);
     };
@@ -2278,7 +2284,7 @@ const SYNCH: &str = "logForm/synchException";
 
 fn synch_counters(answer: &[u8]) -> Result<(u64, u64), FormError> {
     let text = xml::value_text(answer);
-    let doc = Document::parse(&text).map_err(|e| shape(SYNCH, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(SYNCH, e.to_string()))?;
     let d = ws_children(doc.root_element(), "descriptions")
         .next()
         .ok_or_else(|| shape(SYNCH, "no descriptions"))?;
@@ -2459,7 +2465,7 @@ impl FormEvent {
 pub fn read_form_events(body: &[u8]) -> Result<Vec<(FormEvent, String)>, FormError> {
     const A: &str = "logForm/elements";
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| shape(A, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(A, e.to_string()))?;
     let mut out = Vec::new();
     for e in doc.root_element().children().filter(|n| {
         n.is_element() && n.tag_name().namespace() == Some(NS_LF) && n.tag_name().name() == "event"
@@ -2485,7 +2491,7 @@ pub fn read_form_events(body: &[u8]) -> Result<Vec<(FormEvent, String)>, FormErr
 pub fn read_form_event_chains(body: &[u8]) -> Result<Vec<(FormEvent, FormEventChain)>, FormError> {
     const A: &str = "logForm/elements";
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| shape(A, e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| shape(A, e.to_string()))?;
     let mut out = Vec::new();
     for e in doc.root_element().children().filter(|n| {
         n.is_element() && n.tag_name().namespace() == Some(NS_LF) && n.tag_name().name() == "event"
@@ -2559,6 +2565,7 @@ pub struct FormRun {
     main_add_props: Vec<(u32, Value)>,
     main_add_props_journal: Vec<u32>,
     view: FormView,
+    locked: bool,
 }
 
 impl FormRun {
@@ -2614,6 +2621,7 @@ impl FormRun {
             modules,
             items: None,
             modifying: Vec::new(),
+            locked: false,
             presented: Default::default(),
             early_elchs: Vec::new(),
             opening_layout: None,
@@ -2847,6 +2855,10 @@ impl FormRun {
 
     pub fn view_mut(&mut self) -> &mut FormView {
         &mut self.view
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked
     }
 
     pub fn multiple_values(&self, item: &str) -> Option<&str> {
@@ -3342,7 +3354,7 @@ impl FormRun {
     pub fn raw_period(&self, raw: &str) -> Option<Period> {
         let ns = crate::report::root_namespaces(&self.form);
         let text = format!("<w {ns}>{raw}</w>");
-        let doc = roxmltree::Document::parse(&text).ok()?;
+        let doc = xml_tree::parse(&text).ok()?;
         state::period_of(doc.root_element().first_element_child()?)
     }
 
@@ -3572,7 +3584,7 @@ impl<R: RandomSource> Session<R> {
         )?;
         let answer = Self::decoded(&resp)?;
         let text = String::from_utf8_lossy(&answer);
-        let doc = Document::parse(text.trim_start_matches('\u{feff}'))
+        let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
             .map_err(|e| SessionError::Protocol(format!("misc/hierarchyKind: {e}")))?;
         let got = doc.root_element().text().map(str::trim).unwrap_or_default();
         if got != "2" {
@@ -3728,7 +3740,7 @@ impl<R: RandomSource> Session<R> {
         )?;
         let answer = Self::decoded(&resp)?;
         let text = String::from_utf8_lossy(&answer);
-        let doc = Document::parse(text.trim_start_matches('\u{feff}'))
+        let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
             .map_err(|e| SessionError::Protocol(format!("misc/hierarchy: {e}")))?;
         let got = doc.root_element().text().map(str::trim).unwrap_or_default();
         if got != level {
@@ -4137,7 +4149,7 @@ impl<R: RandomSource> Session<R> {
             warnings,
             module,
             has_ext_modules: !ext_modules.is_empty(),
-            variant_key: Document::parse(&xml::value_text(answer))
+            variant_key: xml_tree::parse(&xml::value_text(answer))
                 .ok()
                 .and_then(|d| items::form_variant_key(d.root_element())),
             ..FormView::default()
@@ -4146,17 +4158,22 @@ impl<R: RandomSource> Session<R> {
         let list_versions = crate::dlist::list_versions(answer);
         let list_roots = crate::dlist::list_roots(answer);
         let text = xml::value_text(answer);
-        let early_elchs = Document::parse(&text)
+        let early_elchs = xml_tree::parse(&text)
             .map(|doc| items::elchs_of(doc.root_element()))
             .unwrap_or_default()
             .into_iter()
             .map(|c| (false, c))
             .collect();
-        let main_add_props = Document::parse(&text)
+        let main_add_props = xml_tree::parse(&text)
             .ok()
             .map(|doc| items::form_add_prop_values(doc.root_element(), items::MAIN_PROPS_READ))
             .unwrap_or_default();
         let opening_layout = text.contains("<hippo").then(|| text.to_string());
+        let locked = st
+            .dd
+            .as_ref()
+            .and_then(items::Dd::locked)
+            .unwrap_or_default();
         Ok(FormRun {
             form,
             opened,
@@ -4173,6 +4190,7 @@ impl<R: RandomSource> Session<R> {
             modules,
             items: None,
             modifying,
+            locked,
             presented: Default::default(),
             early_elchs,
             opening_layout,
@@ -4236,7 +4254,11 @@ impl<R: RandomSource> Session<R> {
         let at =
             self.form_method_call(run, &ObjectChange::default(), &method, &params, None, false)?;
         match run.view.calls.get(at).map(|c| &c.outcome) {
-            Some(CallOutcome::Done { .. }) => Ok(()),
+            Some(CallOutcome::Done { ret, .. }) => {
+                run.locked =
+                    !matches!(ret, Some(Cell::Value(Value::Number(n))) if n.to_string() != "0");
+                Ok(())
+            }
             other => Err(refused(format!("form::forceLockProperties: {other:?}")).into()),
         }
     }
@@ -4477,12 +4499,8 @@ impl<R: RandomSource> Session<R> {
                     elchs_inner.push_str(&items.elchs_inner());
                 }
                 let elchs = items::wrap_elchs(&elchs_inner);
-                let locked = run.view.calls.iter().any(|c| {
-                    c.method == "form::forceLockProperties"
-                        && matches!(c.outcome, CallOutcome::Done { .. })
-                });
                 let modified = run.view.modified;
-                let dd = run.dd_text(modified, locked);
+                let dd = run.dd_text(modified, run.locked);
                 let changes = format!("{elchs}{pchs}");
                 let body = match raw {
                     Some(raw) => report::call_request_dd_xml(
@@ -4594,20 +4612,23 @@ impl<R: RandomSource> Session<R> {
                     if let Some(group) = run.left_page_current(&before) {
                         run.current_mut().item = Some(group);
                     }
+                    if let Some(locked) = answered_lock(&text) {
+                        run.locked = locked;
+                    }
                     run.answer_items(&text, warnings);
                     run.keep_tree_roots();
-                    if let Some(k) = Document::parse(&text)
+                    if let Some(k) = xml_tree::parse(&text)
                         .ok()
                         .and_then(|d| items::form_variant_key(d.root_element()))
                     {
                         run.view.variant_key = Some(k);
                     }
-                    if let Ok(doc) = Document::parse(&text) {
+                    if let Ok(doc) = xml_tree::parse(&text) {
                         let props =
                             items::form_add_prop_values(doc.root_element(), items::MAIN_PROPS_READ);
                         run.apply_server_main_add_props(props);
                     }
-                    if let Some(t) = Document::parse(&text)
+                    if let Some(t) = xml_tree::parse(&text)
                         .ok()
                         .and_then(|d| code_title(d.root_element()))
                     {
@@ -4615,7 +4636,7 @@ impl<R: RandomSource> Session<R> {
                         run.view.title_by_code = true;
                     }
                     if !run.view.title_by_code
-                        && let Some(t) = Document::parse(&text)
+                        && let Some(t) = xml_tree::parse(&text)
                             .ok()
                             .and_then(|d| dd_title(d.root_element()))
                     {
@@ -4624,6 +4645,7 @@ impl<R: RandomSource> Session<R> {
                     run.answer_layout(&text);
                 }
                 self.set_last_exception(None);
+                self.set_last_error(None);
                 CallOutcome::Done { ret, changed }
             }
             Ok(Answer::Failed {
@@ -4636,6 +4658,9 @@ impl<R: RandomSource> Session<R> {
                     match self.synch(&run.form.remote_key, run.st.desc, d, types) {
                         Ok(mut after) => {
                             let changed = diff(&run.st.attrs, &after.attrs);
+                            if let Some(locked) = after.dd.as_ref().and_then(items::Dd::locked) {
+                                run.locked = locked;
+                            }
                             if after.dd.is_none() {
                                 after.dd = run.st.dd.take();
                             }
@@ -4653,6 +4678,7 @@ impl<R: RandomSource> Session<R> {
                     Vec::new()
                 };
                 self.set_last_exception(Some(exc_info));
+                self.set_last_error(xml::parse_server_error(&decoded));
                 CallOutcome::Failed {
                     reason,
                     text,

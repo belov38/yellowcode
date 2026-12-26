@@ -241,7 +241,7 @@ fn user_fields(settings: &Value) -> CallResult<Vec<(String, String, String)>> {
     let Some(xml) = mark(settings, crate::xml::USER_FIELDS) else {
         return Ok(Vec::new());
     };
-    let doc = roxmltree::Document::parse(&xml).map_err(|_| no("XML пользовательских полей"))?;
+    let doc = xml_tree::parse(&xml).map_err(|_| no("XML пользовательских полей"))?;
     let child = |e: roxmltree::Node, n: &str| -> String {
         e.children()
             .find(|c| c.is_element() && c.tag_name().name() == n)
@@ -397,7 +397,7 @@ fn appearance(ex: &mut Execution, settings: &Value) -> CallResult<Vec<Appearance
 
 fn web_color(p: &Value) -> CallResult<String> {
     let raw = mark(p, crate::xml::VALUE_RAW).ok_or_else(|| no("цвет оформления"))?;
-    let doc = roxmltree::Document::parse(&raw).map_err(|_| no("цвет оформления"))?;
+    let doc = xml_tree::parse(&raw).map_err(|_| no("цвет оформления"))?;
     let el = doc.root_element();
     let t = el.text().unwrap_or("").trim();
     let (prefix, name) = t.split_once(':').ok_or_else(|| no("цвет оформления"))?;
@@ -412,7 +412,7 @@ fn web_color(p: &Value) -> CallResult<String> {
 
 fn font(p: &Value) -> CallResult<String> {
     let raw = mark(p, crate::xml::VALUE_RAW).ok_or_else(|| no("шрифт оформления"))?;
-    let doc = roxmltree::Document::parse(&raw).map_err(|_| no("шрифт оформления"))?;
+    let doc = xml_tree::parse(&raw).map_err(|_| no("шрифт оформления"))?;
     let el = doc.root_element();
     let r = el.attribute("ref").unwrap_or("");
     let sys = r

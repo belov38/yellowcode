@@ -102,7 +102,7 @@ impl TableState {
         let column_selector = arg_value_cached(ex, args.get(usize::from(!columns_only)), live)?;
         let live = live.saturating_add(value_bytes(&column_selector));
         ex.reserve(live)?;
-        let mut columns = self
+        let columns = self
             .search_columns(ex, &column_selector, live, false)
             .map_err(|error| {
                 if columns_only && !matches!(column_selector, Value::Undefined | Value::String(_)) {
@@ -116,14 +116,11 @@ impl TableState {
                 .saturating_mul(std::mem::size_of::<Rc<ColumnRecord>>() as u64),
         );
         ex.charge((columns.len() as u64).saturating_mul(columns.len() as u64))?;
-        let mut unique = 0;
-        for i in 0..columns.len() {
-            if !columns[..unique].iter().any(|c| c.id == columns[i].id) {
-                columns.swap(unique, i);
-                unique += 1;
+        for (i, column) in columns.iter().enumerate() {
+            if columns[..i].iter().any(|c| c.id == column.id) {
+                return Err(HostError::key("core85:IDS_VT_COLUMNCODE_ERROR").into());
             }
         }
-        columns.truncate(unique);
         self.check_revision(revision, schema)?;
         let (rows, live) = if columns_only {
             (Vec::new(), live)

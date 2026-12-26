@@ -882,6 +882,7 @@ pub(crate) fn encode_form_settings_v7(
     base_form_59: &Node,
     custom: &Customization,
     prev: Option<&str>,
+    elements: Option<&Node>,
 ) -> Result<Option<String>, String> {
     let (_top_base, meta) = collect_form_meta(base_form_59)?;
     let hidden_set: HashSet<&str> = custom.hidden.iter().map(String::as_str).collect();
@@ -982,7 +983,7 @@ pub(crate) fn encode_form_settings_v7(
         ));
     }
 
-    if records.is_empty() {
+    if records.is_empty() && elements.is_none() {
         return Ok(None);
     }
 
@@ -1003,6 +1004,7 @@ pub(crate) fn encode_form_settings_v7(
     for (name, rec) in records {
         body.push(Node::list(vec![Node::str(name), rec]));
     }
+    body.extend(elements.cloned());
 
     let root = Node::list(vec![
         Node::str("#"),
@@ -1107,6 +1109,7 @@ pub(crate) fn encode_config_form_settings(
     form_id: &str,
     custom: &Customization,
     prev: Option<&str>,
+    elements: Option<&Node>,
 ) -> Result<Option<String>, String> {
     let (kind, uuid_str) = parse_form_composite_id(form_id)
         .ok_or_else(|| format!("unsupported form id {form_id} for settings serialization"))?;
@@ -1116,5 +1119,5 @@ pub(crate) fn encode_config_form_settings(
     } else {
         generated_form_59(cfg, form_id)?
     };
-    encode_form_settings_v7(kind, uuid_str, &base_form, custom, prev)
+    encode_form_settings_v7(kind, uuid_str, &base_form, custom, prev, elements)
 }

@@ -63,6 +63,35 @@ pub(crate) struct RequestReuse {
     dirty: Rc<std::cell::Cell<bool>>,
     epoch: Rc<()>,
     retire_limit: Option<u64>,
+    next_expiry: Option<std::time::Duration>,
+}
+
+impl RequestReuse {
+    fn expires_at(&mut self, deadline: std::time::Duration) {
+        self.next_expiry = Some(self.next_expiry.map_or(deadline, |d| d.min(deadline)));
+    }
+
+    fn drop_expired(&mut self, now: std::time::Duration) -> bool {
+        if self.next_expiry.is_none_or(|deadline| now < deadline) {
+            return false;
+        }
+        let before = self.entries.len();
+        crate::session_graph::retire::release(
+            self.entries
+                .values()
+                .filter(|entry| entry.expires.is_some_and(|deadline| now >= deadline))
+                .map(|entry| &entry.value),
+            self.retire_limit,
+        );
+        self.entries
+            .retain(|_, entry| entry.expires.is_none_or(|deadline| now < deadline));
+        self.next_expiry = self
+            .entries
+            .values()
+            .filter_map(|entry| entry.expires)
+            .min();
+        before != self.entries.len()
+    }
 }
 
 impl Drop for RequestReuse {
@@ -446,8 +475,12 @@ pub(crate) fn lookup(
         }
         Err(error) => return Err(error),
     };
+    let measured = ex.measures_memory();
     if let Some(value) = ex.request_reuse.entries.get(&key) {
         return Ok(Lookup::Hit(copy_value(ex, value)?));
+    }
+    if !measured {
+        return Ok(Lookup::Miss(pending(ex, module, key)));
     }
     let (measured, work) = memory::pending(ex, &key);
     ex.charge(work)?;
@@ -459,12 +492,16 @@ pub(crate) fn lookup(
         }
         Err(error) => return Err(error),
     }
-    Ok(Lookup::Miss(Pending {
+    Ok(Lookup::Miss(pending(ex, module, key)))
+}
+
+fn pending(ex: &Execution, module: &CompiledModule, key: Key) -> Pending {
+    Pending {
         key,
         epoch: ex.request_reuse.epoch.clone(),
         session: matches!(module.kind, ModuleKind::Common(flags) if flags.reuse == Reuse::DuringSession),
         _census: PendingCensus::new(&ex.request_reuse.dirty),
-    }))
+    }
 }
 
 fn admit_entry(
@@ -519,6 +556,26 @@ fn admit_entry(
     Ok(Some((value, graph)))
 }
 
+fn admit_unmeasured(
+    ex: &mut Execution,
+    value: &Value,
+    proven: bool,
+) -> Result<Option<Value>, Exception> {
+    let admitted = if proven {
+        Ok(true)
+    } else {
+        let (admitted, work) = memory::proven(ex, value);
+        ex.charge(work)?;
+        admitted
+    };
+    match admitted.and_then(|kept| kept.then(|| copy_value(ex, value)).transpose()) {
+        Ok(Some(value)) if ex.request_reuse.entries.try_reserve(1).is_ok() => Ok(Some(value)),
+        Ok(_) => Ok(None),
+        Err(Exception::Fatal(error)) if error.kind == crate::FatalKind::Memory => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn publish(
     ex: &mut Execution,
     pending: Pending,
@@ -537,7 +594,13 @@ pub(crate) fn publish(
             Err(error) => return Err(error),
         }
     }
-    if let Some((value, graph)) = admit_entry(ex, &pending.key, value, pending.session)? {
+    let admitted = if ex.measures_memory() {
+        admit_entry(ex, &pending.key, value, pending.session)?
+            .map(|(value, graph)| (value, Some(graph)))
+    } else {
+        admit_unmeasured(ex, value, pending.session)?.map(|value| (value, None))
+    };
+    if let Some((value, graph)) = admitted {
         let expires = pending.session.then(|| {
             ex.env()
                 .reuse_clock()
@@ -547,12 +610,18 @@ pub(crate) fn publish(
             .request_reuse
             .entries
             .insert(pending.key, Entry { value, expires });
+        if let Some(deadline) = expires {
+            ex.request_reuse.expires_at(deadline);
+        }
         if let Some(old) = replaced.filter(|entry| entry.expires.is_some()) {
             crate::session_graph::retire::release(
                 std::iter::once(&old.value),
                 ex.request_reuse.retire_limit,
             );
         }
+        let Some(graph) = graph else {
+            return Ok(());
+        };
         ex.retained_check = Some(reconcile);
         graph.apply(ex);
         ex.request_reuse.dirty.set(true);
@@ -572,20 +641,13 @@ pub(crate) fn census_before_instruction(
 pub(crate) fn reconcile(ex: &mut Execution) -> Result<(), Exception> {
     ex.retained_dirty = false;
     ex.exec.host_code_ran = false;
-    let now = ex.env().reuse_clock();
-    let before = ex.request_reuse.entries.len();
-    crate::session_graph::retire::release(
-        ex.request_reuse
-            .entries
-            .values()
-            .filter(|entry| entry.expires.is_some_and(|deadline| now >= deadline))
-            .map(|entry| &entry.value),
-        ex.request_reuse.retire_limit,
-    );
-    ex.request_reuse
-        .entries
-        .retain(|_, entry| entry.expires.is_none_or(|deadline| now < deadline));
-    let expired = before != ex.request_reuse.entries.len();
+    let expired = ex.request_reuse.next_expiry.is_some() && {
+        let now = ex.env().reuse_clock();
+        ex.request_reuse.drop_expired(now)
+    };
+    if !ex.measures_memory() {
+        return Ok(());
+    }
     if !expired
         && (!ex.request_reuse.mutable
             || (ex.request_reuse.entries.is_empty() && ex.request_reuse.intrinsic.is_none()))
@@ -675,6 +737,11 @@ impl Execution {
         prepared: u64,
     ) -> Result<(), Exception> {
         self.reserve(prepared)?;
+        if !self.measures_memory() {
+            memory::transfer_prepared(self, 0, false, prepared, |visit| visit.value(&value))?;
+            self.request_reuse.intrinsic = Some(value);
+            return Ok(());
+        }
         memory::transfer_prepared(self, 0, true, prepared, |visit| visit.value(&value))?;
         let old = self.request_reuse.intrinsic.replace(value);
         let (measured, work) = memory::measure_prepared(self, prepared);

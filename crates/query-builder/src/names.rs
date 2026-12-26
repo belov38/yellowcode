@@ -37,17 +37,19 @@ pub(crate) fn nested(fields: &[SelectItem], aliases: &HashSet<String>) -> Vec<Op
         .collect()
 }
 
-fn source_aliases(s: &Source, out: &mut HashSet<String>) {
+pub(crate) fn own_alias(s: &Source) -> Option<String> {
     let implicit = match &s.table {
         Table::Named { path, .. } => path.parts.last().map(|p| p.text.to_string()),
         Table::Subquery(_) | Table::Param(_) => None,
     };
-    if let Some(a) = s
-        .alias
+    s.alias
         .as_ref()
         .map(|a| a.name.text.to_string())
         .or(implicit)
-    {
+}
+
+fn source_aliases(s: &Source, out: &mut HashSet<String>) {
+    if let Some(a) = own_alias(s) {
         out.insert(fold_name(&a));
     }
     for j in &s.joins {

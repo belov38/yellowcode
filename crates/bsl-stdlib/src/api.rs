@@ -80,6 +80,29 @@ pub fn validate_time_zone(units: &[u16]) -> Result<(), bsl_vm::HostError> {
         .map_err(crate::bind::intl_error)
 }
 
+pub fn canonical_time_zone(name: &str) -> Result<String, bsl_vm::HostError> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    crate::globals::tz::parse_zone(&units)
+        .map(|z| z.id().to_string())
+        .map_err(crate::bind::intl_error)
+}
+
+pub fn server_to_session(ex: &Execution, d: bsl_prim::BslDate) -> bsl_prim::BslDate {
+    if d == bsl_prim::BslDate::EMPTY || ex.session_time_zone() == ex.env().time_zone() {
+        return d;
+    }
+    let utc = crate::globals::tz::server_zone(ex).map_or(d, |z| z.to_universal(d));
+    crate::globals::tz::utc_to_session(ex, utc)
+}
+
+pub fn session_to_server(ex: &Execution, d: bsl_prim::BslDate) -> bsl_prim::BslDate {
+    if d == bsl_prim::BslDate::EMPTY || ex.session_time_zone() == ex.env().time_zone() {
+        return d;
+    }
+    let utc = crate::globals::tz::session_zone(ex).map_or(d, |z| z.to_universal(d));
+    crate::globals::tz::server_zone(ex).map_or(utc, |z| z.to_local(utc))
+}
+
 pub fn new_value_table(ex: &mut Execution) -> Result<Value, Exception> {
     ex.construct(crate::typedesc::idx("ValueTable"), &mut [])
 }

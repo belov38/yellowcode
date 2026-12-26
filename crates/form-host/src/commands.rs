@@ -14,14 +14,18 @@ use crate::names::{member_ru, own, own_index, refuse, same, type_idx};
 pub struct FormCommands {
     t: TypeIdx,
     list: RefCell<Vec<Rc<FormCommand>>>,
-    edits: std::cell::Cell<u64>,
+    edits: Rc<std::cell::Cell<u64>>,
 }
 
 pub struct FormCommand {
     t: TypeIdx,
     name: String,
     added: bool,
+    picture: Option<String>,
     props: RefCell<Vec<(String, Value)>>,
+    title_set: std::cell::Cell<bool>,
+    tooltip_set: std::cell::Cell<bool>,
+    edits: Rc<std::cell::Cell<u64>>,
 }
 
 const ENUM_PROPS: [(&str, &str); 3] = [
@@ -76,20 +80,29 @@ fn props(
 pub(crate) fn form_commands(
     ex: &mut Execution,
     described: &[(String, String, String, bool)],
+    pictures: &[(String, String)],
 ) -> Result<Rc<FormCommands>, Exception> {
+    let edits = Rc::new(std::cell::Cell::new(0));
     let mut list = Vec::new();
     for (name, title, action, modifies) in described {
         list.push(Rc::new(FormCommand {
             t: type_idx("КомандаФормы"),
             name: name.clone(),
             added: false,
+            picture: pictures
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, p)| p.clone()),
             props: RefCell::new(props(ex, name, title, action, *modifies, false)?),
+            title_set: std::cell::Cell::new(false),
+            tooltip_set: std::cell::Cell::new(false),
+            edits: edits.clone(),
         }));
     }
     Ok(Rc::new(FormCommands {
         t: type_idx("КомандыФормы"),
         list: RefCell::new(list),
-        edits: std::cell::Cell::new(0),
+        edits,
     }))
 }
 
@@ -120,6 +133,10 @@ impl FormCommands {
         self.find(name).and_then(|i| self.at(i))
     }
 
+    pub(crate) fn any_retitled(&self) -> bool {
+        self.list.borrow().iter().any(|c| c.retitled())
+    }
+
     pub(crate) fn number_of(&self, name: &str) -> Option<usize> {
         self.find(name).map(|i| i + 1)
     }
@@ -133,7 +150,11 @@ impl FormCommands {
             t: type_idx("КомандаФормы"),
             name: name.clone(),
             added: true,
+            picture: None,
             props: RefCell::new(props(ex, &name, "", "", false, true)?),
+            title_set: std::cell::Cell::new(false),
+            tooltip_set: std::cell::Cell::new(false),
+            edits: self.edits.clone(),
         });
         self.list.borrow_mut().push(c.clone());
         self.edits.set(self.edits.get() + 1);
@@ -222,6 +243,14 @@ impl FormCommand {
         &self.name
     }
 
+    pub(crate) fn retitled(&self) -> bool {
+        self.title_set.get() || self.tooltip_set.get()
+    }
+
+    pub(crate) fn tooltip_set(&self) -> bool {
+        self.tooltip_set.get()
+    }
+
     pub(crate) fn prop(&self, name: &str) -> Option<Value> {
         self.props
             .borrow()
@@ -229,6 +258,29 @@ impl FormCommand {
             .find(|(n, _)| same(n, name))
             .map(|(_, v)| v.clone())
     }
+
+    fn described_picture(&self, ex: &mut Execution) -> CallResult<Option<Value>> {
+        Ok(match self.picture.as_deref() {
+            Some("") => Some(ex.construct_by_name("Картинка", &mut [])?),
+            Some(name) => {
+                let library = ex.global_property("БиблиотекаКартинок")?;
+                ex.get_member(&library, name).ok()
+            }
+            None => None,
+        })
+    }
+}
+
+fn same_picture(ex: &mut Execution, a: &Value, b: &Value) -> CallResult<bool> {
+    let mut text = |v: &Value| -> CallResult<Option<String>> {
+        let s = ex.call_global("ЗначениеВСтрокуВнутр", &mut [Arg::Val(v.clone())])?;
+        Ok(match s {
+            Value::String(s) => Some(s.to_string_lossy()),
+            _ => None,
+        })
+    };
+    let (a, b) = (text(a)?, text(b)?);
+    Ok(a.is_some() && a == b)
 }
 
 impl HostObject for FormCommand {
@@ -238,14 +290,37 @@ impl HostObject for FormCommand {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let name = member_ru(self.t, m).unwrap_or("");
+        if name == "Картинка"
+            && !self.added
+            && let Some(v) = self.described_picture(ex)?
+        {
+            return Ok(v);
+        }
         self.prop(name).ok_or_else(|| refuse(self.t, m).into())
     }
-    fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let Some(name) = member_ru(self.t, m) else {
             return Err(refuse(self.t, m).into());
         };
+        if name == "Картинка" && !crate::items::is_picture(&v) {
+            return Err(HostError::key(bsl_stdlib::bind::msg::PROPERTY_TYPE_MISMATCH).into());
+        }
+        if name == "Картинка"
+            && !self.added
+            && let Some(old) = self.described_picture(ex)?
+        {
+            return if same_picture(ex, &old, &v)? {
+                Ok(())
+            } else {
+                Err(HostError::not_implemented(
+                    "КомандаФормы",
+                    "Картинка: другая картинка команды описания",
+                )
+                .into())
+            };
+        }
         let Some(old) = self.prop(name) else {
             return Err(refuse(self.t, m).into());
         };
@@ -282,6 +357,14 @@ impl HostObject for FormCommand {
                 &format!("{name}: значение другого типа"),
             )
             .into());
+        }
+        match name {
+            "Заголовок" if !bsl_vm::ops::equal(&old, &v) => self.title_set.set(true),
+            "Подсказка" => self.tooltip_set.set(true),
+            "Действие" if !bsl_vm::ops::equal(&old, &v) => {
+                self.edits.set(self.edits.get() + 1);
+            }
+            _ => {}
         }
         let mut props = self.props.borrow_mut();
         let replaced = props

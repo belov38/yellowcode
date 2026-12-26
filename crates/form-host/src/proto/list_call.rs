@@ -14,7 +14,15 @@ const KNOWN: u32 = 0x02;
 const DATA_PATHS: u32 = 0x08;
 const ADDITIONAL: u32 = 0x20;
 
-pub(crate) struct Before(Vec<(String, ListOps, u32)>);
+pub(crate) struct Before(Vec<ListBefore>);
+
+struct ListBefore {
+    name: String,
+    ops: ListOps,
+    notified: u32,
+    filtered: Option<String>,
+    others: Option<Vec<(String, String)>>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Way {
@@ -37,7 +45,7 @@ fn notifications(v: &Value) -> u32 {
     crate::items::list_composer(v).map_or(0, |c| dcs_objects::composer_notifications(&c))
 }
 
-pub(crate) fn begin(o: &Opened) -> Before {
+pub(crate) fn begin(ex: &mut Execution, o: &Opened) -> Before {
     let mut out = Vec::new();
     for name in names(o) {
         let Some(v) = o.form.form.attribute(&name) else {
@@ -49,7 +57,17 @@ pub(crate) fn begin(o: &Opened) -> Before {
         if let Some(c) = crate::items::list_composer(&v) {
             dcs_objects::reset_composer_changes(&c);
         }
-        out.push((name, ops, notifications(&v)));
+        let filtered = filter_state(ex, &v);
+        let others = crate::items::list_composer(&v)
+            .and_then(|c| super::query::settings_beyond_filter(ex, &c).ok())
+            .map(|(others, _)| others);
+        out.push(ListBefore {
+            name,
+            ops,
+            notified: notifications(&v),
+            filtered,
+            others,
+        });
     }
     Before(out)
 }
@@ -72,7 +90,12 @@ pub(crate) fn seed_rows(
             None => Value::Undefined,
             Some((ty, text)) => match super::query::param_value(ex, &ty, &text) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(_) => {
+                    if let Some(it) = items.by_name(name) {
+                        it.put(super::call::CURRENT_ROW, crate::items::unread_current_row());
+                    }
+                    continue;
+                }
             },
         };
         if let Some(it) = items.by_name(name) {
@@ -155,7 +178,7 @@ pub(crate) fn with_assigned_row(dd: &str, id: i32, row: &AssignedRow, v85: bool)
 }
 
 pub(crate) fn refreshed(o: &Opened, before: &Before) -> bool {
-    before.0.iter().any(|(name, ops, _)| {
+    before.0.iter().any(|ListBefore { name, ops, .. }| {
         o.form
             .form
             .attribute(name)
@@ -234,7 +257,7 @@ struct Parts {
 
 fn parts_of(xml: &str) -> Result<Parts, QueryError> {
     let text = format!("<r {}>{xml}</r>", super::call::REQUEST_NS);
-    let doc = roxmltree::Document::parse(&text)
+    let doc = xml_tree::parse(&text)
         .map_err(|e| unobserved(format!("the value of a dynamic list: {e}")))?;
     let find = |tag: &str| {
         doc.descendants()
@@ -312,7 +335,14 @@ pub(crate) fn finish(
     let mut rows: std::collections::BTreeMap<i32, String> = Default::default();
     let mut flat = Vec::new();
     super::call::flat_items(&o.spec_items, &mut flat);
-    for (name, ops, notified) in &before.0 {
+    for ListBefore {
+        name,
+        ops,
+        notified,
+        filtered,
+        others,
+    } in &before.0
+    {
         let Some(v) = o.form.form.attribute(name) else {
             continue;
         };
@@ -354,48 +384,137 @@ pub(crate) fn finish(
             && !super::dlist::on_hidden_page(&o.spec_items, o.form.form.items(), name);
         let give_rows = c.touched() || c.ops.refresh > 0 || (connect && way == Way::Full);
         let kept = l.map(Kept::of);
-        let done = change(ex, cfg, o, name, l, &v, &c, connect, way).and_then(|value| {
-            let part = match l.filter(|_| give_rows) {
-                Some(l) => {
-                    let set = assigned.iter().find(|(id, _)| *id == l.table);
-                    let current = match set {
-                        _ if c.core() => None,
-                        Some((_, row)) => row.clone(),
-                        None => super::call::current_row_of(request, l.table),
-                    };
-                    Some((
-                        l.table,
-                        portion(app, ex, cfg, o, l, visible, current.as_ref())?,
-                    ))
-                }
-                None => None,
-            };
-            Ok((value, part))
-        });
-        match done {
-            Ok((value, part)) => {
-                if let Some(w) = value {
-                    answer.changed = true;
-                    with_list_wire(o, name, |wire| *wire = w);
-                }
-                if let Some((table, part)) = part {
-                    rows.insert(table, part);
-                }
-            }
-            Err(QueryError::Unobserved(why) | QueryError::Code(why)) => {
+        let table = l
+            .and_then(|l| flat.iter().find(|(id, _, _)| *id == l.table))
+            .map_or(name.as_str(), |(_, n, _)| n.as_str());
+        let value = match change(ex, cfg, o, name, l, &v, &c, others, connect, way) {
+            Ok(value) => value,
+            Err(QueryError::Unobserved(why) | QueryError::Code(why) | QueryError::Rows(why)) => {
                 if let (Some(l), Some(kept)) = (l, kept) {
                     kept.back(l);
                 }
-                let table = l
-                    .and_then(|l| flat.iter().find(|(id, _, _)| *id == l.table))
-                    .map_or(name.as_str(), |(_, n, _)| n.as_str());
+                eprintln!(
+                    "yellowcode: {}: the change of the dynamic list {name} is not given to the client: {why}",
+                    o.form_id
+                );
+                if c.composer() && filter_state(ex, &v) != *filtered {
+                    return Err(QueryError::Unobserved(format!(
+                        "the settings of the dynamic list {name} changed by a call: {why}"
+                    )));
+                }
                 super::query::note_list_without_rows(&o.form_id, table, &why);
+                continue;
             }
             Err(e) => return Err(e),
+        };
+        let give_value = || {
+            if let Some(w) = value {
+                answer.changed = true;
+                with_list_wire(o, name, |wire| *wire = w);
+            }
+        };
+        let Some(l) = l.filter(|_| give_rows) else {
+            give_value();
+            continue;
+        };
+        let set = assigned.iter().find(|(id, _)| *id == l.table);
+        let current = match set {
+            _ if c.core() => None,
+            Some((_, row)) => row.clone(),
+            None => super::call::current_row_of(request, l.table),
+        };
+        let mut part = portion(app, ex, cfg, o, l, visible, current.as_ref());
+        if matches!(part, Err(QueryError::Unobserved(_)))
+            && current.is_some()
+            && matches!(
+                portion(app, ex, cfg, o, l, visible, None),
+                Ok(_) | Err(QueryError::Rows(_))
+            )
+        {
+            let mut out = String::new();
+            super::dlist::write_dsfd_not_shown(&mut out, l.table);
+            part = Ok(super::rows::with_ent(&out));
         }
+        let part = match part {
+            Err(QueryError::Unobserved(why)) => {
+                eprintln!(
+                    "yellowcode: {}: the rows of the dynamic list {name} are not given in a call: {why}",
+                    o.form_id
+                );
+                if let Some(kept) = kept {
+                    kept.back(l);
+                }
+                if c.composer() && filter_state(ex, &v) != *filtered {
+                    return Err(QueryError::Unobserved(format!(
+                        "the rows of the dynamic list {name} changed by a call: {why}"
+                    )));
+                }
+                super::query::note_list_without_rows(&o.form_id, table, &why);
+                continue;
+            }
+            Err(QueryError::Code(why) | QueryError::Rows(why)) => {
+                eprintln!(
+                    "yellowcode: {}: the rows of the dynamic list {name} are not given in a call: {why}",
+                    o.form_id
+                );
+                super::query::note_list_without_rows(&o.form_id, table, &why);
+                let mut out = String::new();
+                super::dlist::write_dsfd_not_shown(&mut out, l.table);
+                super::rows::with_ent(&out)
+            }
+            part => part?,
+        };
+        give_value();
+        rows.insert(l.table, part);
     }
     answer.rows = rows.into_values().collect();
     Ok(answer)
+}
+
+fn filter_state(ex: &mut Execution, list: &Value) -> Option<String> {
+    fn items(ex: &mut Execution, filter: &Value, out: &mut String) -> Option<()> {
+        let all = ex.get_member(filter, "Элементы").ok()?;
+        let n = match ex.call_method(&all, "Количество", &mut [], true).ok()? {
+            Value::Number(n) => n.to_string().parse::<i64>().ok()?,
+            _ => return None,
+        };
+        for i in 0..n {
+            let arg = &mut [bsl_vm::Arg::Val(Value::from(i))];
+            let item = ex.call_method(&all, "Получить", arg, true).ok()?;
+            if !matches!(ex.get_member(&item, "Использование"), Ok(Value::Bool(true)))
+            {
+                continue;
+            }
+            let mut text = |ex: &mut Execution, m: &str| -> Option<()> {
+                let v = ex.get_member(&item, m).ok()?;
+                out.push_str(&ex.present(&v).ok()?.to_string_lossy());
+                out.push('\n');
+                Some(())
+            };
+            if text(ex, "ТипГруппы").is_some() {
+                out.push('(');
+                items(ex, &item, out)?;
+                out.push(')');
+                continue;
+            }
+            text(ex, "ЛевоеЗначение")?;
+            text(ex, "ВидСравнения")?;
+            let right = ex.get_member(&item, "ПравоеЗначение").ok()?;
+            if super::dlist::write_param_value_xml(out, ex, &right).is_err() {
+                out.push_str(&ex.present(&right).ok()?.to_string_lossy());
+            }
+        }
+        Some(())
+    }
+    let composer = crate::items::list_composer(list)?;
+    let mut out = String::new();
+    for part in ["ФиксированныеНастройки", "Настройки"] {
+        let settings = ex.get_member(&composer, part).ok()?;
+        let filter = ex.get_member(&settings, "Отбор").ok()?;
+        out.push('|');
+        items(ex, &filter, &mut out)?;
+    }
+    Some(out)
 }
 
 #[derive(Default)]
@@ -466,6 +585,7 @@ fn change(
     l: Option<&ListRef>,
     v: &Value,
     c: &Change,
+    others: &Option<Vec<(String, String)>>,
     connect: bool,
     way: Way,
 ) -> Result<Option<super::query::ListWire>, QueryError> {
@@ -482,13 +602,43 @@ fn change(
             "the main table, the kind of the query or the reading of a dynamic list changed by a call",
         ));
     }
-    if c.parts.settings || c.parts.user_settings || c.parts.source.is_some() {
+    if c.parts.source.is_some() {
         return Err(unobserved(
-            "the settings or the user settings of a dynamic list changed by the code of a call",
+            "the source of the settings of a dynamic list changed by the code of a call",
         ));
     }
     let ctx = super::query::open_list_context(o)
         .ok_or_else(|| unobserved("a dynamic list without its opening"))?;
+    let read_by_code = l.is_some_and(|l| l.manual.is_some())
+        && match super::dlist::list_attr(&ctx.form_text, name).main_table {
+            Some(main) => super::dlist::main_table(cfg, &main)?.hierarchical,
+            None => false,
+        };
+    if c.composer() {
+        let settings = crate::items::list_composer(v)
+            .ok_or_else(|| unobserved("a dynamic list without its composer"))?;
+        let (now, appearance) = super::query::settings_beyond_filter(ex, &settings)?;
+        let had = others.as_deref().unwrap_or_default();
+        let changed: std::collections::BTreeSet<&str> = now
+            .iter()
+            .filter(|p| !had.contains(p))
+            .chain(had.iter().filter(|p| !now.contains(p)))
+            .map(|(part, _)| part.as_str())
+            .collect();
+        if !changed.is_empty() {
+            let changed: Vec<&str> = changed.into_iter().collect();
+            return Err(unobserved(format!(
+                "the {} of a dynamic list changed by the code of a call",
+                changed.join(", ")
+            )));
+        }
+        if appearance && !read_by_code {
+            eprintln!(
+                "yellowcode: {}: the conditional appearance the code set to the dynamic list {name} is not given",
+                o.form_id
+            );
+        }
+    }
     let entry = ctx
         .lists
         .iter()
@@ -549,7 +699,7 @@ fn change(
             wire.known = known;
         }
         l.no_auto_fill.set(own.no_auto_fill);
-        *l.code_query.borrow_mut() = own.query_text;
+        *l.code_query.borrow_mut() = own.named_query();
         *l.used.borrow_mut() = fields.used;
         *l.hidden.borrow_mut() = fields.hidden;
     }
@@ -572,6 +722,9 @@ fn change(
         version += 2;
     }
     let mut composer = String::new();
+    if c.parts.settings {
+        composer.push_str(&super::query::call_settings_part(&full, "settings")?);
+    }
     if c.source() {
         let token = wire.source.as_deref().unwrap_or_default();
         composer.push_str(&format!(
@@ -589,10 +742,19 @@ xsi:type=\"mng:DCSAvailableSettingsInfoCache\">{cache}</dl:availableSettingsCach
         }
         composer.push_str("</sourceID></source>");
     }
+    if c.parts.user_settings {
+        composer.push_str(&super::query::call_settings_part(&full, "userSettings")?);
+    }
     if c.parts.fixed_settings {
         let settings = crate::items::list_composer(v)
             .ok_or_else(|| unobserved("a dynamic list without its composer"))?;
-        super::query::write_list_fixed_settings(&mut composer, ex, &settings, &entry.open_filter)?;
+        super::query::write_list_fixed_settings(
+            &mut composer,
+            ex,
+            &settings,
+            &entry.open_filter,
+            read_by_code,
+        )?;
     }
     let mut value = format!("<DynamicList xmlns=\"{NS_DL}\" ChangeState=\"{bits}\">");
     if bits & KNOWN != 0 {
@@ -625,6 +787,12 @@ xsi:type=\"mng:DCSAvailableSettingsInfoCache\">{cache}</dl:availableSettingsCach
     {
         super::rows::take_fixed_filter(l, &value)?;
     }
+    if (c.parts.settings || c.parts.user_settings)
+        && let Some(l) = l
+    {
+        let f = super::query::list_code_filter(ex, v, 0, &[])?;
+        super::rows::take_settings_filter(l, f.settings_nodes);
+    }
     wire.pending = Some(value);
     Ok(Some(wire))
 }
@@ -653,15 +821,34 @@ fn portion(
             .attribute(&l.attr)
             .ok_or_else(|| unobserved("a list with a query of its own without its value"))?;
         let form_text = super::descr::form_xml_text(cfg, m.form).unwrap_or_default();
-        let mut list =
-            super::dlist::manual_list(ex, cfg, &o.spec_items, &form_text, &l.attr, Some(&v))?;
-        list.stored = super::descr::stored_field_map(cfg, m.form, &l.attr)?;
+        let items = super::created::with_added_columns(&o.form, &o.spec_items);
+        let mut list = super::dlist::manual_list(ex, cfg, &items, &form_text, &l.attr, Some(&v))?;
+        list.set_map(
+            super::descr::stored_field_map(cfg, m.form, &l.attr)?,
+            || {
+                Ok(
+                    super::dlist::manual_list(ex, cfg, &o.spec_items, &form_text, &l.attr, None)?
+                        .ids(),
+                )
+            },
+        )?;
         super::rows::write_dsfd_manual(&mut out, app, ex, &list, l.table, None, None)?;
-    } else if current.is_none() && l.opened_tree {
+    } else if current.is_none()
+        && l.opened_tree
+        && !l.flat_without_owner(cfg, &super::dlist::main_table(cfg, &l.main)?)?
+    {
         super::rows::write_dsfd_tree_empty(&mut out, l.table);
     } else {
         let current = current.map(|(t, k)| (t.as_str(), k.as_str()));
         match super::rows::call_dsfd(app, ex, l, &o.fid, current, &o.form, &o.spec_items) {
+            Err(QueryError::Rows(why)) => {
+                eprintln!(
+                    "yellowcode: {}: the first portion of the dynamic list {} is empty in a call, its query failed: {why}",
+                    o.form_id, l.attr
+                );
+                super::query::note_list_without_rows(&o.form_id, &l.attr, &why);
+                super::dlist::write_dsfd_not_shown(&mut out, l.table);
+            }
             Err(QueryError::Code(e)) => {
                 let attr = super::descr::form_xml_text(cfg, l.form)
                     .map(|text| super::dlist::list_attr(&text, &l.attr))

@@ -162,8 +162,28 @@ impl Write1cd {
         Ok((ti, p))
     }
 
+    fn empty_only(
+        ti: &TableInfo,
+        (fields, why): &(Arc<[FieldId]>, &'static str),
+        row: &Row,
+    ) -> StoreResult<()> {
+        for f in fields.iter().map(|f| usize::from(f.0)) {
+            if matches!(row.get(f), Some(FieldValue::String(s)) if !s.is_empty()) {
+                let name = ti.fields.get(f).map_or("", |f| &f.name);
+                return Err(StoreError::Unsupported(format!(
+                    "{}.{name}: {why}",
+                    ti.logical
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn encode(&self, t: TableId, row: &Row) -> StoreResult<onecd::Row> {
         let (ti, p) = self.writable(t)?;
+        if let Some(only) = &p.empty_only {
+            Self::empty_only(ti, only, row)?;
+        }
         if row.len() != ti.fields.len() {
             return Err(StoreError::ValueDoesNotFit {
                 table: ti.logical.clone(),
@@ -234,7 +254,11 @@ impl WriteTxn for Write1cd {
     }
 
     fn delete(&mut self, t: TableId, h: RowHandle) -> StoreResult<()> {
-        let name = self.writable(t)?.1.name.clone();
+        let (ti, p) = self.writable(t)?;
+        let name = p.name.clone();
+        if let Some(only) = &p.empty_only {
+            Self::empty_only(ti, only, &self.get_fields(t, h, &only.0)?)?;
+        }
         let id = u32::try_from(h.0).map_err(|_| StoreError::NotFound(format!("row {}", h.0)))?;
         self.change(|txn| txn.table(&name)?.delete(id))
     }

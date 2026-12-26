@@ -15,6 +15,7 @@ const GROUPS: &[&str] = &[
 pub(crate) enum Mode {
     Remove,
     Disable,
+    RemoveUnknown,
 }
 
 struct Ctx<'a> {
@@ -24,11 +25,12 @@ struct Ctx<'a> {
     off: HashMap<(String, Use), bool>,
     user_item: bool,
     changed: bool,
+    keep_emptied: bool,
 }
 
 impl Ctx<'_> {
     fn remove(&self) -> bool {
-        matches!(self.mode, Mode::Remove)
+        matches!(self.mode, Mode::Remove | Mode::RemoveUnknown)
     }
 
     fn field_off(&mut self, v: &Value, use_: Use) -> CallResult<bool> {
@@ -43,7 +45,7 @@ impl Ctx<'_> {
             Mode::Remove => {
                 crate::avail::off_by_options(self.ex, &self.schema, &key.0).unwrap_or(false)
             }
-            Mode::Disable => matches!(
+            Mode::Disable | Mode::RemoveUnknown => matches!(
                 crate::avail::find_field(self.ex, &self.schema, use_, &key.0),
                 Ok(Value::Undefined)
             ),
@@ -90,6 +92,7 @@ pub(crate) fn restore(
         off: HashMap::new(),
         user_item: false,
         changed: false,
+        keep_emptied: mode == Mode::RemoveUnknown,
     };
     own_collections(&mut cx, settings)?;
     if let Some(s) = settings.child("Structure") {
@@ -101,6 +104,69 @@ pub(crate) fn restore(
     })
 }
 
+pub(crate) fn restore_user(
+    ex: &mut Execution,
+    user: &Rc<Node>,
+    schema: &Rc<Node>,
+    mode: Mode,
+) -> CallResult<bool> {
+    let items = user
+        .child("Items")
+        .map(|c| c.items_rc())
+        .unwrap_or_default();
+    restore_each(ex, &items, schema, mode, false)
+}
+
+pub(crate) fn restore_each(
+    ex: &mut Execution,
+    list: &[Rc<Node>],
+    schema: &Rc<Node>,
+    mode: Mode,
+    keep_emptied: bool,
+) -> CallResult<bool> {
+    let mut cx = Ctx {
+        ex,
+        schema: schema.clone(),
+        mode,
+        off: HashMap::new(),
+        user_item: false,
+        changed: false,
+        keep_emptied,
+    };
+    for n in list {
+        if matches!(
+            n.key(),
+            "DataCompositionSettingStructureItemCollection"
+                | "DataCompositionTableStructureItemCollection"
+                | "DataCompositionChartStructureItemCollection"
+        ) {
+            structure(&mut cx, n)?;
+        } else if let Some(c) = n.child("Items") {
+            match n.key() {
+                "DataCompositionSelectedFields" => selection(&mut cx, &c)?,
+                "DataCompositionFilter" => {
+                    filter(&mut cx, &c)?;
+                }
+                "DataCompositionOrder" => order(&mut cx, &c)?,
+                "DataCompositionConditionalAppearance" => appearance(&mut cx, &c)?,
+                _ => {}
+            }
+        }
+    }
+    Ok(cx.changed)
+}
+
+fn order(cx: &mut Ctx, c: &Rc<Node>) -> CallResult<()> {
+    drop_where(cx, c, |cx, it| {
+        if it.key() == "DataCompositionOrderItem" {
+            cx.item_field_off(it, "Field", Use::Order)
+        } else {
+            Ok(false)
+        }
+    })?;
+    Ok(())
+}
+
 fn own_collections(cx: &mut Ctx, n: &Rc<Node>) -> CallResult<()> {
     if let Some(c) = items_of(n, "Selection") {
         selection(cx, &c)?;
@@ -109,13 +175,7 @@ fn own_collections(cx: &mut Ctx, n: &Rc<Node>) -> CallResult<()> {
         filter(cx, &c)?;
     }
     if let Some(c) = items_of(n, "Order") {
-        drop_where(cx, &c, |cx, it| {
-            if it.key() == "DataCompositionOrderItem" {
-                cx.item_field_off(it, "Field", Use::Order)
-            } else {
-                Ok(false)
-            }
-        })?;
+        order(cx, &c)?;
     }
     if let Some(c) = items_of(n, "ConditionalAppearance") {
         appearance(cx, &c)?;
@@ -253,7 +313,7 @@ fn structure(cx: &mut Ctx, c: &Rc<Node>) -> CallResult<()> {
             cx.changed = true;
             continue;
         }
-        if !emptied {
+        if !emptied || cx.keep_emptied {
             i += 1;
             continue;
         }

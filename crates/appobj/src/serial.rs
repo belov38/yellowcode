@@ -162,6 +162,14 @@ impl AppSerializer for AppSerializerImpl {
         self.value_of(ex, RefValue { obj, id }).map(Some)
     }
 
+    fn type_set_guid(&self, local: &str) -> Option<[u8; 16]> {
+        crate::values::typedesc::set_guid(&self.app, local)
+    }
+
+    fn type_set_by_guid(&self, g: &[u8; 16]) -> Option<String> {
+        crate::values::typedesc::set_by_guid(&self.app, g)
+    }
+
     fn value_guid(&self, t: TypeId) -> Option<[u8; 16]> {
         let (obj, cat) = self.app.types()?.describe(t)?;
         if cat != Category::Ref {
@@ -560,14 +568,7 @@ fn record_set_xdto(
                     f.name
                 ))));
             }
-            match object::attribute_value(
-                &set.core.app,
-                def,
-                &f.name,
-                &f.types,
-                value,
-                object::Writer::Xdto,
-            ) {
+            match object::attribute_value(def, &f.name, &f.types, value, object::Writer::Xdto) {
                 Ok(v) => props.push(bsl_vm::AppXdtoProp {
                     name: f.name.clone(),
                     ns: None,

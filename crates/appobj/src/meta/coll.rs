@@ -268,9 +268,7 @@ impl MdColl {
             }
             "найти" => {
                 let v = arg_value(ex, args, 0)?;
-                let Value::String(s) = &v else {
-                    return Ok(Value::Undefined);
-                };
+                let s = ex.present(&v)?;
                 Ok(match self.position_of_name(&s.to_string_lossy()) {
                     Some(i) => self.item(ex, i).unwrap_or(Value::Undefined),
                     None => Value::Undefined,

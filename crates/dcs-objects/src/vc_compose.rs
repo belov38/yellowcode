@@ -1,7 +1,7 @@
 use crate::compose::{
-    Escape, Plan, Selection, column_names, condition_of, elements, enum_name, escaped, filled,
-    fold, get, is, items_of, main_index, no, order_items_of, parse, required, selected,
-    selected_kind, skipped, text, used,
+    Escape, Plan, Selection, column_names, condition_of, elements, enum_name, escaped, fold, get,
+    is, items_of, main_index, no, order_items_of, parse, required, selected, selected_kind,
+    skipped, text, used,
 };
 use crate::compose::{OrderItem, one_select};
 use crate::field::{Kind, path_of};
@@ -172,48 +172,36 @@ fn plain_value(ex: &mut Execution, v: Value) -> CallResult<Value> {
     Ok(v)
 }
 
-struct SchemaParam {
-    name: String,
-    expr: String,
-    restricted: bool,
-    always: bool,
-    value: Value,
-}
-
 fn parameters(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Vec<Param>> {
     let mut given: Vec<(String, Value, bool)> = Vec::new();
+    let mut own = crate::param_expr::schema_params(ex, schema)?;
     for item in elements(ex, settings, "ПараметрыДанных")? {
         let u = used(ex, &item)?;
         let name = path_of(&get(ex, &item, "Параметр")?, Kind::Parameter).unwrap_or_default();
         let v = get(ex, &item, "Значение")?;
-        given.push((name, plain_value(ex, v)?, u));
-    }
-    let mut own = Vec::new();
-    for p in items_of(ex, schema, "Параметры")? {
-        own.push(SchemaParam {
-            name: text(ex, &p, "Имя")?,
-            expr: text(ex, &p, "Выражение")?.trim().to_string(),
-            restricted: matches!(get(ex, &p, "ОграничениеИспользования")?, Value::Bool(true)),
-            always: enum_name(&get(ex, &p, "Использование")?) == Some("Always"),
-            value: get(ex, &p, "Значение")?,
-        });
+        crate::param_expr::mark_unknown(&mut own, &name, &item, u);
+        let v = plain_value(ex, v)?;
+        let v = crate::param_expr::held(settings, &own, &name, v);
+        given.push((name, v, u));
     }
     let mut out = Vec::new();
     for p in &own {
         let set = given.iter().find(|(n, _, _)| fold(n) == fold(&p.name));
         let computed = match p.expr.as_str() {
             "" => None,
-            e => expression(ex, e, &own, &given)?,
+            e => crate::param_expr::value_of(ex, e, &own, &given)??,
         };
         let (value, live) = if let Some(v) = computed {
             (v, Some(true))
+        } else if p.unknown {
+            return Err(crate::param_expr::no_empty(&p.name));
         } else if let Some((_, v, true)) = set {
             (v.clone(), Some(true))
-        } else if p.restricted {
-            (p.value.clone(), (!p.always).then_some(false))
         } else if p.always {
             let v = set.map_or_else(|| p.value.clone(), |(_, v, _)| v.clone());
             (v, p.expr.is_empty().then_some(true))
+        } else if p.restricted {
+            (p.value.clone(), Some(false))
         } else {
             continue;
         };
@@ -233,56 +221,6 @@ fn parameters(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResul
         }
     }
     Ok(out)
-}
-
-fn expression(
-    ex: &mut Execution,
-    expr: &str,
-    own: &[SchemaParam],
-    given: &[(String, Value, bool)],
-) -> CallResult<Option<Value>> {
-    let unknown = || {
-        no(&format!(
-            "генератор коллекции значений: выражение параметра {expr}"
-        ))
-    };
-    let body = expr.strip_prefix('&').ok_or_else(unknown)?;
-    let (name, part) = match body.split_once('.') {
-        Some((n, p)) => (n, Some(fold(p))),
-        None => (body, None),
-    };
-    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Err(unknown());
-    }
-    let source = own.iter().find(|p| fold(&p.name) == fold(name));
-    if source.is_some_and(|p| !p.expr.is_empty()) {
-        return Err(unknown());
-    }
-    let set = given.iter().find(|(n, _, _)| fold(n) == fold(name));
-    let always = source.is_some_and(|p| p.always);
-    let data = match set {
-        Some((_, v, u)) if *u || always => Some(v.clone()),
-        _ if always => source.map(|p| p.value.clone()),
-        _ => None,
-    };
-    let Some(part) = part else {
-        return Ok(data.or_else(|| source.filter(|p| p.restricted).map(|p| p.value.clone())));
-    };
-    let member = if part == fold("ДатаНачала") {
-        "ДатаНачала"
-    } else if part == fold("ДатаОкончания") {
-        "ДатаОкончания"
-    } else {
-        return Err(unknown());
-    };
-    let Some(period) = data else {
-        return Ok(None);
-    };
-    if !is(&period, "StandardPeriod") {
-        return Err(unknown());
-    }
-    let v = get(ex, &period, member)?;
-    Ok(filled(&v).then_some(v))
 }
 
 struct Generated {

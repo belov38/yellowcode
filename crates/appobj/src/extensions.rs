@@ -246,6 +246,14 @@ impl HostObject for Manager {
                 Manager::get(self, ru, source)
             }
             Some((true, ru, "GetSessionApplicationIssuesInformation")) => self.issues(ru),
+            Some((true, ru, "ExecuteBackgroundJobWithDatabaseExtensions")) => {
+                crate::bgjobs::execute(&self.app, ex, args, ru)
+            }
+            Some((true, ru, "ExecuteBackgroundJobWithoutExtensions"))
+                if *self.app.extensions() == Presence::Absent =>
+            {
+                crate::bgjobs::execute(&self.app, ex, args, ru)
+            }
             Some((true, ru, _)) => Err(refusal(ru).into()),
             _ => Err(no_field(&m.0.to_string()).into()),
         }
@@ -527,6 +535,17 @@ pub(crate) struct Refusals {
     owners: std::sync::Mutex<
         std::collections::HashMap<(crate::model::ObjId, &'static str), Option<String>>,
     >,
+}
+
+pub(crate) fn session_intercepted(facts: &[crate::ExtensionFacts]) -> bool {
+    facts.iter().any(|e| {
+        matches!(&e.info, Ok(info) if info.active)
+            && e.intercepts.iter().any(|x| {
+                x.module == "SessionModule"
+                    && bsl_prim::fold_name(&x.target)
+                        == bsl_prim::fold_name(crate::session::HANDLER)
+            })
+    })
 }
 
 pub(crate) fn whole_refusal(
@@ -865,6 +884,13 @@ impl Index {
                     .module_ref(&x.module)
                     .is_some_and(|r| app.modules().layer_runs(i, r))
                 {
+                    continue;
+                }
+                if app.model().common_modules.iter().any(|c| {
+                    !c.flags.server
+                        && bsl_prim::fold_name(&x.module)
+                            == bsl_prim::fold_name(&format!("CommonModule.{}.Module", c.name))
+                }) {
                     continue;
                 }
                 let module = app

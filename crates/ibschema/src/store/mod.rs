@@ -167,6 +167,9 @@ pub trait ReadTxn {
         hi: Bound<&[FieldValue]>,
         dir: Direction,
     ) -> StoreResult<RowIter<'_>>;
+    fn collated_indexes(&self) -> bool {
+        false
+    }
     fn indexes(&self, _t: TableId) -> StoreResult<Vec<IndexAccess>> {
         Err(StoreError::Unsupported(
             "positioned indexes unavailable".into(),
@@ -190,6 +193,9 @@ pub trait ReadTxn {
         Err(StoreError::Unsupported(
             "positioned ranges unavailable".into(),
         ))
+    }
+    fn enforces_unique(&self, _t: TableId, _i: IndexId) -> StoreResult<bool> {
+        Ok(false)
     }
     fn get(&self, t: TableId, h: RowHandle) -> StoreResult<Row>;
     fn set_blob_prefix(&self, max_bytes: Option<usize>) {

@@ -27,7 +27,7 @@ pub(crate) struct HierPlan {
     pub group: String,
     pub group_title: String,
     pub columns: Vec<HierColumn>,
-    pub template: &'static Template,
+    pub template: std::sync::Arc<Template>,
 }
 
 pub(crate) fn is_hier(ex: &mut Execution, item: &Value) -> CallResult<bool> {
@@ -105,7 +105,7 @@ pub(crate) fn plan(
     item: &Value,
     settings: &Value,
     fields: &[SetField],
-    template: &'static Template,
+    template: std::sync::Arc<Template>,
 ) -> CallResult<HierPlan> {
     if template.name != "Antique" {
         return Err(no(&format!(
@@ -861,7 +861,7 @@ pub(crate) fn write(
     param: &str,
     details: Option<&crate::details::DetailsData>,
 ) -> CallResult<()> {
-    let t = h.template;
+    let t = &h.template;
     let need = |area: &str, level: u32| {
         t.style(area, level)
             .cloned()

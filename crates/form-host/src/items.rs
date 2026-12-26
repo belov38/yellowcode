@@ -26,14 +26,21 @@ pub struct ItemObject {
     collapse: Collapse,
     log: RefCell<Vec<(String, Value)>>,
     actions: RefCell<Vec<(String, String)>>,
-    colors: (bool, bool),
+    described_actions: Vec<(String, String)>,
+    colors: (Option<String>, Option<String>),
+    fonts: (bool, bool),
     described_link: bool,
+    header_title: bool,
     described_default: bool,
+    tags: Option<Vec<String>>,
+    texts: Vec<(String, String)>,
     described: Vec<(&'static str, Value)>,
     picture_ref: Option<String>,
+    picture_opaque: bool,
     parent: RefCell<std::rc::Weak<ItemObject>>,
     root: RefCell<std::rc::Weak<ItemsObject>>,
     autofill_menu: std::cell::Cell<bool>,
+    choice: crate::described::ChoiceSource,
     initial_kind: ItemKind,
     predefined: bool,
     deleted: std::cell::Cell<bool>,
@@ -47,9 +54,41 @@ pub(crate) struct ListUserIds {
     pub(crate) items: String,
 }
 
+const LIST_WIDTH: &str = "ШиринаВыпадающегоСписка";
+
 const SUBMENU_IMPORTANCE: MemberId = MemberId(crate::names::OWN_BASE - 1);
 const CTX_AUTOFILL: MemberId = MemberId(crate::names::OWN_BASE - 2);
+const ROW_FILTER: MemberId = MemberId(crate::names::OWN_BASE - 3);
 const DISPLAY_IMPORTANCE: &str = "ВажностьПриОтображении";
+
+fn described_color(ex: &mut Execution, text: &str) -> Result<Option<Value>, bsl_vm::Exception> {
+    if let Some(rgb) = text.strip_prefix('#') {
+        let part = |i: usize| {
+            rgb.get(i..i + 2)
+                .and_then(|h| i64::from_str_radix(h, 16).ok())
+        };
+        let (Some(r), Some(g), Some(b), 6) = (part(0), part(2), part(4), rgb.len()) else {
+            return Ok(None);
+        };
+        let v = ex.construct_by_name("Цвет", &mut [r, g, b].map(|n| Arg::Val(Value::from(n))))?;
+        return Ok(Some(v));
+    }
+    let Some((prefix, name)) = text.split_once(':') else {
+        return Ok(None);
+    };
+    let of = match prefix {
+        "style" => "ЦветаСтиля",
+        "web" => "WebЦвета",
+        "win" => "WindowsЦвета",
+        _ => return Ok(None),
+    };
+    let types = ex.runtime().types();
+    let Some(t) = types.by_name(of).and_then(|t| types.catalog_type(t)) else {
+        return Ok(None);
+    };
+    let colors = ex.system_enum(t)?;
+    Ok(ex.get_member(&colors, name).ok())
+}
 
 impl ItemObject {
     fn submenu_importance(&self, name: &str) -> bool {
@@ -68,16 +107,32 @@ impl ItemObject {
 
 const STATE: &str = "ОтображениеСостояния";
 
+const ROWS: &str = "ОтборСтрок";
+
+const ROWS_CHANGED: &str = "\u{1}row filter changed";
+
 const PICTURE_CHANGED: &str = "\u{1}picture changed";
 
 #[derive(Clone, Copy, Default)]
 struct ListMutations {
     direct: u32,
-    source_reset: bool,
+    source_resets: u32,
+    source_dirty: bool,
+    fields_seen: u32,
     source_events: u32,
 }
 
+impl ListMutations {
+    fn reset_source(&mut self) {
+        if !self.source_dirty {
+            self.source_resets = self.source_resets.saturating_add(1);
+            self.source_dirty = true;
+        }
+    }
+}
+
 struct ListState {
+    required: RefCell<Vec<(String, bool)>>,
     ids: ListUserIds,
     cfg: Option<std::sync::Arc<md_model::Configuration>>,
     restricted: std::cell::Cell<bool>,
@@ -164,6 +219,70 @@ pub struct ItemsObject {
     form: RefCell<Option<std::rc::Weak<dyn HostObject>>>,
     top_children: RefCell<std::rc::Weak<ItemsObject>>,
     ops: RefCell<Vec<ItemOp>>,
+    choice_set: RefCell<Vec<ChoiceSet>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ChoiceSet {
+    pub(crate) item: String,
+    pub(crate) links: bool,
+    pub(crate) value: Value,
+    pub(crate) changed: bool,
+}
+
+fn shows(item: &ItemObject, path: &str) -> bool {
+    match item.prop("ПутьКДанным") {
+        Some(Value::String(s)) => {
+            let s = s.to_string_lossy();
+            let head: Vec<&str> = s.split('.').take(path.split('.').count()).collect();
+            same(&head.join("."), path)
+        }
+        _ => false,
+    }
+}
+
+fn items_object(items: &Value) -> Option<&ItemsObject> {
+    items.as_object()?.as_any().downcast_ref()
+}
+
+pub(crate) fn check_bound(items: &Value, path: &str) -> CallResult<()> {
+    let described = items_object(items).is_some_and(|all| {
+        (all.items.borrow().iter()).any(|i| i.created.is_none() && shows(i, path))
+    });
+    if described {
+        return Err(HostError::not_implemented(
+            "ИзменитьРеквизиты",
+            &format!("удаление реквизита {path} элемента описания формы"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn delete_bound(ex: &mut Execution, items: &Value, path: &str) -> CallResult<()> {
+    let Some(all) = items_object(items) else {
+        return Ok(());
+    };
+    loop {
+        let bound = (all.items.borrow().iter())
+            .find(|i| shows(i, path))
+            .cloned();
+        let Some(item) = bound else {
+            return Ok(());
+        };
+        ex.call_method(
+            items,
+            "Удалить",
+            &mut [Arg::Val(Value::Object(item as ObjRef))],
+            false,
+        )?;
+    }
+}
+
+pub(crate) fn is_dynamic_list(v: &Value) -> bool {
+    v.as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ItemObject>())
+        .is_some_and(|i| i.t == type_idx("ДинамическийСписок"))
 }
 
 fn type_of(kind: &ItemKind) -> &'static str {
@@ -199,7 +318,12 @@ fn ext_of(kind: &ItemKind, list: bool) -> Option<TypeIdx> {
         }
         ItemKind::RadioButtonField => "Extension for a radio button",
         ItemKind::SpreadSheetDocumentField => "Extension for a spreadsheet document",
-        ItemKind::LabelDecoration => "Extension for a label",
+        ItemKind::LabelDecoration => {
+            return crate::names::type_en_having(
+                "Extension for a label",
+                "ГоризонтальноеПоложение",
+            );
+        }
         ItemKind::PictureDecoration => {
             return crate::names::type_en_having("Extension for a picture", "Картинка");
         }
@@ -229,6 +353,12 @@ fn ext_of(kind: &ItemKind, list: bool) -> Option<TypeIdx> {
 }
 
 pub(crate) const UNREAD_ROWS: &str = "\u{1}unread:";
+
+pub(crate) const CURRENT_ROW: &str = "ТекущаяСтрока";
+
+pub(crate) fn unread_current_row() -> Value {
+    Value::from(UNREAD_ROWS)
+}
 
 fn own_props(kind: &ItemKind) -> &'static [&'static str] {
     match kind {
@@ -270,11 +400,13 @@ pub(crate) fn dynamic_list(
             form: RefCell::new(None),
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
+            choice_set: RefCell::new(Vec::new()),
         }),
         created: None,
         list: Some(ListState {
             ids,
             cfg,
+            required: RefCell::new(Vec::new()),
             restricted: std::cell::Cell::new(false),
             restrictions: RefCell::new(Default::default()),
             mutations: std::cell::Cell::new(ListMutations::default()),
@@ -285,18 +417,32 @@ pub(crate) fn dynamic_list(
         collapse: Collapse::default(),
         log: RefCell::new(Vec::new()),
         actions: RefCell::new(Vec::new()),
-        colors: (false, false),
+        described_actions: Vec::new(),
+        colors: (None, None),
+        fonts: (false, false),
         described_link: false,
+        header_title: false,
         described_default: false,
+        tags: None,
+        texts: Vec::new(),
         described: Vec::new(),
         picture_ref: None,
+        picture_opaque: false,
         parent: RefCell::new(std::rc::Weak::new()),
         root: RefCell::new(std::rc::Weak::new()),
         autofill_menu: std::cell::Cell::new(false),
+        choice: Default::default(),
         initial_kind: ItemKind::Table,
         predefined: false,
         deleted: std::cell::Cell::new(false),
     })
+}
+
+fn add_parameter(ex: &mut Execution, items: &Value, name: &str) -> CallResult<()> {
+    let it = ex.call_method(items, "Добавить", &mut [], true)?;
+    ex.set_member(&it, "Параметр", dcs_objects::new_parameter(name))?;
+    ex.set_member(&it, "Использование", Value::Bool(false))?;
+    Ok(())
 }
 
 fn query_parameters(text: &str) -> Vec<String> {
@@ -335,6 +481,11 @@ const LIST_PARTS: &[(&str, &str, &str)] = &[
 
 const COMPOSER: &str = "КомпоновщикНастроек";
 
+const LIST_FIELDS: &str = "Поля";
+
+const SET_REQUIRED: &str = "УстановитьОбязательноеИспользование";
+const GET_REQUIRED: &str = "ПолучитьОбязательноеИспользование";
+
 const RESTRICTIONS: &[&str] = &[
     "УстановитьОграниченияИспользованияВГруппировке",
     "УстановитьОграниченияИспользованияВПорядке",
@@ -367,27 +518,11 @@ impl ItemObject {
         let items = ex.get_member(&params, "Элементы")?;
         dcs_objects::set_list_parameters(&composer, query_parameters(&query));
         for p in query_parameters(&query) {
-            let it = ex.call_method(&items, "Добавить", &mut [], true)?;
-            ex.set_member(&it, "Параметр", dcs_objects::new_parameter(&p))?;
-            ex.set_member(&it, "Использование", Value::Bool(false))?;
+            add_parameter(ex, &items, &p)?;
         }
         dcs_objects::reset_composer_notifications(&composer);
         dcs_objects::reset_composer_changes(&composer);
-        if let Some(cfg) = self.list.as_ref().and_then(|l| l.cfg.clone()) {
-            dcs_objects::set_fields_host(
-                &composer,
-                std::rc::Rc::new(crate::proto::list_fields::ListFields {
-                    cfg,
-                    main_table: match self.prop("ОсновнаяТаблица") {
-                        Some(Value::String(s)) => s.to_string_lossy(),
-                        _ => String::new(),
-                    },
-                    manual: matches!(self.prop("ПроизвольныйЗапрос"), Some(Value::Bool(true))),
-                    params: query_parameters(&query),
-                    query: query.clone(),
-                }),
-            );
-        }
+        self.give_fields(&composer, &query);
         for (own, of, part) in LIST_PARTS {
             let holder = if *of == "Настройки" {
                 &settings
@@ -401,6 +536,106 @@ impl ItemObject {
             .borrow_mut()
             .push((COMPOSER.to_string(), composer));
         Ok(())
+    }
+
+    fn give_fields(&self, composer: &Value, query: &str) {
+        if let Some(cfg) = self.list.as_ref().and_then(|l| l.cfg.clone()) {
+            dcs_objects::set_fields_host(
+                composer,
+                std::rc::Rc::new(crate::proto::list_fields::ListFields {
+                    cfg,
+                    main_table: match self.prop("ОсновнаяТаблица") {
+                        Some(Value::String(s)) => s.to_string_lossy(),
+                        _ => String::new(),
+                    },
+                    manual: matches!(self.prop("ПроизвольныйЗапрос"), Some(Value::Bool(true))),
+                    params: query_parameters(query),
+                    query: query.to_string(),
+                }),
+            );
+        }
+    }
+
+    fn follow_query(&self, ex: &mut Execution, query: &str) -> CallResult<()> {
+        let Some(composer) = self.prop(COMPOSER) else {
+            return Ok(());
+        };
+        let names = query_parameters(query);
+        dcs_objects::set_list_parameters(&composer, names.clone());
+        self.give_fields(&composer, query);
+        let fixed = ex.get_member(&composer, "ФиксированныеНастройки")?;
+        let params = ex.get_member(&fixed, "ПараметрыДанных")?;
+        let items = ex.get_member(&params, "Элементы")?;
+        for p in names {
+            let mut args = [Arg::Val(Value::from(p.as_str()))];
+            let there = ex.call_method(&params, "НайтиЗначениеПараметра", &mut args, true)?;
+            if matches!(there, Value::Undefined) {
+                add_parameter(ex, &items, &p)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_list_fields(&self) {
+        let Some(list) = &self.list else {
+            return;
+        };
+        let n = self
+            .prop(LIST_FIELDS)
+            .map_or(0, |f| dcs_objects::data_set_fields_notifications(&f));
+        let mut m = list.mutations.get();
+        if n > m.fields_seen {
+            m.fields_seen = n;
+            m.reset_source();
+            list.mutations.set(m);
+        }
+    }
+
+    fn set_required(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        if args.len() < 2 {
+            return Err(HostError::key("bsl:IDS_RTE_PARAMS_NOTENOUGH").raw().into());
+        }
+        let Value::String(name) = args::value(ex, args, 0)? else {
+            return Err(bsl_stdlib::bind::type_mismatch(1).into());
+        };
+        let Value::Bool(on) = args::value(ex, args, 1)? else {
+            return Err(bsl_stdlib::bind::type_mismatch(2).into());
+        };
+        let name = name.to_string_lossy();
+        if name.is_empty() || name.contains(['[', ']']) {
+            return Err(
+                HostError::not_implemented(SET_REQUIRED, "имя пустое или в скобках").into(),
+            );
+        }
+        self.sync_list_fields();
+        if let Some(list) = &self.list {
+            let mut m = list.mutations.get();
+            m.source_dirty = false;
+            list.mutations.set(m);
+            let mut all = list.required.borrow_mut();
+            match all.iter_mut().find(|(n, _)| same(n, &name)) {
+                Some(f) => f.1 = on,
+                None => all.push((name, on)),
+            }
+        }
+        Ok(Value::Undefined)
+    }
+
+    fn get_required(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        if args.is_empty() {
+            return Err(HostError::key("bsl:IDS_RTE_PARAMS_NOTENOUGH").raw().into());
+        }
+        let Value::String(name) = args::value(ex, args, 0)? else {
+            return Err(bsl_stdlib::bind::type_mismatch(1).into());
+        };
+        let name = name.to_string_lossy();
+        let mark = self.list.as_ref().and_then(|l| {
+            let all = l.required.borrow();
+            all.iter().find(|(n, _)| same(n, &name)).map(|(_, on)| *on)
+        });
+        mark.map(Value::Bool).ok_or_else(|| {
+            HostError::not_implemented(GET_REQUIRED, "поле, не названное кодом").into()
+        })
     }
 
     fn restrict(&self, ex: &mut Execution, name: &str, args: &[Arg]) -> CallResult<Value> {
@@ -424,10 +659,11 @@ impl ItemObject {
             };
             fields.push(f.to_string_lossy());
         }
+        self.sync_list_fields();
         if let Some(list) = &self.list {
             let mut m = list.mutations.get();
             m.direct = m.direct.saturating_add(1);
-            m.source_reset = true;
+            m.reset_source();
             list.mutations.set(m);
             let mut ops = list.ops.get();
             ops.restrictions += 1;
@@ -474,16 +710,33 @@ pub(crate) fn list_changes_delta(v: &Value) -> u32 {
     let Some(list) = &item.list else {
         return 0;
     };
+    item.sync_list_fields();
     let m = list.mutations.get();
     let mut total = m
         .direct
-        .saturating_add(if m.source_reset { 4 } else { 0 })
+        .saturating_add(m.source_resets.saturating_mul(4))
+        .saturating_add(m.fields_seen.saturating_mul(2))
         .saturating_add(m.source_events.saturating_mul(2));
     if let Some(composer) = item.prop(COMPOSER) {
         total =
             total.saturating_add(dcs_objects::composer_notifications(&composer).saturating_mul(2));
     }
     total
+}
+
+pub(crate) fn list_required(v: &Value) -> Vec<(String, bool)> {
+    v.as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ItemObject>())
+        .and_then(|i| i.list.as_ref())
+        .map(|l| l.required.borrow().clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn list_fields_matter(v: &Value) -> bool {
+    v.as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ItemObject>())
+        .and_then(|i| i.prop(LIST_FIELDS))
+        .is_some_and(|f| dcs_objects::data_set_fields_matter(&f))
 }
 
 pub(crate) fn list_restricted(v: &Value) -> bool {
@@ -604,7 +857,8 @@ fn initial(item: &Item, extra: &crate::described::Extras) -> Vec<(String, Value)
             Value::Bool(p.enabled.unwrap_or(true)),
         ),
     ];
-    if let Some(r) = p.read_only {
+    let own = matches!(type_of(&item.kind), "ПолеФормы" | "ТаблицаФормы").then_some(false);
+    if let Some(r) = p.read_only.or(own) {
         out.push(("ТолькоПросмотр".to_string(), Value::Bool(r)));
     }
     let title = p.title.as_ref().and_then(|t| t.any()).unwrap_or("");
@@ -659,7 +913,7 @@ fn initial(item: &Item, extra: &crate::described::Extras) -> Vec<(String, Value)
         ItemKind::UsualGroup => Some(("FormGroupType", "UsualGroup")),
         ItemKind::Popup => Some(("FormGroupType", "Popup")),
         ItemKind::ButtonGroup => Some(("FormGroupType", "ButtonGroup")),
-        ItemKind::CommandBar => Some(("FormGroupType", "CommandBar")),
+        ItemKind::CommandBar | ItemKind::AutoCommandBar => Some(("FormGroupType", "CommandBar")),
         ItemKind::ContextMenu => Some(("FormGroupType", "ContextMenu")),
         ItemKind::Pages => Some(("FormGroupType", "Pages")),
         ItemKind::Page => Some(("FormGroupType", "Page")),
@@ -670,8 +924,11 @@ fn initial(item: &Item, extra: &crate::described::Extras) -> Vec<(String, Value)
         ItemKind::PictureField => Some(("FormFieldType", "PictureField")),
         ItemKind::RadioButtonField => Some(("FormFieldType", "RadioButtonField")),
         ItemKind::SpreadSheetDocumentField => Some(("FormFieldType", "ПолеТабличногоДокумента")),
-        ItemKind::LabelDecoration => Some(("FormDecorationType", "Label")),
+        ItemKind::LabelDecoration | ItemKind::ExtendedTooltip => {
+            Some(("FormDecorationType", "Label"))
+        }
         ItemKind::PictureDecoration => Some(("FormDecorationType", "Picture")),
+        ItemKind::Stub(s) if s.ends_with("Field") => Some(("FormFieldType", s.as_str())),
         _ => None,
     };
     if let Some(v) = kind.and_then(|(t, v)| bsl_stdlib::api::system_enum_value(t, v)) {
@@ -691,7 +948,7 @@ fn initial(item: &Item, extra: &crate::described::Extras) -> Vec<(String, Value)
             Value::Bool(item.props.autofill.unwrap_or(true)),
         ));
     }
-    if item.kind == ItemKind::LabelField {
+    if matches!(item.kind, ItemKind::LabelField | ItemKind::LabelDecoration) {
         out.push((
             "Гиперссылка".to_string(),
             Value::Bool(extra.label_hyperlink.unwrap_or(false)),
@@ -711,6 +968,19 @@ fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
         .nth(total_chars - suf_chars)
         .map_or(s.len(), |(idx, _)| idx);
     same(&s[byte_end..], suffix).then_some(&s[..byte_end])
+}
+
+pub(crate) fn title_value(ex: &mut Execution, v: Value, formatted: bool) -> CallResult<Value> {
+    Ok(match v {
+        Value::String(_) => v,
+        v if formatted && bsl_stdlib::formatted_string_markup(&v).is_some() => v,
+        v => Value::String(bsl_stdlib::present::present(ex, &v)?),
+    })
+}
+
+pub(crate) fn is_picture(v: &Value) -> bool {
+    v.as_object()
+        .is_some_and(|o| HostObject::type_id(&**o) == TypeId::of_catalog(type_idx("Картинка")))
 }
 
 fn make_predefined_context_menu(
@@ -751,6 +1021,7 @@ fn make_predefined_context_menu(
             form: RefCell::new(None),
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
+            choice_set: RefCell::new(Vec::new()),
         }),
         created: None,
         list: None,
@@ -759,18 +1030,110 @@ fn make_predefined_context_menu(
         collapse: Collapse::default(),
         log: RefCell::new(Vec::new()),
         actions: RefCell::new(Vec::new()),
-        colors: (false, false),
+        described_actions: Vec::new(),
+        colors: (None, None),
+        fonts: (false, false),
         described_link: false,
+        header_title: false,
         described_default: false,
+        tags: None,
+        texts: Vec::new(),
         described: Vec::new(),
         picture_ref: None,
+        picture_opaque: false,
         parent: RefCell::new(std::rc::Weak::new()),
         root: RefCell::new(root),
         autofill_menu: std::cell::Cell::new(false),
+        choice: Default::default(),
         initial_kind: ItemKind::ContextMenu,
         predefined: true,
         deleted: std::cell::Cell::new(false),
     })
+}
+
+fn make_predefined_ext_tooltip(
+    owner_name: &str,
+    existing: &[Rc<ItemObject>],
+    root: std::rc::Weak<ItemsObject>,
+) -> Rc<ItemObject> {
+    let base = format!("{owner_name}РасширеннаяПодсказка");
+    let mut name = base.clone();
+    let mut suffix = 1u32;
+    while existing.iter().any(|it| same(&it.name, &name)) {
+        name = format!("{base}{suffix}");
+        suffix += 1;
+    }
+    let mut props = vec![
+        ("Имя".to_string(), Value::from(name.as_str())),
+        ("Видимость".to_string(), Value::Bool(true)),
+        ("Доступность".to_string(), Value::Bool(true)),
+        ("Заголовок".to_string(), Value::from("")),
+        ("Подсказка".to_string(), Value::from("")),
+    ];
+    if let Some(v) = bsl_stdlib::api::system_enum_value("FormDecorationType", "Label") {
+        props.push(("Вид".to_string(), v));
+    }
+    Rc::new(ItemObject {
+        t: type_idx("ДекорацияФормы"),
+        ext: std::cell::Cell::new(ext_of(&ItemKind::ExtendedTooltip, false)),
+        own: &[],
+        name,
+        props: RefCell::new(props),
+        children: Rc::new(ItemsObject {
+            t: type_idx("ЭлементыФормы"),
+            items: RefCell::new(Vec::new()),
+            me: std::rc::Weak::new(),
+            form: RefCell::new(None),
+            top_children: RefCell::new(std::rc::Weak::new()),
+            ops: RefCell::new(Vec::new()),
+            choice_set: RefCell::new(Vec::new()),
+        }),
+        created: None,
+        list: None,
+        choices: Vec::new(),
+        described_choices: RefCell::new(None),
+        collapse: Collapse::default(),
+        log: RefCell::new(Vec::new()),
+        actions: RefCell::new(Vec::new()),
+        described_actions: Vec::new(),
+        colors: (None, None),
+        fonts: (false, false),
+        described_link: false,
+        header_title: false,
+        described_default: false,
+        tags: None,
+        texts: Vec::new(),
+        described: Vec::new(),
+        picture_ref: None,
+        picture_opaque: false,
+        parent: RefCell::new(std::rc::Weak::new()),
+        root: RefCell::new(root),
+        autofill_menu: std::cell::Cell::new(false),
+        choice: Default::default(),
+        initial_kind: ItemKind::ExtendedTooltip,
+        predefined: true,
+        deleted: std::cell::Cell::new(false),
+    })
+}
+
+fn without_dropped(item: &Item) -> std::borrow::Cow<'_, Item> {
+    use crate::proto::elements::field_without_data_path as dropped;
+    fn any(item: &Item) -> bool {
+        let mut inner = item.children.iter().chain(item.parts.iter());
+        inner.any(|c| dropped(c) || any(c))
+    }
+    fn prune(item: &mut Item) {
+        item.children.retain(|c| !dropped(c));
+        for c in item.children.iter_mut().chain(item.parts.iter_mut()) {
+            prune(c);
+        }
+    }
+    if !any(item) {
+        return std::borrow::Cow::Borrowed(item);
+    }
+    let mut own = item.clone();
+    prune(&mut own);
+    std::borrow::Cow::Owned(own)
 }
 
 fn make(
@@ -796,6 +1159,9 @@ fn make(
     let none = crate::described::Extras::default();
     let extra = extras.get(&item.name).unwrap_or(&none);
     let mut props = initial(item, extra);
+    if extra.row_filter {
+        props.push((ROWS.to_string(), Value::Undefined));
+    }
     let part = |kind: ItemKind| {
         item.children
             .iter()
@@ -858,6 +1224,17 @@ fn make(
     }
     if let Some(tip) = ext_tip {
         props.push(("РасширеннаяПодсказка".to_string(), tip));
+    } else if !matches!(
+        item.kind,
+        ItemKind::ExtendedTooltip | ItemKind::ContextMenu | ItemKind::AutoCommandBar
+    ) {
+        let tip = make_predefined_ext_tooltip(&item.name, all, std::rc::Weak::new());
+        props.push((
+            "РасширеннаяПодсказка".to_string(),
+            Value::Object(tip.clone()),
+        ));
+        direct.push(tip.clone());
+        all.push(tip);
     }
     let it = Rc::new(ItemObject {
         t: type_idx(type_of(&item.kind)),
@@ -872,6 +1249,7 @@ fn make(
             form: RefCell::new(None),
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
+            choice_set: RefCell::new(Vec::new()),
         }),
         created: None,
         list: None,
@@ -884,14 +1262,24 @@ fn make(
         },
         log: RefCell::new(Vec::new()),
         actions: RefCell::new(Vec::new()),
-        colors: (extra.back_color, extra.text_color),
+        described_actions: item.props.events.clone(),
+        colors: (extra.back_color.clone(), extra.text_color.clone()),
+        fonts: (extra.font, extra.title_font),
         described_link: extra.label_hyperlink.unwrap_or(false),
+        header_title: extra.header_title,
         described_default: extra.default_button,
+        tags: extras.get(&item.name).map(|e| e.tags.clone()),
+        texts: extras
+            .get(&item.name)
+            .map(|e| e.texts.clone())
+            .unwrap_or_default(),
         described: described_members(item, extra),
         picture_ref: extra.picture.clone(),
+        picture_opaque: extra.picture_opaque,
         parent: RefCell::new(std::rc::Weak::new()),
         root: RefCell::new(std::rc::Weak::new()),
         autofill_menu: std::cell::Cell::new(false),
+        choice: extra.choice.clone(),
         initial_kind: item.kind.clone(),
         predefined,
         deleted: std::cell::Cell::new(false),
@@ -913,8 +1301,9 @@ pub(crate) fn all_items(
     if let Some(b) = bar {
         make(b, true, lists, extras, &mut all);
     }
-    for i in top {
-        make(i, false, lists, extras, &mut all);
+    let kept = |i: &&Item| !crate::proto::elements::field_without_data_path(i);
+    for i in top.iter().filter(kept) {
+        make(&without_dropped(i), false, lists, extras, &mut all);
     }
     Rc::new_cyclic(|me| {
         for it in &all {
@@ -927,6 +1316,7 @@ pub(crate) fn all_items(
             form: RefCell::new(None),
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
+            choice_set: RefCell::new(Vec::new()),
         }
     })
 }
@@ -937,14 +1327,23 @@ impl ItemsObject {
         if let Some(pos) = items.iter().position(|i| same(&i.name, name)) {
             return Some(pos);
         }
-        let alt = if let Some(stem) = strip_suffix_ci(name, "ContextMenu") {
-            format!("{stem}КонтекстноеМеню")
-        } else {
-            let stem = strip_suffix_ci(name, "КонтекстноеМеню")?;
-            format!("{stem}ContextMenu")
-        };
-        items.iter().position(|i| {
-            i.predefined && i.initial_kind == ItemKind::ContextMenu && same(&i.name, &alt)
+        [
+            (ItemKind::ContextMenu, "ContextMenu", "КонтекстноеМеню"),
+            (
+                ItemKind::ExtendedTooltip,
+                "ExtendedTooltip",
+                "РасширеннаяПодсказка",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(kind, en, ru)| {
+            let alt = match strip_suffix_ci(name, en) {
+                Some(stem) => format!("{stem}{ru}"),
+                None => format!("{}{en}", strip_suffix_ci(name, ru)?),
+            };
+            items
+                .iter()
+                .position(|i| i.initial_kind == kind && same(&i.name, &alt))
         })
     }
 
@@ -978,7 +1377,7 @@ impl ItemsObject {
             .into());
         }
         let kinds = [
-            ("ПолеФормы", ItemKind::InputField),
+            ("ПолеФормы", ItemKind::LabelField),
             ("ГруппаФормы", ItemKind::UsualGroup),
             ("ДекорацияФормы", ItemKind::LabelDecoration),
             ("КнопкаФормы", ItemKind::Button),
@@ -1118,6 +1517,11 @@ impl ItemsObject {
         } else {
             None
         };
+        let tip = make_predefined_ext_tooltip(&name, &self.items.borrow(), self.me.clone());
+        props.push((
+            "РасширеннаяПодсказка".to_string(),
+            Value::Object(tip.clone()),
+        ));
         let it = Rc::new(ItemObject {
             t: type_idx(type_name),
             ext: std::cell::Cell::new(ext_of(&kind, false)),
@@ -1131,6 +1535,7 @@ impl ItemsObject {
                 form: RefCell::new(None),
                 top_children: RefCell::new(std::rc::Weak::new()),
                 ops: RefCell::new(Vec::new()),
+                choice_set: RefCell::new(Vec::new()),
             }),
             created: Some(Created {
                 parent: group.clone(),
@@ -1143,14 +1548,21 @@ impl ItemsObject {
             collapse: Collapse::default(),
             log: RefCell::new(Vec::new()),
             actions: RefCell::new(Vec::new()),
-            colors: (false, false),
+            described_actions: Vec::new(),
+            colors: (None, None),
+            fonts: (false, false),
             described_link: false,
+            header_title: false,
             described_default: false,
+            tags: None,
+            texts: Vec::new(),
             described: Vec::new(),
             picture_ref: None,
+            picture_opaque: false,
             parent: RefCell::new(std::rc::Weak::new()),
             root: RefCell::new(std::rc::Weak::new()),
             autofill_menu: std::cell::Cell::new(false),
+            choice: Default::default(),
             initial_kind: kind,
             predefined: false,
             deleted: std::cell::Cell::new(false),
@@ -1159,6 +1571,7 @@ impl ItemsObject {
         if let Some(cm) = &cm {
             *cm.parent.borrow_mut() = Rc::downgrade(&it);
         }
+        *tip.parent.borrow_mut() = Rc::downgrade(&it);
         if let Some(g) = parent_obj {
             *it.parent.borrow_mut() = Rc::downgrade(&g);
             let mut children = g.children.items.borrow_mut();
@@ -1180,6 +1593,7 @@ impl ItemsObject {
             if let Some(cm) = cm {
                 items.push(cm);
             }
+            items.push(tip.clone());
             items.push(it.clone());
         }
         self.ops.borrow_mut().push(ItemOp::Create(it.name.clone()));
@@ -1213,10 +1627,13 @@ impl ItemsObject {
         fn collect_subtree(node: &ItemObject, out: &mut Vec<String>) {
             node.deleted.set(true);
             out.push(node.name.clone());
-            if let Some(Value::Object(cm_obj)) = node.prop("КонтекстноеМеню")
-                && let Some(cm) = cm_obj.as_any().downcast_ref::<ItemObject>()
+            for part in ["КонтекстноеМеню", "РасширеннаяПодсказка"]
             {
-                collect_subtree(cm, out);
+                if let Some(Value::Object(o)) = node.prop(part)
+                    && let Some(p) = o.as_any().downcast_ref::<ItemObject>()
+                {
+                    collect_subtree(p, out);
+                }
             }
             for c in node.children.items.borrow().iter() {
                 collect_subtree(c, out);
@@ -1289,6 +1706,11 @@ impl ItemsObject {
 
     pub(crate) fn begin_answer(&self) {
         self.ops.borrow_mut().clear();
+        self.choice_set.borrow_mut().clear();
+    }
+
+    pub(crate) fn choice_sets(&self) -> Vec<ChoiceSet> {
+        self.choice_set.borrow().clone()
     }
 
     pub(crate) fn has_structure_changes(&self) -> bool {
@@ -1296,6 +1718,26 @@ impl ItemsObject {
             .borrow()
             .iter()
             .any(|op| matches!(op, ItemOp::Move { .. } | ItemOp::Delete { .. }))
+    }
+
+    pub(crate) fn appended_and_removed(&self) -> Option<(Vec<String>, Vec<String>)> {
+        let (mut made, mut gone) = (Vec::new(), Vec::new());
+        for op in self.ops.borrow().iter() {
+            match op {
+                ItemOp::Create(name) => made.push(name.clone()),
+                ItemOp::Delete { item, .. } => gone.push(item.clone()),
+                ItemOp::Move { .. } => return None,
+            }
+        }
+        let is_new = |name: &str| made.iter().any(|m| same(m, name));
+        let places = self.places();
+        let before_an_older_one = places.iter().any(|(name, parent, index)| {
+            is_new(name)
+                && places
+                    .iter()
+                    .any(|(n, p, i)| p == parent && i > index && *i != usize::MAX && !is_new(n))
+        });
+        (!before_an_older_one).then_some((made, gone))
     }
 
     pub(crate) fn places(&self) -> Vec<ItemPlace> {
@@ -1510,6 +1952,23 @@ impl HostObject for ItemsObject {
                     .unwrap_or_default())
             }
             "Количество" => Ok(Value::from(self.items.borrow().len() as i64)),
+            "Индекс" if self.t == type_idx("ЭлементыФормы") => {
+                let v = args::value(ex, args, 0)?;
+                let Some(it) = v
+                    .as_object()
+                    .and_then(|o| o.as_any().downcast_ref::<ItemObject>())
+                else {
+                    return Err(bsl_stdlib::bind::type_mismatch(1).into());
+                };
+                let at = self
+                    .items
+                    .borrow()
+                    .iter()
+                    .position(|x| std::ptr::eq(Rc::as_ptr(x), it));
+                Ok(Value::from(
+                    at.and_then(|i| i64::try_from(i).ok()).unwrap_or(-1),
+                ))
+            }
             "Добавить" if self.t == type_idx("ВсеЭлементыФормы") => {
                 self.add(ex, args)
             }
@@ -1589,12 +2048,14 @@ impl HostObject for ItemsObject {
 }
 
 impl ItemsObject {
-    pub(crate) fn picture_marked(&self) -> Vec<Rc<ItemObject>> {
+    pub(crate) fn picture_marked(&self) -> Vec<(Rc<ItemObject>, bool)> {
         self.items
             .borrow()
             .iter()
-            .filter(|i| i.prop(PICTURE_CHANGED).is_some())
-            .cloned()
+            .filter_map(|i| match i.prop(PICTURE_CHANGED) {
+                Some(Value::Bool(had)) => Some((i.clone(), had)),
+                _ => None,
+            })
             .collect()
     }
 
@@ -1623,6 +2084,7 @@ impl ItemsObject {
             form: RefCell::new(None),
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
+            choice_set: RefCell::new(Vec::new()),
         });
         *self.top_children.borrow_mut() = Rc::downgrade(&top);
         top
@@ -1717,6 +2179,23 @@ fn described_choice(
                     let manager = ex.get_member(&enums, name)?;
                     ex.get_member(&manager, value)?
                 }
+                [kind, name, "EmptyRef"] => {
+                    let managers = match *kind {
+                        "Enum" => "Перечисления",
+                        "Catalog" => "Справочники",
+                        "Document" => "Документы",
+                        "ChartOfCharacteristicTypes" => "ПланыВидовХарактеристик",
+                        "ChartOfAccounts" => "ПланыСчетов",
+                        "ChartOfCalculationTypes" => "ПланыВидовРасчета",
+                        "ExchangePlan" => "ПланыОбмена",
+                        "BusinessProcess" => "БизнесПроцессы",
+                        "Task" => "Задачи",
+                        _ => return Err(refused(&format!("ссылка {r}"))),
+                    };
+                    let managers = ex.global_property(managers)?;
+                    let manager = ex.get_member(&managers, name)?;
+                    ex.call_method(&manager, "ПустаяСсылка", &mut [], true)?
+                }
                 _ => return Err(refused(&format!("ссылка {r}"))),
             }
         }
@@ -1734,9 +2213,254 @@ struct Collapse {
 pub(crate) const ACTION_CHANGE: &str = "#Действие:";
 pub(crate) const CHOICE_LIST_CHANGE: &str = "#СписокВыбора";
 
+fn array_items(ex: &mut Execution, array: &Value) -> CallResult<Vec<Value>> {
+    let n = match ex.call_method(array, "Количество", &mut [], true)? {
+        Value::Number(n) => n.to_i64().unwrap_or(0),
+        _ => 0,
+    };
+    let mut out = Vec::new();
+    for i in 0..n {
+        out.push(ex.call_method(array, "Получить", &mut [Arg::Val(Value::from(i))], true)?);
+    }
+    Ok(out)
+}
+
+fn same_items(ex: &mut Execution, a: &Value, b: &Value) -> CallResult<bool> {
+    let (a, b) = (array_items(ex, a)?, array_items(ex, b)?);
+    Ok(a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| bsl_vm::ops::equal(x, y)))
+}
+
+fn choice_link(ex: &mut Execution, name: &str, path: &str, mode: Value) -> CallResult<Value> {
+    Ok(ex.construct_by_name(
+        "СвязьПараметраВыбора",
+        &mut [
+            Arg::Val(Value::from(name)),
+            Arg::Val(Value::from(path)),
+            Arg::Val(mode),
+        ],
+    )?)
+}
+
+pub(crate) fn russian_path(path: &str) -> String {
+    let mut parts: Vec<&str> = path.split('.').collect();
+    if let [items, _, data, ..] = parts.as_mut_slice()
+        && *items == "Items"
+        && *data == "CurrentData"
+    {
+        *items = "Элементы";
+        *data = "ТекущиеДанные";
+    }
+    if let [_, .., last] = parts.as_mut_slice()
+        && *last == "RowsCount"
+    {
+        *last = "КоличествоСтрок";
+    }
+    if parts.len() > 1
+        && let Some(last) = parts.last_mut()
+        && let Some(std) = appobj::model::StdAttr::ALL
+            .iter()
+            .find(|a| a.names().1 == *last)
+    {
+        *last = std.names().0;
+    }
+    parts.join(".")
+}
+
+type ShownAttribute = (Value, String, Option<(String, String)>);
+
 impl ItemObject {
+    fn described_choice_property(&self, ex: &mut Execution, name: &str) -> CallResult<Value> {
+        let links = name == "СвязиПараметровВыбора";
+        let mut out = Vec::new();
+        let mut names = Vec::new();
+        if links {
+            for l in &self.choice.links {
+                let mode = bsl_stdlib::api::system_enum_value("LinkedValueChangeMode", &l.mode)
+                    .ok_or_else(|| HostError::not_implemented(name, &l.mode))?;
+                out.push(choice_link(ex, &l.name, &russian_path(&l.path), mode)?);
+                names.push(l.name.clone());
+            }
+        } else {
+            for (param, value) in &self.choice.params {
+                let value = match value {
+                    crate::described::ParamValue::One(v) => described_choice(ex, &self.name, v)?,
+                    crate::described::ParamValue::Array(list) => {
+                        let mut items = Vec::with_capacity(list.len());
+                        for v in list {
+                            items.push(described_choice(ex, &self.name, v)?);
+                        }
+                        let array = bsl_stdlib::new_array(items);
+                        bsl_stdlib::api::new_fixed_array(ex, &array)?
+                    }
+                };
+                out.push(ex.construct_by_name(
+                    "ПараметрВыбора",
+                    &mut [Arg::Val(Value::from(param.as_str())), Arg::Val(value)],
+                )?);
+                names.push(param.clone());
+            }
+        }
+        if let Some((attribute, prefix, section)) = self.shown_attribute(ex)? {
+            let of_attribute = ex.get_member(&attribute, name)?;
+            for item in array_items(ex, &of_attribute)? {
+                let own = match ex.get_member(&item, "Имя")? {
+                    Value::String(s) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                if names.iter().any(|x| same(x, &own)) {
+                    continue;
+                }
+                if !links {
+                    out.push(item);
+                    continue;
+                }
+                let path = match ex.get_member(&item, "ПутьКДанным")? {
+                    Value::String(s) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                let path = match (path.split_once('.'), &section) {
+                    (Some((_, "НомерСтроки")), _) => continue,
+                    (Some((part, column)), Some((table, own))) if same(part, own) => {
+                        format!("Элементы.{table}.ТекущиеДанные.{column}")
+                    }
+                    _ => format!("{prefix}.{path}"),
+                };
+                let mode = ex.get_member(&item, "ИзменениеЗначения")?;
+                out.push(choice_link(ex, &own, &path, mode)?);
+            }
+        }
+        let array = bsl_stdlib::new_array(out);
+        Ok(bsl_stdlib::api::new_fixed_array(ex, &array)?)
+    }
+
+    fn check_choice_property(&self, ex: &mut Execution, name: &str, v: &Value) -> CallResult<()> {
+        let kind = ex.call_global("ТипЗнч", &mut [Arg::Val(v.clone())])?;
+        let array = ex.call_global("Тип", &mut [Arg::Val(Value::from("ФиксированныйМассив"))])?;
+        let fixed = bsl_vm::ops::equal(&kind, &array);
+        if !fixed {
+            return Err(HostError::text("Несоответствие типов", "Type mismatch").into());
+        }
+        let invalid = || -> CallError {
+            HostError::text("Недопустимое значение", "Invalid value").into()
+        };
+        let links = name == "СвязиПараметровВыбора";
+        let of = if links {
+            "СвязьПараметраВыбора"
+        } else {
+            "ПараметрВыбора"
+        };
+        let of = ex.call_global("Тип", &mut [Arg::Val(Value::from(of))])?;
+        for item in array_items(ex, v)? {
+            let t = ex.call_global("ТипЗнч", &mut [Arg::Val(item.clone())])?;
+            if !bsl_vm::ops::equal(&t, &of) {
+                return Err(invalid());
+            }
+            if links {
+                let path = match ex.get_member(&item, "ПутьКДанным")? {
+                    Value::String(s) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                if !self.data_exists(ex, &path) {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn data_exists(&self, ex: &mut Execution, path: &str) -> bool {
+        let Some(all) = self.root.borrow().upgrade() else {
+            return false;
+        };
+        let parts: Vec<&str> = path.split('.').collect();
+        if let ["Элементы", table, "ТекущиеДанные", ..] = parts.as_slice() {
+            return all
+                .by_name(table)
+                .is_some_and(|t| t.is_type("ТаблицаФормы"));
+        }
+        let Some(form) = all.form.borrow().as_ref().and_then(|f| f.upgrade()) else {
+            return false;
+        };
+        let Some(value) = form
+            .as_any()
+            .downcast_ref::<crate::form::ServerFormObject>()
+            .and_then(|f| f.attribute(parts[0]))
+        else {
+            return false;
+        };
+        parts.get(1).is_none_or(|field| {
+            !matches!(value, Value::Object(_)) || ex.get_member(&value, field).is_ok()
+        })
+    }
+
+    fn shown_attribute(&self, ex: &mut Execution) -> CallResult<Option<ShownAttribute>> {
+        let Some(Value::String(path)) = self.prop("ПутьКДанным") else {
+            return Ok(None);
+        };
+        let path = russian_path(&path.to_string_lossy());
+        let parts: Vec<&str> = path.split('.').collect();
+        let (head, section, field) = match parts.as_slice() {
+            [head, field] => (*head, None, *field),
+            [head, section, field] => (*head, Some(*section), *field),
+            _ => return Ok(None),
+        };
+        let form = self
+            .root
+            .borrow()
+            .upgrade()
+            .and_then(|r| r.form.borrow().as_ref().and_then(|f| f.upgrade()));
+        let Some(object) = form
+            .as_ref()
+            .and_then(|f| f.as_any().downcast_ref::<crate::form::ServerFormObject>())
+            .and_then(|f| f.described_object(head))
+        else {
+            return Ok(None);
+        };
+        let metadata = ex.global_property("Метаданные")?;
+        let mut owner = ex.call_method(
+            &metadata,
+            "НайтиПоПолномуИмени",
+            &mut [Arg::Val(Value::from(object.as_str()))],
+            true,
+        )?;
+        if let Some(section) = section {
+            if !matches!(owner, Value::Object(_)) {
+                return Ok(None);
+            }
+            let Ok(sections) = ex.get_member(&owner, "ТабличныеЧасти") else {
+                return Ok(None);
+            };
+            owner = ex.get_member(&sections, section).unwrap_or_default();
+        }
+        if !matches!(owner, Value::Object(_)) {
+            return Ok(None);
+        }
+        for of in ["Реквизиты", "СтандартныеРеквизиты"] {
+            let Ok(all) = ex.get_member(&owner, of) else {
+                continue;
+            };
+            let found = ex.get_member(&all, field).unwrap_or_default();
+            if matches!(found, Value::Object(_)) {
+                let table = section.map(|s| (self.table_name(), s.to_string()));
+                return Ok(Some((found, head.to_string(), table)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn table_name(&self) -> String {
+        let mut at = self.parent.borrow().upgrade();
+        while let Some(p) = at {
+            if p.is_type("ТаблицаФормы") {
+                return p.name.clone();
+            }
+            at = p.parent.borrow().upgrade();
+        }
+        self.name.clone()
+    }
+
     fn note(&self, name: &str, v: &Value) {
-        if self.created.is_none() {
+        if self.created.is_none() && self.initial_kind != ItemKind::ExtendedTooltip {
             return;
         }
         let same_value = self
@@ -1751,6 +2475,10 @@ impl ItemObject {
         self.log.borrow().clone()
     }
 
+    pub(crate) fn header_title(&self) -> bool {
+        self.header_title
+    }
+
     pub(crate) fn described_link(&self) -> bool {
         self.described_link
     }
@@ -1758,6 +2486,7 @@ impl ItemObject {
     fn same_picture(&self, ex: &mut Execution, v: &Value) -> CallResult<bool> {
         let current = match self.prop("Картинка") {
             Some(c) => c,
+            None if self.picture_ref.is_some() && !self.picture_opaque => return Ok(false),
             None => match self.picture_ref.as_deref().and_then(|r| {
                 r.strip_prefix("StdPicture.")
                     .or_else(|| r.strip_prefix("CommonPicture."))
@@ -1804,6 +2533,13 @@ impl ItemObject {
         &self.described
     }
 
+    fn described_action(&self, event: &str) -> &str {
+        self.described_actions
+            .iter()
+            .find(|(e, _)| same(e, event) || crate::proto::same_event(e, event))
+            .map_or("", |(_, handler)| handler)
+    }
+
     pub(crate) fn actions(&self) -> Vec<(String, String)> {
         self.actions.borrow().clone()
     }
@@ -1827,6 +2563,21 @@ impl ItemObject {
 
     pub(crate) fn is_type(&self, name: &str) -> bool {
         self.t == type_idx(name)
+    }
+
+    pub(crate) fn parent_is(&self, ty: &str) -> bool {
+        self.parent
+            .borrow()
+            .upgrade()
+            .is_some_and(|p| p.is_type(ty))
+    }
+
+    pub(crate) fn described_color(&self, name: &str) -> Option<&str> {
+        if name == "ЦветФона" {
+            self.colors.0.as_deref()
+        } else {
+            self.colors.1.as_deref()
+        }
     }
 
     pub(crate) fn parent_name(&self) -> Option<String> {
@@ -1922,7 +2673,7 @@ impl ItemObject {
         self.initial_kind.clone()
     }
 
-    fn live_parent_class(&self) -> u8 {
+    pub(crate) fn live_parent_class(&self) -> u8 {
         let parent = self.parent.borrow().upgrade();
         container_class(parent.as_deref())
     }
@@ -1965,6 +2716,18 @@ impl ItemObject {
             .unwrap_or_else(|| "Auto".to_string())
     }
 
+    pub(crate) fn take_row_filter_change(&self) -> Option<Value> {
+        self.prop(ROWS_CHANGED)?;
+        self.props.borrow_mut().retain(|(k, _)| k != ROWS_CHANGED);
+        Some(self.prop(ROWS).unwrap_or_default())
+    }
+
+    pub(crate) fn set_row_filter_from_client(&self, v: Value) {
+        if self.prop(ROWS).is_some() {
+            self.put(ROWS, v);
+        }
+    }
+
     pub(crate) fn take_collapse_change(&self) -> Option<bool> {
         self.collapse
             .changed
@@ -2002,6 +2765,86 @@ impl ItemObject {
                 .all(|(a, b)| bsl_vm::ops::equal(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2)
     }
 
+    fn kind_tag(&self) -> Option<&str> {
+        if self.created.is_some()
+            && self.ext.get().is_some()
+            && self.ext.get() == ext_of(&ItemKind::Table, true)
+        {
+            return None;
+        }
+        if self.created.is_none() {
+            return Some(match self.initial_kind {
+                ItemKind::AutoCommandBar | ItemKind::ContextMenu => "CommandBar",
+                _ => self.initial_kind.xml(),
+            });
+        }
+        if self.t == type_idx("КнопкаФормы") {
+            return Some(ItemKind::Button.xml());
+        }
+        let ext = self.ext.get()?;
+        [
+            (ItemKind::InputField, "InputField"),
+            (ItemKind::CheckBoxField, "CheckBoxField"),
+            (ItemKind::RadioButtonField, "RadioButtonField"),
+            (ItemKind::LabelField, "LabelField"),
+            (ItemKind::PictureField, "PictureField"),
+            (ItemKind::LabelDecoration, "LabelDecoration"),
+            (ItemKind::PictureDecoration, "PictureDecoration"),
+            (ItemKind::UsualGroup, "UsualGroup"),
+            (ItemKind::Pages, "Pages"),
+            (ItemKind::CommandBar, "CommandBar"),
+            (ItemKind::Page, "Page"),
+            (ItemKind::Popup, "Popup"),
+            (ItemKind::ButtonGroup, "ButtonGroup"),
+            (ItemKind::ColumnGroup, "ColumnGroup"),
+        ]
+        .into_iter()
+        .find(|(k, _)| type_idx(type_of(k)) == self.t && ext_of(k, false) == Some(ext))
+        .map(|(_, tag)| tag)
+    }
+
+    fn unset(
+        &self,
+        ex: &mut Execution,
+        t: TypeIdx,
+        k: MemberId,
+        name: &str,
+    ) -> CallResult<Option<Value>> {
+        let Some(kind) = self.kind_tag() else {
+            return Ok(None);
+        };
+        if self.created.is_none() {
+            let types = platform_catalog::catalog().types();
+            let property = |t: TypeIdx, at: usize| types.get(usize::from(t.0))?.properties.get(at);
+            let bare = matches!(
+                self.initial_kind,
+                ItemKind::AutoCommandBar | ItemKind::ContextMenu
+            );
+            let tags = self.tags.as_deref().or(bare.then_some(&[][..]));
+            let (Some(tags), Some(p)) = (tags, property(t, k.0 as usize)) else {
+                return Ok(None);
+            };
+            let known = |en: &str| {
+                [Some(self.t), self.ext.get()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| types.get(usize::from(t.0)))
+                    .any(|t| {
+                        t.properties
+                            .iter()
+                            .any(|p| p.name_en.eq_ignore_ascii_case(en))
+                    })
+            };
+            if let Some(v) = crate::item_defaults::from_text(kind, name, &p.name_en, &self.texts) {
+                return Ok(Some(v));
+            }
+            if crate::item_defaults::described(tags, &p.name_en, known) {
+                return Ok(None);
+            }
+        }
+        crate::item_defaults::value(ex, kind, name)
+    }
+
     fn member(&self, m: MemberId) -> (TypeIdx, MemberId, Option<&'static str>) {
         match (crate::names::ext_index(m), self.ext.get()) {
             (Some(k), Some(ext)) => (ext, k, member_ru(ext, k)),
@@ -2026,16 +2869,29 @@ impl HostObject for ItemObject {
             .get()
             .and_then(|ext| crate::names::ext_member(ext, name))
             .map(|(m, _)| m);
+        if found.is_none() && same(name, "ШиринаСпискаВыбора") {
+            return self
+                .ext
+                .get()
+                .and_then(|ext| crate::names::ext_member(ext, LIST_WIDTH))
+                .map(|(m, _)| m);
+        }
         if found.is_none() && self.submenu_importance(name) {
             return Some(SUBMENU_IMPORTANCE);
         }
         if found.is_none() && self.ctx_autofill(name) {
             return Some(CTX_AUTOFILL);
         }
+        if found.is_none()
+            && self.prop(ROWS).is_some()
+            && (same(name, ROWS) || same(name, "RowFilter"))
+        {
+            return Some(ROW_FILTER);
+        }
         found
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
-        if m == SUBMENU_IMPORTANCE || m == CTX_AUTOFILL {
+        if m == SUBMENU_IMPORTANCE || m == CTX_AUTOFILL || m == ROW_FILTER {
             return Some(MemberKind::Property {
                 readable: true,
                 writable: true,
@@ -2067,6 +2923,9 @@ impl HostObject for ItemObject {
         }
         if m == CTX_AUTOFILL {
             return Ok(self.prop("Автозаполнение").unwrap_or(Value::Bool(true)));
+        }
+        if m == ROW_FILTER {
+            return Ok(self.prop(ROWS).unwrap_or_default());
         }
         if let Some(&own) = crate::names::own_index(m).and_then(|i| self.own.get(i)) {
             if self.prop(own).is_none() {
@@ -2108,6 +2967,12 @@ impl HostObject for ItemObject {
             )
             .into());
         }
+        if name == "ПутьКДанным"
+            && self.created.is_none()
+            && let Some(Value::String(path)) = self.prop(name)
+        {
+            return Ok(Value::from(russian_path(&path.to_string_lossy()).as_str()));
+        }
         if name == "ПодчиненныеЭлементы" {
             if self.autofill_menu.get() {
                 return Err(HostError::not_implemented(
@@ -2132,6 +2997,15 @@ impl HostObject for ItemObject {
                 .and_then(|r| r.form.borrow().as_ref().and_then(|f| f.upgrade()));
             return form.map(Value::Object).ok_or_else(|| refuse(t, k).into());
         }
+        if name == CURRENT_ROW && self.t == type_idx("ТаблицаФормы") {
+            return match self.prop(name) {
+                None => Ok(Value::Undefined),
+                Some(Value::String(s)) if s.to_string_lossy().starts_with(UNREAD_ROWS) => {
+                    Err(refuse(t, k).into())
+                }
+                Some(v) => Ok(v),
+            };
+        }
         if name == "Период"
             && self.prop(name).is_none()
             && self.ext.get().is_some()
@@ -2152,6 +3026,11 @@ impl HostObject for ItemObject {
         {
             self.list_parts(ex)?;
         }
+        if name == LIST_FIELDS && self.list.is_some() && self.prop(name).is_none() {
+            self.props
+                .borrow_mut()
+                .push((name.to_string(), dcs_objects::new_data_set_fields()));
+        }
         if name == "ТекущаяСтраница"
             && self.prop(name).is_none()
             && let Some(first) = self.children.at(0)
@@ -2161,21 +3040,37 @@ impl HostObject for ItemObject {
         }
         if matches!(name, "ЦветФона" | "ЦветТекста")
             && self.prop(name).is_none()
-            && self.created.is_none()
+            && (self.created.is_none() || self.t == type_idx("ПолеФормы"))
         {
             let described = if name == "ЦветФона" {
-                self.colors.0
+                &self.colors.0
             } else {
-                self.colors.1
+                &self.colors.1
+            };
+            let v = match described {
+                None => Some(ex.construct_by_name("Цвет", &mut [])?),
+                Some(c) => described_color(ex, c)?,
+            };
+            if let Some(v) = v {
+                self.props.borrow_mut().push((name.to_string(), v));
+            }
+        }
+        if matches!(name, "Шрифт" | "ШрифтЗаголовка")
+            && self.prop(name).is_none()
+            && self.created.is_none()
+        {
+            let described = if name == "Шрифт" {
+                self.fonts.0
+            } else {
+                self.fonts.1
             };
             if !described {
-                let v = ex.construct_by_name("Цвет", &mut [])?;
+                let v = ex.construct_by_name("Шрифт", &mut [])?;
                 self.props.borrow_mut().push((name.to_string(), v));
             }
         }
         if name == "Картинка"
             && self.prop(name).is_none()
-            && self.created.is_none()
             && (self.t == type_idx("КнопкаФормы") || self.is_popup())
         {
             let v = match self.picture_ref.as_deref() {
@@ -2193,6 +3088,13 @@ impl HostObject for ItemObject {
                 }
             };
             self.props.borrow_mut().push((name.to_string(), v));
+        }
+        if matches!(name, "СвязиПараметровВыбора" | "ПараметрыВыбора")
+            && self.initial_kind == ItemKind::InputField
+            && self.created.is_none()
+            && self.prop(name).is_none()
+        {
+            return self.described_choice_property(ex, name);
         }
         if name == "СписокВыбора" && self.prop(name).is_none() {
             let v = ex.construct_by_name("СписокЗначений", &mut [])?;
@@ -2225,7 +3127,13 @@ impl HostObject for ItemObject {
                     .push((CHOICE_LIST_CHANGE.to_string(), Value::Undefined));
             }
         }
-        self.prop(name).ok_or_else(|| refuse(t, k).into())
+        if let Some(v) = self.prop(name) {
+            return Ok(v);
+        }
+        if let Some(v) = self.unset(ex, t, k, name)? {
+            return Ok(v);
+        }
+        Err(refuse(t, k).into())
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         if self.deleted.get() {
@@ -2248,10 +3156,36 @@ impl HostObject for ItemObject {
             self.put("Автозаполнение", v);
             return Ok(());
         }
+        if m == ROW_FILTER {
+            if !matches!(v, Value::Undefined) && !bsl_stdlib::is_fixed_structure(&v) {
+                return Err(HostError::text("Несоответствие типов", "Type mismatch").into());
+            }
+            if !bsl_vm::ops::equal(&self.prop(ROWS).unwrap_or_default(), &v) {
+                self.put(ROWS, v);
+                self.put(ROWS_CHANGED, Value::Bool(true));
+            }
+            return Ok(());
+        }
         let (t, k, name) = self.member(m);
         let Some(name) = name else {
             return Err(refuse(t, k).into());
         };
+        let v = match v {
+            v if name != "Подсказка" || matches!(v, Value::String(_)) => v,
+            v => Value::String(ex.present(&v)?),
+        };
+        if self.t == type_idx("ГруппаФормы")
+            && name == "Вид"
+            && matches!(
+                self.initial_kind,
+                ItemKind::AutoCommandBar | ItemKind::ContextMenu
+            )
+            && !self
+                .prop("Вид")
+                .is_some_and(|was| bsl_vm::ops::equal(&was, &v))
+        {
+            return Err(HostError::key(bsl_stdlib::bind::msg::PROPERTY_VALUE_MISMATCH).into());
+        }
         if self.t == type_idx("ГруппаФормы")
             && name == "Вид"
             && self.created.is_some()
@@ -2276,14 +3210,47 @@ impl HostObject for ItemObject {
                 return Err(HostError::key("core85:IDS_PROPERTY_VALUE_MISMATCH").into());
             }
         }
+        let v = if name == "Заголовок" {
+            let formatted = self.t != type_idx("ПолеФормы") && self.t != type_idx("ГруппаФормы");
+            title_value(ex, v, formatted)?
+        } else {
+            v
+        };
+        let v = match v {
+            Value::Number(n) if name == LIST_WIDTH => Value::from(n.trunc_to_i64_saturating()),
+            v => v,
+        };
+        if name == "Картинка" && !is_picture(&v) {
+            return Err(HostError::key(bsl_stdlib::bind::msg::PROPERTY_TYPE_MISMATCH).into());
+        }
         if name == "Картинка" && self.created.is_none() && !self.same_picture(ex, &v)? {
-            self.put(PICTURE_CHANGED, Value::Bool(true));
+            if self.prop(PICTURE_CHANGED).is_none() {
+                let had = match self.prop("Картинка") {
+                    Some(c) => !matches!(
+                        crate::proto::picture_kind(ex, &c),
+                        crate::proto::PictureKind::Empty
+                    ),
+                    None => self.picture_ref.is_some(),
+                };
+                self.put(PICTURE_CHANGED, Value::Bool(had));
+            }
         }
         if self.t == type_idx("ПолеФормы")
             && name == "Вид"
-            && let Some(("FormFieldType", "PictureField")) = bsl_stdlib::api::system_enum_names(&v)
+            && let Some(("FormFieldType", kind)) = bsl_stdlib::api::system_enum_names(&v)
         {
-            self.ext.set(ext_of(&ItemKind::PictureField, false));
+            let kind = match kind {
+                "LabelField" => Some(ItemKind::LabelField),
+                "InputField" => Some(ItemKind::InputField),
+                "CheckBoxField" => Some(ItemKind::CheckBoxField),
+                "PictureField" => Some(ItemKind::PictureField),
+                "RadioButtonField" => Some(ItemKind::RadioButtonField),
+                "SpreadsheetDocumentField" => Some(ItemKind::SpreadSheetDocumentField),
+                _ => None,
+            };
+            if let Some(ext) = kind.and_then(|k| ext_of(&k, false)) {
+                self.ext.set(Some(ext));
+            }
         }
         if self.t == type_idx("ДекорацияФормы")
             && name == "Вид"
@@ -2343,6 +3310,29 @@ impl HostObject for ItemObject {
         {
             self.put("ПоложениеВКоманднойПанели", place);
         }
+        if matches!(name, "СвязиПараметровВыбора" | "ПараметрыВыбора")
+            && self.t == type_idx("ПолеФормы")
+        {
+            self.check_choice_property(ex, name, &v)?;
+            if self.created.is_none()
+                && let Some(all) = self.root.borrow().upgrade()
+            {
+                let now = match self.prop(name) {
+                    Some(now) => now,
+                    None => self.described_choice_property(ex, name)?,
+                };
+                let changed = !same_items(ex, &now, &v)?;
+                all.choice_set.borrow_mut().push(ChoiceSet {
+                    item: self.name.clone(),
+                    links: name == "СвязиПараметровВыбора",
+                    value: v.clone(),
+                    changed,
+                });
+                if !changed {
+                    return Ok(());
+                }
+            }
+        }
         self.note(name, &v);
         let mut props = self.props.borrow_mut();
         let old = match props.iter_mut().find(|(n, _)| same(n, name)) {
@@ -2356,6 +3346,7 @@ impl HostObject for ItemObject {
         if self.t == type_idx("ДинамическийСписок")
             && let Some(list) = &self.list
         {
+            self.sync_list_fields();
             let mut m = list.mutations.get();
             let mut ops = list.ops.get();
             let direct = m.direct;
@@ -2363,7 +3354,7 @@ impl HostObject for ItemObject {
             match name {
                 "ТекстЗапроса" => {
                     m.direct = m.direct.saturating_add(1);
-                    m.source_reset = true;
+                    m.reset_source();
                     ops.query_text += 1;
                 }
                 "ОсновнаяТаблица" => {
@@ -2396,6 +3387,9 @@ impl HostObject for ItemObject {
             ops.direct += m.direct - direct;
             list.mutations.set(m);
             list.ops.set(ops);
+            if let ("ТекстЗапроса", Value::String(text)) = (name, &v) {
+                self.follow_query(ex, &text.to_string_lossy())?;
+            }
         }
         drop(old);
         Ok(())
@@ -2407,11 +3401,29 @@ impl HostObject for ItemObject {
         {
             return self.restrict(ex, name, args);
         }
+        if self.t == type_idx("ДинамическийСписок") && name == Some(SET_REQUIRED)
+        {
+            return self.set_required(ex, args);
+        }
+        if self.t == type_idx("ДинамическийСписок") && name == Some(GET_REQUIRED)
+        {
+            return self.get_required(ex, args);
+        }
         match name {
             Some("УстановитьДействие") => {
                 let event = args::text(ex, args, 0)?;
                 let action = args::text(ex, args, 1)?;
-                if self.created.is_some() {
+                if self.is_type("ПолеФормы")
+                    && let Some(
+                        kind @ ("InputField" | "LabelField" | "CheckBoxField" | "RadioButtonField"),
+                    ) = self.kind_tag()
+                    && crate::proto::FIELD_EVENTS
+                        .iter()
+                        .any(|(n, _, of)| same(&event, n) && of.is_some_and(|k| k != kind))
+                {
+                    return Err(crate::form::bad_first_param().into());
+                }
+                if self.created.is_some() || self.initial_kind == ItemKind::ExtendedTooltip {
                     self.log.borrow_mut().push((
                         format!("{ACTION_CHANGE}{event}"),
                         Value::from(action.as_str()),
@@ -2474,7 +3486,7 @@ impl HostObject for ItemObject {
                     .iter()
                     .find(|(e, _)| same(e, &event))
                     .map(|(_, a)| Value::from(a.as_str()))
-                    .unwrap_or_else(|| Value::from("")))
+                    .unwrap_or_else(|| Value::from(self.described_action(&event))))
             }
             _ => Err(refuse(t, k).into()),
         }

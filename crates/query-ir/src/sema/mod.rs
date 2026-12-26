@@ -3,6 +3,7 @@ mod calculation_base;
 pub(crate) mod columns;
 pub(crate) mod dcs;
 pub(crate) mod expr;
+mod implied;
 pub(crate) mod pos;
 pub(crate) mod rls;
 pub(crate) mod scope;
@@ -165,6 +166,8 @@ pub(crate) struct Analyzer<'a> {
     pub temps: crate::temp::Provider<'a>,
     pub params: crate::params::Provider<'a>,
     pub levels: crate::managed::ScratchVec<Level<'a>>,
+    pub closed: usize,
+    pub in_predicate: bool,
     pub frames: crate::managed::ScratchVec<Frame>,
     pub reads: crate::managed::ScratchVec<crate::managed::NameKey>,
     pub read_set: crate::managed::Index<crate::managed::NameKey, ()>,
@@ -260,6 +263,8 @@ impl<'a> Analyzer<'a> {
                 dcs_scale: false,
             },
             levels: crate::managed::ScratchVec::default(),
+            closed: 0,
+            in_predicate: false,
             frames: crate::managed::ScratchVec::default(),
             reads: crate::managed::ScratchVec::default(),
             read_set: crate::managed::Index::new(),
@@ -359,7 +364,12 @@ impl<'a> Analyzer<'a> {
                                     .map(|f| columns::star_over_open(self.memory, f, &query))
                                     .transpose()?
                                     .unwrap_or(false);
-                                TempOut::Put(Arc::new(columns::temp_schema(name, &query, open)))
+                                TempOut::Put(Arc::new(columns::temp_schema(
+                                    name,
+                                    &query,
+                                    open,
+                                    self.schema,
+                                )))
                             }
                             IntoKind::Add => {
                                 self.check_add(&ic.name, &query)?;
@@ -497,7 +507,10 @@ impl<'a> Analyzer<'a> {
                                 .map(|first| columns::star_over_open(scope, first, q))
                                 .transpose()?
                                 .unwrap_or(false);
-                            statement::put(scope, statement::temp_schema(scope, name, q, open)?)?
+                            statement::put(
+                                scope,
+                                statement::temp_schema(scope, name, q, open, self.schema)?,
+                            )?
                         }
                         IntoKind::Add => {
                             self.check_add_owned(&ic.name, q)?;
@@ -670,6 +683,7 @@ impl<'a> Analyzer<'a> {
         q: &ast::Query,
     ) -> R<crate::managed::NativeOwned<'a, tir::Query>> {
         let nested = self.nested();
+        let implied = self.implied_sources(q)?;
         let mut parts = crate::managed::NativeVec::new(self.memory, q.parts.len())?;
         let mut levels = crate::managed::ScratchVec::new(self.memory, q.parts.len())?;
         for (i, s) in q.parts.iter().enumerate() {
@@ -686,7 +700,14 @@ impl<'a> Analyzer<'a> {
                     [crate::managed::Argument::Kw(kw)],
                 ));
             }
-            let (part, level) = self.select(s)?;
+            let named = implied::of_part(&implied, i);
+            let (part, level) = self.select(s, named)?;
+            if i == 0
+                && self.in_predicate
+                && let Some(named) = named
+            {
+                return Err(self.implied_in_predicate(named));
+            }
             parts.push_owned(part)?;
             levels.push(self.memory, level)?;
         }
@@ -696,7 +717,7 @@ impl<'a> Analyzer<'a> {
         let first_level = levels.first_mut().map(std::mem::take).unwrap_or_default();
         self.levels.push(self.memory, first_level)?;
         let r = self
-            .order_and_totals(q, parts.items(), nested)
+            .order_and_totals(q, implied::of_part(&implied, 0), parts.items(), nested)
             .and_then(|ot| {
                 if let Some(first) = parts.items().first() {
                     self.dcs_query_blocks(&q.dcs, first)?;
@@ -724,7 +745,8 @@ impl<'a> Analyzer<'a> {
         let (order, totals, index) = r?;
         self.vt_checks(&levels)?;
         for (index, (level, s)) in levels.iter_mut().zip(&q.parts).enumerate() {
-            if let Some(f) = &s.from {
+            let named = implied::of_part(&implied, index);
+            if let Some(f) = s.from.as_ref().or(named) {
                 parts.install_sources(index, self.assemble_sources(level, f)?)?;
             }
         }
@@ -773,8 +795,12 @@ impl<'a> Analyzer<'a> {
     fn select(
         &mut self,
         s: &ast::Select,
+        named: Option<&ast::FromClause>,
     ) -> R<(crate::managed::NativeOwned<'a, tir::Select>, Level<'a>)> {
-        let level = self.declare_sources(s.from.as_ref())?;
+        let level = match named {
+            Some(named) => self.declare_implied(named)?,
+            None => self.declare_sources(s.from.as_ref())?,
+        };
         self.levels.push(self.memory, level)?;
         let r = self.select_in_level(s);
         let level = self.levels.pop().unwrap_or_default();

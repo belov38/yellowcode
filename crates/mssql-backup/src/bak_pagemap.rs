@@ -40,7 +40,7 @@ const FRAME_BYTES: usize = PAGE_SIZE * 8;
 const MAX_TAIL_BLOCKS: u64 = 1_024;
 const VERIFIED_SLOTS: usize = 256;
 const PFS_CACHE: usize = 4;
-const COMPRESSED_MAGIC: &[u8; 8] = b"MSSQLBAK";
+const COMPRESSED_MAGIC: &[u8; 8] = crate::bak_compressed::MAGIC;
 const PAGE_NUMBERS: u64 = 1 << 32;
 const MAX_INTERVALS: u64 = 4_208;
 const MAX_ABSENT: usize = 1 << 20;
@@ -54,6 +54,8 @@ pub enum Error {
     Unsupported(&'static str),
     #[error("unsupported page protection: {0}")]
     TornPage(&'static str),
+    #[error("unsupported layout of the data files: {0}")]
+    DataFiles(&'static str),
     #[error("inconsistent backup: {0}")]
     Inconsistent(&'static str),
     #[error("page map limit exceeded: {0}")]
@@ -61,11 +63,11 @@ pub enum Error {
     #[error("page {page} ({what}) fails its integrity check")]
     Corrupt { page: u32, what: &'static str },
     #[error(
-        "region 2 frame for extent {extent} rests on its page headers alone (no lead extent, no differential map bit)"
+        "region 2 frame for extent {extent} of file {file} rests on its page headers alone (no lead extent, no differential map bit)"
     )]
-    UnprovenFrame { extent: u32 },
-    #[error("extent {extent} is allocated but neither data region holds it")]
-    UncopiedExtent { extent: u32 },
+    UnprovenFrame { file: u16, extent: u32 },
+    #[error("extent {extent} of file {file} is allocated but neither data region holds it")]
+    UncopiedExtent { file: u16, extent: u32 },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -195,10 +197,16 @@ fn is_filler(bytes: &[u8]) -> bool {
     bytes.first() == Some(&1) && bytes.get(1) == Some(&TYPE_FILLER)
 }
 
-fn expect_page(bytes: &[u8], id: u64, kind: Option<u8>, what: &'static str) -> Result<(), Error> {
+fn expect_page(
+    bytes: &[u8],
+    file: u16,
+    id: u64,
+    kind: Option<u8>,
+    what: &'static str,
+) -> Result<(), Error> {
     let found = head(bytes)?;
     let good = found.version == 1
-        && found.file_id == 1
+        && found.file_id == file
         && u64::from(found.page_id) == id
         && kind.is_none_or(|k| found.kind == k);
     if good {
@@ -311,6 +319,7 @@ fn bit(bits: &[u8], index: u64) -> bool {
 struct Region {
     offset: u64,
     blocks: u64,
+    file: u16,
 }
 
 impl Region {
@@ -332,6 +341,7 @@ impl From<&DataRegion> for Region {
         Region {
             offset: region.offset,
             blocks: region.pages,
+            file: FIRST_FILE,
         }
     }
 }
@@ -371,8 +381,8 @@ fn block_is_filler<R: Read + Seek>(
     Ok(is_filler(&bytes))
 }
 
-fn names_page(found: &Head) -> bool {
-    found.file_id == 1
+fn names_page(found: &Head, file: u16) -> bool {
+    found.file_id == file
         && match (found.version, found.kind) {
             (1, kind) => kind != TYPE_FILLER,
             (0, 0) => found.page_id != 0,
@@ -380,13 +390,13 @@ fn names_page(found: &Head) -> bool {
         }
 }
 
-fn lead_matches(bytes: &[u8], first_page: u64) -> bool {
-    head(bytes).is_ok_and(|found| names_page(&found) && u64::from(found.page_id) == first_page)
+fn lead_matches(bytes: &[u8], file: u16, first_page: u64) -> bool {
+    head(bytes)
+        .is_ok_and(|found| names_page(&found, file) && u64::from(found.page_id) == first_page)
 }
 
-const LEAD_MISMATCH: Error = Error::Inconsistent(
-    "an extent does not lead with its own first page (a damaged backup, or one with more than one data file)",
-);
+const LEAD_MISMATCH: Error =
+    Error::Inconsistent("an extent does not lead with its own first page (a damaged backup)");
 
 const MISPLACED_ALLOCATION_PAGE: Error = Error::Inconsistent(
     "the first page of an extent is an allocation page that cannot sit where its page id says",
@@ -402,12 +412,23 @@ fn allocation_page_fits(found: &Head) -> bool {
     }
 }
 
-const OTHER_FILE: Error = Error::Unsupported(
-    "the backup holds pages of a data file other than file 1 (a database with more than one data file, or a backup of a file or filegroup)",
+pub const FIRST_FILE: u16 = 1;
+
+const NOT_FIRST_FILE: Error = Error::DataFiles(
+    "the backup starts with the pages of a data file other than file 1 (a backup of a file or filegroup, not of the whole database)",
 );
 
-fn page_of_another_file(found: &Head) -> bool {
-    found.version == 1 && KNOWN_PAGE_TYPES.contains(&found.kind) && !matches!(found.file_id, 0 | 1)
+const FILES_OUT_OF_ORDER: Error = Error::DataFiles(
+    "the data files of the backup do not follow one another by ascending file id, each from its own file header page",
+);
+
+pub const MAX_DATA_FILES: usize = 1_024;
+
+fn page_of_another_file(found: &Head, file: u16) -> bool {
+    found.version == 1
+        && KNOWN_PAGE_TYPES.contains(&found.kind)
+        && found.file_id != 0
+        && found.file_id != file
 }
 
 fn frame_of_another_file<R: Read + Seek>(
@@ -416,20 +437,28 @@ fn frame_of_another_file<R: Read + Seek>(
     frame: u64,
     first: &Head,
 ) -> Result<bool, Error> {
-    if !page_of_another_file(first) {
+    if !page_of_another_file(first, region.file) {
         return Ok(false);
     }
+    let mut confirmed = false;
     for slot in 1..FRAME_BLOCKS {
         let block = frame * FRAME_BLOCKS + slot;
         if block >= region.blocks {
             break;
         }
         let sibling = head(&read_head(reader, region, block)?)?;
-        if page_of_another_file(&sibling) && sibling.file_id == first.file_id {
-            return Ok(true);
+        if names_page(&sibling, region.file) {
+            return Ok(false);
         }
+        confirmed |=
+            page_of_another_file(&sibling, region.file) && sibling.file_id == first.file_id;
     }
-    Ok(false)
+    if confirmed {
+        return Ok(true);
+    }
+    let mut page = [0_u8; PAGE_SIZE];
+    read_block(reader, region, frame * FRAME_BLOCKS, &mut page)?;
+    Ok(page_integrity(&page).is_verified())
 }
 
 const FRAME_DISAGREES: Error =
@@ -450,7 +479,7 @@ fn check_frame<R: Read + Seek>(reader: &mut R, region: Region, frame: u64) -> Re
     let mut for_others: Vec<(u64, u32)> = Vec::new();
     for slot in 1..FRAME_BLOCKS {
         let other = head(&read_head(reader, region, frame * FRAME_BLOCKS + slot)?)?;
-        if !names_page(&other) || u64::from(other.page_id) % PAGES_PER_EXTENT != slot {
+        if !names_page(&other, region.file) || u64::from(other.page_id) % PAGES_PER_EXTENT != slot {
             continue;
         }
         let extent = u64::from(other.page_id) / PAGES_PER_EXTENT;
@@ -608,6 +637,18 @@ fn set_word_bit(bits: &mut [u64], index: u64, on: bool) {
 enum Lead {
     Filler,
     Page(u64),
+    OtherFile { file: u16, header: bool },
+}
+
+impl Lead {
+    fn ends_file(self, file: u16) -> Result<bool, Error> {
+        match self {
+            Lead::Filler => Ok(true),
+            Lead::Page(_) => Ok(false),
+            Lead::OtherFile { file: other, .. } if other > file => Ok(true),
+            Lead::OtherFile { .. } => Err(FILES_OUT_OF_ORDER),
+        }
+    }
 }
 
 fn lead_of<R: Read + Seek>(reader: &mut R, region: Region, frame: u64) -> Result<Lead, Error> {
@@ -616,13 +657,17 @@ fn lead_of<R: Read + Seek>(reader: &mut R, region: Region, frame: u64) -> Result
         return Ok(Lead::Filler);
     }
     let found = head(&bytes)?;
-    if names_page(&found) && u64::from(found.page_id).is_multiple_of(PAGES_PER_EXTENT) {
+    if names_page(&found, region.file) && u64::from(found.page_id).is_multiple_of(PAGES_PER_EXTENT)
+    {
         if !allocation_page_fits(&found) {
             return Err(MISPLACED_ALLOCATION_PAGE);
         }
         Ok(Lead::Page(u64::from(found.page_id)))
     } else if frame_of_another_file(reader, region, frame, &found)? {
-        Err(OTHER_FILE)
+        Ok(Lead::OtherFile {
+            file: found.file_id,
+            header: found.page_id == 0 && found.kind == TYPE_FILE_HEADER,
+        })
     } else {
         Err(LEAD_MISMATCH)
     }
@@ -643,7 +688,7 @@ fn frame_extent<R: Read + Seek>(
                 Err(LEAD_MISMATCH)
             }
         }
-        Lead::Filler => Err(LEAD_MISMATCH),
+        Lead::Filler | Lead::OtherFile { .. } => Err(LEAD_MISMATCH),
     }
 }
 
@@ -657,9 +702,10 @@ fn interval_end<R: Read + Seek>(
     let (mut low, mut high) = (from, total);
     while low < high {
         let middle = low + (high - low) / 2;
-        let beyond = match lead_of(reader, region, middle)? {
-            Lead::Filler => true,
+        let lead = lead_of(reader, region, middle)?;
+        let beyond = match lead {
             Lead::Page(id) => id >= boundary,
+            Lead::Filler | Lead::OtherFile { .. } => lead.ends_file(region.file)?,
         };
         if beyond {
             high = middle;
@@ -822,6 +868,7 @@ fn place_extents<R: Read + Seek>(
 }
 
 struct Walk1 {
+    end_frame: u64,
     intervals: Vec<Interval>,
     checks: PageChecks,
     header_size: u32,
@@ -843,15 +890,21 @@ fn walk_region1<R: Read + Seek>(
     region: Region,
     limits: &Limits,
 ) -> Result<Walk1, Error> {
+    let file = region.file;
     let mut page = [0_u8; PAGE_SIZE];
     read_block(reader, region, 0, &mut page)?;
     if frame_of_another_file(reader, region, 0, &head(&page)?)? {
-        return Err(OTHER_FILE);
+        return Err(if file == FIRST_FILE {
+            NOT_FIRST_FILE
+        } else {
+            FILES_OUT_OF_ORDER
+        });
     }
     let mut checks = PageChecks::default();
     check_integrity(&page, 0, "file header", &mut checks)?;
     expect_page(
         &page,
+        file,
         0,
         Some(TYPE_FILE_HEADER),
         "block 0 of the data region is not the file header page",
@@ -870,6 +923,7 @@ fn walk_region1<R: Read + Seek>(
     }
 
     let mut walk = Walk1 {
+        end_frame: 0,
         intervals: Vec::new(),
         checks,
         header_size,
@@ -885,7 +939,7 @@ fn walk_region1<R: Read + Seek>(
     for interval in 0_u64.. {
         let first_page = interval * INTERVAL_PAGES;
         if interval > 0 {
-            if cursor >= total || lead_of(reader, region, cursor)? == Lead::Filler {
+            if cursor >= total || lead_of(reader, region, cursor)?.ends_file(file)? {
                 break;
             }
             if first_page >= limits.max_pages.min(PAGE_NUMBERS) {
@@ -905,6 +959,7 @@ fn walk_region1<R: Read + Seek>(
         check_integrity(&gam_page, gam_id, "GAM", &mut walk.checks)?;
         expect_page(
             &gam_page,
+            file,
             gam_id,
             Some(TYPE_GAM),
             "the GAM page of an interval is not where the stream puts it",
@@ -913,6 +968,7 @@ fn walk_region1<R: Read + Seek>(
         check_integrity(&sgam_page, gam_id + 1, "SGAM", &mut walk.checks)?;
         expect_page(
             &sgam_page,
+            file,
             gam_id + 1,
             Some(TYPE_SGAM),
             "the SGAM page of an interval is not where the stream puts it",
@@ -921,6 +977,7 @@ fn walk_region1<R: Read + Seek>(
         check_integrity(&page, first_page + 6, "DCM", &mut walk.checks)?;
         expect_page(
             &page,
+            file,
             first_page + 6,
             Some(TYPE_DCM),
             "the DCM page of an interval is not where the stream puts it",
@@ -979,7 +1036,7 @@ fn walk_region1<R: Read + Seek>(
             && absent.after_last
             && !absent.allocated)
     });
-    check_padding(reader, region, cursor * FRAME_BLOCKS)?;
+    walk.end_frame = cursor;
     let intervals_by_size = u64::from(header_size).div_ceil(INTERVAL_PAGES);
     if intervals_by_size > walk.intervals.len() as u64 {
         return Err(Error::Inconsistent(
@@ -992,38 +1049,44 @@ fn walk_region1<R: Read + Seek>(
     Ok(walk)
 }
 
-fn marked(extent: u64, current: Option<u64>, final_dcm: &[u8]) -> bool {
+fn marked(file: u16, extent: u64, current: Option<(u16, u64)>, final_dcm: &[u8]) -> bool {
     let interval = extent / INTERVAL_EXTENTS;
-    (interval == 0 && extent <= 1)
+    (file == FIRST_FILE && interval == 0 && extent <= 1)
         || extent == interval * INTERVAL_EXTENTS
-        || (current == Some(interval) && bit(final_dcm, extent - interval * INTERVAL_EXTENTS))
+        || (current == Some((file, interval))
+            && bit(final_dcm, extent - interval * INTERVAL_EXTENTS))
+}
+
+struct VoteBounds<'a> {
+    file: u16,
+    vote_limit: u64,
+    highest: &'a [u64],
 }
 
 #[derive(Default)]
 struct Walk2 {
-    frames: Vec<u32>,
-    unmarked: Vec<u32>,
-    final_gam: Vec<(u64, Vec<u8>)>,
+    frames: Vec<(u16, u32)>,
+    unmarked: Vec<(u16, u32)>,
+    final_gam: Vec<((u16, u64), Vec<u8>)>,
     checks: PageChecks,
 }
 
 fn walk_region2<R: Read + Seek>(
     reader: &mut R,
     region: Region,
-    vote_limit: u64,
-    highest: &[u64],
+    files: &[VoteBounds<'_>],
     options: &OpenOptions,
 ) -> Result<Walk2, Error> {
     let mut walk = Walk2::default();
     let mut frame = vec![0_u8; FRAME_BYTES];
     let mut block = 0_u64;
-    let mut previous: Option<u64> = None;
-    let mut current: Option<u64> = None;
+    let mut previous: Option<(u16, u64)> = None;
+    let mut current: Option<(u16, u64)> = None;
     let mut final_dcm: Vec<u8> = Vec::new();
     let mut final_highest = 0_u64;
     while block + FRAME_BLOCKS <= region.blocks {
         read_block(reader, region, block, &mut frame)?;
-        let mut candidates: Vec<(u64, u32)> = Vec::with_capacity(8);
+        let mut candidates: Vec<((u16, u64), u32)> = Vec::with_capacity(8);
         let mut padding = true;
         let mut beyond = 0_u32;
         for slot in 0..8_usize {
@@ -1039,9 +1102,12 @@ fn walk_region2<R: Read + Seek>(
                     .is_some_and(|body| body.iter().all(|b| *b == 0)),
                 _ => false,
             };
+            let Some(bounds) = files.iter().find(|bounds| bounds.file == found.file_id) else {
+                continue;
+            };
             if !identifies
-                || !names_page(&found)
-                || u64::from(found.page_id) >= vote_limit
+                || !names_page(&found, bounds.file)
+                || u64::from(found.page_id) >= bounds.vote_limit
                 || u64::from(found.page_id) % PAGES_PER_EXTENT != slot as u64
             {
                 continue;
@@ -1050,18 +1116,19 @@ fn walk_region2<R: Read + Seek>(
             let interval = extent / INTERVAL_EXTENTS;
             let mut top = usize::try_from(interval)
                 .ok()
-                .and_then(|index| highest.get(index))
+                .and_then(|index| bounds.highest.get(index))
                 .copied();
-            if current == Some(interval) {
+            if current == Some((bounds.file, interval)) {
                 top = top.map(|region1| region1.max(final_highest));
             }
             if top.is_none_or(|top| extent % INTERVAL_EXTENTS > top.saturating_add(VOTE_MARGIN)) {
                 beyond += 1;
                 continue;
             }
-            match candidates.iter_mut().find(|(named, _)| *named == extent) {
+            let key = (bounds.file, extent);
+            match candidates.iter_mut().find(|(named, _)| *named == key) {
                 Some((_, votes)) => *votes += 1,
-                None => candidates.push((extent, 1)),
+                None => candidates.push((key, 1)),
             }
         }
         if candidates.is_empty() {
@@ -1077,17 +1144,17 @@ fn walk_region2<R: Read + Seek>(
                 "a region 2 frame has no frame-aligned page id and is not padding",
             ));
         }
-        let later: Vec<(u64, u32)> = candidates
+        let later: Vec<((u16, u64), u32)> = candidates
             .into_iter()
-            .filter(|(extent, _)| previous.is_none_or(|p| *extent > p))
+            .filter(|(key, _)| previous.is_none_or(|p| *key > p))
             .collect();
         let most = later.iter().map(|(_, votes)| *votes).max();
-        let leaders: Vec<u64> = later
+        let leaders: Vec<(u16, u64)> = later
             .iter()
             .filter(|(_, votes)| Some(*votes) == most)
-            .map(|(extent, _)| *extent)
+            .map(|(key, _)| *key)
             .collect();
-        let extent = match leaders.as_slice() {
+        let (file, extent) = match leaders.as_slice() {
             [] => {
                 return Err(Error::Inconsistent(
                     "a region 2 frame fits no extent after the previous frame",
@@ -1098,7 +1165,7 @@ fn walk_region2<R: Read + Seek>(
                 let mut allowed = several
                     .iter()
                     .copied()
-                    .filter(|extent| marked(*extent, current, &final_dcm));
+                    .filter(|(file, extent)| marked(*file, *extent, current, &final_dcm));
                 match (allowed.next(), allowed.next()) {
                     (Some(one), None) => one,
                     _ => {
@@ -1110,7 +1177,7 @@ fn walk_region2<R: Read + Seek>(
             }
         };
         let interval = extent / INTERVAL_EXTENTS;
-        if current != Some(interval) {
+        if current != Some((file, interval)) {
             if extent != interval * INTERVAL_EXTENTS {
                 return Err(Error::Inconsistent(
                     "a region 2 section does not start with the lead extent of its interval",
@@ -1125,6 +1192,7 @@ fn walk_region2<R: Read + Seek>(
             )?;
             expect_page(
                 dcm,
+                file,
                 interval * INTERVAL_PAGES + 6,
                 Some(TYPE_DCM),
                 "the final DCM page of an interval is not where region 2 puts it",
@@ -1142,14 +1210,16 @@ fn walk_region2<R: Read + Seek>(
             check_integrity(gam, gam_id, "final GAM", &mut walk.checks)?;
             expect_page(
                 gam,
+                file,
                 gam_id,
                 Some(TYPE_GAM),
                 "the final GAM page of an interval is not where region 2 puts it",
             )?;
             let final_bitmap = extent_bitmap(gam)?;
             final_highest = highest_allocated(final_bitmap);
-            walk.final_gam.push((interval, final_bitmap.to_vec()));
-            current = Some(interval);
+            walk.final_gam
+                .push(((file, interval), final_bitmap.to_vec()));
+            current = Some((file, interval));
         }
         let number = u32::try_from(extent).map_err(|_| Error::Limit("pages in the file"))?;
         for slot in 0..PAGES_PER_EXTENT as usize {
@@ -1164,46 +1234,178 @@ fn walk_region2<R: Read + Seek>(
                 });
             }
         }
-        if !marked(extent, current, &final_dcm) {
+        if !marked(file, extent, current, &final_dcm) {
             if !options.accept_unmarked_frames {
-                return Err(Error::UnprovenFrame { extent: number });
+                return Err(Error::UnprovenFrame {
+                    file,
+                    extent: number,
+                });
             }
-            walk.unmarked.push(number);
+            walk.unmarked.push((file, number));
         }
-        walk.frames.push(number);
-        previous = Some(extent);
+        walk.frames.push((file, number));
+        previous = Some((file, extent));
         block += FRAME_BLOCKS;
     }
     check_padding(reader, region, block)?;
     Ok(walk)
 }
 
-pub struct PageMap<R: Read + Seek> {
-    reader: R,
+struct FileMap {
+    file: u16,
     region1: Region,
-    region2: Option<Region>,
     intervals: Vec<Interval>,
     frames: Vec<u32>,
+    frame_base: u64,
     unmarked: Vec<u32>,
     uncopied: Vec<u32>,
     header_size: u32,
     file_pages: u64,
     data_end: u64,
+    verified: Box<[u32; VERIFIED_SLOTS]>,
+    pfs: Vec<(u32, Box<[u8]>)>,
+}
+
+impl FileMap {
+    fn lead_block(&self, extent: u32) -> Option<u64> {
+        let extent = u64::from(extent);
+        self.intervals
+            .get(usize::try_from(extent / INTERVAL_EXTENTS).ok()?)?
+            .block_of(extent % INTERVAL_EXTENTS)
+    }
+
+    fn index_bytes(&self) -> usize {
+        self.intervals
+            .iter()
+            .map(Interval::index_bytes)
+            .sum::<usize>()
+            + self.frames.len() * size_of::<u32>()
+            + self.intervals.len() * size_of::<Interval>()
+            + size_of::<[u32; VERIFIED_SLOTS]>()
+    }
+}
+
+fn ensure_lead<R: Read + Seek>(
+    reader: &mut R,
+    map: &mut FileMap,
+    extent: u32,
+    lead: u64,
+) -> Result<(), Error> {
+    let slot = extent as usize % VERIFIED_SLOTS;
+    if map.verified.get(slot) == Some(&(extent + 1)) {
+        return Ok(());
+    }
+    let bytes = read_head(reader, map.region1, lead)?;
+    if !lead_matches(&bytes, map.file, u64::from(extent) * PAGES_PER_EXTENT) {
+        return Err(LEAD_MISMATCH);
+    }
+    if let Some(entry) = map.verified.get_mut(slot) {
+        *entry = extent + 1;
+    }
+    Ok(())
+}
+
+pub struct PageMap<R: Read + Seek> {
+    reader: R,
+    region2: Option<Region>,
+    files: Vec<FileMap>,
     checks: HeaderChecks,
     page_checks: PageChecks,
-    verified: [u32; VERIFIED_SLOTS],
-    pfs: Vec<(u32, Box<[u8]>)>,
 }
 
 impl<R: Read + Seek> std::fmt::Debug for PageMap<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PageMap")
-            .field("file_pages", &self.file_pages)
-            .field("header_size", &self.header_size)
-            .field("intervals", &self.intervals.len())
-            .field("region2_frames", &self.frames.len())
+            .field(
+                "files",
+                &self.files.iter().map(|file| file.file).collect::<Vec<_>>(),
+            )
+            .field("file_pages", &self.file_pages())
+            .field("header_size", &self.header_size_pages())
+            .field(
+                "intervals",
+                &self
+                    .files
+                    .iter()
+                    .map(|file| file.intervals.len())
+                    .sum::<usize>(),
+            )
+            .field(
+                "region2_frames",
+                &self
+                    .files
+                    .iter()
+                    .map(|file| file.frames.len())
+                    .sum::<usize>(),
+            )
             .finish_non_exhaustive()
     }
+}
+
+fn account_absent<R: Read + Seek>(
+    reader: &mut R,
+    walk: &Walk1,
+    region1: Region,
+    frames: &[u32],
+    final_gam: &[((u16, u64), Vec<u8>)],
+    options: &OpenOptions,
+) -> Result<Vec<u32>, Error> {
+    let file = region1.file;
+    let mut uncopied: Vec<u32> = Vec::new();
+    let mut gaps: Vec<u64> = Vec::new();
+    for absent in &walk.absent {
+        let in_region2 =
+            u32::try_from(absent.extent).is_ok_and(|extent| frames.binary_search(&extent).is_ok());
+        let freed = absent.allocated
+            && final_gam
+                .binary_search_by_key(&(file, absent.extent / INTERVAL_EXTENTS), |(key, _)| *key)
+                .ok()
+                .and_then(|index| final_gam.get(index))
+                .is_some_and(|(_, gam)| bit(gam, absent.extent % INTERVAL_EXTENTS));
+        if !in_region2 && !freed {
+            let extent =
+                u32::try_from(absent.extent).map_err(|_| Error::Limit("pages in the file"))?;
+            if !options.accept_uncopied_extents {
+                return Err(Error::UncopiedExtent { file, extent });
+            }
+            uncopied.push(extent);
+        } else if !in_region2 {
+            gaps.push(absent.extent);
+        }
+    }
+    let mut adopted: BTreeSet<u64> = walk.last_frames.iter().copied().collect();
+    for gap in gaps {
+        let Some(interval) = usize::try_from(gap / INTERVAL_EXTENTS)
+            .ok()
+            .and_then(|index| walk.intervals.get(index))
+        else {
+            continue;
+        };
+        let (below, above) = interval.neighbours(gap % INTERVAL_EXTENTS);
+        for neighbour in [below, above].into_iter().flatten() {
+            if let Some(block) = interval.block_of(neighbour) {
+                adopted.insert(block / FRAME_BLOCKS);
+            }
+        }
+    }
+    for frame in adopted {
+        check_frame(reader, region1, frame)?;
+    }
+    Ok(uncopied)
+}
+
+fn part_from(region: Region, frame: u64, file: u16) -> Result<Region, Error> {
+    let skipped = frame
+        .checked_mul(FRAME_BLOCKS)
+        .filter(|blocks| *blocks <= region.blocks)
+        .ok_or(Error::Inconsistent(
+            "a block lies beyond the end of its data region",
+        ))?;
+    Ok(Region {
+        offset: region.block_offset(skipped)?,
+        blocks: region.blocks - skipped,
+        file,
+    })
 }
 
 impl<R: Read + Seek> PageMap<R> {
@@ -1243,104 +1445,161 @@ impl<R: Read + Seek> PageMap<R> {
         let region1 = *regions
             .first()
             .ok_or(Error::Inconsistent("the backup holds no data region"))?;
-        let walk = walk_region1(&mut reader, region1, &limits)?;
+        let mut walks: Vec<(Region, Walk1)> = Vec::new();
+        let mut part = region1;
+        loop {
+            let walk = walk_region1(&mut reader, part, &limits)?;
+            let end = walk.end_frame;
+            let file = part.file;
+            walks.push((part, walk));
+            let next = if end < part.blocks / FRAME_BLOCKS {
+                lead_of(&mut reader, part, end)?
+            } else {
+                Lead::Filler
+            };
+            match next {
+                Lead::Filler => {
+                    check_padding(&mut reader, part, end * FRAME_BLOCKS)?;
+                    break;
+                }
+                Lead::OtherFile {
+                    file: other,
+                    header: true,
+                } if other > file => {
+                    if walks.len() >= MAX_DATA_FILES {
+                        return Err(Error::Limit("data files in the backup"));
+                    }
+                    part = part_from(part, end, other)?;
+                }
+                Lead::OtherFile { .. } | Lead::Page(_) => return Err(FILES_OUT_OF_ORDER),
+            }
+        }
         let region2 = regions.get(1).copied();
-        let vote_limit = (walk.intervals.len() as u64) * INTERVAL_PAGES;
+        let bounds: Vec<VoteBounds<'_>> = walks
+            .iter()
+            .map(|(part, walk)| VoteBounds {
+                file: part.file,
+                vote_limit: (walk.intervals.len() as u64) * INTERVAL_PAGES,
+                highest: &walk.highest,
+            })
+            .collect();
         let walk2 = match region2 {
-            Some(region) => walk_region2(&mut reader, region, vote_limit, &walk.highest, &options)?,
+            Some(region) => walk_region2(&mut reader, region, &bounds, &options)?,
             None => Walk2::default(),
         };
-        let region2_end = walk2
-            .frames
-            .last()
-            .map_or(0, |extent| (u64::from(*extent) + 1) * PAGES_PER_EXTENT);
-        let data_end = walk.derived_end.max(region2_end);
-        let file_pages = u64::from(walk.header_size).max(data_end);
-        if file_pages > limits.max_pages {
-            return Err(Error::Limit("pages in the file"));
-        }
-        let mut uncopied: Vec<u32> = Vec::new();
-        let mut gaps: Vec<u64> = Vec::new();
-        for absent in &walk.absent {
-            let in_region2 = u32::try_from(absent.extent)
-                .is_ok_and(|extent| walk2.frames.binary_search(&extent).is_ok());
-            let freed = absent.allocated
-                && walk2
-                    .final_gam
-                    .binary_search_by_key(&(absent.extent / INTERVAL_EXTENTS), |(interval, _)| {
-                        *interval
-                    })
-                    .ok()
-                    .and_then(|index| walk2.final_gam.get(index))
-                    .is_some_and(|(_, gam)| bit(gam, absent.extent % INTERVAL_EXTENTS));
-            if !in_region2 && !freed {
-                let extent =
-                    u32::try_from(absent.extent).map_err(|_| Error::Limit("pages in the file"))?;
-                if !options.accept_uncopied_extents {
-                    return Err(Error::UncopiedExtent { extent });
-                }
-                uncopied.push(extent);
-            } else if !in_region2 {
-                gaps.push(absent.extent);
+        drop(bounds);
+        let mut page_checks = walk2.checks;
+        let mut files = Vec::with_capacity(walks.len());
+        for (part, walk) in walks {
+            let file = part.file;
+            let start = walk2.frames.partition_point(|(other, _)| *other < file);
+            let frames: Vec<u32> = walk2
+                .frames
+                .iter()
+                .skip(start)
+                .take_while(|(other, _)| *other == file)
+                .map(|(_, extent)| *extent)
+                .collect();
+            let unmarked: Vec<u32> = walk2
+                .unmarked
+                .iter()
+                .filter(|(other, _)| *other == file)
+                .map(|(_, extent)| *extent)
+                .collect();
+            let region2_end = frames
+                .last()
+                .map_or(0, |extent| (u64::from(*extent) + 1) * PAGES_PER_EXTENT);
+            let data_end = walk.derived_end.max(region2_end);
+            let file_pages = u64::from(walk.header_size).max(data_end);
+            if file_pages > limits.max_pages {
+                return Err(Error::Limit("pages in the file"));
             }
+            let uncopied = account_absent(
+                &mut reader,
+                &walk,
+                part,
+                &frames,
+                &walk2.final_gam,
+                &options,
+            )?;
+            page_checks.verified += walk.checks.verified;
+            page_checks.unprotected += walk.checks.unprotected;
+            files.push(FileMap {
+                file,
+                region1: part,
+                intervals: walk.intervals,
+                frames,
+                frame_base: start as u64,
+                unmarked,
+                uncopied,
+                header_size: walk.header_size,
+                file_pages,
+                data_end,
+                verified: Box::new([0; VERIFIED_SLOTS]),
+                pfs: Vec::new(),
+            });
         }
-        let mut adopted: BTreeSet<u64> = walk.last_frames.iter().copied().collect();
-        for gap in gaps {
-            let Some(interval) = usize::try_from(gap / INTERVAL_EXTENTS)
-                .ok()
-                .and_then(|index| walk.intervals.get(index))
-            else {
-                continue;
-            };
-            let (below, above) = interval.neighbours(gap % INTERVAL_EXTENTS);
-            for neighbour in [below, above].into_iter().flatten() {
-                if let Some(block) = interval.block_of(neighbour) {
-                    adopted.insert(block / FRAME_BLOCKS);
-                }
-            }
-        }
-        for frame in adopted {
-            check_frame(&mut reader, region1, frame)?;
+        let placed: usize = files.iter().map(|file| file.frames.len()).sum();
+        if placed != walk2.frames.len() {
+            return Err(Error::Inconsistent(
+                "a region 2 frame belongs to no data file of region 1",
+            ));
         }
         Ok(PageMap {
             reader,
-            region1,
             region2,
-            intervals: walk.intervals,
-            frames: walk2.frames,
-            unmarked: walk2.unmarked,
-            uncopied,
-            header_size: walk.header_size,
-            file_pages,
-            data_end,
+            files,
             checks: info.header_checks.unwrap_or_default(),
-            page_checks: PageChecks {
-                verified: walk.checks.verified + walk2.checks.verified,
-                unprotected: walk.checks.unprotected + walk2.checks.unprotected,
-            },
-            verified: [0; VERIFIED_SLOTS],
-            pfs: Vec::new(),
+            page_checks,
         })
     }
 
+    fn first(&self) -> Option<&FileMap> {
+        self.map_of(FIRST_FILE)
+    }
+
+    fn map_of(&self, file: u16) -> Option<&FileMap> {
+        self.files.iter().find(|map| map.file == file)
+    }
+
+    pub fn data_files(&self) -> Vec<u16> {
+        self.files.iter().map(|file| file.file).collect()
+    }
+
     pub fn file_pages(&self) -> u64 {
-        self.file_pages
+        self.file_pages_in(FIRST_FILE)
+    }
+
+    pub fn file_pages_in(&self, file: u16) -> u64 {
+        self.map_of(file).map_or(0, |map| map.file_pages)
     }
 
     pub fn header_size_pages(&self) -> u32 {
-        self.header_size
+        self.first().map_or(0, |map| map.header_size)
     }
 
     pub fn region2_extents(&self) -> &[u32] {
-        &self.frames
+        self.region2_extents_in(FIRST_FILE)
+    }
+
+    pub fn region2_extents_in(&self, file: u16) -> &[u32] {
+        self.map_of(file).map_or(&[], |map| &map.frames)
     }
 
     pub fn region2_unmarked_extents(&self) -> &[u32] {
-        &self.unmarked
+        self.region2_unmarked_extents_in(FIRST_FILE)
+    }
+
+    pub fn region2_unmarked_extents_in(&self, file: u16) -> &[u32] {
+        self.map_of(file).map_or(&[], |map| &map.unmarked)
     }
 
     pub fn uncopied_extents(&self) -> &[u32] {
-        &self.uncopied
+        self.uncopied_extents_in(FIRST_FILE)
+    }
+
+    pub fn uncopied_extents_in(&self, file: u16) -> &[u32] {
+        self.map_of(file).map_or(&[], |map| &map.uncopied)
     }
 
     pub fn mtf_header_checks(&self) -> HeaderChecks {
@@ -1352,12 +1611,7 @@ impl<R: Read + Seek> PageMap<R> {
     }
 
     pub fn index_bytes(&self) -> usize {
-        self.intervals
-            .iter()
-            .map(Interval::index_bytes)
-            .sum::<usize>()
-            + self.frames.len() * size_of::<u32>()
-            + self.intervals.len() * size_of::<Interval>()
+        self.files.iter().map(FileMap::index_bytes).sum()
     }
 
     pub fn read_page(
@@ -1365,74 +1619,75 @@ impl<R: Read + Seek> PageMap<R> {
         page: u32,
         out: &mut [u8; PAGE_SIZE],
     ) -> Result<Option<PageOrigin>, Error> {
+        self.read_page_in(FIRST_FILE, page, out)
+    }
+
+    pub fn read_page_in(
+        &mut self,
+        file: u16,
+        page: u32,
+        out: &mut [u8; PAGE_SIZE],
+    ) -> Result<Option<PageOrigin>, Error> {
         let extent = page / PAGES_PER_EXTENT as u32;
         let slot = u64::from(page) % PAGES_PER_EXTENT;
-        if let Ok(frame) = self.frames.binary_search(&extent) {
-            let region = self.region2.ok_or(Error::Inconsistent(
-                "a region 2 frame exists without a region 2",
-            ))?;
-            read_block(
-                &mut self.reader,
-                region,
-                frame as u64 * FRAME_BLOCKS + slot,
-                out,
-            )?;
-            return Ok(Some(PageOrigin::Region2));
-        }
-        let Some(lead) = self.lead_block(extent) else {
+        let PageMap {
+            reader,
+            region2,
+            files,
+            ..
+        } = self;
+        let Some(map) = files.iter_mut().find(|map| map.file == file) else {
             out.fill(0);
             return Ok(None);
         };
-        self.ensure_lead(extent, lead)?;
-        read_block(&mut self.reader, self.region1, lead + slot, out)?;
+        if let Ok(frame) = map.frames.binary_search(&extent) {
+            let region = region2.ok_or(Error::Inconsistent(
+                "a region 2 frame exists without a region 2",
+            ))?;
+            let block = (map.frame_base + frame as u64) * FRAME_BLOCKS + slot;
+            read_block(reader, region, block, out)?;
+            return Ok(Some(PageOrigin::Region2));
+        }
+        let Some(lead) = map.lead_block(extent) else {
+            out.fill(0);
+            return Ok(None);
+        };
+        ensure_lead(reader, map, extent, lead)?;
+        read_block(reader, map.region1, lead + slot, out)?;
         Ok(Some(PageOrigin::Region1))
     }
 
-    fn lead_block(&self, extent: u32) -> Option<u64> {
-        let extent = u64::from(extent);
-        self.intervals
-            .get(usize::try_from(extent / INTERVAL_EXTENTS).ok()?)?
-            .block_of(extent % INTERVAL_EXTENTS)
-    }
-
-    fn ensure_lead(&mut self, extent: u32, lead: u64) -> Result<(), Error> {
-        let slot = extent as usize % VERIFIED_SLOTS;
-        if self.verified.get(slot) == Some(&(extent + 1)) {
-            return Ok(());
-        }
-        let bytes = read_head(&mut self.reader, self.region1, lead)?;
-        if !lead_matches(&bytes, u64::from(extent) * PAGES_PER_EXTENT) {
-            return Err(LEAD_MISMATCH);
-        }
-        if let Some(entry) = self.verified.get_mut(slot) {
-            *entry = extent + 1;
-        }
-        Ok(())
-    }
-
     pub fn is_allocated(&mut self, page: u32) -> Result<bool, Error> {
-        if u64::from(page) >= self.file_pages {
+        self.is_allocated_in(FIRST_FILE, page)
+    }
+
+    pub fn is_allocated_in(&mut self, file: u16, page: u32) -> Result<bool, Error> {
+        let Some(map) = self.map_of(file) else {
+            return Ok(false);
+        };
+        if u64::from(page) >= map.file_pages {
             return Ok(false);
         }
         let base = page / PFS_INTERVAL as u32 * PFS_INTERVAL as u32;
         let offset = (page - base) as usize;
-        let cached = self
+        let cached = map
             .pfs
             .iter()
             .find(|(first, _)| *first == base)
             .and_then(|(_, bytes)| bytes.get(offset).copied());
         let byte = match cached {
             Some(byte) => byte,
-            None => self.load_pfs(base, offset)?,
+            None => self.load_pfs(file, base, offset)?,
         };
         Ok(byte & PFS_ALLOCATED != 0)
     }
 
-    fn load_pfs(&mut self, base: u32, offset: usize) -> Result<u8, Error> {
+    fn load_pfs(&mut self, file: u16, base: u32, offset: usize) -> Result<u8, Error> {
         let pfs_page = if base == 0 { 1 } else { base };
+        let data_end = self.map_of(file).map_or(0, |map| map.data_end);
         let mut page = [0_u8; PAGE_SIZE];
-        if self.read_page(pfs_page, &mut page)?.is_none() {
-            if u64::from(base) >= self.data_end {
+        if self.read_page_in(file, pfs_page, &mut page)?.is_none() {
+            if u64::from(base) >= data_end {
                 return Ok(0);
             }
             return Err(Error::Inconsistent("a PFS page is not in the backup"));
@@ -1440,6 +1695,7 @@ impl<R: Read + Seek> PageMap<R> {
         check_integrity(&page, u64::from(pfs_page), "PFS", &mut self.page_checks)?;
         expect_page(
             &page,
+            file,
             u64::from(pfs_page),
             Some(TYPE_PFS),
             "a page that should be a PFS page is not",
@@ -1449,33 +1705,37 @@ impl<R: Read + Seek> PageMap<R> {
             .get(offset)
             .copied()
             .ok_or(Error::Inconsistent("a PFS record is too short"))?;
-        if self.pfs.len() >= PFS_CACHE {
-            self.pfs.remove(0);
+        if let Some(map) = self.files.iter_mut().find(|map| map.file == file) {
+            if map.pfs.len() >= PFS_CACHE {
+                map.pfs.remove(0);
+            }
+            map.pfs.push((base, bytes));
         }
-        self.pfs.push((base, bytes));
         Ok(byte)
     }
 
     pub fn verify_layout(&mut self) -> Result<u64, Error> {
         let mut checked = 0_u64;
-        for (index, interval) in self.intervals.iter().enumerate() {
-            let first_page = index as u64 * INTERVAL_PAGES;
-            let mut position = 0_u64;
-            for (word_index, word) in interval.present.iter().enumerate() {
-                let mut rest = *word;
-                while rest != 0 {
-                    let extent = word_index as u64 * 64 + u64::from(rest.trailing_zeros());
-                    rest &= rest.wrapping_sub(1);
-                    let bytes = read_head(
-                        &mut self.reader,
-                        self.region1,
-                        interval.base + position * PAGES_PER_EXTENT,
-                    )?;
-                    if !lead_matches(&bytes, first_page + extent * PAGES_PER_EXTENT) {
-                        return Err(LEAD_MISMATCH);
+        for map in &self.files {
+            for (index, interval) in map.intervals.iter().enumerate() {
+                let first_page = index as u64 * INTERVAL_PAGES;
+                let mut position = 0_u64;
+                for (word_index, word) in interval.present.iter().enumerate() {
+                    let mut rest = *word;
+                    while rest != 0 {
+                        let extent = word_index as u64 * 64 + u64::from(rest.trailing_zeros());
+                        rest &= rest.wrapping_sub(1);
+                        let bytes = read_head(
+                            &mut self.reader,
+                            map.region1,
+                            interval.base + position * PAGES_PER_EXTENT,
+                        )?;
+                        if !lead_matches(&bytes, map.file, first_page + extent * PAGES_PER_EXTENT) {
+                            return Err(LEAD_MISMATCH);
+                        }
+                        position += 1;
+                        checked += 1;
                     }
-                    position += 1;
-                    checked += 1;
                 }
             }
         }

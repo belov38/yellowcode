@@ -152,6 +152,24 @@ impl TableRow {
         }
         Ok(())
     }
+    pub(in crate::collections) fn check_repeated_names(
+        &self,
+        ex: &mut Execution,
+    ) -> CallResult<()> {
+        for [a, b] in self.state.columns.repeats(ex)? {
+            let first = self.read(ex, &a, 0)?;
+            let last = self.read(ex, &b, value_bytes(&first))?;
+            bsl_vm::ops::charge_equal(ex, &first, &last)?;
+            if !bsl_vm::ops::equal(&first, &last) {
+                return Err(HostError::not_implemented(
+                    "Глобальный контекст",
+                    "ЗаполнитьЗначенияСвойств: разные значения двух колонок одного имени",
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
     fn read(&self, ex: &mut Execution, column: &ColumnRecord, retained: u64) -> CallResult<Value> {
         let value = {
             let cells = self.record.cells.borrow();

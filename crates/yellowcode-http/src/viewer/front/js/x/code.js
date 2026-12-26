@@ -1,4 +1,4 @@
-import { createEditor, goToLine, cm } from "../editor.js";
+import { createEditor, goToLine, cm, runShortcut } from "../editor.js";
 import { el, fill, clear } from "../dom.js";
 import { T } from "../i18n.js";
 import { update } from "../tabs.js";
@@ -74,7 +74,7 @@ function buildConsole(host, info) {
   let dead = false;
   let cancelRequested = false;
 
-  const runBtn = el("button", { class: "btn xc-run", type: "button", title: "Ctrl+Enter", onclick: () => run() }, T.codeRun);
+  const runBtn = el("button", { class: "btn xc-run", type: "button", title: runShortcut, onclick: () => run() }, T.codeRun);
   const cancelBtn = el("button", { class: "btn xc-cancel", type: "button", disabled: true, onclick: () => cancel() }, T.codeCancel);
   const time = el("span", { class: "xc-time dim" });
   const group = "xc-mode-" + (++modeGroups);

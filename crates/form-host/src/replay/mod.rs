@@ -14,6 +14,7 @@ use crate::scenario::{Action, Scenario};
 pub mod clock;
 mod link;
 mod observe;
+mod running_jobs;
 
 pub use link::{LinkTarget, link_target};
 pub use observe::platform_form_compared;
@@ -95,6 +96,7 @@ enum Platform {
 struct Side<'a> {
     r: &'a Replica,
     forms: Option<yellowcode_core::remote::live::LiveForms>,
+    jobs: Option<running_jobs::Jobs>,
     opened: Vec<Window>,
     main: Window,
     home: Window,
@@ -176,6 +178,13 @@ fn replay_run(
     machine: &ClientMachine,
     clock: Option<StepClock>,
 ) -> Vec<J> {
+    let jobs = s.job.clone().map(|sign| {
+        std::sync::Arc::new(std::sync::Mutex::new(running_jobs::RunningJobs::new(sign)))
+    });
+    let wire = running_jobs::Watched {
+        inner: wire,
+        jobs: jobs.clone(),
+    };
     let mut side = Side::start(
         r,
         wire,
@@ -184,6 +193,7 @@ fn replay_run(
         machine,
         clock,
     );
+    side.jobs = jobs;
     side.row_ids = by_client(s);
     side.drawn = s
         .actions
@@ -211,7 +221,10 @@ fn replay_run(
             let chosen = stand.chosen(a, f.path_separator());
             f.set_files(chosen);
         }
-        let mut fail = side.act(a).err();
+        let mut fail = None;
+        side.run_notification_tick(&mut fail);
+        fail = side.act(a).err().or(fail);
+        side.show_notification_errors(&mut fail);
         side.flush_open_events();
         side.drop_closed_windows();
         let settled = side.settle_step(s.settle, &mut fail);
@@ -735,7 +748,7 @@ fn list_new_object(
     let item = find(&desc.items, table)?;
     let path = item.props.data_path.as_deref()?;
     let attr = desc.attributes.iter().find(|a| a.name == path)?;
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let manual = doc
         .descendants()
         .find(|n| n.tag_name().name() == "Attribute" && n.attribute("name") == Some(path))
@@ -853,6 +866,7 @@ impl<'a> Side<'a> {
         let mut side = Side {
             r,
             forms: None,
+            jobs: None,
             opened: Vec::new(),
             main: Window::plain(&observe::config_synonym(cfg), true, false),
             home: Window::plain(HOME_CAPTION, false, true),
@@ -1290,17 +1304,35 @@ impl<'a> Side<'a> {
             let settles = changed.saturating_add(quiet);
             let end = settles.min(last);
             let due = self.forms.as_ref().and_then(|f| f.next_idle_due());
-            if due.is_none_or(|d| d > at(end)) {
+            let expected = match &self.jobs {
+                Some(_) => self.job_runs(),
+                None => self.forms.as_ref().is_some_and(|f| f.subscribed()),
+            } || self
+                .forms
+                .as_ref()
+                .is_some_and(|f| f.notified(std::time::Duration::ZERO));
+            if !expected && due.is_none_or(|d| d > at(end)) {
                 return k == 0 || settles <= last;
             }
             k += 1;
             let snap_at = at(k);
-            while let Some(due) = self.forms.as_ref().and_then(|f| f.next_idle_due()) {
-                if due > snap_at {
+            loop {
+                let due = self
+                    .forms
+                    .as_ref()
+                    .and_then(|f| f.next_idle_due())
+                    .filter(|d| *d <= snap_at);
+                if self
+                    .forms
+                    .as_ref()
+                    .is_some_and(|f| f.step_wait_or_notified(due.unwrap_or(snap_at)))
+                {
+                    if !self.run_notification_tick(fail) {
+                        return false;
+                    }
+                } else if due.is_none() {
                     break;
-                }
-                self.step_wait_until(due);
-                if !self.run_idle_tick(fail) {
+                } else if !self.run_idle_tick(fail) {
                     return false;
                 }
             }
@@ -1310,13 +1342,19 @@ impl<'a> Side<'a> {
                 changed = k;
                 prev = Some(cur);
             }
-            if k >= changed.saturating_add(quiet) {
+            if k >= changed.saturating_add(quiet) && !self.job_runs() {
                 return true;
             }
             if k >= last {
-                return false;
+                return k >= changed.saturating_add(quiet);
             }
         }
+    }
+
+    fn job_runs(&self) -> bool {
+        self.jobs
+            .as_ref()
+            .is_some_and(|j| running_jobs::locked(j).any(std::time::Instant::now()))
     }
 
     fn step_now(&self) -> std::time::Instant {
@@ -1340,6 +1378,24 @@ impl<'a> Side<'a> {
             let now = forms.step_now();
             forms.run_due_idle(now)
         };
+        self.show_tick(tick, fail)
+    }
+
+    fn run_notification_tick(&mut self, fail: &mut Option<String>) -> bool {
+        let Some(forms) = self.forms.as_mut() else {
+            return true;
+        };
+        match forms.run_notifications() {
+            Ok(run) if !run.ran => true,
+            tick => self.show_tick(tick, fail),
+        }
+    }
+
+    fn show_tick(
+        &mut self,
+        tick: Result<yellowcode_core::remote::live::IdleRun, String>,
+        fail: &mut Option<String>,
+    ) -> bool {
         let run = match tick {
             Err(e) => {
                 if fail.is_none() {
@@ -1362,7 +1418,53 @@ impl<'a> Side<'a> {
         if !run.events.is_empty() {
             self.show_asked_events(None, &run.events);
         }
-        for (text, module, line) in run.errors {
+        self.show_errors(run.errors, fail) && self.show_notification_errors(fail)
+    }
+
+    fn show_notification_errors(&mut self, fail: &mut Option<String>) -> bool {
+        let errors = self
+            .forms
+            .as_mut()
+            .map(yellowcode_core::remote::live::LiveForms::take_notification_errors)
+            .unwrap_or_default();
+        for e in errors {
+            self.log_client_error(&e.text, &e.module, e.line);
+            let full = raised_text(&e.text, &e.module, e.line);
+            let w = if e.raised && !server_placed(&e.text) {
+                let own = onec_client::ExceptionInfo {
+                    brief: e.text.clone(),
+                    friendly: Some(e.text),
+                    can_create_report: false,
+                    ..Default::default()
+                };
+                self.error_window_with(&full, None, Some(&own))
+            } else if server_placed(&e.text) {
+                self.error_window(&full, None)
+            } else {
+                self.error_window_with(&full, None, None)
+            };
+            match self.error_displayed(w) {
+                Ok(mut w) => {
+                    w.blocks_all = true;
+                    self.opened.insert(0, w);
+                }
+                Err(t) => {
+                    if fail.is_none() {
+                        *fail = Some(t);
+                    }
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn show_errors(
+        &mut self,
+        errors: Vec<(String, String, u32)>,
+        fail: &mut Option<String>,
+    ) -> bool {
+        for (text, module, line) in errors {
             if !module.is_empty() {
                 self.log_client_error(&text, &module, line);
             }

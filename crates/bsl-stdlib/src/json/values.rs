@@ -13,7 +13,7 @@ use crate::collections::{
     new_structure, not_implemented, property_name, reserve_values, snapshot,
 };
 use crate::enums::{as_enum_value, enum_value};
-use crate::globals::tz::{session_offset_of_local, utc_to_session};
+use crate::globals::tz::{server_offset_of_local, utc_to_server};
 use crate::globals::{enum_arg, reserve_units};
 use crate::serial::cycle_fatal;
 use crate::serial::depth::DepthGuard;
@@ -288,7 +288,7 @@ impl Write<'_> {
                 self.account(ex, 64)?;
                 let text = write_date(
                     *d,
-                    session_offset_of_local(ex, *d),
+                    server_offset_of_local(ex, *d),
                     self.format,
                     self.variant,
                 )
@@ -624,7 +624,7 @@ impl Read<'_> {
         let x = read_date(&text, self.date_format).map_err(le)?;
         Ok(Value::Date(match x.offset {
             None => x.date,
-            Some(o) => utc_to_session(ex, x.date.add_seconds(&Number::from_i64(-i64::from(o)))),
+            Some(o) => utc_to_server(ex, x.date.add_seconds(&Number::from_i64(-i64::from(o)))),
         }))
     }
 

@@ -62,6 +62,43 @@ fn area_of(
     )
 }
 
+fn separation_off(
+    ex: &mut Execution,
+    app: &Application,
+    tables: impl IntoIterator<Item = Option<TableId>>,
+) -> CallResult<bool> {
+    let mut separators = Vec::new();
+    for ti in tables
+        .into_iter()
+        .flatten()
+        .filter_map(|t| app.store().storage().try_table(t))
+    {
+        for s in &ti.separators {
+            if !separators.contains(&s.common_attribute) {
+                separators.push(s.common_attribute);
+            }
+        }
+    }
+    for id in separators {
+        let Some(ca) = app.model().config.objects.iter().find(|o| o.id == id) else {
+            return Ok(false);
+        };
+        if !crate::history::is_conditionally_off(app, ex, ca)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn change_table_of(app: &Application, obj: ObjId) -> Option<TableId> {
+    app.model()
+        .storage_of(obj)?
+        .service
+        .iter()
+        .find(|(p, _)| p == role::CHANGE_RECORDS || p == role::CONSTANT_CHANGE_RECORDS)
+        .map(|(_, t)| *t)
+}
+
 pub(crate) struct NodeTable {
     pub(crate) table: TableId,
     pub(crate) number: u32,
@@ -155,15 +192,7 @@ impl<'a> ChangeTable<'a> {
         obj: ObjId,
         separated: bool,
     ) -> Result<Option<ChangeTable<'a>>, HostError> {
-        let Some(st) = app.model().storage_of(obj) else {
-            return Ok(None);
-        };
-        let Some(table) = st
-            .service
-            .iter()
-            .find(|(p, _)| p == role::CHANGE_RECORDS || p == role::CONSTANT_CHANGE_RECORDS)
-            .map(|(_, t)| *t)
-        else {
+        let Some(table) = change_table_of(app, obj) else {
             return Ok(None);
         };
         let ti = app
@@ -248,6 +277,20 @@ impl<'a> ChangeTable<'a> {
                 return Err(internal("a key of changes that is not a constant"));
             }
             key.push((i, FieldValue::Uuid(md)));
+        }
+        Ok(key)
+    }
+
+    pub(crate) fn key_recorder(
+        &self,
+        recorder: &FieldValue,
+    ) -> Result<Vec<(usize, FieldValue)>, HostError> {
+        let mut key = Vec::new();
+        for (i, f) in self.key_columns() {
+            if f.std != Some(StdField::Recorder) {
+                return Err(internal("a key of changes that is not a recorder"));
+            }
+            key.push((i, recorder.clone()));
         }
         Ok(key)
     }
@@ -370,6 +413,7 @@ impl<'a> ChangeTable<'a> {
 fn source_of(main: &TableInfo, f: &ibschema::storage::FieldInfo) -> Option<FieldId> {
     match (f.std, f.md) {
         (Some(StdField::Period), _) => main.field_by_std(StdField::Period),
+        (Some(StdField::Recorder), _) => main.field_by_std(StdField::Recorder),
         (None, Some(md)) => main
             .fields
             .iter()
@@ -396,13 +440,14 @@ pub(crate) struct Registration<'a> {
 
 impl<'a> Registration<'a> {
     pub(crate) fn for_write(
+        ex: &mut Execution,
         app: &'a Application,
         obj: ObjId,
         params: &std::rc::Rc<ExchangeParams>,
         auto_before: bool,
-    ) -> Result<Option<Registration<'a>>, HostError> {
+    ) -> CallResult<Option<Registration<'a>>> {
         if auto_before != params.auto_fill() {
-            return Err(refusal("Получатели.АвтоЗаполнение изменено в обработчике"));
+            return Err(refusal("Получатели.АвтоЗаполнение изменено в обработчике").into());
         }
         let cleared = params.take_cleared();
         let sender = match params.sender_ref() {
@@ -421,13 +466,20 @@ impl<'a> Registration<'a> {
                 return Ok(None);
             }
             if cleared {
-                return Err(refusal("Получатели.Очистить при авторегистрации"));
+                return Err(refusal("Получатели.Очистить при авторегистрации").into());
             }
+            let off = separation_off(
+                ex,
+                app,
+                plans
+                    .iter()
+                    .map(|p| app.model().storage_of(*p).map(|s| s.main)),
+            )?;
             Recipients::Auto {
                 plans: plans
                     .into_iter()
-                    .map(|p| NodeTable::of(app, p))
-                    .collect::<Result<_, _>>()?,
+                    .map(|p| NodeTable::of_area(app, p, off))
+                    .collect::<Result<_, HostError>>()?,
                 sender,
             }
         } else {
@@ -441,8 +493,9 @@ impl<'a> Registration<'a> {
             }
             Recipients::Listed(kept)
         };
-        let Some(changes) = ChangeTable::of(app, obj)? else {
-            return Err(refusal("получатели у объекта вне состава планов обмена"));
+        let off = separation_off(ex, app, [change_table_of(app, obj)])?;
+        let Some(changes) = ChangeTable::of_area(app, obj, off)? else {
+            return Err(refusal("получатели у объекта вне состава планов обмена").into());
         };
         Ok(Some(Registration {
             changes,
@@ -481,6 +534,16 @@ impl<'a> Registration<'a> {
             self.params.keep(nodes.to_vec());
         }
     }
+}
+
+pub(crate) fn of_records<'a>(
+    ex: &mut Execution,
+    app: &'a Application,
+    obj: ObjId,
+) -> CallResult<Option<Registration<'a>>> {
+    let params = ExchangeParams::new()?;
+    let auto = params.auto_fill();
+    Registration::for_write(ex, app, obj, &params, auto)
 }
 
 pub(crate) fn node_arg(

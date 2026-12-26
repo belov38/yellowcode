@@ -784,13 +784,18 @@ pub(crate) fn manual_code(
         return Ok(());
     };
     let layout = Layout::of(&inst.app, inst.obj)?;
-    if layout.code != Some(index) || same_code(value, &issued.code) {
+    let number = number_of_document(&layout) == Some(index);
+    if (layout.code != Some(index) && !number) || same_code(value, &issued.code) {
         return Ok(());
     }
     let open = open_txn(ex).is_some_and(|(txn, id)| {
         id == issued.id && issued.txn.upgrade().is_some_and(|t| Rc::ptr_eq(&t, &txn))
     });
     if !open {
+        return Ok(());
+    }
+    if number {
+        let_go(inst, &issued);
         return Ok(());
     }
     if !issued.prefix.is_empty() || issued.loading || inst.loading() {
@@ -936,29 +941,81 @@ fn number_refusal(inst: &ObjectInstance, what: &str) -> HostError {
     HostError::not_implemented(&inst.type_name(), &format!("Номер: {what}"))
 }
 
-fn number_of_document(inst: &ObjectInstance, layout: &Layout<'_>) -> CallResult<Option<usize>> {
-    let def = layout.def;
-    let Some(i) = def
+fn number_of_document(layout: &Layout<'_>) -> Option<usize> {
+    layout
+        .def
         .fields
         .iter()
         .position(|f| f.std == Some(StdAttr::Number))
-    else {
-        return Ok(None);
+}
+
+fn numbered_together(layout: &Layout<'_>) -> Vec<ObjId> {
+    let Some(numerator) = layout.def.behavior.numerator else {
+        return vec![layout.obj];
     };
-    let b = &def.behavior;
-    if b.number_type != CodeType::String {
-        return Err(number_refusal(inst, "номер типа Число").into());
+    (0u32..)
+        .zip(&layout.app.model().objects)
+        .filter(|(_, d)| d.behavior.numerator == Some(numerator))
+        .map(|(i, _)| ObjId(i))
+        .collect()
+}
+
+fn number_value(numeric: bool, code: &str) -> Result<Value, HostError> {
+    if !numeric {
+        return Ok(Value::from(code));
     }
-    if !matches!(
-        b.number_periodicity,
-        NumberPeriodicity::Nonperiodical | NumberPeriodicity::Year
-    ) {
-        return Err(number_refusal(inst, "периодичность номера").into());
+    bsl_prim::Number::parse(code)
+        .map(Value::Number)
+        .ok_or_else(|| internal("a number of a document that is not a number"))
+}
+
+fn largest_number(
+    ex: &mut Execution,
+    layout: &Layout<'_>,
+    series: &Series,
+    prefix: &str,
+) -> CallResult<Largest> {
+    let numeric = layout.def.behavior.number_type == CodeType::Number;
+    let collating = Collating::of(layout.app);
+    let mut text: Option<String> = None;
+    let mut number: Option<u128> = None;
+    for obj in numbered_together(layout) {
+        let one = Layout::of(layout.app, obj)?;
+        match one.largest(ex, series, prefix, numeric, StdField::Number)? {
+            Largest::Number(n) => number = number.max(n),
+            Largest::Text(Some(t)) => {
+                if text
+                    .as_deref()
+                    .is_none_or(|m| collating.compare(m, &t) == Ordering::Less)
+                {
+                    text = Some(t);
+                }
+            }
+            Largest::Text(None) => {}
+        }
     }
-    if b.numerator.is_some() {
-        return Err(number_refusal(inst, "общий нумератор").into());
+    Ok(if numeric {
+        Largest::Number(number)
+    } else {
+        Largest::Text(text)
+    })
+}
+
+fn number_taken(
+    ex: &mut Execution,
+    layout: &Layout<'_>,
+    series: &Series,
+    number: &FieldValue,
+    own: Option<RefId>,
+) -> CallResult<bool> {
+    for obj in numbered_together(layout) {
+        let one = Layout::of(layout.app, obj)?;
+        let own = own.filter(|_| obj == layout.obj);
+        if one.taken(ex, series, number, own, StdField::Number)? {
+            return Ok(true);
+        }
     }
-    Ok(Some(i))
+    Ok(false)
 }
 
 pub(crate) fn empty_fixed_number(app: &Application, obj: ObjId) -> Option<(usize, String)> {
@@ -996,9 +1053,7 @@ pub(crate) fn empty_fixed_number(app: &Application, obj: ObjId) -> Option<(usize
 }
 
 fn fixed_length(layout: &Layout<'_>) -> bool {
-    layout.app.model().config.object(layout.def.md).is_some_and(
-        |o| matches!(o.prop("NumberAllowedLength"), Some(md_model::Value::Text(t)) if t == "Fixed"),
-    )
+    layout.def.behavior.number_type == CodeType::String && layout.def.behavior.number_fixed
 }
 
 fn number_series(
@@ -1007,9 +1062,10 @@ fn number_series(
     layout: &Layout<'_>,
 ) -> CallResult<Series> {
     let period = number_period(ex, inst, layout)?;
+    let first = numbered_together(layout).first().copied();
     Ok(Series {
         key: SeriesKey {
-            obj: layout.obj,
+            obj: first.unwrap_or(layout.obj),
             owner: RefId::NIL,
             parent: RefId::NIL,
             period,
@@ -1020,12 +1076,26 @@ fn number_series(
     })
 }
 
+pub(crate) fn number_deleted(layout: &Layout<'_>, period: Option<FieldValue>) {
+    let first = numbered_together(layout).first().copied();
+    layout.app.numerator().number_deleted(SeriesKey {
+        obj: first.unwrap_or(layout.obj),
+        owner: RefId::NIL,
+        parent: RefId::NIL,
+        period: match period {
+            Some(FieldValue::Date(d)) => Some(d),
+            _ => None,
+        },
+    });
+}
+
 fn number_period(
     ex: &mut Execution,
     inst: &ObjectInstance,
     layout: &Layout<'_>,
 ) -> CallResult<Option<ibschema::DateTime>> {
-    if layout.def.behavior.number_periodicity != NumberPeriodicity::Year {
+    let periodicity = layout.def.behavior.number_periodicity;
+    if periodicity == NumberPeriodicity::Nonperiodical {
         return Ok(None);
     }
     let Some(i) = layout
@@ -1044,9 +1114,15 @@ fn number_period(
     if d == ibschema::DateTime::EMPTY {
         return Ok(Some(d));
     }
+    let (month, day) = match periodicity {
+        NumberPeriodicity::Nonperiodical | NumberPeriodicity::Year => (1, 1),
+        NumberPeriodicity::Quarter => (d.month.saturating_sub(1) / 3 * 3 + 1, 1),
+        NumberPeriodicity::Month => (d.month, 1),
+        NumberPeriodicity::Day => (d.month, d.day),
+    };
     Ok(Some(ibschema::DateTime {
-        month: 1,
-        day: 1,
+        month,
+        day,
         hour: 0,
         minute: 0,
         second: 0,
@@ -1071,6 +1147,7 @@ fn set_new_number(
     inst: &Rc<ObjectInstance>,
     layout: &Layout<'_>,
     i: usize,
+    given: &str,
 ) -> CallResult<()> {
     let app = layout.app;
     let series = number_series(ex, inst, layout)?;
@@ -1102,31 +1179,34 @@ fn set_new_number(
         .into());
     }
     let open = open_txn(ex);
-    let again =
-        open.as_ref().is_some_and(|(txn, id)| {
-            inst.state.borrow().issued.as_ref().is_some_and(|p| {
-                p.id == *id && p.txn.upgrade().is_some_and(|t| Rc::ptr_eq(&t, txn))
-            })
-        });
-    if again {
-        return Err(
-            number_refusal(inst, "второй номер объекта в одной транзакции не наблюдён").into(),
-        );
+    let earlier = open.as_ref().and_then(|(txn, id)| {
+        let st = inst.state.borrow();
+        st.issued
+            .clone()
+            .filter(|p| p.id == *id && p.txn.upgrade().is_some_and(|t| Rc::ptr_eq(&t, txn)))
+    });
+    if let Some(earlier) = earlier {
+        let_go(inst, &earlier);
     }
     let event = {
-        let args = NewCodeArgs::new("");
+        let args = NewCodeArgs::new(given.trim());
         events::run(ex, inst, Event::NewNumber, &args.params(), None)?;
         args.result()
     };
     if !event.standard {
-        return Err(
-            number_refusal(inst, "ПриУстановкеНовогоНомера без стандартной обработки").into(),
-        );
+        return Ok(());
     }
-    let prefix = event.prefix;
     let len = layout.def.behavior.number_length as usize;
-    if prefix.chars().count() >= len {
-        return Err(number_refusal(inst, "префикс не короче номера").into());
+    let prefix: String = event.prefix.trim().chars().take(len).collect();
+    let numeric = layout.def.behavior.number_type == CodeType::Number;
+    if !numeric && len > 0 && prefix.chars().count() == len {
+        return inst.assign(ex, i, Value::from(prefix.as_str()));
+    }
+    for code in numerator.pool_of(series.key) {
+        let stored = to_field(app, layout.field(i)?, &number_value(numeric, &code)?)?;
+        if number_taken(ex, layout, &series, &stored, None)? {
+            numerator.drop_pooled(series.key, &code);
+        }
     }
     let collating = Collating::of(app);
     let ctx = IssueCtx {
@@ -1134,27 +1214,34 @@ fn set_new_number(
         pool: true,
         number: Some(open_txn(ex).map(|(_, id)| id)),
     };
-    let issued = numerator
-        .issue_string_in::<bsl_vm::CallError>(
+    let issued = if numeric {
+        numerator.issue_number_in::<bsl_vm::CallError>(ctx, series.key, len, || {
+            Ok(match largest_number(ex, layout, &series, "")? {
+                Largest::Number(n) => n,
+                Largest::Text(_) => None,
+            })
+        })
+    } else {
+        numerator.issue_string_in::<bsl_vm::CallError>(
             ctx,
             series.key,
             len,
             &prefix,
             || {
-                Ok(
-                    match layout.largest(ex, &series, &prefix, false, StdField::Number)? {
-                        Largest::Text(t) => t,
-                        Largest::Number(_) => None,
-                    },
-                )
+                Ok(match largest_number(ex, layout, &series, &prefix)? {
+                    Largest::Text(t) => t,
+                    Largest::Number(_) => None,
+                })
             },
             |a, b| collating.compare(a, b),
         )
-        .map_err(|e| issue_error(ex, e))?;
+    }
+    .map_err(|e| issue_error(ex, e))?;
+    numerator.note_numbered(series.key, inst.code_holder.holder());
     if let Some(token) = issued.token.clone() {
         keep_in_transaction(ex, &numerator, token, inst.code_holder.holder());
     }
-    let value = Value::from(issued.code.as_str());
+    let value = number_value(numeric, &issued.code)?;
     let loading = inst.loading();
     inst.state.borrow_mut().issued = open.map(|(txn, id)| IssuedInTxn {
         txn: Rc::downgrade(&txn),
@@ -1194,13 +1281,37 @@ fn dead_writers_in_base(
         if holder.found(deletions) {
             continue;
         }
-        let stored = to_field(layout.app, field, &Value::from(code.as_str()))?;
-        if !layout.taken(ex, series, &stored, None, StdField::Number)? {
+        let numeric = layout.def.behavior.number_type == CodeType::Number;
+        let stored = to_field(layout.app, field, &number_value(numeric, code)?)?;
+        if !number_taken(ex, layout, series, &stored, None)? {
             return Ok(None);
         }
         holder.note_found(deletions);
     }
     Ok(Some(dead.len()))
+}
+
+pub(crate) fn number_of_failed_write(
+    ex: &mut Execution,
+    inst: &Rc<ObjectInstance>,
+    before: &crate::objects::Snapshot,
+) -> CallResult<Option<(usize, Value)>> {
+    let taken = std::mem::take(&mut inst.state.borrow_mut().number_taken);
+    let kept = if taken {
+        let layout = Layout::of(&inst.app, inst.obj)?;
+        match number_of_document(&layout) {
+            Some(i) => Some((i, inst.attr(ex, i)?)),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let had = before.issued.as_ref().and_then(|i| i.token.as_ref());
+    let call = this_call(ex);
+    inst.app
+        .numerator()
+        .failed_write(&inst.code_holder.holder(), had, call, !taken);
+    Ok(kept)
 }
 
 pub(crate) fn assign_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()> {
@@ -1210,13 +1321,13 @@ pub(crate) fn assign_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResul
     if ctx.loading || !layout.def.behavior.autonumbering {
         return Ok(());
     }
-    let Some(i) = number_of_document(inst, &layout)? else {
+    let Some(i) = number_of_document(&layout) else {
         return Ok(());
     };
     if !blank_value(&inst.attr(ex, i)?) {
         return Ok(());
     }
-    set_new_number(ex, inst, &layout, i)
+    set_new_number(ex, inst, &layout, i, "")
 }
 
 pub(crate) fn assign_task_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()> {
@@ -1243,10 +1354,10 @@ pub(crate) fn assign_task_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> Call
     if !own_prefix {
         return Err(number_refusal(inst, "префикс номера задачи по бизнес-процессу").into());
     }
-    let Some(i) = number_of_document(inst, &layout)? else {
+    let Some(i) = number_of_document(&layout) else {
         return Ok(());
     };
-    set_new_number(ex, inst, &layout, i)
+    set_new_number(ex, inst, &layout, i, "")
 }
 
 pub(crate) fn check_task_date(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()> {
@@ -1287,15 +1398,7 @@ fn number_after_rollback(ex: &mut Execution, inst: &ObjectInstance) -> Option<Ho
         txn.was_rolled_back_clean(p.id) && made_there && p.depth == 1 && !p.loading
     };
     if observed && !inst.loading() && open_txn(ex).is_some() {
-        let mut e = match errors::msg(keys::DOCUMENT_NOT_SELECTED) {
-            Some(m) => HostError::text(m.ru, m.en),
-            None => HostError::text(
-                &format!("internal: {}", keys::DOCUMENT_NOT_SELECTED),
-                &format!("internal: {}", keys::DOCUMENT_NOT_SELECTED),
-            ),
-        };
-        e.categories = crate::objects::not_selected().categories;
-        return Some(e);
+        return Some(document_not_selected());
     }
     Some(number_refusal(
         inst,
@@ -1303,43 +1406,71 @@ fn number_after_rollback(ex: &mut Execution, inst: &ObjectInstance) -> Option<Ho
     ))
 }
 
+pub(crate) fn document_not_selected() -> HostError {
+    let mut e = match errors::msg(keys::DOCUMENT_NOT_SELECTED) {
+        Some(m) => HostError::text(m.ru, m.en),
+        None => HostError::text(
+            &format!("internal: {}", keys::DOCUMENT_NOT_SELECTED),
+            &format!("internal: {}", keys::DOCUMENT_NOT_SELECTED),
+        ),
+    };
+    e.categories = crate::objects::not_selected().categories;
+    e
+}
+
 pub(crate) fn set_new_number_method(
     ex: &mut Execution,
     inst: &Rc<ObjectInstance>,
     args: &[Arg],
 ) -> CallResult<Value> {
-    match arg_value(ex, args, 0)? {
-        Value::Undefined => {}
-        Value::String(s) if s.to_string_lossy().is_empty() => {}
-        Value::String(_) => return Err(number_refusal(inst, "префикс номера").into()),
+    let prefix = match arg_value(ex, args, 0)? {
+        Value::Undefined => String::new(),
+        Value::String(s) => s.to_string_lossy().to_string(),
+        Value::Number(n) => n.to_xml_string(),
         _ => return Err(type_mismatch(1).into()),
-    }
+    };
     if ex.effective_flags().safe_mode {
         let md = inst.app.model().obj(inst.obj).md;
         if crate::rights::data_read(ex, &inst.app, md)? == crate::rights::DataRead::Denied {
             return Err(crate::rights::access_violation().into());
         }
     }
-    if !inst.state.borrow().is_new {
-        return Err(number_refusal(inst, "новый номер записанного документа").into());
-    }
     let layout = Layout::of(&inst.app, inst.obj)?;
-    let Some(i) = number_of_document(inst, &layout)? else {
+    let Some(i) = number_of_document(&layout) else {
         return Err(number_refusal(inst, "у документа нет номера").into());
     };
-    set_new_number(ex, inst, &layout, i)?;
+    set_new_number(ex, inst, &layout, i, &prefix)?;
     Ok(Value::Undefined)
 }
 
 pub(crate) fn check_unique_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()> {
     let inst = ctx.inst;
+    inst.state.borrow_mut().number_taken = false;
     let layout = Layout::of(&inst.app, inst.obj)?;
     if ctx.loading || !layout.def.behavior.check_unique {
         return Ok(());
     }
-    let Some(i) = number_of_document(inst, &layout)? else {
+    let Some(i) = number_of_document(&layout) else {
         return Ok(());
     };
+    let date = layout
+        .def
+        .fields
+        .iter()
+        .position(|f| f.std == Some(StdAttr::Date));
+    if !ctx.is_new {
+        let mut changed = false;
+        for f in [Some(i), date].into_iter().flatten() {
+            if let Some((now, stored)) = inst.assigned_and_stored(ex, f)? {
+                let field = layout.field(f)?;
+                changed |=
+                    to_field(&inst.app, field, &now)? != to_field(&inst.app, field, &stored)?;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+    }
     let value = inst.attr(ex, i)?;
     if fixed_length(&layout)
         && let Value::String(s) = &value
@@ -1355,8 +1486,20 @@ pub(crate) fn check_unique_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> Cal
         inst.state.borrow().r.map(|r| r.id)
     };
     let series = number_series(ex, inst, &layout)?;
-    if layout.taken(ex, &series, &stored, own, StdField::Number)? {
-        return Err(number_refusal(inst, "номер уже занят другим документом").into());
+    if number_taken(ex, &layout, &series, &stored, own)? {
+        inst.state.borrow_mut().number_taken = true;
+        let shown = match &value {
+            Value::String(s) => s.to_string_lossy().trim().to_string(),
+            Value::Number(n) => n.to_xml_string(),
+            _ => String::new(),
+        };
+        return Err(other_error(field_message(
+            keys::CODE_NOT_UNIQUE,
+            &[&shown],
+            StdAttr::Number,
+            layout.def,
+        ))
+        .into());
     }
     Ok(())
 }

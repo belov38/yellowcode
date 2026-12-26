@@ -106,6 +106,12 @@ pub trait AppSerializer: Send + Sync {
     ) -> Result<Option<Value>, Exception> {
         Ok(None)
     }
+    fn type_set_guid(&self, _local: &str) -> Option<[u8; 16]> {
+        None
+    }
+    fn type_set_by_guid(&self, _g: &[u8; 16]) -> Option<String> {
+        None
+    }
     fn value_guid(&self, _t: TypeId) -> Option<[u8; 16]> {
         None
     }

@@ -265,14 +265,21 @@ pub fn inspect_legacy_inventory(
 
 pub const OPTIONAL_SYSTEM_TABLE: &str = "DepotFiles";
 
+pub const COMPROMISED_PASSWORDS_TABLE: &str = "V8CMSDPWDS";
+
+pub const CONFIG_CAS_TABLES: [&str; 2] = ["ConfigCAS", "ConfigCASSave"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inventory {
     pub depot_files: bool,
+    pub compromised_passwords: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedInventory {
     pub depot_files: bool,
+    pub compromised_passwords: bool,
+    pub config_cas_tables: bool,
     pub ignored_extra_tables: Vec<String>,
 }
 
@@ -298,9 +305,26 @@ pub fn known_tables_with_extensions(
 
 pub fn validate_inventory(schema: &LogicalSchema, tables: &[String]) -> Result<Inventory, Error> {
     let validated = validate_inventory_with_extensions(schema, None, tables, false)?;
+    if !validated.config_cas_tables {
+        return Err(Error::Mismatch(missing_config_cas()));
+    }
     Ok(Inventory {
         depot_files: validated.depot_files,
+        compromised_passwords: validated.compromised_passwords,
     })
+}
+
+pub fn missing_config_cas() -> Mismatch {
+    Mismatch {
+        missing: CONFIG_CAS_TABLES
+            .iter()
+            .map(|table| Missing {
+                name: (*table).to_owned(),
+                system: true,
+            })
+            .collect(),
+        extra: Vec::new(),
+    }
 }
 
 pub fn validate_inventory_with_extensions(
@@ -310,10 +334,12 @@ pub fn validate_inventory_with_extensions(
     ignore_extra_tables: bool,
 ) -> Result<ValidatedInventory, Error> {
     let optional = name(OPTIONAL_SYSTEM_TABLE)?;
+    let compromised = name(COMPROMISED_PASSWORDS_TABLE)?;
+    let cas = [name(CONFIG_CAS_TABLES[0])?, name(CONFIG_CAS_TABLES[1])?];
     let mut expected: HashMap<String, (String, bool)> = HashMap::new();
     for table in SYSTEM_TABLES {
         let key = name(table)?;
-        if key == optional {
+        if key == optional || key == compromised {
             continue;
         }
         if expected.insert(key, ((*table).to_owned(), true)).is_some() {
@@ -338,7 +364,7 @@ pub fn validate_inventory_with_extensions(
             }
         }
     }
-    if expected.contains_key(&optional) {
+    if expected.contains_key(&optional) || expected.contains_key(&compromised) {
         return Err(Error::Invalid("duplicate schema table"));
     }
     let mut actual = HashMap::new();
@@ -348,6 +374,13 @@ pub fn validate_inventory_with_extensions(
         }
     }
     let depot_files = actual.remove(&optional).is_some();
+    let compromised_passwords = actual.remove(&compromised).is_some();
+    let config_cas_tables = cas.iter().any(|key| actual.contains_key(key));
+    if !config_cas_tables {
+        for key in &cas {
+            expected.remove(key);
+        }
+    }
     let mut missing: Vec<Missing> = expected
         .iter()
         .filter(|(key, _)| !actual.contains_key(*key))
@@ -366,6 +399,8 @@ pub fn validate_inventory_with_extensions(
     if missing.is_empty() && extra.is_empty() {
         return Ok(ValidatedInventory {
             depot_files,
+            compromised_passwords,
+            config_cas_tables,
             ignored_extra_tables: Vec::new(),
         });
     }
@@ -380,6 +415,8 @@ pub fn validate_inventory_with_extensions(
         }
         return Ok(ValidatedInventory {
             depot_files,
+            compromised_passwords,
+            config_cas_tables,
             ignored_extra_tables: extra,
         });
     }

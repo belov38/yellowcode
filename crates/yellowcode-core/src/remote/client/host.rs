@@ -74,7 +74,8 @@ fn command_method(
                 .borrow_mut()
                 .events
                 .push(event(None, Some(message.clone())));
-            Err(ex.error(with_causes(HostError::text(&message, &message), &causes)))
+            let other = with_causes(HostError::text(&message, &message), &causes);
+            Err(server_exception(ex, bridge, other))
         }
         Err(e) => Err(stop(
             ex,
@@ -430,7 +431,8 @@ impl AppHost for ClientHost {
                 })
             }
             Ok((CallOutcome::Failed { text, causes, .. }, _)) => {
-                Err(ex.error(with_causes(HostError::text(&text, &text), &causes)))
+                let other = with_causes(HostError::text(&text, &text), &causes);
+                Err(server_exception(ex, &bridge, other))
             }
             Ok((CallOutcome::Unknown(t), _)) => Err(stop(ex, &t, true)),
         }
@@ -443,6 +445,70 @@ fn with_causes(e: HostError, causes: &[String]) -> HostError {
     };
     let cause = with_causes(HostError::text(first, first), rest);
     e.caused_by(bsl_vm::Cause::Host(Box::new(cause)))
+}
+
+pub(super) fn server_exception(ex: &mut Execution, bridge: &Shared, other: HostError) -> Exception {
+    let error = bridge.borrow().session.last_error().cloned();
+    let raised = ex.error(other);
+    let (Some(error), Exception::Catchable(here)) = (error, &raised) else {
+        return raised;
+    };
+    Exception::Catchable(Rc::new(error_info(&error, &here.stack)))
+}
+
+const MAX_CAUSES: usize = 400;
+
+fn error_info(
+    error: &onec_client::ServerError,
+    client: &[bsl_vm::StackEntry],
+) -> bsl_vm::ErrorInfo {
+    let mut chain = Vec::new();
+    let mut at = Some(error);
+    while let Some(e) = at.filter(|_| chain.len() < MAX_CAUSES) {
+        chain.push(e);
+        at = e.cause.as_deref();
+    }
+    let mut cause: Option<Rc<bsl_vm::ErrorInfo>> = None;
+    for e in chain.iter().skip(1).rev() {
+        let mut info = one_info(e);
+        info.cause = cause.take();
+        cause = Some(Rc::new(info));
+    }
+    let mut info = one_info(error);
+    info.cause = cause;
+    info.stack.extend_from_slice(client);
+    info
+}
+
+fn one_info(e: &onec_client::ServerError) -> bsl_vm::ErrorInfo {
+    let categories = bsl_vm::Category::all()
+        .iter()
+        .filter(|c| {
+            onec_client::error_category(c.name_en()).is_some_and(|n| e.categories.contains(&n))
+        })
+        .fold(
+            bsl_vm::CategorySet::of(&[bsl_vm::Category::AllErrors]),
+            |set, c| set.with(*c),
+        );
+    let text = |s: &str| bsl_prim::Str::from(s);
+    let mut info = bsl_vm::ErrorInfo::new(text(&e.description), categories);
+    info.module_name = text(&e.module);
+    info.line = e.line;
+    info.source_line = text(&e.source);
+    info.code = text(&e.code);
+    if !e.additional.is_empty() {
+        info.additional = VmValue::from(e.additional.as_str());
+    }
+    info.stack = e
+        .stack
+        .iter()
+        .map(|(module, line, source)| bsl_vm::StackEntry {
+            module_name: text(module),
+            line: *line,
+            source_line: text(source),
+        })
+        .collect();
+    info
 }
 
 fn reused(
@@ -616,9 +682,8 @@ impl HostObject for ServerModuleValue {
                     .borrow_mut()
                     .events
                     .push(event(None, Some(message.clone())));
-                Err(CallError::Exc(
-                    ex.error(HostError::text(&message, &message)),
-                ))
+                let other = HostError::text(&message, &message);
+                Err(CallError::Exc(server_exception(ex, &bridge, other)))
             }
             Err(e) => {
                 let t = format!("{what}: refused before the call: {e}");

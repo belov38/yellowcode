@@ -28,6 +28,7 @@ pub(super) struct Common {
     pub ty: QType,
     auto_use: bool,
     pub separator: bool,
+    pub independent: bool,
     content: Vec<(String, String)>,
 }
 
@@ -273,22 +274,52 @@ fn commons(b: &mut Builder<'_>) -> Vec<Common> {
             ty,
             auto_use: text_prop(o, "AutoUse") == Some("Use"),
             separator: text_prop(o, "DataSeparation") == Some("Separate"),
+            independent: text_prop(o, "SeparatedDataUse") != Some("IndependentlyAndSimultaneously"),
             content,
         });
     }
     out
 }
 
+fn set_name(t: &md_model::TypeRef) -> String {
+    let local = match t.name.local.as_str() {
+        "AnyIBRef" => "AnyRef",
+        local => local,
+    };
+    format!("{{{}}}{local}", t.name.namespace_uri())
+}
+
 impl Builder<'_> {
     pub(super) fn map(&mut self, td: &TypeDescription, owner: &str) -> QType {
-        let td = self.cfg.expand_type(td);
-        map_type(
+        let all = self.cfg.expand_type(td);
+        let mut ty = map_type(
             &self.refs,
             &self.sys_enums,
-            &td,
+            &all,
             owner,
             &mut self.diagnostics,
-        )
+        );
+        let mut names: Vec<std::sync::Arc<str>> = td
+            .types
+            .iter()
+            .filter(|t| t.set)
+            .map(|t| set_name(t).into())
+            .collect();
+        if names.is_empty() {
+            return ty;
+        }
+        names.sort_unstable();
+        names.dedup();
+        let beside = TypeDescription {
+            types: td.types.iter().filter(|t| !t.set).cloned().collect(),
+            ..td.clone()
+        };
+        let own = map_type(&self.refs, &self.sys_enums, &beside, owner, &mut Vec::new());
+        ty.sets = Some(std::sync::Arc::new(crate::types::TypeSets {
+            names,
+            own: own.without_null(),
+        }));
+        ty
     }
 
     pub(super) fn child_type(&mut self, c: &Child, owner: &str) -> QType {
@@ -411,11 +442,13 @@ fn fill(
             }
         }
         MdKind::ExchangePlan => {
+            fs.std(StdRole::ThisNode, QType::boolean());
             code_and_description(&mut fs, o);
             fs.std(StdRole::SentNo, number(MESSAGE_NO_DIGITS, 0, true));
             fs.std(StdRole::ReceivedNo, number(MESSAGE_NO_DIGITS, 0, true));
-            fs.std(StdRole::ExchangeDate, QType::date(DateQ::DateTime));
-            fs.std(StdRole::ThisNode, QType::boolean());
+            if b.cfg.compatibility_mode().has_exchange_date() {
+                fs.std(StdRole::ExchangeDate, QType::date(DateQ::DateTime));
+            }
         }
         MdKind::Document => {
             number_and_date(&mut fs, o);

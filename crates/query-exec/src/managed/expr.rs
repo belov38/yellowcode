@@ -7,6 +7,7 @@ use super::{
     like::{self, LikeError},
     type_info::{self, TypeEvalError},
 };
+use crate::eval::{ListTruth, known_null};
 use memory_budget::{BudgetError, BudgetedVec, Category, MemoryBudget, Shared};
 use query_ir::{
     Dec, PExpr,
@@ -287,6 +288,20 @@ fn eval_context(
                 type_info::try_type_of(&source, 0, refs)?
             }
         }
+        PExpr::TypeOrder { x, numbers } => {
+            let source = eval(x)?;
+            let rank = match value(&source)?.view() {
+                ValueRef::Type(ty) => numbers.rank_type(ty),
+                _ => None,
+            };
+            match rank.and_then(|ty| ty.refs.first().copied()) {
+                Some(atom) => ManagedValue::try_type_atom(
+                    Some(query_ir::schema::atoms::TypeAtom::Reference(atom)),
+                    source.budget(),
+                )?,
+                None => return Ok(source),
+            }
+        }
         PExpr::PredefName { x, names } => {
             let source = eval(x)?;
             match value(&source)?.view() {
@@ -411,6 +426,11 @@ fn compare_at(
     coll: &ManagedCollation,
 ) -> Result<Option<bool>, ExprError> {
     let get = |index| values.values().get(index).ok_or(ExprError::Column(0));
+    if let (ValueRef::Storage(x), ValueRef::Storage(y)) = (get(left)?.view(), get(right)?.view())
+        && crate::eval::no_order(op, x, y)
+    {
+        return Err(ExprError::Unsupported("order of two unknown cells"));
+    }
     Ok(compare::try_compare(
         op,
         get(left)?.view(),
@@ -427,6 +447,11 @@ fn tuple_eq(
 ) -> Result<Option<bool>, ExprError> {
     let mut unknown = false;
     for (a, b) in left.values().iter().zip(right.values()) {
+        if let (ValueRef::Storage(x), ValueRef::Storage(y)) = (a.view(), b.view())
+            && crate::eval::same_by_type(x, y)
+        {
+            return Err(ExprError::Unsupported("В (..) of two unknown cells"));
+        }
         match compare::try_eq3(a.view(), b.view(), coll, left.budget())? {
             Some(false) => return Ok(Some(false)),
             None => unknown = true,
@@ -442,20 +467,34 @@ fn merge(previous: Option<bool>, next: Option<bool>) -> Option<bool> {
         _ => previous,
     }
 }
+fn item(
+    left: &ScopedRow,
+    right: &ScopedRow,
+    truth: &mut ListTruth,
+    coll: &ManagedCollation,
+) -> Result<bool, ExprError> {
+    if tuple_eq(left, right, coll)? == Some(true) {
+        return Ok(true);
+    }
+    truth.unequal(
+        compare::rank(value(left)?.view()),
+        compare::rank(value(right)?.view()),
+    );
+    Ok(false)
+}
 fn scan_set(
     left: &ScopedRow,
     set: &query_ir::ValueSet,
-    mut found: Option<bool>,
+    truth: &mut ListTruth,
     coll: &ManagedCollation,
-) -> Result<Option<bool>, ExprError> {
+) -> Result<bool, ExprError> {
     for value in &set.values {
         let right = one(ManagedValue::try_copy(value, left.budget())?, left.budget())?;
-        found = merge(found, tuple_eq(left, &right, coll)?);
-        if found == Some(true) {
-            break;
+        if item(left, &right, truth, coll)? {
+            return Ok(true);
         }
     }
-    Ok(found)
+    Ok(false)
 }
 fn in_list(
     left: &ScopedRow,
@@ -470,15 +509,23 @@ fn in_list(
         if width != 1 {
             return Err(ExprError::SetAgainstTuple);
         }
-        return scan_set(left, set, Some(false), coll);
+        let mut truth = ListTruth::default();
+        return Ok(if scan_set(left, set, &mut truth, coll)? {
+            Some(true)
+        } else {
+            truth.truth()
+        });
     }
     if !rhs.len().is_multiple_of(width) {
         return Err(ExprError::TupleWidth);
     }
     let mut found = Some(false);
+    let mut truth = ListTruth::default();
     for chunk in rhs.chunks(width) {
         if let [PExpr::Set(set)] = chunk {
-            found = scan_set(left, set, found, coll)?;
+            if scan_set(left, set, &mut truth, coll)? {
+                return Ok(Some(true));
+            }
         } else {
             let mut right =
                 ManagedRow::try_with_capacity(input.budget(), Category::Execution, width)?;
@@ -490,11 +537,19 @@ fn in_list(
                 right.try_push(value(&evaluated)?.clone())?;
             }
             let right = ScopedRow::try_from_owned(right)?;
-            found = merge(found, tuple_eq(left, &right, coll)?);
+            if width != 1 {
+                found = merge(found, tuple_eq(left, &right, coll)?);
+            } else if matches!(value(&right)?.view(), ValueRef::Null)
+                && !chunk.iter().all(known_null)
+            {
+                truth.null_of_row();
+            } else if item(left, &right, &mut truth, coll)? {
+                return Ok(Some(true));
+            }
         }
         if found == Some(true) {
             break;
         }
     }
-    Ok(found)
+    Ok(if width == 1 { truth.truth() } else { found })
 }

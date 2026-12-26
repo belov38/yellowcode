@@ -7,26 +7,26 @@ use query_ir::{ExecError, QValue};
 
 use crate::model::{block, hash_inserts_peak, vec_block, vec_pushes_peak};
 
+use super::fold::{LONGEST, fold};
 use super::{code_points, push_units};
 
-const SHARP_S: u32 = 0xDF;
 const MASK_CACHE: usize = 4096;
 
 enum Item {
     Any,
-    Lit(Vec<u8>),
+    Lit(u32),
     Set(CharSet),
 }
 
 struct CharSet {
     negated: bool,
-    singles: HashSet<Vec<u8>>,
+    singles: HashSet<u32>,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl CharSet {
-    fn contains(&self, key: &[u8]) -> bool {
-        let hit = self.singles.contains(key)
+    fn contains(&self, cp: u32, key: &[u8]) -> bool {
+        let hit = self.singles.contains(&cp)
             || self
                 .ranges
                 .iter()
@@ -37,7 +37,7 @@ impl CharSet {
 
 pub struct LikePattern {
     items: Vec<Item>,
-    lits: HashMap<Vec<u8>, Vec<usize>>,
+    lits: HashMap<u32, Vec<usize>>,
     any: Vec<usize>,
     sets: Vec<usize>,
     star: Vec<u64>,
@@ -48,11 +48,7 @@ pub struct LikePattern {
 fn key_of_cp<C: Keys>(cp: u32, c: C) -> Result<Vec<u8>, C::Error> {
     let mut u = Vec::with_capacity(2);
     push_units(cp, &mut u);
-    c.key(Strength::Secondary, &u)
-}
-
-fn is_special(ch: u32) -> bool {
-    ch == u32::from(b'%') || ch == u32::from(b'_') || ch == u32::from(b'[')
+    c.key(Strength::Tertiary, &u)
 }
 
 trait Sink {
@@ -72,7 +68,6 @@ fn parse(p: &[u32], esc: Option<u32>, sink: &mut impl Sink) {
         let next = p.get(i + 1).copied();
         if Some(ch) == esc
             && let Some(nx) = next
-            && (is_special(nx) || Some(nx) == esc)
         {
             sink.lit(nx);
             i += 2;
@@ -82,31 +77,57 @@ fn parse(p: &[u32], esc: Option<u32>, sink: &mut impl Sink) {
         match ch {
             0x25 => sink.star(),
             0x5F => sink.any(),
-            0x5B => i += parse_set(p.get(i..).unwrap_or(&[]), sink),
+            0x5B if i < p.len() => i += parse_set(p.get(i..).unwrap_or(&[]), esc, sink),
             _ => sink.lit(ch),
         }
     }
 }
 
-fn parse_set(p: &[u32], sink: &mut impl Sink) -> usize {
+fn parse_set(p: &[u32], esc: Option<u32>, sink: &mut impl Sink) -> usize {
     let negated = p.first() == Some(&0x5E);
     let mut j = usize::from(negated);
     sink.set_begin(negated);
-    while let Some(&ch) = p.get(j) {
-        j += 1;
-        if ch == 0x5D {
-            break;
-        }
-        match (p.get(j), p.get(j + 1)) {
-            (Some(&0x2D), Some(&hi)) if hi != 0x5D => {
-                sink.range(ch, hi);
-                j += 2;
-            }
-            _ => sink.single(ch),
+    while let Some((member, next)) = member(p, j, esc) {
+        j = next;
+        match member {
+            Member::End => break,
+            Member::Single(ch) => sink.single(ch),
+            Member::Range(a, b) => sink.range(a, b),
         }
     }
     sink.set_end();
     j
+}
+
+pub(crate) fn escape_of(esc: Option<char>) -> Option<u32> {
+    esc.filter(|c| !matches!(c, '%' | '_' | '[')).map(u32::from)
+}
+
+pub(crate) enum Member {
+    End,
+    Single(u32),
+    Range(u32, u32),
+}
+
+pub(crate) fn member(p: &[u32], j: usize, esc: Option<u32>) -> Option<(Member, usize)> {
+    let one = |j: usize| -> Option<(u32, bool, usize)> {
+        let ch = *p.get(j)?;
+        match p.get(j + 1) {
+            Some(&nx) if Some(ch) == esc => Some((nx, true, j + 2)),
+            _ => Some((ch, false, j + 1)),
+        }
+    };
+    let (a, escaped, next) = one(j)?;
+    if a == 0x5D && !escaped {
+        return Some((Member::End, next));
+    }
+    if let Some((0x2D, false, high)) = one(next)
+        && let Some((b, escaped, after)) = one(high)
+        && (b != 0x5D || escaped)
+    {
+        return Some((Member::Range(a, b), after));
+    }
+    Some((Member::Single(a), next))
 }
 
 struct Build<C: Keys> {
@@ -142,13 +163,7 @@ impl<C: Keys> Sink for Build<C> {
     }
 
     fn lit(&mut self, cp: u32) {
-        let Some(key) = self.key(cp) else {
-            return;
-        };
-        if cp == SHARP_S {
-            self.items.push(Item::Lit(key.clone()));
-        }
-        self.items.push(Item::Lit(key));
+        self.items.push(Item::Lit(cp));
     }
 
     fn set_begin(&mut self, negated: bool) {
@@ -160,11 +175,8 @@ impl<C: Keys> Sink for Build<C> {
     }
 
     fn single(&mut self, cp: u32) {
-        if self.set.is_some()
-            && let Some(key) = self.key(cp)
-            && let Some(set) = &mut self.set
-        {
-            set.singles.insert(key);
+        if let Some(set) = &mut self.set {
+            set.singles.insert(cp);
         }
     }
 
@@ -207,10 +219,9 @@ impl Sink for Shape {
         self.any += 1;
     }
 
-    fn lit(&mut self, cp: u32) {
-        let n = if cp == SHARP_S { 2 } else { 1 };
-        self.items += n;
-        self.lits += n;
+    fn lit(&mut self, _cp: u32) {
+        self.items += 1;
+        self.lits += 1;
     }
 
     fn set_begin(&mut self, _negated: bool) {
@@ -220,7 +231,6 @@ impl Sink for Shape {
 
     fn single(&mut self, _cp: u32) {
         self.singles += 1;
-        self.set_keys += 1;
     }
 
     fn range(&mut self, _a: u32, _b: u32) {
@@ -231,7 +241,7 @@ impl Sink for Shape {
     fn set_end(&mut self) {
         self.items += 1;
         self.sets += 1;
-        self.set_bytes += hash_inserts_peak(self.singles, size_of::<Vec<u8>>() as u64)
+        self.set_bytes += hash_inserts_peak(self.singles, size_of::<u32>() as u64)
             + vec_pushes_peak(self.ranges, size_of::<(Vec<u8>, Vec<u8>)>());
     }
 }
@@ -254,8 +264,8 @@ impl LikePattern {
         esc: Option<char>,
         c: C,
     ) -> Result<LikePattern, C::Error> {
-        let mut p: Vec<u32> = Vec::with_capacity(pat.len());
-        p.extend(code_points(pat));
+        let mut p: Vec<u32> = Vec::with_capacity(LONGEST * pat.len());
+        p.extend(code_points(pat).flat_map(fold));
         let mut build = Build {
             c,
             items: Vec::new(),
@@ -263,7 +273,7 @@ impl LikePattern {
             set: None,
             error: None,
         };
-        parse(&p, esc.map(u32::from), &mut build);
+        parse(&p, escape_of(esc), &mut build);
         let Build {
             items,
             stars,
@@ -281,12 +291,12 @@ impl LikePattern {
                 *w |= 1 << (s % 64);
             }
         }
-        let mut lits: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut lits: HashMap<u32, Vec<usize>> = HashMap::new();
         let (mut any, mut sets) = (Vec::new(), Vec::new());
         for (j, it) in items.iter().enumerate() {
             match it {
                 Item::Any => any.push(j),
-                Item::Lit(key) => lits.entry(key.clone()).or_default().push(j),
+                Item::Lit(cp) => lits.entry(*cp).or_default().push(j),
                 Item::Set(_) => sets.push(j),
             }
         }
@@ -307,7 +317,14 @@ impl LikePattern {
         {
             return Ok(m.clone());
         }
-        let key = key_of_cp(cp, c)?;
+        let ranged = self
+            .sets
+            .iter()
+            .any(|&j| matches!(self.items.get(j), Some(Item::Set(s)) if !s.ranges.is_empty()));
+        let key = match ranged {
+            true => key_of_cp(cp, c)?,
+            false => Vec::new(),
+        };
         let mut m = vec![0u64; self.words];
         let mut set_bit = |j: usize| {
             if let Some(w) = m.get_mut(j / 64) {
@@ -317,14 +334,14 @@ impl LikePattern {
         for &j in &self.any {
             set_bit(j);
         }
-        if let Some(js) = self.lits.get(&key) {
+        if let Some(js) = self.lits.get(&cp) {
             for &j in js {
                 set_bit(j);
             }
         }
         for &j in &self.sets {
             if let Some(Item::Set(s)) = self.items.get(j)
-                && s.contains(&key)
+                && s.contains(cp, &key)
             {
                 set_bit(j);
             }
@@ -354,8 +371,7 @@ impl LikePattern {
             *w = 1;
         }
         let mut local: HashMap<u32, Arc<[u64]>> = HashMap::new();
-        for cp in code_points(text) {
-            let reps = if cp == SHARP_S { 2 } else { 1 };
+        for cp in code_points(text).flat_map(fold) {
             let m = match local.get(&cp) {
                 Some(m) => m.clone(),
                 None => {
@@ -364,43 +380,40 @@ impl LikePattern {
                     m
                 }
             };
-            for _ in 0..reps {
-                let mut carry = 0u64;
-                let mut live = 0u64;
-                for (((n, &s), &mk), &st) in next.iter_mut().zip(&cur).zip(m.iter()).zip(&self.star)
-                {
-                    crate::probe::hit();
-                    let a = s & mk;
-                    *n = (a << 1) | carry | (s & st);
-                    carry = a >> 63;
-                    live |= *n;
-                }
-                if live == 0 {
-                    return Ok(false);
-                }
-                std::mem::swap(&mut cur, &mut next);
+            let mut carry = 0u64;
+            let mut live = 0u64;
+            for (((n, &s), &mk), &st) in next.iter_mut().zip(&cur).zip(m.iter()).zip(&self.star) {
+                crate::probe::hit();
+                let a = s & mk;
+                *n = (a << 1) | carry | (s & st);
+                carry = a >> 63;
+                live |= *n;
             }
+            if live == 0 {
+                return Ok(false);
+            }
+            std::mem::swap(&mut cur, &mut next);
         }
         Ok(cur.get(k / 64).is_some_and(|w| w >> (k % 64) & 1 == 1))
     }
 }
 
-pub const LIKE_CP_KEY: u64 = 40;
+pub const LIKE_CP_KEY: u64 = 64;
 const LIKE_COUNT_UNITS: usize = 4096;
 const LIKE_FIXED: u64 = 1024;
 
 fn pattern_bytes(units: usize, sh: &Shape, words: usize) -> u64 {
     let usize_ = size_of::<usize>();
     let key = block(LIKE_CP_KEY);
-    let keys = (2 * sh.lits + sh.set_keys + 2) as u64 * key;
+    let keys = (sh.set_keys + 1) as u64 * key;
     let positions = sh.lits as u64 * vec_block(4, usize_) + vec_pushes_peak(sh.lits, usize_);
-    vec_block(units, size_of::<u32>())
+    vec_block(LONGEST * units, size_of::<u32>())
         + vec_pushes_peak(sh.items, size_of::<Item>())
         + vec_pushes_peak(sh.stars, usize_)
         + vec_block(words, size_of::<u64>())
         + keys
         + sh.set_bytes
-        + hash_inserts_peak(sh.lits, size_of::<(Vec<u8>, Vec<usize>)>() as u64)
+        + hash_inserts_peak(sh.lits, size_of::<(u32, Vec<usize>)>() as u64)
         + positions
         + vec_pushes_peak(sh.any, usize_)
         + vec_pushes_peak(sh.sets, usize_)
@@ -431,7 +444,7 @@ pub fn like_cost(
         total += bits;
         let mut seen = vec![0u64; 0x11_0000 / 64];
         let mut d = 0usize;
-        for cp in code_points(&s.0) {
+        for cp in code_points(&s.0).flat_map(fold) {
             let (w, b) = ((cp / 64) as usize, cp % 64);
             if let Some(word) = seen.get_mut(w)
                 && *word & (1 << b) == 0
@@ -442,15 +455,15 @@ pub fn like_cost(
         }
         d
     } else {
-        s.0.len()
+        LONGEST * s.0.len()
     };
-    let cps = vec_block(p.0.len(), size_of::<u32>());
+    let cps = vec_block(LONGEST * p.0.len(), size_of::<u32>());
     charge(cps)?;
     total += cps;
-    let mut cp: Vec<u32> = Vec::with_capacity(p.0.len());
-    cp.extend(code_points(&p.0));
+    let mut cp: Vec<u32> = Vec::with_capacity(LONGEST * p.0.len());
+    cp.extend(code_points(&p.0).flat_map(fold));
     let mut sh = Shape::default();
-    parse(&cp, esc.map(u32::from), &mut sh);
+    parse(&cp, escape_of(esc), &mut sh);
     drop(cp);
     let words = (sh.items + 1).div_ceil(64);
     let rest = LIKE_FIXED + pattern_bytes(p.0.len(), &sh, words) + match_bytes(distinct, words);

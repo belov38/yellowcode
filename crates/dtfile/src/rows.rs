@@ -222,6 +222,97 @@ pub(crate) fn write_row<W: Write>(
     Ok(())
 }
 
+pub(crate) fn write_row_streamed<W: Write>(
+    w: &mut Writer<W>,
+    cols: &[Column],
+    vals: &[ColumnValue],
+    chunk: usize,
+    streamed: &[(usize, u64)],
+    fill: &mut dyn FnMut(usize, &mut dyn Write) -> std::io::Result<()>,
+) -> Result<()> {
+    w.open()?;
+    let mut next = streamed.iter().peekable();
+    for (index, (c, v)) in cols.iter().zip(vals).enumerate() {
+        if let Some(&(_, length)) = next.next_if(|(column, _)| *column == index) {
+            w.int(1)?;
+            w.open()?;
+            w.int(0)?;
+            let mut pieces = Pieces {
+                w: &mut *w,
+                piece: Vec::with_capacity(chunk),
+                chunk,
+                left: length,
+                failed: None,
+            };
+            let filled = fill(index, &mut pieces);
+            let Pieces {
+                piece,
+                left,
+                failed,
+                ..
+            } = pieces;
+            if let Some(e) = failed {
+                return Err(Error::Io(e));
+            }
+            filled?;
+            if left != 0 {
+                return Err(Error::Unsupported(format!(
+                    "{}: the streamed value ended {left} bytes before its length",
+                    c.name
+                )));
+            }
+            if !piece.is_empty() {
+                w.bytes(&piece)?;
+            }
+            w.close()?;
+        } else if matches!(v, ColumnValue::Null) {
+            w.int(0)?;
+        } else {
+            w.int(1)?;
+            write_value(w, c, v, chunk)?;
+        }
+    }
+    w.close()?;
+    Ok(())
+}
+
+struct Pieces<'a, W: Write> {
+    w: &'a mut Writer<W>,
+    piece: Vec<u8>,
+    chunk: usize,
+    left: u64,
+    failed: Option<std::io::Error>,
+}
+
+impl<W: Write> Write for Pieces<'_, W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if u64::try_from(data.len()).map_or(true, |len| len > self.left) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the streamed value is longer than its length",
+            ));
+        }
+        let room = self.chunk.saturating_sub(self.piece.len());
+        let take = data.len().min(room);
+        let (now, _) = data.split_at(take);
+        self.piece.extend_from_slice(now);
+        self.left -= take as u64;
+        if self.piece.len() == self.chunk {
+            if let Err(e) = self.w.bytes(&self.piece) {
+                let again = std::io::Error::new(e.kind(), e.to_string());
+                self.failed.get_or_insert(e);
+                return Err(again);
+            }
+            self.piece.clear();
+        }
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn write_folder_stream<W: Write>(
     w: &mut Writer<W>,
     cols: &[Column],

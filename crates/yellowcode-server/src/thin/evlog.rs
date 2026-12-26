@@ -242,6 +242,31 @@ pub(super) fn write_log_event(
     }
 }
 
+const ISSUES: (usize, usize) = (20, 1000);
+
+fn issues(body: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(body);
+    text.split("<errorText>")
+        .skip(1)
+        .take(ISSUES.0)
+        .filter_map(|t| unescape(t.split_once("</errorText>")?.0))
+        .map(|t| {
+            let line = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            line.chars()
+                .filter(|c| !c.is_control())
+                .take(ISSUES.1)
+                .collect()
+        })
+        .collect()
+}
+
+pub(super) fn write_issues(body: &[u8]) -> ResponseData {
+    for issue in issues(body) {
+        eprintln!("yellowcode: the client: {issue}");
+    }
+    empty(200)
+}
+
 pub(crate) struct SeparatingSink {
     inner: Arc<dyn EventSink>,
     pairs: std::sync::OnceLock<Vec<evlog::SeparatorValue>>,

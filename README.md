@@ -1,142 +1,138 @@
 # Yellowcode
 
-Yellowcode — командная строка для 1С. Без установленной платформы найдёт процедуру в `.cf`, выполнит запрос к `1Cv8.1CD`, развернёт `.dt` в файловую базу. Читает расширения `.cfe` и резервные копии MS SQL Server, к серверу 1С подключается как тонкий клиент и сам работает как сервер 1С для тонкого клиента (`1cv8c /WS`), HTTP- и веб-сервисов. Есть и приложение с окном для просмотра.
+Ищите код в конфигурациях 1С, выполняйте запросы к копии файловой базы и извлекайте конфигурацию из выгрузки. Для этих задач устанавливать платформу 1С не нужно.
 
-Чтение файлы не меняет. Команды, которые меняют данные, перечислены в `yellowcode --help`; `YELLOWCODE_READONLY=1` их запрещает.
+[Установка](https://yellowcode.dev/start/install/) · [Справка CLI](https://yellowcode.dev/cli/) · [Приложение](https://yellowcode.dev/app/) · [Выпуски](https://github.com/belov38/yellowcode/releases)
 
-Ранняя версия. [Документация](https://yellowcode.dev/) · [Выпуски](https://github.com/belov38/yellowcode/releases)
-
-## Установка
-
-Попробовать без установки (Node.js 18+ или Python 3.8+):
-
-```sh
-npx @belov.ai/yellowcode --help
-uvx yellowcode --help
-```
-
-Установить, чтобы вызывать просто `yellowcode`:
-
-```sh
-npm install -g @belov.ai/yellowcode
-pipx install yellowcode
-```
-
-Windows x64, macOS на Apple Silicon, Linux x86_64 и ARM64 с glibc 2.36+. Приложение с окном, установщики и пакеты APT/DNF — на [странице установки](https://yellowcode.dev/start/install/).
+> **Альфа-версия.** Работайте с копией базы. В некоторых запросах суммы и строки могут отличаться от 1С без сообщения об ошибке. Сверяйте важные результаты с 1С. [Известные ограничения](https://yellowcode.dev/releases/limitations/)
 
 ## Что можно сделать
 
-В примерах `configuration.cf` — файл конфигурации, `base` — каталог с `1Cv8.1CD`. Команды `yellowcode config` читают конфигурацию и из `.dt`, `1Cv8.1CD` или каталога базы.
+### Найти код в учебной базе
 
-### Найти строку в коде конфигурации
+Скачайте [demo.dt](https://yellowcode.dev/demo.dt) в пустую папку. Это учебная база магазина канцтоваров от Yellowcode. В ней семь товаров, два склада и четыре продажи. Код и метаданные можно читать прямо из DT.
 
-Текст в модулях, по две строки до и после совпадения:
+Откройте терминал в папке с файлом. Для запуска через `npx` понадобится Node.js 18 или новее. При первом запуске `npx` предложит скачать пакет.
 
 ```sh
-yellowcode config grep -F РегистрНакопления.Продажи configuration.cf -C 2
+npx @belov.ai/yellowcode config grep -F ПередЗаписью demo.dt
 ```
 
-С `--in code,queries` поиск идёт и по запросам схем компоновки данных.
+Если у вас есть `uv`, ту же команду можно выполнить через `uvx`.
 
-### Посмотреть метаданные и прочитать процедуру
+```sh
+uvx yellowcode config grep -F ПередЗаписью demo.dt
+```
 
-Справочники и документы, процедуры общего модуля с номерами строк, текст одной функции:
+Вы увидите путь к модулю, номер строки и текст совпадения.
+
+```text
+Catalog.Товары.ObjectModule:1:Процедура ПередЗаписью(Отказ)
+```
+
+Чтобы прочитать процедуру целиком, укажите найденный модуль и имя процедуры.
+
+```sh
+npx @belov.ai/yellowcode config module show demo.dt Catalog.Товары.ObjectModule --procedure ПередЗаписью
+```
+
+### Посмотреть, как устроена продажа
+
+В том же файле откройте табличную часть «Позиции». Команда покажет ссылку на справочник «Товары» и три числовых поля — количество, цену и сумму.
+
+```sh
+npx @belov.ai/yellowcode config metadata tree demo.dt --path Документ.Продажа.ТабличнаяЧасть.Позиции --depth 1 --format text
+```
+
+В [разборе примера](https://yellowcode.dev/guide/configuration/#учебный-магазин) можно проследить, где рассчитывается сумма и как товар списывается со склада.
+
+### Посчитать выручку
+
+В той же папке разверните выгрузку в новую файловую базу. Команда создаст файл `1Cv8.1CD` рядом с `demo.dt`. Если в папке уже есть база, выберите другую папку.
+
+```sh
+npx @belov.ai/yellowcode convert demo.dt --to 1cd --output 1Cv8.1CD
+```
+
+Выполните запрос к проведённым продажам.
+
+```sh
+npx @belov.ai/yellowcode ib query 1Cv8.1CD --text "ВЫБРАТЬ КОЛИЧЕСТВО(*) КАК Продаж, СУММА(СуммаДокумента) КАК Выручка ИЗ Документ.Продажа ГДЕ Проведен" --format table
+```
+
+В учебном магазине четыре продажи на 2 325 рублей.
+
+```text
+Продаж | Выручка
+4 | 2325
+(1 rows)
+```
+
+[Ещё один запрос](https://yellowcode.dev/guide/infobase/#учебная-база) покажет, сколько товара осталось на складах. Чтобы посмотреть данные в окне, откройте `1Cv8.1CD` в [приложении](https://yellowcode.dev/app/).
+
+### Перейти к своим файлам
+
+В следующих примерах `yellowcode` уже установлен. Можно заменить его на `npx @belov.ai/yellowcode` или `uvx yellowcode`.
+
+Подставьте имя своей конфигурации вместо `configuration.cf`. Команда выведет дерево справочников и документов.
 
 ```sh
 yellowcode config metadata tree configuration.cf --kind Справочник,Документ --depth 2 --format text
-yellowcode config module outline configuration.cf ОбщийМодуль.Пользователи
-yellowcode config module show configuration.cf ОбщийМодуль.Пользователи --procedure ТекущийПользователь
 ```
 
-В окне приложения тот же файл открывает `yellowcode open configuration.cf`. Для модулей, поставленных без исходного текста, флаг `--restore` восстанавливает текст из скомпилированного образа. Подробнее — [Конфигурация](https://yellowcode.dev/guide/configuration/).
-
-### Выгрузить исходники подсистемы
+Чтобы извлечь конфигурацию из выгрузки `backup.dt`, выберите имя для нового файла.
 
 ```sh
-yellowcode config export configuration.cf --subsystem СтандартныеПодсистемы.Пользователи --output users-src
+yellowcode convert backup.dt --to cf --output result.cf
 ```
 
-Модули и макеты ложатся в `users-src` так же, как в выгрузке конфигуратора в файлы. Каталог создаётся или должен быть пустым.
-
-### Выполнить запрос к файловой базе
+Выполните запрос на копии файловой базы. Укажите каталог с `1Cv8.1CD` вместо `base-copy` и имя своего справочника вместо `Товары`. Сверяйте итоги, остатки и число строк с 1С. Возможны [расхождения без сообщения об ошибке](https://yellowcode.dev/releases/limitations/).
 
 ```sh
-yellowcode ib query base --text 'ВЫБРАТЬ ПЕРВЫЕ 10 Код, Наименование ИЗ Справочник.Валюты' --format json
+yellowcode ib query base-copy --text "ВЫБРАТЬ ПЕРВЫЕ 10 Код, Наименование ИЗ Справочник.Товары" --format json
 ```
 
-Подробнее — [Файловая база](https://yellowcode.dev/guide/infobase/).
+## Установка
 
-### Получить CF или файловую базу из DT
+Для постоянной установки командной строки выберите один способ.
+
+| Если у вас есть | Команда |
+|---|---|
+| npm | `npm install -g @belov.ai/yellowcode` |
+| pipx | `pipx install yellowcode` |
+
+Проверить версию можно командой `yellowcode --version`. Краткую справку покажет `yellowcode config grep -h`, полную — `yellowcode config grep --help`.
+
+В npm и PyPI входит только консоль. Для `yellowcode open` установите [пакет с приложением](https://yellowcode.dev/start/install/). Доступны Windows x64, macOS на Apple Silicon и Linux x86_64 или ARM64 с glibc 2.36 и новее.
+
+## Другие задачи
+
+| Задача | Где начать |
+|---|---|
+| Прочитать модули, выгрузить исходники подсистемы, проверить расширение | [Конфигурация и CFE](https://yellowcode.dev/guide/configuration/) |
+| Развернуть DT в 1CD, выгрузить базу, разобрать EPF или ERF | [Конвертация](https://yellowcode.dev/guide/convert/) |
+| Перевести проект 1C:EDT в XML или обратно | [Проект 1C:EDT и выгрузка XML](https://yellowcode.dev/guide/convert/#проект-1cedt-и-выгрузка-xml) |
+| Получить CF, DT или 1CD из резервной копии MS SQL Server | [Работа с BAK](https://yellowcode.dev/guide/bak-convert/) |
+| Прочитать таблицы или выполнить запрос | [Файловая база](https://yellowcode.dev/guide/infobase/) |
+| Получить отчёт или выгрузку с сервера 1С | [Подключение через remote](https://yellowcode.dev/guide/remote/) |
+| Подключить тонкий клиент 1С к копии базы | [Экспериментальный сервер](https://yellowcode.dev/guide/server/) |
+| Проверить свою конфигурацию и версию платформы | [Матрица совместимости](https://yellowcode.dev/compatibility/) |
+
+## Что может изменить данные
+
+`yellowcode server` открывает базу монопольно на запись. Для тестов используйте отдельную копию. Установка `YELLOWCODE_READONLY=1` блокирует [перечисленные в справке операции](https://yellowcode.dev/cli/). Открытие удалённой формы и формирование отчёта могут выполнить код конфигурации даже при включённом ограничении.
+
+[Инструкция для ИИ-агента](https://yellowcode.dev/start/quick-start/#ии-агент) · [llms.txt](https://yellowcode.dev/llms.txt) · [Статистика использования и отключение](https://yellowcode.dev/telemetry/)
+
+## Исходники и обратная связь
+
+Публичная ветка `main` обновляется при выпуске версии. Для сборки командной строки из исходников нужны Rust из `rust-toolchain.toml` и компилятор C/C++. Сборка запускается из каталога `desktop`.
 
 ```sh
-yellowcode convert backup.dt --to cf --output configuration.cf
-yellowcode convert backup.dt --to 1cd --output new-base/1Cv8.1CD
+cd desktop
+cargo build --release --locked -p yellowcode-cli --bin yellowcode
 ```
 
-Каталог `new-base` создайте заранее. Подробнее — [Конвертация](https://yellowcode.dev/guide/convert/).
+[Сообщить об ошибке](https://github.com/belov38/yellowcode/issues/new) можно на русском. Укажите версию Yellowcode, ОС, команду с обезличенными аргументами, ожидаемый и фактический результат. Не публикуйте базы, пароли, рабочий код и непроверенные журналы.
 
-### Открыть файловую базу, если пароль неизвестен
-
-Закройте базу в 1С и скопируйте её каталог: команда пишет прямо в файл базы.
-
-```sh
-yellowcode ib users list base
-yellowcode ib users clear-password base Администратор --confirm
-```
-
-Подробнее, в том числе для `.dt`, — [FAQ](https://yellowcode.dev/faq/).
-
-### Узнать, какие методы перехватывает расширение
-
-```sh
-yellowcode ext intercepts extension.cfe --format text
-```
-
-### Получить CF из резервной копии MS SQL Server
-
-Полную несжатую и незашифрованную копию одним файлом Yellowcode читает сам, без SQL Server:
-
-```sh
-yellowcode bak convert base.bak --to cf --output base.cf
-```
-
-Для сжатой копии нужен SQL Server и `--server`. Какие копии читаются и когда будет предупреждение — [CF, DT и 1CD из копии](https://yellowcode.dev/guide/bak-convert/).
-
-### Выгрузить конфигурацию или базу с сервера 1С
-
-Подключение напрямую к кластеру, как у Конфигуратора; веб-публикация не нужна. `YC_PASSWORD` — переменная окружения с паролем.
-
-```sh
-yellowcode remote cf tcp://server/base --user Администратор --password-env YC_PASSWORD --out base.cf
-yellowcode remote dt tcp://server/base --user Администратор --password-env YC_PASSWORD --out base.dt
-```
-
-Для DT нужно право «Администрирование». При активных сеансах сервер откажет, а на время выгрузки не пустит новые.
-
-### Сохранить отчёт с сервера в CSV
-
-```sh
-yellowcode remote report https://server/base --user Администратор --password-env YC_PASSWORD \
-  --report Отчет.Остатки --set 'Период=2026-01-01..2026-03-31' --format csv > report.csv
-```
-
-Так же работают списки, объекты, формы, печать и журнал регистрации (`remote eventlog`). Подробнее — [Сервер 1С](https://yellowcode.dev/guide/remote/).
-
-### Запустить сервер 1С для тонкого клиента и HTTP-сервисов
-
-Экспериментально: родной тонкий клиент `1cv8c` подключается к Yellowcode по `/WS`, как к `ibsrv`, а на том же порту работают HTTP-сервисы (`/hs`) и веб-сервисы (`/ws`) базы. Запускайте на копии файловой базы:
-
-```sh
-yellowcode server base-copy
-1cv8c ENTERPRISE /WS"http://127.0.0.1:8314"
-```
-
-Подробнее — [Yellowcode как сервер 1С](https://yellowcode.dev/guide/server/).
-
-## Совместимость
-
-Проверенные версии БП, УНФ, ЗУП, ERP, Документооборота и БСП, результаты открытия и известные проблемы — в [матрице совместимости](https://yellowcode.dev/compatibility/).
-
-Справка по команде — `yellowcode <команда> --help`; в конце `yellowcode --help` — коды выхода и переменные окружения.
-
-ИИ-агенту давайте копию базы и `YELLOWCODE_READONLY=1`. [Фрагмент для инструкций агента](https://yellowcode.dev/start/quick-start/#ии-агент) · [llms.txt](https://yellowcode.dev/llms.txt)
+Лицензия на выбор — [MIT](https://github.com/belov38/yellowcode/blob/main/LICENSE-MIT) или [Apache-2.0](https://github.com/belov38/yellowcode/blob/main/LICENSE-APACHE). Сторонние компоненты перечислены в [NOTICE](https://github.com/belov38/yellowcode/blob/main/NOTICE).

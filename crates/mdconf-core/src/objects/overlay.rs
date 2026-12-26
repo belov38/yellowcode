@@ -178,7 +178,7 @@ const ORDERS: &[(&str, ObservedOrder<'static>)] = &[
     ),
 ];
 
-pub(super) const STD_ATTRS: &[(&str, &[(&str, &str)])] = &[
+pub(crate) const STD_ATTRS: &[(&str, &[(&str, &str)])] = &[
     (
         "AccountingRegister",
         &[

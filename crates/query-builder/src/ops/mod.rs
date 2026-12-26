@@ -1,3 +1,4 @@
+mod columns;
 mod lists;
 mod paths;
 mod reconcile;
@@ -77,10 +78,19 @@ pub enum Op {
     AddOperator {
         q: QueryRef,
     },
+    KeepLastOperator {
+        q: QueryRef,
+    },
     RemoveOperator {
         q: QueryRef,
         #[serde(rename = "op_index")]
         op: usize,
+    },
+    MoveOperator {
+        q: QueryRef,
+        #[serde(rename = "op_index")]
+        op: usize,
+        to: usize,
     },
     SetUnionAll {
         q: QueryRef,
@@ -157,6 +167,8 @@ pub enum Op {
         expr: String,
         #[serde(default)]
         alias: Option<String>,
+        #[serde(default)]
+        column: Option<usize>,
     },
     SetField {
         q: QueryRef,
@@ -170,6 +182,32 @@ pub enum Op {
         #[serde(rename = "op_index")]
         op: usize,
         column: usize,
+    },
+    RemoveListed {
+        q: QueryRef,
+        #[serde(rename = "op_index")]
+        op: usize,
+        index: usize,
+    },
+    SetListed {
+        q: QueryRef,
+        #[serde(rename = "op_index")]
+        op: usize,
+        index: usize,
+        expr: String,
+    },
+    SetCell {
+        q: QueryRef,
+        #[serde(rename = "op_index")]
+        op: usize,
+        column: usize,
+        from: Option<usize>,
+        expr: Option<String>,
+    },
+    ClearFields {
+        q: QueryRef,
+        #[serde(rename = "op_index")]
+        op: usize,
     },
     SetAlias {
         q: QueryRef,
@@ -318,19 +356,38 @@ pub enum OpError {
 }
 
 pub fn apply(s: &mut Schema, op: &Op, ctx: &Ctx<'_>) -> Result<(), OpError> {
-    if !s.unresolved_syntax().is_empty() {
-        return Err(OpError::Unsupported("unresolved adjacent DCS parameter"));
-    }
-    let before = s.deep_clone();
+    apply_tracked(s, op, ctx).map(|_| ())
+}
+
+pub fn apply_tracked(s: &mut Schema, op: &Op, ctx: &Ctx<'_>) -> Result<Option<Track>, OpError> {
     let text_bytes = format!("{op:?}").len();
     let depth = s
         .max_depth
         .saturating_add(u32::try_from(text_bytes / 2).unwrap_or(MAX_DEPTH))
         .min(MAX_DEPTH);
-    let r = with_deep_stack(depth, || match op {
+    let q = match op {
+        Op::AddField { q, .. }
+        | Op::RemoveField { q, .. }
+        | Op::RemoveListed { q, .. }
+        | Op::ClearFields { q, .. }
+        | Op::SetCell { q, .. }
+        | Op::MoveColumn { q, .. }
+        | Op::AddOrder { q, .. }
+        | Op::RemoveOrder { q, .. }
+        | Op::AddOperator { q }
+        | Op::RemoveOperator { q, .. }
+        | Op::KeepLastOperator { q }
+        | Op::RemoveSource { q, .. } => Some(q),
+        _ => None,
+    };
+    edit(s, ctx, depth, q, |s| match op {
         Op::AddField { .. }
         | Op::SetField { .. }
         | Op::RemoveField { .. }
+        | Op::RemoveListed { .. }
+        | Op::SetListed { .. }
+        | Op::ClearFields { .. }
+        | Op::SetCell { .. }
         | Op::SetAlias { .. }
         | Op::MoveColumn { .. }
         | Op::AddCondition { .. }
@@ -357,12 +414,100 @@ pub fn apply(s: &mut Schema, op: &Op, ctx: &Ctx<'_>) -> Result<(), OpError> {
         | Op::AddTableForUpdate { .. }
         | Op::SetPlacement { .. } => lists::apply(s, op, ctx),
         _ => structure::apply(s, op, ctx),
-    });
-    let r = r.and_then(|()| reconcile::reconcile(s, ctx));
+    })
+}
+
+const MAX_NESTED: usize = 100;
+const LEVEL: u32 = 8;
+
+fn nesting(levels: usize) -> Result<(), OpError> {
+    if levels > MAX_NESTED {
+        return Err(OpError::Unsupported("вложенность запросов больше 100"));
+    }
+    Ok(())
+}
+
+fn deeper(now: u32, by: u32) -> Result<u32, OpError> {
+    now.checked_add(by)
+        .filter(|d| *d <= MAX_DEPTH)
+        .ok_or(OpError::Unsupported("вложенность выражений и запросов"))
+}
+
+fn nested_levels(op: &Operator) -> usize {
+    let mut most = 0;
+    let mut stack: Vec<(&Source, usize)> = op.sources.iter().map(|s| (s, 0)).collect();
+    while let Some((s, level)) = stack.pop() {
+        stack.extend(s.joins.iter().map(|j| (&j.right, level)));
+        if let Table::Subquery(q) = &s.table {
+            most = most.max(level + 1);
+            stack.extend(
+                q.operators
+                    .iter()
+                    .flat_map(|o| &o.sources)
+                    .map(|s| (s, level + 1)),
+            );
+        }
+    }
+    most
+}
+
+pub fn copy_operator(
+    s: &mut Schema,
+    q: &QueryRef,
+    other: Option<&Schema>,
+    from: &QueryRef,
+    op: usize,
+    ctx: &Ctx<'_>,
+) -> Result<Option<Track>, OpError> {
+    let levels = {
+        let of = other.unwrap_or(s);
+        let source = with_deep_stack(of.max_depth, || crate::view::select_query(of, from))?;
+        nested_levels(source.operators.get(op).ok_or(OpError::NoOperator(op))?)
+    };
+    nesting(q.nested.len() + levels)?;
+    let own = u32::try_from(q.nested.len()).map_or(u32::MAX, |n| n.saturating_mul(LEVEL));
+    let depth = deeper(
+        s.max_depth.max(own),
+        other.map_or(s.max_depth, |o| o.max_depth),
+    )?;
+    edit(s, ctx, depth, Some(q), |s| {
+        let source = crate::view::select_query(other.unwrap_or(s), from)?
+            .operators
+            .get(op)
+            .cloned()
+            .ok_or(OpError::NoOperator(op))?;
+        s.max_depth = depth;
+        columns::copy(s, q, source, other.is_none() && from == q, ctx)
+    })
+}
+
+fn edit(
+    s: &mut Schema,
+    ctx: &Ctx<'_>,
+    depth: u32,
+    tracked: Option<&QueryRef>,
+    f: impl FnOnce(&mut Schema) -> Result<(), OpError> + Send,
+) -> Result<Option<Track>, OpError> {
+    if !s.unresolved_syntax().is_empty() {
+        return Err(OpError::Unsupported("unresolved adjacent DCS parameter"));
+    }
+    let before = s.deep_clone();
+    let mut track = None;
+    let r = with_deep_stack(depth, || {
+        if let Some(q) = tracked {
+            query_mut(s, q)?.begin_track();
+        }
+        f(s)?;
+        if let Some(q) = tracked {
+            track = query_mut(s, q)?.track.take().map(|t| *t);
+        }
+        Ok(())
+    })
+    .and_then(|()| reconcile::reconcile(s, ctx));
     if r.is_err() {
         *s = before;
     }
-    r
+    r.map(|()| track)
 }
 
 pub(crate) fn expr(s: &mut Schema, text: &str) -> Result<ast::Expr, OpError> {

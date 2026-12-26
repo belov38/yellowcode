@@ -19,6 +19,7 @@ pub struct AccSide {
     pub dims: Vec<FieldValue>,
     pub values: Vec<FieldValue>,
     pub res: Vec<Option<Numeric>>,
+    pub off: Vec<u64>,
     pub period: DateTime,
     pub debit: bool,
     pub turnover_values: Vec<FieldValue>,
@@ -39,28 +40,24 @@ fn service(app: &Application, def: &ObjDef, name: &str) -> Option<TableId> {
     super::service(app, def, name)
 }
 
+#[derive(Clone, Copy)]
+struct Calculated {
+    first: DateTime,
+    last: DateTime,
+}
+
 fn settings(
     app: &Application,
     view: &dyn ReadTxn,
     def: &ObjDef,
-) -> Result<Option<DateTime>, HostError> {
+) -> Result<Option<Calculated>, HostError> {
     let name = &def.name;
     let map = app.store().storage();
     let t = service(app, def, role::ACCOUNT_REGISTER_TOTALS_OPTIONS)
         .ok_or_else(|| refusal(name, "нет таблицы настроек итогов"))?;
     let info = map.table(t);
-    let mine = |row: &Row| matches!(std_value(info, row, StdField::RegId), Some(FieldValue::Uuid(u)) if *u == def.md);
-    let mut found = None;
-    for r in view.scan(t).map_err(|e| store_error(&e))? {
-        let (_, row) = r.map_err(|e| store_error(&e))?;
-        if mine(&row) {
-            if found.is_some() {
-                return Err(refusal(name, "несколько строк настроек итогов"));
-            }
-            found = Some(row);
-        }
-    }
-    let row = found.ok_or_else(|| refusal(name, "нет строки настроек итогов"))?;
+    let (_, row) = super::accum::settings_row(app, view, def, t, &|what| refusal(name, what))?
+        .ok_or_else(|| refusal(name, "нет строки настроек итогов"))?;
     let on = Numeric::from_i64(i64::from(USE_TOTALS_ON));
     if !matches!(std_value(info, &row, StdField::UseTotals), Some(FieldValue::Number(n)) if n.eq_value(&on))
     {
@@ -86,22 +83,44 @@ fn settings(
         Some(FieldValue::Date(_) | FieldValue::Null) | None => None,
         Some(_) => return Err(refusal(name, "период рассчитанных итогов не дата")),
     };
-    if matches!(std_value(info, &row, StdField::MinCalculatedPeriod), Some(FieldValue::Date(d)) if *d != DateTime::EMPTY)
-    {
-        return Err(refusal(name, "первый рассчитанный период"));
-    }
+    let first = match std_value(info, &row, StdField::MinCalculatedPeriod) {
+        Some(FieldValue::Date(d)) if *d == DateTime::EMPTY || *d == month_start(*d) => *d,
+        Some(FieldValue::Null) | None => DateTime::EMPTY,
+        Some(_) => return Err(refusal(name, "первый рассчитанный период не начало месяца")),
+    };
     match std_value(info, &row, StdField::UseSplitter) {
         Some(FieldValue::Bool(false)) | None => {}
-        Some(FieldValue::Bool(true)) if calculated.is_none() => {}
-        Some(FieldValue::Bool(true)) => {
+        Some(FieldValue::Bool(true))
+            if app.model().config.data_lock_control_mode()
+                != md_model::DataLockControlMode::Managed =>
+        {
             return Err(refusal(
                 name,
-                "разделение итогов при периоде рассчитанных итогов",
+                "разделение итогов без управляемых блокировок конфигурации",
             ));
         }
+        Some(FieldValue::Bool(true)) => {}
         Some(_) => return Err(refusal(name, "разделение итогов")),
     }
-    Ok(calculated)
+    Ok(calculated.map(|last| Calculated { first, last }))
+}
+
+pub(crate) fn check(app: &Application, view: &dyn ReadTxn, def: &ObjDef) -> Result<(), HostError> {
+    let period = |d: DateTime| [d].into_iter();
+    let off = super::off::plan(
+        app,
+        view,
+        def,
+        role::ACCOUNT_REGISTER_TOTALS_OPTIONS,
+        def.behavior.correspondence.then_some("корреспонденция"),
+        std::iter::empty(),
+        period(CURRENT_TOTALS_PERIOD),
+        &|what| refusal(&def.name, what),
+    )?;
+    if off.is_none() {
+        settings(app, view, def)?;
+    }
+    Ok(())
 }
 
 fn month_start(d: DateTime) -> DateTime {
@@ -374,14 +393,14 @@ impl Layout {
             let same = self
                 .key
                 .iter()
-                .all(|f| row.get(usize::from(f.0)) == probe.get(usize::from(f.0)));
+                .all(|f| same_key(row.get(usize::from(f.0)), probe.get(usize::from(f.0))));
             if !same {
                 return Err(refusal(name, "строка итогов с ключом, равным по индексу"));
             }
             if !self
                 .full
                 .iter()
-                .all(|f| row.get(usize::from(f.0)) == probe.get(usize::from(f.0)))
+                .all(|f| same_key(row.get(usize::from(f.0)), probe.get(usize::from(f.0))))
             {
                 continue;
             }
@@ -409,6 +428,84 @@ impl Layout {
     }
 }
 
+fn same_key(a: Option<&FieldValue>, b: Option<&FieldValue>) -> bool {
+    match (a, b) {
+        (Some(FieldValue::Number(a)), Some(FieldValue::Number(b))) => {
+            number_to_q(a) == number_to_q(b)
+        }
+        (a, b) => a == b,
+    }
+}
+
+fn same_keys(a: &Row, b: &Row) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_key(Some(a), Some(b)))
+}
+
+#[derive(PartialEq)]
+enum KeyPart {
+    Number(bsl_prim::Number),
+    Other(FieldValue),
+}
+
+fn by_value(v: &FieldValue) -> KeyPart {
+    match v {
+        FieldValue::Number(n) => KeyPart::Number(number_to_q(n)),
+        v => KeyPart::Other(v.clone()),
+    }
+}
+
+const ONE_BY_ONE: usize = 10;
+
+struct Masks {
+    of: Vec<[u64; 2]>,
+    rows: Vec<u64>,
+}
+
+impl Masks {
+    fn new(side: &AccSide, k: usize) -> Masks {
+        if k == 0 {
+            return Masks {
+                of: vec![[0; 2]; side.res.len()],
+                rows: vec![0],
+            };
+        }
+        let bits = |on: &dyn Fn(usize) -> bool| {
+            let kinds = (0..k.min(64)).zip(0u32..);
+            kinds.fold(0u64, |mask, (i, bit)| mask | u64::from(on(i)) << bit)
+        };
+        let all = bits(&|_| true);
+        let only = bits(&|i| side.values.get(i) != side.turnover_values.get(i));
+        let off = side.off.iter().map(|off| all & !off);
+        let of: Vec<[u64; 2]> = off.map(|on| [on, on & !only]).collect();
+        let mut rows = Vec::new();
+        for mask in of.iter().map(|m| m[0]).chain(of.iter().map(|m| m[1])) {
+            if !rows.contains(&mask) {
+                rows.push(mask);
+            }
+        }
+        Masks { of, rows }
+    }
+
+    fn values(side: &AccSide, k: usize, mask: u64) -> Vec<FieldValue> {
+        let kinds = side.turnover_values.iter().take(k).zip(0u32..64);
+        kinds
+            .map(|(v, bit)| match mask >> bit & 1 {
+                0 => FieldValue::Null,
+                _ => v.clone(),
+            })
+            .collect()
+    }
+}
+
+type Cells = [Option<Numeric>; 4];
+
+struct Sums {
+    table: usize,
+    account: [u8; 16],
+    probe: Row,
+    cells: Vec<[Option<Option<Numeric>>; 4]>,
+}
+
 struct Pending {
     table: TableId,
     stored: Option<ibschema::store::RowHandle>,
@@ -428,7 +525,7 @@ impl Rows<'_> {
                 && lay
                     .full
                     .iter()
-                    .all(|f| p.row.get(usize::from(f.0)) == probe.get(usize::from(f.0)))
+                    .all(|f| same_key(p.row.get(usize::from(f.0)), probe.get(usize::from(f.0))))
         };
         if let Some(i) = self.pending.iter().position(same) {
             return Ok(Some(i));
@@ -446,20 +543,13 @@ impl Rows<'_> {
         })
     }
 
-    fn create(&mut self, map: &StorageMap, lay: &Layout, probe: &Row, side: &AccSide) -> usize {
+    fn create(&mut self, map: &StorageMap, lay: &Layout, probe: &Row, cells: &[Cells]) {
         let mut row = probe.clone();
         row.resize(map.table(lay.table).fields.len(), FieldValue::Null);
-        for (i, (f, _, _, turnovers)) in lay.res.iter().enumerate() {
-            let v = side
-                .res
-                .get(i)
-                .and_then(|v| v.as_ref())
-                .map_or(FieldValue::Null, |_| {
-                    FieldValue::Number(Numeric::from_i64(0))
-                });
-            Layout::put(&mut row, *f, v.clone());
-            for t in turnovers {
-                Layout::put(&mut row, *t, v.clone());
+        for ((f, _, _, turnovers), cells) in lay.res.iter().zip(cells) {
+            for (field, v) in std::iter::once(f).chain(turnovers).zip(cells) {
+                let v = v.clone().map_or(FieldValue::Null, FieldValue::Number);
+                Layout::put(&mut row, *field, v);
             }
         }
         self.pending.push(Pending {
@@ -467,28 +557,38 @@ impl Rows<'_> {
             stored: None,
             row,
         });
-        self.pending.len() - 1
     }
 
-    fn add(
+    fn update(
         &mut self,
         lay: &Layout,
         at: usize,
-        k: usize,
-        f: FieldId,
-        delta: &Numeric,
+        i: usize,
+        delta: &Cells,
+        one_by_one: bool,
     ) -> Result<(), HostError> {
         let name = self.name;
-        let p = self
-            .pending
-            .get_mut(at)
-            .ok_or_else(|| refusal(name, "строка итогов"))?;
-        let now = match p.row.get(usize::from(f.0)) {
-            Some(FieldValue::Number(n)) => n.clone(),
-            _ => return Err(refusal(name, "ресурс итогов NULL при значении записи")),
+        let (Some((f, _, _, turnovers)), Some(p)) = (lay.res.get(i), self.pending.get_mut(at))
+        else {
+            return Err(refusal(name, "строка итогов"));
         };
-        let sum = lay.sum(name, k, &now, delta)?;
-        Layout::put(&mut p.row, f, FieldValue::Number(sum));
+        for (field, d) in std::iter::once(f).chain(turnovers).zip(delta) {
+            let now = match p.row.get(usize::from(field.0)) {
+                Some(FieldValue::Number(n)) => Some(n.clone()),
+                _ => None,
+            };
+            let sum = match (now, d) {
+                (Some(now), Some(d)) => lay.sum(name, i, &now, d)?,
+                (None, Some(d)) if one_by_one => d.clone(),
+                (None, _) => continue,
+                (Some(_), None) if one_by_one => continue,
+                (Some(_), None) => {
+                    Layout::put(&mut p.row, *field, FieldValue::Null);
+                    continue;
+                }
+            };
+            Layout::put(&mut p.row, *field, FieldValue::Number(sum));
+        }
         Ok(())
     }
 }
@@ -501,49 +601,12 @@ impl Layout {
         Self::put(&mut row, self.period, FieldValue::Date(period));
         row
     }
-
-    fn periods(&self, view: &dyn ReadTxn, probe: &Row) -> Result<Vec<DateTime>, HostError> {
-        let before: Vec<FieldValue> = self
-            .key
-            .iter()
-            .take_while(|f| **f != self.period)
-            .map(|f| {
-                probe
-                    .get(usize::from(f.0))
-                    .cloned()
-                    .unwrap_or(FieldValue::Null)
-            })
-            .collect();
-        let rows = view
-            .range(
-                self.table,
-                self.index,
-                Bound::Included(&before),
-                Bound::Included(&before),
-                Direction::Forward,
-            )
-            .map_err(|e| store_error(&e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (_, row) = r.map_err(|e| store_error(&e))?;
-            let same = self
-                .full
-                .iter()
-                .filter(|f| **f != self.period && Some(**f) != self.splitter)
-                .all(|f| row.get(usize::from(f.0)) == probe.get(usize::from(f.0)));
-            if let (true, Some(FieldValue::Date(d))) = (same, row.get(usize::from(self.period.0)))
-                && *d != CURRENT_TOTALS_PERIOD
-            {
-                out.push(*d);
-            }
-        }
-        Ok(out)
-    }
 }
 
 struct Between {
     fields: Vec<(FieldId, FieldId, bool)>,
     period: FieldId,
+    splitter: Option<FieldId>,
     area: Vec<(FieldId, FieldValue)>,
 }
 
@@ -559,19 +622,14 @@ impl Between {
         let info = map.table(table);
         let minfo = map.table(main);
         let area = area_of(app, info, name)?;
-        if info.field_by_std(StdField::Splitter).is_some() {
-            return Err(refusal(
-                name,
-                "разделитель в таблице оборотов между счетами",
-            ));
-        }
+        let splitter = info.field_by_std(StdField::Splitter);
         let period = info
             .field_by_std(StdField::Period)
             .ok_or_else(|| refusal(name, "обороты между счетами без периода"))?;
         let mut fields = Vec::new();
         for (i, f) in info.fields.iter().enumerate() {
             let id = FieldId(u16::try_from(i).map_err(|_| refusal(name, "поле оборотов"))?);
-            if id == period || area.iter().any(|(a, _)| *a == id) {
+            if id == period || Some(id) == splitter || area.iter().any(|(a, _)| *a == id) {
                 continue;
             }
             let from = minfo
@@ -591,6 +649,7 @@ impl Between {
         Ok(Between {
             fields,
             period,
+            splitter,
             area,
         })
     }
@@ -636,9 +695,6 @@ pub fn plan(
     )? {
         return Ok(p);
     }
-    if let Some(f) = crate::regread::acc::ext_flagged(app, def) {
-        return Err(refusal(name, &format!("признак учёта субконто поля {f}")));
-    }
     let calculated = settings(app, view, def)?;
     let map = app.store().storage();
     let mut layouts: Vec<(usize, Layout)> = Vec::new();
@@ -658,84 +714,107 @@ pub fn plan(
     let all = undone
         .into_iter()
         .chain(added.sides.iter().map(|(k, s)| (false, *k, s.clone())));
-    let missing = || refusal(name, "нет строки итогов снимаемой записи");
-    for (undo, k, side) in all {
-        let side = &side;
-        let monthly = match calculated {
-            None => Vec::new(),
-            Some(last) if month_start(side.period) > last => {
-                return Err(refusal(name, "движение после периода рассчитанных итогов"));
-            }
-            Some(last) => months(side.period, last),
-        };
-        let tables: &[usize] = if k == 0 { &[0] } else { &[0, k] };
-        for &k in tables {
+    let sides: Vec<(bool, usize, AccSide)> = all.collect();
+    for (_, k, _) in &sides {
+        for k in [0, *k] {
             if !layouts.iter().any(|(n, _)| *n == k) {
                 let n = u32::try_from(k).map_err(|_| refusal(name, "число субконто"))?;
                 let table = service(app, def, &role::totals_by_accounts(n))
                     .ok_or_else(|| refusal(name, &format!("нет таблицы итогов AT{k}")))?;
                 layouts.push((k, Layout::new(app, def, table, k)?));
             }
-            let lay = layouts
-                .iter()
-                .find(|(n, _)| *n == k)
-                .map(|(_, l)| l)
-                .ok_or_else(|| refusal(name, "таблица итогов"))?;
-            let values: &[FieldValue] = if k == 0 { &[] } else { &side.values };
-            let first = monthly.first().copied();
-            let valued = k != 0 && side.turnover_values != side.values;
-            if valued && let Some(p) = first {
-                let probe = lay.probe(side, p, &side.turnover_values);
-                let at = match rows.find(lay, &probe)? {
-                    Some(at) => at,
-                    None if undo => return Err(missing()),
-                    None => rows.create(map, lay, &probe, side),
-                };
-                turnovers(&mut rows, lay, at, side, true, false)?;
-            }
-            let current = lay.probe(side, CURRENT_TOTALS_PERIOD, values);
-            if let Some(p0) = first {
-                let mut found = Vec::with_capacity(monthly.len());
-                for p in &monthly {
-                    found.push(rows.find(lay, &lay.probe(side, *p, values))?);
-                }
-                if found.iter().any(Option::is_none) {
-                    if undo {
-                        return Err(missing());
+        }
+    }
+    layouts.sort_by_key(|(k, _)| (*k == 0, *k));
+    let layout = |k: usize| {
+        let found = layouts.iter().position(|(n, _)| *n == k);
+        found.ok_or_else(|| refusal(name, "таблица итогов"))
+    };
+    let small = added.records.len() <= ONE_BY_ONE;
+    let batch = |removed: bool| sides.iter().filter(move |(undo, ..)| *undo == removed);
+    let mut passes = vec![batch(true).collect::<Vec<_>>()];
+    if !small {
+        passes.push(batch(false).collect());
+    }
+    for pass in passes {
+        let mut sums: Vec<Sums> = Vec::new();
+        let Some(earliest) = pass.iter().map(|(_, _, s)| month_start(s.period)).min() else {
+            continue;
+        };
+        let mut periods =
+            calculated.map_or_else(Vec::new, |c| months(earliest.max(c.first), c.last));
+        let several = !periods.is_empty();
+        periods.push(CURRENT_TOTALS_PERIOD);
+        for (_, k, side) in pass {
+            let masks = Masks::new(side, *k);
+            let month = month_start(side.period);
+            for p in periods.iter().filter(|p| **p >= month) {
+                for &mask in &masks.rows {
+                    let cells = batched(name, side, &masks, mask, *p, several)?;
+                    let values = Masks::values(side, *k, mask);
+                    if *k != 0 {
+                        let table = layout(*k)?;
+                        add_sums(name, &mut sums, &layouts, table, side, *p, &values, &cells)?;
                     }
-                    if found.iter().any(Option::is_some) {
-                        return Err(refusal(name, "пропуск месячной строки итогов"));
-                    }
-                    if rows.find(lay, &current)?.is_some() {
-                        return Err(refusal(name, "строка текущих итогов без месячных строк"));
-                    }
-                    if !lay.periods(view, &current)?.is_empty() {
-                        return Err(refusal(name, "месячные строки итогов вне месяцев движения"));
-                    }
-                    for (slot, p) in found.iter_mut().zip(&monthly) {
-                        *slot = Some(rows.create(map, lay, &lay.probe(side, *p, values), side));
-                    }
-                }
-                for (at, p) in found.into_iter().zip(&monthly) {
-                    let at = at.ok_or_else(|| refusal(name, "строка итогов"))?;
-                    if *p == p0 {
-                        turnovers(&mut rows, lay, at, side, !valued, true)?;
-                    } else {
-                        balance(&mut rows, lay, at, side)?;
-                    }
+                    add_sums(name, &mut sums, &layouts, layout(0)?, side, *p, &[], &cells)?;
                 }
             }
-            let at = match rows.find(lay, &current)? {
-                Some(at) => at,
-                None if undo => return Err(missing()),
-                None => {
-                    if calculated.is_some() && first.is_none() {
-                        return Err(refusal(name, "строка итогов"));
-                    }
-                    rows.create(map, lay, &current, side)
-                }
+        }
+        sums.sort_by_key(|s| (s.table, s.account));
+        for sum in sums {
+            let Some((_, lay)) = layouts.get(sum.table) else {
+                continue;
             };
-            balance(&mut rows, lay, at, side)?;
+            let cells: Vec<Cells> = sum
+                .cells
+                .into_iter()
+                .map(|c| c.map(Option::flatten))
+                .collect();
+            match rows.find(lay, &sum.probe)? {
+                Some(at) => {
+                    for (i, delta) in cells.iter().enumerate() {
+                        rows.update(lay, at, i, delta, false)?;
+                    }
+                }
+                None => rows.create(map, lay, &sum.probe, &cells),
+            }
+        }
+    }
+    for (_, k, side) in batch(false).filter(|_| small) {
+        let month = month_start(side.period);
+        let mut periods = calculated.map_or_else(Vec::new, |c| months(month.max(c.first), c.last));
+        periods.push(CURRENT_TOTALS_PERIOD);
+        for p in periods {
+            for k in if *k == 0 { vec![0] } else { vec![*k, 0] } {
+                let Some((_, lay)) = layouts.get(layout(k)?) else {
+                    continue;
+                };
+                let masks = Masks::new(side, k);
+                for &mask in &masks.rows {
+                    let probe = lay.probe(side, p, &Masks::values(side, k, mask));
+                    let deltas = alone(name, side, &masks, mask, p == month)?;
+                    if deltas.iter().flatten().all(Option::is_none) {
+                        continue;
+                    }
+                    match rows.find(lay, &probe)? {
+                        Some(at) => {
+                            for (i, delta) in deltas.iter().enumerate() {
+                                rows.update(lay, at, i, delta, true)?;
+                            }
+                        }
+                        None => {
+                            let zero = || Some(Numeric::from_i64(0));
+                            let filled = deltas.into_iter().zip(&side.res);
+                            let cells: Vec<Cells> = filled
+                                .map(|(d, v)| {
+                                    d.map(|d| d.or_else(|| v.as_ref().and_then(|_| zero())))
+                                })
+                                .collect();
+                            rows.create(map, lay, &probe, &cells);
+                        }
+                    }
+                }
+            }
         }
     }
     let records = removed
@@ -752,6 +831,36 @@ pub fn plan(
         let ct = Between::new(app, def, table, main)?;
         let info = map.table(table);
         let mut new_rows: Vec<Row> = Vec::new();
+        let key = |r: &Row| {
+            ct.fields
+                .iter()
+                .filter(|(_, _, res)| !res)
+                .map(|(f, _, _)| r.get(usize::from(f.0)).map(by_value))
+                .chain(
+                    [Some(ct.period), ct.splitter].map(|f| r.get(usize::from(f?.0)).map(by_value)),
+                )
+                .collect::<Vec<_>>()
+        };
+        let add = |into: &mut Row, from: &Row, skip: bool| -> Result<(), HostError> {
+            for (f, _, res) in &ct.fields {
+                if !res {
+                    continue;
+                }
+                let i = usize::from(f.0);
+                match (into.get(i).cloned(), from.get(i)) {
+                    (Some(FieldValue::Number(a)), Some(FieldValue::Number(b))) => {
+                        let s = number_from_q(&number_to_q(&a).add(&number_to_q(b)))
+                            .ok_or_else(|| refusal(name, "переполнение оборотов между счетами"))?;
+                        Layout::put(into, *f, FieldValue::Number(s));
+                    }
+                    (Some(FieldValue::Null), Some(v)) if skip => Layout::put(into, *f, v.clone()),
+                    (Some(FieldValue::Number(_)), Some(FieldValue::Null)) if skip => {}
+                    _ => Layout::put(into, *f, FieldValue::Null),
+                }
+            }
+            Ok(())
+        };
+        let mut changes: Vec<(Option<bool>, Row)> = Vec::new();
         for (undo, record) in records {
             let mut row = vec![FieldValue::Null; info.fields.len()];
             let period = match record.get(usize::from(
@@ -762,7 +871,14 @@ pub fn plan(
                 Some(FieldValue::Date(d)) => month_start(*d),
                 _ => return Err(refusal(name, "оборот без периода")),
             };
+            let one_by_one = !undo && small;
+            if calculated.is_none_or(|c| period > c.last || one_by_one && period < c.first) {
+                continue;
+            }
             Layout::put(&mut row, ct.period, FieldValue::Date(period));
+            if let Some(f) = ct.splitter {
+                Layout::put(&mut row, f, FieldValue::Number(Numeric::from_i64(0)));
+            }
             for (f, v) in &ct.area {
                 Layout::put(&mut row, *f, v.clone());
             }
@@ -776,37 +892,23 @@ pub fn plan(
                 };
                 Layout::put(&mut row, *to, v);
             }
-            let key = |r: &Row| {
-                ct.fields
-                    .iter()
-                    .filter(|(_, _, res)| !res)
-                    .map(|(f, _, _)| r.get(usize::from(f.0)).cloned())
-                    .chain(std::iter::once(r.get(usize::from(ct.period.0)).cloned()))
-                    .collect::<Vec<_>>()
+            let of_batch = changes
+                .iter_mut()
+                .filter(|_| !one_by_one)
+                .find(|(of, r)| *of == Some(undo) && key(r) == key(&row));
+            match of_batch {
+                Some((_, r)) => add(r, &row, true)?,
+                None => changes.push(((!one_by_one).then_some(undo), row)),
+            }
+        }
+        for (_, row) in changes {
+            let period = match row.get(usize::from(ct.period.0)) {
+                Some(FieldValue::Date(d)) => *d,
+                _ => return Err(refusal(name, "оборот без периода")),
             };
             let mine = key(&row);
-            let add = |into: &mut Row, from: &Row| -> Result<(), HostError> {
-                for (f, _, res) in &ct.fields {
-                    if !res {
-                        continue;
-                    }
-                    let i = usize::from(f.0);
-                    match (into.get(i).cloned(), from.get(i)) {
-                        (Some(FieldValue::Number(a)), Some(FieldValue::Number(b))) => {
-                            let s = number_from_q(&number_to_q(&a).add(&number_to_q(b)))
-                                .ok_or_else(|| {
-                                    refusal(name, "переполнение оборотов между счетами")
-                                })?;
-                            Layout::put(into, *f, FieldValue::Number(s));
-                        }
-                        (Some(FieldValue::Null), Some(FieldValue::Null)) => {}
-                        _ => return Err(refusal(name, "оборот между счетами NULL при значении")),
-                    }
-                }
-                Ok(())
-            };
             if let Some(r) = new_rows.iter_mut().find(|r| key(r) == mine) {
-                add(r, &row)?;
+                add(r, &row, false)?;
                 continue;
             }
             if let Some(p) = rows
@@ -814,7 +916,7 @@ pub fn plan(
                 .iter_mut()
                 .find(|p| p.table == table && key(&p.row) == mine)
             {
-                add(&mut p.row, &row)?;
+                add(&mut p.row, &row, false)?;
                 continue;
             }
             let stored = {
@@ -857,14 +959,13 @@ pub fn plan(
             };
             match stored {
                 Some((h, mut r)) => {
-                    add(&mut r, &row)?;
+                    add(&mut r, &row, false)?;
                     rows.pending.push(Pending {
                         table,
                         stored: Some(h),
                         row: r,
                     });
                 }
-                None if undo => return Err(missing()),
                 None => new_rows.push(row),
             }
         }
@@ -897,38 +998,117 @@ pub fn plan(
     })
 }
 
-fn balance(rows: &mut Rows<'_>, lay: &Layout, at: usize, side: &AccSide) -> Result<(), HostError> {
-    for (i, (f, _, _, _)) in lay.res.iter().enumerate() {
-        if let Some(delta) = side.res.get(i).and_then(|v| v.as_ref()) {
-            rows.add(lay, at, i, *f, delta)?;
-        }
-    }
-    Ok(())
+fn turnover(name: &str, side: &AccSide, v: &Numeric) -> Result<[Numeric; 2], HostError> {
+    let zero = Numeric::from_i64(0);
+    Ok(if side.debit {
+        [v.clone(), zero]
+    } else {
+        [zero, negated(name, v)?]
+    })
 }
 
-fn turnovers(
-    rows: &mut Rows<'_>,
-    lay: &Layout,
-    at: usize,
+fn alone(
+    name: &str,
     side: &AccSide,
-    sides: bool,
-    difference: bool,
-) -> Result<(), HostError> {
-    for (i, (_, _, _, [dt, ct, t])) in lay.res.iter().enumerate() {
-        let Some(delta) = side.res.get(i).and_then(|v| v.as_ref()) else {
-            continue;
-        };
-        if sides {
-            if side.debit {
-                rows.add(lay, at, i, *dt, delta)?;
-            } else {
-                let amount = number_from_q(&number_to_q(delta).neg())
-                    .ok_or_else(|| refusal(rows.name, "оборот"))?;
-                rows.add(lay, at, i, *ct, &amount)?;
+    masks: &Masks,
+    mask: u64,
+    month: bool,
+) -> Result<Vec<Cells>, HostError> {
+    let resources = side.res.iter().zip(&masks.of);
+    resources
+        .map(|(v, [turnovers, balance])| {
+            let own = |m: &u64| v.as_ref().filter(|_| *m == mask);
+            if !month {
+                return Ok([own(balance).cloned(), None, None, None]);
             }
+            let sides = own(turnovers)
+                .map(|v| turnover(name, side, v))
+                .transpose()?;
+            let [dt, ct] = match sides {
+                Some([dt, _]) if side.debit => [Some(dt), None],
+                Some([_, ct]) => [None, Some(ct)],
+                None => [None, None],
+            };
+            Ok([None, dt, ct, own(balance).cloned()])
+        })
+        .collect()
+}
+
+fn batched(
+    name: &str,
+    side: &AccSide,
+    masks: &Masks,
+    mask: u64,
+    p: DateTime,
+    several: bool,
+) -> Result<Vec<Cells>, HostError> {
+    let month = month_start(side.period);
+    let zero = || Some(Numeric::from_i64(0));
+    let resources = side.res.iter().zip(&masks.of);
+    resources
+        .map(|(v, [turnovers, balance])| {
+            let before = !several || month < p;
+            let (of_balance, of_turnovers) = (*balance == mask, *turnovers == mask);
+            let now = several && month == p;
+            let start = if before && of_balance {
+                v.clone()
+            } else {
+                zero()
+            };
+            let [dt, ct] = match v {
+                _ if !(now && of_turnovers) => [zero(), zero()],
+                Some(v) => turnover(name, side, v)?.map(Some),
+                None if side.debit => [None, zero()],
+                None => [zero(), None],
+            };
+            let difference = if now && of_balance { v.clone() } else { zero() };
+            Ok([start, dt, ct, difference])
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_sums(
+    name: &str,
+    sums: &mut Vec<Sums>,
+    layouts: &[(usize, Layout)],
+    table: usize,
+    side: &AccSide,
+    period: DateTime,
+    values: &[FieldValue],
+    cells: &[Cells],
+) -> Result<(), HostError> {
+    let (_, lay) = layouts
+        .get(table)
+        .ok_or_else(|| refusal(name, "таблица итогов"))?;
+    let probe = lay.probe(side, period, values);
+    let at = match sums
+        .iter()
+        .position(|s| s.table == table && same_keys(&s.probe, &probe))
+    {
+        Some(at) => at,
+        None => {
+            sums.push(Sums {
+                table,
+                account: match &side.account {
+                    FieldValue::Ref { id, .. } => id.0,
+                    _ => [0; 16],
+                },
+                probe,
+                cells: vec![Default::default(); cells.len()],
+            });
+            sums.len() - 1
         }
-        if difference {
-            rows.add(lay, at, i, *t, delta)?;
+    };
+    let Some(sum) = sums.get_mut(at) else {
+        return Ok(());
+    };
+    for (i, (into, from)) in sum.cells.iter_mut().zip(cells).enumerate() {
+        for (into, v) in into.iter_mut().zip(from) {
+            *into = Some(match (into.take().flatten(), v) {
+                (Some(a), Some(b)) => Some(lay.sum(name, i, &a, b)?),
+                (a, b) => a.or_else(|| b.clone()),
+            });
         }
     }
     Ok(())

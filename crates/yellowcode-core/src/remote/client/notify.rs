@@ -44,6 +44,12 @@ pub(crate) fn is_notify(v: &Value) -> bool {
     of(v).is_some()
 }
 
+pub(crate) fn owner_form(notify: &Value) -> Option<(String, bool)> {
+    let module = of(notify)?.fields[1].as_object()?;
+    let f = module.as_any().downcast_ref::<super::form::FormObject>()?;
+    Some((f.fid().to_string(), f.bridge_alive()))
+}
+
 pub(crate) fn is_empty(v: &Value) -> bool {
     of(v).is_some_and(|n| n.procedure().is_empty() && matches!(n.fields[1], Value::Undefined))
 }

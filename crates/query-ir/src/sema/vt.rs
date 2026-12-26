@@ -992,7 +992,10 @@ impl<'scope> Analyzer<'scope> {
                         && typed
                             .trusted_borrow()
                             .as_ref()
-                            .is_some_and(crate::tir::AccountingArguments::plain_date)
+                            .is_some_and(|e| match accounting_periods {
+                                1 => crate::tir::AccountingArguments::balance_bound(e),
+                                _ => crate::tir::AccountingArguments::plain_date(e),
+                            })
                     {
                         marker.date_slots |= 1 << i;
                     } else if accounting_periods == 1
@@ -1213,10 +1216,12 @@ impl<'scope> Analyzer<'scope> {
         levels.push(self.memory, level)?;
         self.frames.push(self.memory, Frame::Barrier)?;
         let saved_levels = std::mem::replace(&mut self.levels, levels);
+        let saved_closed = std::mem::take(&mut self.closed);
         let saved_columns = self.columns.take();
         let r = f(self);
         self.frames.pop();
         self.columns = saved_columns;
+        self.closed = saved_closed;
         self.levels = saved_levels;
         r
     }

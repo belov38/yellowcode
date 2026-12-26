@@ -3,6 +3,7 @@ mod factory;
 mod io_json;
 mod io_xml;
 mod objects;
+mod path;
 #[cfg(all(test, feature = "collate"))]
 #[path = "../../tests/support/serial_s4_xdto_resources.rs"]
 mod s4_resources;
@@ -91,11 +92,7 @@ impl EProp {
     }
 
     pub(crate) fn json_name(&self) -> &str {
-        if self.prop.form == Form::Text {
-            &self.prop.name
-        } else {
-            self.xml_name()
-        }
+        &self.prop.name
     }
 
     pub(crate) fn xml_ns(&self) -> Option<&str> {

@@ -33,6 +33,7 @@ pub(crate) struct Record {
     pub(crate) cols: Rc<Vec<Column>>,
     cells: RefCell<Vec<Slot>>,
     pub(crate) read: std::cell::Cell<bool>,
+    active: RefCell<Value>,
 }
 
 impl Record {
@@ -55,6 +56,7 @@ impl Record {
             cols,
             cells: RefCell::new(cells),
             read: std::cell::Cell::new(false),
+            active: RefCell::new(Value::Bool(true)),
         }))
     }
 
@@ -234,18 +236,44 @@ impl HostObject for Record {
     }
 
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
-        let i = self.column(ex, m)?;
+        let i = match self.column(ex, m) {
+            Ok(i) => i,
+            Err(e) => {
+                let name = member(ex, self.ty, m).map(|n| n.1);
+                let info = self.core.def().kind == crate::model::ObjKind::InformationRegister;
+                return match name.filter(|_| info).and_then(super::unstored_std) {
+                    Some(_) if name == Some("Активность") => {
+                        Ok(self.active.borrow().clone())
+                    }
+                    Some(v) => Ok(v),
+                    None => Err(e.into()),
+                };
+            }
+        };
         let v = self.value(i)?;
         read_budget::reserve(ex, self.bytes().saturating_add(read_budget::value_heap(&v)))?;
         Ok(v)
     }
 
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
-        let i = self.column(ex, m)?;
+        let column = self.column(ex, m);
+        let info = self.core.def().kind == crate::model::ObjKind::InformationRegister;
+        if info && column.is_err() && member(ex, self.ty, m).is_some_and(|n| n.1 == "Активность")
+        {
+            *self.active.borrow_mut() = super::as_boolean(&self.core.app, ex, v)?;
+            return Ok(());
+        }
+        let i = column?;
         self.assign(ex, i, v)
     }
 
-    fn call(&self, ex: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        if member(ex, self.ty, m).is_some_and(|n| n.0 && n.1 == "МоментВремени")
+            && args.is_empty()
+            && let Some(v) = super::record_moment(ex, self)?
+        {
+            return Ok(v);
+        }
         let name = member(ex, self.ty, m).map_or_else(|| m.0.to_string(), |n| n.1.to_string());
         Err(self.refusal(&name).into())
     }

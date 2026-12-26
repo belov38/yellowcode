@@ -2,14 +2,27 @@ use super::*;
 
 type SourceHierarchy<'a> = (NativeOwned<'a, ir::Rel>, Option<(u16, u16)>);
 
-fn projection(part: &ir::Rel) -> Option<(&[ir::Expr], bool)> {
-    match part {
-        ir::Rel::Project { exprs, .. } => Some((exprs, false)),
-        ir::Rel::Top { input, .. } => match input.as_ref() {
-            ir::Rel::Project { exprs, .. } => Some((exprs, true)),
-            _ => None,
-        },
-        _ => None,
+fn projection(part: &ir::Rel) -> Option<(&[ir::Expr], u16)> {
+    let (mut rel, mut above) = (part, 0);
+    loop {
+        match rel {
+            ir::Rel::Project { exprs, .. } => return Some((exprs, above)),
+            ir::Rel::Top { input, .. } | ir::Rel::Sort { input, .. } if above < 2 => {
+                (rel, above) = (input, above + 1);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn projection_mut(part: &mut ir::Rel) -> Option<&mut Vec<ir::Expr>> {
+    let mut rel = part;
+    loop {
+        match rel {
+            ir::Rel::Project { exprs, .. } => return Some(exprs),
+            ir::Rel::Top { input, .. } | ir::Rel::Sort { input, .. } => rel = input,
+            _ => return None,
+        }
     }
 }
 
@@ -68,7 +81,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         let mut replacements = ctx.vector(parts.len())?;
         for part in parts {
             ctx.checkpoint()?;
-            let (exprs, top) = projection(part).ok_or(BuildProblem::Internal(
+            let (exprs, above) = projection(part).ok_or(BuildProblem::Internal(
                 "a qualified hierarchy union arm without projection",
             ))?;
             let base = exprs.get(shape.column).ok_or(BuildProblem::Internal(
@@ -89,15 +102,12 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             ctx.push(&mut output, reference)?;
             ctx.push(&mut output, ancestor)?;
             let output = output.finish();
-            let input_bound =
-                depth
-                    .checked_sub(2 + u16::from(top))
-                    .ok_or(BuildProblem::Internal(
-                        "a hierarchy union without projection depth",
-                    ))?;
+            let input_bound = depth.checked_sub(2 + above).ok_or(BuildProblem::Internal(
+                "a hierarchy union without projection depth",
+            ))?;
             let project_depth = ctx.parent_depth([input_bound, output.depth()].into_iter())?;
-            if top {
-                ctx.parent_depth(std::iter::once(project_depth))?;
+            for depth in (project_depth..).take(usize::from(above)) {
+                ctx.parent_depth(std::iter::once(depth))?;
             }
             ctx.push(&mut replacements, output)?;
         }
@@ -109,11 +119,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                     return Err(memory_budget::BudgetError::Overflow);
                 };
                 for (part, exprs) in parts.iter_mut().zip(replacements) {
-                    let project = match part {
-                        ir::Rel::Top { input, .. } => input.as_mut(),
-                        other => other,
-                    };
-                    let ir::Rel::Project { exprs: old, .. } = project else {
+                    let Some(old) = projection_mut(part) else {
                         return Err(memory_budget::BudgetError::Overflow);
                     };
                     *old = exprs;
@@ -227,6 +233,14 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             let (updated, pair) = self.attach_union_source_hierarchy(root, h_col, types.len())?;
             root = updated;
             source_hier = pair;
+        }
+        let inside = self.query_depth != 1 || self.temp_out;
+        let tree = ir::orders_parts(query, self.schema, inside, self.temp_out);
+        if source_hier.is_none() && matches!(tree, Ok(ir::PartOrder::Tree { .. })) {
+            return Err(BuildProblem::Later {
+                what: ir::TREE,
+                stage: "Q3",
+            });
         }
         let needs_auto_refs = query.autoorder
             && order_items
@@ -427,7 +441,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         let mut replacements = ctx.vector(parts.len())?;
         for part in parts {
             ctx.checkpoint()?;
-            let (exprs, top) = projection(part).ok_or(BuildProblem::Internal(
+            let (exprs, above) = projection(part).ok_or(BuildProblem::Internal(
                 "a qualified hierarchy union arm without projection",
             ))?;
             let pair = match exprs.get(col).and_then(autoorder::first_src) {
@@ -436,6 +450,12 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             };
             let (reference, ancestor) = match pair {
                 Some(pair) => pair,
+                None if above == 2 => {
+                    return Err(BuildProblem::Later {
+                        what: ir::TREE,
+                        stage: "Q3",
+                    });
+                }
                 None => {
                     let null_a = ctx.expr(
                         ctx.scalar(())
@@ -457,15 +477,12 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             ctx.push(&mut output, reference)?;
             ctx.push(&mut output, ancestor)?;
             let output = output.finish();
-            let input_bound =
-                depth
-                    .checked_sub(2 + u16::from(top))
-                    .ok_or(BuildProblem::Internal(
-                        "a hierarchy union without projection depth",
-                    ))?;
+            let input_bound = depth.checked_sub(2 + above).ok_or(BuildProblem::Internal(
+                "a hierarchy union without projection depth",
+            ))?;
             let project_depth = ctx.parent_depth([input_bound, output.depth()].into_iter())?;
-            if top {
-                ctx.parent_depth(std::iter::once(project_depth))?;
+            for depth in (project_depth..).take(usize::from(above)) {
+                ctx.parent_depth(std::iter::once(depth))?;
             }
             ctx.push(&mut replacements, output)?;
         }
@@ -477,11 +494,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                     return Err(memory_budget::BudgetError::Overflow);
                 };
                 for (part, exprs) in parts.iter_mut().zip(replacements) {
-                    let project = match part {
-                        ir::Rel::Top { input, .. } => input.as_mut(),
-                        other => other,
-                    };
-                    let ir::Rel::Project { exprs: old, .. } = project else {
+                    let Some(old) = projection_mut(part) else {
                         return Err(memory_budget::BudgetError::Overflow);
                     };
                     *old = exprs;

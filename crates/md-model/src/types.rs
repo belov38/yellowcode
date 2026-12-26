@@ -1,4 +1,5 @@
 use crate::{Configuration, MdKind, MdObject, TypeDescription, TypeRef, Value};
+use brace::Guid;
 use std::collections::HashSet;
 
 impl Configuration {
@@ -9,6 +10,30 @@ impl Configuration {
                 _ => None,
             })
         })
+    }
+
+    pub fn several_defined_types(&self) -> HashSet<Guid> {
+        let several = |v: Option<&Value>| {
+            matches!(v, Some(Value::Type(t)) if t.types.iter().any(|r| {
+                r.name
+                    .fixed_local(crate::FixedNamespace::Cfg)
+                    .is_some_and(|n| n.starts_with("DefinedType."))
+            }) && self.expand_type(t).types.len() > 1)
+        };
+        let mut out = HashSet::new();
+        for o in &self.objects {
+            if o.kind == MdKind::CommonAttribute && several(o.prop("Type")) {
+                out.insert(o.id);
+            }
+            let mut stack: Vec<&crate::Child> = o.children.iter().collect();
+            while let Some(c) = stack.pop() {
+                if several(c.prop("Type")) {
+                    out.insert(c.id);
+                }
+                stack.extend(&c.children);
+            }
+        }
+        out
     }
 
     fn set_target(&self, r: &TypeRef) -> Option<&MdObject> {

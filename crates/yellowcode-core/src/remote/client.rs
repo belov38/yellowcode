@@ -15,7 +15,7 @@ mod items;
 mod listvalue;
 mod names;
 mod netinfo;
-mod notify;
+pub(crate) mod notify;
 mod owner;
 mod planner;
 mod platform;
@@ -36,7 +36,7 @@ pub(crate) use ui::{ClientOptions, Coverage, InFormAction, InFormStep};
 
 pub use items::{SelectedRow, Selection};
 pub(crate) use queue::IdleOwner;
-pub use queue::{IdleMode, IdleOptions, StepClock};
+pub use queue::{IdleMode, IdleOptions, NotificationError, StepClock};
 pub(super) use recipe::find as find_recipe;
 
 use std::cell::RefCell;
@@ -894,7 +894,9 @@ pub(crate) struct ClientState {
     pub(crate) short_title: String,
     pub(crate) interface_refreshed: bool,
     planners: Vec<((String, usize), String)>,
-    notification_handlers: Vec<NotificationHandler>,
+    pub(crate) notification_handlers: Vec<NotificationHandler>,
+    pub(crate) late_notifications: queue::LateNotifications,
+    pub(crate) notification_errors: Vec<NotificationError>,
     global_notify: Vec<String>,
     global_search_plan: Option<bsl_vm::Value>,
     field_doms: html_dom::FieldDoms,
@@ -2454,11 +2456,13 @@ fn exec_handler(
         ex.attach_reuse(std::mem::take(&mut state.reuse));
         let form = form::form_value(Rc::downgrade(&bridge), types, 0, opening_id.clone());
         let queue = if state.persist_idle {
-            queue::Queue::new_persisted(
+            let mut queue = queue::Queue::new_persisted(
                 idle.clone(),
                 std::mem::take(&mut state.idle_handlers),
                 state.idle_seq,
-            )
+            );
+            queue.keep_late(std::mem::take(&mut state.late_notifications));
+            queue
         } else {
             queue::Queue::new(idle.clone())
         };
@@ -2558,7 +2562,9 @@ fn exec_handler(
                     }
                 }
                 application_instance(&mut ex, state, &code, &app_names).and_then(|_| {
-                    queue::run_global_procedure(&mut ex, handler)?;
+                    if !handler.is_empty() {
+                        queue::run_global_procedure(&mut ex, handler)?;
+                    }
                     queue::drain(&mut ex)?;
                     Ok(bsl_vm::Value::Undefined)
                 })
@@ -3017,6 +3023,8 @@ fn exec_handler(
                 state.form_vars.insert(opening_id.clone(), vars);
             }
             if state.persist_idle {
+                state.notification_errors.extend(d.queue.take_failed());
+                state.late_notifications = d.queue.take_late();
                 let (kept_idle, next_seq) = d.queue.take_persisted();
                 state.idle_handlers = kept_idle;
                 state.idle_seq = next_seq;
@@ -5165,10 +5173,7 @@ pub(crate) fn write_choice_live(
 }
 
 pub(crate) fn form_locked(run: &onec_client::FormRun) -> bool {
-    run.view().calls.iter().any(|c| {
-        c.method == "form::forceLockProperties"
-            && matches!(c.outcome, onec_client::CallOutcome::Done { .. })
-    })
+    run.locked()
 }
 
 pub(crate) fn command_live(

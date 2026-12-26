@@ -44,6 +44,7 @@ pub(super) fn reconcile(s: &mut Schema, ctx: &Ctx<'_>) -> Result<(), OpError> {
         }
     });
     new.mode = s.mode;
+    new.unlinked = s.unlinked.clone();
     *s = new;
     Ok(())
 }
@@ -111,6 +112,16 @@ fn carry_query(n: &mut SelectQuery, o: &SelectQuery) {
         n.totals.clone_from(&o.totals);
     }
     for (no, oo) in n.operators.iter_mut().zip(&o.operators) {
+        no.union_all = oo.union_all;
+        if no.fields.len() == oo.fields.len() {
+            no.listing.clone_from(&oo.listing);
+            no.loose.clone_from(&oo.loose);
+            for (nf, of) in no.fields.iter_mut().zip(&oo.fields) {
+                if super::is_null_filler(of) {
+                    nf.alias = None;
+                }
+            }
+        }
         carry_sources(&mut no.sources, &oo.sources);
         restore_unsplit(&mut no.filter, &oo.filter);
         restore_unsplit(&mut no.having, &oo.having);

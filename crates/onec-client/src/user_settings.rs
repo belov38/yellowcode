@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use crate::tabular::ValueList;
 use crate::value::{NS_CONFIG, NS_CORE, NS_XS, Value, fits_depth};
@@ -262,7 +262,7 @@ fn parse_setting_node(node: Node<'_, '_>) -> Result<WireSetting, XmlError> {
 
 pub fn parse_user_setting(body: &[u8]) -> Result<WireSetting, XmlError> {
     let text = value_text(body);
-    let doc = Document::parse(&text)?;
+    let doc = xml_tree::parse(&text)?;
     let root = doc.root_element();
     if root.attribute((NS_XSI, "type")).is_none()
         && root.attribute((NS_XSI, "nil")).is_none()
@@ -275,7 +275,7 @@ pub fn parse_user_setting(body: &[u8]) -> Result<WireSetting, XmlError> {
 
 pub fn parse_user_settings_array(body: &[u8]) -> Result<Vec<WireSaveArrayItem>, XmlError> {
     let text = value_text(body);
-    let doc = Document::parse(&text)?;
+    let doc = xml_tree::parse(&text)?;
     let root = doc.root_element();
     if root.tag_name().namespace() != Some(NS_WS) || root.tag_name().name() != "request" {
         return Err(XmlError::Shape(format!(

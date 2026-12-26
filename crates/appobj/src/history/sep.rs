@@ -230,7 +230,11 @@ impl SepCtx {
     }
 }
 
-fn is_conditionally_off(app: &Application, ex: &mut Execution, ca: &MdObject) -> CallResult<bool> {
+pub(crate) fn is_conditionally_off(
+    app: &Application,
+    ex: &mut Execution,
+    ca: &MdObject,
+) -> CallResult<bool> {
     let cond = match ca.prop("ConditionalSeparation") {
         Some(md_model::Value::Text(t)) => t.as_str(),
         Some(md_model::Value::Ref(r)) => r.name.as_str(),
@@ -251,7 +255,12 @@ fn is_conditionally_off(app: &Application, ex: &mut Execution, ca: &MdObject) ->
         return Ok(false);
     };
     Ok(matches!(
-        crate::managers::constants::read_value(ex, app, obj, false)?,
+        crate::managers::constants::read_value(
+            ex,
+            app,
+            obj,
+            crate::managers::constants::Reader::Service
+        )?,
         Value::Bool(false)
     ))
 }

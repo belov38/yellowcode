@@ -593,7 +593,9 @@ impl<'a> Cx<'a> {
                 m.insert("Number".into(), prim_json(std(StdField::Number)));
             }
             MdKind::ExchangePlan => {
-                m.insert("ExchangeDate".into(), prim_json(std(StdField::LastUpdate)));
+                if has(StdField::LastUpdate) {
+                    m.insert("ExchangeDate".into(), prim_json(std(StdField::LastUpdate)));
+                }
                 m.insert("ReceivedNo".into(), prim_json(std(StdField::ReceivedNo)));
                 m.insert("SentNo".into(), prim_json(std(StdField::SentNo)));
             }

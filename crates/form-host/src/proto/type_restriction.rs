@@ -15,7 +15,7 @@ const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 pub(crate) fn type_restriction(ex: &mut Execution, body: &[u8]) -> Result<String, QueryError> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(format!("queryTypeRestriction: {e}")))?;
     let val = doc
         .root_element()

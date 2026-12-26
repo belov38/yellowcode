@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use crate::value::Uuid;
 
@@ -56,7 +56,7 @@ pub(crate) fn read<T>(
     f: impl FnOnce(&Reader) -> Result<T, AnswerError>,
 ) -> Result<T, AnswerError> {
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
-    let doc = Document::parse(&text).map_err(|e| AnswerError::Parse {
+    let doc = xml_tree::parse(&text).map_err(|e| AnswerError::Parse {
         answer,
         message: e.to_string(),
     })?;

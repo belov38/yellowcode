@@ -291,6 +291,22 @@ pub fn inspect_checked(reader: &mut (impl Read + Seek)) -> Result<MediaInfo, Err
     walk(reader, true)
 }
 
+pub(crate) const TAPE_SOFT_FILEMARK_AT: u64 = 64;
+
+pub(crate) fn soft_filemark_bytes(field: [u8; 2]) -> Option<u64> {
+    let units = u64::from(u16::from_le_bytes(field));
+    (units != 0).then_some(units * 512)
+}
+
+pub(crate) fn filemark_length(first_field: u16, soft_filemark: Option<u64>) -> Option<u64> {
+    const FULL: u64 = 65_536;
+    if first_field == 0 && soft_filemark == Some(FULL) {
+        return Some(FULL);
+    }
+    let first = u64::from(first_field);
+    (first >= BLOCK_HEADER).then_some(first)
+}
+
 fn walk(reader: &mut (impl Read + Seek), verify: bool) -> Result<MediaInfo, Error> {
     let size = reader.seek(SeekFrom::End(0))?;
     let mut result = MediaInfo {
@@ -305,14 +321,15 @@ fn walk(reader: &mut (impl Read + Seek), verify: bool) -> Result<MediaInfo, Erro
     };
     let mut set_attributes = None;
     let mut checks = HeaderChecks::default();
+    let mut soft_filemark = None;
     let mut pos = 0;
     for block_no in 0..MAX_BLOCKS {
         let h = read_at::<60>(reader, pos, size)?;
         let tag = bytes_at::<4>(&h, 0)?;
         if block_no == 0 && &tag != b"TAPE" {
-            if h.get(..8) == Some(b"MSSQLBAK".as_slice()) {
+            if h.get(..8) == Some(crate::bak_compressed::MAGIC.as_slice()) {
                 return Err(Error::Unsupported(
-                    "compressed or encrypted backup (MSSQLBAK): its structure is not checked without SQL Server; `bak convert` asks the server, accepts compressed copies and refuses encrypted ones"
+                    "compressed or encrypted backup (MSSQLBAK): open it with bak_compressed::Backup, which unpacks a compressed one"
                         .into(),
                 ));
             }
@@ -347,16 +364,24 @@ fn walk(reader: &mut (impl Read + Seek), verify: bool) -> Result<MediaInfo, Erro
                 )));
             }
         }
-        let first = u64::from(u16_at(&h, 8)?);
-        if first < BLOCK_HEADER {
-            return Err(invalid(format!("invalid first stream offset at {pos}")));
+        let first_field = u16_at(&h, 8)?;
+        if &tag == b"TAPE" && block_no == 0 {
+            soft_filemark = read_at::<2>(reader, add(pos, TAPE_SOFT_FILEMARK_AT)?, size)
+                .ok()
+                .and_then(soft_filemark_bytes);
         }
         if &tag == b"SFMB" {
-            pos = add(pos, first)?;
+            let length = filemark_length(first_field, soft_filemark)
+                .ok_or_else(|| invalid(format!("invalid first stream offset at {pos}")))?;
+            pos = add(pos, length)?;
             if pos >= size {
                 return Err(invalid("truncated after filemark"));
             }
             continue;
+        }
+        let first = u64::from(first_field);
+        if first < BLOCK_HEADER {
+            return Err(invalid(format!("invalid first stream offset at {pos}")));
         }
         if &tag == b"SSET" && set_attributes.is_none() && first >= BLOCK_HEADER + 4 {
             set_attributes = Some(u32::from_le_bytes(bytes_at::<4>(&h, 52)?));

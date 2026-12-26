@@ -464,6 +464,12 @@ impl XmlWriterState {
             .map(|(_, p, _)| p.as_str())
     }
 
+    pub(crate) fn hidden_default(&self, uri: &str) -> bool {
+        self.fi.is_none()
+            && self.lookup_uri("") != Some(uri)
+            && self.scopes.iter().any(|(_, p, u)| p.is_empty() && u == uri)
+    }
+
     pub(crate) fn prefix_of(&self, uri: &str) -> Option<&str> {
         if let Some(f) = &self.fi {
             return f.prefix_of(uri);

@@ -10,11 +10,13 @@
 #![forbid(unsafe_code)]
 mod host;
 pub use host::{PresentationException, QueryHost, QueryHostProvider, VmExecHost};
+pub use query_ir::fold;
 mod dcs;
 mod dcs_lineage;
 pub use dcs_lineage::SourceField;
 mod errors;
 mod query_obj;
+pub use query_obj::{result_columns, rows_failed};
 pub mod schema;
 pub use dcs::{DcsQueryShape, dcs_query_shape};
 pub use result_obj::dcs_format_scale;

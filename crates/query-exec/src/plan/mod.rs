@@ -1,5 +1,6 @@
 mod access;
 mod joins;
+mod listed;
 mod temp;
 
 use std::fmt::Write as _;
@@ -34,6 +35,7 @@ pub enum Force {
     Index,
     Hash,
     NestedLoop,
+    Written,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +185,12 @@ pub enum Plan {
         parent: u16,
         keys: Vec<(PExpr, bool)>,
     },
+    Portion {
+        fast: Box<Plan>,
+        slow: Box<Plan>,
+        keys: Vec<(PExpr, bool)>,
+        n: u64,
+    },
     HierarchyClosure {
         tables: Vec<query_ir::HierTable>,
         seeds: ClosureSeeds,
@@ -271,13 +279,16 @@ pub fn plan_rel(
     temps: Option<&TempTables>,
     opts: PlanOptions,
 ) -> Result<Plan, ExecError> {
-    let map = src.map();
+    let (map, collated) = (src.map(), src.collated_indexes());
+    let one_area = listed::single_areas(rel, src)?;
     query_syntax::with_deep_stack(max_depth, move || {
         Planner {
             map,
             temps,
             opts,
             drive_values: false,
+            collated,
+            one_area,
         }
         .rel(rel, false, Vec::new())
     })
@@ -290,13 +301,16 @@ pub(crate) fn plan_rel_driven(
     temps: Option<&TempTables>,
     opts: PlanOptions,
 ) -> Result<Plan, ExecError> {
-    let map = src.map();
+    let (map, collated) = (src.map(), src.collated_indexes());
+    let one_area = listed::single_areas(rel, src)?;
     query_syntax::with_deep_stack(max_depth, move || {
         Planner {
             map,
             temps,
             opts,
             drive_values: true,
+            collated,
+            one_area,
         }
         .rel(rel, false, Vec::new())
     })
@@ -333,6 +347,8 @@ pub(crate) struct Planner<'m> {
     pub(crate) temps: Option<&'m TempTables>,
     pub(crate) opts: PlanOptions,
     pub(crate) drive_values: bool,
+    pub(crate) collated: bool,
+    pub(crate) one_area: std::collections::HashSet<TableId>,
 }
 
 impl Planner<'_> {
@@ -453,6 +469,8 @@ impl Planner<'_> {
                             input: Box::new(ordered),
                             n: *n,
                         }
+                    } else if !rep && let Some(listed) = self.listed(si, keys, *n)? {
+                        listed
                     } else {
                         Plan::TopN {
                             input: Box::new(self.rel(si, rep, Vec::new())?),
@@ -530,7 +548,7 @@ impl Planner<'_> {
     }
 
     pub(crate) fn use_index(&self) -> bool {
-        matches!(self.opts.force, None | Some(Force::Index))
+        matches!(self.opts.force, None | Some(Force::Index | Force::Written))
     }
 
     pub(crate) fn table_name(&self, t: TableId) -> String {
@@ -621,6 +639,7 @@ pub(crate) fn walk(e: &PExpr, f: &mut dyn FnMut(&PExpr)) {
         }
         PExpr::Cast { x, .. }
         | PExpr::TypeOf { x, .. }
+        | PExpr::TypeOrder { x, .. }
         | PExpr::PredefName { x, .. }
         | PExpr::StoredSize { x, .. } => go(x),
         PExpr::Func { args, .. } => args.iter().for_each(go),
@@ -1242,7 +1261,11 @@ fn key_origin(p: &Plan, c: usize) -> Option<(Option<TableId>, crate::ops::dbeng_
     match p {
         Plan::Project { input, exprs } => expr_origin(input, exprs.get(c)?),
         Plan::Filter { input, .. } | Plan::CheckAccess { input, .. } => key_origin(input, c),
-        Plan::Scan { table, fields, .. } => Some((Some(*table), KeyHash::Field(*fields.get(c)?))),
+        Plan::Scan { table, fields, .. }
+        | Plan::IndexRange { table, fields, .. }
+        | Plan::IndexPoints { table, fields, .. } => {
+            Some((Some(*table), KeyHash::Field(*fields.get(c)?)))
+        }
         Plan::IndexJoin { .. } => {
             let (fields, _) = joined_scan(p)?;
             if c >= fields.len() {
@@ -1284,8 +1307,29 @@ fn expr_origin(
             f: Func::BeginOfPeriod,
             ..
         } => Some((None, KeyHash::Date)),
-        _ => None,
+        _ => key_origin(input, usize::from(stored_enum_column(e)?)),
     }
+}
+
+fn stored_enum_column(e: &PExpr) -> Option<u16> {
+    let PExpr::Case {
+        operand: Some(stored),
+        whens,
+        else_: None,
+    } = e
+    else {
+        return None;
+    };
+    let PExpr::Col(c) = **stored else {
+        return None;
+    };
+    whens
+        .iter()
+        .all(|(n, v)| {
+            matches!((n, v), (PExpr::Lit(query_ir::QValue::Number(n)), PExpr::Lit(query_ir::QValue::SysEnum(t, i)))
+                if n.to_i64() == Some(i64::from(query_ir::value::sys_enum_number(*t, *i))))
+        })
+        .then_some(c)
 }
 
 fn dbeng_ordered(p: &Plan, filtered: &mut Vec<FieldId>) -> Option<TableIdOrVt> {
@@ -1302,18 +1346,28 @@ fn dbeng_ordered(p: &Plan, filtered: &mut Vec<FieldId>) -> Option<TableIdOrVt> {
                 other => joined_scan(other).map(|(f, _)| f),
             };
             if let Some(fields) = scan {
-                walk(pred, &mut |x| {
-                    if let PExpr::Col(c) = *x
-                        && let Some(f) = fields.get(usize::from(c))
-                        && !filtered.contains(f)
-                    {
-                        filtered.push(*f);
-                    }
-                });
+                let mut parts = Vec::new();
+                conjuncts(pred, &mut parts);
+                for part in parts.iter().filter(|c| access::may_lead(c)) {
+                    walk(part, &mut |x| {
+                        if let PExpr::Col(c) = *x
+                            && let Some(f) = fields.get(usize::from(c))
+                            && !filtered.contains(f)
+                        {
+                            filtered.push(*f);
+                        }
+                    });
+                }
             }
             dbeng_ordered(input, filtered)
         }
         Plan::Scan { .. } => Some(TableIdOrVt::Table),
+        Plan::IndexRange {
+            skip: 0,
+            desc: false,
+            ..
+        }
+        | Plan::IndexPoints { skip: 0, .. } => Some(TableIdOrVt::Table),
         Plan::IndexJoin { l, .. } => {
             let (_, key) = joined_scan(p)?;
             if !filtered.contains(&key) {
@@ -1652,6 +1706,17 @@ fn build_with_balance_hash<'a>(
             build(input),
             tree_sort_keys(input, keys).unwrap_or_else(|| keys.clone()),
         )),
+        Plan::Portion {
+            fast,
+            slow,
+            keys,
+            n,
+        } => Box::new(crate::ops::portion::Portion::new(
+            build(fast),
+            build(slow),
+            keys.clone(),
+            usize::try_from(*n).unwrap_or(usize::MAX),
+        )),
         Plan::TopN { input, keys, n } if *n > 0 => Box::new(Limit::new(
             Box::new(Sort::new(
                 build(input),
@@ -1967,6 +2032,10 @@ impl Plan {
             Plan::Sort { input, .. } => {
                 kids = vec![input];
                 "sort".to_string()
+            }
+            Plan::Portion { fast, n, .. } => {
+                kids = vec![fast];
+                format!("portion {n}")
             }
             Plan::TopN { input, n, .. } => {
                 kids = vec![input];

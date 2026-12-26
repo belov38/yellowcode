@@ -22,6 +22,8 @@ pub(crate) struct Node {
     iid: Cell<i32>,
     notifications: Cell<u32>,
     tracked_structures: RefCell<Vec<(&'static str, ObjRef)>>,
+    main: RefCell<Option<Rc<Node>>>,
+    fresh: Cell<bool>,
 }
 
 struct TrackedStructure {
@@ -276,12 +278,17 @@ fn build(id: &str, parent: Option<&Rc<Node>>) -> Option<ObjRef> {
         iid: Cell::new(0),
         notifications: Cell::new(0),
         tracked_structures: RefCell::new(Vec::new()),
+        main: RefCell::new(None),
+        fresh: Cell::new(false),
     });
     let mut props = Vec::with_capacity(spec.props.len());
     for p in spec.props {
         props.push((p.en, initial(p.en, &p.init, &node)));
     }
     *node.props.borrow_mut() = props;
+    if let Some(user) = node.child("UserSettings") {
+        user.fresh.set(true);
+    }
     if !spec.predefined.is_empty() {
         let coll = node.get_prop("Items").and_then(|v| rc_of(&v));
         if let Some(coll) = coll {
@@ -379,7 +386,9 @@ impl Node {
     fn put(&self, en: &'static str, v: Value) {
         let mut props = self.props.borrow_mut();
         if en == "Value" {
-            props.retain(|(n, _)| *n != VALUE_UNKNOWN && *n != crate::xml::VALUE_RAW);
+            props.retain(|(n, _)| {
+                *n != VALUE_UNKNOWN && *n != EMPTY_UNKNOWN && *n != crate::xml::VALUE_RAW
+            });
         }
         match props.iter_mut().find(|(n, _)| *n == en) {
             Some(slot) => slot.1 = v,
@@ -581,6 +590,8 @@ impl Node {
             iid: Cell::new(self.iid.get()),
             notifications: Cell::new(0),
             tracked_structures: RefCell::new(Vec::new()),
+            main: RefCell::new(None),
+            fresh: Cell::new(self.fresh.get()),
         });
         let tracked = self.tracked_structures.borrow();
         let props: Vec<(&'static str, Value)> = self
@@ -714,6 +725,12 @@ impl HostObject for Node {
             return Err(refuse("ДоступныеПоля: доступные поля по схеме").into());
         }
         if en == "FilterAvailableFields" && self.spec.id == "DataCompositionFilter" {
+            if self.user.get() {
+                return match self.user_source() {
+                    Some(source) => source.get(ex, m),
+                    None => Ok(Value::Undefined),
+                };
+            }
             let mut cur = self.parent.borrow().upgrade();
             while let Some(n) = cur {
                 if n.spec.id == "DataCompositionSettings"
@@ -722,6 +739,9 @@ impl HostObject for Node {
                     return Ok(af);
                 }
                 cur = n.parent.borrow().upgrade();
+            }
+            if self.parent.borrow().upgrade().is_none() {
+                return Ok(Value::Undefined);
             }
         }
         if en == "AvailableParameters"
@@ -773,7 +793,10 @@ impl HostObject for Node {
             )
             .into());
         }
-        if en == "UserSettings" && matches!(self.get_prop(en), Some(Value::Undefined)) {
+        if en == "UserSettings"
+            && (matches!(self.get_prop(en), Some(Value::Undefined))
+                || self.child(en).is_some_and(|u| u.fresh.get()))
+        {
             let me = self
                 .me
                 .upgrade()
@@ -968,6 +991,7 @@ impl HostObject for Node {
         match en {
             "GetIDByObject" => me.get_id_by_object(ex, args.first()),
             "GetObjectByID" => me.get_object_by_id(ex, args.first()),
+            "GetMainSettingsByUserSettingID" => me.main_settings_by_id(ex, args.first()),
             "HasItemSelection" => has_item_selection(ex, args.first()),
             "HasItemFilter" => has_item_filter(ex, args.first()),
             "HasItemOrder" => has_item_order(ex, args.first()),
@@ -1098,7 +1122,7 @@ impl HostObject for Node {
                     .ok_or_else(|| type_mismatch(1))?;
                 let copy = src.deep_copy(Some(&me));
                 if let Some(source) = self.get_prop(SOURCE_PROP) {
-                    add_schema_params(&copy, &source);
+                    add_schema_params(ex, &copy, &source);
                     copy.put(AVAIL_SOURCE, source);
                 }
                 self.put("Settings", Value::Object(copy));
@@ -1143,7 +1167,15 @@ impl HostObject for Node {
                 };
                 let user_too = restore_mode != restore::Mode::Disable || from_8_3_13;
                 let probe = settings.deep_copy(None);
-                let user_item = restore::restore(ex, &probe, &schema, restore_mode)?.user_item;
+                let probe_mode = if user_too
+                    && restore_mode == restore::Mode::Disable
+                    && self.child("UserSettings").is_some_and(|u| has_content(&u))
+                {
+                    restore::Mode::RemoveUnknown
+                } else {
+                    restore_mode
+                };
+                let user_item = restore::restore(ex, &probe, &schema, probe_mode)?.user_item;
                 if user_too && user_item {
                     return Err(refuse(
                         "Восстановить: элемент с пользовательской настройкой над недоступным полем",
@@ -1152,6 +1184,35 @@ impl HostObject for Node {
                 }
                 if restore::restore(ex, &settings, &schema, restore_mode)?.changed {
                     self.put(DIRTY_SETTINGS, Value::Bool(true));
+                }
+                if user_too && let Some(user) = self.child("UserSettings") {
+                    let user_mode = if restore_mode == restore::Mode::Remove {
+                        restore::Mode::Remove
+                    } else {
+                        restore::Mode::RemoveUnknown
+                    };
+                    if user_mode == restore::Mode::RemoveUnknown {
+                        let ids: Vec<String> = user
+                            .child("Items")
+                            .map(|c| c.items_rc())
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|n| user_id(n))
+                            .map(|id| bsl_prim::fold_name(&id))
+                            .collect();
+                        let paired: Vec<Rc<Node>> = user_setting_sources(&settings)
+                            .into_iter()
+                            .filter(|n| {
+                                user_id(n).is_some_and(|id| ids.contains(&bsl_prim::fold_name(&id)))
+                            })
+                            .collect();
+                        if restore::restore_each(ex, &paired, &schema, user_mode, true)? {
+                            self.put(DIRTY_SETTINGS, Value::Bool(true));
+                        }
+                    }
+                    if restore::restore_user(ex, &user, &schema, user_mode)? {
+                        self.put(DIRTY_USER, Value::Bool(true));
+                    }
                 }
                 self.notify();
                 Ok(Value::Undefined)
@@ -1205,10 +1266,12 @@ impl HostObject for Node {
                         .retain(|(n, _)| *n != AVAILABLE_EMPTY);
                 }
                 if let Some(settings) = self.child("Settings") {
-                    add_schema_params(&settings, &v);
+                    add_schema_params(ex, &settings, &v);
                     settings.put(AVAIL_SOURCE, v.clone());
                 }
-                self.put("UserSettings", Value::Undefined);
+                if !self.child("UserSettings").is_some_and(|u| has_content(&u)) {
+                    self.put("UserSettings", Value::Undefined);
+                }
                 self.put(SOURCE_PROP, v);
                 self.put(DIRTY_SOURCE, Value::Bool(true));
                 Ok(Value::Undefined)
@@ -1225,7 +1288,7 @@ impl HostObject for Node {
                     )
                     .into());
                 };
-                let dest = match self.get_prop("UserSettings").and_then(|u| rc_of(&u)) {
+                let dest = match self.child("UserSettings").filter(|u| !u.fresh.get()) {
                     Some(u) => u,
                     None => {
                         let settings = self
@@ -1298,28 +1361,7 @@ impl HostObject for Node {
                                 }
                             }
                         }
-                        "DataCompositionFilter"
-                        | "DataCompositionOrder"
-                        | "DataCompositionSelectedFields"
-                        | "DataCompositionConditionalAppearance" => {
-                            if let (Some(sc), Some(dc)) = (u.child("Items"), t.child("Items")) {
-                                let copies: Vec<Value> = sc
-                                    .items_rc()
-                                    .iter()
-                                    .map(|it| Value::Object(it.deep_copy(Some(&dc))))
-                                    .collect();
-                                *dc.items.borrow_mut() = copies;
-                            }
-                        }
-                        "DataCompositionSettingStructureItemCollection" => {
-                            let copies: Vec<Value> = u
-                                .items_rc()
-                                .iter()
-                                .map(|it| Value::Object(it.deep_copy(Some(t))))
-                                .collect();
-                            *t.items.borrow_mut() = copies;
-                        }
-                        _ => {}
+                        _ => take_content(t, u),
                     }
                 }
                 self.notify();
@@ -1562,6 +1604,7 @@ pub(crate) const AVAILABLE_UNREAD: &str = "\u{0}available values unread";
 const NAMED_BASE: u32 = 0x4000_0000;
 pub(crate) const VALUE_UNKNOWN: &str = "\u{0}value unknown";
 pub(crate) const INITIAL_VALUE: &str = "\u{0}initial value";
+const EMPTY_UNKNOWN: &str = "\u{0}empty value unknown";
 pub(crate) const NESTED_VALUES: &str = "\u{0}nested parameter values";
 pub(crate) const NESTED_RAW: &str = "\u{0}nested parameter raw values";
 const WRONG_SOURCE: (&str, &str) = (
@@ -1668,13 +1711,14 @@ const APPEARANCE_EN: &[(&str, &str)] = &[
     ("Picture", "Картинка"),
 ];
 
-fn add_schema_params(settings: &Rc<Node>, source: &Value) {
-    let Some(params) = node_of(source)
-        .and_then(|s| s.child(SCHEMA_PROP))
-        .and_then(|schema| schema.child("Parameters"))
-    else {
+fn add_schema_params(ex: &mut Execution, settings: &Rc<Node>, source: &Value) {
+    let Some(schema) = node_of(source).and_then(|s| s.child(SCHEMA_PROP)) else {
         return;
     };
+    let Some(params) = schema.child("Parameters") else {
+        return;
+    };
+    let mut empty = crate::avail::Empty::new(&schema, too_deep(&Value::Object(schema.clone())));
     let Some(items) = settings
         .child("DataParameters")
         .and_then(|values| values.child("Items"))
@@ -1689,6 +1733,13 @@ fn add_schema_params(settings: &Rc<Node>, source: &Value) {
         };
         let name = name.to_string_lossy();
         if let Some(it) = param_in(&old, &name) {
+            if matches!(p.get_prop("ValueListAllowed"), Some(Value::Bool(true)))
+                && let Some(n) = node_of(&it)
+                && n.get_prop(crate::xml::VALUE_RAW).is_none()
+                && let Some(list) = as_list(n.get_prop("Value"))
+            {
+                n.put("Value", list);
+            }
             out.push(it);
             continue;
         }
@@ -1698,9 +1749,24 @@ fn add_schema_params(settings: &Rc<Node>, source: &Value) {
         let v = Value::Object(o);
         if let Some(n) = node_of(&v) {
             n.put("Parameter", crate::field::new_parameter(&name));
-            let value = p.get_prop("Value").unwrap_or(Value::Undefined);
-            n.put("Value", value.clone());
-            n.put(INITIAL_VALUE, value);
+            let value = match p.get_prop("Value") {
+                None | Some(Value::Undefined | Value::Null) => empty.of(ex, &p),
+                v if matches!(p.get_prop("ValueListAllowed"), Some(Value::Bool(true))) => {
+                    as_list(v.clone()).or(v)
+                }
+                v => v,
+            };
+            let known = value.is_some();
+            let value = value.unwrap_or(Value::Undefined);
+            let initial = match bsl_stdlib::value_list_items(&value) {
+                Some(items) => bsl_stdlib::new_value_list(items),
+                None => value.clone(),
+            };
+            n.put("Value", value);
+            n.put(INITIAL_VALUE, initial);
+            if !known {
+                n.put(EMPTY_UNKNOWN, Value::Bool(true));
+            }
         }
         out.push(v);
     }
@@ -1710,6 +1776,75 @@ fn add_schema_params(settings: &Rc<Node>, source: &Value) {
         }
     }
     *items.items.borrow_mut() = out;
+}
+
+pub(crate) fn empty_unknown(item: &Value) -> bool {
+    node_of(item).is_some_and(|n| n.get_prop(EMPTY_UNKNOWN).is_some())
+}
+
+pub(crate) fn as_list(value: Option<Value>) -> Option<Value> {
+    match value {
+        None | Some(Value::Undefined | Value::Null) => Some(bsl_stdlib::new_value_list(Vec::new())),
+        Some(v) if bsl_stdlib::value_list_items(&v).is_some() => None,
+        Some(v) => Some(bsl_stdlib::new_value_list(vec![(v, String::new(), false)])),
+    }
+}
+
+const MAX_NODE_DEPTH: usize = 1024;
+
+pub(crate) fn too_deep(root: &Value) -> bool {
+    let Some(root) = rc_of(root) else {
+        return false;
+    };
+    let mut rest = vec![(root, 0)];
+    while let Some((n, depth)) = rest.pop() {
+        if depth > MAX_NODE_DEPTH {
+            return true;
+        }
+        for v in n.items.borrow().iter() {
+            rest.extend(rc_of(v).map(|c| (c, depth + 1)));
+        }
+        for (name, v) in n.props.borrow().iter() {
+            if *name != AVAIL_SOURCE {
+                rest.extend(rc_of(v).map(|c| (c, depth + 1)));
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn without_fields_off(
+    ex: &mut Execution,
+    schema: &Value,
+    settings: Value,
+) -> CallResult<Value> {
+    let (Some(schema), Some(own)) = (rc_of(schema), rc_of(&settings)) else {
+        return Ok(settings);
+    };
+    let copy = own.deep_copy(None);
+    if restore::restore(ex, &copy, &schema, restore::Mode::Remove)?.changed {
+        return Ok(Value::Object(copy));
+    }
+    Ok(settings)
+}
+
+pub(crate) fn has_source(settings: &Value) -> bool {
+    node_of(settings).is_some_and(|n| n.get_prop(AVAIL_SOURCE).is_some())
+}
+
+pub(crate) fn is_initial(value: &Value, initial: &Value) -> bool {
+    match (
+        bsl_stdlib::value_list_items(value),
+        bsl_stdlib::value_list_items(initial),
+    ) {
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(&b)
+                    .all(|((v, p, c), (w, q, d))| bsl_vm::ops::equal(v, w) && p == q && c == d)
+        }
+        _ => bsl_vm::ops::equal(value, initial),
+    }
 }
 
 fn user_id(n: &Node) -> Option<String> {
@@ -1920,6 +2055,93 @@ fn with_user_setting_id(n: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
     }
 }
 
+fn nested_with_id(n: &Rc<Node>, id: &str, out: &mut Vec<Rc<Node>>) {
+    let Some(items) = n.child("Items") else {
+        return;
+    };
+    for it in items.items_rc() {
+        if user_id(&it).as_deref() == Some(id) {
+            out.push(it.clone());
+        }
+        nested_with_id(&it, id, out);
+    }
+}
+
+fn main_with_id(n: &Rc<Node>, key: &str, schema: Option<&Node>, out: &mut Vec<Rc<Node>>) {
+    let id = user_id(n);
+    if n.spec.key == "DataCompositionSettingsParameterValue"
+        && let Some(name) = n
+            .get_prop("Parameter")
+            .and_then(|p| crate::field::path_of(&p, crate::field::Kind::Parameter))
+        && let Some(schema) = schema
+        && crate::avail::hidden_param(schema, &name)
+    {
+        return;
+    }
+    if id.as_deref().is_some_and(|i| bsl_prim::fold_name(i) == key) {
+        out.push(n.clone());
+    }
+    let (parts, skipped): (&[&str], bool) = match n.spec.id {
+        "DataCompositionSettings" => (
+            &[
+                "DataParameters",
+                "Selection",
+                "Filter",
+                "Order",
+                "ConditionalAppearance",
+                "OutputParameters",
+                "Structure",
+            ],
+            false,
+        ),
+        "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionChartGroup" => (
+            &[
+                "Selection",
+                "Filter",
+                "Order",
+                "ConditionalAppearance",
+                "OutputParameters",
+                "Structure",
+            ],
+            true,
+        ),
+        "DataCompositionTable" => (
+            &[
+                "Selection",
+                "ConditionalAppearance",
+                "OutputParameters",
+                "Rows",
+                "Columns",
+            ],
+            true,
+        ),
+        "DataCompositionChart" => (
+            &[
+                "Selection",
+                "ConditionalAppearance",
+                "OutputParameters",
+                "Points",
+                "Series",
+            ],
+            true,
+        ),
+        "DataCompositionFilterItemGroup" => (&["Items"], true),
+        "DataCompositionConditionalAppearanceItem" => (&[], false),
+        _ => (&["Items", NESTED_VALUES], false),
+    };
+    if skipped && id.is_none() && !is_used(n) {
+        return;
+    }
+    for part in parts {
+        if let Some(c) = n.child(part) {
+            main_with_id(&c, key, schema, out);
+        }
+    }
+    for it in n.items_rc() {
+        main_with_id(&it, key, schema, out);
+    }
+}
+
 fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node>> {
     let all_sources = user_setting_sources(settings);
     let mut all = Vec::new();
@@ -1938,6 +2160,7 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
     let user = build("DataCompositionUserSettings", Some(composer))
         .and_then(|o| rc_of_obj(&o))
         .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+    *user.main.borrow_mut() = Some(settings.clone());
     let coll = user
         .child("Items")
         .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
@@ -2046,10 +2269,10 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
             }
             _ => s.deep_copy(Some(&coll)),
         };
-        if s.spec.id == "DataCompositionFilter"
+        if is_content(&copy)
             && let Some(items) = copy.child("Items")
         {
-            items.items.borrow_mut().clear();
+            items.items.borrow_mut().retain(|v| !stays(v));
         }
         copy.user.set(true);
         if copy.spec_prop("ViewMode").is_some() {
@@ -2060,39 +2283,129 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
     Ok(user)
 }
 
+fn is_group(n: &Node) -> bool {
+    matches!(
+        n.spec.id,
+        "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionChartGroup"
+    )
+}
+
+fn group_fields(g: &Node) -> Vec<Rc<Node>> {
+    g.child("GroupFields")
+        .and_then(|f| f.child("Items"))
+        .map(|c| c.items_rc())
+        .unwrap_or_default()
+}
+
+fn state_of(n: &Node) -> &'static str {
+    n.get_prop("State")
+        .and_then(|v| bsl_stdlib::enums::as_enum_value(&v).map(|e| e.name_en()))
+        .unwrap_or("Enabled")
+}
+
+fn is_deleted(n: &Node) -> bool {
+    state_of(n) == "DeletedByUser"
+}
+
+fn chain_group(coll: &Rc<Node>) -> Option<Rc<Node>> {
+    let items = coll.items_rc();
+    let [one] = items.as_slice() else {
+        return None;
+    };
+    let nested = one
+        .child("Structure")
+        .is_some_and(|c| user_id(&c).is_some());
+    (is_group(one)
+        && is_used(one)
+        && user_id(one).is_none()
+        && !nested
+        && group_fields(one).iter().any(|f| is_used(f)))
+    .then(|| one.clone())
+}
+
+fn chain_groups(from: &Rc<Node>) -> Vec<Rc<Node>> {
+    let mut out = Vec::new();
+    let mut next = chain_group(from);
+    while let Some(g) = next {
+        next = g.child("Structure").and_then(|c| chain_group(&c));
+        if !is_deleted(&g) {
+            out.push(g);
+        }
+    }
+    out
+}
+
 fn flat_groups(from: &Rc<Node>, to: &Rc<Node>) -> CallResult<()> {
-    for it in from.items_rc() {
-        if !matches!(
-            it.spec.id,
-            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionChartGroup"
-        ) {
-            return Err(refuse(&format!(
-                "ПользовательскиеНастройки: элемент структуры {} в пользовательской настройке структуры",
-                it.spec.id
-            ))
-            .into());
-        }
-        if user_id(&it).is_some() {
-            continue;
-        }
+    for it in chain_groups(from) {
         let group = build("DataCompositionGroup", Some(to))
             .and_then(|o| rc_of_obj(&o))
             .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
-        if let (Some(src), Some(dst)) = (
-            it.child("GroupFields").and_then(|g| g.child("Items")),
-            group.child("GroupFields").and_then(|g| g.child("Items")),
-        ) {
-            for f in src.items_rc() {
+        for prop in ["Name", "ViewMode", "State"] {
+            if let Some(v) = it.get_prop(prop) {
+                group.put(prop, v);
+            }
+        }
+        for part in ["Selection", "Filter", "Order", "ConditionalAppearance"] {
+            if let (Some(src), Some(dst)) = (it.child(part), group.child(part))
+                && user_id(&src).is_some()
+                && let Some(id) = src.get_prop("UserSettingID")
+            {
+                dst.put("UserSettingID", id);
+            }
+        }
+        if let Some(dst) = group.child("GroupFields").and_then(|g| g.child("Items")) {
+            for f in group_fields(&it) {
                 let c = f.deep_copy(Some(&dst));
                 dst.items.borrow_mut().push(Value::Object(c));
             }
         }
         to.items.borrow_mut().push(Value::Object(group));
-        if let Some(inner) = it.child("Structure") {
-            flat_groups(&inner, to)?;
-        }
     }
     Ok(())
+}
+
+pub(crate) fn without_deleted_groups(settings: &Value) -> Value {
+    fn parts(n: &Node) -> impl Iterator<Item = Rc<Node>> + '_ {
+        ["Structure", "Rows", "Columns", "Points", "Series"]
+            .into_iter()
+            .filter_map(|p| n.child(p))
+    }
+    fn any(coll: &Node) -> bool {
+        coll.items_rc()
+            .iter()
+            .any(|it| state_of(it) != "Enabled" || parts(it).any(|c| any(&c)))
+    }
+    fn lift(coll: &Rc<Node>) {
+        for it in coll.items_rc() {
+            for c in parts(&it) {
+                lift(&c);
+            }
+        }
+        let items = std::mem::take(&mut *coll.items.borrow_mut());
+        for v in items {
+            match rc_of(&v).filter(|n| state_of(n) != "Enabled") {
+                Some(n) => {
+                    if let Some(inner) = n.child("Structure") {
+                        move_items(&inner, coll);
+                    }
+                }
+                None => coll.items.borrow_mut().push(v),
+            }
+        }
+    }
+    let Some(root) = rc_of(settings).and_then(|n| n.child("Structure")) else {
+        return settings.clone();
+    };
+    if !any(&root) {
+        return settings.clone();
+    }
+    let Some(copy) = rc_of(settings).map(|n| n.deep_copy(None)) else {
+        return settings.clone();
+    };
+    if let Some(root) = copy.child("Structure") {
+        lift(&root);
+    }
+    Value::Object(copy)
 }
 
 pub fn apply_user_settings_xml(ex: &mut Execution, composer: &Value, xml: &str) -> CallResult<()> {
@@ -2102,6 +2415,11 @@ pub fn apply_user_settings_xml(ex: &mut Execution, composer: &Value, xml: &str) 
     };
     let items = user
         .child("Items")
+        .map(|c| c.items_rc())
+        .unwrap_or_default();
+    let given = crate::xml::user_settings_from_xml(ex, xml.as_bytes())?;
+    let given = rc_of(&given)
+        .and_then(|n| n.child("Items"))
         .map(|c| c.items_rc())
         .unwrap_or_default();
     for u in crate::xml::user_items(ex, xml)? {
@@ -2144,7 +2462,14 @@ pub fn apply_user_settings_xml(ex: &mut Execution, composer: &Value, xml: &str) 
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(g) = given
+                    .iter()
+                    .find(|g| user_id(g).as_deref() == Some(u.id.as_str()))
+                {
+                    take_content(t, g);
+                }
+            }
         }
     }
     Ok(())
@@ -2202,6 +2527,32 @@ pub fn composer_notifications(composer: &Value) -> u32 {
         .map_or(0, |n| n.notifications.get())
 }
 
+pub fn new_data_set_fields() -> Value {
+    build("DataCompositionSchemaDataSetFields", None).map_or(Value::Undefined, Value::Object)
+}
+
+pub fn data_set_fields_notifications(fields: &Value) -> u32 {
+    node_of(fields).map_or(0, |n| n.notifications.get())
+}
+
+pub fn data_set_fields_matter(fields: &Value) -> bool {
+    let Some(n) = node_of(fields) else {
+        return false;
+    };
+    let items: Vec<Rc<Node>> = n.items.borrow().iter().filter_map(rc_of).collect();
+    items.iter().any(|f| {
+        let named = matches!(f.get_prop("Field"), Some(Value::String(s)) if !s.to_string_lossy().is_empty());
+        let restricted = ["UseRestriction", "AttributeUseRestriction"].iter().any(|r| {
+            f.child(r).is_some_and(|r| {
+                ["Field", "Condition", "Group", "Order"]
+                    .iter()
+                    .any(|p| matches!(r.get_prop(p), Some(Value::Bool(true))))
+            })
+        });
+        named || restricted
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComposerChanges {
     pub settings: bool,
@@ -2256,8 +2607,348 @@ impl Node {
     }
 }
 
+fn holds_user_id(v: &Value) -> bool {
+    rc_of(v).is_some_and(|n| {
+        user_id(&n).is_some()
+            || n.child("Items")
+                .is_some_and(|c| c.items.borrow().iter().any(holds_user_id))
+    })
+}
+
+fn has_content(user: &Rc<Node>) -> bool {
+    user.child("Items")
+        .is_some_and(|c| !c.items.borrow().is_empty())
+        || user
+            .get_prop("AdditionalProperties")
+            .and_then(|v| bsl_stdlib::structure_fields(&v))
+            .is_some_and(|f| !f.is_empty())
+}
+
+fn is_presented(n: &Node) -> bool {
+    match n.get_prop("Presentation") {
+        None | Some(Value::Undefined) => false,
+        Some(Value::String(p)) => !p.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn is_hidden(n: &Node) -> bool {
+    n.get_prop("ViewMode").is_some_and(|v| {
+        bsl_stdlib::enums::as_enum_value(&v).is_some_and(|e| e.name_en() == "Inaccessible")
+    })
+}
+
+fn stays(v: &Value) -> bool {
+    holds_user_id(v) || rc_of(v).is_some_and(|n| is_hidden(&n))
+}
+
+fn is_content(n: &Node) -> bool {
+    matches!(
+        n.spec.id,
+        "DataCompositionFilter"
+            | "DataCompositionOrder"
+            | "DataCompositionSelectedFields"
+            | "DataCompositionConditionalAppearance"
+    )
+}
+
+fn content_of(n: &Rc<Node>) -> Rc<Node> {
+    n.child("Items").unwrap_or_else(|| n.clone())
+}
+
+fn take_content(t: &Rc<Node>, u: &Rc<Node>) {
+    if t.spec.id == "DataCompositionConditionalAppearanceItem" && t.spec.id == u.spec.id {
+        if let Some(a) = u.child("Appearance") {
+            t.put("Appearance", Value::Object(a.deep_copy(Some(t))));
+        }
+        return;
+    }
+    if !(is_content(t) || t.spec.id == "DataCompositionSettingStructureItemCollection")
+        || t.spec.id != u.spec.id
+    {
+        return;
+    }
+    let (to, from) = (content_of(t), content_of(u));
+    let beside: Vec<String> = match t.parent.borrow().upgrade() {
+        Some(set) if t.spec.id == "DataCompositionConditionalAppearance" => set
+            .items_rc()
+            .iter()
+            .filter_map(|n| user_id(n))
+            .map(|id| bsl_prim::fold_name(&id))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let copies: Vec<Value> = from
+        .items_rc()
+        .iter()
+        .filter(|it| !user_id(it).is_some_and(|id| beside.contains(&bsl_prim::fold_name(&id))))
+        .map(|it| Value::Object(it.deep_copy(Some(&to))))
+        .collect();
+    *to.items.borrow_mut() = copies;
+}
+
+fn clear_user_ids(n: &Rc<Node>) {
+    if n.spec_prop("UserSettingID").is_some() {
+        n.put("UserSettingID", Value::from(""));
+    }
+    if n.spec_prop("UserSettingPresentation").is_some() {
+        n.put("UserSettingPresentation", Value::from(""));
+    }
+    if is_hidden(n)
+        && let Some(quick) = catalog_type("DataCompositionSettingsItemViewMode")
+            .and_then(|t| bsl_stdlib::enums::enum_value(t, "QuickAccess"))
+    {
+        n.put("ViewMode", quick);
+    }
+    if let Some(items) = n.child("Items") {
+        for it in items.items_rc() {
+            clear_user_ids(&it);
+        }
+    }
+}
+
+fn take_user_content(t: &Rc<Node>, u: &Rc<Node>) {
+    let (Some(to), Some(from)) = (t.child("Items"), u.child("Items")) else {
+        return;
+    };
+    to.items.borrow_mut().retain(stays);
+    let kept = to.items_rc();
+    let own: Vec<String> = kept
+        .iter()
+        .filter_map(|n| user_id(n))
+        .map(|id| bsl_prim::fold_name(&id))
+        .collect();
+    let hidden = t.spec.id != "DataCompositionFilter" && kept.iter().any(|n| is_hidden(n));
+    let twice = |n: &Rc<Node>| {
+        (hidden && is_hidden(n))
+            || (t.spec.id == "DataCompositionConditionalAppearance"
+                && user_id(n).is_some_and(|id| own.contains(&bsl_prim::fold_name(&id))))
+    };
+    let mut given = Vec::new();
+    for it in from.items_rc() {
+        if twice(&it) {
+            continue;
+        }
+        let c = it.deep_copy(Some(&to));
+        clear_user_ids(&c);
+        given.push(Value::Object(c));
+    }
+    let mut items = to.items.borrow_mut();
+    if t.spec.id == "DataCompositionOrder" {
+        given.append(&mut items);
+        *items = given;
+    } else {
+        items.append(&mut given);
+    }
+}
+
+fn group_key(g: &Node) -> CallResult<Option<Vec<String>>> {
+    let fields = group_fields(g);
+    let used = fields.iter().filter(|f| is_used(f)).count();
+    if used == 0 {
+        return Ok(None);
+    }
+    fields
+        .iter()
+        .map(|f| {
+            f.get_prop("Field")
+                .and_then(|v| crate::field::path_of(&v, crate::field::Kind::Field))
+                .map(|p| bsl_prim::fold_name(&p))
+                .ok_or_else(|| changed_structure("элемент группировки не поле").into())
+        })
+        .collect::<CallResult<Vec<_>>>()
+        .map(|mut key| {
+            key.sort();
+            Some(key)
+        })
+}
+
+fn changed_structure(why: &str) -> HostError {
+    refuse(&format!(
+        "ПолучитьНастройки: группировки изменены в пользовательских настройках, {why}"
+    ))
+}
+
+fn move_items(from: &Rc<Node>, to: &Rc<Node>) {
+    let items = std::mem::take(&mut *from.items.borrow_mut());
+    for v in items {
+        if let Some(n) = rc_of(&v) {
+            *n.parent.borrow_mut() = Rc::downgrade(to);
+        }
+        to.items.borrow_mut().push(v);
+    }
+}
+
+fn same_fields(a: &Rc<Node>, b: &Rc<Node>) -> bool {
+    let path = |f: &Rc<Node>| {
+        f.get_prop("Field")
+            .and_then(|v| crate::field::path_of(&v, crate::field::Kind::Field))
+            .map(|p| bsl_prim::fold_name(&p))
+    };
+    let (a, b) = (group_fields(a), group_fields(b));
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| path(x) == path(y) && is_used(x) == is_used(y))
+}
+
+fn same_grouping(a: &Node, b: &Node) -> bool {
+    let bound = |f: &Node, p: &str| match f.get_prop(p) {
+        None | Some(Value::Undefined) => Some(bsl_prim::BslDate::EMPTY),
+        Some(Value::Date(d)) => Some(d),
+        Some(_) => None,
+    };
+    let kind = |f: &Node, p: &str| {
+        f.get_prop(p)
+            .and_then(|v| bsl_stdlib::enums::as_enum_value(&v).map(|e| e.name_en()))
+    };
+    let (x, y) = (group_fields(a), group_fields(b));
+    x.iter().zip(&y).all(|(x, y)| {
+        ["GroupType", "AdditionType"]
+            .iter()
+            .all(|p| kind(x, p) == kind(y, p))
+            && ["BeginOfPeriod", "EndOfPeriod"]
+                .iter()
+                .all(|p| bound(x, p).is_some() && bound(x, p) == bound(y, p))
+    })
+}
+
+fn same_groups(a: &[Rc<Node>], b: &[Rc<Node>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_fields(x, y))
+}
+
+fn has_deleted_groups(from: &Rc<Node>) -> bool {
+    let mut next = chain_group(from);
+    while let Some(g) = next {
+        if is_deleted(&g) {
+            return true;
+        }
+        next = g.child("Structure").and_then(|c| chain_group(&c));
+    }
+    false
+}
+
+fn changed_groups(t: &Rc<Node>, u: &Rc<Node>) -> CallResult<Option<Vec<Rc<Node>>>> {
+    let made = build("DataCompositionSettingStructureItemCollection", None)
+        .and_then(|o| rc_of_obj(&o))
+        .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+    flat_groups(t, &made)?;
+    let now: Vec<_> = content_of(u)
+        .items_rc()
+        .into_iter()
+        .filter(|g| !group_fields(g).is_empty())
+        .collect();
+    let was = made.items_rc();
+    let same = same_groups(&was, &now)
+        && was
+            .iter()
+            .zip(&now)
+            .all(|(a, b)| same_grouping(a, b) && state_of(a) == state_of(b))
+        && !has_deleted_groups(t);
+    Ok((!same).then_some(now))
+}
+
+fn group_for(g: &Rc<Node>, of: &Rc<Node>) -> CallResult<Rc<Node>> {
+    let id = match of.spec.id {
+        "DataCompositionTableStructureItemCollection" => "DataCompositionTableGroup",
+        "DataCompositionChartStructureItemCollection" => "DataCompositionChartGroup",
+        _ => "DataCompositionGroup",
+    };
+    let make = |id: &'static str, parent: &Rc<Node>| {
+        build(id, Some(parent))
+            .and_then(|o| rc_of_obj(&o))
+            .ok_or_else(|| changed_structure("группировка"))
+    };
+    let group = make(id, of)?;
+    take_group_fields(&group, g);
+    group.put("State", item_state(state_of(g))?);
+    for (part, auto) in [
+        ("Order", "DataCompositionAutoOrderItem"),
+        ("Selection", "DataCompositionAutoSelectedField"),
+    ] {
+        if let Some(items) = group.child(part).and_then(|p| p.child("Items")) {
+            let it = make(auto, &items)?;
+            items.items.borrow_mut().push(Value::Object(it));
+        }
+    }
+    Ok(group)
+}
+
+fn item_state(en: &str) -> CallResult<Value> {
+    Ok(catalog_type("DataCompositionSettingsItemState")
+        .and_then(|t| bsl_stdlib::enums::enum_value(t, en))
+        .ok_or_else(|| changed_structure("состояние"))?)
+}
+
+fn take_group_fields(to: &Rc<Node>, from: &Rc<Node>) {
+    let Some(items) = to.child("GroupFields").and_then(|f| f.child("Items")) else {
+        return;
+    };
+    let fields = group_fields(from)
+        .into_iter()
+        .map(|f| {
+            let c = f.deep_copy(Some(&items));
+            c.set_user(false);
+            Value::Object(c)
+        })
+        .collect();
+    *items.items.borrow_mut() = fields;
+}
+
+fn take_user_structure(t: &Rc<Node>, now: &[Rc<Node>]) -> CallResult<()> {
+    let mut left = chain_groups(t);
+    let mut level = t.clone();
+    for g in now {
+        if !is_group(g) {
+            return Err(changed_structure("элемент не группировка").into());
+        }
+        let Some(key) = group_key(g)? else {
+            continue;
+        };
+        let mut at = level.clone();
+        let mut found = None;
+        while let Some(one) = chain_group(&at) {
+            if group_key(&one)?.as_ref() == Some(&key) {
+                found = Some((at, one));
+                break;
+            }
+            let Some(inner) = one.child("Structure") else {
+                break;
+            };
+            at = inner;
+        }
+        let group = match found {
+            Some((at, one)) => {
+                left.retain(|n| !Rc::ptr_eq(n, &one));
+                at.items.borrow_mut().clear();
+                if let Some(inner) = one.child("Structure") {
+                    move_items(&inner, &at);
+                }
+                take_group_fields(&one, g);
+                one.put("State", item_state(state_of(g))?);
+                one
+            }
+            None => group_for(g, &level)?,
+        };
+        let inner = group
+            .child("Structure")
+            .ok_or_else(|| changed_structure("группировка без структуры"))?;
+        move_items(&level, &inner);
+        *group.parent.borrow_mut() = Rc::downgrade(&level);
+        level.items.borrow_mut().push(Value::Object(group.clone()));
+        level = inner;
+    }
+    let deleted = item_state("DeletedByUser")?;
+    for g in left {
+        g.put("State", deleted.clone());
+    }
+    Ok(())
+}
+
 fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
     let targets = user_setting_sources(copy);
+    let mut contents = Vec::new();
+    let mut structures = Vec::new();
     let items = user
         .child("Items")
         .map(|c| c.items_rc())
@@ -2271,6 +2962,12 @@ fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
             .iter()
             .filter(|t| user_id(t).is_some_and(|tid| bsl_prim::fold_name(&tid) == id_key))
         {
+            if t.spec.id == u.spec.id && is_content(t) {
+                contents.push((t.clone(), u.clone()));
+            }
+            if u.spec.id == "DataCompositionSettingStructureItemCollection" {
+                structures.push((t.clone(), u.clone()));
+            }
             let value = match t.spec.key {
                 "DataCompositionFilterItem" => "RightValue",
                 "DataCompositionSettingsParameterValue" | "OutputParameterValue" => "Value",
@@ -2288,12 +2985,9 @@ fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
                     if let Some(v) = u.get_prop("Use") {
                         t.put("Use", v);
                     }
-                    let shown = match t.get_prop("Presentation") {
-                        None | Some(Value::Undefined) => false,
-                        Some(Value::String(p)) => !p.is_empty(),
-                        Some(_) => true,
-                    };
-                    if !shown && let Some(a) = u.child("Appearance") {
+                    if !is_presented(t)
+                        && let Some(a) = u.child("Appearance")
+                    {
                         t.put("Appearance", Value::Object(a.deep_copy(Some(t))));
                     }
                     continue;
@@ -2309,10 +3003,14 @@ fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
                     continue;
                 }
             };
-            for en in ["Use", value] {
-                if let Some(v) = u.get_prop(en) {
-                    t.put(en, v);
-                }
+            if let Some(v) = u.get_prop("Use") {
+                t.put("Use", v);
+            }
+            if t.spec.id == "DataCompositionFilterItem" && is_presented(t) {
+                continue;
+            }
+            if let Some(v) = u.get_prop(value) {
+                t.put(value, v);
             }
             if t.spec.id == "DataCompositionFilterItem"
                 && let Some(ct) = u.get_prop("ComparisonType")
@@ -2320,6 +3018,18 @@ fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
                 t.put("ComparisonType", ct);
             }
         }
+    }
+    for (t, u) in contents {
+        take_user_content(&t, &u);
+    }
+    let mut changed = Vec::new();
+    for (t, u) in structures {
+        if let Some(now) = changed_groups(&t, &u)? {
+            changed.push((t, now));
+        }
+    }
+    for (t, now) in changed {
+        take_user_structure(&t, &now)?;
     }
     Ok(())
 }
@@ -2396,6 +3106,19 @@ impl Node {
         }
         match en {
             "Use" | "RightValue" | "Value" | "UserSettingID" | "ViewMode" => Ok(()),
+            "FilterAvailableFields" if !write && self.spec.id == "DataCompositionFilter" => Ok(()),
+            "Items"
+                if !write
+                    && matches!(
+                        self.spec.id,
+                        "DataCompositionFilter"
+                            | "DataCompositionOrder"
+                            | "DataCompositionSelectedFields"
+                            | "DataCompositionConditionalAppearance"
+                    ) =>
+            {
+                Ok(())
+            }
             "ComparisonType" | "Parameter" if !write => Ok(()),
             "Appearance"
                 if !write && self.spec.id == "DataCompositionConditionalAppearanceItem" =>
@@ -2408,6 +3131,21 @@ impl Node {
             )
             .into()),
         }
+    }
+
+    fn user_source(&self) -> Option<Rc<Node>> {
+        let id = bsl_prim::fold_name(&user_id(self)?);
+        let mut cur = self.parent.borrow().upgrade();
+        while let Some(n) = cur {
+            if n.spec.id == "DataCompositionSettingsComposer" {
+                let settings = n.child("Settings")?;
+                return unique_user_setting_sources(&settings)
+                    .into_iter()
+                    .find(|s| user_id(s).is_some_and(|i| bsl_prim::fold_name(&i) == id));
+            }
+            cur = n.parent.borrow().upgrade();
+        }
+        None
     }
 
     fn get_id_by_object(
@@ -2469,6 +3207,44 @@ impl Node {
             _ => None,
         };
         Ok(path.map_or(Value::Undefined, |p| crate::id::new_id(&p)))
+    }
+
+    fn main_settings_by_id(
+        self: &Rc<Self>,
+        ex: &mut Execution,
+        arg: Option<&Arg>,
+    ) -> CallResult<Value> {
+        let v = arg_value(ex, arg)?;
+        let id = match crate::id::text_of(&v) {
+            Some(t) => t.to_string(),
+            None => bsl_stdlib::bind::arg_str(ex, Some(&Arg::Val(v)))?.to_string_lossy(),
+        };
+        let mut found = Vec::new();
+        if !id.is_empty() {
+            if let Some(items) = self.child("Items") {
+                for top in items.items_rc() {
+                    nested_with_id(&top, &id, &mut found);
+                }
+            }
+            let main = self.main.borrow().clone().or_else(|| {
+                let composer = self.parent.borrow().upgrade()?;
+                composer
+                    .child("UserSettings")
+                    .filter(|u| Rc::ptr_eq(u, self))?;
+                composer.child("Settings")
+            });
+            if let Some(main) = main {
+                let schema = main
+                    .get_prop(AVAIL_SOURCE)
+                    .and_then(|s| rc_of(&s))
+                    .and_then(|s| s.child(SCHEMA_PROP));
+                let key = bsl_prim::fold_name(&id);
+                main_with_id(&main, &key, schema.as_deref(), &mut found);
+            }
+        }
+        Ok(bsl_stdlib::new_array(
+            found.into_iter().map(|n| n.into_value()).collect(),
+        ))
     }
 
     fn get_object_by_id(

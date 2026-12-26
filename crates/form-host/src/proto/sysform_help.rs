@@ -1111,14 +1111,14 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
             }],
             collections: Vec::new(),
             trees: Vec::new(),
-        },
+        }
+        .into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
         added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,
@@ -1132,7 +1132,7 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
 
 pub(crate) fn call(text: &str) -> Result<String, QueryError> {
     let refuse = |what: &str| Err(QueryError::Unobserved(format!("{HELP_KEY}: {what}")));
-    let doc = roxmltree::Document::parse(text).map_err(|e| QueryError::Request(e.to_string()))?;
+    let doc = xml_tree::parse(text).map_err(|e| QueryError::Request(e.to_string()))?;
     let r = doc.root_element();
     let prm = child(r, "prm").ok_or_else(|| QueryError::Request("call: no prm".into()))?;
     if prm.attribute("name") != Some(CORRECT_OPENED) {
@@ -1234,7 +1234,7 @@ fn last_element_id() -> Result<i64, QueryError> {
     let cfg = md_model::Configuration::default();
     let elements = super::elements::elements(&cfg, &FORM.id())
         .map_err(|e| QueryError::Unobserved(format!("{HELP_KEY}: {e:?}")))?;
-    let doc = roxmltree::Document::parse(elements.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(elements.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Unobserved(format!("{HELP_KEY}: {e}")))?;
     doc.descendants()
         .filter_map(|n| n.attribute("id")?.parse::<i64>().ok())
@@ -1260,8 +1260,8 @@ fn hidden_pages_pre() -> Result<String, QueryError> {
         pictures: &pictures,
     };
     let layout = super::hippo::layouter(&elements, &form).map_err(fail)?;
-    let doc = roxmltree::Document::parse(layout.trim_start_matches('\u{feff}'))
-        .map_err(|e| fail(e.to_string()))?;
+    let doc =
+        xml_tree::parse(layout.trim_start_matches('\u{feff}')).map_err(|e| fail(e.to_string()))?;
     let mut inside: Vec<String> = Vec::new();
     let mut out = String::new();
     for n in doc.descendants().filter(|n| {

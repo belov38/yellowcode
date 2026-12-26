@@ -135,15 +135,22 @@ pub fn std_attrs(kind: ObjKind, b: &Behavior) -> Vec<StdAttr> {
             v.extend([S::DeletionMark, S::Predefined, S::Ref]);
         }
         ObjKind::ExchangePlan => {
-            v.push(S::ExchangeDate);
-            code_description(&mut v, b);
+            if b.exchange_date {
+                v.push(S::ExchangeDate);
+            }
             v.extend([
-                S::SentNo,
-                S::ReceivedNo,
-                S::DeletionMark,
-                S::Ref,
                 S::ThisNode,
+                S::ReceivedNo,
+                S::SentNo,
+                S::Ref,
+                S::DeletionMark,
             ]);
+            if b.description_length > 0 {
+                v.push(S::Description);
+            }
+            if b.code_length > 0 {
+                v.push(S::Code);
+            }
         }
         ObjKind::BusinessProcess => v.extend([
             S::HeadTask,

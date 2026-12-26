@@ -27,6 +27,14 @@ pub struct XdtoParseError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
+    DuplicateProperty {
+        ty: QName,
+        name: String,
+    },
+    InheritedProperty {
+        ty: QName,
+        name: String,
+    },
     Pattern {
         ty: QName,
         pattern: String,

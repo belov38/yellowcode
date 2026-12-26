@@ -1,5 +1,5 @@
 use super::{MdCtx, MdPath, not_implemented};
-use crate::model::ObjId;
+use crate::model::{ObjId, Uuid16};
 use bsl_vm::HostError;
 use md_model::{Child, ChildTag, MdObject, Prop, SubKind, SubObject, Value};
 
@@ -21,6 +21,10 @@ pub(super) fn command(cx: &MdCtx, obj: ObjId, index: usize) -> Option<&Child> {
         .children
         .get(index)
         .filter(|c| c.tag == ChildTag::Command && described(&c.name, &c.props))
+}
+
+pub(crate) fn command_id(cx: &MdCtx, obj: ObjId, index: usize) -> Option<Uuid16> {
+    command(cx, obj, index).map(|c| c.id)
 }
 
 pub(super) fn column(cx: &MdCtx, obj: ObjId, index: usize) -> Option<&Child> {

@@ -3,6 +3,7 @@ mod dataid;
 mod decode;
 mod manager;
 mod sep;
+pub(crate) use sep::is_conditionally_off;
 mod versions;
 
 pub(crate) use manager::register;
@@ -25,7 +26,7 @@ use md_model::Value as MdValue;
 use std::cell::RefCell;
 use std::ops::Bound;
 
-const VERSION_INT_MAX: u64 = 0x0fff_ffff;
+const VERSION_INT_DIGITS: usize = 18;
 
 const KEY_INT_MAX: u64 = 0x7fff_ffff;
 
@@ -735,7 +736,7 @@ impl<'a> Queue<'a> {
                 for fid in &columns {
                     let at = usize::from(fid.0);
                     let cell = row.get(at).ok_or("короткая строка")?;
-                    line.push(self.value(ti, at, cell)?);
+                    line.push(value_of(cell)?);
                 }
                 lines.push(line);
             }
@@ -815,7 +816,7 @@ impl<'a> Queue<'a> {
         self.sep
             .header_separators(self.app, self.def.id, self.main)?
             .into_iter()
-            .map(|(md, at, cell)| Ok((RefId::from_uuid(md).0, self.value(self.main, at, &cell)?)))
+            .map(|(md, _, cell)| Ok((RefId::from_uuid(md).0, value_of(&cell)?)))
             .collect()
     }
 
@@ -891,27 +892,9 @@ impl<'a> Queue<'a> {
                             .ok_or_else(|| "предопределённый элемент".into()),
                     };
                 }
-                self.value(self.main, at, cell)
+                value_of(cell)
             })
             .collect()
-    }
-
-    fn value(&self, ti: &TableInfo, at: usize, cell: &FieldValue) -> Result<Val, String> {
-        let document = self.def.kind == ObjKind::Document;
-        let catalog = self.def.kind == ObjKind::Catalog;
-        if (document || catalog)
-            && let FieldValue::Ref { table, id } = cell
-            && id.is_nil()
-        {
-            let single = ti.fields.get(at).is_some_and(|fi| {
-                fi.types.len() == 1 && fi.types.iter().all(|t| t.code == TypeCode::R)
-            });
-            if !single {
-                return Err("пустая ссылка составного типа".into());
-            }
-            return Ok(Val::EmptyRef { table: *table });
-        }
-        value_of(cell)
     }
 
     fn key(&self, row: &Row) -> Result<Vec<KeyValue>, String> {
@@ -1015,6 +998,23 @@ fn whole(n: &Numeric) -> Option<u64> {
     })
 }
 
+fn signed(n: &Numeric) -> Option<i64> {
+    if fractional(n) {
+        return None;
+    }
+    let (int, _) = n
+        .digits()
+        .split_at(n.digits().len().saturating_sub(n.scale() as usize));
+    let mut int = int.iter().skip_while(|d| **d == 0);
+    if int.clone().count() > VERSION_INT_DIGITS {
+        return None;
+    }
+    let v = int.try_fold(0i64, |acc, d| {
+        acc.checked_mul(10)?.checked_add(i64::from(*d))
+    })?;
+    Some(if n.is_negative() { -v } else { v })
+}
+
 fn number_text(n: &Numeric) -> String {
     let (int, frac) = n
         .digits()
@@ -1050,25 +1050,18 @@ fn value_of(cell: &FieldValue) -> Result<Val, String> {
     match cell {
         FieldValue::Bool(b) => Ok(Val::Bool(*b)),
         FieldValue::String(s) => Ok(Val::Str(s.clone())),
-        FieldValue::Number(n) if n.is_negative() && whole(n) != Some(0) && fractional(n) => {
-            Ok(Val::Decimal(number_text(n)))
-        }
-        FieldValue::Number(n) if n.is_negative() && whole(n) != Some(0) => {
-            Err(format!("отрицательное число {}", number_text(n)))
-        }
-        FieldValue::Number(n) => match whole(n) {
-            Some(v) if v > VERSION_INT_MAX => Err(format!(
-                "целое {v} в версии (наблюдены 0…{VERSION_INT_MAX})"
-            )),
-            Some(v) => Ok(Val::Int(v)),
-            None => Ok(Val::Decimal(number_text(n))),
-        },
+        FieldValue::Number(n) => Ok(match signed(n) {
+            Some(v) => Val::Int(v),
+            None => Val::Decimal(number_text(n)),
+        }),
+        FieldValue::Undefined => Ok(Val::Undefined),
         FieldValue::Date(d) if d.year != 0 => Ok(Val::Date(datetime_to_ticks(d))),
         FieldValue::Date(_) => Ok(Val::Date(0)),
         FieldValue::Ref { table, id } if !id.is_nil() => Ok(Val::Ref {
             id: id.0,
             table: *table,
         }),
+        FieldValue::Ref { table, .. } => Ok(Val::EmptyRef { table: *table }),
         FieldValue::Storage(b) if !b.is_empty() => Ok(Val::Storage(b.clone())),
         FieldValue::Storage(_) => Err("пустой блоб ХранилищеЗначения".into()),
         FieldValue::Uuid(u) => Ok(Val::Uuid(ibschema::values::RefId::from_uuid(*u).0)),

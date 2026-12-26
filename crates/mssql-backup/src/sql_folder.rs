@@ -118,6 +118,22 @@ pub fn source_columns(head: &TableHead) -> Result<Vec<Column>, Error> {
     Ok(columns)
 }
 
+pub fn folder_columns(
+    head: &TableHead,
+    types: crate::sql_catalog::ColumnTypes,
+) -> Result<Vec<Column>, Error> {
+    let mut columns = source_columns(head)?;
+    if types == crate::sql_catalog::ColumnTypes::Format82 {
+        columns.pop();
+        let size = columns
+            .get_mut(4)
+            .filter(|column| column.name.eq_ignore_ascii_case("DATASIZE"))
+            .ok_or(Error::Unsupported("unsupported folder layout"))?;
+        size.ty = ColType::N(10, 0);
+    }
+    Ok(columns)
+}
+
 pub fn write_sql_folder_multipart<W: Write>(
     writer: &mut DtWriter<W>,
     head: &TableHead,
@@ -125,7 +141,25 @@ pub fn write_sql_folder_multipart<W: Write>(
     input: impl Read,
     year_offset: i32,
 ) -> Result<u64, Error> {
-    write_folder_rows(writer, head, actual, |columns, consume| {
+    write_sql_folder_multipart_typed(
+        writer,
+        head,
+        actual,
+        input,
+        year_offset,
+        crate::sql_catalog::ColumnTypes::Current,
+    )
+}
+
+pub fn write_sql_folder_multipart_typed<W: Write>(
+    writer: &mut DtWriter<W>,
+    head: &TableHead,
+    actual: &[crate::sql_catalog::SqlColumn],
+    input: impl Read,
+    year_offset: i32,
+    types: crate::sql_catalog::ColumnTypes,
+) -> Result<u64, Error> {
+    write_folder_rows(writer, head, actual, types, |columns, consume| {
         crate::sql_rows::read_rows(input, MAX_ROW_BYTES, |row| {
             let values = crate::sql_json_row::convert_json_row(columns, row, year_offset)
                 .map_err(|e| e.to_string())?;
@@ -139,6 +173,7 @@ pub(crate) fn write_folder_rows<W: Write>(
     writer: &mut DtWriter<W>,
     head: &TableHead,
     actual: &[crate::sql_catalog::SqlColumn],
+    types: crate::sql_catalog::ColumnTypes,
     rows: impl FnOnce(
         &[Column],
         &mut dyn FnMut(Vec<ColumnValue>) -> Result<(), String>,
@@ -176,17 +211,21 @@ pub(crate) fn write_folder_rows<W: Write>(
         }
         writer.row(&file.values).map_err(|e| e.to_string())
     }
-    let columns = source_columns(head)?;
+    let columns = folder_columns(head, types)?;
     if actual.len() != columns.len() {
         return Err(Error::Unsupported("unexpected folder catalog columns"));
     }
-    crate::sql_catalog::validate_columns(&columns, actual)?;
+    crate::sql_catalog::validate_columns_typed(&columns, actual, types)?;
+    let single_part = types == crate::sql_catalog::ColumnTypes::Format82;
     let zero = Numeric::from_i64(0);
     let mut names = HashSet::new();
     let mut pending: Option<Pending> = None;
     let mut count = 0_u64;
     writer.begin_table(head)?;
     rows(&columns, &mut |mut values: Vec<ColumnValue>| {
+        if single_part {
+            values.push(ColumnValue::Number(Numeric::from_i64(0)));
+        }
         let Some(ColumnValue::Number(part)) = values.pop() else {
             return Err("missing part number".into());
         };

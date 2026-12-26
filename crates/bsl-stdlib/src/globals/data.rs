@@ -1,4 +1,4 @@
-use super::tz::{session_offset_of_local, utc_to_session};
+use super::tz::{server_offset_of_local, utc_to_server};
 use super::{enum_arg, enum_of, int_value, reserve_units, str_value};
 use crate::bind::{
     arg_bool, arg_i64, arg_str, arg_value, global, is_given, lib_error, type_mismatch,
@@ -385,7 +385,7 @@ fn write_json_date(ex: &mut Execution, a: Args) -> CallResult<Value> {
         Some("УниверсальнаяДата") => DateVariant::Universal,
         _ => DateVariant::Local,
     };
-    let t = write_date(d, session_offset_of_local(ex, d), f, v).map_err(lib_error)?;
+    let t = write_date(d, server_offset_of_local(ex, d), f, v).map_err(lib_error)?;
     Ok(Value::from(t.as_str()))
 }
 
@@ -395,6 +395,6 @@ fn read_json_date(ex: &mut Execution, a: Args) -> CallResult<Value> {
     let x = read_date(s.units(), f).map_err(lib_error)?;
     Ok(Value::Date(match x.offset {
         None => x.date,
-        Some(o) => utc_to_session(ex, x.date.add_seconds(&Number::from_i64(-i64::from(o)))),
+        Some(o) => utc_to_server(ex, x.date.add_seconds(&Number::from_i64(-i64::from(o)))),
     }))
 }

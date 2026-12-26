@@ -277,20 +277,20 @@ fn check_exclusions(
     Ok(())
 }
 
-const LISTED: usize = 32;
+const LISTED: usize = 300;
 
 pub(crate) fn hash_walk(keys: &[String]) -> Vec<usize> {
-    let hashes: Vec<usize> = keys
+    let hashes: Vec<u32> = keys
         .iter()
         .map(|key| {
-            key.to_lowercase()
-                .encode_utf16()
-                .fold(0, |h, unit| (h * 37 + usize::from(unit)) % 64)
+            key.to_lowercase().encode_utf16().fold(0u32, |h, unit| {
+                h.wrapping_mul(37).wrapping_add(u32::from(unit))
+            })
         })
         .collect();
     let mut walk: Vec<usize> = Vec::new();
-    let mut buckets = 8;
-    let place = |walk: &mut Vec<usize>, i: usize, buckets: usize| {
+    let mut buckets = 8u32;
+    let place = |walk: &mut Vec<usize>, i: usize, buckets: u32| {
         let at = walk.iter().position(|&j| {
             hashes.get(j).map(|h| h % buckets) == hashes.get(i).map(|h| h % buckets)
         });
@@ -298,7 +298,7 @@ pub(crate) fn hash_walk(keys: &[String]) -> Vec<usize> {
     };
     for i in 0..keys.len() {
         place(&mut walk, i, buckets);
-        while walk.len() > buckets {
+        while walk.len() > buckets as usize {
             buckets *= 8;
             for j in std::mem::take(&mut walk) {
                 place(&mut walk, j, buckets);
@@ -324,7 +324,7 @@ fn walk_order(ex: &mut Execution, names: &mut Vec<Str>, retained: u64) -> CallRe
         if distinct.len() == LISTED {
             return Err(HostError::not_implemented(
                 "ЗаполнитьЗначенияСвойств",
-                "список длиннее 32 имён",
+                "список длиннее 300 имён",
             )
             .into());
         }
@@ -530,6 +530,10 @@ pub(super) fn fill(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         check_exclusions(ex, list, &cached[1], &cached[0], retained)?;
     }
     live(ex, args, &cached, &names, &writes, &Value::Undefined, 0)?;
+    if let Some(Target::Table(row)) = Target::of(&cached[1]) {
+        row.check_repeated_names(ex)?;
+        live(ex, args, &cached, &names, &writes, &Value::Undefined, 0)?;
+    }
     if Target::of(&cached[0]).is_none() {
         return fill_by_name(ex, args, &cached, &names, listed);
     }

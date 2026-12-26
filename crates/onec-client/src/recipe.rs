@@ -29,8 +29,7 @@ impl std::fmt::Debug for RecipeFinder<'_> {
 
 pub(crate) fn raw_structure_field(raw: &str, ns: &str, field: &str) -> Result<Value, String> {
     let text = format!("<w {ns}>{raw}</w>");
-    let doc =
-        roxmltree::Document::parse(&text).map_err(|e| format!("the value is not read: {e}"))?;
+    let doc = xml_tree::parse(&text).map_err(|e| format!("the value is not read: {e}"))?;
     let value = doc
         .root_element()
         .first_element_child()
@@ -53,7 +52,7 @@ pub(crate) fn raw_structure_field(raw: &str, ns: &str, field: &str) -> Result<Va
 
 pub(crate) fn raw_value(raw: &str, ns: &str) -> Option<crate::xml::RawValue> {
     let text = format!("<w {ns}>{raw}</w>");
-    let doc = roxmltree::Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let value = doc.root_element().first_element_child()?;
     Some(crate::xml::raw_value_of(value))
 }

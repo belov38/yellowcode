@@ -301,6 +301,14 @@ impl ValueTable {
         Ok(())
     }
 
+    pub(crate) fn serial_materialize_row(&self, ex: &mut Execution) -> Result<(), Exception> {
+        ex.charge(1)?;
+        let rows = self.state.rows.borrow();
+        let record = rows.last().ok_or_else(|| ex.out_of_memory())?;
+        record.materialized.set(true);
+        Ok(())
+    }
+
     pub(crate) fn serial_restore_cell(
         &self,
         ex: &mut Execution,

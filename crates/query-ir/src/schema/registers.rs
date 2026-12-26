@@ -697,6 +697,7 @@ fn main_table(b: &mut Builder<'_>, r: &Reg<'_>) -> Result<(), SchemaError> {
         }
         MdKind::AccountingRegister => {
             f.std(StdRole::Period, dt);
+            adjustment(&mut f, r);
             f.std(StdRole::Recorder, r.recorder.clone());
             f.std(StdRole::LineNumber, line_number());
             f.std(StdRole::Active, QType::boolean());
@@ -715,10 +716,6 @@ fn main_table(b: &mut Builder<'_>, r: &Reg<'_>) -> Result<(), SchemaError> {
             resources(&mut f, r, r.meta.corr);
             attributes(&mut f, r);
             f.commons(&r.commons);
-            if r.meta.adjustment {
-                let len = u8::try_from(r.adjustment_len).unwrap_or(u8::MAX);
-                f.std(StdRole::PeriodAdjustment, number(len, 0, true));
-            }
             f.virt(StdRole::PointInTime, QType::other(Other::PointInTime));
         }
         MdKind::CalculationRegister => {
@@ -829,13 +826,29 @@ fn simple_vt(
     Ok(())
 }
 
+fn adjustment(f: &mut Tf, r: &Reg<'_>) {
+    if r.meta.adjustment {
+        let len = u8::try_from(r.adjustment_len).unwrap_or(u8::MAX);
+        f.std(StdRole::PeriodAdjustment, number(len, 0, true));
+    }
+}
+
 fn period_fields(f: &mut Tf, r: &Reg<'_>) {
+    period_fields_with(f, r, false);
+}
+
+fn period_fields_with(f: &mut Tf, r: &Reg<'_>, adjustment: bool) {
     let dt = || QType::date(DateQ::DateTime);
     let (ru, en) = names::std_name(StdRole::Period, r.obj.kind);
     f.period(ru.clone(), en.clone(), dt(), PeriodField::Period);
     for (unit, kw) in UNITS {
         let name = format!("{ru}{unit}");
         f.period(name.clone(), name, dt(), PeriodField::Unit(kw));
+    }
+    if adjustment && r.meta.adjustment {
+        let len = u8::try_from(r.adjustment_len).unwrap_or(u8::MAX);
+        let (ru, en) = names::std_name(StdRole::PeriodAdjustment, r.obj.kind);
+        f.period(ru, en, number(len, 0, true), PeriodField::Adjustment);
     }
     let (ru, en) = names::std_name(StdRole::Recorder, r.obj.kind);
     f.period(ru, en, r.recorder.clone(), PeriodField::Recorder);
@@ -1087,7 +1100,7 @@ fn accounting_vts(b: &mut Builder<'_>, r: &Reg<'_>) -> Result<(), SchemaError> {
         VtKind::BalanceAndTurnovers,
         "BalanceAndTurnovers",
         |f| {
-            period_fields(f, r);
+            period_fields_with(f, r, true);
             account_fields(f, r, Side::Both, false);
             dims(f, r, false);
             f.commons(&r.commons);
@@ -1138,6 +1151,7 @@ fn accounting_vts(b: &mut Builder<'_>, r: &Reg<'_>) -> Result<(), SchemaError> {
         "RecordsWithExtDimensions",
         |f| {
             f.std(StdRole::Period, QType::date(DateQ::DateTime));
+            adjustment(f, r);
             f.std(StdRole::Recorder, r.recorder.clone());
             f.std(StdRole::LineNumber, line_number());
             f.std(StdRole::Active, QType::boolean());
@@ -1160,6 +1174,7 @@ fn accounting_vts(b: &mut Builder<'_>, r: &Reg<'_>) -> Result<(), SchemaError> {
     if n > 0 {
         simple_vt(b, r, VtKind::ExtDimensions, "ExtDimensions", |f| {
             f.std(StdRole::Period, QType::date(DateQ::DateTime));
+            adjustment(f, r);
             f.std(StdRole::Recorder, r.recorder.clone());
             f.std(StdRole::LineNumber, line_number());
             if corr {
@@ -1167,10 +1182,6 @@ fn accounting_vts(b: &mut Builder<'_>, r: &Reg<'_>) -> Result<(), SchemaError> {
             }
             f.std(StdRole::ExtDimensionKind, r.ext_kind.clone());
             f.std(StdRole::Value, r.ext_value.clone());
-            if r.meta.adjustment {
-                let len = u8::try_from(r.adjustment_len).unwrap_or(u8::MAX);
-                f.std(StdRole::PeriodAdjustment, number(len, 0, true));
-            }
             f.virt(StdRole::PointInTime, QType::other(Other::PointInTime));
         })?;
     }

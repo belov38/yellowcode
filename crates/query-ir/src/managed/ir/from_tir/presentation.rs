@@ -29,6 +29,9 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         if arg.is_none() && field.is_none() {
             return Ok(None);
         }
+        if ir::keeps_other_values(self.schema, &item.expr) {
+            return Ok(None);
+        }
         let union_ok = match self.union_present {
             Some(ir::UnionPresent::Movement { present, .. }) => {
                 usize::from(present) == col

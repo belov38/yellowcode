@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use roxmltree::Document;
-
 use crate::session::{RandomSource, Session, SessionError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +23,7 @@ pub fn find<'a>(items: &'a [LibPicture], name: &str) -> Option<&'a LibPicture> {
 }
 
 pub fn read_info(text: &str) -> Result<Vec<LibPicture>, String> {
-    let doc = Document::parse(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for item in doc
         .root_element()

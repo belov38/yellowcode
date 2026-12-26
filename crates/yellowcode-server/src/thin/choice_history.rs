@@ -56,7 +56,8 @@ fn deltas(body: &[u8]) -> Result<Vec<Delta>, BadHistory> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    let doc = roxmltree::Document::parse(text).map_err(|e| BadHistory(e.to_string()))?;
+    let doc = yellowcode_core::service::thin::xml_tree::parse(text)
+        .map_err(|e| BadHistory(e.to_string()))?;
     let mut out = Vec::new();
     for group in doc.root_element().children().filter(|n| n.is_element()) {
         if group.tag_name().name() != "group" {

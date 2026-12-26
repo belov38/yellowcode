@@ -12,6 +12,7 @@
 mod aggregate;
 mod appearance;
 mod avail;
+mod balance;
 mod calc;
 mod charts;
 mod compose;
@@ -26,6 +27,7 @@ mod id;
 mod node;
 pub mod optional;
 mod output;
+mod param_expr;
 mod pivot;
 mod process;
 mod quick;
@@ -33,6 +35,7 @@ mod records;
 mod spec;
 mod storage;
 mod table;
+mod template_lib;
 mod vc_compose;
 mod vc_output;
 mod widths;
@@ -45,12 +48,14 @@ pub use field::{BALANCE_PERIODS, field_path, new_field, new_parameter};
 pub use host_fields::{FieldsHost, HostField};
 pub use node::{
     ComposerChanges, apply_user_settings_xml, clear_fixed_settings, clear_user_settings,
-    composer_changes, composer_notifications, is_settings, is_user_settings,
-    new_conditional_appearance, new_filter, new_list_composer, new_settings,
-    reset_composer_changes, reset_composer_notifications, restore_variant_settings,
-    set_fields_host, set_list_parameters, settings_with_appearance,
+    composer_changes, composer_notifications, data_set_fields_matter,
+    data_set_fields_notifications, is_settings, is_user_settings, new_conditional_appearance,
+    new_data_set_fields, new_filter, new_list_composer, new_settings, reset_composer_changes,
+    reset_composer_notifications, restore_variant_settings, set_fields_host, set_list_parameters,
+    settings_with_appearance,
 };
 pub use quick::{QuickKind, QuickSetting, quick_settings, title_of_name};
+pub use template_lib::{OwnTemplate, register_library};
 pub use xml::{
     UserFieldExpr, chart_color_keys, schema_from_xml, settings_from_xml,
     settings_user_field_expressions, user_settings_from_xml,
@@ -102,6 +107,10 @@ pub fn register(reg: &mut Registry) {
     for key in [
         "DataCompositionFilterItem",
         "DataCompositionSettingsParameterValue",
+        "DataCompositionFilter",
+        "DataCompositionOrder",
+        "DataCompositionSelectedFields",
+        "DataCompositionConditionalAppearance",
     ] {
         if let Some(t) = c.find_type(key) {
             let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(xdto::ItemCodec(key)));

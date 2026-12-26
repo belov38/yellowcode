@@ -500,7 +500,7 @@ pub(crate) fn opening(body: &[u8]) -> Result<Opening, super::query::QueryError> 
     let text = std::str::from_utf8(body)
         .map_err(|_| super::query::QueryError::Request("query: not UTF-8".into()))?
         .trim_start_matches('\u{feff}');
-    let doc = roxmltree::Document::parse(text)
+    let doc = xml_tree::parse(text)
         .map_err(|e| super::query::QueryError::Request(format!("query: {e}")))?;
     let mut out = Opening {
         variant: None,
@@ -563,8 +563,7 @@ pub(crate) fn user_items(
         ));
     };
     fn parse(t: &str) -> Result<roxmltree::Document<'_>, super::query::QueryError> {
-        roxmltree::Document::parse(t)
-            .map_err(|e| super::query::QueryError::Request(format!("query: {e}")))
+        xml_tree::parse(t).map_err(|e| super::query::QueryError::Request(format!("query: {e}")))
     }
     fn text<'a>(n: roxmltree::Node<'a, '_>, name: &str) -> &'a str {
         kid(n, name).and_then(|c| c.text()).unwrap_or("")

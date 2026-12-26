@@ -546,6 +546,7 @@ impl<'a> Builder<'a> {
         Ok(StmtS {
             qr8: Vec::new(),
             static_analysis: false,
+            to_temp: false,
             root: rel,
             columns,
             sources,
@@ -556,6 +557,7 @@ impl<'a> Builder<'a> {
             auto_number: None,
             nested: Vec::new(),
             present: Vec::new(),
+            present_inline: Vec::new(),
             totals: None,
             max_depth: 8,
         })

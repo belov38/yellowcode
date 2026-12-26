@@ -208,18 +208,65 @@ impl FactoryObject {
             _ => Some(arg_str(ex, args.get(2))?.to_string_lossy()),
         };
         let ns = match arg_value(ex, args.get(3))? {
-            Value::Undefined => String::new(),
-            _ => arg_str(ex, args.get(3))?.to_string_lossy(),
+            Value::Undefined => None,
+            _ => Some(arg_str(ex, args.get(3))?.to_string_lossy()),
+        };
+        let form = arg_value(ex, args.get(4))?;
+        let form = match (&form, as_enum_value(&form)) {
+            (Value::Undefined, _) => "Element",
+            (_, Some(e)) if e.type_idx() == types().form => e.name_en(),
+            _ => return Err(type_mismatch(5).into()),
         };
         let explicit = explicit_arg(ex, args.get(5))?;
         let mut st = xml_writer(ex, &wv)?;
-        let d = data_of(ex, &item, 2)?;
-        let root = local.map(|l| QName::new(&ns, &l));
+        let d = match &item {
+            Value::Undefined => XdtoData::Nil,
+            _ => data_of(ex, &item, 2)?,
+        };
+        let root = {
+            let own = match &d {
+                XdtoData::Value { ty, .. } | XdtoData::Object { ty, .. } => Some(ty),
+                XdtoData::Nil => None,
+            };
+            let name = local
+                .or_else(|| own.map(|t| t.name.clone()))
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| crate::bind::value_mismatch(3))?;
+            let ns = ns.unwrap_or_else(|| own.map(|t| t.ns.clone()).unwrap_or_default());
+            QName::new(&ns, &name)
+        };
+        if form != "Element" {
+            return match &d {
+                XdtoData::Value { lexical, .. } if form == "Text" => {
+                    st.text(ex, lexical)?;
+                    Ok(Value::Undefined)
+                }
+                XdtoData::Value { lexical, .. } => {
+                    st.attribute(ex, &root.name, Some(&root.ns), lexical)?;
+                    Ok(Value::Undefined)
+                }
+                XdtoData::Object { .. } => {
+                    let body = match ex.lang() {
+                        platform_catalog::messages::Lang::Ru => {
+                            "Объект XDTO может быть записан только в форме элемента XML"
+                        }
+                        platform_catalog::messages::Lang::En => {
+                            "XDTO object can only be written in XML item form"
+                        }
+                    };
+                    Err(super::headed(msg::XDTO_SERIALIZATION, body).into())
+                }
+                XdtoData::Nil => Err(super::unsupported(
+                    "ЗаписатьXML: Неопределено атрибутом или текстом",
+                )
+                .into()),
+            };
+        }
         write_xml(
             ex,
             &self.f.model,
             &mut st,
-            root.as_ref(),
+            Some(&root),
             &d,
             XdtoWriteFlags {
                 explicit_type: explicit,

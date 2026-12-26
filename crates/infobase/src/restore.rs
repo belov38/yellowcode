@@ -15,7 +15,8 @@ use onecd::{BlobVal, Database, FieldType, Locking, Numeric, Row, SyncMode, Table
 use sha2::{Digest, Sha256};
 
 use crate::colval::col_type_of;
-use crate::physical::{NameCase, descrs};
+use crate::physical::old_indexes::{HASH_COLUMN, separation_hash, separators_in_hash};
+use crate::physical::{NameCase, descrs, descrs_of};
 use crate::raw::FolderFile;
 use crate::seed::seed;
 use crate::{Error, Infobase, OpenMode, OpenOptions, Result, SchemaCheck, Warning, folder};
@@ -54,7 +55,9 @@ const FOLDERS: [&str; 7] = [
 ];
 const MIB: u64 = 1024 * 1024;
 const PAGE: usize = 8192;
-const COMPAT: std::ops::RangeInclusive<i64> = 80311..=80501;
+const COMPAT: std::ops::RangeInclusive<i64> = 80301..=80501;
+const COMPAT_F2: [i64; 2] = [2, 80214];
+const EXTENSION_FOLDERS: i64 = 80306;
 const SCHEMA_TEXT_MAX: usize = 64 * MIB as usize;
 const TABLES_MAX: usize = 65_536;
 const FILES_MAX: u64 = 1_000_000;
@@ -62,11 +65,11 @@ const FOLDER_KEYS_MAX: usize = 64 * MIB as usize;
 const ROW_NODES: u64 = 1_000_000;
 const FOLDER_HEADER_SHARE: u64 = 64 * 1024;
 const SCHEMA_NODES_CAP: u64 = 16 << 20;
-const ROW_ATOM_CAP: u64 = 64 * MIB;
-const ROW_RETAINED_CAP: u64 = 128 * MIB;
-const STAGING_PREFIX: &str = ".yellowcode-restore-";
-const LOCK_NAME: &str = ".lock";
-const DATABASE_NAME: &str = "1Cv8.1CD";
+const ROW_ATOM_CAP: u64 = 256 * MIB;
+const ROW_RETAINED_CAP: u64 = 1024 * MIB;
+pub(crate) const STAGING_PREFIX: &str = ".yellowcode-restore-";
+pub(crate) const LOCK_NAME: &str = ".lock";
+pub(crate) const DATABASE_NAME: &str = "1Cv8.1CD";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestoreLimits {
@@ -285,6 +288,34 @@ fn system_descriptors() -> Result<Vec<TableDescr>> {
         .collect()
 }
 
+fn whole_files(compat: i64) -> bool {
+    COMPAT_F2.contains(&compat)
+}
+
+fn has_folder(compat: i64, name: &str) -> bool {
+    !(matches!(name, "ConfigCAS" | "ConfigCASSave") && !(EXTENSION_FOLDERS..).contains(&compat))
+}
+
+fn system_descriptors_of(compat: i64) -> Result<Vec<TableDescr>> {
+    Ok(system_descriptors()?
+        .into_iter()
+        .filter(|d| {
+            FOLDERS
+                .iter()
+                .find(|f| f.eq_ignore_ascii_case(&d.name))
+                .is_none_or(|f| has_folder(compat, f))
+        })
+        .map(|d| {
+            let folder = FOLDERS.iter().any(|f| f.eq_ignore_ascii_case(&d.name));
+            if folder && whole_files(compat) {
+                folder::whole_file_table(&d)
+            } else {
+                d
+            }
+        })
+        .collect())
+}
+
 fn protected_names() -> Result<HashSet<String>> {
     let mut names: HashSet<String> = SYSTEM.into_iter().map(str::to_owned).collect();
     for d in ibcmd::extra_tables()? {
@@ -380,28 +411,37 @@ fn cap_hit(error: Error, plan: Option<&TablePlan>) -> Error {
     ))
 }
 
+#[derive(Clone, Copy)]
+struct SystemTables {
+    compat: i64,
+    compromised: bool,
+    depot_files: bool,
+}
+
 fn descriptors(
     schema: &LogicalSchema,
     users: &TableDescr,
-    configured: bool,
+    policies: &TableDescr,
     plans: &[TablePlan],
-    compromised: bool,
+    system: SystemTables,
 ) -> Result<Vec<TableDescr>> {
-    let mut all: Vec<TableDescr> = system_descriptors()?
+    let SystemTables {
+        compat,
+        compromised,
+        depot_files,
+    } = system;
+    let mut all: Vec<TableDescr> = system_descriptors_of(compat)?
         .into_iter()
         .filter(|d| compromised || d.name != "V8CMSDPWDS")
-        .map(|d| {
-            if d.name == "V8USERS" {
-                users.clone()
-            } else {
-                d
-            }
+        .filter(|d| depot_files || d.name != "DEPOTFILES")
+        .map(|d| match d.name.as_str() {
+            "V8USERS" => users.clone(),
+            "V8USERPWDPLCS" => policies.clone(),
+            _ => d,
         })
         .collect();
-    all.extend(reduced(descrs(schema, NameCase::Upper)?, plans));
-    if configured || ibcmd::matches(schema)? {
-        all.extend(ibcmd::extra_tables()?);
-    }
+    all.extend(reduced(descrs_of(schema, NameCase::Upper, compat)?, plans));
+    all.extend(ibcmd::extra_tables()?);
     Ok(all)
 }
 
@@ -447,10 +487,24 @@ fn value_bytes(v: &ColumnValue) -> usize {
     }
 }
 
+fn row_hash(row: &[ColumnValue], columns: [usize; 2]) -> Result<Value> {
+    let value = |i: usize| match row.get(i) {
+        Some(ColumnValue::Number(n)) => n.to_string().parse::<u64>().ok(),
+        _ => None,
+    };
+    let [a, b] = columns;
+    value(a)
+        .zip(value(b))
+        .and_then(|(a, b)| separation_hash([a, b]))
+        .map(|h| Value::Numeric(Numeric::from_i64(h)))
+        .ok_or_else(|| bad("a separator value whose hash in mode 8.2 is not known"))
+}
+
 struct Plan {
     table: String,
     fields: Vec<Option<(usize, ColType)>>,
     indexes: usize,
+    hash: Option<(usize, [usize; 2])>,
 }
 
 impl Plan {
@@ -458,7 +512,7 @@ impl Plan {
         let mut used = HashSet::new();
         let mut fields = Vec::with_capacity(descriptor.fields.len());
         for field in &descriptor.fields {
-            if field.ty == FieldType::RV {
+            if field.ty == FieldType::RV || field.name == HASH_COLUMN {
                 fields.push(None);
                 continue;
             }
@@ -480,7 +534,39 @@ impl Plan {
             table: descriptor.name.clone(),
             fields,
             indexes: descriptor.indexes.len(),
+            hash: None,
         })
+    }
+
+    fn of_table(
+        descriptor: &TableDescr,
+        head: &TableHead,
+        t: &ibschema::logical::Table,
+        owned: bool,
+        compat: i64,
+    ) -> Result<Plan> {
+        let mut plan = Plan::new(descriptor, head)?;
+        let hashed = if owned {
+            None
+        } else {
+            separators_in_hash(t, compat)?
+        };
+        if let Some(names) = hashed {
+            let column = |name: &str| {
+                head.columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| bad("separator column"))
+            };
+            let [a, b] = &names;
+            let at = descriptor
+                .fields
+                .iter()
+                .position(|f| f.name == HASH_COLUMN)
+                .ok_or_else(|| bad("separation hash column"))?;
+            plan.hash = Some((at, [column(a)?, column(b)?]));
+        }
+        Ok(plan)
     }
 
     fn estimate(&self, row: &[ColumnValue]) -> usize {
@@ -491,6 +577,18 @@ impl Plan {
     }
 
     fn row(&self, row: Vec<ColumnValue>) -> Result<Row> {
+        let hash = match self.hash {
+            Some((at, columns)) => Some((at, row_hash(&row, columns)?)),
+            None => None,
+        };
+        let mut row = self.columns(row)?;
+        if let Some((at, value)) = hash {
+            *row.get_mut(at).ok_or_else(|| bad("row width"))? = value;
+        }
+        Ok(row)
+    }
+
+    fn columns(&self, row: Vec<ColumnValue>) -> Result<Row> {
         let mut cells: Vec<Option<ColumnValue>> = row.into_iter().map(Some).collect();
         self.fields
             .iter()
@@ -537,6 +635,7 @@ impl Plan {
             table: descriptor.name.clone(),
             fields,
             indexes: descriptor.indexes.len(),
+            hash: None,
         })
     }
 }
@@ -579,6 +678,14 @@ fn separated_users(seed: &TableDescr) -> TableDescr {
         ],
         ..seed.clone()
     }
+}
+
+fn separated_policies(seed: &TableDescr) -> TableDescr {
+    let mut policies = seed.clone();
+    for index in &mut policies.indexes {
+        index.unique = false;
+    }
+    policies
 }
 
 fn users_separated(database: &Path, budget: Option<&memory_budget::MemoryBudget>) -> Result<bool> {
@@ -764,6 +871,7 @@ struct FolderSink<'a, 'db> {
     part_capacity: usize,
     capacity_limit: usize,
     part: u64,
+    whole: bool,
     error: Option<Error>,
 }
 
@@ -774,7 +882,11 @@ impl FolderSink<'_, '_> {
             file_estimate(bytes.len()),
             &format!("file {} part", self.file.name),
         )?;
-        folder::insert_new_part(tx, self.table, self.file, self.part, bytes)?;
+        if self.whole {
+            folder::insert_whole_file(tx, self.table, self.file, bytes)?;
+        } else {
+            folder::insert_new_part(tx, self.table, self.file, self.part, bytes)?;
+        }
         self.part = self
             .part
             .checked_add(1)
@@ -802,13 +914,19 @@ impl Write for FolderSink<'_, '_> {
                     return Err(io::Error::other("folder part exceeds memory share"));
                 }
             }
-            let take = (folder::PART_SIZE - self.buf.len()).min(input.len());
+            let room = if self.whole {
+                usize::MAX
+            } else {
+                folder::PART_SIZE - self.buf.len()
+            };
+            let take = room.min(input.len());
             let (chunk, rest) = input
                 .split_at_checked(take)
                 .ok_or_else(|| io::Error::other("invalid folder part boundary"))?;
             self.buf.extend_from_slice(chunk);
             input = rest;
-            if self.buf.len() == folder::PART_SIZE
+            if !self.whole
+                && self.buf.len() == folder::PART_SIZE
                 && let Err(error) = self.flush_part()
             {
                 self.error = Some(error);
@@ -861,6 +979,10 @@ impl Notes<'_, '_> {
             f(&event);
         }
     }
+}
+
+pub(crate) fn sweep(parent: &Path) {
+    let _ = sweep_staging(parent, &mut Notes { events: &mut None });
 }
 
 fn sweep_staging(parent: &Path, notes: &mut Notes<'_, '_>) -> Result<()> {
@@ -959,11 +1081,18 @@ fn publication_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn persist(from: &Path, to: &Path) -> Result<()> {
+    publish(from, to).map_err(|e| bad(format!("publication: {e}")))
+}
+
+pub fn publish(from: &Path, to: &Path) -> std::result::Result<(), String> {
     #[cfg(windows)]
-    let (from, to) = (publication_path(from)?, publication_path(to)?);
+    let (from, to) = (
+        publication_path(from).map_err(|e| e.to_string())?,
+        publication_path(to).map_err(|e| e.to_string())?,
+    );
     #[cfg(windows)]
     let (from, to) = (from.as_path(), to.as_path());
-    let mut path = io(tempfile::TempPath::try_from_path(from))?;
+    let mut path = tempfile::TempPath::try_from_path(from).map_err(|e| e.to_string())?;
     let mut pause = std::time::Duration::from_millis(100);
     for attempt in 0.. {
         #[cfg(test)]
@@ -974,7 +1103,7 @@ fn persist(from: &Path, to: &Path) -> Result<()> {
                 continue;
             }
             let _ = path.keep();
-            return Err(bad(format!("publication: {e}")));
+            return Err(e.to_string());
         }
         match path.persist_noclobber(to) {
             Ok(()) => return Ok(()),
@@ -985,11 +1114,11 @@ fn persist(from: &Path, to: &Path) -> Result<()> {
             }
             Err(e) => {
                 let _ = e.path.keep();
-                return Err(bad(format!("publication: {}", e.error)));
+                return Err(e.error.to_string());
             }
         }
     }
-    Err(bad("publication retries"))
+    Err("too many retries".into())
 }
 
 #[cfg(test)]
@@ -997,7 +1126,7 @@ thread_local! {
     static PERSIST_FAULT: std::cell::RefCell<Vec<io::Error>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn sync_dir(dir: &Path) {
+pub(crate) fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
@@ -1029,12 +1158,14 @@ struct Expected {
     compat: i64,
     counts: Vec<u64>,
     compromised: bool,
+    depot_files: bool,
     files: u64,
     rows: u64,
     dbnames: memory_budget::Charged<Vec<u8>>,
     users_dropped: u64,
     matching_keys: u64,
     users_descr: TableDescr,
+    policies_descr: TableDescr,
     plans: Vec<TablePlan>,
     extension_memory: Option<extensions::Memory>,
 }
@@ -1121,13 +1252,13 @@ fn parse_locale(bytes: &[u8], parse_share: u64) -> Result<&'static str> {
     }
 }
 
-fn open_f3<R: Read>(
+fn open_dt<R: Read>(
     mut input: R,
     limits: &RestoreLimits,
 ) -> Result<(DtReader<zraw::InflateReader<R>>, ReadLimits)> {
     let header = read_header(&mut input)?;
-    if header.version != DtVersion::F3 || header.ev {
-        return Err(bad("only ordinary F3"));
+    if header.ev {
+        return Err(bad("only an ordinary DT"));
     }
     let row_limits = ReadLimits {
         atom_bytes: limits.atom_bytes,
@@ -1140,16 +1271,52 @@ fn open_f3<R: Read>(
 }
 
 fn read_preamble<R: Read>(reader: &mut DtReader<R>) -> Result<i64> {
+    let f2 = reader.header().version == DtVersion::F2;
     let compat = match reader.next_event()? {
-        Some(Event::CompatibilityMode(mode)) if COMPAT.contains(&mode) => mode,
-        _ => return Err(bad("compatibility mode outside 8.3.11-8.5.1")),
+        Some(Event::CompatibilityMode(mode)) => mode,
+        _ => return Err(bad("element order, layout or value")),
     };
-    expect(reader.next_event()?, custom_flag("IndexCompatibility", 1))?;
+    let known = if f2 {
+        COMPAT_F2.contains(&compat)
+    } else {
+        COMPAT.contains(&compat)
+    };
+    if !known {
+        return Err(bad(format!(
+            "compatibility mode {compat} in a DT of format {}; a new file base can be written for the modes 8.2.13, \
+             8.2.16 (F2) and 8.3.1-8.5.1 (F3)",
+            if f2 { "F2" } else { "F3" }
+        )));
+    }
+    expect(
+        reader.next_event()?,
+        custom_flag("IndexCompatibility", i128::from(!f2)),
+    )?;
     match reader.next_event()? {
-        Some(e) if e == custom_flag("UseMVCC", 1) || e == custom_flag("UseMVCC", 0) => {}
+        Some(e) if e == custom_flag("UseMVCC", 0) || (!f2 && e == custom_flag("UseMVCC", 1)) => {}
         _ => return Err(bad("element order, layout or value")),
     }
     Ok(compat)
+}
+
+fn ib_version(compat: i64) -> (u32, u32) {
+    match compat {
+        2 | 80214 => (0, 80214),
+        80301..=80305 => (1, 80301),
+        80306 | 80307 => (2, 80306),
+        80308 | 80309 => (3, 80308),
+        80310 => (4, 80310),
+        80311 => (5, 80311),
+        80312 => (6, 80312),
+        _ => seed().ibversion,
+    }
+}
+
+fn same_mode(compat: i64, stored: u32) -> bool {
+    match stored {
+        0 => whole_files(compat),
+        _ => compat == i64::from(stored),
+    }
 }
 
 fn custom_flag(name: &str, value: i128) -> Event {
@@ -1222,7 +1389,7 @@ fn probe_locale(
     file_limit: u64,
 ) -> Result<&'static str> {
     let input = BufReader::with_capacity(1 << 20, io(File::open(source))?);
-    let (mut reader, row_limits) = open_f3(input, limits)?;
+    let (mut reader, row_limits) = open_dt(input, limits)?;
     read_preamble(&mut reader)?;
     let (header_share, header_limits) = folder_header_limits(limits, row_limits);
     let mut files = 0u64;
@@ -1326,7 +1493,7 @@ fn run(
         read: read.clone(),
         hash: hash.clone(),
     };
-    let (mut reader, row_limits) = open_f3(input, &opts.limits)?;
+    let (mut reader, row_limits) = open_dt(input, &opts.limits)?;
     let database = staging.path().join(DATABASE_NAME);
     let mut state = Run {
         opts,
@@ -1494,24 +1661,25 @@ fn stream<R: Read>(
     let mut peak = 0usize;
     {
         let tx = batches.unit(0, "system tables")?;
-        for d in system_descriptors()?
+        for d in system_descriptors_of(compat)?
             .into_iter()
-            .filter(|d| d.name != "V8USERS")
+            .filter(|d| d.name != "V8USERS" && d.name != "V8USERPWDPLCS")
         {
             tx.create_table(&d)?;
         }
         let ibversion = tx.read_table("IBVERSION")?.descr().clone();
+        let (version, required) = ib_version(compat);
         let row = named_row(
             &ibversion,
             "IBVERSION",
             &[
                 (
                     "IBVERSION",
-                    Value::Numeric(Numeric::from_i64(i64::from(seed().ibversion.0))),
+                    Value::Numeric(Numeric::from_i64(i64::from(version))),
                 ),
                 (
                     "PLATFORMVERSIONREQ",
-                    Value::Numeric(Numeric::from_i64(i64::from(seed().ibversion.1))),
+                    Value::Numeric(Numeric::from_i64(i64::from(required))),
                 ),
             ],
         )?;
@@ -1531,12 +1699,19 @@ fn stream<R: Read>(
     let collate = onecd::IcuCollate;
     let mut pending_owners: HashSet<brace::Guid> = HashSet::new();
     let mut next = reader.next_event()?;
+    let mut depot_files = true;
     for folder_name in FOLDERS {
         let head = TableHead::system(&Source::Folder(folder_name.into()))
             .ok_or_else(|| bad("system head"))?;
         let expected = Event::TableStart(head.clone());
+        if !has_folder(compat, folder_name) {
+            counts.push(0);
+            continue;
+        }
         if folder_name == "DepotFiles" && next.as_ref() != Some(&expected) {
             counts.push(0);
+            depot_files = false;
+            batches.unit(0, "DEPOTFILES")?.drop_table("DEPOTFILES")?;
             continue;
         }
         expect(next.take(), expected)?;
@@ -1594,7 +1769,11 @@ fn stream<R: Read>(
                 return Err(bad("folder file limit"));
             }
             let special = locale_file || dbnames_file;
-            let part_size = length.min(folder::PART_SIZE as u64);
+            let part_size = if whole_files(compat) {
+                length
+            } else {
+                length.min(folder::PART_SIZE as u64)
+            };
             let needed = header_share.saturating_add(if special { length } else { part_size });
             let part_limit = if special {
                 limits.row_bytes
@@ -1618,6 +1797,7 @@ fn stream<R: Read>(
                 part_capacity,
                 capacity_limit,
                 part: 0,
+                whole: whole_files(compat),
                 error: None,
             };
             let copied = if special {
@@ -1695,6 +1875,10 @@ fn stream<R: Read>(
         .into_iter()
         .find(|d| d.name == "V8USERS")
         .ok_or_else(|| bad("seed V8USERS"))?;
+    let mut policies_descr = system_descriptors()?
+        .into_iter()
+        .find(|d| d.name == "V8USERPWDPLCS")
+        .ok_or_else(|| bad("seed V8USERPWDPLCS"))?;
     let mut users_descr = seed_users.clone();
     let mut facts = users::Facts::without_configuration();
     if counts.first().is_some_and(|&n| n != 0) {
@@ -1713,11 +1897,15 @@ fn stream<R: Read>(
         batches = Batches::new(&db, &limits);
         if separated {
             users_descr = separated_users(&seed_users);
+            policies_descr = separated_policies(&policies_descr);
         }
     }
     batches
         .unit(4 * PAGE, "V8USERS")?
         .create_table(&users_descr)?;
+    batches
+        .unit(4 * PAGE, "V8USERPWDPLCS")?
+        .create_table(&policies_descr)?;
     let (stored_users, matching_keys) =
         prepared.write(&users, &users_descr, &mut batches, &facts, run.opts)?;
     drop(facts);
@@ -1765,7 +1953,7 @@ fn stream<R: Read>(
     {
         return Err(bad("the tables differ from the pre-pass"));
     }
-    let mut logical = reduced(descrs(&schema, NameCase::Upper)?, &plans);
+    let mut logical = reduced(descrs_of(&schema, NameCase::Upper, compat)?, &plans);
     {
         let catalog: Vec<String> = logical
             .iter()
@@ -1782,13 +1970,11 @@ fn stream<R: Read>(
             return Err(bad("unsupported or duplicate physical table"));
         }
     }
-    if counts.first().is_some_and(|&n| n != 0) || ibcmd::matches(&schema)? {
-        for descriptor in ibcmd::extra_tables()? {
-            if !names.insert(descriptor.name.to_uppercase()) {
-                return Err(bad("unsupported or duplicate physical table"));
-            }
-            logical.push(descriptor);
+    for descriptor in ibcmd::extra_tables()? {
+        if !names.insert(descriptor.name.to_uppercase()) {
+            return Err(bad("unsupported or duplicate physical table"));
         }
+        logical.push(descriptor);
     }
     batches.commit()?;
     for d in &logical {
@@ -1848,8 +2034,10 @@ fn stream<R: Read>(
         users_dropped,
         matching_keys,
         users_descr,
+        policies_descr,
         plans,
         compromised: compromised.is_some(),
+        depot_files,
     };
     run.table.clear();
     run.progress(notes, Phase::Metadata);
@@ -1861,7 +2049,8 @@ fn stream<R: Read>(
     let scope = application_import_scope(&heads, &db.info().tables)?;
     let mut batches = Batches::new(&db, &limits);
     let mut counts = partial.counts;
-    for (head, table_plan) in heads.into_iter().zip(&partial.plans) {
+    let walk = partial.schema.walk();
+    for ((head, table_plan), (logical, owner)) in heads.into_iter().zip(&partial.plans).zip(walk) {
         expect(reader.next_event()?, Event::TableStart(head.clone()))?;
         run.table = head.phys_name.clone();
         run.progress(notes, Phase::Read);
@@ -1871,13 +2060,14 @@ fn stream<R: Read>(
             let table = tx.read_table(&head.phys_name)?;
             let meter = CommitMeter::new(table.layout().record_len);
             let descriptor = table.descr().clone();
-            let plan = Plan::new(&descriptor, &head)?;
+            let plan = Plan::of_table(&descriptor, &head, logical, owner.is_some(), compat)?;
             if !scope.contains(&plan.table) {
                 return Err(bad("application row outside import scope"));
             }
             (plan, meter)
         };
         let mut count = 0u64;
+        let unit = format!("a row of {}", plan.table);
         loop {
             match reader.next_event()? {
                 Some(Event::TableEnd) => break,
@@ -1889,8 +2079,7 @@ fn stream<R: Read>(
                     {
                         pending_owners.remove(&ibschema::values::RefId(id).to_uuid());
                     }
-                    let tx =
-                        batches.unit(plan.estimate(&row), &format!("a row of {}", plan.table))?;
+                    let tx = batches.unit(plan.estimate(&row), &unit)?;
                     let row = plan.row(row)?;
                     tx.table_for_restore(&plan.table)?
                         .insert(&row)
@@ -1982,7 +2171,8 @@ fn open_check(path: &Path, opts: &RestoreOptions<'_>) -> Result<Infobase> {
             Warning::SchemaMismatch(_)
             | Warning::UnsupportedObjects(_)
             | Warning::Extensions
-            | Warning::PendingConfiguration => {}
+            | Warning::PendingConfiguration
+            | Warning::ReadOnlyFormat(_) => {}
             other => return Err(bad(format!("open warning: {other:?}"))),
         }
     }
@@ -2076,7 +2266,7 @@ fn check_metadata(
     expected: &Expected,
     opts: &RestoreOptions<'_>,
     with_objects: bool,
-) -> Result<(bool, Vec<OpenWarning>, ObjectNames)> {
+) -> Result<(Vec<OpenWarning>, ObjectNames)> {
     let ib = open_check(path, opts)?;
     if ib.raw().dbschema_text()? != expected.schema.to_text()
         || ib.raw().dbnames_text()?.as_slice() != expected.dbnames.as_slice()
@@ -2085,7 +2275,7 @@ fn check_metadata(
     }
     match ib.configuration() {
         Some(cfg) => {
-            if i64::from(cfg.compatibility_mode().0) != expected.compat {
+            if !same_mode(expected.compat, cfg.compatibility_mode().0) {
                 return Err(bad(format!(
                     "DT compatibility mode {} differs from CONFIG {}",
                     expected.compat,
@@ -2094,11 +2284,12 @@ fn check_metadata(
             }
         }
         None => {
-            if expected.compat != 80501 {
-                return Err(bad("unqualified no-config schema/data"));
-            }
-            if expected.schema != seed().schema {
-                if !ibcmd::matches(&expected.schema)? {
+            if expected.schema == seed().schema {
+                if !matches!(expected.compat, 80327 | 80501) {
+                    return Err(bad("unqualified no-config schema/data"));
+                }
+            } else {
+                if expected.compat != 80501 || !ibcmd::matches(&expected.schema)? {
                     return Err(bad("unqualified no-config schema/data"));
                 }
                 ibcmd::check_metadata(&ib)?;
@@ -2106,7 +2297,6 @@ fn check_metadata(
         }
     }
     Ok((
-        ib.configuration().is_some(),
         open_warnings(&ib),
         if with_objects {
             reduced_objects(&ib, expected)?
@@ -2123,10 +2313,7 @@ struct FinalCheck {
 }
 
 fn final_checks(path: &Path, expected: &Expected, opts: &RestoreOptions<'_>) -> Result<FinalCheck> {
-    let (configured, mut warnings, objects) = check_metadata(path, expected, opts, true)?;
-    if !configured && expected.rows != 0 {
-        return Err(bad("unqualified no-config schema/data"));
-    }
+    let (mut warnings, objects) = check_metadata(path, expected, opts, true)?;
     let db = Database::open(
         path,
         onecd::OpenOptions {
@@ -2152,9 +2339,13 @@ fn final_checks(path: &Path, expected: &Expected, opts: &RestoreOptions<'_>) -> 
     let mut expected_descrs = descriptors(
         &expected.schema,
         &expected.users_descr,
-        configured,
+        &expected.policies_descr,
         &expected.plans,
-        expected.compromised,
+        SystemTables {
+            compat: expected.compat,
+            compromised: expected.compromised,
+            depot_files: expected.depot_files,
+        },
     )?;
     if let Some(extension) = &expected.extension {
         expected_descrs.extend(extension.descriptors.iter().cloned());
@@ -2174,17 +2365,23 @@ fn final_checks(path: &Path, expected: &Expected, opts: &RestoreOptions<'_>) -> 
             .map(|(_, c)| *c)
             .ok_or_else(|| bad(format!("final count of {name}")))
     };
-    if configured || ibcmd::matches(&expected.schema)? {
-        for table in ibcmd::extra_tables()? {
-            if rows_of(&table.name)? != 0 {
-                return Err(bad("unexpected binary-data storage rows"));
-            }
+    for table in ibcmd::extra_tables()? {
+        if rows_of(&table.name)? != 0 {
+            return Err(bad("unexpected binary-data storage rows"));
         }
     }
     let read = db.read();
     let mut actual_counts = Vec::new();
     for name in FOLDERS {
+        if !has_folder(expected.compat, name) || (name == "DepotFiles" && !expected.depot_files) {
+            actual_counts.push(0);
+            continue;
+        }
         let table = read.table(name)?;
+        if whole_files(expected.compat) {
+            actual_counts.push(rows_of(name)?);
+            continue;
+        }
         let part = table
             .descr()
             .field("PARTNO")
@@ -2226,10 +2423,8 @@ fn final_checks(path: &Path, expected: &Expected, opts: &RestoreOptions<'_>) -> 
     let [(_, row)] = rows.as_slice() else {
         return Err(bad("IBVERSION cardinality"));
     };
-    for (field, n) in [
-        ("IBVERSION", seed().ibversion.0),
-        ("PLATFORMVERSIONREQ", seed().ibversion.1),
-    ] {
+    let (version, required) = ib_version(expected.compat);
+    for (field, n) in [("IBVERSION", version), ("PLATFORMVERSIONREQ", required)] {
         let index = t
             .descr()
             .field(field)

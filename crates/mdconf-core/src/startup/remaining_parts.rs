@@ -105,6 +105,17 @@ impl ManagedConfigurationGraph {
                 Ok(value) => value,
                 Err(remaining_rights::Error::Memory(error)) => return Err(error.into()),
                 Err(remaining_rights::Error::Semantic(why, detail)) => {
+                    if why == "unresolved_object"
+                        && let Some(there) = remaining_rights::not_understood(index, node, &checked)
+                    {
+                        let there = GuidText::new(there);
+                        self.graph.diagnostics.miss(&[
+                            "rights:unread:",
+                            id.as_str()?,
+                            ":",
+                            there.as_str()?,
+                        ])?;
+                    }
                     self.graph
                         .diagnostics
                         .miss(&["rights:", why, detail.unwrap_or("")])?;

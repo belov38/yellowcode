@@ -50,27 +50,7 @@ impl AccessPredicate {
         let internal = |s: &str| ExecError::Fatal(format!("access predicate: {s}"));
         let built = with_deep_stack(self.max_depth, || -> Result<CompiledStmt, ExecError> {
             let (item, sources, where_) = match &self.form {
-                PredicateForm::Short(e) => {
-                    let sources = vec![tir::Source {
-                        all_fields: false,
-                        alias: String::new(),
-                        from: tir::From::Table {
-                            drcr: None,
-                            id: self.table,
-                            args: Vec::new(),
-                            records: None,
-                            accounting: None,
-                            accounting_dependencies: None,
-                            periodicity: crate::schema::Periodicity::Absent,
-                            complement: None,
-                            span: None,
-                            breakdown: Vec::new(),
-                            base: None,
-                        },
-                        joins: Vec::new(),
-                    }];
-                    (e.clone(), sources, None)
-                }
+                PredicateForm::Short(e) => (e.clone(), self.own_source(), None),
                 PredicateForm::Full { alias, query } => {
                     let id =
                         row_id.ok_or_else(|| internal("the full form needs the ID of the row"))?;
@@ -111,61 +91,153 @@ impl AccessPredicate {
                     (yes, query.sources.clone(), Some(cond))
                 }
             };
-            let ty = item.ty.clone();
-            let select = tir::Select {
-                allowed: false,
-                distinct: false,
-                top: matches!(self.form, PredicateForm::Full { .. }).then_some(1),
-                items: vec![tir::Item {
-                    star: false,
-                    expr: item,
-                    name: String::new(),
-                    nested: None,
-                    unknown: false,
-                }],
-                sources,
-                where_,
-                group: None,
-                having: None,
-                for_update: None,
-                index_by: Vec::new(),
-                index_unique: Vec::new(),
-            };
-            Ok(CompiledStmt {
-                columns: vec![ColumnInfo {
-                    name: String::new(),
-                    width: ty.width(),
-                    ty,
-                    nested: None,
-                }],
-                temp_out: None,
-                drop: None,
-                reads: Vec::new(),
-                params: self
-                    .params
-                    .iter()
-                    .map(|name| ParamInfo {
-                        name: name.clone(),
-                        ty: QType::undefined(),
-                    })
-                    .collect(),
-                value_deps: Vec::new(),
-                table_params: Vec::new(),
-                typed: tir::Stmt {
-                    static_analysis: true,
-                    kind: tir::StmtKind::Query(tir::Query {
-                        parts: vec![select],
-                        unions: Vec::new(),
-                        order: Vec::new(),
-                        autoorder: false,
-                        totals: None,
-                    }),
-                    max_depth: self.max_depth,
-                },
-            })
+            let top = matches!(self.form, PredicateForm::Full { .. }).then_some(1);
+            Ok(self.compiled(item, sources, where_, (top, false)))
         })?;
         build_restriction(&built, schema)
             .map_err(|e| ExecError::Fatal(format!("access predicate: {e:?}")))
+    }
+
+    fn own_source(&self) -> Vec<tir::Source> {
+        vec![tir::Source {
+            all_fields: false,
+            alias: String::new(),
+            from: tir::From::Table {
+                drcr: None,
+                id: self.table,
+                args: Vec::new(),
+                records: None,
+                accounting: None,
+                accounting_dependencies: None,
+                periodicity: crate::schema::Periodicity::Absent,
+                complement: None,
+                span: None,
+                breakdown: Vec::new(),
+                base: None,
+            },
+            joins: Vec::new(),
+        }]
+    }
+
+    fn compiled(
+        &self,
+        item: tir::TExpr,
+        sources: Vec<tir::Source>,
+        where_: Option<tir::TExpr>,
+        (top, distinct): (Option<u64>, bool),
+    ) -> CompiledStmt {
+        let ty = item.ty.clone();
+        let select = tir::Select {
+            allowed: false,
+            distinct,
+            top,
+            items: vec![tir::Item {
+                star: false,
+                expr: item,
+                name: String::new(),
+                nested: None,
+                unknown: false,
+            }],
+            sources,
+            where_,
+            group: None,
+            having: None,
+            for_update: None,
+            index_by: Vec::new(),
+            index_unique: Vec::new(),
+        };
+        CompiledStmt {
+            columns: vec![ColumnInfo {
+                name: String::new(),
+                width: ty.width(),
+                ty,
+                nested: None,
+            }],
+            temp_out: None,
+            drop: None,
+            reads: Vec::new(),
+            params: self
+                .params
+                .iter()
+                .map(|name| ParamInfo {
+                    name: name.clone(),
+                    ty: QType::undefined(),
+                })
+                .collect(),
+            value_deps: Vec::new(),
+            table_params: Vec::new(),
+            typed: tir::Stmt {
+                static_analysis: true,
+                kind: tir::StmtKind::Query(tir::Query {
+                    parts: vec![select],
+                    unions: Vec::new(),
+                    order: Vec::new(),
+                    autoorder: false,
+                    totals: None,
+                }),
+                max_depth: self.max_depth,
+            },
+        }
+    }
+
+    fn visible_stmt(&self, schema: &QuerySchema, refs: &[QValue]) -> Result<StmtS, ExecError> {
+        let built = with_deep_stack(self.max_depth, || -> Result<CompiledStmt, ExecError> {
+            let (sources, src, field, ty, condition) = match &self.form {
+                PredicateForm::Short(e) => {
+                    let (field, ty) = self.own_reference(schema)?;
+                    (self.own_source(), 0, field, ty, Some(e.clone()))
+                }
+                PredicateForm::Full { alias, query } => {
+                    let (src, field, ty) = self.restricted_id(schema, alias, query)?;
+                    (query.sources.clone(), src, field, ty, query.where_.clone())
+                }
+            };
+            let span = Span::default();
+            let of_type = |kind| tir::TExpr {
+                kind,
+                ty: ty.clone(),
+                span,
+            };
+            let reference = of_type(tir::TKind::Field {
+                level: 0,
+                source: src,
+                col: tir::Col::Field(field),
+                derefs: Vec::new(),
+            });
+            let condition_of = |kind| tir::TExpr {
+                kind,
+                ty: QType::boolean(),
+                span,
+            };
+            let asked = condition_of(tir::TKind::InList {
+                l: vec![reference.clone()],
+                not: false,
+                hierarchy: false,
+                rhs: (refs.iter())
+                    .map(|r| of_type(tir::TKind::Const(r.clone())))
+                    .collect(),
+            });
+            let where_ = match condition {
+                Some(c) => condition_of(tir::TKind::And(vec![asked, c])),
+                None => asked,
+            };
+            Ok(self.compiled(reference, sources, Some(where_), (None, true)))
+        })?;
+        crate::ir::build_stmt(&built, schema)
+            .map_err(|e| ExecError::Fatal(format!("access predicate: {e:?}")))
+    }
+
+    pub fn bind_visible(
+        &self,
+        ctx: &crate::BindCtx<'_>,
+        refs: &[QValue],
+        accounting_memory: Option<&memory_budget::RequestMemory>,
+    ) -> Result<crate::StmtL, ExecError> {
+        let phase = crate::bind::PhaseContext::with_admission(None, accounting_memory);
+        let stmt = self.visible_stmt(ctx.schema, refs)?;
+        phase.validate_trusted(&stmt, ctx)?;
+        let bound = crate::bind::resolve(&stmt, ctx, phase)?;
+        crate::lower::lower(&bound, ctx, phase)
     }
 
     pub(crate) fn read_stmt(&self, schema: &QuerySchema) -> Result<StmtS, ExecError> {
@@ -261,15 +333,17 @@ impl AccessPredicate {
             stack.extend(s.joins.iter().rev().map(|j| &j.right));
         }
         let src = found.ok_or_else(|| internal("the restricted source is not in ИЗ"))?;
-        let table = schema.table(self.table);
-        let (pos, field) = table
-            .fields
-            .iter()
-            .enumerate()
+        let (field, ty) = self.own_reference(schema)?;
+        Ok((src, field, ty))
+    }
+
+    fn own_reference(&self, schema: &QuerySchema) -> Result<(QFieldId, QType), ExecError> {
+        let internal = |s: &str| ExecError::Fatal(format!("access predicate: {s}"));
+        let (pos, field) = (schema.table(self.table).fields.iter().enumerate())
             .find(|(_, f)| f.role == FieldRole::Std(StdRole::Ref))
             .ok_or_else(|| internal("the restricted table has no Ссылка"))?;
         let id = u16::try_from(pos).map_err(|_| internal("field number"))?;
-        Ok((src, QFieldId(id), field.ty.clone()))
+        Ok((QFieldId(id), field.ty.clone()))
     }
 }
 

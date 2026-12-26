@@ -144,6 +144,8 @@ impl TypeResult<'_> {
             Self::UnionWithoutNull(left, right) => left.merge(right).without_null(),
             Self::RefPresentation(value) => {
                 let mut output = string(0);
+                (output.boolean, output.number, output.date) =
+                    (value.boolean, value.number, value.date);
                 output.refs.clone_from(&value.refs);
                 output.others = value
                     .others
@@ -215,7 +217,9 @@ pub(crate) fn aggregate_recipe_checked(
     arg: Option<&QType>,
     reject_undefined: bool,
 ) -> Result<TypeResult<'_>, AggError> {
+    let typed = |t: &QType| t.others.contains(&super::Other::Type);
     match (f, arg) {
+        (_, Some(t)) if typed(t) => Err(AggError),
         (Func::Count, None) => Ok(TypeResult::Scalar(number(0, 0, true))),
         (Func::Count, Some(t)) if !t.has_unlimited_string() => {
             Ok(TypeResult::Scalar(number(0, 0, true)))

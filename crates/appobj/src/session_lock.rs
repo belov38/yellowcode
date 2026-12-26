@@ -130,7 +130,7 @@ pub(crate) fn register(app: &Arc<crate::Application>, reg: &mut Registry) {
         "ПолучитьБлокировкуСеансов",
         "GetSessionsLock",
         Arc::new(move |ex, _| {
-            admit(ex, "ПолучитьБлокировкуСеансов")?;
+            call_ctx(ex).ok_or_else(outside_call)?;
             Ok(new_lock(ty, state.get()))
         }),
     );

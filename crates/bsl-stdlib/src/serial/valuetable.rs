@@ -331,7 +331,6 @@ fn read_table(
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| r.format_error(ex))?;
         if row_ids.contains(&id)
-            || (width != 0 && width != cols.len())
             || width.checked_add(4) != Some(fields.len())
             || !atom(&fields[fields.len() - 1], "0")
         {
@@ -437,7 +436,8 @@ fn read_table(
     for record in records {
         let fields = record.as_list().ok_or_else(|| r.format_error(ex))?;
         let id = unsigned_field(&fields[1]).ok_or_else(|| r.format_error(ex))?;
-        let width = fields.len() - 4;
+        let stored = &fields[3..fields.len() - 1];
+        let width = stored.len().min(cols.len());
         ValueTable::serial_admit(
             ex,
             &result,
@@ -448,8 +448,8 @@ fn read_table(
                 ))
                 .saturating_add(1024),
         )?;
-        table.serial_restore_row(ex, id, width != 0)?;
-        for (i, node) in fields[3..3 + width].iter().enumerate() {
+        table.serial_restore_row(ex, id, width == cols.len() && width != 0)?;
+        for (i, node) in stored[..width].iter().enumerate() {
             let value = r.read_value(ex, node)?;
             if matches!(value, Value::Undefined)
                 && !matches!(node.as_list(), Some([tag, ..]) if tag.as_str() == Some("U"))
@@ -460,6 +460,18 @@ fn read_table(
                 )));
             }
             table.serial_restore_cell(ex, i, value)?;
+        }
+        for node in &stored[width..] {
+            drop(r.read_value(ex, node)?);
+            if !matches!(node.as_list(), Some([tag]) if tag.as_str() == Some("U")) {
+                return Err(ex.error(HostError::not_implemented(
+                    "ТаблицаЗначений",
+                    "Строка с ячейками сверх колонок",
+                )));
+            }
+        }
+        if width != 0 && width < cols.len() {
+            table.serial_materialize_row(ex)?;
         }
     }
     ValueTable::serial_admit(ex, &result, None, scratch)?;

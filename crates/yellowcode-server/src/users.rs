@@ -1,4 +1,4 @@
-use appobj::{InfoBaseUserCard, SessionUser, UserNameKey};
+use appobj::{InfoBaseUserCard, SessionUser, UserNameKey, UserProperties};
 use icu46_sys::{Collator, Strength};
 use onecd::{BlobVal, Database, FieldType, Numeric, Value};
 use std::collections::{HashMap, HashSet};
@@ -19,8 +19,12 @@ pub enum DirectoryError {
     Table,
     #[error("V8USERS exceeds the authentication directory limit")]
     Limit,
-    #[error("V8USERS row {row}: invalid user data")]
-    Data { row: usize },
+    #[error("V8USERS row {row}, user {name:?}: invalid user data: {why}")]
+    Data {
+        row: usize,
+        name: String,
+        why: String,
+    },
     #[error("V8USERS row {row}: inconsistent user identity")]
     Identity { row: usize },
     #[error("V8USERS contains duplicate identities")]
@@ -59,6 +63,8 @@ struct Entry {
     standard: bool,
     password_set: bool,
     show_in_list: bool,
+    properties: UserProperties,
+    secrets: Option<appobj::UserSecrets>,
     upper_hash: String,
     algorithm: Algorithm,
     salt: String,
@@ -277,6 +283,10 @@ fn rewritten(
     Ok((new, Some((bytes, changed, card))))
 }
 
+fn unset(id: &str) -> bool {
+    id.is_empty() || id.bytes().all(|b| matches!(b, b'0' | b'-'))
+}
+
 impl UserDirectory {
     pub fn load(db: &Database) -> Result<Self, DirectoryError> {
         let collator = Collator::new(&db.info().locale, Strength::Secondary)
@@ -301,7 +311,6 @@ impl UserDirectory {
                 return Err(DirectoryError::Limit);
             }
             let (_, values) = item.map_err(|_| DirectoryError::Table)?;
-            let bad = || DirectoryError::Data { row };
             let inconsistent = || DirectoryError::Identity { row };
             let id_cell: [u8; 16] = match values.get(id_col) {
                 Some(Value::Binary(bytes)) => {
@@ -314,11 +323,25 @@ impl UserDirectory {
                 Some(Value::Char(name) | Value::VarChar(name)) => name,
                 _ => return Err(inconsistent()),
             };
-            let value = values.get(data_col).ok_or_else(bad)?;
+            let bad = |why: String| DirectoryError::Data {
+                row,
+                name: physical_name.to_string(),
+                why,
+            };
+            let no_data = || bad("DATA is not a binary value".into());
+            let fault = |e: v8users::Error| {
+                bad(match e {
+                    v8users::Error::Text(_) | v8users::Error::Source(_) => {
+                        "DATA text does not parse".into()
+                    }
+                    e => e.to_string(),
+                })
+            };
+            let value = values.get(data_col).ok_or_else(no_data)?;
             let len = match value {
                 Value::Image(BlobVal::Ref(r)) => r.len as usize,
                 Value::Image(BlobVal::Data(bytes)) | Value::Binary(bytes) => bytes.len(),
-                _ => return Err(bad()),
+                _ => return Err(no_data()),
             };
             total = total
                 .checked_add(len)
@@ -328,13 +351,15 @@ impl UserDirectory {
                 return Err(DirectoryError::Limit);
             }
             let blob = match value {
-                Value::Image(BlobVal::Ref(r)) => table.blob_bytes(*r).map_err(|_| bad())?,
+                Value::Image(BlobVal::Ref(r)) => table
+                    .blob_bytes(*r)
+                    .map_err(|_| bad("DATA cannot be read from the file".into()))?,
                 Value::Image(BlobVal::Data(bytes)) | Value::Binary(bytes) => bytes.clone(),
-                _ => return Err(bad()),
+                _ => return Err(no_data()),
             };
-            let text = v8users::data::decode(&blob).map_err(|_| bad())?;
-            let data = UserData::parse(&text.text).map_err(|_| bad())?;
-            let card = data.card().map_err(|_| bad())?;
+            let text = v8users::data::decode(&blob).map_err(fault)?;
+            let data = UserData::parse(&text.text).map_err(fault)?;
+            let card = data.card().map_err(fault)?;
             if data.id() != Some(physical_id) || data.name() != Some(physical_name.as_str()) {
                 return Err(inconsistent());
             }
@@ -349,7 +374,7 @@ impl UserDirectory {
                 if !physical_name.is_empty()
                     || !card.full_name.is_empty()
                     || !card.roles.is_empty()
-                    || data.has_password_material().map_err(|_| bad())?
+                    || data.has_password_material().map_err(fault)?
                 {
                     return Err(inconsistent());
                 }
@@ -359,6 +384,37 @@ impl UserDirectory {
                 return Err(inconsistent());
             }
             let key = name_key(&collator, physical_name)?;
+            let properties = UserProperties {
+                of_data_area: !card.data_separation.is_empty(),
+                os_auth: card.authentication.os,
+                openid_auth: card.authentication.openid,
+                openid_connect_auth: card.authentication.openid_connect,
+                access_token_auth: card.authentication.access_token,
+                qr_code_auth: card.authentication.qr_code,
+                email_auth: card.authentication.email,
+                cannot_change_password: card.cannot_change_password,
+                cannot_recover_password: card.cannot_recover_password,
+                password_does_not_satisfy_requirements: card.password_does_not_satisfy_requirements,
+                unsafe_operation_protection: card.unsafe_operation_protection,
+                no_email: card.email.is_empty(),
+                no_language: unset(&card.language),
+                no_interface: unset(&card.default_interface),
+                no_password_policy: card.password_policy.is_empty(),
+                no_os_user: card.os_user.is_empty(),
+                run_mode: v8users::evcard::run_mode(card.run_mode),
+                sha1_password: algorithm == Algorithm::Sha1,
+                no_second_factor: card.second_factor_processing == 1,
+                second_factor: data.second_factor(),
+                password_set_utc: data.password_changed_utc(),
+            };
+            let secrets = (algorithm == Algorithm::Sha1
+                && matches!(base_algorithm(&read), Ok(Algorithm::Sha1)))
+            .then(|| data.internal_text())
+            .flatten()
+            .map(|text| appobj::UserSecrets {
+                text: Arc::new(text),
+                stored_password: data.stored_password().into(),
+            });
             let entry = Entry {
                 user: SessionUser {
                     uuid: physical_id,
@@ -371,6 +427,8 @@ impl UserDirectory {
                 standard: data.std_auth(),
                 password_set: data.password_set(),
                 show_in_list: data.show_in_list(),
+                properties,
+                secrets,
                 upper_hash: hashes.upper,
                 algorithm,
                 salt: data
@@ -426,6 +484,8 @@ impl UserDirectory {
                 standard_auth: e.standard,
                 password_set: e.password_set,
                 show_in_list: e.show_in_list,
+                properties: Some(e.properties),
+                secrets: e.secrets.clone(),
             })
             .collect()
     }

@@ -31,6 +31,8 @@ mod modules;
 mod objects;
 pub mod startup;
 pub use objects::header as extension_header;
+#[doc(hidden)]
+pub use objects::patch_api as patch_encode;
 pub mod parts;
 pub use parts::extension_configuration;
 #[allow(dead_code)]

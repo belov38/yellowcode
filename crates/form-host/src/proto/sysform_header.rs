@@ -326,7 +326,7 @@ struct ClientNotification {
 
 fn client_notifications(body: &[u8]) -> Result<Vec<ClientNotification>, QueryError> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(e.to_string()))?;
     let prms = doc
         .root_element()
@@ -543,13 +543,12 @@ params=\"2\"/></srvMtd></methods></moduleIds>",
         fid,
         form_id: NOTIFICATIONS_FORM_ID.into(),
         form,
-        descr: notifications_descr(),
+        descr: notifications_descr().into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,
@@ -939,13 +938,12 @@ pub(crate) fn open_history(
         fid,
         form_id: HISTORY_FORM_ID.into(),
         form,
-        descr,
+        descr: descr.into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,

@@ -52,8 +52,8 @@ pub(crate) fn changes(
     off: &BTreeSet<String>,
     max_id: i32,
 ) -> Option<(String, String)> {
-    let old_doc = Document::parse(old_elements.trim_start_matches('\u{feff}')).ok()?;
-    let new_doc = Document::parse(new_elements.trim_start_matches('\u{feff}')).ok()?;
+    let old_doc = xml_tree::parse(old_elements.trim_start_matches('\u{feff}')).ok()?;
+    let new_doc = xml_tree::parse(new_elements.trim_start_matches('\u{feff}')).ok()?;
     let mut elchs = String::new();
     let mut removed = String::new();
     let mut created = String::new();
@@ -177,9 +177,9 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{x}</r>"
         )
     };
     let pre_w = wrap(pre);
-    let pre_doc = Document::parse(&pre_w).ok()?;
-    let old_doc = Document::parse(old_layout.trim_start_matches('\u{feff}')).ok()?;
-    let new_doc = Document::parse(new_layout.trim_start_matches('\u{feff}')).ok()?;
+    let pre_doc = xml_tree::parse(&pre_w).ok()?;
+    let old_doc = xml_tree::parse(old_layout.trim_start_matches('\u{feff}')).ok()?;
+    let new_doc = xml_tree::parse(new_layout.trim_start_matches('\u{feff}')).ok()?;
     let item_of = |d: &'_ Document, name: &str| {
         d.descendants()
             .find(|n| {
@@ -203,7 +203,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{x}</r>"
         let new_t = &new_layout.trim_start_matches('\u{feff}')[new_r];
         let elem = |t: &str| -> Option<Elem> {
             let w = wrap(t);
-            let d = Document::parse(&w).ok()?;
+            let d = xml_tree::parse(&w).ok()?;
             let e = d.descendants().find(|n| n.tag_name().name() == "elem")?;
             let attrs = e
                 .attributes()

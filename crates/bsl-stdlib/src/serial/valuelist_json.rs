@@ -111,12 +111,17 @@ fn one<'a>(props: &'a Props, name: &str) -> Option<&'a XdtoData> {
         _ => None,
     }
 }
-fn shape(ex: &mut Execution, props: &Props, names: &[&str], many: &str) -> Result<bool, Exception> {
+fn shape(
+    ex: &mut Execution,
+    props: &Props,
+    names: &[&str],
+    many: &[&str],
+) -> Result<bool, Exception> {
     for (i, (name, values)) in props.iter().enumerate() {
         ex.charge((1 + name.len() as u64).saturating_mul(1 + i as u64))?;
         if !names.contains(&name.as_str())
             || values.is_empty()
-            || (name != many && values.len() != 1)
+            || (!many.contains(&name.as_str()) && values.len() != 1)
             || props[..i].iter().any(|(n, _)| n == name)
         {
             return Ok(false);
@@ -158,12 +163,13 @@ fn validate_policy(ex: &mut Execution, d: &XdtoData) -> Result<bool, Exception> 
         p,
         &[
             "Type",
+            "TypeSet",
             "NumberQualifiers",
             "StringQualifiers",
             "DateQualifiers",
             "BinaryDataQualifiers",
         ],
-        "Type",
+        &["Type", "TypeSet"],
     )? {
         return Ok(false);
     }
@@ -175,6 +181,15 @@ fn validate_policy(ex: &mut Execution, d: &XdtoData) -> Result<bool, Exception> 
         ex.charge(1 + text.len() as u64)?;
         ex.reserve((text.len() as u64).saturating_mul(8).saturating_add(2048))?;
         if crate::xdto::type_from_qname(ex, text) != Some(*id) {
+            return Ok(false);
+        }
+    }
+    for set in entry(p, "TypeSet").unwrap_or_default() {
+        let Some((text, Value::Object(_))) = scalar(set, XS, "QName") else {
+            return Ok(false);
+        };
+        ex.charge(1 + text.len() as u64)?;
+        if !text.starts_with('{') {
             return Ok(false);
         }
     }
@@ -208,7 +223,7 @@ fn validate_policy(ex: &mut Execution, d: &XdtoData) -> Result<bool, Exception> 
         let Some(q) = object(q, name) else {
             return Ok(false);
         };
-        if !shape(ex, q, fields, "")? || q.len() != fields.len() {
+        if !shape(ex, q, fields, &[])? || q.len() != fields.len() {
             return Ok(false);
         }
         let valid = match name {
@@ -270,7 +285,7 @@ fn validate_inner(ex: &mut Execution, model: &Model, data: &XdtoData) -> Result<
     let Some(p) = object(data, "ValueListType") else {
         return Ok(false);
     };
-    if !shape(ex, p, &["valueType", "lastId", "item"], "item")? {
+    if !shape(ex, p, &["valueType", "lastId", "item"], &["item"])? {
         return Ok(false);
     }
     let Some(policy) = one(p, "valueType") else {
@@ -294,7 +309,7 @@ fn validate_inner(ex: &mut Execution, model: &Model, data: &XdtoData) -> Result<
         let Some(q) = object(item, "ValueListItemType") else {
             return Ok(false);
         };
-        if !shape(ex, q, &["value", "presentation", "checkState", "id"], "")? {
+        if !shape(ex, q, &["value", "presentation", "checkState", "id"], &[])? {
             return Ok(false);
         }
         let Some(value) = one(q, "value") else {

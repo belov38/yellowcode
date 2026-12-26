@@ -4,7 +4,8 @@ use ibschema::{
 };
 use onecd::{DateTime, Numeric};
 
-const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const LARGE_VALUE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DECIMAL_BYTES: usize = 128;
 
 #[derive(Debug)]
@@ -14,6 +15,20 @@ pub enum SqlCell {
     Text(String),
     Decimal(String),
     Date(String),
+    Large(LargeCell),
+}
+
+#[derive(Debug)]
+pub enum LargeCell {
+    Staged {
+        file: std::fs::File,
+        len: u64,
+    },
+    Located {
+        len: u64,
+        physloc: [u8; 8],
+        text: bool,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -34,6 +49,11 @@ pub fn convert_cell(
     }
     let converted = match (column.ty, cell) {
         (_, SqlCell::Null) => ColumnValue::Null,
+        (_, SqlCell::Large(_)) => {
+            return Err(Error::Unsupported(
+                "a large value outside a column of a data table",
+            ));
+        }
         (ColType::L, SqlCell::Binary(bytes)) => match bytes.as_slice() {
             [0] => ColumnValue::Bool(false),
             [1] => ColumnValue::Bool(true),

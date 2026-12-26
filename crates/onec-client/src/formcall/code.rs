@@ -128,9 +128,12 @@ fn thin_client_symbol(w: &str) -> bool {
 }
 
 fn condition(w: &[String]) -> bool {
+    const MAX_DEPTH: usize = 64;
     struct P<'a> {
         w: &'a [String],
         at: usize,
+        depth: usize,
+        too_deep: bool,
     }
     impl<'a> P<'a> {
         fn peek(&self) -> Option<&'a str> {
@@ -153,14 +156,25 @@ fn condition(w: &[String]) -> bool {
             v
         }
         fn not(&mut self) -> bool {
+            let mut negated = false;
+            while matches!(self.peek(), Some("не" | "not")) {
+                self.at += 1;
+                negated = !negated;
+            }
+            negated != self.primary()
+        }
+        fn primary(&mut self) -> bool {
             match self.peek() {
-                Some("не" | "not") => {
-                    self.at += 1;
-                    !self.not()
+                Some("(") if self.depth == MAX_DEPTH => {
+                    self.at = self.w.len();
+                    self.too_deep = true;
+                    false
                 }
                 Some("(") => {
                     self.at += 1;
+                    self.depth += 1;
                     let v = self.or();
+                    self.depth -= 1;
                     if self.peek() == Some(")") {
                         self.at += 1;
                     }
@@ -174,7 +188,14 @@ fn condition(w: &[String]) -> bool {
             }
         }
     }
-    P { w, at: 0 }.or()
+    let mut p = P {
+        w,
+        at: 0,
+        depth: 0,
+        too_deep: false,
+    };
+    let on = p.or();
+    on && !p.too_deep
 }
 
 fn thin_client(code: &str) -> String {

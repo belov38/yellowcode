@@ -142,7 +142,7 @@ pub(crate) fn text_of(stored: &[u8]) -> crate::Result<Option<Vec<u8>>> {
     }
 }
 
-pub(crate) fn module_entry(
+pub fn module_entry(
     base_stored: &[u8],
     text: &[u8],
     time: Option<V8Time>,

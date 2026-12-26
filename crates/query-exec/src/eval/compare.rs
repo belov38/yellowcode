@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
 
 use bsl_prim::Collation;
-use query_ir::QValue;
+use query_ir::{PExpr, QValue};
+use query_syntax::Func;
 use query_syntax::ast::CmpOp;
 
 use crate::coll::{ExecCollation, Keys, infallible};
@@ -17,14 +18,99 @@ pub fn rank(v: &QValue) -> u8 {
         QValue::Date(_) => 4,
         QValue::String(_) => 5,
         QValue::Uuid(_) => 6,
-        QValue::Ref { .. } => 7,
-        QValue::Type(_) => 8,
+        QValue::Type(_) => 7,
+        QValue::Ref { .. } => 8,
         QValue::SysEnum(..) => 9,
         QValue::Binary(_) => 10,
         QValue::Storage(_) => 11,
         QValue::Nested(_) => 12,
         QValue::PointInTime(_) => 13,
         QValue::Boundary(_) => 14,
+    }
+}
+
+pub const UNKNOWN_CELL: &[u8] = b"\0cell of no query type\0";
+pub const BY_TYPE: u8 = b'?';
+pub const BY_VALUE: u8 = b'=';
+pub const IN_ORDER: u8 = b'<';
+
+pub(crate) fn unknown_cells(a: &QValue, b: &QValue) -> bool {
+    matches!((a, b), (QValue::Storage(x), QValue::Storage(y)) if same_by_type(x, y))
+}
+
+pub(crate) fn unordered_cells(op: CmpOp, a: &QValue, b: &QValue) -> bool {
+    matches!((a, b), (QValue::Storage(x), QValue::Storage(y)) if no_order(op, x, y))
+}
+
+pub(crate) fn no_order(op: CmpOp, x: &[u8], y: &[u8]) -> bool {
+    let kind = |v: &[u8]| Some(*v.strip_prefix(UNKNOWN_CELL)?.first()?);
+    !matches!(op, CmpOp::Eq | CmpOp::Ne)
+        && x != y
+        && kind(x)
+            .zip(kind(y))
+            .is_some_and(|kinds| kinds != (IN_ORDER, IN_ORDER))
+}
+
+pub(crate) fn same_by_type(x: &[u8], y: &[u8]) -> bool {
+    x.strip_prefix(UNKNOWN_CELL)
+        .is_some_and(|rest| rest.first() == Some(&BY_TYPE))
+        && x == y
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ListTruth {
+    unknown: bool,
+    null: bool,
+    alike: bool,
+}
+
+impl ListTruth {
+    pub(crate) fn null_of_row(&mut self) {
+        self.unknown = true;
+    }
+
+    pub(crate) fn unequal(&mut self, left: u8, item: u8) {
+        self.unknown |= left == 0;
+        self.null |= item == 0;
+        self.alike |= item == left && (2..=5).contains(&item);
+    }
+
+    pub(crate) fn truth(self) -> Option<bool> {
+        if self.unknown || (self.null && self.alike) {
+            None
+        } else {
+            Some(false)
+        }
+    }
+}
+
+pub(crate) fn known_null(x: &PExpr) -> bool {
+    match x {
+        PExpr::Lit(v) => matches!(v, QValue::Null),
+        PExpr::Neg(x) => known_null(x),
+        PExpr::Arith { first, steps, .. } => {
+            known_null(first) || steps.iter().any(|(_, x, _)| known_null(x))
+        }
+        PExpr::Func {
+            f: Func::IsNull,
+            args,
+            ..
+        } => args.iter().all(known_null),
+        PExpr::Case {
+            operand: None,
+            whens,
+            else_,
+        } => {
+            for (condition, value) in whens {
+                match condition {
+                    PExpr::Lit(QValue::Bool(true)) => return known_null(value),
+                    PExpr::Lit(QValue::Bool(false)) => {}
+                    _ => return false,
+                }
+            }
+            else_.as_deref().is_none_or(known_null)
+        }
+        _ => false,
     }
 }
 

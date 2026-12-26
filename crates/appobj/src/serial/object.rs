@@ -216,7 +216,6 @@ fn plain(value: Value) -> AppXdtoValue {
 }
 
 pub(super) fn attribute_value(
-    app: &Application,
     def: &ObjDef,
     name: &str,
     t: &TypeSet,
@@ -236,10 +235,7 @@ pub(super) fn attribute_value(
             def,
             &format!("составной реквизит «{name}» со значением не простого типа"),
         )),
-        (value, Writer::Old)
-            if crate::values::refs::as_ref(&value)
-                .is_some_and(|r| app.model().obj(r.obj).kind == ObjKind::Catalog) =>
-        {
+        (value, Writer::Old) if crate::values::refs::as_ref(&value).is_some() => {
             Ok(AppXdtoValue::Value { value, typed: true })
         }
         (value, Writer::Old)
@@ -327,7 +323,7 @@ pub(super) fn object_props(
             continue;
         }
         let value = attr(ex, o, i)?;
-        let value = refuse!(attribute_value(app, def, &f.name, &f.types, value, writer));
+        let value = refuse!(attribute_value(def, &f.name, &f.types, value, writer));
         out.push(prop(&f.name, value));
     }
     let tabs = o.state.borrow().tabular.clone();
@@ -352,8 +348,7 @@ pub(super) fn object_props(
                         if f.std == Some(StdAttr::LineNumber) {
                             continue;
                         }
-                        let value =
-                            refuse!(attribute_value(app, def, &f.name, &f.types, value, writer));
+                        let value = refuse!(attribute_value(def, &f.name, &f.types, value, writer));
                         row.push(prop(&f.name, value));
                     }
                     rows.push(prop("Row", AppXdtoValue::Object(row)));
@@ -375,8 +370,7 @@ pub(super) fn object_props(
                         if f.std == Some(StdAttr::LineNumber) {
                             continue;
                         }
-                        let value =
-                            refuse!(attribute_value(app, def, &f.name, &f.types, value, writer));
+                        let value = refuse!(attribute_value(def, &f.name, &f.types, value, writer));
                         row.push(prop(&f.name, value));
                     }
                     out.push(prop(&t.name, AppXdtoValue::Object(row)));
@@ -621,14 +615,7 @@ pub(super) fn document_props_old(
             continue;
         }
         let value = attr(ex, o, i)?;
-        let value = refuse!(attribute_value(
-            app,
-            def,
-            &f.name,
-            &f.types,
-            value,
-            Writer::Old
-        ));
+        let value = refuse!(attribute_value(def, &f.name, &f.types, value, Writer::Old));
         out.push(prop(&f.name, value));
     }
     let tabs = o.state.borrow().tabular.clone();
@@ -642,14 +629,7 @@ pub(super) fn document_props_old(
                 if f.std == Some(StdAttr::LineNumber) {
                     continue;
                 }
-                let value = refuse!(attribute_value(
-                    app,
-                    def,
-                    &f.name,
-                    &f.types,
-                    value,
-                    Writer::Old
-                ));
+                let value = refuse!(attribute_value(def, &f.name, &f.types, value, Writer::Old));
                 row.push(prop(&f.name, value));
             }
             rows.push(prop("Row", AppXdtoValue::Object(row)));

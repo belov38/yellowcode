@@ -1,4 +1,4 @@
-use bsl_vm::{Exception, Execution, SharedObject, SharedValue, Value};
+use bsl_vm::{Exception, Execution, HostError, SharedObject, SharedValue, Value};
 use std::sync::Arc;
 
 const MAX_DEPTH: usize = 64;
@@ -7,11 +7,16 @@ pub(crate) fn shared_copy(ex: &mut Execution, v: &Value) -> Result<Option<Shared
     if let Some(s) = SharedValue::from_value_in(ex, v)? {
         return Ok(Some(s));
     }
-    Ok(node(ex, v, 0)?.map(|n| SharedValue::Object(Arc::new(n))))
+    Ok(node(ex, v, 0, false)?.map(|n| SharedValue::Object(Arc::new(n))))
+}
+
+pub(crate) fn kept_copy(ex: &mut Execution, v: &Value) -> Result<Option<SharedValue>, Exception> {
+    Ok(node(ex, v, 0, true)?.map(|n| SharedValue::Object(Arc::new(n))))
 }
 
 enum Node {
     Value(SharedValue),
+    Module(String),
     Stored(SharedValue),
     Array {
         fixed: bool,
@@ -27,7 +32,12 @@ enum Node {
     },
 }
 
-fn node(ex: &mut Execution, v: &Value, depth: usize) -> Result<Option<Node>, Exception> {
+fn node(
+    ex: &mut Execution,
+    v: &Value,
+    depth: usize,
+    modules: bool,
+) -> Result<Option<Node>, Exception> {
     ex.charge(1)?;
     if depth > MAX_DEPTH {
         return Ok(None);
@@ -36,7 +46,7 @@ fn node(ex: &mut Execution, v: &Value, depth: usize) -> Result<Option<Node>, Exc
         let fixed = bsl_stdlib::is_fixed_array(v);
         let mut out = Vec::with_capacity(items.len());
         for item in &items {
-            let Some(n) = node(ex, item, depth + 1)? else {
+            let Some(n) = node(ex, item, depth + 1, modules)? else {
                 return Ok(None);
             };
             out.push(n);
@@ -47,7 +57,7 @@ fn node(ex: &mut Execution, v: &Value, depth: usize) -> Result<Option<Node>, Exc
         let fixed = bsl_stdlib::is_fixed_structure(v);
         let mut out = Vec::with_capacity(fields.len());
         for (name, value) in fields {
-            let Some(n) = node(ex, &value, depth + 1)? else {
+            let Some(n) = node(ex, &value, depth + 1, modules)? else {
                 return Ok(None);
             };
             out.push((name, n));
@@ -58,18 +68,32 @@ fn node(ex: &mut Execution, v: &Value, depth: usize) -> Result<Option<Node>, Exc
         let fixed = bsl_stdlib::is_fixed_map(v);
         let mut out = Vec::with_capacity(pairs.len());
         for (key, value) in pairs {
-            let (Some(k), Some(n)) = (node(ex, &key, depth + 1)?, node(ex, &value, depth + 1)?)
-            else {
+            let (Some(k), Some(n)) = (
+                node(ex, &key, depth + 1, modules)?,
+                node(ex, &value, depth + 1, modules)?,
+            ) else {
                 return Ok(None);
             };
             out.push((k, n));
         }
         return Ok(Some(Node::Map { fixed, pairs: out }));
     }
-    leaf(ex, v)
+    if modules
+        && let Some(name) = bsl_vm::common_module_name(v)
+        && is_common_module(&name)
+    {
+        return Ok(Some(Node::Module(name)));
+    }
+    leaf(ex, v, modules)
 }
 
-fn leaf(ex: &mut Execution, v: &Value) -> Result<Option<Node>, Exception> {
+fn is_common_module(name: &str) -> bool {
+    name.strip_prefix("ОбщийМодуль.")
+        .and_then(|n| n.strip_suffix(".Модуль"))
+        .is_some_and(|n| !n.is_empty() && !n.contains('.'))
+}
+
+fn leaf(ex: &mut Execution, v: &Value, kept: bool) -> Result<Option<Node>, Exception> {
     if let Some(s) = SharedValue::from_value_in(ex, v)? {
         return Ok(Some(Node::Value(s)));
     }
@@ -78,6 +102,9 @@ fn leaf(ex: &mut Execution, v: &Value) -> Result<Option<Node>, Exception> {
     };
     if let Some(s) = o.to_shared() {
         return Ok(Some(Node::Value(s)));
+    }
+    if kept {
+        return Ok(None);
     }
     let stored = match bsl_stdlib::new_value_storage(ex, v, None) {
         Ok(s) => s,
@@ -92,6 +119,18 @@ impl Node {
         ex.charge(1)?;
         Ok(match self {
             Node::Value(s) => s.to_value(ex)?,
+            Node::Module(name) => {
+                let module = ex.runtime().app().module_ref(name);
+                match module {
+                    Some(m) => ex.module_value(m)?,
+                    None => {
+                        return Err(ex.error(HostError::not_implemented(
+                            "Глобальный контекст",
+                            &format!("ПолучитьИзВременногоХранилища: модуль {name} не найден"),
+                        )));
+                    }
+                }
+            }
             Node::Stored(s) => {
                 let storage = s.to_value(ex)?;
                 ex.call_method(&storage, "Получить", &mut [], true)?

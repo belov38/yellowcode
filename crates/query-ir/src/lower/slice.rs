@@ -18,6 +18,37 @@ pub struct SliceL {
     pub width: usize,
     pub view: Option<query_syntax::Span>,
     pub top_unordered: Option<u64>,
+    pub order: Option<SliceOrder>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliceOrder {
+    pub table: TableId,
+    pub dimensions: Vec<(u16, FieldId)>,
+    pub by_dimensions: bool,
+    pub by_period: bool,
+    pub separated: bool,
+    pub position: Option<(u16, u16)>,
+    pub sought: bool,
+    pub kept: bool,
+}
+
+fn inner_field(e: &Expr, v: &SliceS) -> Option<QFieldId> {
+    match &e.kind {
+        ExprKind::Col {
+            src,
+            col: ColSel::Field(f),
+        } if *src == v.inner => Some(*f),
+        _ => None,
+    }
+}
+
+fn reads(e: &Expr, v: &SliceS) -> bool {
+    let mut found = false;
+    crate::ir::visit_expr_in_place(e, true, &mut |x| {
+        found |= matches!(&x.kind, ExprKind::Col { src, .. } if *src == v.inner);
+    });
+    found
 }
 
 impl Lower<'_> {
@@ -90,6 +121,24 @@ impl Lower<'_> {
                 })?));
             }
         }
+        let separated = !self.map.table(main).separators.is_empty();
+        let by_position = self.map.table(main).separators.iter().any(|s| {
+            self.schema
+                .data_separators()
+                .iter()
+                .any(|d| d.id == s.common_attribute && d.independent)
+        }) && v.bounds.iter().all(Option::is_none)
+            && self.schema.meta(v.register).is_some_and(|m| m.subordinate);
+        if by_position {
+            needed.extend((0..vt.fields.len()).filter_map(|i| {
+                let role = &vt.fields.get(i)?.role;
+                matches!(
+                    role,
+                    FieldRole::Std(StdRole::Recorder | StdRole::LineNumber)
+                )
+                .then(|| u16::try_from(i).ok().map(QFieldId))?
+            }));
+        }
         let fields: Vec<QFieldId> = (0..vt.fields.len())
             .filter_map(|i| u16::try_from(i).ok().map(QFieldId))
             .filter(|field| needed.contains(field))
@@ -145,6 +194,9 @@ impl Lower<'_> {
                     .map_err(|_| crate::ExecError::Fatal("too many slice fields".into()))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let position = by_position
+            .then(|| Some((pos(StdRole::Recorder)?, pos(StdRole::LineNumber)?)))
+            .flatten();
         let mut safe = true;
         if let Some(c) = &v.cond {
             crate::ir::visit_expr_in_place(c, true, &mut |e| {
@@ -178,15 +230,17 @@ impl Lower<'_> {
         } else {
             role::TOTALS_SLICE_LAST
         };
-        let totals =
-            if safe && (hidden_active.is_none() || self.map.table(main).separators.is_empty()) {
-                self.map
-                    .object(md)
-                    .and_then(|o| o.service.iter().find(|(p, _)| p == purpose))
-                    .map(|(_, t)| *t)
-            } else {
-                None
-            };
+        let kept = safe && separated && hidden_active.is_some();
+        let order = self
+            .slice_order(v, main, &fields, separated, position)
+            .map(|order| SliceOrder { kept, ..order });
+        let totals = (safe && !kept)
+            .then(|| {
+                let o = self.map.object(md)?;
+                o.service.iter().find(|(p, _)| p == purpose)
+            })
+            .flatten()
+            .map(|(_, t)| *t);
         let totals = totals.filter(|t| self.slice_fields(v, *t, &fields).is_some());
         let mut input = self.slice_input(v, main, &fields, hidden_active.map(Trailing::Stored))?;
         let totals = totals
@@ -219,12 +273,87 @@ impl Lower<'_> {
                     top_unordered: self
                         .slice_top
                         .and_then(|(src, n)| (src == v.src).then_some(n)),
+                    order,
                 }),
             },
             rep: Some(v.src),
             keys: None,
         };
         self.secure_row(row, v.src)
+    }
+
+    fn slice_order(
+        &self,
+        v: &SliceS,
+        main: TableId,
+        fields: &[QFieldId],
+        separated: bool,
+        position: Option<(u16, u16)>,
+    ) -> Option<SliceOrder> {
+        let vt = self.schema.table(v.table);
+        let info = self.map.table(main);
+        let stored = self.slice_fields(v, main, fields)?;
+        let mut dimensions = Vec::new();
+        for (i, (field, stored)) in fields.iter().zip(&stored).enumerate() {
+            if vt.fields.get(usize::from(field.0))?.role == FieldRole::Dimension {
+                dimensions.push((u16::try_from(i).ok()?, *stored));
+            }
+        }
+        let terms: Vec<&Expr> = match v.cond.as_ref().map(|c| (&c.kind, c)) {
+            None => Vec::new(),
+            Some((ExprKind::And(all), _)) => all.iter().collect(),
+            Some((_, one)) => vec![one],
+        };
+        let mut given = Vec::new();
+        let mut other = Vec::new();
+        for term in terms {
+            let equal = match &term.kind {
+                ExprKind::Compare(op, a, b) if *op == query_syntax::ast::CmpOp::Eq => {
+                    match (inner_field(a, v), inner_field(b, v)) {
+                        (Some(f), None) if !reads(b, v) => Some(f),
+                        (None, Some(f)) if !reads(a, v) => Some(f),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match equal {
+                Some(f) => given.push(f),
+                None => crate::ir::visit_expr_in_place(term, true, &mut |e| {
+                    if let Some(f) = inner_field(e, v) {
+                        other.push(f);
+                    }
+                }),
+            }
+        }
+        let to_stored = |f: &QFieldId| {
+            let at = fields.iter().position(|x| x == f)?;
+            stored.get(at).copied()
+        };
+        let first = dimensions.first().map(|(_, f)| *f);
+        let leads = |f: FieldId| {
+            Some(f) == first
+                || info
+                    .indexes
+                    .iter()
+                    .any(|x| !x.absent && x.fields.get(x.prefix) == Some(&f))
+        };
+        if other.iter().filter_map(to_stored).any(leads) {
+            return None;
+        }
+        let given: Vec<FieldId> = given.iter().filter_map(to_stored).collect();
+        let by_dimensions = first.is_some_and(|f| given.contains(&f));
+        let by_period = !by_dimensions && given.iter().copied().any(leads);
+        Some(SliceOrder {
+            table: main,
+            dimensions,
+            by_dimensions,
+            by_period,
+            separated,
+            position,
+            sought: self.slice_sought == Some(v.src),
+            kept: false,
+        })
     }
 
     fn slice_fields(

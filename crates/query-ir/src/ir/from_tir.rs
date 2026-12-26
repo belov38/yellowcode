@@ -18,13 +18,15 @@ use std::hash::{Hash, Hasher};
 mod autoorder;
 mod autoorder_union;
 mod hierarchy_union;
+mod kept;
 mod present_union;
 mod qr8;
 mod totals;
 
 use autoorder_union::UnionAutoorder;
-pub(crate) use autoorder_union::uniform_union_autoorder;
+pub(crate) use autoorder_union::{PartOrder, TREE, orders_parts, uniform_union_autoorder};
 pub(crate) use hierarchy_union::{hierarchy_union_shape, union_autoorder_col_orderable};
+pub(crate) use kept::temp_balances;
 pub(crate) use present_union::{UnionPresent, is_pure_ref_type, union_presentation};
 
 type R<T> = Result<T, BuildError>;
@@ -300,6 +302,18 @@ pub(crate) fn distinct_paired_presentation(
     }
 }
 
+pub(crate) fn keeps_other_values(schema: &QuerySchema, e: &TExpr) -> bool {
+    match &e.kind {
+        TKind::Func {
+            f: Func::RefPresentation,
+            args,
+        } => {
+            (args.first()).is_some_and(|a| a.ty.atom_count() > 0 && !schema.references_alone(&a.ty))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn uniform_movement_union_presentation(query: &Query) -> Option<(u16, u16)> {
     if query.parts.len() < 2
         || query.unions.len() != query.parts.len() - 1
@@ -394,6 +408,7 @@ fn build(c: &CompiledStmt, schema: &QuerySchema, restriction: bool) -> Result<St
         return Ok(StmtS {
             qr8: Vec::new(),
             static_analysis: c.typed.static_analysis,
+            to_temp: false,
             root: Rel::Empty,
             columns: Vec::new(),
             sources: Vec::new(),
@@ -404,6 +419,7 @@ fn build(c: &CompiledStmt, schema: &QuerySchema, restriction: bool) -> Result<St
             auto_number: None,
             nested: Vec::new(),
             present: Vec::new(),
+            present_inline: Vec::new(),
             totals: None,
             max_depth: depth,
         });
@@ -457,6 +473,7 @@ fn build(c: &CompiledStmt, schema: &QuerySchema, restriction: bool) -> Result<St
         let mut stmt = StmtS {
             qr8: std::mem::take(&mut b.qr8),
             static_analysis: c.typed.static_analysis,
+            to_temp: c.temp_out.is_some(),
             root,
             columns,
             sources: std::mem::take(&mut b.sources),
@@ -467,6 +484,7 @@ fn build(c: &CompiledStmt, schema: &QuerySchema, restriction: bool) -> Result<St
             auto_number,
             nested: std::mem::take(&mut b.nested),
             present: std::mem::take(&mut b.present),
+            present_inline: std::mem::take(&mut b.present_inline),
             totals: b.totals.take(),
             max_depth: depth.saturating_add(b.joins),
         };
@@ -513,11 +531,13 @@ struct Builder<'a> {
     nested_outputs: &'a [tir::Item],
     nested_source: Option<(SrcId, Vec<NestedS>)>,
     present: Vec<u16>,
+    present_inline: Vec<u16>,
     in_select_item: bool,
     single_part: bool,
     union_present: Option<UnionPresent>,
     query_depth: u32,
     pending_auto: bool,
+    condition_query: bool,
     temp_out: bool,
     section: Option<SectionMap>,
     nested_owner: Option<NestedOwner>,
@@ -602,6 +622,7 @@ impl<'a> Builder<'a> {
             nested_outputs,
             nested_source: None,
             present: Vec::new(),
+            present_inline: Vec::new(),
             in_select_item: false,
             virtual_extra: HashMap::new(),
             vt_account_remap: None,
@@ -609,6 +630,7 @@ impl<'a> Builder<'a> {
             union_present: None,
             query_depth: 0,
             pending_auto: false,
+            condition_query: false,
             temp_out: c.temp_out.is_some(),
             section: None,
             nested_owner: None,
@@ -668,6 +690,7 @@ impl<'a> Builder<'a> {
     }
 
     fn query_inner(&mut self, q: &'a Query) -> R<(Rel, Vec<QType>)> {
+        let condition = std::mem::take(&mut self.condition_query);
         let union_auto =
             if q.autoorder && q.parts.len() > 1 && self.query_depth == 1 && !self.temp_out {
                 uniform_union_autoorder(q, self.schema)
@@ -683,12 +706,12 @@ impl<'a> Builder<'a> {
             }
             self.totals_prepare(q, t)?;
             self.totals_inexact = totals_inexact(t, &first.items);
-            let (rel, types) = self.query_rows(q, first, union_auto)?;
+            let (rel, types) = self.query_rows(q, first, union_auto, condition)?;
             self.totals = Some(self.totals_finish(q, t, &types)?);
             self.totals_open = false;
             return Ok((rel, types));
         }
-        self.query_rows(q, first, union_auto)
+        self.query_rows(q, first, union_auto, condition)
     }
 
     fn query_rows(
@@ -696,6 +719,7 @@ impl<'a> Builder<'a> {
         q: &'a Query,
         first: &'a Select,
         union_auto: Option<UnionAutoorder>,
+        condition: bool,
     ) -> R<(Rel, Vec<QType>)> {
         if self.query_depth == 1 {
             self.single_part = q.parts.len() == 1;
@@ -727,8 +751,23 @@ impl<'a> Builder<'a> {
         }
         let mut parts = Vec::with_capacity(q.parts.len());
         let mut auto_sort = Vec::new();
+        let inside = self.query_depth != 1 || self.temp_out;
+        let ordered = match orders_parts(q, self.schema, inside, self.temp_out) {
+            _ if condition => PartOrder::None,
+            Ok(ordered) => ordered,
+            Err(what) => return later(what, "Q3"),
+        };
         for (i, p) in q.parts.iter().enumerate() {
-            let mut part = self.select(p, None)?;
+            let mut part = match self.select(p, None)? {
+                Rel::Top { input, n } if ordered != PartOrder::None => Rel::Top {
+                    input: Box::new(Rel::Sort {
+                        input,
+                        keys: part_keys(ordered, &q.order, p)?,
+                    }),
+                    n,
+                },
+                part => part,
+            };
             if let Some(order) = union_auto {
                 self.union_autoorder_part(
                     &mut part,
@@ -754,6 +793,7 @@ impl<'a> Builder<'a> {
                 input: Box::new(rel),
                 keys: auto_sort,
             };
+        } else if self.query_depth != 1 && !q.autoorder {
         } else if !hierarchy && (!q.order.is_empty() || q.autoorder) {
             rel = self.order_union(q, first, rel, &types)?;
         }
@@ -1189,6 +1229,7 @@ impl<'a> Builder<'a> {
                         base: base.clone(),
                         key: meta_order,
                     });
+                    continue;
                 }
                 let ty = base.ty.clone();
                 let meta_base = base.clone();
@@ -2484,6 +2525,7 @@ impl<'a> Builder<'a> {
                     self.touch_hierarchy(l);
                 }
                 let l = self.exprs(l)?;
+                self.condition_query = true;
                 let (rel, _) = self.query(q)?;
                 ExprKind::InQuery {
                     l,
@@ -2826,6 +2868,12 @@ impl<'a> Builder<'a> {
             _ => None,
         };
         if arg.is_none() && field.is_none() {
+            return Ok(None);
+        }
+        if keeps_other_values(self.schema, &it.expr) {
+            if self.query_depth == 1 && self.totals_open {
+                self.present_inline.extend(u16::try_from(col).ok());
+            }
             return Ok(None);
         }
         let union_ok = match self.union_present {
@@ -3332,6 +3380,30 @@ fn push_hidden(hidden: &mut Vec<Expr>, items: usize, e: Expr) -> R<u16> {
     }
 }
 
+fn part_keys(how: PartOrder, order: &[tir::OrderKey], part: &Select) -> R<Vec<SortKey>> {
+    if let PartOrder::Tree { desc } = how {
+        let width = part.items.len();
+        let mut keys = Vec::with_capacity(2);
+        for col in [width + 1, width] {
+            let expr = out(col, QType::default())?;
+            keys.push(SortKey { expr, desc });
+        }
+        return Ok(keys);
+    }
+    let mut keys = Vec::with_capacity(order.len());
+    for key in order {
+        let Some(col) = key.col else {
+            return internal("an order key of a union outside the select list");
+        };
+        let ty = part.items.get(col).map(|item| item.expr.ty.clone());
+        keys.push(SortKey {
+            expr: out(col, ty.unwrap_or_default())?,
+            desc: matches!(key.dir, OrderDir::Desc | OrderDir::HierarchyDesc),
+        });
+    }
+    Ok(keys)
+}
+
 fn out(col: usize, ty: QType) -> R<Expr> {
     let Ok(i) = u16::try_from(col) else {
         return internal("too many columns");
@@ -3612,13 +3684,6 @@ fn totals_inexact(t: &tir::Totals, items: &[tir::Item]) -> Option<&'static str> 
     let only = |f: &tir::TotalsField| f.hierarchy == tir::TotalsHierarchy::Only;
     if points().any(|f| only(f) && !field(&f.expr)) {
         return Some("ИТОГИ ТОЛЬКО ИЕРАРХИЯ по выражению, ключ группировки с ЗНАЧЕНИЕ");
-    }
-    if t.items.is_empty()
-        && items
-            .iter()
-            .any(|i| matches!(i.expr.kind, TKind::Agg { .. }))
-    {
-        return Some("ИТОГИ без агрегатов, ключ группировки с ЗНАЧЕНИЕ");
     }
     None
 }

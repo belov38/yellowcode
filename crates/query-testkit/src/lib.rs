@@ -3,6 +3,7 @@ pub mod model;
 pub mod registers;
 pub mod repr;
 pub use map::*;
+pub use md_model::Configuration;
 pub use model::rtq_like;
 
 pub struct FixtureSecurity;

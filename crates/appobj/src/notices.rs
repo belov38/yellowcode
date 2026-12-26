@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-pub use json::notification_json;
+use json::notification_json;
 
 const MANAGER: &str = "УведомленияКлиента";
 
@@ -158,7 +158,24 @@ impl Manager {
             }
             text
         };
-        let body = notification_json(&key, &data, &ty).map_err(|what| self.refuse(&what))?;
+        let app = &self.app;
+        let lang = ex.lang();
+        let error = |info: &bsl_vm::ErrorInfo| {
+            crate::raised::json(
+                info,
+                &crate::raised::Place {
+                    origin: "",
+                    sysver: "",
+                    lang,
+                    module_id: &|m| app.module_id(m),
+                },
+            )
+        };
+        let names = json::Names {
+            of_type: &ty,
+            error: &error,
+        };
+        let body = notification_json(&key, &data, &names).map_err(|what| self.refuse(&what))?;
         let missing = self.app.notices.send(to.as_deref(), &body);
         if !missing.is_empty() {
             eprintln!(

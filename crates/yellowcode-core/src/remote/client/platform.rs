@@ -539,6 +539,7 @@ impl HostObject for ClientNotifications {
                 Value::String(s) => Some(String::from_utf16_lossy(s.units())),
                 _ => return Err(bsl_stdlib::bind::type_mismatch(1).into()),
             };
+            super::queue::receive_notifications(ex);
             if let Some(d) = host_data(ex) {
                 match key.as_deref() {
                     None | Some("") => d.notification_handlers.clear(),
@@ -581,12 +582,15 @@ impl HostObject for ClientNotifications {
             )
         })?;
         let key = match &key {
-            Value::String(s) => Some(String::from_utf16_lossy(s.units())),
+            Value::String(s) if !s.units().is_empty() => Some(String::from_utf16_lossy(s.units())),
             _ => None,
         };
         let module = super::notify::common_module_of(ex, &handler);
+        super::queue::receive_notifications(ex);
         if let Some(d) = host_data(ex) {
-            d.notification_handlers.retain(|h| h.key != key);
+            if key.is_some() {
+                d.notification_handlers.retain(|h| h.key != key);
+            }
             d.notification_handlers
                 .push(crate::remote::client::NotificationHandler {
                     key,

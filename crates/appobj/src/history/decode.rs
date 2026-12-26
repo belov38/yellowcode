@@ -91,9 +91,10 @@ fn value(v: &[u8]) -> Result<Val, String> {
     let (tag, w) = fs.pop().ok_or_else(bad)?;
     let text = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| bad());
     Ok(match (tag, w) {
+        (tags::UNDEFINED, Wire::Varint(1)) => Val::Undefined,
         (tags::NULL, Wire::Varint(1)) => Val::Null,
         (tags::BOOL, Wire::Varint(b @ (0 | 1))) => Val::Bool(b == 1),
-        (tags::INT, Wire::Varint(n)) => Val::Int(n),
+        (tags::INT, Wire::Varint(n)) => Val::Int(i64::from_ne_bytes(n.to_ne_bytes())),
         (tags::STR, Wire::Bytes(b)) => Val::Str(text(b)?),
         (tags::DATE, Wire::Varint(t)) => Val::Date(t),
         (tags::UUID, Wire::Bytes(b)) => Val::Uuid(b.try_into().map_err(|_| bad())?),

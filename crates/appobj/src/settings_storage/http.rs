@@ -66,14 +66,19 @@ pub struct UserSettingSaveItem {
 pub enum UserSettingsError {
     BadRequest(String),
     NotImplemented(String),
+    Unread(String),
     Internal(String),
 }
+
+pub type ReadsSetting<'a> =
+    &'a mut dyn FnMut(&mut Execution, &UserSettingValue) -> Result<(), String>;
 
 impl std::fmt::Display for UserSettingsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UserSettingsError::BadRequest(s)
             | UserSettingsError::NotImplemented(s)
+            | UserSettingsError::Unread(s)
             | UserSettingsError::Internal(s) => f.write_str(s),
         }
     }
@@ -889,6 +894,10 @@ pub fn user_settings_load_default(
     decode_setting(ex, &blob)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the keys and the value of one record"
+)]
 pub fn user_settings_save(
     app: &Arc<Application>,
     ex: &mut Execution,
@@ -897,6 +906,7 @@ pub fn user_settings_save(
     settings_key: &str,
     user_id: Option<String>,
     value: &UserSettingValue,
+    reads: ReadsSetting<'_>,
 ) -> Result<Uuid16, UserSettingsError> {
     const MEMBER: &str = "Сохранить";
     let (storage, _) = storage_for(app, storage_kind)?;
@@ -917,11 +927,23 @@ pub fn user_settings_save(
     let blob = container::build(&text, &parts, local)
         .map_err(|why| UserSettingsError::Internal(format!("settings container: {why}")))?;
     let folded = fold_name(object_key);
-    let presentation = storage
+    let stored = storage
         .find(ex, MEMBER, &folded, settings_key, &user)
-        .map_err(|e| classify_call_error(ex, e))?
-        .map(|r| r.presentation)
-        .unwrap_or_default();
+        .map_err(|e| classify_call_error(ex, e))?;
+    if let Some(blob) = stored.as_ref().and_then(|r| r.data.as_deref()) {
+        let read = match decode_setting(ex, blob) {
+            Ok(Some(old)) => reads(ex, &old),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+        read.map_err(|why| {
+            UserSettingsError::Unread(format!(
+                "настройка {object_key:?} {settings_key:?} не сохранена: прежняя не прочитана ({why}), сохранение удалило \
+бы её"
+            ))
+        })?;
+    }
+    let presentation = stored.map(|r| r.presentation).unwrap_or_default();
     let changed = universal_now(ex).map_err(|e| classify_call_error(ex, e))?;
     let fresh = Fresh {
         object: object_key,
@@ -943,16 +965,18 @@ pub fn user_settings_save_array(
     app: &Arc<Application>,
     ex: &mut Execution,
     items: &[UserSettingSaveItem],
+    reads: ReadsSetting<'_>,
 ) -> Result<(), UserSettingsError> {
     if !can_save_user_data(app, ex) {
         return Ok(());
     }
     let mut kind: u64 = 0;
+    let mut unread = Vec::new();
     for item in items {
         if let Some(k) = item.storage_kind {
             kind = k;
         }
-        user_settings_save(
+        let saved = user_settings_save(
             app,
             ex,
             kind,
@@ -960,7 +984,15 @@ pub fn user_settings_save_array(
             &item.settings_key,
             item.user.clone(),
             &item.value,
-        )?;
+            reads,
+        );
+        match saved {
+            Err(UserSettingsError::Unread(why)) => unread.push(why),
+            other => drop(other?),
+        }
+    }
+    if !unread.is_empty() {
+        return Err(UserSettingsError::Unread(unread.join("; ")));
     }
     Ok(())
 }

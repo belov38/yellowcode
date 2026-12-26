@@ -162,12 +162,29 @@ pub fn run(
     err: &mut dyn Write,
     tty: bool,
 ) -> crate::Result<i32> {
+    run_with_report(args, input, out, err, tty, Report::Immediate)
+}
+
+pub enum Report<'a> {
+    Immediate,
+    AfterError(&'a mut Option<super::memory_diagnostic::Record>),
+}
+
+pub fn run_with_report(
+    args: Request,
+    input: &mut dyn Read,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    tty: bool,
+    report: Report<'_>,
+) -> crate::Result<i32> {
     args.check().inspect_err(|_| note_args())?;
     let (memory, reserve) = args.memory.resolve()?;
-    recorded(
+    recorded_with_report(
         super::control::CliMemory::new(memory, reserve),
         out,
         err,
+        report,
         |out, err, memory, diagnostic| {
             run_with_memory(args, input, out, err, tty, memory, diagnostic)
         },
@@ -175,9 +192,24 @@ pub fn run(
 }
 
 pub fn recorded(
+    memory: super::control::CliMemory,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    body: impl FnOnce(
+        &mut dyn Write,
+        &mut dyn Write,
+        &mut super::control::CliMemory,
+        &mut super::memory_diagnostic::Record,
+    ) -> crate::Result<i32>,
+) -> crate::Result<i32> {
+    recorded_with_report(memory, out, err, Report::Immediate, body)
+}
+
+pub(super) fn recorded_with_report(
     mut memory: super::control::CliMemory,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    report: Report<'_>,
     body: impl FnOnce(
         &mut dyn Write,
         &mut dyn Write,
@@ -221,7 +253,13 @@ pub fn recorded(
         Ok(code) => u16::try_from(*code).unwrap_or(1),
         Err(_) => 1,
     };
-    let _ = diagnostic.write(err);
+    if let Report::AfterError(slot) = report
+        && result.is_err()
+    {
+        *slot = Some(diagnostic);
+    } else {
+        let _ = diagnostic.write(err);
+    }
     result
 }
 struct CountedOutput<'a> {

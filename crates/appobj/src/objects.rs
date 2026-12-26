@@ -1,4 +1,4 @@
-mod fill;
+pub(crate) mod fill;
 mod fill_names;
 
 use crate::Application;
@@ -68,6 +68,7 @@ pub(crate) struct State {
     pub(crate) group_without_hierarchy: bool,
     pub(crate) issued: Option<crate::codes::IssuedInTxn>,
     pub(crate) created_in: Option<(std::rc::Weak<crate::txn::CallTxn>, u64)>,
+    pub(crate) number_taken: bool,
     pub(crate) failed_new_write: Option<WriteStamp>,
     pub(crate) document_write: Option<(WriteStamp, bool)>,
     pub(crate) composer: Option<Value>,
@@ -92,7 +93,7 @@ pub(crate) struct Snapshot {
     common: Vec<Option<Value>>,
     new_ref: Option<RefValue>,
     written: Option<WriteStamp>,
-    issued: Option<crate::codes::IssuedInTxn>,
+    pub(crate) issued: Option<crate::codes::IssuedInTxn>,
     tabs: Vec<TabState>,
 }
 
@@ -140,6 +141,11 @@ fn document_not_selected() -> HostError {
 
 fn internal(text: &str) -> HostError {
     HostError::text(&format!("internal: {text}"), &format!("internal: {text}"))
+}
+
+pub fn is_reference_object(v: &Value) -> bool {
+    v.as_object()
+        .is_some_and(|o| o.as_any().is::<ObjectInstance>())
 }
 
 pub fn fresh_movements(v: &Value) {
@@ -264,6 +270,33 @@ pub(crate) fn create_processor(
     Ok(Value::Object(new_instance(ex, app, obj, false)?))
 }
 
+pub fn processor_of_form(ex: &mut Execution, manager: &Value) -> Option<CallResult<Value>> {
+    let Value::Object(o) = manager else {
+        return None;
+    };
+    let (app, obj) = o
+        .as_any()
+        .downcast_ref::<crate::managers::object::ObjMgr>()?
+        .processor()?;
+    Some(create_processor(ex, &app, obj))
+}
+
+pub fn ask_use(ex: &mut Execution, value: &Value) -> CallResult<()> {
+    if let Value::Object(o) = value
+        && let Some(inst) = o.as_any().downcast_ref::<ObjectInstance>()
+        && matches!(
+            inst.app.model().obj(inst.obj).kind,
+            ObjKind::DataProcessor | ObjKind::Report
+        )
+    {
+        let app = inst.app.clone();
+        if !crate::rights::usable(ex, &app, inst.obj) {
+            return Err(crate::rights::access_violation().into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn create_task(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResult<Value> {
     Ok(Value::Object(new_instance(ex, app, obj, false)?))
 }
@@ -339,7 +372,7 @@ fn chart_md(app: &Application, obj: ObjId) -> Option<&md_model::MdObject> {
         .find(|o| o.kind == md_model::MdKind::ChartOfCharacteristicTypes && o.name == def.name)
 }
 
-fn chart_type_set(app: &Application, obj: ObjId) -> Option<crate::model::TypeSet> {
+pub(crate) fn chart_type_set(app: &Application, obj: ObjId) -> Option<crate::model::TypeSet> {
     let model = app.model();
     let Some(md_model::Value::Type(td)) = chart_md(app, obj)?.prop("Type") else {
         return None;
@@ -500,6 +533,7 @@ fn instance(
             issued: None,
             created_in: None,
             failed_new_write: None,
+            number_taken: false,
             document_write: None,
             composer: None,
             schema: None,
@@ -545,11 +579,6 @@ pub fn fill_with_text(
 }
 
 impl ObjectInstance {
-    pub(crate) fn presentation_parts(&self) -> (ObjId, Option<RefValue>, Rc<ReadRow>) {
-        let st = self.state.borrow();
-        (self.obj, st.r, st.row.clone())
-    }
-
     pub(crate) fn module(&self) -> Option<ModuleInstanceRef> {
         self.state.borrow().module.clone()
     }
@@ -1021,6 +1050,22 @@ impl ObjectInstance {
         row.value(ex, &self.app, self.obj, i)
     }
 
+    pub(crate) fn assigned_and_stored(
+        &self,
+        ex: &mut Execution,
+        i: usize,
+    ) -> CallResult<Option<(Value, Value)>> {
+        let row = {
+            let state = self.state.borrow();
+            if !matches!(state.attributes.get(i), Some(Some(_))) {
+                return Ok(None);
+            }
+            state.row.clone()
+        };
+        let stored = row.value(ex, &self.app, self.obj, i)?;
+        Ok(Some((self.attr(ex, i)?, stored)))
+    }
+
     pub(crate) fn common_attr(&self, ex: &mut Execution, j: usize) -> CallResult<Value> {
         let state = self.state.borrow();
         let value = match state.common.get(j) {
@@ -1317,6 +1362,10 @@ impl ObjectInstance {
             }
             .into());
         }
+        if field.std == Some(StdAttr::Posted) && def.behavior.posting == crate::model::Posting::Deny
+        {
+            return Ok(());
+        }
         let storage = def.kind == crate::model::ObjKind::Catalog
             && matches!(field.types.single(), Some(TypeAtom::ValueStorage))
             && bsl_stdlib::value_storage_bytes(&v).is_some();
@@ -1455,6 +1504,22 @@ impl ObjectInstance {
         } else {
             Err(crate::write::use_error(keys::PREDEFINED_ITEM_NOT_EXISTS))
         }
+    }
+
+    fn point_in_time(&self, ex: &mut Execution) -> CallResult<Value> {
+        let at = self
+            .find_member("Дата")
+            .ok_or_else(|| internal("a document without a date"))?;
+        let date = match self.get(ex, at)? {
+            Value::Date(d) => d,
+            _ => bsl_prim::BslDate::EMPTY,
+        };
+        let r = self.state.borrow().r.unwrap_or(RefValue {
+            obj: self.obj,
+            id: RefId::NIL,
+        });
+        let me = ref_value(&self.app, r)?;
+        Ok(bsl_stdlib::api::new_point_in_time(ex, date, &me)?)
     }
 
     fn set_new_ref(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
@@ -2003,7 +2068,9 @@ impl HostObject for ObjectInstance {
             let document_attr = def.kind == ObjKind::Document
                 && matches!(
                     field.std,
-                    None | Some(StdAttr::Date | StdAttr::Posted | StdAttr::DeletionMark)
+                    None | Some(
+                        StdAttr::Date | StdAttr::Number | StdAttr::Posted | StdAttr::DeletionMark
+                    )
                 );
             if def.kind == ObjKind::ExchangePlan {
                 return self.assign_node(ex, index, v);
@@ -2079,7 +2146,12 @@ impl HostObject for ObjectInstance {
                 Some(i)
                     if matches!(
                         def.fields.get(i).and_then(|f| f.std),
-                        None | Some(StdAttr::Date | StdAttr::Posted | StdAttr::DeletionMark)
+                        None | Some(
+                            StdAttr::Date
+                                | StdAttr::Number
+                                | StdAttr::Posted
+                                | StdAttr::DeletionMark
+                        )
                     ) =>
                 {
                     self.assign(ex, i, v)
@@ -2125,6 +2197,12 @@ impl HostObject for ObjectInstance {
         {
             return Err(e.into());
         }
+        if kind == ObjKind::Document
+            && matches!(member, Some((true, "МоментВремени")))
+            && self.state.borrow().dead
+        {
+            return Err(crate::codes::document_not_selected().into());
+        }
         if member.is_some_and(|(method, _)| method) {
             self.live()?;
         }
@@ -2144,6 +2222,7 @@ impl HostObject for ObjectInstance {
             Some((true, "УстановитьНовыйНомер")) if document => {
                 crate::codes::set_new_number_method(ex, &self.rc()?, args)
             }
+            Some((true, "МоментВремени")) if document => self.point_in_time(ex),
             Some((true, "Удалить")) if document => crate::delete::delete_document(ex, self),
             Some((true, "УстановитьПометкуУдаления")) if document => {
                 crate::delete::set_mark_document(ex, self, args)
@@ -2213,10 +2292,10 @@ impl HostObject for ObjectInstance {
             Some((true, "УстановитьНовыйКод")) if catalog || node => {
                 crate::codes::set_new_code_method(ex, &self.rc()?, args)
             }
-            Some((true, "УстановитьСсылкуНового")) if catalog || chart => {
+            Some((true, "УстановитьСсылкуНового")) if catalog || chart || document => {
                 self.set_new_ref(ex, args)
             }
-            Some((true, "ПолучитьСсылкуНового")) if catalog || chart => {
+            Some((true, "ПолучитьСсылкуНового")) if catalog || chart || document => {
                 self.get_new_ref()
             }
             Some((true, ru @ ("Удалить" | "УстановитьПометкуУдаления"))) if catalog || chart => {
@@ -2407,6 +2486,14 @@ impl HostObject for ObjectCtx {
         retained: u64,
     ) -> CallResult<Option<Vec<bsl_prim::Str>>> {
         self.target()?.property_names(ex, retained)
+    }
+
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
+        self.target()?.presentation(ex)
+    }
+
+    fn filled_check(&self) -> Option<HostError> {
+        self.inst.upgrade()?.filled_check()
     }
 
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {

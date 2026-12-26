@@ -18,8 +18,9 @@ pub use accounting_balance_payload::{
 };
 mod accounting_security;
 pub use accounting_balance::{
-    AccountingChartLayoutL, BalanceAreaExactL, BalanceAreaFieldL, BalanceAreasL, BalanceDimL,
-    BalanceInputsL, BalanceResourceL, BalanceRowsL, BalanceTableAreasL,
+    AccountingChartLayoutL, AccountsReadL, BalanceAreaExactL, BalanceAreaFieldL, BalanceAreasL,
+    BalanceDimL, BalanceEndL, BalanceInputsL, BalanceResourceL, BalanceRowsL, BalanceTableAreasL,
+    KEPT_KIND,
 };
 pub(crate) use accounting_balance::{
     balance_bind_areas, balance_chart, balance_dims, balance_ext_ed_table,
@@ -57,7 +58,7 @@ mod security;
 mod slice;
 pub use running::RunningBalanceL;
 mod totals;
-pub use slice::SliceL;
+pub use slice::{SliceL, SliceOrder};
 pub(crate) mod vt;
 
 pub(crate) use calculation::actual_inputs;
@@ -95,6 +96,8 @@ pub struct StmtL {
     pub touched: Vec<TableId>,
     pub nested: Vec<NestedL>,
     pub present: Vec<u16>,
+    pub present_null: Vec<u16>,
+    pub present_inline: Vec<u16>,
     pub has_inline_present: bool,
     pub present_targets: Vec<PresentTarget>,
     pub totals: Option<crate::totals::TotalsSpec>,
@@ -109,6 +112,67 @@ pub struct PresentTarget {
     pub storage: TableId,
     pub route_point: bool,
     pub fields: Vec<(StdRole, FieldId)>,
+    pub restrictions: Vec<PresentRestriction>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentRestriction {
+    pub allowed: bool,
+    pub denied: Option<String>,
+    pub predicates: Vec<Arc<crate::AccessPredicate>>,
+    pub params: std::collections::HashMap<String, QValue>,
+}
+
+fn restrict_present_targets(
+    l: &mut StmtL,
+    b: &Bound<'_>,
+    ctx: &BindCtx<'_>,
+) -> Result<(), ExecError> {
+    for (table, restriction) in &b.security.presentations {
+        let target = (l.present_targets.iter_mut())
+            .find(|t| t.table == Some(*table))
+            .ok_or_else(|| ExecError::Fatal("a restricted presentation without a target".into()))?;
+        target.restrictions.push(restriction.clone());
+        for predicate in &restriction.predicates {
+            let bound = restriction.bind(predicate, &[], ctx, None)?;
+            for t in &bound.touched {
+                if !l.touched.contains(t) {
+                    l.touched.push(*t);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl PresentRestriction {
+    pub fn denied_error(&self) -> Option<ExecError> {
+        (self.denied.as_deref()).map(crate::bind::security::denied_table)
+    }
+
+    pub fn bind(
+        &self,
+        predicate: &crate::AccessPredicate,
+        refs: &[QValue],
+        ctx: &BindCtx<'_>,
+        accounting_memory: Option<&memory_budget::RequestMemory>,
+    ) -> Result<StmtL, ExecError> {
+        let ctx = BindCtx {
+            params: self,
+            schema: ctx.schema,
+            storage: ctx.storage,
+            map: ctx.map,
+            host: ctx.host,
+            security: ctx.security,
+        };
+        predicate.bind_visible(&ctx, refs, accounting_memory)
+    }
+}
+
+impl crate::ParamValues for PresentRestriction {
+    fn get(&self, name: &str) -> Option<crate::ParamValue> {
+        (self.params.get(&bsl_prim::fold_name(name)).cloned()).map(crate::ParamValue::Value)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -325,6 +389,10 @@ pub enum PExpr {
         refs: Vec<(u32, RefAtom)>,
         route_points: Vec<(u32, RefAtom)>,
     },
+    TypeOrder {
+        x: Box<PExpr>,
+        numbers: Arc<crate::value::type_order::TypeNumbers>,
+    },
     PredefName {
         x: Box<PExpr>,
         names: Vec<([u8; 16], crate::QStr)>,
@@ -400,6 +468,8 @@ pub(crate) fn lower(
                     columns: b.stmt.columns.clone(),
                     touched: b.tables.clone(),
                     present: Vec::new(),
+                    present_null: Vec::new(),
+                    present_inline: Vec::new(),
                     has_inline_present: false,
                     present_targets: Vec::new(),
                     totals: None,
@@ -413,9 +483,22 @@ pub(crate) fn lower(
             let mut l = out?;
             let inline_present = has_inline_present(b.stmt);
             l.has_inline_present = inline_present;
+            l.present_inline = b.stmt.present_inline.clone();
             if !b.stmt.present.is_empty() || inline_present {
+                let alone = |col: u16| {
+                    presentation_exprs(b.stmt, col)
+                        .is_some_and(|parts| parts.iter().all(|e| schema.references_alone(&e.ty)))
+                };
                 l.present = b.stmt.present.clone();
+                l.present_null = b
+                    .stmt
+                    .present
+                    .iter()
+                    .copied()
+                    .filter(|c| alone(*c))
+                    .collect();
                 l.present_targets = present_targets(b.stmt, schema, storage, map);
+                restrict_present_targets(&mut l, b, ctx)?;
             }
             if crate::ir::uses_week(b.stmt, schema) {
                 l.week_start = Some(ctx.host.week_start().map_err(ExecError::Host)?);
@@ -461,7 +544,8 @@ pub(crate) fn presentation_exprs(
                             crate::ir::Rel::Project { exprs, .. } => {
                                 break exprs.get(usize::from(col))?;
                             }
-                            crate::ir::Rel::Top { input, .. } => arm = input,
+                            crate::ir::Rel::Top { input, .. }
+                            | crate::ir::Rel::Sort { input, .. } => arm = input,
                             _ => return None,
                         }
                     };
@@ -610,6 +694,7 @@ pub(crate) fn present_targets(
             storage: storage_table,
             route_point: false,
             fields,
+            restrictions: Vec::new(),
         });
     }
     for (i, t) in schema.tables().iter().enumerate() {
@@ -638,6 +723,7 @@ pub(crate) fn present_targets(
                 storage: storage_table,
                 route_point: true,
                 fields: Vec::new(),
+                restrictions: Vec::new(),
             });
         }
     }

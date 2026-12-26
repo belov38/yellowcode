@@ -3,15 +3,16 @@ use std::collections::HashSet;
 
 use crate::{
     bak_bytes::{i64_at, u8_at, u16_at},
+    bak_cd::{self, CdCell, PageCompression},
     bak_checksum::PAGE_SIZE,
     bak_read::{
         Error, PageBytes, PageReader, PageSource, TYPE_BCM, TYPE_DATA, TYPE_DCM, TYPE_GAM,
         TYPE_IAM, TYPE_INDEX, TYPE_PFS, TYPE_SGAM,
     },
     bak_record::{
-        HEADER_SIZE, PageHeader, PagePtr, PhysSlot, RecordKind, RecordSpan, carries_version_info,
-        decode_cells, has_unreleased_version, parse_fixed_var, parse_forwarded, record_room,
-        record_spans, records, stub_target,
+        Cell, HEADER_SIZE, PageHeader, PagePtr, PhysSlot, RecordKind, RecordSpan,
+        carries_version_info, decode_cells, has_unreleased_version, parse_fixed_var,
+        parse_forwarded, record_room, record_spans, records, stub_target,
     },
     bak_values::{ColumnDef, SqlType, Value, decode_value},
     records::FixedVarRecord,
@@ -83,8 +84,9 @@ impl AllocUnit {
 
 #[derive(Debug)]
 struct Interval {
+    file: u16,
     base: u32,
-    singles: Vec<u32>,
+    singles: Vec<PagePtr>,
     bitmap: Vec<u8>,
 }
 
@@ -125,7 +127,7 @@ impl Interval {
 #[derive(Debug)]
 pub struct UnitMap {
     intervals: Vec<Interval>,
-    iam_pages: Vec<u32>,
+    iam_pages: Vec<PagePtr>,
     identity: i64,
 }
 
@@ -155,12 +157,7 @@ impl UnitMap {
         let mut page = Box::new([0_u8; PAGE_SIZE]);
         let mut next = unit.first_iam;
         while !next.is_null() {
-            if next.file != 1 {
-                return Err(Error::Unsupported(
-                    "an IAM page in a file other than file 1",
-                ));
-            }
-            if map.iam_pages.contains(&next.page) {
+            if map.iam_pages.contains(&next) {
                 return Err(Error::Inconsistent("the IAM chain of a unit loops"));
             }
             if map.iam_pages.len() >= MAX_IAM_PAGES {
@@ -168,7 +165,10 @@ impl UnitMap {
                     "IAM pages in the chain of one allocation unit",
                 ));
             }
-            if reader.read(next.page, &[TYPE_IAM], &mut page)?.is_none() {
+            if reader
+                .read_in(next.file, next.page, &[TYPE_IAM], &mut page)?
+                .is_none()
+            {
                 return Err(Error::Inconsistent("an IAM page is not in the backup"));
             }
             let header = PageHeader::parse(&page, next.page)?;
@@ -182,21 +182,21 @@ impl UnitMap {
             if map
                 .intervals
                 .iter()
-                .any(|known| known.base == interval.base)
+                .any(|known| known.file == interval.file && known.base == interval.base)
             {
                 return Err(Error::Inconsistent(
                     "two IAM pages of one unit cover one interval",
                 ));
             }
-            map.iam_pages.push(next.page);
+            map.iam_pages.push(next);
             map.intervals.push(interval);
             next = header.next;
         }
-        map.check_named_pages(reader.file_pages())?;
+        map.check_named_pages(|file| reader.file_pages_in(file))?;
         Ok(map)
     }
 
-    pub fn iam_pages(&self) -> &[u32] {
+    pub fn iam_pages(&self) -> &[PagePtr] {
         &self.iam_pages
     }
 
@@ -205,34 +205,38 @@ impl UnitMap {
     }
 
     pub fn contains(&self, page: u32) -> bool {
-        self.intervals.iter().any(|i| i.singles.contains(&page)) || self.extent_holds(page)
+        self.contains_in(PagePtr { page, file: 1 })
     }
 
-    fn extent_holds(&self, page: u32) -> bool {
-        let base = page / INTERVAL_PAGES * INTERVAL_PAGES;
+    pub fn contains_in(&self, at: PagePtr) -> bool {
+        self.intervals.iter().any(|i| i.singles.contains(&at)) || self.extent_holds(at)
+    }
+
+    fn extent_holds(&self, at: PagePtr) -> bool {
+        let base = at.page / INTERVAL_PAGES * INTERVAL_PAGES;
         self.intervals
             .iter()
-            .find(|interval| interval.base == base)
-            .is_some_and(|interval| interval.has_extent((page - base) / 8))
+            .find(|interval| interval.file == at.file && interval.base == base)
+            .is_some_and(|interval| interval.has_extent((at.page - base) / 8))
     }
 
-    fn check_named_pages(&self, file_pages: u64) -> Result<(), Error> {
+    fn check_named_pages(&self, file_pages: impl Fn(u16) -> u64) -> Result<(), Error> {
         const BEYOND: Error = Error::Inconsistent(
             "an IAM page names a page beyond the end of the database file (the end the backup knows)",
         );
-        let mut singles: Vec<u32> = self
+        let mut singles: Vec<PagePtr> = self
             .intervals
             .iter()
             .flat_map(|interval| interval.singles.iter().copied())
             .collect();
-        singles.sort_unstable();
+        singles.sort_unstable_by_key(|single| (single.file, single.page));
         if singles.windows(2).any(|pair| pair.first() == pair.get(1)) {
             return Err(Error::Inconsistent(
                 "an IAM page names one page twice (two single-page slots)",
             ));
         }
         for &single in &singles {
-            if u64::from(single) >= file_pages {
+            if u64::from(single.page) >= file_pages(single.file) {
                 return Err(BEYOND);
             }
             if self.extent_holds(single) {
@@ -246,7 +250,7 @@ impl UnitMap {
                 continue;
             };
             let first_page = u64::from(interval.base) + u64::from(last) * 8;
-            if first_page >= file_pages {
+            if first_page >= file_pages(interval.file) {
                 return Err(BEYOND);
             }
         }
@@ -255,10 +259,11 @@ impl UnitMap {
 
     fn classify(
         &self,
-        page: u32,
+        at: PagePtr,
         header: &PageHeader,
         bytes: &PageBytes,
     ) -> Result<Candidate, Error> {
+        let page = at.page;
         let own = |header: &PageHeader| header.unit_identity() == self.identity;
         match header.page_type {
             TYPE_DATA if own(header) => Ok(Candidate::Data),
@@ -279,7 +284,7 @@ impl UnitMap {
                 page,
                 what: "a page of another allocation unit among the pages of this one (the unit in its header is not this one)",
             }),
-            TYPE_IAM if self.iam_pages.contains(&page) => Ok(Candidate::Skip),
+            TYPE_IAM if self.iam_pages.contains(&at) => Ok(Candidate::Skip),
             TYPE_IAM => Err(Error::Malformed {
                 page,
                 what: "an IAM page that the IAM chain of the unit does not lead to",
@@ -300,7 +305,7 @@ impl UnitMap {
         }
     }
 
-    pub fn next_candidate(&self, cursor: &mut PageCursor) -> Result<Option<u32>, Error> {
+    pub fn next_candidate(&self, cursor: &mut PageCursor) -> Result<Option<PagePtr>, Error> {
         loop {
             let Some(interval) = self.intervals.get(cursor.interval) else {
                 return Ok(None);
@@ -332,7 +337,10 @@ impl UnitMap {
                 cursor.sub = 0;
                 cursor.extent += 1;
             }
-            return Ok(Some(page));
+            return Ok(Some(PagePtr {
+                page,
+                file: interval.file,
+            }));
         }
     }
 
@@ -365,7 +373,7 @@ pub struct Candidates<'a> {
 }
 
 impl Iterator for Candidates<'_> {
-    type Item = Result<u32, Error>;
+    type Item = Result<PagePtr, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed {
@@ -391,9 +399,9 @@ fn parse_iam(page: &PageBytes, header: &PageHeader, page_no: u32) -> Result<Inte
         return Err(cut());
     }
     let start = PagePtr::from_bytes(head.bytes, IAM_START_AT).ok_or_else(cut)?;
-    if start.file > 1 {
-        return Err(Error::Unsupported(
-            "an IAM page for an interval in a file other than file 1",
+    if start.file == 0 {
+        return Err(Error::Inconsistent(
+            "an IAM page names no data file for its interval",
         ));
     }
     if start.page % INTERVAL_PAGES != 0 {
@@ -407,12 +415,12 @@ fn parse_iam(page: &PageBytes, header: &PageHeader, page_no: u32) -> Result<Inte
         if single.is_null() {
             continue;
         }
-        if single.file != 1 {
-            return Err(Error::Unsupported(
-                "a single-page slot of an IAM page names a page in another file",
+        if single.file == 0 {
+            return Err(Error::Inconsistent(
+                "a single-page slot of an IAM page names no data file",
             ));
         }
-        singles.push(single.page);
+        singles.push(single);
     }
     let length = usize::from(u16_at(bitmap.bytes, 2).ok_or_else(cut)?);
     if length != IAM_BITMAP_RECORD || length > bitmap.bytes.len() {
@@ -426,6 +434,7 @@ fn parse_iam(page: &PageBytes, header: &PageHeader, page_no: u32) -> Result<Inte
         .ok_or_else(cut)?
         .to_vec();
     Ok(Interval {
+        file: start.file,
         base: start.page,
         singles,
         bitmap: bits,
@@ -435,6 +444,9 @@ fn parse_iam(page: &PageBytes, header: &PageHeader, page_no: u32) -> Result<Inte
 #[derive(Debug, Clone, Copy)]
 pub struct LiveRecord<'a> {
     pub page: u32,
+    pub file: u16,
+    pub compressed: bool,
+    pub page_compression: Option<&'a PageCompression>,
     pub slot: u16,
     pub kind: RecordKind,
     pub bytes: &'a [u8],
@@ -442,6 +454,11 @@ pub struct LiveRecord<'a> {
 
 impl<'a> LiveRecord<'a> {
     pub fn frame(&self) -> Result<FixedVarRecord<'a>, Error> {
+        if self.compressed {
+            return Err(Error::Compression(
+                "a compressed record read as a record of an uncompressed table",
+            ));
+        }
         match self.kind {
             RecordKind::Forwarded => {
                 parse_forwarded(self.page, self.bytes).map(|(record, _)| record)
@@ -458,7 +475,7 @@ enum Order {
     },
     Chain {
         next: PagePtr,
-        seen: HashSet<u32>,
+        seen: HashSet<PagePtr>,
         identity: Option<i64>,
         rules: Option<ChainRules>,
     },
@@ -474,6 +491,7 @@ struct ChainRules {
 #[derive(Debug, Clone, Copy)]
 struct Leaf {
     page: u32,
+    file: u16,
     prev: PagePtr,
     next: PagePtr,
     slots: u16,
@@ -486,12 +504,13 @@ struct LeafLevel {
 }
 
 impl LeafLevel {
-    fn add(&mut self, page: u32, header: &PageHeader) -> Result<(), Error> {
+    fn add(&mut self, at: PagePtr, header: &PageHeader) -> Result<(), Error> {
         if self.pages.len() >= self.limit {
             return Err(Error::Limit("leaf pages of a clustered index"));
         }
         self.pages.push(Leaf {
-            page,
+            page: at.page,
+            file: at.file,
             prev: header.prev,
             next: header.next,
             slots: header.slot_count,
@@ -501,13 +520,15 @@ impl LeafLevel {
 
     fn check(mut self) -> Result<(), Error> {
         let mut pages = std::mem::take(&mut self.pages);
-        pages.sort_unstable_by_key(|leaf| leaf.page);
+        pages.sort_unstable_by_key(|leaf| (leaf.file, leaf.page));
         let total = pages.len();
         if total == 0 {
             return Ok(());
         }
         if let Some(twice) = pages.windows(2).find_map(|pair| match pair {
-            [first, second] if first.page == second.page => Some(first.page),
+            [first, second] if first.page == second.page && first.file == second.file => {
+                Some(first.page)
+            }
             _ => None,
         }) {
             return Err(leaf_chain(
@@ -515,14 +536,14 @@ impl LeafLevel {
                 format!("page {twice} was read twice by one scan"),
             ));
         }
-        let mut heads: Vec<u32> = Vec::new();
+        let mut heads: Vec<PagePtr> = Vec::new();
         for leaf in &pages {
             let here = PagePtr {
                 page: leaf.page,
-                file: 1,
+                file: leaf.file,
             };
             if leaf.prev.is_null() {
-                heads.push(leaf.page);
+                heads.push(here);
             } else {
                 match find_leaf(&pages, leaf.prev) {
                     None => return Err(unknown_link(leaf.page, "previous", leaf.prev)),
@@ -544,14 +565,15 @@ impl LeafLevel {
         }
         let head = match heads.as_slice() {
             [head] => *head,
-            _ => return Err(ends_of_chain(&pages, &heads, total)),
+            _ => {
+                let pages_of: Vec<u32> = heads.iter().map(|head| head.page).collect();
+                return Err(ends_of_chain(&pages, &pages_of, total));
+            }
         };
         let mut reached = vec![false; total];
         let mut visited = 0_usize;
-        let mut at = PagePtr {
-            page: head,
-            file: 1,
-        };
+        let mut at = head;
+        let head = head.page;
         for _ in 0..total {
             let Some(index) = position_of_leaf(&pages, at) else {
                 break;
@@ -585,7 +607,8 @@ impl LeafLevel {
 }
 
 impl ChainRules {
-    fn read(&mut self, page: u32, header: &PageHeader) -> Result<(), Error> {
+    fn read(&mut self, at: PagePtr, header: &PageHeader) -> Result<(), Error> {
+        let page = at.page;
         if header.prev != self.expected_prev {
             let what = if self.pages == 0 {
                 format!(
@@ -601,7 +624,7 @@ impl ChainRules {
             };
             return Err(leaf_chain(page, what));
         }
-        self.expected_prev = PagePtr { page, file: 1 };
+        self.expected_prev = at;
         self.pages = self.pages.saturating_add(1);
         if header.slot_count == 0 && self.first_empty.is_none() {
             self.first_empty = Some(page);
@@ -631,10 +654,9 @@ fn show(pointer: PagePtr) -> String {
 }
 
 fn position_of_leaf(pages: &[Leaf], to: PagePtr) -> Option<usize> {
-    if to.file != 1 {
-        return None;
-    }
-    pages.binary_search_by_key(&to.page, |leaf| leaf.page).ok()
+    pages
+        .binary_search_by_key(&(to.file, to.page), |leaf| (leaf.file, leaf.page))
+        .ok()
 }
 
 fn find_leaf(pages: &[Leaf], to: PagePtr) -> Option<&Leaf> {
@@ -703,6 +725,8 @@ pub struct RecordScan {
     order: Order,
     page: Box<PageBytes>,
     page_no: u32,
+    file_no: u16,
+    page_compression: Option<PageCompression>,
     spans: Vec<RecordSpan>,
     next_span: usize,
     stubs: u64,
@@ -719,6 +743,8 @@ impl RecordScan {
             order,
             page: Box::new([0_u8; PAGE_SIZE]),
             page_no: 0,
+            file_no: 0,
+            page_compression: None,
             spans: Vec::new(),
             next_span: 0,
             stubs: 0,
@@ -785,12 +811,12 @@ impl RecordScan {
 
     fn load_next_page<S: PageSource>(&mut self, reader: &mut PageReader<S>) -> Result<bool, Error> {
         loop {
-            let (candidate, expected): (u32, &'static [u8]) = match &mut self.order {
+            let (at, expected): (PagePtr, &'static [u8]) = match &mut self.order {
                 Order::Map { map, cursor } => {
                     let Some(candidate) = map.next_candidate(cursor)? else {
                         return Ok(false);
                     };
-                    if !reader.is_allocated(candidate)? {
+                    if !reader.is_allocated_in(candidate.file, candidate.page)? {
                         continue;
                     }
                     (candidate, EXTENT_TYPES)
@@ -799,22 +825,23 @@ impl RecordScan {
                     if next.is_null() {
                         return Ok(false);
                     }
-                    if next.file != 1 {
-                        return Err(Error::Unsupported("a page chain that leaves file 1"));
-                    }
-                    if !seen.insert(next.page) {
+                    if !seen.insert(*next) {
                         return Err(Error::Inconsistent("a page chain loops"));
                     }
                     if seen.len() > MAX_CHAIN_PAGES {
                         return Err(Error::Limit("pages in a chain"));
                     }
-                    if !reader.is_allocated(next.page)? {
+                    if !reader.is_allocated_in(next.file, next.page)? {
                         return Err(Error::Inconsistent("a page of a chain is not allocated"));
                     }
-                    (next.page, &[TYPE_DATA])
+                    (*next, &[TYPE_DATA])
                 }
             };
-            if reader.read(candidate, expected, &mut self.page)?.is_none() {
+            let candidate = at.page;
+            if reader
+                .read_in(at.file, candidate, expected, &mut self.page)?
+                .is_none()
+            {
                 return Err(Error::Inconsistent(
                     "a page that the allocation maps give to the unit is not in the backup",
                 ));
@@ -835,14 +862,11 @@ impl RecordScan {
                         });
                     }
                     if let Some(rules) = rules.as_mut() {
-                        rules.read(candidate, &header)?;
+                        rules.read(at, &header)?;
                     }
                 }
                 Order::Map { map, .. } => {
-                    if matches!(
-                        map.classify(candidate, &header, &self.page)?,
-                        Candidate::Skip
-                    ) {
+                    if matches!(map.classify(at, &header, &self.page)?, Candidate::Skip) {
                         continue;
                     }
                 }
@@ -853,16 +877,25 @@ impl RecordScan {
                     what: "a data page above the leaf level",
                 });
             }
-            if header.type_flags & FLAG_COMPRESSED_PAGE != 0 {
-                return Err(Error::Unsupported("page or row compression"));
-            }
+            self.page_compression = if header.type_flags & FLAG_COMPRESSED_PAGE != 0 {
+                Some(bak_cd::parse_page_compression(&self.page)?)
+            } else {
+                None
+            };
             if let Some(level) = self.leaves.as_mut() {
-                level.add(candidate, &header)?;
+                level.add(at, &header)?;
             }
             self.spans = record_spans(&self.page, &header, candidate)?;
-            check_page_accounting(&self.page, &header, candidate, &self.spans)?;
+            check_page_accounting(
+                &self.page,
+                &header,
+                candidate,
+                &self.spans,
+                self.page_compression.as_ref(),
+            )?;
             self.next_span = 0;
             self.page_no = candidate;
+            self.file_no = at.file;
             return Ok(true);
         }
     }
@@ -901,8 +934,23 @@ impl RecordScan {
                 page: self.page_no,
                 what: "a record runs past the page",
             })?;
-            if u8_at(bytes, 0).is_some_and(|status| status & 1 != 0) {
-                return Err(Error::Unsupported("page or row compression"));
+            let cd = u8_at(bytes, 0).is_some_and(|status| status & bak_cd::CD_FORMAT != 0);
+            if !cd && self.page_compression.is_some() {
+                return Err(Error::Compression(
+                    "a record that is not compressed on a page with compression information",
+                ));
+            }
+            if cd {
+                match span.kind {
+                    RecordKind::Primary => break span,
+                    RecordKind::GhostData => continue,
+                    _ => {
+                        return Err(Error::Malformed {
+                            page: self.page_no,
+                            what: "a compressed record of a kind that does not belong on a data page",
+                        });
+                    }
+                }
             }
             if has_unreleased_version(span.kind, bytes) {
                 if !self.accept_unreleased {
@@ -913,12 +961,12 @@ impl RecordScan {
             match span.kind {
                 RecordKind::ForwardingStub => {
                     let target = stub_target(self.page_no, bytes)?;
-                    check_in_file(reader.file_pages(), target.file, target.page)?;
+                    check_in_file(reader.file_pages_in(target.file), target.page)?;
                     self.stubs += 1;
                 }
                 RecordKind::Forwarded => {
                     let (_, back) = parse_forwarded(self.page_no, bytes)?;
-                    check_in_file(reader.file_pages(), back.file, back.page)?;
+                    check_in_file(reader.file_pages_in(back.file), back.page)?;
                     self.forwarded += 1;
                     break span;
                 }
@@ -936,8 +984,12 @@ impl RecordScan {
             page: self.page_no,
             what: "a record runs past the page",
         })?;
+        let compressed = u8_at(bytes, 0).is_some_and(|status| status & bak_cd::CD_FORMAT != 0);
         Ok(Some(LiveRecord {
             page: self.page_no,
+            file: self.file_no,
+            compressed,
+            page_compression: self.page_compression.as_ref(),
             slot: span.slot,
             kind: span.kind,
             bytes,
@@ -954,6 +1006,7 @@ fn check_page_accounting(
     header: &PageHeader,
     page_no: u32,
     spans: &[RecordSpan],
+    page_compression: Option<&PageCompression>,
 ) -> Result<PageFigures, Error> {
     let versioned = spans
         .iter()
@@ -963,20 +1016,28 @@ fn check_page_accounting(
         what: if versioned { with_versions } else { plain },
     };
     let mut ghosts = 0_usize;
-    let mut compressed = false;
     let mut room = Some(0_usize);
     for span in spans {
         let bytes = span.bytes(page).ok_or(Error::Malformed {
             page: page_no,
             what: "a record runs past the page",
         })?;
-        compressed |= u8_at(bytes, 0).is_some_and(|status| status & 1 != 0);
-        let ghost_forwarded =
-            span.kind == RecordKind::Forwarded && u8_at(bytes, 1).is_some_and(|b| b & 1 != 0);
+        let cd = u8_at(bytes, 0).is_some_and(|status| status & bak_cd::CD_FORMAT != 0);
+        let ghost_forwarded = !cd
+            && span.kind == RecordKind::Forwarded
+            && u8_at(bytes, 1).is_some_and(|b| b & 1 != 0);
         if span.kind.is_ghost() || ghost_forwarded {
             ghosts += 1;
         }
-        let record = record_room(span.kind, bytes);
+        let record = if cd {
+            match bak_cd::parse_record(bytes, page_compression) {
+                Ok((_, used)) => Some(used),
+                Err(_) if span.kind == RecordKind::Index => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            record_room(span.kind, bytes)
+        };
         if record.is_some_and(|record| record > bytes.len()) {
             return Err(refuse(
                 "a record is longer than the room between it and the next record on the page (a record length was changed, or the page has a form this reader does not know)",
@@ -984,9 +1045,6 @@ fn check_page_accounting(
             ));
         }
         room = room.and_then(|total| total.checked_add(record?.max(MIN_RECORD_ROOM)));
-    }
-    if compressed {
-        return Ok(PageFigures::NotMeasured);
     }
     if usize::from(header.ghost_records) != ghosts {
         return Err(refuse(
@@ -997,7 +1055,8 @@ fn check_page_accounting(
     let Some(room) = room else {
         return Ok(PageFigures::NotMeasured);
     };
-    let accounted = HEADER_SIZE + 2 * usize::from(header.slot_count) + room;
+    let information = page_compression.map_or(0, PageCompression::room);
+    let accounted = HEADER_SIZE + information + 2 * usize::from(header.slot_count) + room;
     if accounted.checked_add(usize::from(header.free_count)) != Some(PAGE_SIZE) {
         return Err(refuse(
             "the header, the slots, the records and the free space of the page do not add up to its size (a slot count, a record length or a free-space figure was changed, or the page has a form this reader does not know)",
@@ -1016,11 +1075,16 @@ pub enum PageFigures {
 pub fn check_page_figures(page: &PageBytes, page_no: u32) -> Result<PageFigures, Error> {
     let header = PageHeader::parse(page, page_no)?;
     let spans = record_spans(page, &header, page_no)?;
-    check_page_accounting(page, &header, page_no, &spans)
+    let page_compression = if header.type_flags & FLAG_COMPRESSED_PAGE != 0 {
+        Some(bak_cd::parse_page_compression(page)?)
+    } else {
+        None
+    };
+    check_page_accounting(page, &header, page_no, &spans, page_compression.as_ref())
 }
 
-fn check_in_file(file_pages: u64, file: u16, page: u32) -> Result<(), Error> {
-    if file != 1 || u64::from(page) >= file_pages {
+fn check_in_file(file_pages: u64, page: u32) -> Result<(), Error> {
+    if u64::from(page) >= file_pages {
         return Err(Error::Inconsistent(
             "a forwarding pointer names a page outside the database file",
         ));
@@ -1105,7 +1169,7 @@ impl TableDef {
         options: RowOptions,
     ) -> Result<Rows<'a, S>, Error> {
         if self.compressed {
-            return Err(Error::Unsupported("page or row compression"));
+            self.check_compressed_layout()?;
         }
         if let Some((column, what)) = self
             .columns
@@ -1158,7 +1222,118 @@ impl TableDef {
         Ok(scan)
     }
 
+    fn check_compressed_layout(&self) -> Result<(), Error> {
+        let mut bits: Vec<u16> = self.layout.iter().map(|slot| slot.null_bit).collect();
+        bits.sort_unstable();
+        if bits
+            .iter()
+            .enumerate()
+            .any(|(index, bit)| usize::from(*bit) != index + 1)
+        {
+            return Err(Error::Compression(
+                "a compressed table whose physical columns do not have the null bits 1 to N",
+            ));
+        }
+        Ok(())
+    }
+
+    fn compressed_row_of(&self, live: &LiveRecord<'_>) -> Result<Row, Error> {
+        self.check_compressed_layout()?;
+        let (cells, _) = bak_cd::parse_record(live.bytes, live.page_compression)?;
+        if cells.len() > self.layout.len() {
+            return Err(Error::Inconsistent(
+                "a compressed record holds more columns than its rowset layout describes",
+            ));
+        }
+        enum Held {
+            Null,
+            Absent,
+            Bit(bool),
+            Stored(Vec<u8>),
+            Complex(Vec<u8>),
+        }
+        let mut held: Vec<Option<Held>> = (0..self.columns.len()).map(|_| None).collect();
+        for slot in &self.layout {
+            let Some(target) = slot.column else {
+                continue;
+            };
+            let column = self.columns.get(target).ok_or(Error::Inconsistent(
+                "the rowset layout names a column the table does not have",
+            ))?;
+            let place = held.get_mut(target).ok_or(Error::Inconsistent(
+                "the rowset layout names a column the table does not have",
+            ))?;
+            if place.is_some() {
+                return Err(Error::Inconsistent(
+                    "two physical columns hold one logical column",
+                ));
+            }
+            let index = usize::from(slot.null_bit)
+                .checked_sub(1)
+                .ok_or(Error::Inconsistent("a physical column has null bit 0"))?;
+            let is_bit = column.ty == SqlType::Bit;
+            *place = Some(match cells.get(index) {
+                None => Held::Absent,
+                Some(CdCell::Null) => Held::Null,
+                Some(CdCell::BitOne) if is_bit => Held::Bit(true),
+                Some(CdCell::Bytes(bytes)) if is_bit && bytes.is_empty() => Held::Bit(false),
+                Some(CdCell::BitOne) | Some(CdCell::Bytes(_)) if is_bit => {
+                    return Err(Error::BadValue {
+                        column: column.name.clone(),
+                        what: "a compressed bit column with stored bytes",
+                    });
+                }
+                Some(CdCell::BitOne) => {
+                    return Err(Error::BadValue {
+                        column: column.name.clone(),
+                        what: "the code of a bit in a column that is not a bit",
+                    });
+                }
+                Some(CdCell::Bytes(bytes)) => Held::Stored(bak_cd::uncompressed(bytes, column)?),
+                Some(CdCell::Complex(bytes)) => Held::Complex(bytes.clone()),
+            });
+        }
+        let values = held
+            .iter()
+            .zip(&self.columns)
+            .map(|(entry, column)| {
+                let cell = match entry {
+                    None => {
+                        return Err(Error::Inconsistent(
+                            "a column of the table has no physical slot",
+                        ));
+                    }
+                    Some(Held::Null) => Cell::Null,
+                    Some(Held::Absent) => Cell::Absent,
+                    Some(Held::Bit(bit)) => Cell::Bit(*bit),
+                    Some(Held::Stored(bytes)) => Cell::Bytes(bytes),
+                    Some(Held::Complex(bytes)) => Cell::Complex(bytes),
+                };
+                decode_value(cell, column)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Row {
+            values,
+            page: live.page,
+            slot: live.slot,
+        })
+    }
+
     pub fn row_of(&self, live: &LiveRecord<'_>) -> Result<Row, Error> {
+        match (self.compressed, live.compressed) {
+            (true, true) => return self.compressed_row_of(live),
+            (false, true) => {
+                return Err(Error::Compression(
+                    "a compressed record in a table that the catalog does not call compressed",
+                ));
+            }
+            (true, false) => {
+                return Err(Error::Compression(
+                    "a record that is not compressed in a table that the catalog calls compressed",
+                ));
+            }
+            (false, false) => {}
+        }
         let record = live.frame()?;
         let cells = decode_cells(&record, &self.layout, self.columns.len())?;
         let values = cells

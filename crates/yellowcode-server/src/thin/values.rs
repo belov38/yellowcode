@@ -3,8 +3,6 @@ use bsl_vm::{Exception, Execution, TypeId, Value};
 use md_model::{Configuration, MdKind};
 use yellowcode_core::service::thin as w;
 
-const NS_APP: &str = "http://v8.1c.ru/8.2/managed-application/core";
-
 pub type Converted<T> = Result<Result<T, String>, ProcessError>;
 
 fn fatal<T>(r: Result<T, Exception>) -> Result<Result<T, String>, ProcessError> {
@@ -27,7 +25,16 @@ fn applied_name(ex: &Execution, t: TypeId) -> Option<String> {
 fn is_reference(name: &str) -> bool {
     super::model::CALL_REF_KINDS
         .iter()
-        .any(|(_, set)| name.strip_prefix(set).is_some_and(|r| r.starts_with('.')))
+        .map(|(_, set)| *set)
+        .chain([
+            "ChartOfCharacteristicTypesRef",
+            "ChartOfAccountsRef",
+            "ChartOfCalculationTypesRef",
+            "ExchangePlanRef",
+            "BusinessProcessRef",
+            "TaskRef",
+        ])
+        .any(|set| name.strip_prefix(set).is_some_and(|r| r.starts_with('.')))
 }
 
 fn type_name(ex: &mut Execution, v: &Value) -> String {
@@ -95,10 +102,9 @@ fn object_to_wire(
     place: Option<&super::raised::Place<'_>>,
 ) -> Converted<w::Value> {
     if let (Some(info), Some(place)) = (bsl_vm::error_info_of(v), place) {
-        return Ok(match super::raised::value(&info, place) {
-            Ok(x) => Ok(w::Value::ErrorInfo(Some(x))),
-            Err(e) => Err(format!("a value of the type Информация об ошибке: {e}")),
-        });
+        return Ok(Ok(w::Value::ErrorInfo(Some(super::raised::value(
+            &info, place,
+        )))));
     }
     let collection = bsl_stdlib::array_items(v).is_some()
         || bsl_stdlib::structure_fields(v).is_some()
@@ -179,12 +185,9 @@ fn object_to_wire(
         return Ok(Ok(w::Value::Map(out)));
     }
     if let Some((ty, name)) = bsl_stdlib::api::system_enum_names(v) {
-        return Ok(match ty {
-            "ErrorReportingMode" => Ok(w::Value::SysEnum(
-                w::TypeName::new(NS_APP, ty),
-                name.to_owned(),
-            )),
-            _ => Err(format!("a value of the system enumeration {ty}")),
+        return Ok(match w::call_enum(ty, name) {
+            Some(t) => Ok(w::Value::SysEnum(t, name.to_owned())),
+            None => Err(format!("the value {name} of the system enumeration {ty}")),
         });
     }
     if let Some((local, attrs, text)) = bsl_stdlib::api::ui_wire_parts(v) {
@@ -377,7 +380,7 @@ pub fn from_wire(ex: &mut Execution, v: &w::Value) -> Converted<Value> {
                 None => Ok(Err(format!("the enumeration type {name}"))),
             };
         }
-        w::Value::SysEnum(t, name) if t.ns() == NS_APP && t.local() == "ErrorReportingMode" => {
+        w::Value::SysEnum(t, name) if w::call_enum(t.local(), name).as_ref() == Some(t) => {
             return Ok(bsl_stdlib::api::system_enum_value(t.local(), name)
                 .ok_or_else(|| format!("the value {name} of {}", t.local())));
         }

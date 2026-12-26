@@ -57,6 +57,7 @@ fn catalog_member(t: TypeIdx, m: MemberId, method: bool) -> &'static str {
 
 const QUERY_SET: &str = "DataCompositionSchemaDataSetQuery";
 const OBJECT_SET: &str = "DataCompositionSchemaDataSetObject";
+const UNION_SET: &str = "DataCompositionSchemaDataSetUnion";
 
 fn query_sets(schema: &Node) -> CallResult<Vec<Rc<Node>>> {
     let mut out = Vec::new();
@@ -544,7 +545,52 @@ pub(crate) fn off_by_options(
         }
         return Ok(any);
     }
-    Ok(set_field_off(ex, schema, first)?.unwrap_or(false))
+    if set_field_off(ex, schema, first)?.unwrap_or(false) {
+        return Ok(true);
+    }
+    match path.split_once('.') {
+        Some((_, rest)) => attribute_off(ex, schema, first, rest),
+        None => Ok(false),
+    }
+}
+
+fn attribute_off(
+    ex: &mut Execution,
+    schema: &Rc<Node>,
+    first: &str,
+    rest: &str,
+) -> CallResult<bool> {
+    let name = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if !rest.split('.').all(name) {
+        return Ok(false);
+    }
+    let field = find_field(ex, schema, Use::Filter, first)?;
+    if matches!(field, Value::Undefined) {
+        return Ok(false);
+    }
+    let ty = ex.get_member(&field, "ТипЗначения")?;
+    let tables: Vec<String> = bsl_stdlib::type_description_of(&ty)
+        .map(|td| td.types().to_vec())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| {
+            let info = ex.runtime().types().app_type(t)?;
+            let (kind, name) = info.name_ru.split_once('.')?;
+            Some(format!("{}.{name}", kind.strip_suffix("Ссылка")?))
+        })
+        .collect();
+    let mut any = false;
+    for table in tables {
+        let query = format!("ВЫБРАТЬ Т.{rest} КАК А, Т.Ссылка КАК Б ИЗ {table} КАК Т");
+        let Ok(shape) = shape_of(ex, first, &query) else {
+            continue;
+        };
+        match shape.off.as_slice() {
+            [true, false] => any = true,
+            _ => return Ok(false),
+        }
+    }
+    Ok(any)
 }
 
 fn expression_names(expr: &str) -> Vec<String> {
@@ -705,6 +751,98 @@ fn columns_off(
     Ok(true)
 }
 
+pub(crate) struct Empty<'a> {
+    schema: &'a Node,
+    asked: Option<Option<Vec<(String, Value)>>>,
+}
+
+impl<'a> Empty<'a> {
+    pub(crate) fn new(schema: &'a Node, too_deep: bool) -> Self {
+        Self {
+            schema,
+            asked: too_deep.then_some(None),
+        }
+    }
+
+    pub(crate) fn of(&mut self, ex: &mut Execution, p: &Node) -> Option<Value> {
+        let own = declared_type(p, FIELDS).ok()?;
+        let name = text(p, "Name");
+        if self.asked.is_none() {
+            let mut found = Vec::new();
+            let sets = self.schema.child("DataSets").map(|s| s.items_rc());
+            let known = sets_parameters(ex, &sets.unwrap_or_default(), &mut found);
+            self.asked = Some(known.map(|()| found));
+        }
+        let mut of_queries = self
+            .asked
+            .as_ref()?
+            .as_ref()?
+            .iter()
+            .filter(|(n, _)| fold(n) == fold(&name))
+            .map(|(_, t)| t);
+        let ty = match of_queries.next() {
+            Some(t) => {
+                if !of_queries.all(|o| same_types(o, t)) {
+                    return None;
+                }
+                Some(t.clone())
+            }
+            None => own.clone(),
+        };
+        let mut value = Value::Undefined;
+        if let Some(t) = ty.filter(|t| types_count(t) == 1) {
+            value = ex.call_method(&t, "ПривестиЗначение", &mut [], true).ok()?;
+        }
+        if !flag(p, "ValueListAllowed") {
+            return Some(value);
+        }
+        if let Some(own) = own {
+            value = ex
+                .call_method(&own, "ПривестиЗначение", &mut [Arg::Val(value)], true)
+                .ok()?;
+        }
+        Some(bsl_stdlib::new_value_list(vec![(
+            value,
+            String::new(),
+            false,
+        )]))
+    }
+}
+
+fn types_count(t: &Value) -> usize {
+    bsl_stdlib::type_description_of(t).map_or(0, |td| td.types().len())
+}
+
+fn same_types(a: &Value, b: &Value) -> bool {
+    match (
+        bsl_stdlib::type_description_of(a),
+        bsl_stdlib::type_description_of(b),
+    ) {
+        (Some(a), Some(b)) => {
+            a.types().len() == b.types().len() && a.types().iter().all(|t| b.types().contains(t))
+        }
+        _ => false,
+    }
+}
+
+fn sets_parameters(
+    ex: &mut Execution,
+    sets: &[Rc<Node>],
+    found: &mut Vec<(String, Value)>,
+) -> Option<()> {
+    for set in sets {
+        if set.key() == UNION_SET {
+            let items = set.child("Items").map(|s| s.items_rc()).unwrap_or_default();
+            sets_parameters(ex, &items, found)?;
+        } else if set.key() == QUERY_SET || set.key() == OBJECT_SET {
+            found.extend(shape(ex, set).ok()?.params);
+        } else {
+            return None;
+        }
+    }
+    Some(())
+}
+
 fn query_parameter(ex: &mut Execution, schema: &Node, name: &str) -> CallResult<Option<Value>> {
     for set in query_sets(schema)? {
         let shape = shape(ex, &set)?;
@@ -721,6 +859,10 @@ fn schema_param(schema: &Node, name: &str) -> Option<Rc<Node>> {
         .items_rc()
         .into_iter()
         .find(|p| fold(&text(p, "Name")) == fold(name))
+}
+
+pub(crate) fn hidden_param(schema: &Node, name: &str) -> bool {
+    schema_param(schema, name).is_some_and(|p| flag(&p, "UseRestriction"))
 }
 
 fn restricted(n: &Node, restriction: &str, use_: Use) -> bool {

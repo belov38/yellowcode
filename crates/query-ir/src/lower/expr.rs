@@ -2,14 +2,89 @@ use super::dec::{ArithDec, Dec, MAX_DIGITS, dec_of, dec_op_k, opd_of};
 use super::deref::{Sf, plan_expr};
 use super::layout::{R, Row, fatal, internal, later, p16};
 use super::rel::Lower;
-use super::{PExpr, SizeKind};
+use super::{HierSeeds, PExpr, RelL, SizeKind};
 use crate::bind::{PBound, fold_chain};
-use crate::ir::{ColSel, Expr, ExprKind, SrcId, SrcKind};
+use crate::ir::{ColSel, Expr, ExprKind, Rel, SrcId, SrcKind};
 use crate::types::QType;
 use crate::value::QValue;
 use query_syntax::Func;
 use query_syntax::ast::BinOp;
 use std::sync::Arc;
+
+fn has_type(e: &Expr) -> bool {
+    e.ty.others.contains(&crate::Other::Type)
+}
+
+fn hier_null(seeds: &HierSeeds, refs: &[u32]) -> bool {
+    let compared = |v: &QValue| !matches!(v, QValue::Ref { table, .. } if !refs.contains(table));
+    match seeds {
+        HierSeeds::Rel(_) => false,
+        HierSeeds::Values(values) => values.iter().any(|x| match x {
+            PExpr::Lit(v) => compared(v),
+            PExpr::Set(set) => set.values.iter().any(compared),
+            _ => false,
+        }),
+    }
+}
+
+fn column_types(q: &Rel) -> Option<Vec<&QType>> {
+    let mut types = Vec::new();
+    let mut pending = vec![q];
+    while let Some(rel) = pending.pop() {
+        match rel {
+            Rel::Project { exprs, .. } => types.push(&exprs.first()?.ty),
+            Rel::Distinct(input)
+            | Rel::Sort { input, .. }
+            | Rel::Top { input, .. }
+            | Rel::Hierarchy { input, .. } => pending.push(input),
+            Rel::Union { parts, .. } => pending.extend(parts),
+            _ => return None,
+        }
+    }
+    Some(types)
+}
+
+fn foreign(l: &[Expr], q: &Rel) -> bool {
+    let known = |ty: &QType| (l.iter()).any(|x| x.ty.refs.iter().any(|r| ty.refs.contains(r)));
+    l.iter().any(|x| x.ty.null)
+        && column_types(q).is_none_or(|types| {
+            types.iter().any(|t| !t.refs.is_empty()) && !types.iter().any(|t| known(t))
+        })
+}
+
+pub(super) fn one_plain_value(l: &[Expr], q: &Rel) -> bool {
+    let [left] = l else {
+        return false;
+    };
+    let Some(types) = column_types(q) else {
+        return false;
+    };
+    if left.ty.is_composite() || types.iter().any(|t| t.is_composite()) {
+        return false;
+    }
+    matches!(q, Rel::Union { all, .. } if all.contains(&false)) || one_kind(&types)
+}
+
+fn one_kind(types: &[&QType]) -> bool {
+    let kind = |t: &QType| {
+        (
+            t.is_undefined(),
+            t.boolean,
+            t.number.is_some(),
+            t.string.is_some(),
+            t.date.is_some(),
+            !t.refs.is_empty(),
+            !t.others.is_empty(),
+        )
+    };
+    let mut kinds = types
+        .iter()
+        .filter(|t| !t.null || t.atom_count() > 0)
+        .map(|t| kind(t));
+    kinds
+        .next()
+        .is_none_or(|first| kinds.all(|other| other == first))
+}
 
 impl Lower<'_> {
     fn boxed(&mut self, e: &Expr, row: &mut Row) -> R<Box<PExpr>> {
@@ -43,6 +118,38 @@ impl Lower<'_> {
             }
         }
         self.expr(e, row)
+    }
+
+    fn ref_numbers(&self, l: &[Expr]) -> Vec<u32> {
+        (l.iter().flat_map(|x| x.ty.refs.iter()))
+            .filter_map(|atom| self.storage.ref_number(*atom))
+            .collect()
+    }
+
+    fn of_left(&self, closure: RelL, l: &[Expr]) -> RelL {
+        if l.iter().any(|x| x.ty.atom_count() != x.ty.refs.len()) {
+            return closure;
+        }
+        let refs = self.ref_numbers(l).into_iter().map(|number| PExpr::Refs {
+            l: Box::new(PExpr::Col(0)),
+            number,
+        });
+        RelL::Filter {
+            input: Box::new(closure),
+            pred: PExpr::Or(refs.collect()),
+        }
+    }
+
+    pub(super) fn hier_values(&mut self, rhs: &[Expr], row: &mut Row) -> R<HierSeeds> {
+        let mut seeds = Vec::with_capacity(rhs.len());
+        for x in rhs {
+            let p = self.rhs_item(x, row)?;
+            if !matches!(p, PExpr::Lit(_) | PExpr::Set(_)) {
+                return later("В ИЕРАРХИИ (выражение вместо параметра или значения)", "Q3");
+            }
+            seeds.push(p);
+        }
+        Ok(HierSeeds::Values(seeds))
     }
 
     fn tuple_rows(&self, e: &Expr, k: usize) -> R<Option<Vec<PExpr>>> {
@@ -93,13 +200,38 @@ impl Lower<'_> {
                     }
                 }
                 ExprKind::Not(_) => PExpr::Not(Box::new(acc)),
-                ExprKind::Compare(op, _, b) => {
-                    PExpr::Compare(*op, Box::new(acc), self.boxed(b, row)?)
+                ExprKind::Compare(op, a, b) => {
+                    let b_l = self.boxed(b, row)?;
+                    let ordered = !matches!(
+                        op,
+                        query_syntax::ast::CmpOp::Eq | query_syntax::ast::CmpOp::Ne
+                    );
+                    if ordered && (has_type(a) || has_type(b)) {
+                        PExpr::Compare(
+                            *op,
+                            Box::new(self.type_order(acc)),
+                            Box::new(self.type_order(*b_l)),
+                        )
+                    } else {
+                        PExpr::Compare(*op, Box::new(acc), b_l)
+                    }
                 }
                 _ => return internal("a spine node is neither a unary operator nor a comparison"),
             };
         }
         Ok(acc)
+    }
+
+    pub(super) fn sort_key(&mut self, e: &Expr, row: &mut Row) -> R<PExpr> {
+        let x = self.expr(e, row)?;
+        Ok(if has_type(e) { self.type_order(x) } else { x })
+    }
+
+    fn type_order(&self, x: PExpr) -> PExpr {
+        PExpr::TypeOrder {
+            x: Box::new(x),
+            numbers: std::sync::Arc::new(self.storage.type_numbers()),
+        }
     }
 
     fn expr_node(&mut self, e: &Expr, row: &mut Row) -> R<PExpr> {
@@ -177,11 +309,36 @@ impl Lower<'_> {
                 hierarchy,
                 rhs,
             } => {
-                if *hierarchy && !self.hier_tables(l).is_empty() {
-                    return later(
-                        "В ИЕРАРХИИ допускается только конъюнктом условия ГДЕ или ИМЕЮЩИЕ",
-                        "Q3",
-                    );
+                if *hierarchy {
+                    let tables = self.hier_tables(l);
+                    if !tables.is_empty() {
+                        let nullable = l.iter().any(|x| x.ty.null);
+                        let refs = self.ref_numbers(l);
+                        let seeds = self.hier_values(rhs, row)?;
+                        let unknown = nullable && hier_null(&seeds, &refs);
+                        let closure = self.of_left(RelL::HierarchyClosure { tables, seeds }, l);
+                        let l = self.exprs(l, row)?;
+                        let null = unknown.then(|| l.first().cloned()).flatten();
+                        self.added += 1;
+                        let found = PExpr::InQuery {
+                            l,
+                            not: *not,
+                            q: Arc::new(closure),
+                            correlated: false,
+                        };
+                        let Some(l) = null else {
+                            return Ok(found);
+                        };
+                        let is_null = PExpr::IsNull {
+                            l: Box::new(l),
+                            not: false,
+                        };
+                        return Ok(PExpr::Case {
+                            operand: None,
+                            whens: vec![(is_null, PExpr::Lit(QValue::Null))],
+                            else_: Some(Box::new(found)),
+                        });
+                    }
                 }
                 let k = l.len();
                 let l = self.exprs(l, row)?;
@@ -223,14 +380,24 @@ impl Lower<'_> {
                 hierarchy,
                 q,
             } => {
-                if *hierarchy && !self.hier_tables(l).is_empty() {
+                let tables = match hierarchy {
+                    true => self.hier_tables(l),
+                    false => Vec::new(),
+                };
+                if !tables.is_empty() && foreign(l, q) {
                     return later(
-                        "В ИЕРАРХИИ допускается только конъюнктом условия ГДЕ или ИМЕЮЩИЕ",
+                        "В ИЕРАРХИИ (подзапрос ссылок другого вида при NULL слева)",
                         "Q3",
                     );
                 }
+                let left = l;
                 let l = self.exprs(l, row)?;
-                let (q, correlated) = self.expr_query(q, true)?;
+                self.list_of_values = tables.is_empty() && one_plain_value(left, q);
+                let (mut q, correlated) = self.expr_query(q, true)?;
+                if !tables.is_empty() {
+                    let seeds = HierSeeds::Rel(Box::new(q));
+                    q = self.of_left(RelL::HierarchyClosure { tables, seeds }, left);
+                }
                 self.added += 1;
                 PExpr::InQuery {
                     l,
@@ -254,6 +421,16 @@ impl Lower<'_> {
                 }
             }
             ExprKind::OuterKey { src, key, .. } => self.outer_key(*src, *key)?,
+            ExprKind::Between { l, not, lo, hi } if has_type(l) || has_type(lo) || has_type(hi) => {
+                let [l, lo, hi] = [self.expr(l, row)?, self.expr(lo, row)?, self.expr(hi, row)?]
+                    .map(|x| Box::new(self.type_order(x)));
+                PExpr::Between {
+                    l,
+                    not: *not,
+                    lo,
+                    hi,
+                }
+            }
             ExprKind::Between { l, not, lo, hi } => PExpr::Between {
                 l: self.boxed(l, row)?,
                 not: *not,
@@ -376,10 +553,18 @@ impl Lower<'_> {
                     (Some(a), Some(x)) => self.dec_of_expr(a, x),
                     _ => Dec::UNKNOWN,
                 };
+                let ty = match (f, args.first()) {
+                    (Func::Presentation | Func::RefPresentation, Some(a)) => {
+                        let mut ty = a.ty.clone();
+                        ty.mixed = !self.schema.references_alone(&ty);
+                        ty
+                    }
+                    _ => e.ty.clone(),
+                };
                 PExpr::Func {
                     f: *f,
                     args: p,
-                    ty: e.ty.clone(),
+                    ty,
                     arg_dec,
                 }
             }

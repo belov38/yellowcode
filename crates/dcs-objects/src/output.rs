@@ -496,7 +496,7 @@ fn write(
                 (None, None) => None,
                 _ => return Err(refuse(OUTPUT, "Вывести: детальные записи")),
             };
-            if !plan.filters.is_empty() {
+            if plan.filters.iter().any(|f| f.shown) {
                 return Err(refuse(
                     OUTPUT,
                     "Вывести: отбор над диаграммой без параметра данных",
@@ -702,18 +702,15 @@ pub(crate) fn head_block_styled(
         bold: true,
         ..crate::appearance::Font::default()
     };
-    let mut title_items = vec![
-        (
-            "font".to_string(),
-            FormatItem::Font(
-                title_style
-                    .and_then(|s| s.font.as_ref())
-                    .unwrap_or(&big)
-                    .xml(),
-            ),
-        ),
-        raw("verticalAlignment", "Top"),
-    ];
+    let title_font = match title_style {
+        None => Some(&big),
+        Some(s) => s.font.as_ref(),
+    };
+    let mut title_items: Vec<_> = title_font
+        .map(|f| ("font".to_string(), FormatItem::Font(f.xml())))
+        .into_iter()
+        .collect();
+    title_items.push(raw("verticalAlignment", "Top"));
     if let Some(c) = title_style.and_then(|s| s.text.as_deref()) {
         title_items.push(raw("textColor", c));
     }
@@ -767,9 +764,15 @@ pub(crate) fn head_block_styled(
         ..ColumnSet::default()
     };
     if !title.is_empty() {
-        title_set
-            .items
-            .insert(0, crate::table::width_format(title_width(title)));
+        title_set.items.insert(
+            0,
+            crate::table::width_format(match title_font {
+                Some(_) => title_width(title),
+                None => {
+                    crate::widths::text_width(crate::widths::Face::Arial8, title).saturating_sub(1)
+                }
+            }),
+        );
     }
     sheet.columns.push(title_set);
     let own_gap =

@@ -326,7 +326,7 @@ pub fn arg_date(ex: &mut Execution, a: Option<&Arg>) -> CallResult<BslDate> {
         Value::Date(d) => Ok(d),
         Value::String(s) => bsl_intl::calendar::date_from_digits(bsl_lib::trim::trim(s.units()))
             .map_err(|e| intl_error(e).raw().into()),
-        _ => Err(raw(msg::CONVERT_2DATE)),
+        v => crate::values::beginning_date(ex, &v).ok_or_else(|| raw(msg::CONVERT_2DATE)),
     }
 }
 

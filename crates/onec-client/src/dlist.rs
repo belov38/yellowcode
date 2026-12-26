@@ -398,7 +398,7 @@ fn table_period(root: Node, table_id: u32) -> Option<TablePeriod> {
 
 pub fn parse_elements_period(body: &[u8], table_id: u32) -> Option<TablePeriod> {
     let text = body_text(body);
-    let doc = Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     table_period(doc.root_element(), table_id)
 }
 
@@ -904,7 +904,7 @@ fn date_of_ticks(t: i128) -> Option<Date> {
 }
 
 fn parse_doc<'i>(answer: &'static str, text: &'i str) -> Result<Document<'i>, AnswerError> {
-    Document::parse(text).map_err(|e| AnswerError::Parse {
+    xml_tree::parse(text).map_err(|e| AnswerError::Parse {
         answer,
         message: e.to_string(),
     })

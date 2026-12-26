@@ -1,4 +1,4 @@
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use super::{
     Answer, Applied, Assign, Input, Outcome, RawForm, RawTable, RowEdit, TableEdit, Target,
@@ -263,7 +263,7 @@ fn read_records(
         let mut cells = Vec::with_capacity(r.cells.len());
         for (c, f) in r.cells.iter().zip(&table.columns) {
             let text = format!("<r{ns}>{c}</r>");
-            let doc = Document::parse(&text).ok()?;
+            let doc = xml_tree::parse(&text).ok()?;
             let n = doc.root_element().first_element_child()?;
             cells.push(cell(n, f, implied_type(&f.ty, types).as_ref()).ok()?);
         }
@@ -278,7 +278,7 @@ fn read_records(
 
 fn written_count(body: &[u8]) -> Option<usize> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).ok()?;
+    let doc = xml_tree::parse(&text).ok()?;
     let pchs = doc.root_element().children().find(|c| {
         c.is_element() && c.tag_name().namespace() == Some(NS_WS) && c.tag_name().name() == "pchs"
     })?;
@@ -317,7 +317,7 @@ fn set_plan(
     let edit = set_edit(w, data)?;
     let raw = raw_form_of(answer, None)?;
     let text = xml::value_text(answer);
-    let doc = Document::parse(&text).map_err(|e| ObjectError::Shape(e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| ObjectError::Shape(e.to_string()))?;
     let root = doc.root_element();
     let ws = |n: &Node, local: &str| {
         n.is_element() && n.tag_name().namespace() == Some(NS_WS) && n.tag_name().name() == local

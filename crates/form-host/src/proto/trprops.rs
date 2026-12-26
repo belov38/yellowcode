@@ -19,7 +19,7 @@ struct TrItem {
 
 pub(crate) fn item_name(body: &[u8]) -> Result<Option<String>, QueryError> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(format!("queryTRProperties: {e}")))?;
     Ok(doc
         .root_element()
@@ -31,7 +31,7 @@ pub(crate) fn item_name(body: &[u8]) -> Result<Option<String>, QueryError> {
 
 pub(crate) fn request_form(body: &[u8]) -> Result<(String, String), QueryError> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(format!("queryTRProperties: {e}")))?;
     let kid = |name: &str| {
         doc.root_element()

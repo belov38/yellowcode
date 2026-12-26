@@ -6,9 +6,14 @@ pub struct Schema {
     pub mode: ParseMode,
     pub script: ScriptVariant,
     pub max_depth: u32,
+    pub unlinked: std::sync::Arc<std::collections::HashSet<[u8; 16]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a batch has a few statements, nearly all of them queries"
+)]
 pub enum Stmt {
     Select(SelectQuery),
     Drop(String),
@@ -25,6 +30,16 @@ pub struct SelectQuery {
     pub index: Option<ast::IndexKind>,
     pub dcs: Vec<ast::DcsBlock>,
     pub names: Vec<Option<String>>,
+    #[doc(hidden)]
+    pub track: Option<Box<Track>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Track {
+    pub was: (usize, usize),
+    pub columns: Vec<Option<usize>>,
+    pub order: Vec<Option<usize>>,
+    pub cleared: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,12 +60,20 @@ pub struct Operator {
     pub distinct: bool,
     pub top: Option<String>,
     pub fields: Vec<ast::SelectItem>,
+    pub listing: Vec<Listed>,
+    pub loose: Vec<usize>,
     pub sources: Vec<Source>,
     pub filter: Vec<ast::Expr>,
     pub having: Vec<ast::Expr>,
     pub group: Option<ast::GroupKind>,
     pub for_update: Option<Vec<ast::Path>>,
     pub dcs: Vec<ast::DcsBlock>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Listed {
+    Column(usize),
+    Displaced(ast::SelectItem),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +128,7 @@ impl Schema {
             mode,
             script: ScriptVariant::Russian,
             max_depth: 0,
+            unlinked: Default::default(),
         }
     }
 
@@ -125,6 +149,7 @@ impl Schema {
             mode,
             script,
             max_depth,
+            unlinked: self.unlinked.clone(),
         })
     }
 }
@@ -141,6 +166,7 @@ impl SelectQuery {
             index: None,
             dcs: Vec::new(),
             names: Vec::new(),
+            track: None,
         }
     }
 }
@@ -152,6 +178,8 @@ impl Operator {
             distinct: false,
             top: None,
             fields: Vec::new(),
+            listing: Vec::new(),
+            loose: Vec::new(),
             sources: Vec::new(),
             filter: Vec::new(),
             having: Vec::new(),

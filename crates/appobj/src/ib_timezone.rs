@@ -2,7 +2,7 @@ use crate::Application;
 use crate::meta::{MdKey, MdPath, arg_value};
 use crate::model::TypeAtom;
 use crate::recordset::text;
-use crate::separation_mode::{conditionally_off, session_param_of};
+use crate::separation_mode::{condition_is_off, session_param_of};
 use crate::session::{call_ctx, read_session_param};
 use crate::session_info::outside_call;
 use crate::txn::CallTxn;
@@ -10,7 +10,7 @@ use brace::Node;
 use bsl_prim::{Number, fold_name};
 use bsl_vm::{Arg, CallResult, Category, CategorySet, Execution, HostError, Registry, Value};
 use md_model::MdKind;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 const GLOBAL: &str = "Глобальный контекст";
@@ -27,6 +27,7 @@ pub(crate) struct IbTimeZoneState {
     ibparams_tz: Option<String>,
     params_source: Option<Arc<dyn ParamsSource>>,
     shadow: Mutex<HashMap<String, String>>,
+    told: Mutex<HashSet<String>>,
 }
 
 impl IbTimeZoneState {
@@ -38,6 +39,7 @@ impl IbTimeZoneState {
             ibparams_tz: ibparams.and_then(parse_ibparams_tz),
             params_source,
             shadow: Mutex::new(HashMap::new()),
+            told: Mutex::new(HashSet::new()),
         }
     }
 
@@ -61,29 +63,56 @@ impl IbTimeZoneState {
         }
     }
 
-    fn read_unseparated(&self) -> String {
+    fn read_unseparated(&self) -> CallResult<String> {
         if let Some(s) = self.read_shadow("ibparams.inf") {
-            return s;
+            return Ok(s);
         }
-        if let Some(src) = &self.params_source
-            && let Ok(Some(bytes)) = src.read("ibparams.inf")
-        {
-            return parse_ibparams_tz(&bytes).unwrap_or_default();
+        if let Some(bytes) = self.read_file("ibparams.inf")? {
+            return Ok(self.parsed("ibparams.inf", parse_ibparams_tz(&bytes)));
         }
-        self.ibparams_tz.clone().unwrap_or_default()
+        Ok(self.ibparams_tz.clone().unwrap_or_default())
     }
 
-    fn read_area(&self, filename: &str) -> String {
+    fn read_area(&self, filename: &str) -> CallResult<String> {
         if let Some(s) = self.read_shadow(filename) {
-            return s;
+            return Ok(s);
         }
-        if let Some(src) = &self.params_source
-            && let Ok(Some(bytes)) = src.read(filename)
-        {
-            return parse_area_tz(&bytes).unwrap_or_default();
+        match self.read_file(filename)? {
+            Some(bytes) => Ok(self.parsed(filename, parse_area_tz(&bytes))),
+            None => Ok(String::new()),
         }
-        String::new()
     }
+
+    fn parsed(&self, name: &str, zone: Option<String>) -> String {
+        zone.unwrap_or_else(|| {
+            if self
+                .told
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(name.to_owned())
+            {
+                eprintln!(
+                    "yellowcode: PARAMS/{name}: no time zone in it, the zone of the server is taken"
+                );
+            }
+            String::new()
+        })
+    }
+
+    fn read_file(&self, name: &str) -> CallResult<Option<Vec<u8>>> {
+        match &self.params_source {
+            Some(src) => src.read(name).map_err(|e| not_read(name, &e)),
+            None => Ok(None),
+        }
+    }
+}
+
+fn not_read(name: &str, why: &str) -> bsl_vm::CallError {
+    HostError::text(
+        &format!("Часовой пояс информационной базы не прочитан (PARAMS, {name}: {why})"),
+        &format!("The time zone of the infobase is not read (PARAMS, {name}: {why})"),
+    )
+    .into()
 }
 
 pub(crate) fn parse_ibparams_tz(data: &[u8]) -> Option<String> {
@@ -122,7 +151,11 @@ fn default_value_for_separator(app: &Application, ca: &md_model::MdObject) -> Va
     Value::Number(Number::from_i64(0))
 }
 
-fn separation_mode(app: &Arc<Application>, ex: &mut Execution) -> CallResult<SepMode> {
+fn separation_mode(
+    app: &Application,
+    ex: &mut Execution,
+    mut param: impl FnMut(&mut Execution, &str) -> CallResult<Option<Value>>,
+) -> CallResult<SepMode> {
     let mut entries: Vec<Option<Value>> = Vec::new();
     let mut all_used = true;
 
@@ -142,15 +175,12 @@ fn separation_mode(app: &Arc<Application>, ex: &mut Execution) -> CallResult<Sep
     }
 
     for ca in &indep_seps {
-        if conditionally_off(app, ex, ca)? {
+        if condition_is_off(app, ex, ca)? {
             entries.push(Some(default_value_for_separator(app, ca)));
             continue;
         }
         let used = match session_param_of(ca, "DataSeparationUse") {
-            Some(use_param) => matches!(
-                read_session_param(app, ex, &use_param)?,
-                Some(Value::Bool(true))
-            ),
+            Some(use_param) => matches!(param(ex, &use_param)?, Some(Value::Bool(true))),
             None => false,
         };
         if !used {
@@ -159,8 +189,9 @@ fn separation_mode(app: &Arc<Application>, ex: &mut Execution) -> CallResult<Sep
             continue;
         }
         let val = match session_param_of(ca, "DataSeparationValue") {
-            Some(val_param) => read_session_param(app, ex, &val_param)?
-                .unwrap_or_else(|| default_value_for_separator(app, ca)),
+            Some(val_param) => {
+                param(ex, &val_param)?.unwrap_or_else(|| default_value_for_separator(app, ca))
+            }
             None => default_value_for_separator(app, ca),
         };
         entries.push(Some(val));
@@ -344,6 +375,34 @@ pub(crate) fn md5(input: &[u8]) -> [u8; 16] {
     out
 }
 
+pub(crate) fn of_new_session(
+    app: &Application,
+    ex: &mut Execution,
+    area: Option<String>,
+) -> CallResult<Option<String>> {
+    let zone = match area {
+        Some(zone) => zone,
+        None => match separation_mode(app, ex, |_, _| Ok(None))? {
+            SepMode::None => app.ib_timezone().read_unseparated()?,
+            SepMode::AllUsed(filename) => app.ib_timezone().read_area(&filename)?,
+            SepMode::Partial(_) => return Ok(None),
+        },
+    };
+    if zone.chars().all(char::is_whitespace) {
+        return Ok(None);
+    }
+    Ok(Some(bsl_stdlib::api::canonical_time_zone(&zone)?))
+}
+
+pub(crate) fn of_area(app: &Arc<Application>, ex: &mut Execution) -> CallResult<Option<String>> {
+    Ok(
+        match separation_mode(app, ex, |ex, name| read_session_param(app, ex, name))? {
+            SepMode::AllUsed(filename) => Some(app.ib_timezone().read_area(&filename)?),
+            SepMode::None | SepMode::Partial(_) => None,
+        },
+    )
+}
+
 fn allowed_in_separation_error() -> HostError {
     HostError::text(
         "Используются не все независимые разделители. Действие недоступно.",
@@ -380,10 +439,10 @@ fn get_infobase_time_zone(
         return Err(HostError::key("bsl:IDS_RTE_PARAMS_TOOMANY").raw().into());
     }
     let state = app.ib_timezone();
-    let tz = match separation_mode(app, ex)? {
+    let tz = match separation_mode(app, ex, |ex, name| read_session_param(app, ex, name))? {
         SepMode::Partial(_) => return Err(allowed_in_separation_error().into()),
-        SepMode::None => state.read_unseparated(),
-        SepMode::AllUsed(filename) => state.read_area(&filename),
+        SepMode::None => state.read_unseparated()?,
+        SepMode::AllUsed(filename) => state.read_area(&filename)?,
     };
     if tz.chars().all(char::is_whitespace) {
         Ok(Value::Undefined)
@@ -422,10 +481,10 @@ fn set_infobase_time_zone(
     };
 
     let state = app.ib_timezone().clone();
-    let mode = separation_mode(app, ex)?;
+    let mode = separation_mode(app, ex, |ex, name| read_session_param(app, ex, name))?;
     let (key, cur_tz) = match &mode {
-        SepMode::None => ("ibparams.inf".to_string(), state.read_unseparated()),
-        SepMode::AllUsed(f) | SepMode::Partial(f) => (f.clone(), state.read_area(f)),
+        SepMode::None => ("ibparams.inf".to_string(), state.read_unseparated()?),
+        SepMode::AllUsed(f) | SepMode::Partial(f) => (f.clone(), state.read_area(f)?),
     };
 
     if fold_name(&cur_tz) == fold_name(&new_tz) {

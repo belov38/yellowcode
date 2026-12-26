@@ -195,6 +195,16 @@ impl HttpTransport {
         })
     }
 
+    pub fn another(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            base_location: self.base_location.clone(),
+            tls: self.tls.clone(),
+            conn: None,
+            answer_timeout: self.answer_timeout,
+        }
+    }
+
     pub fn set_answer_timeout(&mut self, timeout: Option<Duration>) {
         self.answer_timeout = timeout;
         if let Some(c) = &self.conn {

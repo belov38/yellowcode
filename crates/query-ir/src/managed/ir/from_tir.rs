@@ -39,6 +39,7 @@ struct Builder<'c, 'a, 'r, 'w, 't> {
     agg_index: Index<u64, ScratchVec<u16>>,
     allowed: bool,
     query_depth: u32,
+    condition_query: bool,
     temp_out: bool,
     single_part: bool,
     union_present: Option<ir::UnionPresent>,
@@ -94,6 +95,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             agg_index: Index::new(),
             allowed: false,
             query_depth: 0,
+            condition_query: false,
             temp_out: statement.temp_out.is_some(),
             single_part: matches!(&statement.typed.kind, tir::StmtKind::Query(query) if query.parts.len() == 1),
             union_present: None,
@@ -189,6 +191,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                 ir::StmtS {
                     qr8: Vec::new(),
                     static_analysis,
+                    to_temp: statement.temp_out.is_some(),
                     root,
                     columns,
                     sources,
@@ -199,6 +202,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                     auto_number,
                     nested,
                     present,
+                    present_inline: Vec::new(),
                     totals: None,
                     max_depth: 0,
                 }
@@ -243,6 +247,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         &mut self,
         query: &'t tir::Query,
     ) -> BuildResult<(NativeOwned<'a, ir::Rel>, NativeOwned<'a, Vec<crate::QType>>)> {
+        let condition = std::mem::take(&mut self.condition_query);
         let ctx = self.ctx;
         let union_auto = if query.autoorder
             && query.parts.len() > 1
@@ -275,7 +280,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         }
         if query.parts.len() == 1 {
             return Ok((
-                self.select(first, Some(&query.order), query.autoorder)?,
+                self.select(first, Some(&query.order), query.autoorder, None)?,
                 types.finish(),
             ));
         }
@@ -298,12 +303,19 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         }
         let mut types = types.finish();
         let mut parts = ctx.vector(query.parts.len())?;
+        let inside = self.query_depth != 1 || self.temp_out;
+        let ordered = match condition {
+            true => ir::PartOrder::None,
+            false => ir::orders_parts(query, self.schema, inside, self.temp_out)
+                .map_err(|what| BuildProblem::Later { what, stage: "Q3" })?,
+        };
+        let cut = (ordered != ir::PartOrder::None).then_some((ordered, query.order.as_slice()));
         let mut auto_sort = match union_auto {
             Some(_) => Some(ctx.vector(0)?),
             None => None,
         };
         for (index, part) in query.parts.iter().enumerate() {
-            let mut rel = self.select(part, None, false)?;
+            let mut rel = self.select(part, None, false, cut)?;
             if let (Some(order), Some(keys)) = (union_auto, auto_sort.as_mut()) {
                 rel =
                     self.union_autoorder_part(rel, keys, order.reference_desc, order.scalar_desc)?;
@@ -322,6 +334,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         let (mut root, hierarchy) = self.hierarchy_union(query, root, types.trusted_borrow())?;
         if let Some(keys) = auto_sort {
             root = ctx.sort(root, keys.finish(), None)?;
+        } else if self.query_depth != 1 && !query.autoorder {
         } else if !hierarchy && (!query.order.is_empty() || query.autoorder) {
             root = self.order_union(query, first, root, types.trusted_borrow())?;
         }
@@ -343,6 +356,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         select: &'t tir::Select,
         order: Option<&'t [tir::OrderKey]>,
         auto: bool,
+        cut: Option<(ir::PartOrder, &'t [tir::OrderKey])>,
     ) -> BuildResult<NativeOwned<'a, ir::Rel>> {
         let ctx = self.ctx;
         self.allowed |= select.allowed;
@@ -383,7 +397,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         let outer_aggs = std::mem::replace(&mut self.aggs, ctx.scratch(0)?);
         let outer_index = std::mem::take(&mut self.agg_index);
         let outer_select_item = std::mem::replace(&mut self.in_select_item, false);
-        let result = self.select_body(select, order, auto, declared);
+        let result = self.select_body(select, order, auto, cut, declared);
         self.group_values = outer_values;
         self.in_select_item = outer_select_item;
         self.aggs = outer_aggs;
@@ -462,6 +476,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         select: &'t tir::Select,
         order: Option<&'t [tir::OrderKey]>,
         auto: bool,
+        cut: Option<(ir::PartOrder, &'t [tir::OrderKey])>,
         mut declared: ScratchVec<Declared<'a, 't>>,
     ) -> BuildResult<NativeOwned<'a, ir::Rel>> {
         let ctx = self.ctx;
@@ -753,6 +768,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                         order_expr
                     };
                     self.hidden_sort(&mut hidden, &mut sort, select.items.len(), order_expr, desc)?;
+                    continue;
                 }
                 let ty = ctx.copy(&base.trusted_borrow().ty)?;
                 let col = match col {
@@ -1134,6 +1150,35 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         }
         if !sort.items().is_empty() {
             root = ctx.sort(root, sort.finish(), hier)?;
+        }
+        if let (Some((ir::PartOrder::Tree { desc }, _)), Some(_)) = (cut, top) {
+            let width = select.items.len();
+            let mut keys = ctx.vector(2)?;
+            for col in [width.saturating_add(1), width] {
+                let expr = self.out(col, ctx.copy(&crate::QType::default())?)?;
+                ctx.parent_depth(std::iter::once(expr.depth()))?;
+                ctx.push(&mut keys, expr.map(|expr| ir::SortKey { expr, desc }))?;
+            }
+            root = ctx.sort(root, keys.finish(), None)?;
+        } else if let (Some((_, order)), Some(_)) = (cut, top) {
+            let mut keys = ctx.vector(order.len())?;
+            for key in order {
+                let col = key.col.ok_or(BuildProblem::Internal(
+                    "an order key of a union outside the select list",
+                ))?;
+                let ty = match select.items.get(col) {
+                    Some(item) => ctx.copy(&item.expr.ty)?,
+                    None => ctx.copy(&crate::QType::default())?,
+                };
+                let expr = self.out(col, ty)?;
+                ctx.parent_depth(std::iter::once(expr.depth()))?;
+                let desc = matches!(
+                    key.dir,
+                    query_syntax::ast::OrderDir::Desc | query_syntax::ast::OrderDir::HierarchyDesc
+                );
+                ctx.push(&mut keys, expr.map(|expr| ir::SortKey { expr, desc }))?;
+            }
+            root = ctx.sort(root, keys.finish(), None)?;
         }
         if let Some(n) = top {
             let depth = ctx.parent_depth(std::iter::once(root.depth()))?;
@@ -1601,6 +1646,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                     self.touch_hierarchy(l)?;
                 }
                 let l = self.exprs(l)?;
+                self.condition_query = true;
                 let (q, _) = self.query(q)?;
                 ctx.parent_depth([l.depth(), q.depth()].into_iter())?;
                 let q = ctx.boxed(q)?;

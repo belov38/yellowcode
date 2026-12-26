@@ -42,7 +42,19 @@ struct ColumnData {
 pub(super) struct ColumnRecord {
     pub(super) id: u32,
     hash: i32,
+    lost: Cell<bool>,
     data: bsl_vm::WatchedCell<ColumnData>,
+}
+
+fn forget_name(entries: &[Rc<ColumnRecord>], folded: &str) {
+    if folded.is_empty() {
+        return;
+    }
+    for entry in entries {
+        if entry.data.borrow().folded == folded {
+            entry.lost.set(true);
+        }
+    }
 }
 struct Schema {
     entries: bsl_vm::WatchedCell<Vec<Rc<ColumnRecord>>>,
@@ -55,6 +67,7 @@ struct Schema {
     indexes: bsl_vm::WatchedCell<Option<Weak<dyn SchemaIndexes>>>,
     rows_allocation: Cell<u64>,
     indexes_allocation: Cell<u64>,
+    repeated: Cell<bool>,
 }
 
 pub(crate) struct Columns {
@@ -66,6 +79,13 @@ pub(super) struct Column {
 }
 
 impl Column {
+    fn renamed(&self, old: &str) {
+        if self.schema.at_id(self.record.id).is_some() {
+            forget_name(&self.schema.entries.borrow(), old);
+        }
+        self.record.lost.set(false);
+    }
+
     pub(super) fn prepare_fill(
         &self,
         ex: &mut Execution,
@@ -123,6 +143,10 @@ impl Column {
             (Some("Name"), Value::String(name)) => {
                 std::mem::swap(&mut data.name, name);
                 std::mem::swap(&mut data.folded, folded);
+                drop(data);
+                self.renamed(folded);
+                self.schema.bump();
+                return;
             }
             (Some("Title"), Value::String(title)) => std::mem::swap(&mut data.title, title),
             (Some("Width"), Value::Number(width)) => {
@@ -153,7 +177,14 @@ impl PreparedColumns {
         Ok(())
     }
     pub(super) fn commit(self) {
-        *self.schema.entries.borrow_mut() = self.entries;
+        let before = std::mem::replace(&mut *self.schema.entries.borrow_mut(), self.entries);
+        let entries = self.schema.entries.borrow();
+        for gone in &before {
+            if !entries.iter().any(|kept| Rc::ptr_eq(kept, gone)) {
+                forget_name(&entries, &gone.data.borrow().folded);
+            }
+        }
+        drop(entries);
         self.schema.bump();
         if let Some(indexes) = self.indexes {
             indexes.commit();
@@ -308,7 +339,28 @@ impl Schema {
         ex.charge(work)?;
         Ok(entries
             .iter()
-            .position(|entry| entry.data.borrow().folded == folded))
+            .position(|entry| !entry.lost.get() && entry.data.borrow().folded == folded))
+    }
+    fn repeats(&self, ex: &mut Execution) -> CallResult<Vec<[Rc<ColumnRecord>; 2]>> {
+        let mut pairs = Vec::new();
+        if !self.repeated.get() {
+            return Ok(pairs);
+        }
+        let entries = self.entries.borrow();
+        let n = entries.len() as u64;
+        ex.charge(n.saturating_mul(n))?;
+        for (i, a) in entries.iter().enumerate() {
+            let data = a.data.borrow();
+            if data.folded.is_empty() {
+                continue;
+            }
+            for b in entries.iter().take(i) {
+                if b.data.borrow().folded == data.folded {
+                    pairs.push([b.clone(), a.clone()]);
+                }
+            }
+        }
+        Ok(pairs)
     }
     fn at_id(&self, id: u32) -> Option<Rc<ColumnRecord>> {
         self.entries.borrow().iter().find(|r| r.id == id).cloned()
@@ -404,6 +456,9 @@ impl Columns {
             .schema
             .find(ex, &folded)?
             .map(|i| self.schema.entries.borrow()[i].clone()))
+    }
+    pub(super) fn repeats(&self, ex: &mut Execution) -> CallResult<Vec<[Rc<ColumnRecord>; 2]>> {
+        self.schema.repeats(ex)
     }
     pub(super) fn index_storage_changed(&self) {
         self.schema.bump();
@@ -515,6 +570,7 @@ impl Columns {
             entries.push(Rc::new(ColumnRecord {
                 id: id as u32,
                 hash: creation_number(),
+                lost: Cell::new(false),
                 data: bsl_vm::WatchedCell::new(ColumnData {
                     name: data.name.clone(),
                     folded: data.folded.clone(),
@@ -537,6 +593,7 @@ impl Columns {
                     indexes: bsl_vm::WatchedCell::new(None),
                     rows_allocation: Cell::new(0),
                     indexes_allocation: Cell::new(0),
+                    repeated: Cell::new(self.schema.repeated.get()),
                 }),
             }),
             live,
@@ -576,6 +633,35 @@ impl Columns {
         }
     }
 
+    pub(super) fn argument_column(
+        &self,
+        ex: &mut Execution,
+        key: &Value,
+        param: usize,
+    ) -> CallResult<Option<Rc<ColumnRecord>>> {
+        let found = match key {
+            Value::String(name) => self.named_cell_column(ex, name)?,
+            Value::Number(n) => {
+                position(n).and_then(|i| self.schema.entries.borrow().get(i).cloned())
+            }
+            _ => {
+                let column = key
+                    .as_object()
+                    .and_then(|o| o.as_any().downcast_ref::<Column>())
+                    .ok_or_else(|| crate::bind::type_mismatch(param))?;
+                if Rc::ptr_eq(&column.schema, &self.schema) {
+                    ex.charge(self.len() as u64)?;
+                    return Ok(self.schema.at_id(column.record.id));
+                }
+                None
+            }
+        };
+        match found {
+            Some(column) => Ok(Some(column)),
+            None => Err(column_not_in_collection_at(param).into()),
+        }
+    }
+
     pub(super) fn named_cell_column(
         &self,
         ex: &mut Execution,
@@ -609,6 +695,7 @@ impl Columns {
                 indexes: bsl_vm::WatchedCell::new(None),
                 rows_allocation: Cell::new(0),
                 indexes_allocation: Cell::new(0),
+                repeated: Cell::new(false),
             }),
         }))
     }
@@ -662,6 +749,16 @@ impl Columns {
         }
     }
     fn add(&self, ex: &mut Execution, args: &mut [Arg], insert: bool) -> CallResult<Value> {
+        self.add_named(ex, args, insert, false)
+    }
+
+    fn add_named(
+        &self,
+        ex: &mut Execution,
+        args: &mut [Arg],
+        insert: bool,
+        repeat: bool,
+    ) -> CallResult<Value> {
         let revision = self.schema.revision.get();
         let rows = self.rows();
         let row_revision = rows.as_ref().map(|r| r.revision());
@@ -727,7 +824,7 @@ impl Columns {
             return Err(HostError::key(BAD_NAME).into());
         }
         let folded = fold(ex, &name, live)?;
-        if !unnamed && self.schema.find(ex, &folded)?.is_some() {
+        if !unnamed && !repeat && self.schema.find(ex, &folded)?.is_some() {
             return Err(HostError::key(BAD_NAME).into());
         }
         let next_id = id
@@ -751,6 +848,7 @@ impl Columns {
         let record = Rc::new(ColumnRecord {
             id,
             hash: creation_number(),
+            lost: Cell::new(false),
             data: bsl_vm::WatchedCell::new(ColumnData {
                 name,
                 folded,
@@ -790,6 +888,9 @@ impl Columns {
             .try_reserve_exact(1)
             .map_err(|_| ex.out_of_memory())?;
         entries.insert(i, record);
+        if repeat {
+            self.schema.repeated.set(true);
+        }
         self.schema.next_id.set(next_id);
         self.schema.bump();
         drop(entries);
@@ -798,6 +899,18 @@ impl Columns {
         }
         Ok(handle)
     }
+}
+
+pub fn add_repeated_column(
+    ex: &mut Execution,
+    columns: &Value,
+    args: &mut [Arg],
+) -> CallResult<Value> {
+    columns
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<Columns>())
+        .ok_or_else(|| type_mismatch(1))?
+        .add_named(ex, args, false, true)
 }
 
 impl HostObject for Columns {
@@ -919,6 +1032,13 @@ impl HostObject for Columns {
                     None
                 };
                 ex.charge(self.schema.len() as u64)?;
+                if dest.is_some() && !self.schema.repeats(ex)?.is_empty() {
+                    return Err(HostError::not_implemented(
+                        super::type_name_ru(t),
+                        "Сдвинуть: две колонки одного имени",
+                    )
+                    .into());
+                }
                 if let (Some(rows), Some(rev)) = (&rows, row_revision) {
                     rows.check(rev)?;
                 }
@@ -949,6 +1069,8 @@ impl HostObject for Columns {
                 let record = entries.remove(i);
                 if let Some(dest) = dest {
                     entries.insert(dest, record);
+                } else {
+                    forget_name(&entries, &record.data.borrow().folded);
                 }
                 self.schema.bump();
                 drop(entries);
@@ -969,7 +1091,7 @@ impl HostObject for Columns {
             .entries
             .borrow()
             .iter()
-            .find(|r| r.data.borrow().folded == folded)
+            .find(|r| !r.lost.get() && r.data.borrow().folded == folded)
             .map(|r| MemberId(COLUMN_BASE + r.id))
     }
     fn find_member_guarded(
@@ -1099,7 +1221,9 @@ impl HostObject for Column {
                 }
                 let mut data = self.record.data.borrow_mut();
                 data.name = name;
-                data.folded = folded;
+                let old = std::mem::replace(&mut data.folded, folded);
+                drop(data);
+                self.renamed(&old);
             }
             Some("Title") => {
                 let title = text(ex, value, live)?;
@@ -1224,6 +1348,7 @@ impl Columns {
         entries.push(Rc::new(ColumnRecord {
             id: column.id,
             hash: creation_number(),
+            lost: Cell::new(false),
             data: bsl_vm::WatchedCell::new(ColumnData {
                 name: column.name,
                 folded,

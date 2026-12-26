@@ -277,6 +277,10 @@ impl CfFile {
         Ok(CfFile { c })
     }
 
+    pub fn format(&self) -> v8cont::Format {
+        self.c.format()
+    }
+
     pub(crate) fn is_header_only(&self) -> bool {
         let format = self.c.format();
         self.c.file_len() == format.base() + format.file_header_size()
@@ -389,6 +393,42 @@ impl CfWriter {
             datas: Vec::new(),
             finished: false,
         }
+    }
+
+    pub fn finish_verified(&mut self, verify: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        if std::fs::symlink_metadata(&self.path).is_ok() {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("output file already exists: {}", self.path.display()),
+            )));
+        }
+        let dir = match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let mut tmp = temp_file(dir)?;
+        {
+            let mut w = std::io::BufWriter::new(tmp.as_file_mut());
+            v8cont::write_container(
+                &mut w,
+                &self.specs,
+                &mut v8cont::VecData(&self.datas),
+                &v8cont::WriteOptions::top_level(self.format),
+            )?;
+            std::io::Write::flush(&mut w)?;
+        }
+        verify(tmp.path())?;
+        tmp.persist_noclobber(&self.path).map_err(|e| e.error)?;
+        self.finished = true;
+        self.datas = Vec::new();
+        Ok(())
+    }
+
+    pub fn finish_noclobber(&mut self) -> Result<()> {
+        self.finish_verified(|_| Ok(()))
     }
 }
 

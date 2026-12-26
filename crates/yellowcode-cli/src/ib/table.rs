@@ -195,7 +195,8 @@ pub(crate) fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
     tty: bool,
+    report: yellowcode_core::service::query::Report<'_>,
 ) -> yellowcode_core::Result<i32> {
     let request = Request::from(args);
-    table::run(request, out, err, tty)
+    table::run_with_report(request, out, err, tty, report)
 }

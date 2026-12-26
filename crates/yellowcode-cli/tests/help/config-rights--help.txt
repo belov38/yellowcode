@@ -1,0 +1,42 @@
+exit 0
+--- stdout
+Права ролей: аудит всех ролей, подробности роли и обратный поиск по объекту
+
+Usage: yellowcode config rights [OPTIONS] <SOURCE> [РОЛЬ]
+
+Arguments:
+  <SOURCE>  Конфигурация: CF, DT, файл 1Cv8.1CD или каталог базы
+  [РОЛЬ]    Имя роли (`Роль.Имя` или `Имя`) для подробного просмотра
+
+Options:
+      --memory-limit <MEMORY_LIMIT>  Бюджет памяти на чтение конфигурации из DT (auto или число байт с суффиксом B/KiB/MiB/GiB; по умолчанию YELLOWCODE_MEMORY_LIMIT, иначе auto); память самой модели расходуется сверх него
+      --platform-build <BUILD>       Точная версия эмулируемой платформы (не режим совместимости конфигурации) [default: 8.5.1.1529]
+      --object <ОБЪЕКТ>              Обратный поиск: показать роли, выдающие права на объект (например Документ.Счет или Configuration)
+      --progress <MODE>              Ход работы в stderr: auto — строка на терминале, always — строки для журнала, never — без него (по умолчанию переменная YELLOWCODE_PROGRESS, иначе auto) [possible values: auto, always, never]
+      --readonly-only                В сводке оставить только роли класса readonly
+      --admin-only                   В сводке оставить только роли класса admin
+      --kind <ВИДЫ>                  Только объекты этих видов через запятую, например Справочник,Документ
+      --rls                          Показать раздел шаблонов ограничений (RLS) роли
+      --format <FORMAT>              Формат вывода [default: text] [possible values: json, text]
+  -h, --help                         Print help
+
+Без имени роли и без `--object` выводит сводку по всем ролям конфигурации (классы: admin, write, readonly, empty).
+С именем роли (`Роль.Имя` или `Имя`) показывает флаги роли, шаблоны ограничений (RLS) и права по объектам.
+С `--object` показывает все роли, выдающие права на указанный объект (`Документ.Счет`, `Configuration` и т. д.).
+
+Примеры:
+  # Аудит всех ролей конфигурации
+  yellowcode config rights configuration.cf
+
+  # Только роли с правами администратора (в JSON)
+  yellowcode config rights configuration.cf --admin-only --format json
+
+  # Только роли только на чтение
+  yellowcode config rights configuration.cf --readonly-only
+
+  # Права одной роли по документам и справочникам
+  yellowcode config rights configuration.cf Роль.ПолныеПрава --kind Документ,Справочник
+
+  # Какие роли дают доступ к объекту
+  yellowcode config rights configuration.cf --object Документ.Счет
+--- stderr

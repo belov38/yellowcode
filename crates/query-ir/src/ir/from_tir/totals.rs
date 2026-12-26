@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use super::{Builder, R, SortMeta, internal, later};
-use crate::ir::from_tir::is_pure_ref_type;
 use crate::ir::{ColSel, Expr, ExprKind, SrcKind};
 use crate::schema::{FieldRole, QFieldId, QTableId, StdRole, TableKind};
 use crate::tir::{self, ControlPoint, Query, TExpr, TKind, TotalsHierarchy};
@@ -174,7 +173,7 @@ impl TotalsContext {
     }
 }
 
-fn kids(e: &TExpr) -> Vec<&TExpr> {
+pub(super) fn kids(e: &TExpr) -> Vec<&TExpr> {
     match &e.kind {
         TKind::Const(_)
         | TKind::Value(_)
@@ -208,7 +207,7 @@ fn kids(e: &TExpr) -> Vec<&TExpr> {
     }
 }
 
-fn has_field(e: &TExpr) -> bool {
+pub(super) fn has_field(e: &TExpr) -> bool {
     let mut stack = vec![e];
     while let Some(x) = stack.pop() {
         if matches!(x.kind, TKind::Field { .. } | TKind::InQuery { .. }) {
@@ -432,7 +431,7 @@ fn hier_dep_for_item(
         let [arg] = args.as_slice() else {
             return None;
         };
-        if !is_pure_ref_type(&arg.ty) {
+        if arg.ty.refs.is_empty() {
             return None;
         }
         return hier_dep_for_field(arg, origin, schema);
@@ -454,6 +453,10 @@ fn deref_key(key: &Expr, base: &Expr) -> Option<(Vec<(QTableId, crate::schema::Q
 }
 
 impl<'a> Builder<'a> {
+    fn is_presentation_column(&self, c: u16) -> bool {
+        self.present.contains(&c) || self.present_inline.contains(&c)
+    }
+
     pub(super) fn totals_prepare(&mut self, q: &'a Query, t: &'a tir::Totals) -> R<()> {
         let hits = hit_spans(t);
         let mut extra: Vec<&'a TExpr> = Vec::new();
@@ -556,7 +559,7 @@ impl<'a> Builder<'a> {
             let selected = tir::totals_point_column(f, &first.items);
             let column = match selected {
                 Some(c) => {
-                    if u16::try_from(c).is_ok_and(|c| self.present.contains(&c)) {
+                    if u16::try_from(c).is_ok_and(|c| self.is_presentation_column(c)) {
                         return later("ИТОГИ по колонке представления", "Q4");
                     }
                     c
@@ -609,13 +612,14 @@ impl<'a> Builder<'a> {
             };
             let is_field = source.is_some_and(|e| matches!(e.kind, TKind::Field { .. }));
             let hierarchy = match f.hierarchy {
+                TotalsHierarchy::Only if !is_field && q.parts.len() == 1 => HierarchyMode::Only,
                 _ if !is_field => HierarchyMode::No,
                 TotalsHierarchy::No => HierarchyMode::No,
                 TotalsHierarchy::All => HierarchyMode::All,
                 TotalsHierarchy::Only => HierarchyMode::Only,
             };
             let mut hier: Vec<HierS> = Vec::new();
-            if hierarchy != HierarchyMode::No {
+            if hierarchy != HierarchyMode::No && is_field {
                 for atom in &f.expr.ty.refs {
                     if let Some(table) = self.schema.hierarchical_table(*atom)
                         && !hier.iter().any(|h| h.table == table)
@@ -654,15 +658,20 @@ impl<'a> Builder<'a> {
             point_exprs.push(Some(&f.expr));
             point_origins.push(origin);
         }
+        let united = q.parts.len() > 1;
         let mut dep_tables: Vec<QTableId> = Vec::new();
         for (c, item) in first.items.iter().enumerate() {
             if item.nested.is_some() {
                 continue;
             }
-            let is_present = u16::try_from(c).is_ok_and(|col| self.present.contains(&col));
+            let is_present = u16::try_from(c).is_ok_and(|col| self.is_presentation_column(col));
+            let mut set = false;
+            let mut hierarchical = false;
             for (p_idx, point) in points.iter_mut().enumerate() {
                 if point.column == Some(c) {
-                    break;
+                    set = true;
+                    hierarchical |= point.hierarchy != HierarchyMode::No;
+                    continue;
                 }
                 let Some(origin) = point_origins.get(p_idx).and_then(Option::as_ref) else {
                     continue;
@@ -670,6 +679,11 @@ impl<'a> Builder<'a> {
                 if !expr_depends_on(&item.expr, origin) {
                     continue;
                 }
+                hierarchical |= point.hierarchy != HierarchyMode::No;
+                if set && !hierarchical && !united {
+                    continue;
+                }
+                set = true;
                 let hier = if point.hierarchy != HierarchyMode::No {
                     let h = hier_dep_for_item(&item.expr, is_present, origin, self.schema);
                     if let Some(HierDepS::Chain(steps)) = &h {
@@ -683,12 +697,22 @@ impl<'a> Builder<'a> {
                 } else {
                     None
                 };
-                point.dependent.push(DependentS { column: c, hier });
-                break;
+                point.dependent.push(DependentS {
+                    column: c,
+                    hier,
+                    by_value: united,
+                });
             }
         }
         for table in dep_tables {
             self.touch(table);
+        }
+        let column = |e: &TExpr| hits.get(&span_key(e.span)).copied();
+        if super::kept::adjusted_totals(q, t, self.schema, column) {
+            return later(
+                "ИТОГИ по остаткам регистра бухгалтерии с уточнением периода",
+                "Q4",
+            );
         }
         let context = TotalsContext::new(q, hits, self.schema);
         let mut aggs: Vec<AggSpec> = Vec::new();
@@ -697,6 +721,43 @@ impl<'a> Builder<'a> {
             let x = self.totals_expr(e, &context, &mut aggs)?;
             items.push((x, *col));
         }
+        if t.items.is_empty() {
+            if super::kept::special_balances(q, self.schema) {
+                return later(
+                    "ИТОГИ без списка по остаткам за периоды или по остаткам Дт и Кт",
+                    "Q4",
+                );
+            }
+            for (c, item) in first.items.iter().enumerate() {
+                let TKind::Agg {
+                    f,
+                    distinct,
+                    nested: false,
+                    ..
+                } = &item.expr.kind
+                else {
+                    continue;
+                };
+                let Some(f) = agg_func(*f) else {
+                    return later("ИТОГИ: агрегатная функция", "Q4");
+                };
+                if matches!(f, AggFunc::Min | AggFunc::Max)
+                    && u16::try_from(c).is_ok_and(|c| self.is_presentation_column(c))
+                {
+                    return later("ИТОГИ: МИНИМУМ/МАКСИМУМ представления", "Q4");
+                }
+                aggs.push(AggSpec {
+                    f,
+                    distinct: *distinct,
+                    arg: AggArg::Column(c),
+                });
+                items.push((TotalsExpr::Agg(aggs.len() - 1), c));
+            }
+        }
+        let items_of = q.parts.iter().flat_map(|part| &part.items);
+        let type_keys = (items_of.map(|item| &item.expr))
+            .chain(q.order.iter().map(|k| &k.expr))
+            .any(|e| e.ty.others.contains(&crate::Other::Type));
         let order = self.totals_order(q, &mut points, &point_exprs, width)?;
         Ok(TotalsS {
             width,
@@ -704,6 +765,7 @@ impl<'a> Builder<'a> {
             aggs,
             items,
             order,
+            type_keys,
         })
     }
 
@@ -822,7 +884,8 @@ impl<'a> Builder<'a> {
         }
         if let Some(column) = context.hits.get(&span_key(argument.span)) {
             return Ok(!matches!(func, AggFunc::Min | AggFunc::Max)
-                || !u16::try_from(*column).is_ok_and(|column| self.present.contains(&column)));
+                || !u16::try_from(*column)
+                    .is_ok_and(|column| self.is_presentation_column(column)));
         }
         if has_field(argument) {
             let _ = self.extra_col(argument)?;
@@ -880,7 +943,7 @@ impl<'a> Builder<'a> {
                     Some(a) => match hits.get(&span_key(a.span)) {
                         Some(c) => {
                             if matches!(func, AggFunc::Min | AggFunc::Max)
-                                && u16::try_from(*c).is_ok_and(|c| self.present.contains(&c))
+                                && u16::try_from(*c).is_ok_and(|c| self.is_presentation_column(c))
                             {
                                 return later("ИТОГИ: МИНИМУМ/МАКСИМУМ представления", "Q4");
                             }
@@ -922,29 +985,24 @@ impl<'a> Builder<'a> {
                     return later("ИТОГИ: выражение итога", "Q4");
                 }
                 let left = self.totals_expr(left, context, aggs)?;
-                if matches!(rhs.as_slice(), [value] if matches!(value.kind, TKind::Const(QValue::Null)))
-                {
-                    TotalsExpr::Const(QValue::Bool(*not))
-                } else {
-                    let mut comparisons = Vec::with_capacity(rhs.len());
-                    for value in others {
-                        comparisons.push(TotalsExpr::Cmp(
-                            CmpOp::Eq,
-                            Box::new(left.clone()),
-                            Box::new(self.totals_expr(value, context, aggs)?),
-                        ));
-                    }
+                let mut comparisons = Vec::with_capacity(rhs.len());
+                for value in others {
                     comparisons.push(TotalsExpr::Cmp(
                         CmpOp::Eq,
-                        Box::new(left),
-                        Box::new(self.totals_expr(last, context, aggs)?),
+                        Box::new(left.clone()),
+                        Box::new(self.totals_expr(value, context, aggs)?),
                     ));
-                    let membership = TotalsExpr::Or(comparisons);
-                    if *not {
-                        TotalsExpr::Not(Box::new(membership))
-                    } else {
-                        membership
-                    }
+                }
+                comparisons.push(TotalsExpr::Cmp(
+                    CmpOp::Eq,
+                    Box::new(left),
+                    Box::new(self.totals_expr(last, context, aggs)?),
+                ));
+                let membership = TotalsExpr::Or(comparisons);
+                if *not {
+                    TotalsExpr::Not(Box::new(membership))
+                } else {
+                    membership
                 }
             }
             TKind::Between { l, not, lo, hi } => {

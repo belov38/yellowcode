@@ -3,9 +3,15 @@ use crate::{QueryHost, QueryHostProvider, VmExecHost, errors};
 use bsl_prim::Str;
 use bsl_stdlib::bind::{arg_str, arg_value};
 use bsl_vm::{Arg, CallResult, Execution, HostError, HostObject, MemberId, TypeId, TypeIdx, Value};
-use query_exec::{RunMode, TempTables, run_batch};
+use query_exec::{RunMode, TempTables, batch_columns, run_batch};
 use query_ir::{ParamConst, ParamShape, ParamTypes, ParamValue, ParamValues};
-use std::{any::Any, cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::Arc,
+};
 
 fn pending_exception(
     host: &dyn QueryHost,
@@ -48,6 +54,7 @@ pub(crate) struct Query {
     params: Value,
     manager: RefCell<Value>,
     provider: Arc<dyn QueryHostProvider>,
+    rows_failed: Cell<bool>,
 }
 impl Query {
     pub(crate) fn provider(&self) -> Arc<dyn QueryHostProvider> {
@@ -66,9 +73,38 @@ impl Query {
             params: bsl_stdlib::new_structure(vec![]),
             manager: RefCell::new(Value::Undefined),
             provider,
+            rows_failed: Cell::new(false),
         })))
     }
+    fn columns(&self, ex: &mut Execution) -> CallResult<Value> {
+        let text = self.text.borrow().to_string_lossy();
+        let fields = bsl_stdlib::structure_fields(&self.params)
+            .ok_or_else(|| errors::internal("query parameters are not a structure"))?;
+        if !matches!(*self.manager.borrow(), Value::Undefined) {
+            return Err(errors::internal("the columns of a query with a manager"));
+        }
+        crate::manager::with_host(ex, &*self.provider, |ex, host| {
+            let failed =
+                |ex: &mut Execution, e: query_exec::BatchError| match pending_exception(host, &e) {
+                    Some(x) => bsl_vm::CallError::Exc(x),
+                    None => errors::batch_error(ex, &text, e),
+                };
+            host.prepare_execution(ex)
+                .map_err(|e| failed(ex, query_exec::BatchError::Exec(e)))?;
+            host.prepare_text(ex, &text)
+                .map_err(|e| failed(ex, query_exec::BatchError::Exec(e)))?;
+            let params = Params::new(ex, host, &fields)?;
+            let columns = {
+                let adapter = VmExecHost::new(ex, host);
+                batch_columns(&adapter, &text, &params)
+            }
+            .map_err(|e| failed(ex, e))?
+            .ok_or_else(|| errors::internal("a batch without a result of a query"))?;
+            crate::columns::columns(ex, host, &columns, false)
+        })
+    }
     fn execute(&self, ex: &mut Execution, mode: RunMode) -> CallResult<Value> {
+        self.rows_failed.set(false);
         let text = self.text.borrow().to_string_lossy();
         ex.cover_query(&text);
         let fields = bsl_stdlib::structure_fields(&self.params)
@@ -111,9 +147,12 @@ impl Query {
                     run_batch(&adapter, &text, &params, &mut TempTables::new(), mode)
                 }
             }
-            .map_err(|e| match pending_exception(host, &e) {
-                Some(x) => bsl_vm::CallError::Exc(x),
-                None => errors::batch_error(ex, &text, e),
+            .map_err(|e| {
+                self.rows_failed.set(errors::of_the_rows(&e));
+                match pending_exception(host, &e) {
+                    Some(x) => bsl_vm::CallError::Exc(x),
+                    None => errors::batch_error(ex, &text, e),
+                }
             })?;
             let mut values = Vec::new();
             let last = outcome.len().saturating_sub(1);
@@ -211,6 +250,28 @@ impl HostObject for Query {
             "ExecuteBatchWithIntermediateData" => self.execute(ex, RunMode::Intermediate),
             _ => Err(unavailable(self.ty, m, true).into()),
         }
+    }
+}
+
+pub fn result_columns(ex: &mut Execution, query: &Value) -> CallResult<Value> {
+    let Value::Object(object) = query else {
+        return Err(errors::internal("not a query"));
+    };
+    let object = object.clone();
+    object
+        .as_any()
+        .downcast_ref::<Query>()
+        .ok_or_else(|| errors::internal("not a query"))?
+        .columns(ex)
+}
+
+pub fn rows_failed(query: &Value) -> bool {
+    match query {
+        Value::Object(object) => object
+            .as_any()
+            .downcast_ref::<Query>()
+            .is_some_and(|q| q.rows_failed.get()),
+        _ => false,
     }
 }
 

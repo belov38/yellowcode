@@ -1,8 +1,8 @@
 use super::super::{BoxOp, Cx, OwnedCharge};
 use super::owned::{PaidRow, PaidVec};
 use super::{
-    areas_later, exact_area_matches, fatal, find_by_period_index, find_sep_prefix_index,
-    index_has_sep_prefix, value,
+    after_end, areas_later, end_fields, exact_area_matches, fatal, find_by_period_index,
+    find_sep_prefix_index, index_has_sep_prefix, value,
 };
 use crate::source::{Row, RowIter};
 use bsl_prim::{
@@ -91,8 +91,11 @@ pub(super) struct FirstCursor<'a> {
     accounts: Option<PaidVec<Account>>,
     slots: Option<PaidVec<Slot>>,
     slot_flags: Option<PaidVec<bool>>,
+    given_kinds: Option<PaidVec<u64>>,
     ed_state: Option<EdState<'a>>,
     uniform_kind: u8,
+    pub(super) totals_alone: bool,
+    keeps: bool,
     ready: bool,
     iter: Option<RowIter<'a>>,
     row: Option<PaidRow>,
@@ -131,7 +134,7 @@ impl<'a> FirstCursor<'a> {
             BalanceAreasL::Exact(t) => !t.chart.is_empty(),
             BalanceAreasL::Unseparated(t) => !t.chart.is_empty(),
         };
-        if step.secured && step.chart_layout.is_some() && chart_has_areas {
+        if step.accounts_read.chart_restricted && chart_has_areas {
             return Err(areas_later());
         }
         if let Some(memory) = cx.env.memory {
@@ -187,6 +190,7 @@ impl<'a> FirstCursor<'a> {
             ]
             .into_iter()
             .chain(step.period)
+            .chain(end_fields(step.end.as_ref()))
             .chain(step.inputs.accounts)
             .chain(step.dims.iter().flat_map(|d| d.main))
             .chain(step.resources.iter().flat_map(|r| r.main))
@@ -200,6 +204,7 @@ impl<'a> FirstCursor<'a> {
             for field in [step.inputs.active]
                 .into_iter()
                 .chain(step.period)
+                .chain(end_fields(step.end.as_ref()))
                 .chain(step.inputs.accounts)
                 .chain(step.dims.iter().flat_map(|d| d.main))
                 .chain(ext.slots.iter().flat_map(|slot| slot.values))
@@ -342,8 +347,11 @@ impl<'a> FirstCursor<'a> {
             accounts: Some(PaidVec::new(0, &cx.mem)?),
             slots: None,
             slot_flags: None,
+            given_kinds: None,
             ed_state,
             uniform_kind: 2,
+            totals_alone: false,
+            keeps: false,
             ready: false,
             iter: None,
             row: None,
@@ -600,6 +608,24 @@ impl<'a> FirstCursor<'a> {
         } else {
             None
         };
+        let mut given_kinds = if ext.requested_kinds.is_some() {
+            let mut given = PaidVec::new(accounts.len(), &cx.mem)?;
+            for _ in 0..accounts.len() {
+                given.push(0u64, &cx.mem)?;
+            }
+            Some(given)
+        } else {
+            None
+        };
+        let mut kind_counts = if step.accounts_read.least_ext_key.is_some() && self.totals_alone {
+            let mut counts = PaidVec::new(accounts.len(), &cx.mem)?;
+            for _ in 0..accounts.len() {
+                counts.push(0u8, &cx.mem)?;
+            }
+            Some(counts)
+        } else {
+            None
+        };
         let mut section = cx.src.scan_fields(
             ext.section,
             self.section_fields
@@ -638,6 +664,27 @@ impl<'a> FirstCursor<'a> {
             let Ok(ordinal) = u8::try_from(ordinal) else {
                 continue;
             };
+            if let Some(counts) = kind_counts.as_mut()
+                && let QValue::Ref { id: owner, .. } = value(&paid.row, ext.owner)?
+                && let Ok(index) = accounts.binary_search_by_key(owner, |entry| entry.id)
+                && let Some(count) = counts.get_mut(index)
+            {
+                *count = ordinal.max(*count);
+            }
+            if let (Some(given), Some(req_kinds)) = (given_kinds.as_mut(), &ext.requested_kinds)
+                && let Some(kind_field) = ext.dim_kind
+                && let QValue::Ref { id: kind, .. } = value(&paid.row, kind_field)?
+                && let Some(bit) = req_kinds.iter().position(|k| k == kind)
+                && let QValue::Ref { id: owner, .. } = value(&paid.row, ext.owner)?
+                && let Ok(index) = accounts.binary_search_by_key(owner, |entry| entry.id)
+            {
+                let mask = given
+                    .get_mut(index)
+                    .ok_or_else(|| fatal("given kinds index"))?;
+                *mask |= 1u64
+                    .checked_shl(u32::try_from(bit).unwrap_or(u32::MAX))
+                    .ok_or_else(|| fatal("given kinds mask overflow"))?;
+            }
             let (slot_idx, phys_idx, kind_uuid) = if let Some(ed) = ext.ed {
                 let dim_kind_field = ext
                     .dim_kind
@@ -757,8 +804,15 @@ impl<'a> FirstCursor<'a> {
             };
         }
         drop(section);
+        if let Some(counts) = &kind_counts {
+            self.keeps = super::keeps_group(&step.accounts_read, counts.iter().copied())?;
+            if self.keeps && step.accounts_read.zero_kind == Some(uniform_kind) {
+                return Err(super::constant_side());
+            }
+        }
         self.slots = Some(slots);
         self.slot_flags = slot_flags;
+        self.given_kinds = given_kinds;
         if let Some(ed_state) = self.ed_state.as_mut() {
             ed_state.slot_kinds = slot_kinds;
         }
@@ -1013,6 +1067,14 @@ impl<'a> FirstCursor<'a> {
         if !self.ready {
             self.load(step, child, cx)?;
         }
+        if std::mem::take(&mut self.keeps) {
+            let dims = 2 + step.dims.len() + ext1(step)?.slots.len();
+            let mut out = PaidVec::new(raw::width(dims, step.resources.len()), &cx.mem)?;
+            super::keeping_row(dims, step.resources.len(), self.uniform_kind, |cell| {
+                out.push(cell, &cx.mem)
+            })?;
+            return super::owned::output(out, cx).map(Some);
+        }
         loop {
             cancel(cx)?;
             cx.tick()?;
@@ -1130,14 +1192,18 @@ impl<'a> FirstCursor<'a> {
                     _ => return Err(fatal("main Active is not Boolean")),
                 }
                 if let Some(period) = main_period {
-                    if step.date.is_some_and(|date| period >= date) {
+                    if step.date.is_some_and(|date| period >= date)
+                        || after_end(&paid.row, period, step.end.as_ref())?
+                    {
                         continue;
                     }
                 } else if let Some(field) = step.period {
                     let QValue::Date(period) = value(&paid.row, field)? else {
                         return Err(fatal("main Period is not Date"));
                     };
-                    if step.date.is_some_and(|date| *period >= date) {
+                    if step.date.is_some_and(|date| *period >= date)
+                        || after_end(&paid.row, *period, step.end.as_ref())?
+                    {
                         continue;
                     }
                 }
@@ -1153,7 +1219,13 @@ impl<'a> FirstCursor<'a> {
                             if *id == [0; 16] {
                                 None
                             } else {
-                                accounts.binary_search_by_key(id, |a| a.id).ok()
+                                let index = accounts.binary_search_by_key(id, |a| a.id).ok();
+                                index.filter(|&i| match (&self.given_kinds, &ext.requested_kinds) {
+                                    (Some(given), Some(kinds)) => given
+                                        .get(i)
+                                        .is_some_and(|m| m.count_ones() as usize == kinds.len()),
+                                    _ => true,
+                                })
                             }
                         }
                         _ => return Err(fatal("account reference target mismatch")),
@@ -1348,6 +1420,8 @@ impl<'a> FirstCursor<'a> {
             *slot(&mut out, raw::DIMS)? = value(row, account)?.clone();
             let emitted_kind = if step.account_cond_kind {
                 self.uniform_kind
+            } else if step.accounts_read.least_ext_key.is_some() {
+                2
             } else {
                 entry.kind
             };
@@ -1470,6 +1544,7 @@ impl<'a> FirstCursor<'a> {
         self.accounts = None;
         self.slots = None;
         self.slot_flags = None;
+        self.given_kinds = None;
         self.ed_state = None;
         self.eligible = [None, None];
         self.side = 2;

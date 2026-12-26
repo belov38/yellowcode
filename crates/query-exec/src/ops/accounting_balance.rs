@@ -4,7 +4,8 @@ use bsl_prim::Number;
 use ibschema::storage::{FieldId, IndexId, TableId, TableInfo};
 use query_ir::ir::raw_layout as raw;
 use query_ir::lower::{
-    BalanceAreaExactL, BalanceAreaFieldL, BalanceAreasL, BalanceResourceL, BalanceRowsL,
+    AccountsReadL, BalanceAreaExactL, BalanceAreaFieldL, BalanceAreasL, BalanceEndL,
+    BalanceResourceL, BalanceRowsL, KEPT_KIND,
 };
 use query_ir::{ExecError, QValue};
 use std::collections::BTreeMap;
@@ -19,6 +20,50 @@ fn areas_later() -> ExecError {
         what: "Q6a-AccountingBalanceAreas",
         stage: "Q7c",
     }
+}
+
+pub(super) fn keeps_group(
+    read: &AccountsReadL,
+    mut kinds: impl Iterator<Item = u8>,
+) -> Result<bool, ExecError> {
+    let (Some(least), Some(first)) = (read.least_ext_key, kinds.next()) else {
+        return Ok(false);
+    };
+    if first >= least || kinds.any(|n| n != first) {
+        return Ok(false);
+    }
+    if read.rows_checked {
+        return Err(ExecError::Later {
+            what: "Q6a-AccountingRowOfMissingKindsWithConditions",
+            stage: "Q6a",
+        });
+    }
+    Ok(true)
+}
+
+pub(super) fn constant_side() -> ExecError {
+    ExecError::Later {
+        what: "Q6a-AccountingRowsOfConstantSide",
+        stage: "Q6a",
+    }
+}
+
+pub(super) fn keeping_row(
+    dims: usize,
+    resources: usize,
+    kind: u8,
+    mut push: impl FnMut(QValue) -> Result<(), ExecError>,
+) -> Result<(), ExecError> {
+    for index in 0..raw::width(dims, resources) {
+        push(if index == raw::DIMS + 1 {
+            QValue::Number(Number::from(u32::from(kind + KEPT_KIND)))
+        } else if index >= raw::DIMS + dims {
+            QValue::Number(Number::zero())
+        } else {
+            QValue::Null
+        })?;
+    }
+    Ok(())
 }
 
 fn exact_area_matches(row: &Row, filters: &[BalanceAreaExactL]) -> Result<bool, ExecError> {
@@ -84,7 +129,7 @@ impl<'a> LegacyCursor<'a> {
             BalanceAreasL::Exact(t) => t.chart.len(),
             BalanceAreasL::Unseparated(t) => t.chart.len(),
         };
-        if step.secured && step.chart_layout.is_some() && chart_area_count != 0 {
+        if step.accounts_read.chart_restricted && chart_area_count != 0 {
             return Err(areas_later());
         }
         let count = step
@@ -95,6 +140,7 @@ impl<'a> LegacyCursor<'a> {
             .and_then(|count| count.checked_add(3))
             .and_then(|count| count.checked_add(usize::from(step.period.is_some())))
             .and_then(|count| count.checked_add(step.policy_fields.len()))
+            .and_then(|count| count.checked_add(2 * usize::from(step.end.is_some())))
             .and_then(|count| count.checked_add(main_area_count))
             .ok_or_else(|| fatal("field count overflow"))?;
         let chart_count = 2usize
@@ -108,6 +154,11 @@ impl<'a> LegacyCursor<'a> {
         let mut fields = Vec::with_capacity(count);
         fields.push(step.inputs.active);
         fields.extend(step.period);
+        for field in end_fields(step.end.as_ref()) {
+            if !fields.contains(&field) {
+                fields.push(field);
+            }
+        }
         fields.extend(step.inputs.accounts);
         for dim in &step.dims {
             for field in dim.main {
@@ -576,7 +627,9 @@ impl<'a> LegacyCursor<'a> {
                     let QValue::Date(period) = value(&row, field)? else {
                         return Err(fatal("main Period is not Date"));
                     };
-                    if step.date.is_some_and(|date| *period >= date) {
+                    if step.date.is_some_and(|date| *period >= date)
+                        || after_end(&row, *period, step.end.as_ref())?
+                    {
                         cx.mem.release_scratch();
                         continue;
                     }
@@ -746,6 +799,34 @@ fn value(row: &Row, field: FieldId) -> Result<&QValue, ExecError> {
         .ok_or_else(|| fatal("projected row is too short"))
 }
 
+pub(super) fn end_fields(end: Option<&BalanceEndL>) -> impl Iterator<Item = FieldId> {
+    let fields = end.map_or([None, None], |end| [end.recorder, end.adjustment]);
+    fields.into_iter().flatten()
+}
+
+pub(super) fn after_end(
+    row: &Row,
+    period: bsl_prim::BslDate,
+    end: Option<&BalanceEndL>,
+) -> Result<bool, ExecError> {
+    let Some(end) = end.filter(|end| end.second == period) else {
+        return Ok(false);
+    };
+    if super::accounting::adjusted_after(row, end.adjustment, period, Some(period))? {
+        return Ok(true);
+    }
+    let recorder = match end.recorder {
+        None => (0, [0; 16]),
+        Some(field) => match value(row, field)? {
+            QValue::Ref { table, id } => (*table, *id),
+            _ => return Err(fatal("main Recorder is not a reference")),
+        },
+    };
+    Ok(!query_ir::value::register_bounds::in_balance(
+        period, recorder, end.bound,
+    ))
+}
+
 pub(super) fn find_by_period_index(info: &TableInfo, period: FieldId) -> Option<IndexId> {
     let sep_len = info.separators.len();
     let matches_layout = |ix: &ibschema::storage::IndexInfo| -> bool {
@@ -839,6 +920,11 @@ impl<'a> Cursor<'a> {
             None => LegacyCursor::new(step, seed_areas, cx).map(Kind::Legacy),
         }?;
         Ok(Self { kind })
+    }
+    pub(super) fn totals_alone(&mut self, alone: bool) {
+        if let Kind::First(cursor) = &mut self.kind {
+            cursor.totals_alone = alone;
+        }
     }
     pub(super) fn next(
         &mut self,

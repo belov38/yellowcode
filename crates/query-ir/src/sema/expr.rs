@@ -120,6 +120,14 @@ fn uuid_ref_param_mismatch(
         && (only_uuid(l) && ref_param(r_ast, r) || only_uuid(r) && ref_param(l_ast, l))
 }
 
+fn given(ty: QType) -> QType {
+    if ty.atom_count() == 0 {
+        ty.of_literal()
+    } else {
+        ty
+    }
+}
+
 fn number0() -> QType {
     QType::num(NUM0)
 }
@@ -631,9 +639,9 @@ impl<'scope> Analyzer<'scope> {
                         at,
                     ));
                 }
-                Some(std::borrow::Cow::Owned(ParamShape::Value(t))) => t,
+                Some(std::borrow::Cow::Owned(ParamShape::Value(t))) => given(t),
                 Some(std::borrow::Cow::Borrowed(ParamShape::Value(t))) => {
-                    mem::copy(self.memory, t)?
+                    given(mem::copy(self.memory, t)?)
                 }
                 Some(std::borrow::Cow::Owned(ParamShape::List(t))) if in_rhs => t,
                 Some(std::borrow::Cow::Borrowed(ParamShape::List(t))) if in_rhs => {
@@ -1007,6 +1015,54 @@ impl<'scope> Analyzer<'scope> {
         self.scalar(kind, ty, span)
     }
 
+    fn in_allowed(&self, not: bool, hierarchy: bool, kw: u32, rhs: &InRhs, ctx: ExprCtx) -> R<()> {
+        if hierarchy || matches!(rhs, InRhs::Query(_)) {
+            let msg = match ctx.clause {
+                Clause::Totals => None,
+                _ if ctx.in_agg => Some(MsgId::SELECT_ERROR_ININAGGREGATES),
+                Clause::GroupBy => Some(MsgId::SELECT_ERROR_ININGROUPBY),
+                _ => None,
+            };
+            if let Some(msg) = msg {
+                let at = if not { self.not_before(kw) } else { kw };
+                return Err(self.substituted_error(msg, at, [self.in_hierarchy()]));
+            }
+        }
+        if hierarchy && let InRhs::List(xs) = rhs {
+            for mut x in xs {
+                while let ExprKind::Paren(inner) = &x.kind {
+                    x = inner;
+                }
+                if matches!(x.kind, ExprKind::TypeOf { .. }) {
+                    return Err(self.wrong_compare(if not { self.not_before(kw) } else { kw }));
+                }
+                if !matches!(
+                    x.kind,
+                    ExprKind::Lit(_) | ExprKind::Param(_) | ExprKind::Value { .. }
+                ) {
+                    return Err(self.wrong_param(self.in_hierarchy(), elem_at(x)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn in_hierarchy(&self) -> mem::Argument<'static> {
+        self.kw_pair(Kw::In, Kw::InHierarchy)
+    }
+
+    fn not_before(&self, kw: u32) -> u32 {
+        let head = usize::try_from(kw).ok().and_then(|at| self.text.get(..at));
+        let head = head.unwrap_or_default().trim_end();
+        let word = head
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_alphabetic())
+            .last();
+        word.and_then(|(at, _)| u32::try_from(at).ok())
+            .unwrap_or(kw)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn in_pred(
         &mut self,
@@ -1018,6 +1074,7 @@ impl<'scope> Analyzer<'scope> {
         ctx: ExprCtx,
         span: Span,
     ) -> R<mem::ExprValue<'scope>> {
+        self.in_allowed(not, hierarchy, kw, rhs, ctx)?;
         let param_left = !matches!(l.kind, ExprKind::Tuple(_)) && as_param(l).is_some();
         let mut l_exprs = mem::ExprList::new(self.memory, 0)?;
         if !param_left {
@@ -1089,12 +1146,34 @@ impl<'scope> Analyzer<'scope> {
                 }
             }
             InRhs::Query(q) => {
-                let q = self.subquery_owned(q)?;
+                let closed = self.closed;
+                if hierarchy {
+                    self.closed = self.levels.len();
+                }
+                let inside = std::mem::replace(&mut self.in_predicate, true);
+                let q = self.subquery_owned(q);
+                self.in_predicate = inside;
+                self.closed = closed;
+                let q = q?;
                 let types = super::select::column_types_scoped(
                     self.memory,
                     &q.trusted_borrow().parts,
                     q.trusted_borrow().totals.as_ref(),
                 )?;
+                let operands = match &l.kind {
+                    ExprKind::Tuple(_) if hierarchy => None,
+                    ExprKind::Tuple(xs) => Some(xs.len()),
+                    _ => Some(1),
+                };
+                if operands != Some(types.len()) {
+                    let at = if not { self.not_before(kw) } else { kw };
+                    let of = mem::Argument::Kw(Kw::In);
+                    return Err(self.substituted_error(
+                        MsgId::SELECT_ERROR_MULTIFIELDSININ,
+                        at,
+                        [of],
+                    ));
+                }
                 nullable |= types.iter().any(|t| t.null);
                 if let [one] = &*types {
                     other = mem::type_copy(self.memory, one)?.without_null();
@@ -1170,6 +1249,7 @@ impl<'scope> Analyzer<'scope> {
             None => None,
         };
         let ty = match (ty, &else_) {
+            (Some(t), Some(x)) if x.ty.null && x.ty.atom_count() == 0 => t.with_null(),
             (Some(t), Some(x)) => mem::type_merge(self.memory, &t, &x.ty)?,
             (Some(t), None) => t.with_null(),
             (None, Some(x)) => mem::type_copy(self.memory, &x.ty)?,
@@ -1374,6 +1454,11 @@ impl<'scope> Analyzer<'scope> {
                     self.operand_value(a, ctx, hint)?
                 }
             })?;
+        }
+        if matches!(f, Func::BeginOfPeriod | Func::EndOfPeriod) && list.len() == 1 {
+            units.push(self.memory, Some(Kw::Day))?;
+            let day = mem::ScalarKind::Unit(Kw::Day);
+            xs.push(self.scalar(day, self.scalar_type(QType::undefined()), name)?)?;
         }
         if f == Func::ValueType
             && self.opts.mode == AnalyzeMode::Execute

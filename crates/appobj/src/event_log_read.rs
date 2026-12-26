@@ -102,6 +102,10 @@ pub(crate) fn app_presentation(name: &str) -> Option<&'static str> {
         .map(|(_, p)| *p)
 }
 
+fn app_shown(name: &str) -> &str {
+    app_presentation(name).unwrap_or(name)
+}
+
 fn kind_presentation(kind: ObjKind) -> Option<&'static str> {
     Some(match kind {
         ObjKind::Catalog => "Справочник",
@@ -341,8 +345,7 @@ fn row(app: &Application, all: &[Event], e: &Event) -> Result<Vec<Value>, HostEr
     }
     let event_pres = event_presentation(&e.event)
         .ok_or_else(|| refusal(UNLOAD, &format!("событие {}", e.event)))?;
-    let app_pres = app_presentation(&e.app)
-        .ok_or_else(|| refusal(UNLOAD, &format!("приложение {}", e.app)))?;
+    let app_pres = app_shown(&e.app);
     let user = e.user.clone().unwrap_or_else(evlog::UserRef::nobody);
     let (md, md_pres) = metadata_names(app, &e.metadata)?;
     Ok(vec![
@@ -645,8 +648,7 @@ fn file_xml(app: &Application, all: &[Event], events: &[&Event]) -> Result<Vec<u
         let data = data_element(app, &e.data)?;
         let event_pres = event_presentation(&e.event)
             .ok_or_else(|| refusal(UNLOAD, &format!("событие {}", e.event)))?;
-        let app_pres = app_presentation(&e.app)
-            .ok_or_else(|| refusal(UNLOAD, &format!("приложение {}", e.app)))?;
+        let app_pres = app_shown(&e.app);
         let user = e.user.clone().unwrap_or_else(evlog::UserRef::nobody);
         let (md, md_pres) = match &e.metadata {
             Meta::None => (String::new(), String::new()),
@@ -791,8 +793,7 @@ fn filter_values(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallRes
             }
             "ИмяПриложения" => {
                 for e in &all {
-                    let p = app_presentation(&e.app)
-                        .ok_or_else(|| refusal(FILTER_VALUES, &format!("приложение {}", e.app)))?;
+                    let p = app_shown(&e.app);
                     add(
                         e.app.clone(),
                         Value::from(e.app.as_str()),

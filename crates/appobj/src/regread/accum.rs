@@ -1,12 +1,11 @@
 use super::{AccumSet, FIELD_BASE, Movements, Reg, template_member, type_of};
 use crate::Application;
 use crate::events::{self, Event};
-use crate::model::{
-    AccumRegType, FieldDef, ObjId, ObjKind, Posting, RecordsDeletion, RecordsWriting, StdAttr,
-};
+use crate::model::{AccumRegType, FieldDef, FieldRole, ObjId, ObjKind, StdAttr};
 use crate::objects::ObjectInstance;
 use crate::read_budget as budget;
 use crate::session::{call_ctx, internal};
+use crate::totals::TotalsPlan;
 use crate::txn::{CallTxn, Commit};
 use crate::types::Category;
 use crate::values::field::{default_of, to_field};
@@ -18,7 +17,6 @@ use bsl_vm::{
 };
 use ibschema::Row;
 use ibschema::fields::FieldValue;
-use ibschema::names::role;
 use ibschema::storage::{FieldId, IndexId, TableId};
 use ibschema::store::{Direction, RowHandle, StoreResult};
 use std::any::Any;
@@ -30,19 +28,8 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct SetState {
     pub(super) modified: Cell<bool>,
-    pub(super) by_document: Cell<bool>,
-    pub(super) self_written: Cell<bool>,
     pub(super) selected: Cell<bool>,
-    pub(super) unposted: Cell<Unposted>,
     pub(super) after_rollback: Cell<AfterRollback>,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) enum Unposted {
-    #[default]
-    No,
-    Clean,
-    Refused,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -56,14 +43,10 @@ pub(crate) enum AfterRollback {
 impl SetState {
     pub(super) fn changed(&self) {
         self.modified.set(true);
-        self.by_document.set(false);
-        self.self_written.set(false);
     }
 
     pub(super) fn read(&self) {
         self.modified.set(false);
-        self.by_document.set(false);
-        self.self_written.set(false);
     }
 }
 
@@ -74,7 +57,6 @@ pub(crate) struct AccumRecord {
     cols: Rc<Vec<(usize, String)>>,
     cells: RefCell<Vec<Value>>,
     new: Cell<bool>,
-    recorder: Option<RefValue>,
     state: Rc<SetState>,
 }
 
@@ -97,11 +79,6 @@ impl AccumRecord {
             cols: set.cols.clone(),
             cells: RefCell::new(values),
             new: Cell::new(new),
-            recorder: if set.doc.is_some() {
-                set.recorder.get()
-            } else {
-                as_ref(&set.filter.item.value.borrow()).filter(|r| !r.is_empty())
-            },
             state: set.state.clone(),
         }))
     }
@@ -215,36 +192,18 @@ impl AccumRecord {
 
     fn assign(&self, ex: &mut Execution, col: usize, v: Value) -> CallResult<()> {
         let (f, name) = self.field(col)?;
-        let catalog = platform_catalog::catalog();
         let cast = match f.std {
-            Some(StdAttr::Recorder) if self.recorder.is_some() && as_ref(&v) == self.recorder => v,
-            Some(StdAttr::Recorder) => {
-                return Err(self
-                    .refuse(&format!("{name}: значение не регистратор набора"))
-                    .into());
-            }
             Some(StdAttr::LineNumber) => {
                 return Err(self.refuse(&format!("{name} (запись)")).into());
             }
             Some(StdAttr::RecordType) => {
-                let kind = catalog.find_type("ВидДвиженияНакопления");
+                let kind = platform_catalog::catalog().find_type("ВидДвиженияНакопления");
                 match bsl_stdlib::enums::as_enum_value(&v) {
                     Some(e) if Some(e.type_idx()) == kind => v,
-                    _ => {
-                        return Err(self
-                            .refuse(&format!("{name}: значение не ВидДвиженияНакопления"))
-                            .into());
-                    }
+                    _ => bsl_stdlib::api::system_enum_value("ВидДвиженияНакопления", "Приход")
+                        .ok_or_else(|| internal("no kind of a movement"))?,
                 }
             }
-            Some(StdAttr::Period) => match v {
-                Value::Date(_) => v,
-                _ => return Err(self.refuse(&format!("{name}: значение не Дата")).into()),
-            },
-            Some(StdAttr::Active) => match v {
-                Value::Bool(_) => v,
-                _ => return Err(self.refuse(&format!("{name}: значение не Булево")).into()),
-            },
             _ => crate::values::typedesc::cast_to_field(&self.app, ex, f, v)?,
         };
         budget::reserve(ex, budget::value_heap(&cast))?;
@@ -286,7 +245,13 @@ impl HostObject for AccumRecord {
         self.assign(ex, col, v)
     }
 
-    fn call(&self, ex: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        if template_member(ex, self.ty, m) == Some((true, "МоментВремени"))
+            && args.is_empty()
+            && let Some(v) = crate::recordset::record_moment(ex, self)?
+        {
+            return Ok(v);
+        }
         let name =
             template_member(ex, self.ty, m).map_or_else(|| m.0.to_string(), |n| n.1.to_string());
         Err(self.refuse(&name).into())
@@ -332,6 +297,43 @@ struct Layout<'a> {
     fields: &'a [Option<FieldId>],
     by_recorder: IndexId,
     area: Vec<FieldValue>,
+    dim_hash: Option<ibschema::storage::FieldId>,
+}
+
+impl Layout<'_> {
+    fn number_after(
+        &self,
+        def: &crate::model::ObjDef,
+        found: &[(RowHandle, Row)],
+        rows: &mut [Row],
+    ) -> Result<(), HostError> {
+        let at = |std: StdAttr| {
+            let i = def.fields.iter().position(|f| f.std == Some(std))?;
+            Some(usize::from(self.fields.get(i).copied().flatten()?.0))
+        };
+        let (Some(line), Some(active)) = (at(StdAttr::LineNumber), at(StdAttr::Active)) else {
+            return Err(refuse_write("регистр без номера строки"));
+        };
+        let Some((_, last)) = found.last() else {
+            return Ok(());
+        };
+        let mut n = match last.get(line) {
+            Some(FieldValue::Number(n)) => query_ir::convert::number_to_q(n),
+            _ => return Err(refuse_write("номер строки записанного движения")),
+        };
+        for (i, row) in rows.iter_mut().enumerate() {
+            if row.get(active) != last.get(active) {
+                return Err(other_activity(self.app, def, i + 1));
+            }
+            n = n.add(&bsl_prim::Number::one());
+            let stored = query_ir::convert::number_from_q(&n)
+                .ok_or_else(|| refuse_write("номер строки движения"))?;
+            if let Some(slot) = row.get_mut(line) {
+                *slot = FieldValue::Number(stored);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn refuse_write(what: &str) -> HostError {
@@ -351,19 +353,12 @@ fn layout<'a>(
     Reg::new(app, obj, "Записать").check_shape_with(true, false)?;
     let def = app.model().obj(obj);
     if def.behavior.register_type == Some(AccumRegType::Turnovers)
-        && (!posting
-            || def
-                .fields
-                .iter()
-                .any(|f| f.std == Some(StdAttr::RecordType)))
+        && def
+            .fields
+            .iter()
+            .any(|f| f.std == Some(StdAttr::RecordType))
     {
         return Err(refuse_write("регистр оборотов").into());
-    }
-    if app.modules().record_set_module(obj).is_some() {
-        return Err(refuse_write("модуль набора записей").into());
-    }
-    if events::has_write_subscriptions(app, def, "RecordSet") {
-        return Err(refuse_write("подписка на события набора").into());
     }
     if let Some(why) = crate::extensions::write_refusal(app, def, "RecordSet") {
         return Err(refuse_write(&why).into());
@@ -395,9 +390,6 @@ fn layout<'a>(
         .model()
         .storage_of(obj)
         .ok_or_else(|| internal("the register has no storage"))?;
-    if st.service.iter().any(|(p, _)| p == role::CHANGE_RECORDS) {
-        return Err(refuse_write("регистрация изменений регистра").into());
-    }
     let ti = app
         .store()
         .storage()
@@ -425,6 +417,7 @@ fn layout<'a>(
         fields: &st.fields,
         by_recorder: IndexId::Named(u16::try_from(pos).map_err(|_| internal("index number"))?),
         area,
+        dim_hash: ti.field_by_std(ibschema::names::StdField::DimHash),
     })
 }
 
@@ -446,7 +439,17 @@ fn rows_of(
     let receipt = bsl_stdlib::api::system_enum_value("ВидДвиженияНакопления", "Приход");
     let expense = bsl_stdlib::api::system_enum_value("ВидДвиженияНакопления", "Расход");
     let records: Vec<Rc<AccumRecord>> = set.records.borrow().clone();
+    let mut hashed = None;
+    if !records.is_empty() {
+        crate::totals::dim_hash::no_strings(app, def)?;
+        if let Some(field) = lay.dim_hash {
+            let dims = crate::totals::dim_hash::dims(app, def)?
+                .ok_or_else(|| refuse_write("хеш измерений в движениях без хеша в итогах"))?;
+            hashed = Some((field, dims));
+        }
+    }
     let mut rows = Vec::with_capacity(records.len());
+    let mut active = None;
     for (n, record) in records.iter().enumerate() {
         ex.charge(1)?;
         let values = record.values();
@@ -469,11 +472,12 @@ fn rows_of(
                 }
                 Some(StdAttr::Period) => match v {
                     Value::Date(d) if d != BslDate::EMPTY => to_field(app, f, &v)?,
-                    _ => return Err(refuse_write("пустой период записи").into()),
+                    _ => return Err(empty_period(app, def, n + 1).into()),
                 },
                 Some(StdAttr::Active) => match v {
-                    Value::Bool(true) => FieldValue::Bool(true),
-                    _ => return Err(refuse_write("неактивная запись").into()),
+                    Value::Bool(b) if *active.get_or_insert(b) == b => FieldValue::Bool(b),
+                    Value::Bool(_) => return Err(other_activity(app, def, n + 1).into()),
+                    _ => return Err(refuse_write("Активность записи не Булево").into()),
                 },
                 Some(StdAttr::RecordType) => {
                     let kind = if receipt.as_ref().is_some_and(|x| same_enum(x, &v)) {
@@ -492,9 +496,25 @@ fn rows_of(
                 .get(*i)
                 .copied()
                 .flatten()
-                .ok_or_else(|| internal("a column without storage"))?;
+                .ok_or_else(|| refuse_write(&format!("поле {name} не хранится")))?;
             if let Some(slot) = row.get_mut(usize::from(fid.0)) {
                 *slot = stored;
+            }
+        }
+        if let Some((field, hashed)) = &hashed {
+            let dims: Vec<FieldValue> = def
+                .fields
+                .iter()
+                .zip(lay.fields)
+                .filter(|(f, _)| f.role == FieldRole::Dimension && f.md.is_some())
+                .map(|(_, fid)| {
+                    fid.and_then(|f| row.get(usize::from(f.0)).cloned())
+                        .unwrap_or(FieldValue::Null)
+                })
+                .collect();
+            let hash = crate::totals::dim_hash::value(&def.name, hashed, &dims)?;
+            if let Some(slot) = row.get_mut(usize::from(field.0)) {
+                *slot = hash;
             }
         }
         rows.push(row);
@@ -520,39 +540,66 @@ fn store(
     r: RefValue,
     posting: bool,
 ) -> CallResult<()> {
+    store_as(ex, app, txn, set, r, posting, Kept::Same)
+}
+
+fn store_as(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    txn: &Rc<CallTxn>,
+    set: &AccumSet,
+    r: RefValue,
+    posting: bool,
+    kept: Kept,
+) -> CallResult<()> {
+    if set.lock_for_change.get() && !crate::data_lock::managed_locks(app, txn) {
+        return Err(
+            refuse_write("БлокироватьДляИзменения в автоматическом режиме блокировок").into(),
+        );
+    }
+    let has_events = set.has_events();
+    let replacing = bsl_vm::Place::temp(Value::Bool(kept != Kept::All));
+    if has_events {
+        set.events(ex, Event::BeforeWrite, &replacing)?;
+    }
     let lay = layout(ex, app, set.obj, posting, r)?;
     let rows = rows_of(ex, &lay, set, r)?;
-    let kept = match (posting, reposting(r)) {
-        (true, true) => Kept::Repost,
-        (true, false) => Kept::New,
-        (false, _) => Kept::Prefix,
-    };
-    replace(ex, app, txn, &lay, rows, r, kept)?;
+    let before = replace(ex, app, txn, &lay, rows, r, kept)?;
     let def = app.model().obj(set.obj);
     let recorder = crate::values::refs::ref_value(app, r)?;
     for (n, record) in set.records.borrow().iter().enumerate() {
-        record.stamp(def, &set.cols, n + 1, &recorder);
+        record.stamp(def, &set.cols, before + n + 1, &recorder);
     }
+    if has_events {
+        set.state.modified.set(false);
+        set.events(ex, Event::OnWrite, &replacing)?;
+        set.state.modified.set(false);
+    }
+    Ok(())
+}
+
+fn empty(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    txn: &Rc<CallTxn>,
+    set: &AccumSet,
+    r: RefValue,
+) -> CallResult<()> {
+    set.records.borrow_mut().clear();
+    set.state.changed();
+    store_as(ex, app, txn, set, r, true, Kept::Same)?;
+    set.state.modified.set(false);
     Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kept {
     Nothing,
-    Prefix,
-    New,
-    Repost,
+    All,
+    Same,
 }
 
-thread_local! {
-    static REPOSTING: RefCell<Vec<RefValue>> = const { RefCell::new(Vec::new()) };
-}
-
-fn reposting(r: RefValue) -> bool {
-    REPOSTING.with(|v| v.borrow().contains(&r))
-}
-
-fn same_row(a: &Row, b: &Row) -> bool {
+pub(super) fn same_row(a: &Row, b: &Row) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| match (x, y) {
             (FieldValue::Number(m), FieldValue::Number(n)) => m.eq_value(n),
@@ -574,8 +621,133 @@ pub(crate) fn remove_records(
     if app.model().obj(reg).kind == ObjKind::AccountingRegister {
         return super::acc::remove_records(ex, app, txn, reg, r);
     }
+    if set_has_handlers(app, reg) {
+        let v = AccumSet::create(ex, app, reg, super::Recorder::Of(r), Rc::default())?;
+        let set = set_of(&v).ok_or_else(|| internal("an accumulation set"))?;
+        return empty(ex, app, txn, set, r);
+    }
     let lay = layout(ex, app, reg, true, r)?;
-    replace(ex, app, txn, &lay, Vec::new(), r, Kept::Nothing)
+    replace(ex, app, txn, &lay, Vec::new(), r, Kept::Nothing)?;
+    Ok(())
+}
+
+pub(crate) fn set_has_handlers(app: &Application, reg: ObjId) -> bool {
+    app.modules().record_set_module(reg).is_some()
+        || events::has_write_subscriptions(app, app.model().obj(reg), "RecordSet")
+}
+
+pub(crate) fn remove_own_records(
+    ex: &mut Execution,
+    inst: &ObjectInstance,
+    txn: &Rc<CallTxn>,
+    reg: ObjId,
+    r: RefValue,
+) -> CallResult<()> {
+    let app = inst.app.clone();
+    let kind = app.model().obj(reg).kind;
+    if !matches!(
+        kind,
+        ObjKind::AccumulationRegister | ObjKind::AccountingRegister
+    ) || !set_has_handlers(&app, reg)
+    {
+        return remove_records(ex, &app, txn, reg, r);
+    }
+    let movements = inst.movements_of(ex)?;
+    let m = movements_of(&movements)?;
+    let i = m
+        .registers
+        .iter()
+        .position(|o| *o == reg)
+        .ok_or_else(|| internal("a register out of the movements"))?;
+    let v = m.set_of(ex, i)?;
+    if let Some(set) = super::acc::of(&v) {
+        set.begin_posting(r)?;
+        return super::acc::empty(ex, &app, txn, set, r);
+    }
+    let set = set_of(&v).ok_or_else(|| internal("an accumulation set"))?;
+    set.recorder.set(Some(r));
+    empty(ex, &app, txn, set, r)
+}
+
+pub(crate) fn undoing_begin(
+    ex: &mut Execution,
+    inst: &ObjectInstance,
+    r: RefValue,
+) -> CallResult<Value> {
+    let movements = inst.movements_of(ex)?;
+    posting_begin(ex, inst, &movements, r, false)?;
+    Ok(movements)
+}
+
+pub(crate) fn undoing_finish(inst: &ObjectInstance) -> CallResult<()> {
+    let Some(movements) = inst.state.borrow().movements.clone() else {
+        return Ok(());
+    };
+    let m = movements_of(&movements)?;
+    m.written.borrow_mut().clear();
+    empty_in_memory(m);
+    Ok(())
+}
+
+pub(crate) fn undoing_unselect(inst: &ObjectInstance) -> CallResult<()> {
+    let Some(movements) = inst.state.borrow().movements.clone() else {
+        return Ok(());
+    };
+    let m = movements_of(&movements)?;
+    if inst
+        .app
+        .model()
+        .obj(inst.obj)
+        .behavior
+        .register_records_writing
+        == crate::model::RecordsWriting::WriteSelected
+    {
+        unselect(&m.sets.borrow());
+    }
+    Ok(())
+}
+
+pub(crate) fn movements_failed(inst: &ObjectInstance) -> CallResult<()> {
+    let Some(movements) = inst.state.borrow().movements.clone() else {
+        return Ok(());
+    };
+    let m = movements_of(&movements)?;
+    m.written.borrow_mut().clear();
+    empty_in_memory(m);
+    if m.app.model().obj(m.doc).behavior.register_records_writing
+        != crate::model::RecordsWriting::WriteModified
+    {
+        unselect(&m.sets.borrow());
+    }
+    Ok(())
+}
+
+fn unselect(sets: &[Option<Value>]) {
+    for v in sets.iter().flatten() {
+        if let Some(set) = super::acc::of(v) {
+            set.select(false);
+        } else if let Some(set) = set_of(v) {
+            set.state.selected.set(false);
+        } else {
+            crate::recordset::movements_select(v, false);
+        }
+    }
+}
+
+fn empty_period(app: &Application, def: &crate::model::ObjDef, line: usize) -> HostError {
+    let reg = crate::types::synonym(&def.synonym, &def.name, &app.model().lang_code);
+    let text = format!(
+        "Запись не верна! Период не может быть пустым! (Регистр накопления: {reg}; Номер строки: {line})"
+    );
+    HostError::text(&text, &text)
+}
+
+fn other_activity(app: &Application, def: &crate::model::ObjDef, line: usize) -> HostError {
+    let reg = crate::types::synonym(&def.synonym, &def.name, &app.model().lang_code);
+    let text = format!(
+        "Запись не верна! Не совпадает активность записей (Регистр накопления: {reg}; Номер строки: {line})"
+    );
+    HostError::text(&text, &text)
 }
 
 fn replace(
@@ -583,10 +755,10 @@ fn replace(
     app: &Arc<Application>,
     txn: &Rc<CallTxn>,
     lay: &Layout<'_>,
-    rows: Vec<Row>,
+    mut rows: Vec<Row>,
     r: RefValue,
     kept: Kept,
-) -> CallResult<()> {
+) -> CallResult<usize> {
     let reg = lay.obj;
     let def = app.model().obj(reg);
     let recorder_field = def
@@ -595,11 +767,12 @@ fn replace(
         .find(|f| f.std == Some(StdAttr::Recorder))
         .ok_or_else(|| internal("a register without a recorder"))?;
     let mut key = lay.area.clone();
-    key.push(to_field(
+    let recorder = to_field(
         app,
         recorder_field,
         &crate::values::refs::ref_value(app, r)?,
-    )?);
+    )?;
+    key.push(recorder.clone());
     let bytes = rows
         .iter()
         .fold(0u64, |n, row| n.saturating_add(budget::stored_row(row)));
@@ -607,97 +780,126 @@ fn replace(
     if crate::data_lock::lock_for_write(app, txn, def).is_err() {
         return Err(crate::data_lock::conflict().into());
     }
-    let written = txn.with_write(&**app, |w| -> StoreResult<Option<Rewrite>> {
-        let found = w
-            .range(
-                lay.table,
-                lay.by_recorder,
-                Bound::Included(key.as_slice()),
-                Bound::Included(key.as_slice()),
-                Direction::Forward,
-            )?
-            .collect::<StoreResult<Vec<(RowHandle, Row)>>>()?;
-        if kept == Kept::New && !found.is_empty() {
-            return Ok(None);
-        }
-        let set: &[Row] = if kept == Kept::Nothing { &[] } else { &rows };
-        Ok(Some(rewrite(w, lay.table, found, set)?))
-    });
-    let Some(done) = written.map_err(|e| e.call_error(ex))? else {
-        return Err(refuse_write("проведение документа с записанными движениями").into());
+    let registration = crate::changes::of_records(ex, app, reg)?;
+    let change_key = match &registration {
+        Some(g) => g.changes.key_recorder(&recorder)?,
+        None => Vec::new(),
     };
-    totals(ex, app, txn, reg, &done.removed, &done.added)?;
+    let written = txn.with_write(
+        &**app,
+        |w| -> StoreResult<Result<(TotalsPlan, usize), HostError>> {
+            let found = w
+                .range(
+                    lay.table,
+                    lay.by_recorder,
+                    Bound::Included(key.as_slice()),
+                    Bound::Included(key.as_slice()),
+                    Direction::Forward,
+                )?
+                .collect::<StoreResult<Vec<(RowHandle, Row)>>>()?;
+            let mut before = 0;
+            let change = match kept {
+                Kept::Nothing => Rewrite::of(found, &[]),
+                Kept::All => {
+                    before = found.len();
+                    if let Err(e) = lay.number_after(def, &found, &mut rows) {
+                        return Ok(Err(e));
+                    }
+                    Rewrite {
+                        deleted: Vec::new(),
+                        removed: Vec::new(),
+                        added: std::mem::take(&mut rows),
+                        over: false,
+                    }
+                }
+                Kept::Same => Rewrite::of(found, &rows),
+            };
+            let plan = match totals(app, &*w, reg, &change) {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
+            change.write(w, lay.table)?;
+            if let Some(g) = &registration {
+                let nodes = g.nodes(&*w)?;
+                g.apply(w, &nodes, &change_key)?;
+            }
+            Ok(Ok((plan, before)))
+        },
+    );
+    let (plan, before) = written.map_err(|e| e.call_error(ex))??;
+    crate::totals::apply(txn, app, &plan).map_err(|e| e.call_error(ex))?;
     crate::commit_guard::guard(app, txn, reg);
-    Ok(())
+    Ok(before)
 }
 
 struct Rewrite {
+    deleted: Vec<RowHandle>,
     removed: Vec<Row>,
     added: Vec<Row>,
+    over: bool,
 }
 
-fn rewrite(
-    w: &mut dyn ibschema::store::WriteTxn,
-    table: TableId,
-    found: Vec<(RowHandle, Row)>,
-    set: &[Row],
-) -> StoreResult<Rewrite> {
-    let mut out = Rewrite {
-        removed: Vec::new(),
-        added: Vec::new(),
-    };
-    let mut same = Vec::with_capacity(found.len());
-    for (i, (h, old)) in found.into_iter().enumerate() {
-        let kept = set.get(i).is_some_and(|new| same_row(&old, new));
-        same.push(kept);
-        if !kept {
-            w.delete(table, h)?;
-            out.removed.push(old);
+impl Rewrite {
+    fn of(found: Vec<(RowHandle, Row)>, set: &[Row]) -> Rewrite {
+        let mut out = Rewrite {
+            deleted: Vec::new(),
+            removed: Vec::new(),
+            added: Vec::new(),
+            over: !found.is_empty() && !set.is_empty(),
+        };
+        let mut same = Vec::with_capacity(found.len());
+        for (i, (h, old)) in found.into_iter().enumerate() {
+            let kept = set.get(i).is_some_and(|new| same_row(&old, new));
+            same.push(kept);
+            if !kept {
+                out.deleted.push(h);
+                out.removed.push(old);
+            }
         }
-    }
-    for (i, new) in set.iter().enumerate() {
-        if same.get(i).copied().unwrap_or(false) {
-            continue;
+        for (i, new) in set.iter().enumerate() {
+            if !same.get(i).copied().unwrap_or(false) {
+                out.added.push(new.clone());
+            }
         }
-        w.insert(table, new)?;
-        out.added.push(new.clone());
+        out
     }
-    Ok(out)
+
+    fn write(&self, w: &mut dyn ibschema::store::WriteTxn, table: TableId) -> StoreResult<()> {
+        for h in &self.deleted {
+            w.delete(table, *h)?;
+        }
+        for row in &self.added {
+            w.insert(table, row)?;
+        }
+        Ok(())
+    }
 }
 
 fn totals(
-    ex: &mut Execution,
     app: &Application,
-    txn: &CallTxn,
+    view: &dyn ibschema::store::ReadTxn,
     reg: ObjId,
-    removed: &[Row],
-    added: &[Row],
-) -> CallResult<()> {
-    if removed.is_empty() && added.is_empty() {
-        return Ok(());
+    change: &Rewrite,
+) -> Result<TotalsPlan, HostError> {
+    if change.removed.is_empty() && change.added.is_empty() {
+        return Ok(TotalsPlan::default());
     }
     let of = |rows: &[Row]| {
         rows.iter()
             .map(|row| crate::totals::Movement::of_row(app, reg, row))
             .collect::<Result<Vec<_>, HostError>>()
     };
-    let (removed, added) = (of(removed)?, of(added)?);
+    let (removed, added) = (of(&change.removed)?, of(&change.added)?);
     let ch = crate::totals::Change {
         reg,
         removed: &removed,
         added: &added,
+        over: change.over,
     };
-    let plan = txn
-        .with_write(app, |w| Ok(crate::totals::plan(app, &*w, &ch)))
-        .map_err(|e| e.call_error(ex))??;
-    crate::totals::apply(txn, app, &plan).map_err(|e| e.call_error(ex))?;
-    Ok(())
+    crate::totals::plan(app, view, &ch)
 }
 
 fn movements_recorder(set: &AccumSet) -> CallResult<RefValue> {
-    if set.posting.get() {
-        return Err(refuse_write("набор в ОбработкаПроведения").into());
-    }
     let Some(r) = set.recorder.get() else {
         return Err(refuse_write("набор нового документа").into());
     };
@@ -711,34 +913,36 @@ fn movements_recorder(set: &AccumSet) -> CallResult<RefValue> {
     Ok(r)
 }
 
-fn manager_recorder(ex: &mut Execution, set: &AccumSet) -> CallResult<RefValue> {
-    if !set.read.get() {
-        return Err(refuse_write("набор не прочитан").into());
-    }
-    let Some(r) = set.read_for.get() else {
-        return Err(refuse_write("отбор по Неопределено").into());
-    };
+fn manager_recorder(set: &AccumSet) -> CallResult<RefValue> {
     let item = &set.filter.item;
-    if !item.used.get() || as_ref(&item.value.borrow()) != Some(r) {
-        return Err(refuse_write("отбор изменён").into());
-    }
-    if !CallTxn::of_call(ex).is_some_and(|t| t.innermost_explicit()) {
-        return Err(refuse_write("вне транзакции программы").into());
-    }
-    if reposting(r) {
-        return Err(refuse_write("набор документа, который сейчас проводится").into());
-    }
-    Ok(r)
+    let r = as_ref(&item.value.borrow()).filter(|r| item.used.get() && !r.is_empty());
+    r.ok_or_else(|| {
+        let app = &set.app;
+        let def = app.model().obj(set.obj);
+        let reg = crate::types::synonym(&def.synonym, &def.name, &app.model().lang_code);
+        let text = format!(
+            "Ошибка записи! Не установлен отбор по регистратору (Регистр накопления: {reg})"
+        );
+        HostError::text(&text, &text).into()
+    })
 }
 
 pub(super) fn write_set(ex: &mut Execution, set: &AccumSet, args: &[Arg]) -> CallResult<()> {
-    if !args.is_empty() {
-        return Err(refuse_write("параметр Замещать").into());
-    }
+    let kept = match crate::meta::arg_value(ex, args, 0)? {
+        Value::Undefined => Kept::Same,
+        v @ (Value::Bool(_) | Value::Number(_) | Value::String(_)) => {
+            if bsl_vm::ops::to_bool(ex, &v)? {
+                Kept::Same
+            } else {
+                Kept::All
+            }
+        }
+        _ => return Err(refuse_write("параметр Замещать не Булево").into()),
+    };
     let r = if set.doc.is_some() {
         movements_recorder(set)?
     } else {
-        manager_recorder(ex, set)?
+        manager_recorder(set)?
     };
     let app = set.app.clone();
     let txn =
@@ -746,7 +950,9 @@ pub(super) fn write_set(ex: &mut Execution, set: &AccumSet, args: &[Arg]) -> Cal
     txn.check().map_err(|e| e.host())?;
     let modified = set.state.modified.get();
     txn.begin();
-    let ended = match store(ex, &app, &txn, set, r, false) {
+    let posting = set.doc.is_some() && set.posting.get();
+    let written = store_as(ex, &app, &txn, set, r, posting, kept);
+    let ended = match written {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
             let _ = txn.rollback(&*app);
@@ -755,7 +961,9 @@ pub(super) fn write_set(ex: &mut Execution, set: &AccumSet, args: &[Arg]) -> Cal
     };
     if matches!(ended, Ok(Commit::Committed | Commit::Inner)) {
         set.state.read();
-        set.state.self_written.set(set.doc.is_some());
+        if kept == Kept::All {
+            set.records.borrow_mut().clear();
+        }
         if set.doc.is_none() {
             let state = set.state.clone();
             txn.on_rollback(move || state.after_rollback.set(AfterRollback::Refused));
@@ -766,135 +974,26 @@ pub(super) fn write_set(ex: &mut Execution, set: &AccumSet, args: &[Arg]) -> Cal
     ended.map(|_| ())
 }
 
-pub(crate) fn document_movements(inst: &ObjectInstance) -> CallResult<Vec<Value>> {
-    let Some(movements) = inst.state.borrow().movements.clone() else {
-        return Ok(Vec::new());
-    };
-    let Some(m) = movements
-        .as_object()
-        .and_then(|o| o.as_any().downcast_ref::<Movements>())
-    else {
-        return Err(internal("the movements of a document").into());
-    };
-    if info_pending(m) {
-        return Err(HostError::not_implemented(
-            &inst.type_name(),
-            "Записать: движения документа: набор регистра сведений",
-        )
-        .into());
-    }
-    if m.sets
-        .borrow()
-        .iter()
-        .flatten()
-        .any(|v| super::acc::of(v).is_some_and(|s| s.modified()))
-    {
-        return Err(HostError::not_implemented(
-            &inst.type_name(),
-            "Записать: движения документа: набор регистра бухгалтерии без проведения",
-        )
-        .into());
-    }
-    let sets: Vec<Value> = m
-        .sets
-        .borrow()
-        .iter()
-        .flatten()
-        .filter(|v| set_of(v).is_some_and(|s| s.state.modified.get()))
-        .cloned()
-        .collect();
-    if sets.is_empty() {
-        return Ok(sets);
-    }
-    let def = inst.app.model().obj(inst.obj);
-    let refuse = |what: &str| -> bsl_vm::CallError {
-        HostError::not_implemented(
-            &inst.type_name(),
-            &format!("Записать: движения документа: {what}"),
-        )
-        .into()
-    };
-    if def.kind != ObjKind::Document
-        || def.behavior.posting != Posting::Deny
-        || def.behavior.register_records_writing != RecordsWriting::WriteModified
-    {
-        return Err(refuse("документ с проведением"));
-    }
-    if def.behavior.register_records_deletion != RecordsDeletion::AutoDelete {
-        return Err(refuse("удаление движений не автоматическое"));
-    }
-    if events::handled(inst, Event::OnWrite) {
-        return Err(refuse("обработчик ПриЗаписи"));
-    }
-    Ok(sets)
-}
-
-pub(crate) fn info_sets_held(inst: &ObjectInstance) -> CallResult<bool> {
-    let Some(movements) = inst.state.borrow().movements.clone() else {
-        return Ok(false);
-    };
-    let m = movements_of(&movements)?;
-    Ok(m.sets.borrow().iter().flatten().any(|v| {
-        crate::recordset::movements_flags(v)
-            .is_some_and(|(_, selected, modified, held)| selected || modified || held)
-    }))
-}
-
-pub(crate) fn sets_touched(inst: &ObjectInstance) -> CallResult<bool> {
-    let Some(movements) = inst.state.borrow().movements.clone() else {
-        return Ok(false);
-    };
-    let m = movements_of(&movements)?;
-    Ok(m.sets.borrow().iter().flatten().any(|v| {
-        set_of(v).is_some_and(|s| s.read.get() || s.state.modified.get() || s.state.selected.get())
-            || super::acc::of(v).is_some_and(|s| s.modified() || s.selected())
-            || crate::recordset::movements_flags(v)
-                .is_some_and(|(_, selected, modified, held)| selected || modified || held)
-    }))
-}
-
 pub(crate) fn movements_unposted(
     ex: &mut Execution,
     inst: &ObjectInstance,
     txn: &CallTxn,
-    unpost: bool,
 ) -> CallResult<()> {
     let movements = inst.movements_of(ex)?;
     let m = movements_of(&movements)?;
-    let later = if unpost {
-        Unposted::Clean
-    } else {
-        Unposted::Refused
-    };
-    m.unposted.set(later);
-    let mut states = Vec::new();
-    for v in m.sets.borrow().iter().flatten() {
-        let Some(set) = set_of(v) else { continue };
-        let held = set.state.by_document.get() || !set.records.borrow().is_empty();
-        set.state
-            .unposted
-            .set(if held { Unposted::Refused } else { later });
-        states.push(set.state.clone());
-    }
-    let flag = m.unposted.clone();
+    let states: Vec<Rc<SetState>> = m
+        .sets
+        .borrow()
+        .iter()
+        .flatten()
+        .filter_map(|v| set_of(v).map(|s| s.state.clone()))
+        .collect();
     txn.on_rollback(move || {
-        flag.set(Unposted::No);
         for s in states {
-            s.unposted.set(Unposted::Refused);
+            s.after_rollback.set(AfterRollback::Refused);
         }
     });
     Ok(())
-}
-
-pub(crate) fn any_set_changed(inst: &ObjectInstance) -> CallResult<bool> {
-    let Some(movements) = inst.state.borrow().movements.clone() else {
-        return Ok(false);
-    };
-    let m = movements_of(&movements)?;
-    Ok(m.sets.borrow().iter().flatten().any(|v| {
-        set_of(v).is_some_and(|s| s.state.modified.get() || s.state.selected.get())
-            || super::acc::of(v).is_some_and(|s| s.modified() || s.selected())
-    }))
 }
 
 pub(crate) fn movements_modified(movements: &Value) -> Option<bool> {
@@ -904,54 +1003,69 @@ pub(crate) fn movements_modified(movements: &Value) -> Option<bool> {
         .downcast_ref::<super::Movements>()?;
     let mut modified = false;
     for v in m.sets.borrow().iter().flatten() {
-        modified |= if let Some(s) = set_of(v) {
-            s.state.modified.get()
-        } else if let Some(s) = super::acc::of(v) {
-            s.modified()
-        } else {
-            v.as_object()?
-                .as_any()
-                .downcast_ref::<crate::recordset::RecordSet>()?
-                .core
-                .modified
-                .get()
-        };
+        modified |= flags(v)?.modified;
     }
     Some(modified)
+}
+
+struct Flags {
+    selected: bool,
+    modified: bool,
+}
+
+fn flags(v: &Value) -> Option<Flags> {
+    if let Some(s) = set_of(v) {
+        return Some(Flags {
+            selected: s.state.selected.get(),
+            modified: s.state.modified.get(),
+        });
+    }
+    if let Some(s) = super::acc::of(v) {
+        return Some(Flags {
+            selected: s.selected(),
+            modified: s.modified(),
+        });
+    }
+    let (_, selected, modified, _) = crate::recordset::movements_flags(v)?;
+    Some(Flags { selected, modified })
 }
 
 fn set_of(v: &Value) -> Option<&AccumSet> {
     v.as_object()?.as_any().downcast_ref::<AccumSet>()
 }
 
-pub(crate) fn write_movements(
-    ex: &mut Execution,
-    app: &Arc<Application>,
-    txn: &Rc<CallTxn>,
-    sets: &[Value],
-    r: RefValue,
-) -> CallResult<()> {
-    for v in sets {
-        let set = set_of(v).ok_or_else(|| internal("a record set"))?;
-        store(ex, app, txn, set, r, false)?;
+fn bind(ex: &mut Execution, app: &Application, m: &Movements, r: RefValue) -> CallResult<()> {
+    m.r.set(Some(r));
+    let value = crate::values::refs::ref_value(app, r)?;
+    let sets: Vec<Value> = m.sets.borrow().iter().flatten().cloned().collect();
+    for v in &sets {
+        if let Some(set) = super::acc::of(v) {
+            set.begin_posting(r)?;
+        } else if let Some(set) = set_of(v) {
+            set.recorder.set(Some(r));
+            *set.filter.item.value.borrow_mut() = value.clone();
+        } else {
+            crate::recordset::fix_recorder(ex, v, value.clone())?;
+        }
     }
     Ok(())
 }
 
-fn info_pending(m: &Movements) -> bool {
-    m.sets.borrow().iter().flatten().any(|v| {
-        v.as_object()
-            .and_then(|o| o.as_any().downcast_ref::<crate::recordset::RecordSet>())
-            .is_some_and(|s| s.core.write_flag.get() || s.core.modified.get())
-    })
+pub(crate) fn write_movements(
+    ex: &mut Execution,
+    inst: &ObjectInstance,
+    r: RefValue,
+) -> CallResult<Vec<Value>> {
+    let Some(movements) = inst.state.borrow().movements.clone() else {
+        return Ok(Vec::new());
+    };
+    let m = movements_of(&movements)?;
+    bind(ex, &inst.app, m, r)?;
+    write_by_rule(ex, m, false)?;
+    Ok(std::mem::take(&mut *m.written.borrow_mut()))
 }
 
-pub(crate) fn movements_written(
-    inst: &ObjectInstance,
-    _txn: &CallTxn,
-    sets: &[Value],
-    r: RefValue,
-) -> CallResult<()> {
+pub(crate) fn movements_written(inst: &ObjectInstance, r: RefValue) -> CallResult<()> {
     let Some(movements) = inst.state.borrow().movements.clone() else {
         return Ok(());
     };
@@ -967,12 +1081,6 @@ pub(crate) fn movements_written(
         let Some(set) = set_of(v) else { continue };
         set.recorder.set(Some(r));
         *set.filter.item.value.borrow_mut() = value.clone();
-    }
-    for v in sets {
-        if let Some(set) = set_of(v) {
-            set.state.modified.set(false);
-            set.state.by_document.set(true);
-        }
     }
     Ok(())
 }
@@ -1026,7 +1134,6 @@ pub(crate) fn movements_after_rollback(
     let later = was_new.then(|| m.after_rollback.clone());
     txn.on_rollback(move || {
         for (state, after) in states {
-            state.by_document.set(false);
             if state.after_rollback.get() != AfterRollback::Refused {
                 state.after_rollback.set(after);
             }
@@ -1080,277 +1187,111 @@ fn movements_of(v: &Value) -> CallResult<&Movements> {
 }
 
 pub(crate) fn posting_begin(
+    ex: &mut Execution,
     inst: &ObjectInstance,
     movements: &Value,
     r: RefValue,
-    repost: bool,
     cleared: bool,
 ) -> CallResult<()> {
-    let app = &*inst.app;
     let m = movements_of(movements)?;
-    if cleared
-        && m.sets
-            .borrow()
-            .iter()
-            .flatten()
-            .any(|v| set_of(v).is_some_and(|s| !s.records.borrow().is_empty()))
-    {
-        return Err(HostError::not_implemented(
-            &inst.type_name(),
-            "Записать: проведение с удалением движений при наборах с записями в памяти",
-        )
-        .into());
-    }
-    if repost
-        && m.sets.borrow().iter().flatten().any(|v| {
-            set_of(v).is_some_and(|s| !s.state.by_document.get() && !s.records.borrow().is_empty())
-        })
-    {
-        return Err(HostError::not_implemented(
-            &inst.type_name(),
-            "Записать: перепроведение объекта с движениями в памяти",
-        )
-        .into());
-    }
-    m.r.set(Some(r));
-    if repost {
-        REPOSTING.with(|v| v.borrow_mut().push(r));
-    }
-    let value = crate::values::refs::ref_value(app, r)?;
-    for v in m.sets.borrow().iter().flatten() {
-        if let Some(set) = super::acc::of(v) {
-            set.begin_posting(r)?;
-            continue;
-        }
-        let Some(set) = set_of(v) else { continue };
-        set.recorder.set(Some(r));
-        *set.filter.item.value.borrow_mut() = value.clone();
-        set.state.selected.set(false);
+    bind(ex, &inst.app, m, r)?;
+    if cleared {
+        empty_in_memory(m);
     }
     m.posting.set(true);
     Ok(())
 }
 
-pub(crate) fn posting_end(movements: &Value, last: bool) {
-    if let Ok(m) = movements_of(movements) {
-        m.posting.set(false);
-        if let Some(r) = m.r.get().filter(|_| last) {
-            REPOSTING.with(|v| {
-                let mut v = v.borrow_mut();
-                if let Some(i) = v.iter().position(|x| *x == r) {
-                    v.remove(i);
-                }
-            });
+fn empty_in_memory(m: &Movements) {
+    for v in m.sets.borrow().iter().flatten() {
+        if let Some(set) = set_of(v) {
+            set.records.borrow_mut().clear();
+            set.read.set(false);
+            set.read_for.set(None);
+            set.state.modified.set(false);
+        } else if let Some(set) = super::acc::of(v) {
+            set.empty();
+        } else {
+            crate::recordset::movements_emptied(v);
         }
     }
 }
 
-pub(crate) fn write_selected(ex: &mut Execution, m: &Movements) -> CallResult<()> {
+pub(crate) fn posting_end(movements: &Value) {
+    if let Ok(m) = movements_of(movements) {
+        m.posting.set(false);
+    }
+}
+
+fn write_by_rule(ex: &mut Execution, m: &Movements, posting: bool) -> CallResult<()> {
     let Some(r) = m.r.get() else {
         return Err(internal("the posting of a document without its reference").into());
     };
     let txn = CallTxn::of_call(ex).ok_or_else(|| internal("the posting outside a call"))?;
+    let by_modified = m.app.model().obj(m.doc).behavior.register_records_writing
+        == crate::model::RecordsWriting::WriteModified;
     let sets: Vec<Value> = m.sets.borrow().iter().flatten().cloned().collect();
-    for v in sets {
-        if let Some((_, selected, modified, _)) = crate::recordset::movements_flags(&v) {
-            if !selected {
-                if modified {
-                    return Err(HostError::not_implemented(
-                        "КоллекцияДвижений",
-                        "Записать: набор регистра сведений изменён без Записывать = Истина",
-                    )
-                    .into());
-                }
-                continue;
-            }
-            let again = m.written.borrow().iter().any(|w| match (w, &v) {
-                (Value::Object(a), Value::Object(b)) => std::rc::Rc::ptr_eq(a, b),
-                _ => false,
-            });
-            if again {
-                return Err(refuse_write("набор, уже записанный этим проведением").into());
-            }
-            crate::recordset::fix_recorder(ex, &v, crate::values::refs::ref_value(&m.app, r)?)?;
-            crate::recordset::write_set(ex, &v, true)?;
-            crate::recordset::movements_written(&v);
-            m.written.borrow_mut().push(v.clone());
+    for v in &sets {
+        let f = flags(v).ok_or_else(|| internal("a set of the movements"))?;
+        if !(if by_modified { f.modified } else { f.selected }) {
             continue;
         }
-        if let Some(set) = super::acc::of(&v) {
-            if !set.selected() {
-                continue;
-            }
+        txn.check().map_err(|e| e.host())?;
+        if let Some(set) = super::acc::of(v) {
             super::acc::store(ex, &m.app, &txn, set, r, true)?;
-            set.close();
-            m.written.borrow_mut().push(v.clone());
-            continue;
-        }
-        let Some(set) = set_of(&v) else { continue };
-        if !set.state.selected.get() {
-            continue;
-        }
-        if m.written
-            .borrow()
-            .iter()
-            .any(|w| set_of(w).is_some_and(|s| std::ptr::eq(s, set)))
-        {
-            return Err(refuse_write("набор, уже записанный этим проведением").into());
-        }
-        store(ex, &m.app, &txn, set, r, true)?;
-        set.state.selected.set(false);
-        set.state.modified.set(false);
-        set.state.by_document.set(false);
-        m.written.borrow_mut().push(v.clone());
-    }
-    Ok(())
-}
-
-pub(crate) fn posting_finish(
-    ex: &mut Execution,
-    inst: &ObjectInstance,
-    movements: &Value,
-) -> CallResult<Vec<Value>> {
-    let m = movements_of(movements)?;
-    if inst
-        .app
-        .model()
-        .obj(inst.obj)
-        .behavior
-        .register_records_writing
-        == crate::model::RecordsWriting::WriteModified
-    {
-        select_modified(inst, m)?;
-    }
-    for v in m.sets.borrow().iter().flatten() {
-        if let Some(set) = super::acc::of(v)
-            && set.modified()
-            && !set.selected()
-        {
-            let name = &inst.app.model().obj(set.obj()).name;
-            return Err(HostError::not_implemented(
-                &inst.type_name(),
-                &format!(
-                    "Записать: набор {name} изменён в ОбработкаПроведения без Записывать = Истина"
-                ),
-            )
-            .into());
-        }
-        let Some(set) = set_of(v) else { continue };
-        if set.state.modified.get() && !set.state.selected.get() {
-            let name = &inst.app.model().obj(set.obj).name;
-            return Err(HostError::not_implemented(
-                &inst.type_name(),
-                &format!(
-                    "Записать: набор {name} изменён в ОбработкаПроведения без Записывать = Истина"
-                ),
-            )
-            .into());
-        }
-    }
-    write_selected(ex, m)?;
-    if let Some(r) = m.r.get().filter(|r| reposting(*r)) {
-        let app = inst.app.clone();
-        let regs: Vec<ObjId> = {
-            let model = app.model();
-            model
-                .obj(inst.obj)
-                .behavior
-                .register_records
-                .iter()
-                .filter_map(|md| model.by_uuid(*md))
-                .collect()
-        };
-        let txn = CallTxn::of_call(ex).ok_or_else(|| internal("the posting outside a call"))?;
-        for reg in regs {
-            if app.model().obj(reg).kind == ObjKind::InformationRegister {
-                continue;
-            }
-            let wrote = m.written.borrow().iter().any(|w| {
-                set_of(w).is_some_and(|s| s.obj == reg)
-                    || super::acc::of(w).is_some_and(|s| s.obj() == reg)
-            });
-            let held = !wrote
-                && if app.model().obj(reg).kind == ObjKind::AccountingRegister {
-                    super::acc::has_records(ex, &app, &txn, reg, r)?
-                } else {
-                    has_records(ex, &app, &txn, reg, r)?
-                };
-            if held {
-                let name = &app.model().obj(reg).name;
-                return Err(HostError::not_implemented(
-                    &inst.type_name(),
-                    &format!("Записать: перепроведение без записи набора {name}"),
-                )
-                .into());
-            }
-        }
-    }
-    Ok(std::mem::take(&mut *m.written.borrow_mut()))
-}
-
-fn select_modified(inst: &ObjectInstance, m: &Movements) -> CallResult<()> {
-    let unchanged = |obj: ObjId| -> bsl_vm::CallError {
-        let name = &inst.app.model().obj(obj).name;
-        HostError::not_implemented(
-            &inst.type_name(),
-            &format!("Записать: набор {name} с Записывать = Истина без изменения (WriteModified)"),
-        )
-        .into()
-    };
-    for v in m.sets.borrow().iter().flatten() {
-        if let Some((obj, selected, modified, _)) = crate::recordset::movements_flags(v) {
-            if modified {
-                crate::recordset::movements_select(v);
-            } else if selected {
-                return Err(unchanged(obj));
-            }
-        } else if let Some(set) = super::acc::of(v) {
-            if set.modified() {
-                set.select();
-            } else if set.selected() {
-                return Err(unchanged(set.obj()));
-            }
+            set.wrote();
         } else if let Some(set) = set_of(v) {
-            if set.state.modified.get() {
-                set.state.selected.set(true);
-            } else if set.state.selected.get() {
-                return Err(unchanged(set.obj));
-            }
+            store(ex, &m.app, &txn, set, r, posting)?;
+            set.state.modified.set(false);
+        } else {
+            crate::recordset::fix_recorder(ex, v, crate::values::refs::ref_value(&m.app, r)?)?;
+            crate::recordset::write_set(ex, v, true)?;
+            crate::recordset::movements_modified_off(v);
         }
+        let known = m.written.borrow().iter().any(|w| match (w, v) {
+            (Value::Object(a), Value::Object(b)) => std::rc::Rc::ptr_eq(a, b),
+            _ => false,
+        });
+        if !known {
+            m.written.borrow_mut().push(v.clone());
+        }
+    }
+    if !by_modified {
+        unselect(&m.sets.borrow());
     }
     Ok(())
 }
 
-fn has_records(
-    ex: &mut Execution,
-    app: &Arc<Application>,
-    txn: &Rc<CallTxn>,
-    reg: ObjId,
-    r: RefValue,
-) -> CallResult<bool> {
-    let lay = layout(ex, app, reg, true, r)?;
-    let def = app.model().obj(reg);
-    let recorder_field = def
-        .fields
-        .iter()
-        .find(|f| f.std == Some(StdAttr::Recorder))
-        .ok_or_else(|| internal("a register without a recorder"))?;
-    let mut key = lay.area.clone();
-    key.push(to_field(
-        app,
-        recorder_field,
-        &crate::values::refs::ref_value(app, r)?,
-    )?);
-    let mut view = txn.view(&**app).map_err(|e| e.call_error(ex))?;
-    let found = view
-        .txn()
-        .range(
-            lay.table,
-            lay.by_recorder,
-            Bound::Included(key.as_slice()),
-            Bound::Included(key.as_slice()),
-            Direction::Forward,
+pub(crate) fn write_collection(ex: &mut Execution, m: &Movements) -> CallResult<()> {
+    let posting = m.posting.get();
+    if !posting && m.r.get().is_none() {
+        return Err(HostError::not_implemented(
+            "КоллекцияДвижений",
+            "Записать: движения нового документа",
         )
-        .and_then(|mut rows| rows.next().transpose().map(|r| r.is_some()));
-    found.map_err(|e| crate::read::store_error(&e).into())
+        .into());
+    }
+    let app = m.app.clone();
+    let txn = CallTxn::of_call(ex).ok_or_else(|| internal("the write of the movements"))?;
+    txn.check().map_err(|e| e.host())?;
+    let wrote = m.written.borrow().len();
+    txn.begin();
+    let ended = match write_by_rule(ex, m, posting) {
+        Ok(()) => crate::fo_version::commit(ex, &app, &txn),
+        Err(e) => {
+            m.written.borrow_mut().truncate(wrote);
+            let _ = txn.rollback(&*app);
+            Err(e)
+        }
+    };
+    if !posting {
+        m.written.borrow_mut().clear();
+    }
+    ended.map(|_| ())
+}
+
+pub(crate) fn posting_finish(ex: &mut Execution, movements: &Value) -> CallResult<Vec<Value>> {
+    let m = movements_of(movements)?;
+    write_by_rule(ex, m, true)?;
+    Ok(std::mem::take(&mut *m.written.borrow_mut()))
 }

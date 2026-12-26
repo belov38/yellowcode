@@ -72,6 +72,7 @@ pub struct Builder {
     total: u64,
     part_count: usize,
     poisoned: bool,
+    allow_empty: bool,
 }
 
 pub struct Spool {
@@ -189,7 +190,13 @@ impl Builder {
             total: 0,
             part_count: 0,
             poisoned: false,
+            allow_empty: false,
         })
+    }
+
+    pub fn allow_empty(mut self) -> Self {
+        self.allow_empty = true;
+        self
     }
 
     fn complete_pending(&mut self) -> Result<(), Error> {
@@ -406,7 +413,7 @@ impl Builder {
             return Err(Error::Invalid("staging previously failed"));
         }
         self.complete_pending()?;
-        if !self.names.contains("root") {
+        if !self.names.contains("root") && !(self.allow_empty && self.rows.is_empty()) {
             return Err(Error::Invalid("CONFIG has no root"));
         }
         self.file.flush()?;

@@ -36,7 +36,7 @@ pub enum Error {
     #[error("page map: {0}")]
     PageMap(#[from] bak_pagemap::Error),
     #[error(
-        "page {page} fails its checksum or torn-page check; that check was verified on pages of SQL Server 2014 and 2022 only, \
+        "page {page} fails its checksum or torn-page check; that check was verified on pages of SQL Server 2014, 2022 and 2025 only, \
          so on another version a good page may fail it: use --server to let SQL Server read the backup"
     )]
     Corrupt { page: u32 },
@@ -54,6 +54,8 @@ pub enum Error {
     },
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
+    #[error("unsupported compression: {0}")]
+    Compression(&'static str),
     #[error("unsupported type {type_name} of column {column}")]
     UnsupportedType { column: String, type_name: String },
     #[error("inconsistent database: {0}")]
@@ -86,6 +88,8 @@ pub enum Error {
     NotFound { schema: String, name: String },
 }
 
+pub const FIRST_FILE: u16 = 1;
+
 pub trait PageSource {
     fn read_page(
         &mut self,
@@ -94,6 +98,68 @@ pub trait PageSource {
     ) -> Result<Option<PageOrigin>, bak_pagemap::Error>;
     fn is_allocated(&mut self, page: u32) -> Result<bool, bak_pagemap::Error>;
     fn file_pages(&self) -> u64;
+    fn read_page_in(
+        &mut self,
+        file: u16,
+        page: u32,
+        out: &mut PageBytes,
+    ) -> Result<Option<PageOrigin>, bak_pagemap::Error> {
+        if file == FIRST_FILE {
+            self.read_page(page, out)
+        } else {
+            out.fill(0);
+            Ok(None)
+        }
+    }
+    fn is_allocated_in(&mut self, file: u16, page: u32) -> Result<bool, bak_pagemap::Error> {
+        if file == FIRST_FILE {
+            self.is_allocated(page)
+        } else {
+            Ok(false)
+        }
+    }
+    fn file_pages_in(&self, file: u16) -> u64 {
+        if file == FIRST_FILE {
+            self.file_pages()
+        } else {
+            0
+        }
+    }
+}
+
+impl<S: PageSource + ?Sized> PageSource for &mut S {
+    fn read_page(
+        &mut self,
+        page: u32,
+        out: &mut PageBytes,
+    ) -> Result<Option<PageOrigin>, bak_pagemap::Error> {
+        (**self).read_page(page, out)
+    }
+
+    fn is_allocated(&mut self, page: u32) -> Result<bool, bak_pagemap::Error> {
+        (**self).is_allocated(page)
+    }
+
+    fn file_pages(&self) -> u64 {
+        (**self).file_pages()
+    }
+
+    fn read_page_in(
+        &mut self,
+        file: u16,
+        page: u32,
+        out: &mut PageBytes,
+    ) -> Result<Option<PageOrigin>, bak_pagemap::Error> {
+        (**self).read_page_in(file, page, out)
+    }
+
+    fn is_allocated_in(&mut self, file: u16, page: u32) -> Result<bool, bak_pagemap::Error> {
+        (**self).is_allocated_in(file, page)
+    }
+
+    fn file_pages_in(&self, file: u16) -> u64 {
+        (**self).file_pages_in(file)
+    }
 }
 
 impl<R: Read + Seek> PageSource for PageMap<R> {
@@ -111,6 +177,23 @@ impl<R: Read + Seek> PageSource for PageMap<R> {
 
     fn file_pages(&self) -> u64 {
         PageMap::file_pages(self)
+    }
+
+    fn read_page_in(
+        &mut self,
+        file: u16,
+        page: u32,
+        out: &mut PageBytes,
+    ) -> Result<Option<PageOrigin>, bak_pagemap::Error> {
+        PageMap::read_page_in(self, file, page, out)
+    }
+
+    fn is_allocated_in(&mut self, file: u16, page: u32) -> Result<bool, bak_pagemap::Error> {
+        PageMap::is_allocated_in(self, file, page)
+    }
+
+    fn file_pages_in(&self, file: u16) -> u64 {
+        PageMap::file_pages_in(self, file)
     }
 }
 
@@ -326,10 +409,15 @@ impl Iterator for BitRuns<'_> {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct ReadSet {
+struct FileRuns {
     pages: PageRuns,
     region2: PageRuns,
     unprotected: PageRuns,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ReadSet {
+    files: BTreeMap<u16, FileRuns>,
     allocation_units: BTreeSet<i64>,
     objects: BTreeSet<i32>,
 }
@@ -339,15 +427,38 @@ impl ReadSet {
         ReadSet::default()
     }
 
+    fn file(&self, file: u16) -> Option<&FileRuns> {
+        self.files.get(&file)
+    }
+
     pub fn insert_page(&mut self, page: u32, from_region2: bool) -> Result<bool, Error> {
+        self.insert_page_in(FIRST_FILE, page, from_region2)
+    }
+
+    pub fn insert_page_in(
+        &mut self,
+        file: u16,
+        page: u32,
+        from_region2: bool,
+    ) -> Result<bool, Error> {
+        let runs = self.files.entry(file).or_default();
         if from_region2 {
-            self.region2.insert(page)?;
+            runs.region2.insert(page)?;
         }
-        self.pages.insert(page)
+        runs.pages.insert(page)
     }
 
     pub fn mark_unprotected(&mut self, page: u32) -> Result<(), Error> {
-        self.unprotected.insert(page).map(|_| ())
+        self.mark_unprotected_in(FIRST_FILE, page)
+    }
+
+    pub fn mark_unprotected_in(&mut self, file: u16, page: u32) -> Result<(), Error> {
+        self.files
+            .entry(file)
+            .or_default()
+            .unprotected
+            .insert(page)
+            .map(|_| ())
     }
 
     pub fn insert_allocation_unit(&mut self, auid: i64) -> Result<bool, Error> {
@@ -366,31 +477,70 @@ impl ReadSet {
     }
 
     pub fn contains_page(&self, page: u32) -> bool {
-        self.pages.contains(page)
+        self.contains_page_in(FIRST_FILE, page)
+    }
+
+    pub fn contains_page_in(&self, file: u16, page: u32) -> bool {
+        self.file(file)
+            .is_some_and(|runs| runs.pages.contains(page))
     }
 
     pub fn contains_region2_page(&self, page: u32) -> bool {
-        self.region2.contains(page)
+        self.contains_region2_page_in(FIRST_FILE, page)
+    }
+
+    pub fn contains_region2_page_in(&self, file: u16, page: u32) -> bool {
+        self.file(file)
+            .is_some_and(|runs| runs.region2.contains(page))
     }
 
     pub fn contains_unprotected_page(&self, page: u32) -> bool {
-        self.unprotected.contains(page)
+        self.file(FIRST_FILE)
+            .is_some_and(|runs| runs.unprotected.contains(page))
     }
 
     pub fn page_count(&self) -> u64 {
-        self.pages.count()
+        self.files.values().map(|runs| runs.pages.count()).sum()
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = u16> + '_ {
+        self.files.keys().copied()
     }
 
     pub fn page_ranges(&self) -> impl Iterator<Item = RangeInclusive<u32>> + '_ {
-        self.pages.ranges()
+        self.page_ranges_in(FIRST_FILE)
+    }
+
+    pub fn page_ranges_in(&self, file: u16) -> impl Iterator<Item = RangeInclusive<u32>> + '_ {
+        self.file(file)
+            .into_iter()
+            .flat_map(|runs| runs.pages.ranges())
     }
 
     pub fn region2_page_ranges(&self) -> impl Iterator<Item = RangeInclusive<u32>> + '_ {
-        self.region2.ranges()
+        self.region2_page_ranges_in(FIRST_FILE)
+    }
+
+    pub fn region2_page_ranges_in(
+        &self,
+        file: u16,
+    ) -> impl Iterator<Item = RangeInclusive<u32>> + '_ {
+        self.file(file)
+            .into_iter()
+            .flat_map(|runs| runs.region2.ranges())
     }
 
     pub fn unprotected_page_ranges(&self) -> impl Iterator<Item = RangeInclusive<u32>> + '_ {
-        self.unprotected.ranges()
+        self.unprotected_page_ranges_in(FIRST_FILE)
+    }
+
+    pub fn unprotected_page_ranges_in(
+        &self,
+        file: u16,
+    ) -> impl Iterator<Item = RangeInclusive<u32>> + '_ {
+        self.file(file)
+            .into_iter()
+            .flat_map(|runs| runs.unprotected.ranges())
     }
 
     pub fn allocation_units(&self) -> &BTreeSet<i64> {
@@ -407,7 +557,12 @@ fn pfs_page_of(page: u32) -> u32 {
     if base == 0 { 1 } else { base }
 }
 
-fn check_header(page: u32, bytes: &PageBytes, expected_types: &'static [u8]) -> Result<(), Error> {
+fn check_header(
+    file_asked: u16,
+    page: u32,
+    bytes: &PageBytes,
+    expected_types: &'static [u8],
+) -> Result<(), Error> {
     let bytes = bytes.as_slice();
     let (Some(version), Some(kind), Some(id), Some(file)) = (
         u8_at(bytes, 0),
@@ -426,7 +581,7 @@ fn check_header(page: u32, bytes: &PageBytes, expected_types: &'static [u8]) -> 
             what: "the page is not formatted (its header version is not 1)",
         });
     }
-    if id != page || file != 1 {
+    if id != page || file != file_asked {
         return Err(Error::WrongId {
             page,
             header_page: id,
@@ -447,7 +602,7 @@ pub struct PageReader<S: PageSource> {
     source: S,
     report: IntegrityReport,
     read_set: ReadSet,
-    pfs_verified: Vec<u32>,
+    pfs_verified: Vec<(u16, u32)>,
 }
 
 impl<S: PageSource> PageReader<S> {
@@ -466,7 +621,17 @@ impl<S: PageSource> PageReader<S> {
         expected_types: &'static [u8],
         out: &mut PageBytes,
     ) -> Result<Option<PageOrigin>, Error> {
-        let Some(origin) = self.source.read_page(page, out)? else {
+        self.read_in(FIRST_FILE, page, expected_types, out)
+    }
+
+    pub fn read_in(
+        &mut self,
+        file: u16,
+        page: u32,
+        expected_types: &'static [u8],
+        out: &mut PageBytes,
+    ) -> Result<Option<PageOrigin>, Error> {
+        let Some(origin) = self.source.read_page_in(file, page, out)? else {
             return Ok(None);
         };
         let integrity = page_integrity(out);
@@ -476,15 +641,15 @@ impl<S: PageSource> PageReader<S> {
         if matches!(integrity, Integrity::TornPage { .. }) {
             return Err(Error::Unsupported(TORN_PAGE_PROTECTION));
         }
-        check_header(page, out, expected_types)?;
+        check_header(file, page, out, expected_types)?;
         let new = self
             .read_set
-            .insert_page(page, origin == PageOrigin::Region2)?;
+            .insert_page_in(file, page, origin == PageOrigin::Region2)?;
         match integrity {
             Integrity::Checksum { .. } if new => self.report.checksum_verified += 1,
             Integrity::Unprotected if new => {
                 self.report.unprotected += 1;
-                self.read_set.mark_unprotected(page)?;
+                self.read_set.mark_unprotected_in(file, page)?;
             }
             Integrity::Checksum { .. } | Integrity::Unprotected => {}
             Integrity::TornPage { .. } | Integrity::InvalidProtection { .. } => {
@@ -495,30 +660,38 @@ impl<S: PageSource> PageReader<S> {
     }
 
     pub fn is_allocated(&mut self, page: u32) -> Result<bool, Error> {
-        if u64::from(page) >= self.source.file_pages() {
+        self.is_allocated_in(FIRST_FILE, page)
+    }
+
+    pub fn is_allocated_in(&mut self, file: u16, page: u32) -> Result<bool, Error> {
+        if u64::from(page) >= self.source.file_pages_in(file) {
             return Ok(false);
         }
-        let pfs = pfs_page_of(page);
+        let pfs = (file, pfs_page_of(page));
         if !self.pfs_verified.contains(&pfs) {
             self.verify_pfs(pfs)?;
         }
-        Ok(self.source.is_allocated(page)?)
+        Ok(self.source.is_allocated_in(file, page)?)
     }
 
-    fn verify_pfs(&mut self, pfs: u32) -> Result<(), Error> {
+    fn verify_pfs(&mut self, (file, pfs): (u16, u32)) -> Result<(), Error> {
         let mut bytes = [0_u8; PAGE_SIZE];
-        if self.read(pfs, &[TYPE_PFS], &mut bytes)?.is_none() {
+        if self.read_in(file, pfs, &[TYPE_PFS], &mut bytes)?.is_none() {
             return Err(Error::Inconsistent("a PFS page is not in the backup"));
         }
         if self.pfs_verified.len() >= PFS_CACHE {
             self.pfs_verified.remove(0);
         }
-        self.pfs_verified.push(pfs);
+        self.pfs_verified.push((file, pfs));
         Ok(())
     }
 
     pub fn file_pages(&self) -> u64 {
         self.source.file_pages()
+    }
+
+    pub fn file_pages_in(&self, file: u16) -> u64 {
+        self.source.file_pages_in(file)
     }
 
     pub fn integrity(&self) -> IntegrityReport {

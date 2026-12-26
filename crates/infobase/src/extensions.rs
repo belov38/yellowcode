@@ -12,7 +12,7 @@ mod source;
 mod zipped;
 use brace::Guid;
 pub use control::{Control, Stop, path_open_scratch};
-pub use logic::{ExtensionFacts, ExtensionLogic, Intercept, scan_intercepts};
+pub use logic::{ExtensionFacts, ExtensionLogic, Intercept, ROOT_KIND, scan_intercepts};
 use memory_budget::{BudgetError, BudgetedText, BudgetedVec, Category, MemoryBudget};
 use onecd::DateTime;
 pub use row::dt_generation;

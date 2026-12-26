@@ -5,10 +5,12 @@ use crate::{
     bak_bytes::{u8_at, u16_at, u32_at, u64_at},
     bak_checksum::PAGE_SIZE,
     bak_read::{Error, PageBytes, PageReader, PageSource, TYPE_TEXT_MIX, TYPE_TEXT_TREE},
-    bak_record::{HEADER_SIZE, PageHeader, RecordId, RecordKind},
+    bak_record::{HEADER_SIZE, PageHeader, PagePtr, RecordId, RecordKind},
     bak_table::{TableDef, UnitKind, UnitMap},
     bak_values::LobRoot,
 };
+
+pub(crate) const OVER_LIMIT: &str = "a large-object value is larger than the limit given for it";
 
 pub const MAX_LOB_BYTES: u64 = 2_147_483_647;
 pub const MAX_LOB_LEVEL: u16 = 3;
@@ -295,7 +297,7 @@ struct Walk<'a, S: PageSource> {
     written: u64,
     page: Box<PageBytes>,
     page_no: u32,
-    seen: HashSet<(u32, u16)>,
+    seen: HashSet<(u16, u32, u16)>,
     max_records: usize,
 }
 
@@ -331,7 +333,7 @@ impl<'a, S: PageSource> Walk<'a, S> {
 
 impl<S: PageSource> Walk<'_, S> {
     fn visit(&mut self, id: RecordId) -> Result<(), Error> {
-        if !self.seen.insert((id.page, id.slot)) {
+        if !self.seen.insert((id.file, id.page, id.slot)) {
             return Err(Error::Inconsistent(
                 "a large-object value leads to the same record twice",
             ));
@@ -345,25 +347,29 @@ impl<S: PageSource> Walk<'_, S> {
     }
 
     fn record(&mut self, id: RecordId) -> Result<Record, Error> {
-        if id.file != 1 {
-            return Err(Error::Unsupported(
-                "a large-object link into a file other than file 1",
+        if id.file == 0 {
+            return Err(Error::Inconsistent(
+                "a large-object link names no data file",
             ));
         }
         self.visit(id)?;
-        if !self.unit.contains(id.page) {
+        let at = PagePtr {
+            page: id.page,
+            file: id.file,
+        };
+        if !self.unit.contains_in(at) {
             return Err(Error::Inconsistent(
                 "a large-object link leads to a page outside the allocation unit that holds this kind of value",
             ));
         }
-        if !self.reader.is_allocated(id.page)? {
+        if !self.reader.is_allocated_in(id.file, id.page)? {
             return Err(Error::Inconsistent(
                 "a large-object link leads to a page that is not allocated",
             ));
         }
         if self
             .reader
-            .read(id.page, LOB_PAGES, &mut self.page)?
+            .read_in(id.file, id.page, LOB_PAGES, &mut self.page)?
             .is_none()
         {
             return Err(Error::Inconsistent(
@@ -381,9 +387,7 @@ impl<S: PageSource> Walk<'_, S> {
             ));
         }
         if total > self.limit {
-            return Err(Error::Limit(
-                "a large-object value is larger than the limit given for it",
-            ));
+            return Err(Error::Limit(OVER_LIMIT));
         }
         Ok(())
     }
@@ -399,9 +403,7 @@ impl<S: PageSource> Walk<'_, S> {
             .checked_add(len)
             .is_none_or(|total| total > self.limit)
         {
-            return Err(Error::Limit(
-                "a large-object value is larger than the limit given for it",
-            ));
+            return Err(Error::Limit(OVER_LIMIT));
         }
         self.sink.write_all(bytes).map_err(Error::Sink)?;
         self.written += len;

@@ -3,6 +3,15 @@ use crate::source::Row;
 use query_ir::{ExecError, QValue, RuntimeError};
 use query_syntax::{MsgId, QueryError};
 
+pub(crate) fn denied() -> ExecError {
+    ExecError::Rights(RuntimeError {
+        chain: vec![
+            QueryError::new(MsgId::SELECT_ERROR_RUNTIMEERROR, None),
+            QueryError::new(MsgId::DBERROR_ACCESSDENIED, None),
+        ],
+    })
+}
+
 pub(crate) struct CheckAccess<'a> {
     input: BoxOp<'a>,
     signal: u16,
@@ -23,12 +32,7 @@ impl<'a> Op<'a> for CheckAccess<'a> {
             match row.get(usize::from(self.signal)) {
                 Some(QValue::Bool(true) | QValue::Null) => {}
                 Some(QValue::Bool(false)) => {
-                    return Err(ExecError::Rights(RuntimeError {
-                        chain: vec![
-                            QueryError::new(MsgId::SELECT_ERROR_RUNTIMEERROR, None),
-                            QueryError::new(MsgId::DBERROR_ACCESSDENIED, None),
-                        ],
-                    }));
+                    return Err(denied());
                 }
                 _ => return Err(super::fatal("invalid hidden access signal")),
             }

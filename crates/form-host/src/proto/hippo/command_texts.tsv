@@ -529,3 +529,10 @@ mngbase:IDS_FIELDCMD_MOXELINSERT_85	Вставить ячейки
 mngbase:IDS_FIELDCMD_MOXELSAVEASDESCR	Сохранить документ в новый файл
 mngbase:IDS_FIELDCMD_MOXELSELECTALL	Выделить все
 mngbase:IDS_FIELDCMD_MOXELSELECTALLDESCR	Выбрать весь документ
+mngbase:IDS_GRIDCMD_UNSELECTALL	Снять выделение
+mngbase:IDS_GRIDCMD_UNSELECTALLDESCR	Снять выделение со всех строк
+mngbase:IDS_NO	Нет
+mngbase:IDS_ABORT	Прервать
+mngbase:IDS_RETRY	Повторить
+mngbase:IDS_YES	Да
+mngbase:IDS_IGNORE	Пропустить

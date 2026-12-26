@@ -1,10 +1,11 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, btree_map};
+use std::collections::BTreeMap;
 
 use bsl_prim::BslDate;
-use query_ir::lower::SliceL;
+use query_ir::lower::{SliceL, SliceOrder};
 use query_ir::{ExecError, QValue};
 
+use super::dbeng_hash::{hash_field, list_order};
 use super::{BoxOp, Cx, Op, eval};
 use crate::key::Key;
 use crate::model::{keys_model, row_cap_model, vec_block};
@@ -20,6 +21,10 @@ struct Group {
     rows: Vec<Row>,
     bytes: u64,
     key_bytes: u64,
+    period: i64,
+    place: u64,
+    line: Option<(Recorder, i64)>,
+    hash: Option<u32>,
 }
 
 pub struct Slice {
@@ -27,7 +32,7 @@ pub struct Slice {
     input: Plan,
     totals: Option<Plan>,
     observation: Option<crate::observe::RegisterObservation>,
-    out: Option<btree_map::IntoValues<Vec<Key>, Group>>,
+    out: Option<std::vec::IntoIter<Group>>,
     rows: std::vec::IntoIter<Row>,
     held: u64,
     rows_extra: u64,
@@ -86,8 +91,10 @@ impl Slice {
         if settings.slice_using == Some(false) {
             return Err(super::register::totals_off());
         }
-        let use_totals =
-            boundary.is_none() && settings.slice_using != Some(false) && self.totals.is_some();
+        let no_period = bound
+            .as_ref()
+            .is_none_or(|b| matches!(b, QValue::Undefined));
+        let use_totals = no_period && settings.slice_using != Some(false) && self.totals.is_some();
         let mut selected = if use_totals {
             self.totals.take().unwrap_or(Plan::Empty)
         } else {
@@ -98,6 +105,7 @@ impl Slice {
         }
         let mut input: BoxOp<'a> = plan::build(&selected);
         let mut groups: BTreeMap<Vec<Key>, Group> = BTreeMap::new();
+        let mut place = 0u64;
         let result =
             (|| -> Result<(), ExecError> {
                 while let Some(row) = input.next(cx)? {
@@ -116,6 +124,7 @@ impl Slice {
                         .recorder
                         .and_then(|i| recorder(row.get(usize::from(i))));
                     let position = (date.ticks(), rec);
+                    place = place.saturating_add(1);
                     if let Some((d, r, include)) = boundary {
                         let cmp = if r.is_some() && self.step.recorder.is_some() {
                             position.cmp(&(d.ticks(), r))
@@ -144,8 +153,11 @@ impl Slice {
                         )?);
                     }
                     let bytes = row_cap_model(&row).saturating_add(128);
+                    let line = line_of(self.step.order.as_ref(), &row);
                     match groups.get_mut(&key) {
                         Some(group) => {
+                            group.period = group.period.min(position.0);
+                            group.line = group.line.min(line);
                             let cmp = position.cmp(&group.position);
                             let better = if self.step.first {
                                 cmp == Ordering::Less
@@ -171,6 +183,7 @@ impl Slice {
                             let growth = key_bytes.saturating_add(bytes);
                             cx.mem.grow(growth)?;
                             self.held = self.held.saturating_add(growth);
+                            let hash = self.step.order.as_ref().and_then(|o| hash_of(o, &row, cx));
                             groups.insert(
                                 key,
                                 Group {
@@ -178,6 +191,10 @@ impl Slice {
                                     rows: vec![row],
                                     bytes,
                                     key_bytes,
+                                    period: position.0,
+                                    place,
+                                    line,
+                                    hash,
                                 },
                             );
                         }
@@ -204,9 +221,86 @@ impl Slice {
                 stage: "Q5d",
             });
         }
-        self.out = Some(groups.into_values());
+        let count = vec_block(groups.len(), std::mem::size_of::<Group>()).saturating_mul(2);
+        cx.mem.grow(count)?;
+        self.held = self.held.saturating_add(count);
+        let groups: Vec<Group> = groups.into_values().collect();
+        let groups = match self.step.order.as_ref() {
+            Some(order) if !(no_period && order.kept) => {
+                ordered(groups, order, boundary.is_some(), use_totals, cx)?
+            }
+            _ => groups,
+        };
+        self.out = Some(groups.into_iter());
         Ok(())
     }
+}
+
+fn line_of(order: Option<&SliceOrder>, row: &Row) -> Option<(Recorder, i64)> {
+    let (rec, line) = order?.position?;
+    let number = match row.get(usize::from(line)) {
+        Some(QValue::Number(n)) => n.trunc_to_i64_saturating(),
+        _ => return None,
+    };
+    Some((recorder(row.get(usize::from(rec)))?, number))
+}
+
+fn hash_of(order: &SliceOrder, row: &Row, cx: &Cx<'_>) -> Option<u32> {
+    let table = cx.src.map().table(order.table);
+    order.dimensions.iter().try_fold(0u32, |h, (at, field)| {
+        hash_field(h, table, *field, row.get(usize::from(*at))?)
+    })
+}
+
+fn apart(hashes: &[u32]) -> bool {
+    let mut used = [0u64; 16];
+    hashes.len() <= 1024
+        && hashes.iter().all(|h| {
+            let bucket = h & 1023;
+            let bit = 1u64 << (bucket & 63);
+            used.get_mut((bucket >> 6) as usize).is_some_and(|word| {
+                let free = *word & bit == 0;
+                *word |= bit;
+                free
+            })
+        })
+}
+
+fn ordered(
+    mut groups: Vec<Group>,
+    order: &SliceOrder,
+    bounded: bool,
+    totals: bool,
+    cx: &Cx<'_>,
+) -> Result<Vec<Group>, ExecError> {
+    if !order.by_dimensions {
+        if totals {
+            if !order.separated && !order.sought {
+                groups.sort_by_key(|g| g.place);
+            }
+        } else if bounded || order.by_period || (order.separated && order.position.is_none()) {
+            groups.sort_by_key(|g| g.period);
+        } else if order.separated {
+            groups.sort_by_key(|g| g.line);
+        } else {
+            groups.sort_by_key(|g| g.place);
+        }
+    }
+    if totals {
+        return Ok(groups);
+    }
+    let Some(hashes) = groups.iter().map(|g| g.hash).collect::<Option<Vec<u32>>>() else {
+        return Ok(groups);
+    };
+    if apart(&hashes) {
+        return Ok(groups);
+    }
+    let list = list_order(&hashes, &cx.mem)?;
+    let mut from: Vec<Option<Group>> = groups.into_iter().map(Some).collect();
+    Ok(list
+        .into_iter()
+        .filter_map(|i| from.get_mut(i).and_then(Option::take))
+        .collect())
 }
 impl<'a> Op<'a> for Slice {
     fn next(&mut self, cx: &mut Cx<'a>) -> Result<Option<Row>, ExecError> {

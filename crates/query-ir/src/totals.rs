@@ -1,6 +1,7 @@
 use ibschema::storage::{FieldId, TableId};
 use query_syntax::Kw;
 use query_syntax::ast::CmpOp;
+use std::borrow::Cow;
 
 use crate::ir::Expr;
 use crate::schema::{QFieldId, QTableId};
@@ -21,6 +22,7 @@ pub struct TotalsSpec {
     pub aggs: Vec<AggSpec>,
     pub items: Vec<(TotalsExpr, usize)>,
     pub order: Vec<OrderKey>,
+    pub types: Option<std::sync::Arc<crate::value::type_order::TypeNumbers>>,
 }
 
 impl TotalsSpec {
@@ -50,6 +52,7 @@ impl TotalsSpec {
             aggs,
             items,
             order,
+            types: self.types.clone(),
         })
     }
 }
@@ -68,6 +71,7 @@ pub struct PointSpec {
 pub struct DependentSpec {
     pub column: usize,
     pub hier: Option<HierDepSpec>,
+    pub by_value: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +100,26 @@ pub enum HierFieldTransform {
     InvertBool,
     NonZeroUuid,
     RefSelf,
+    SysEnum(crate::schema::StoredEnum),
+}
+
+impl HierFieldTransform {
+    pub fn value<'v>(&self, raw: &'v QValue) -> Cow<'v, QValue> {
+        match self {
+            HierFieldTransform::Identity | HierFieldTransform::RefSelf => Cow::Borrowed(raw),
+            HierFieldTransform::InvertBool => Cow::Owned(match raw {
+                QValue::Bool(b) => QValue::Bool(!*b),
+                _ => QValue::Null,
+            }),
+            HierFieldTransform::NonZeroUuid => Cow::Owned(match raw {
+                QValue::Null => QValue::Null,
+                QValue::Binary(bytes) => QValue::Bool(bytes.as_ref() != [0u8; 16].as_slice()),
+                QValue::Uuid(bytes) => QValue::Bool(*bytes != [0u8; 16]),
+                _ => QValue::Bool(true),
+            }),
+            HierFieldTransform::SysEnum(stored) => Cow::Owned(stored.value(raw)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +143,32 @@ pub struct HierTableSpec {
     pub id: FieldId,
     pub parent: FieldId,
     pub folder: Option<FieldId>,
-    pub keys: Vec<Option<(FieldId, bool)>>,
+    pub keys: Vec<Option<HierKey>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HierKey {
+    pub field: FieldId,
+    pub transform: HierFieldTransform,
+    pub not: bool,
+}
+
+impl HierKey {
+    pub fn plain(field: FieldId) -> HierKey {
+        HierKey {
+            field,
+            transform: HierFieldTransform::Identity,
+            not: false,
+        }
+    }
+
+    pub fn value<'v>(&self, raw: &'v QValue) -> Cow<'v, QValue> {
+        let value = self.transform.value(raw);
+        match (self.not, value.as_ref()) {
+            (true, QValue::Bool(b)) => Cow::Owned(QValue::Bool(!*b)),
+            _ => value,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +479,7 @@ pub struct TotalsS {
     pub aggs: Vec<AggSpec>,
     pub items: Vec<(TotalsExpr, usize)>,
     pub order: Vec<OrderKey>,
+    pub type_keys: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -446,6 +496,7 @@ pub struct PointS {
 pub struct DependentS {
     pub column: usize,
     pub hier: Option<HierDepS>,
+    pub by_value: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

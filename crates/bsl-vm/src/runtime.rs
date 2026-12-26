@@ -103,6 +103,7 @@ impl Runtime {
             reuse: None,
             request_reuse: crate::reuse::RequestReuse::default(),
             client_reuse: false,
+            caller_safe_mode: false,
             retained_check: None,
             retained_dirty: false,
             retained_workspace: crate::RetainedWorkspace::default(),
@@ -199,6 +200,7 @@ pub struct Execution {
     pub(crate) reuse: Option<ReuseStore>,
     pub(crate) request_reuse: crate::reuse::RequestReuse,
     pub(crate) client_reuse: bool,
+    pub(crate) caller_safe_mode: bool,
     pub(crate) retained_check: Option<RetainedCheck>,
     pub(crate) retained_dirty: bool,
     retained_workspace: crate::RetainedWorkspace,
@@ -284,6 +286,10 @@ impl Execution {
 
     pub fn set_client_reuse(&mut self, on: bool) {
         self.client_reuse = on;
+    }
+
+    pub fn set_caller_safe_mode(&mut self, on: bool) {
+        self.caller_safe_mode = on;
     }
 
     pub fn attach_reuse(&mut self, s: ReuseStore) {

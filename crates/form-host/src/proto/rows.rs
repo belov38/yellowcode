@@ -494,6 +494,7 @@ struct Shape {
     main_field: String,
     manual: bool,
     own_columns: Vec<String>,
+    unseen: Vec<String>,
     appearance: Vec<super::dlist::CellAppearance>,
     cas: std::cell::RefCell<Vec<usize>>,
     doc_pictures: std::cell::RefCell<Vec<DocPicture>>,
@@ -523,6 +524,12 @@ struct Shape {
     char_values: std::cell::RefCell<HashMap<(String, String), Vec<Value>>>,
     char_read: std::cell::RefCell<std::collections::HashSet<String>>,
     char_cas: std::cell::RefCell<Vec<String>>,
+}
+
+impl Shape {
+    fn items_hierarchy(&self) -> bool {
+        self.catalog && self.hierarchical && !self.part_attrs.iter().any(|(a, _)| *a == "folder")
+    }
 }
 
 pub(crate) struct OnGet {
@@ -1264,7 +1271,7 @@ pub(crate) fn first_row_picture(folders: bool) -> String {
 }
 
 pub(crate) fn row_picture_path(form_text: &str, list: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(form_text).ok()?;
+    let doc = xml_tree::parse(form_text).ok()?;
     doc.descendants()
         .filter(|n| n.tag_name().name() == "Table")
         .filter(|n| {
@@ -1449,11 +1456,6 @@ fn shape(
             }
         };
     let owners = owner_clsids(cfg, o)?;
-    if !owners.is_empty() && t.hierarchical {
-        return Err(unobserved(
-            "the rows of a list of a hierarchical catalog with owners",
-        ));
-    }
     if matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes) {
         fields.push(service(
             "Ref",
@@ -1590,11 +1592,6 @@ fn shape(
         }
         MdKind::Catalog => {
             let items_hierarchy = text_prop(o, "HierarchyType") == Some("HierarchyOfItems");
-            if !owners.is_empty() {
-                return Err(unobserved(
-                    "the rows of a list of a hierarchical catalog with owners",
-                ));
-            }
             if with_parent {
                 fields.push(service(
                     "Parent",
@@ -1671,6 +1668,7 @@ fn shape(
                 &[
                     "Description",
                     "Code",
+                    "Owner",
                     "DeletionMark",
                     "Parent",
                     "Predefined",
@@ -1685,6 +1683,9 @@ fn shape(
             }
             if with_parent {
                 a.push(("parent", "Родитель".to_string()));
+            }
+            if !owners.is_empty() {
+                a.push(("owner", "Владелец".to_string()));
             }
             if picture {
                 a.push(("image", "StandardRowPicture".to_string()));
@@ -3497,6 +3498,7 @@ fn shape(
         main_field,
         manual: false,
         own_columns: Vec::new(),
+        unseen: Vec::new(),
         appearance,
         cas: Default::default(),
         doc_pictures: Default::default(),
@@ -3904,7 +3906,7 @@ impl ResultTable {
         let mut i = 0usize;
         while self.next(ex)? {
             let v = ex.index_get(&self.sel, col_idx).map_err(code)?;
-            if matches_search(ex, matcher, &v, &mut ref_cache) {
+            if matches_search(ex, matcher, &v, &mut ref_cache)? {
                 matched.push(i);
             }
             i += 1;
@@ -3923,6 +3925,17 @@ fn simple_order_col(order: &str) -> Option<&str> {
         return None;
     }
     Some(col)
+}
+
+fn sorted_col<'a>(t: &MainTable, col: &'a str) -> &'a str {
+    let o = &t.object;
+    let chart = o.kind == MdKind::ChartOfAccounts
+        && matches!(o.prop("AutoOrderByCode"), Some(MdValue::Bool(true)))
+        && t.standard.iter().any(|(en, _)| *en == "Order");
+    match chart && bsl_prim::fold_name(col) == bsl_prim::fold_name("Код") {
+        true => "Порядок",
+        false => col,
+    }
 }
 
 fn ref_type_ru(t: &MainTable) -> Option<String> {
@@ -4116,14 +4129,14 @@ fn build_search_pushdown(
                         Value::Bool(true)
                     ) {
                         let v = ex.index_get(&sel, &zero).map_err(code)?;
-                        if matches_search(ex, matcher, &v, &mut ref_cache) {
+                        if matches_search(ex, matcher, &v, &mut ref_cache)? {
                             matched_refs.push(v);
                             if matched_refs.len() > MAX_REF_IN_LIST {
                                 return Ok(None);
                             }
                         }
                     }
-                    if matches_search(ex, matcher, &Value::from(""), &mut ref_cache)
+                    if matches_search(ex, matcher, &Value::from(""), &mut ref_cache)?
                         && let Ok(empty_ref) = super::call::xml_value(
                             ex,
                             &format!("{ref_prefix}.{}", target.name),
@@ -4191,8 +4204,14 @@ fn build_list_where(
     extra_conds: &[String],
     extra_params: &[(String, Value)],
 ) -> Result<(String, Vec<(String, Value)>), QueryError> {
-    let mut conds: Vec<String> = Vec::new();
+    let mut filter: Vec<(String, bool)> = Vec::new();
     let mut params: Vec<(String, Value)> = s.data_params.clone();
+    let owner_col = s
+        .part_attrs
+        .iter()
+        .find(|(a, _)| *a == "owner")
+        .map(|(_, c)| format!("Т.{c}"));
+    let of_owner = |col: &str| owner_col.as_deref() == Some(col);
     for (i, (field, ty, val)) in open_filter.iter().enumerate() {
         let col = t
             .fields
@@ -4208,11 +4227,35 @@ fn build_list_where(
             .ok_or_else(|| unobserved(format!("the filter field {field} of {}", t.object.name)))?;
         let pname = unique_query_param(&params, &format!("Ф{i}"));
         let v = super::query::param_value(ex, ty, val)?;
-        conds.push(format!("Т.{col} = &{pname}"));
+        let col = format!("Т.{col}");
+        filter.push((format!("{col} = &{pname}"), of_owner(&col)));
         params.push((pname, v));
     }
-    let user = user_filter_where(ex, t, &s.user_filter, &mut params)?;
-    conds.extend(user);
+    let mut top = Vec::new();
+    top_filter_nodes(&s.user_filter, &mut top);
+    for n in top {
+        let owner = match n {
+            FilterNode::Item {
+                field, comparison, ..
+            } => {
+                matches!(
+                    comparison.as_str(),
+                    "Equal"
+                        | "NotEqual"
+                        | "InList"
+                        | "NotInList"
+                        | "InListByHierarchy"
+                        | "NotInListByHierarchy"
+                ) && of_owner(&filter_column(t, field)?)
+            }
+            _ => false,
+        };
+        for c in user_filter_where(ex, t, std::slice::from_ref(n), &mut params)? {
+            filter.push((c, owner));
+        }
+    }
+    let folders = s.with_parent && s.part_attrs.iter().any(|(a, _)| *a == "folder");
+    let mut conds = with_folders(filter, folders);
     conds.extend(extra_conds.iter().cloned());
     params.extend(extra_params.iter().cloned());
     if let Some((start, end)) = s.period {
@@ -4294,7 +4337,7 @@ fn exec_list_table_with(
         )
         .map_err(code)?;
     }
-    let result = match ex.call_method(&q, "Выполнить", &mut [], true).map_err(code) {
+    let result = match super::dlist::execute(ex, &q) {
         Ok(r) => r,
         Err(QueryError::Code(msg))
             if s.own_allowed && msg.contains("P6-RecordLevelRestriction") =>
@@ -4594,33 +4637,14 @@ fn date_ticks(v: &Value) -> i128 {
     }
 }
 
-fn account_type_index(ex: &mut Execution, v: &Value) -> Result<i128, QueryError> {
-    if let Value::Number(n) = v {
-        return Ok(match n.to_string().as_str() {
-            "0" => 0,
-            "1" => 1,
-            _ => 2,
-        });
-    }
+fn account_type_index(v: &Value) -> Result<i128, QueryError> {
     if matches!(v, Value::Undefined | Value::Null) {
         return Ok(2);
     }
-    let text = xml_text(ex, v).or_else(|_| {
-        ex.call_global("Строка", &mut [Arg::Val(v.clone())])
-            .map(|x| match x {
-                Value::String(s) => s.to_string_lossy(),
-                _ => String::new(),
-            })
-            .map_err(|e| QueryError::Code(super::exc_text(&e)))
-    })?;
-    match text.trim() {
-        "Active" | "Активный" => Ok(0),
-        "Passive" | "Пассивный" => Ok(1),
-        "ActivePassive" | "АктивноПассивный" | "Активно-пассивный" => {
-            Ok(2)
-        }
-        other => Err(unobserved(format!("AccountType value {other} in a list"))),
-    }
+    bsl_stdlib::enums::as_enum_value(v)
+        .filter(|e| platform_catalog::catalog().find_type("AccountType") == Some(e.type_idx()))
+        .map(|e| i128::from(e.ordinal()))
+        .ok_or_else(|| unobserved("a value of another type in the column of AccountType"))
 }
 
 fn value_clsid(
@@ -4725,7 +4749,7 @@ fn plain_cell(
         Cell::Num => vec![int(CODE_NUM), number_atom(v)],
         Cell::Date => vec![int(CODE_DATE), int(date_ticks(v))],
         Cell::AccountType => {
-            let idx = account_type_index(ex, v)?;
+            let idx = account_type_index(v)?;
             vec![int(CODE_REF), guid(CLSID_ACCOUNT_TYPE)?, int(idx)]
         }
         Cell::AccountingRecordType => {
@@ -4863,15 +4887,10 @@ fn push_ref(
     }
 }
 
-fn presentations(ex: &mut Execution, values: &[Value]) -> Vec<String> {
+fn presentations(ex: &mut Execution, values: &[Value]) -> Result<Vec<String>, QueryError> {
     values
         .iter()
-        .map(
-            |v| match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
-                Ok(Value::String(x)) => x.to_string_lossy(),
-                _ => String::new(),
-            },
-        )
+        .map(|v| super::query::presentation_or_error(ex, v))
         .collect()
 }
 
@@ -5351,7 +5370,7 @@ fn row_cells(
                 let n = match kind {
                     Some(kind) => {
                         let values = char_values_of(ex, s, row, kind)?.unwrap_or_default();
-                        let text = presentations(ex, &values).join(", ");
+                        let text = presentations(ex, &values)?.join(", ");
                         char_cas_number(&s.char_cas, text)
                     }
                     None => 0,
@@ -5493,12 +5512,65 @@ pub(crate) struct ListRef {
     pub(crate) user_filter: std::cell::RefCell<Vec<FilterNode>>,
     pub(crate) user_settings_xml: std::cell::RefCell<Option<String>>,
     pub(crate) variant_xml: std::cell::RefCell<Option<String>>,
+    pub(crate) sent_settings: std::cell::RefCell<Option<String>>,
+    pub(crate) written: std::cell::RefCell<Option<Vec<u8>>>,
     pub(crate) sent_version: std::cell::Cell<Option<u32>>,
     pub(crate) from_pool: bool,
     pub(crate) chars: Vec<super::dlist::CharColumn>,
     pub(crate) code_query: std::cell::RefCell<Option<String>>,
     pub(crate) opened_flat: bool,
     pub(crate) opened_tree: bool,
+}
+
+impl ListRef {
+    pub(crate) fn flat_without_owner(
+        &self,
+        cfg: &Configuration,
+        t: &MainTable,
+    ) -> Result<bool, QueryError> {
+        if !t.hierarchical || owner_clsids(cfg, t.object)?.is_empty() {
+            return Ok(false);
+        }
+        let own = t.own.as_ref().and_then(|o| o.owner.as_ref());
+        let is_owner = |f: &str| f == "Владелец" || f == "Owner" || own.is_some_and(|o| o.col == f);
+        let user = self.user_filter.borrow();
+        let mut top = Vec::new();
+        top_filter_nodes(&user, &mut top);
+        Ok(!self.open_filter.iter().any(|(f, _, _)| is_owner(f))
+            && !top
+                .iter()
+                .any(|n| matches!(n, FilterNode::Item { field, .. } if is_owner(field))))
+    }
+}
+
+fn top_filter_nodes<'n>(nodes: &'n [FilterNode], out: &mut Vec<&'n FilterNode>) {
+    for n in nodes {
+        match n {
+            FilterNode::Fixed(items) | FilterNode::Settings(items) => top_filter_nodes(items, out),
+            n => out.push(n),
+        }
+    }
+}
+
+fn with_folders(conds: Vec<(String, bool)>, folders: bool) -> Vec<String> {
+    if !folders || conds.is_empty() {
+        return conds.into_iter().map(|(c, _)| c).collect();
+    }
+    let mut owner = None;
+    let mut others = Vec::new();
+    for (c, of_owner) in conds {
+        if of_owner && owner.is_none() {
+            owner = Some(c);
+        } else {
+            others.push(c);
+        }
+    }
+    let mut out = Vec::new();
+    if !others.is_empty() {
+        out.push(format!("({} ИЛИ Т.ЭтоГруппа)", others.join(" И ")));
+    }
+    out.extend(owner);
+    out
 }
 
 fn list_table<'c>(
@@ -5629,11 +5701,11 @@ fn write_part(
     let a: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     open(out, tag, &a, false);
     if descr {
-        if s.catalog && s.hierarchical {
+        if s.catalog && s.hierarchical && !s.items_hierarchy() {
             let mut fu: Vec<(String, &str)> = Vec::new();
             for f in s.fields.iter().filter(|f| !f.service) {
                 if s.manual {
-                    if f.en == f.ru {
+                    if f.en == f.ru && !s.unseen.contains(&f.ru) {
                         let own = s.own_columns.contains(&f.ru);
                         fu.push((f.ru.clone(), if own { "0" } else { "2" }));
                     }
@@ -6106,10 +6178,7 @@ fn write_tail(
             s.key_column.as_deref().and_then(|c| col(&r.cells, c)),
         ) {
             let k = k.clone();
-            let pr = match ex.call_global("Строка", &mut [Arg::Val(k)]) {
-                Ok(Value::String(x)) => x.to_string_lossy(),
-                _ => String::new(),
-            };
+            let pr = super::query::presentation_or_error(ex, &k)?;
             refs.push((id.clone(), pr));
         }
     }
@@ -6129,10 +6198,7 @@ fn write_tail(
             .find_map(|r| col(&r.cells, "Родитель"))
     {
         let v = v.clone();
-        let pr = match ex.call_global("Строка", &mut [Arg::Val(v)]) {
-            Ok(Value::String(x)) => x.to_string_lossy(),
-            _ => String::new(),
-        };
+        let pr = super::query::presentation_or_error(ex, &v)?;
         refs.push((parent.to_lowercase(), pr));
     }
     let chart = s.source.starts_with("ПланВидовХарактеристик.");
@@ -6208,10 +6274,7 @@ fn write_tail(
                 let Some(id) = ref_uuid(ex, cfg, clsid, &v)? else {
                     continue;
                 };
-                let pr = match ex.call_global("Строка", &mut [Arg::Val(v)]) {
-                    Ok(Value::String(x)) => x.to_string_lossy(),
-                    _ => String::new(),
-                };
+                let pr = super::query::presentation_or_error(ex, &v)?;
                 match items.iter_mut().find(|(k, _)| k == clsid) {
                     Some((_, list)) => {
                         if !list.iter().any(|(i, _)| *i == id) {
@@ -6252,7 +6315,7 @@ fn write_tail(
                     let Some(id) = ref_uuid(ex, cfg, &clsid, &v)? else {
                         continue;
                     };
-                    let pr = presentations(ex, std::slice::from_ref(&v)).remove(0);
+                    let pr = super::query::presentation_or_error(ex, &v)?;
                     push_ref(&mut items, clsid, id, pr);
                 }
             }
@@ -6321,7 +6384,7 @@ pub(crate) fn output_rows(
     }
     let cfg: &Configuration = &app.model().config;
     let t = list_table(ex, cfg, l)?;
-    let flat = t.hierarchical && source == Some(0);
+    let flat = t.hierarchical && (source == Some(0) || l.flat_without_owner(cfg, &t)?);
     let mut s = shape(
         cfg,
         &t,
@@ -6386,10 +6449,7 @@ pub(crate) fn output_rows(
             let (text, app_col) = match col_kind {
                 OutputCol::Column(c) => {
                     let v = col(&r.cells, c).cloned().unwrap_or(Value::Undefined);
-                    let text = match ex.call_global("Строка", &mut [Arg::Val(v)]) {
-                        Ok(Value::String(t)) => t.to_string_lossy(),
-                        _ => String::new(),
-                    };
+                    let text = super::query::presentation_or_error(ex, &v)?;
                     (text, c.as_str())
                 }
                 OutputCol::DocType { clsids, titles } => {
@@ -6529,6 +6589,7 @@ pub(crate) fn write_dsfd(
 ) -> Result<Option<String>, QueryError> {
     let cfg: &Configuration = &app.model().config;
     let t = list_table(ex, cfg, l)?;
+    let flat = flat || l.flat_without_owner(cfg, &t)?;
     let mut s = shape(
         cfg,
         &t,
@@ -6605,7 +6666,7 @@ pub(crate) fn write_dsfd(
             ),
             ("level", p.level),
         ];
-        if t.object.kind == MdKind::ChartOfAccounts {
+        if t.object.kind == MdKind::ChartOfAccounts || s.items_hierarchy() {
             a.push(("hierarhy", "true"));
         }
         if s.catalog
@@ -6673,6 +6734,7 @@ fn write_dsfd_main_grouped(
         main_field: s.main_field.clone(),
         manual: s.manual,
         own_columns: s.own_columns.clone(),
+        unseen: s.unseen.clone(),
         appearance: s.appearance.clone(),
         cas: std::cell::RefCell::new(Vec::new()),
         doc_pictures: std::cell::RefCell::new(Vec::new()),
@@ -6856,7 +6918,7 @@ fn first_portion(
         ),
         ("level", p.level),
     ];
-    if t.object.kind == MdKind::ChartOfAccounts {
+    if t.object.kind == MdKind::ChartOfAccounts || s.items_hierarchy() {
         a.push(("hierarhy", "true"));
     }
     if s.catalog
@@ -7119,6 +7181,7 @@ pub(crate) enum FilterNode {
         items: Vec<FilterNode>,
     },
     Fixed(Vec<FilterNode>),
+    Settings(Vec<FilterNode>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7127,6 +7190,12 @@ pub(crate) enum FilterValue {
     One(String, String),
     List(Vec<(String, String)>),
     Field(String),
+}
+
+fn user_settings_text(n: roxmltree::Node) -> Option<String> {
+    n.descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "userSettings")
+        .map(|n| n.document().input_text()[n.range()].to_string())
 }
 
 fn read_user_settings(list: roxmltree::Node) -> Vec<UserPart> {
@@ -7161,6 +7230,7 @@ fn read_user_settings(list: roxmltree::Node) -> Vec<UserPart> {
             };
             let order = items
                 .iter()
+                .filter(|i| text(**i, "use") != "false")
                 .map(|i| (text(*i, "field"), text(*i, "orderType")))
                 .collect();
             let elements = |n: roxmltree::Node| -> Vec<String> {
@@ -7202,6 +7272,87 @@ fn read_user_settings(list: roxmltree::Node) -> Vec<UserPart> {
         .collect()
 }
 
+fn known_qname(n: roxmltree::Node, name: &str) -> String {
+    let Some((prefix, local)) = name.split_once(':') else {
+        return name.to_string();
+    };
+    let known = match n.lookup_namespace_uri(Some(prefix)) {
+        Some("http://v8.1c.ru/8.1/data/enterprise/current-config") => "cfg",
+        Some("http://www.w3.org/2001/XMLSchema") => "xs",
+        Some("http://v8.1c.ru/8.1/data/core") => "v8",
+        Some("http://v8.1c.ru/8.1/data/enterprise") => "ent",
+        _ => prefix,
+    };
+    format!("{known}:{local}")
+}
+
+pub(crate) fn filter_nodes_of(xml: &str) -> Result<Vec<FilterNode>, QueryError> {
+    let text = format!(
+        "<r {} xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
+xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\">{xml}</r>",
+        super::call::REQUEST_NS
+    );
+    let doc =
+        xml_tree::parse(&text).map_err(|e| unobserved(format!("the filter of a list: {e}")))?;
+    Ok(doc
+        .root_element()
+        .first_element_child()
+        .map(filter_nodes)
+        .unwrap_or_default())
+}
+
+pub(crate) fn take_settings_filter(l: &ListRef, nodes: Vec<FilterNode>) {
+    let mut uf = l.user_filter.borrow_mut();
+    uf.retain(|n| !matches!(n, FilterNode::Settings(_)));
+    if !nodes.is_empty() {
+        uf.push(FilterNode::Settings(nodes));
+    }
+}
+
+pub(crate) fn take_code_filter(l: &ListRef, f: super::query::CodeFilter) {
+    let mut uf = l.user_filter.borrow_mut();
+    if !f.settings_nodes.is_empty() {
+        uf.push(FilterNode::Settings(f.settings_nodes));
+    }
+    if !f.fixed_nodes.is_empty() {
+        uf.push(FilterNode::Fixed(f.fixed_nodes));
+    }
+}
+
+fn typed_value(v: roxmltree::Node) -> (String, String) {
+    const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+    let ty = known_qname(v, v.attribute((XSI, "type")).unwrap_or(""));
+    let text = v.text().unwrap_or("");
+    let text = if ty == "v8:Type" {
+        known_qname(v, text.trim())
+    } else {
+        text.to_string()
+    };
+    (ty, text)
+}
+
+fn right_value(r: roxmltree::Node) -> FilterValue {
+    let (ty, text) = typed_value(r);
+    let kids = |tag: &'static str| {
+        r.children()
+            .filter(move |c| c.is_element() && c.tag_name().name() == tag)
+    };
+    match ty.rsplit(':').next().unwrap_or("") {
+        "Field" => FilterValue::Field(text.trim().to_string()),
+        "Array" | "FixedArray" => FilterValue::List(kids("Value").map(typed_value).collect()),
+        "ValueListType" => FilterValue::List(
+            kids("item")
+                .filter_map(|i| {
+                    i.children()
+                        .find(|c| c.is_element() && c.tag_name().name() == "value")
+                })
+                .map(typed_value)
+                .collect(),
+        ),
+        _ => FilterValue::One(ty, text),
+    }
+}
+
 fn filter_nodes(n: roxmltree::Node) -> Vec<FilterNode> {
     const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
     fn child<'a, 'i>(n: roxmltree::Node<'a, 'i>, tag: &str) -> Option<roxmltree::Node<'a, 'i>> {
@@ -7231,31 +7382,14 @@ fn filter_nodes(n: roxmltree::Node) -> Vec<FilterNode> {
             });
             continue;
         }
-        let right = match child(it, "right") {
-            None => FilterValue::None,
-            Some(r) => {
-                let rty = r.attribute((XSI, "type")).unwrap_or("").to_string();
-                if rty.ends_with(":Field") {
-                    FilterValue::Field(text(Some(r)))
-                } else if rty.ends_with(":ValueListType") {
-                    FilterValue::List(
-                        r.children()
-                            .filter(|c| c.is_element() && c.tag_name().name() == "item")
-                            .filter_map(|i| {
-                                let v = i
-                                    .children()
-                                    .find(|c| c.is_element() && c.tag_name().name() == "value")?;
-                                Some((
-                                    v.attribute((XSI, "type")).unwrap_or("").to_string(),
-                                    v.text().unwrap_or("").to_string(),
-                                ))
-                            })
-                            .collect(),
-                    )
-                } else {
-                    FilterValue::One(rty, r.text().unwrap_or("").to_string())
-                }
-            }
+        let rights: Vec<_> = it
+            .children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "right")
+            .collect();
+        let right = match rights.as_slice() {
+            [] => FilterValue::None,
+            [one] => right_value(*one),
+            many => FilterValue::List(many.iter().map(|r| typed_value(*r)).collect()),
         };
         out.push(FilterNode::Item {
             field: text(child(it, "left")),
@@ -7272,13 +7406,9 @@ pub(crate) fn user_filter_where(
     nodes: &[FilterNode],
     params: &mut Vec<(String, Value)>,
 ) -> Result<Vec<String>, QueryError> {
-    let mut conds = Vec::new();
-    for n in nodes {
-        if let Some(c) = filter_condition(ex, t, n, params)? {
-            conds.push(c);
-        }
-    }
-    Ok(conds)
+    filter_conditions(ex, t, nodes, params, &|path| {
+        Ok((path.to_string(), filter_column(t, path)?))
+    })
 }
 
 fn filter_column(t: &MainTable, path: &str) -> Result<String, QueryError> {
@@ -7314,6 +7444,75 @@ fn filter_column(t: &MainTable, path: &str) -> Result<String, QueryError> {
     })
 }
 
+fn field_types(t: &MainTable, field: &str) -> Option<Vec<String>> {
+    let names = |d: &md_model::TypeDescription| {
+        d.types
+            .iter()
+            .map(|r| r.name.legacy_qname())
+            .collect::<Option<Vec<String>>>()
+    };
+    let own = t
+        .own_types
+        .iter()
+        .chain(t.computed.iter())
+        .find(|(n, _)| n == field)
+        .map(|(_, d)| d);
+    if let Some(types) = own.and_then(names).filter(|l| !l.is_empty()) {
+        return Some(types);
+    }
+    let o = t.object;
+    let attribute = o
+        .children
+        .iter()
+        .find(|c| {
+            c.name == field
+                && matches!(
+                    c.tag,
+                    ChildTag::Attribute
+                        | ChildTag::Dimension
+                        | ChildTag::Resource
+                        | ChildTag::AddressingAttribute
+                )
+        })
+        .and_then(|c| c.type_desc());
+    if let Some(d) = attribute {
+        return names(d);
+    }
+    let (en, _) = t
+        .standard
+        .iter()
+        .find(|(en, ru)| *en == field || *ru == field)?;
+    let one = |s: String| Some(vec![s]);
+    let coded = |prop: &str| {
+        let number = matches!(o.prop(prop), Some(MdValue::Text(v)) if v == "Number");
+        one(if number { "xs:decimal" } else { "xs:string" }.to_string())
+    };
+    match *en {
+        "Date" | "Period" => one("xs:dateTime".to_string()),
+        "Number" if o.kind == MdKind::DocumentJournal => one("xs:string".to_string()),
+        "Number" => coded("NumberType"),
+        "Code" => coded("CodeType"),
+        "Description" => one("xs:string".to_string()),
+        "DeletionMark" | "Posted" | "Predefined" | "IsFolder" | "Active" | "Executed" => {
+            one("xs:boolean".to_string())
+        }
+        "Type" if o.kind == MdKind::DocumentJournal => one("v8:Type".to_string()),
+        "Ref" if o.kind == MdKind::DocumentJournal => match o.prop("RegisteredDocuments") {
+            Some(MdValue::RefList(list)) => list
+                .iter()
+                .map(|r| {
+                    let (_, name) = r.name.split_once('.')?;
+                    Some(format!("cfg:DocumentRef.{name}"))
+                })
+                .collect(),
+            _ => None,
+        },
+        "Ref" if o.kind == MdKind::Document => one(format!("cfg:DocumentRef.{}", o.name)),
+        "Ref" | "Parent" if o.kind == MdKind::Catalog => one(format!("cfg:CatalogRef.{}", o.name)),
+        _ => None,
+    }
+}
+
 fn filled_condition(
     ex: &mut Execution,
     t: &MainTable,
@@ -7328,44 +7527,20 @@ fn filled_condition(
             if filled { "Filled" } else { "NotFilled" }
         ))
     };
-    if field.contains('.') || t.object.kind == MdKind::DocumentJournal {
-        return Err(refused());
-    }
-    let own = t
-        .object
-        .children
-        .iter()
-        .find(|c| {
-            c.name == field
-                && matches!(
-                    c.tag,
-                    ChildTag::Attribute | ChildTag::Dimension | ChildTag::Resource
-                )
-        })
-        .and_then(|c| c.type_desc())
-        .map(|d| {
-            d.types
-                .iter()
-                .filter_map(|r| r.name.legacy_qname())
-                .collect::<Vec<String>>()
-        });
-    let types: Vec<String> = match own {
-        Some(types) => types,
-        None => match t
-            .standard
-            .iter()
-            .find(|(en, ru)| *en == field || *ru == field)
-        {
-            Some(("Date", _)) => vec!["xs:dateTime".to_string()],
-            _ => return Err(refused()),
-        },
-    };
+    let types = field_types(t, field)
+        .filter(|l| !l.is_empty())
+        .ok_or_else(refused)?;
     let mut empties = Vec::with_capacity(types.len());
     for ty in &types {
         empties.push(match ty.as_str() {
             "xs:decimal" => "0".to_string(),
             "xs:string" => "\"\"".to_string(),
             "xs:dateTime" => "ДАТАВРЕМЯ(1, 1, 1)".to_string(),
+            "xs:boolean" | "v8:Type" => continue,
+            ty if ty.starts_with("cfg:EnumRef.") => format!(
+                "ЗНАЧЕНИЕ(Перечисление.{}.ПустаяСсылка)",
+                &ty["cfg:EnumRef.".len()..]
+            ),
             ty if ty.starts_with("cfg:") && ty.contains("Ref.") => {
                 let v = super::query::param_value(ex, ty, "00000000-0000-0000-0000-000000000000")?;
                 value(ex, v)?
@@ -7373,41 +7548,66 @@ fn filled_condition(
             _ => return Err(refused()),
         });
     }
+    if types.len() > 1 {
+        empties.insert(0, "НЕОПРЕДЕЛЕНО".to_string());
+        let all = empties.join(", ");
+        return Ok(if filled {
+            format!("НЕ {col} В ({all})")
+        } else {
+            format!("({col} В ({all}) ИЛИ {col} ЕСТЬ NULL)")
+        });
+    }
     Ok(match (empties.as_slice(), filled) {
         ([one], true) if types[0] == "xs:decimal" => format!("{col} <> {one} И {col} ЕСТЬ НЕ NULL"),
         ([one], true) => format!("{col} <> {one}"),
         ([one], false) => format!("({col} = {one} ИЛИ {col} ЕСТЬ NULL)"),
-        (all, true) => format!("НЕ {col} В (НЕОПРЕДЕЛЕНО, {})", all.join(", ")),
-        (all, false) => format!(
-            "({col} В (НЕОПРЕДЕЛЕНО, {}) ИЛИ {col} ЕСТЬ NULL)",
-            all.join(", ")
-        ),
+        (_, true) => format!("{col} ЕСТЬ НЕ NULL"),
+        (_, false) => format!("{col} ЕСТЬ NULL"),
     })
 }
 
 fn filter_param_value(ex: &mut Execution, ty: &str, text: &str) -> Result<Value, QueryError> {
     if ty == "v8:Type" {
-        let local = text
-            .rsplit_once('}')
-            .map(|(_, l)| l)
-            .or_else(|| text.rsplit_once(':').map(|(_, l)| l))
-            .unwrap_or(text);
-        let bsl_name = if let Some(rest) = local.strip_prefix("DocumentRef.") {
-            format!("ДокументСсылка.{rest}")
-        } else if let Some(rest) = local.strip_prefix("CatalogRef.") {
-            format!("СправочникСсылка.{rest}")
-        } else if let Some(rest) = local.strip_prefix("EnumRef.") {
-            format!("ПеречислениеСсылка.{rest}")
-        } else if let Some(rest) = local.strip_prefix("ChartOfCharacteristicTypesRef.") {
-            format!("ПланВидовХарактеристикСсылка.{rest}")
-        } else {
-            local.to_string()
+        let refused = || unobserved(format!("the type {text} in a filter of a list"));
+        let (prefix, local) = text.split_once(':').ok_or_else(refused)?;
+        let uri = match prefix {
+            "cfg" => "",
+            "xs" => "http://www.w3.org/2001/XMLSchema",
+            "v8" => "http://v8.1c.ru/8.1/data/core",
+            "ent" => "http://v8.1c.ru/8.1/data/enterprise",
+            _ => return Err(refused()),
         };
-        return ex
-            .call_global("Тип", &mut [Arg::Val(Value::from(bsl_name.as_str()))])
-            .map_err(|e| QueryError::Code(super::exc_text(&e)));
+        let found = ex
+            .call_global(
+                "ИзXMLТипа",
+                &mut [Arg::Val(Value::from(local)), Arg::Val(Value::from(uri))],
+            )
+            .map_err(|e| QueryError::Code(super::exc_text(&e)))?;
+        return if matches!(found, Value::Undefined) {
+            Err(refused())
+        } else {
+            Ok(found)
+        };
     }
     super::query::param_value(ex, ty, text)
+}
+
+type ColumnOf<'a> = dyn Fn(&str) -> Result<(String, String), QueryError> + 'a;
+
+pub(crate) fn filter_conditions(
+    ex: &mut Execution,
+    t: &MainTable,
+    nodes: &[FilterNode],
+    params: &mut Vec<(String, Value)>,
+    column: &ColumnOf,
+) -> Result<Vec<String>, QueryError> {
+    let mut conds = Vec::new();
+    for n in nodes {
+        if let Some(c) = filter_condition(ex, t, n, params, column)? {
+            conds.push(c);
+        }
+    }
+    Ok(conds)
 }
 
 fn filter_condition(
@@ -7415,12 +7615,13 @@ fn filter_condition(
     t: &MainTable,
     n: &FilterNode,
     params: &mut Vec<(String, Value)>,
+    column: &ColumnOf,
 ) -> Result<Option<String>, QueryError> {
     match n {
-        FilterNode::Fixed(items) => {
+        FilterNode::Fixed(items) | FilterNode::Settings(items) => {
             let mut parts = Vec::new();
             for i in items {
-                if let Some(c) = filter_condition(ex, t, i, params)? {
+                if let Some(c) = filter_condition(ex, t, i, params, column)? {
                     parts.push(c);
                 }
             }
@@ -7432,7 +7633,7 @@ fn filter_condition(
         FilterNode::Group { kind, items } => {
             let mut parts = Vec::new();
             for i in items {
-                if let Some(c) = filter_condition(ex, t, i, params)? {
+                if let Some(c) = filter_condition(ex, t, i, params, column)? {
                     parts.push(c);
                 }
             }
@@ -7450,7 +7651,8 @@ fn filter_condition(
             comparison,
             right,
         } => {
-            let col = filter_column(t, field)?;
+            let (field, col) = column(field)?;
+            let field = field.as_str();
             let mut value = |_: &mut Execution, v: Value| {
                 let name = format!("ПФ{}", params.len());
                 params.push((name.clone(), v));
@@ -7476,7 +7678,8 @@ fn filter_condition(
                         }
                     }
                     FilterValue::One(ty, text) => vals.push(filter_param_value(ex, ty, text)?),
-                    _ => {
+                    FilterValue::None => {}
+                    FilterValue::Field(_) => {
                         return Err(unobserved(format!(
                             "the right value of the comparison {comparison} of a filter of a list"
                         )));
@@ -7495,7 +7698,7 @@ fn filter_condition(
                 };
                 let mut e = String::new();
                 for ch in s.to_string_lossy().chars() {
-                    if matches!(ch, '%' | '_' | '[') {
+                    if matches!(ch, '%' | '_' | '[' | '/') {
                         e.push('/');
                     }
                     e.push(ch);
@@ -7516,7 +7719,7 @@ fn filter_condition(
                         )));
                     }
                 };
-                return Ok(Some(format!("{col} {op} {}", filter_column(t, other)?)));
+                return Ok(Some(format!("{col} {op} {}", column(other)?.1)));
             }
             let c = match comparison.as_str() {
                 "Equal" | "NotEqual" | "Greater" | "GreaterOrEqual" | "Less" | "LessOrEqual" => {
@@ -7542,7 +7745,7 @@ fn filter_condition(
                     }
                 }
                 "InHierarchy" | "NotInHierarchy" => {
-                    let v = one(ex)?;
+                    let v = list(ex)?;
                     let p = value(ex, v)?;
                     let c = format!("{col} В ИЕРАРХИИ ({p})");
                     if comparison == "NotInHierarchy" {
@@ -7620,7 +7823,7 @@ xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" xmlns:win=\"http://v8.1c.ru
 
 pub(crate) fn stored_user_settings_of(wire: &str) -> Result<Vec<u8>, QueryError> {
     let text = format!("<w{WIRE_ROOT_NS}>{wire}</w>");
-    let doc = roxmltree::Document::parse(&text)
+    let doc = xml_tree::parse(&text)
         .map_err(|e| QueryError::Request(format!("the user settings of a list: {e}")))?;
     let Some(root) = doc
         .root_element()
@@ -7648,6 +7851,22 @@ fn stored_prefix(ns: Option<&str>) -> Option<&'static str> {
         .map(|(p, _)| *p)
 }
 
+fn named_value<'a>(n: roxmltree::Node<'a, '_>) -> Option<(&'a str, &'a str)> {
+    const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+    let ty = known_qname(n, n.attribute((XSI, "type"))?);
+    if ty != "v8:Type" && !ty.ends_with(":Color") {
+        return None;
+    }
+    let (prefix, local) = n.text()?.trim().split_once(':')?;
+    Some((n.lookup_namespace_uri(Some(prefix))?, local))
+}
+
+fn undeclared(prefix: &str) -> QueryError {
+    unobserved(format!(
+        "the prefix {prefix:?} of a type of the user settings of a list not declared"
+    ))
+}
+
 fn stored_element(n: roxmltree::Node, depth: usize, s: &mut String) -> Result<(), QueryError> {
     use super::xml::escape;
     const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
@@ -7673,7 +7892,7 @@ fn stored_element(n: roxmltree::Node, depth: usize, s: &mut String) -> Result<()
                 Some("") => s.push_str(&format!(" xsi:type=\"{local}\"")),
                 Some(p) => s.push_str(&format!(" xsi:type=\"{p}:{local}\"")),
                 None => {
-                    let ns = ns.unwrap_or_default();
+                    let ns = ns.ok_or_else(|| undeclared(prefix))?;
                     s.push_str(" xmlns:d6p1=\"");
                     escape(ns, s);
                     s.push_str(&format!("\" xsi:type=\"d6p1:{local}\""));
@@ -7690,12 +7909,31 @@ fn stored_element(n: roxmltree::Node, depth: usize, s: &mut String) -> Result<()
     }
     let children: Vec<_> = n.children().filter(|c| c.is_element()).collect();
     if children.is_empty() {
-        let text = n.text().unwrap_or_default();
+        let mut text = n.text().unwrap_or_default().to_string();
+        let ty = n.attribute((XSI, "type")).map(|t| known_qname(n, t));
+        if ty.as_deref() == Some("v8:Type")
+            && let Some((prefix, _)) = text.trim().split_once(':')
+            && n.lookup_namespace_uri(Some(prefix)).is_none()
+        {
+            return Err(undeclared(prefix));
+        }
+        if let Some((ns, local)) = named_value(n) {
+            text = match stored_prefix(Some(ns)) {
+                Some("") => local.to_string(),
+                Some(p) => format!("{p}:{local}"),
+                None => {
+                    s.push_str(" xmlns:d5p1=\"");
+                    escape(ns, s);
+                    s.push('"');
+                    format!("d5p1:{local}")
+                }
+            };
+        }
         if text.is_empty() {
             s.push_str("/>");
         } else {
             s.push('>');
-            super::xml::escape_text(text, s);
+            super::xml::escape_text(&text, s);
             s.push_str(&format!("</{tag}>"));
         }
         return Ok(());
@@ -7714,7 +7952,7 @@ pub(crate) fn wire_user_settings_of(file: &[u8]) -> Result<String, QueryError> {
     let text = std::str::from_utf8(file)
         .map_err(|_| unobserved("stored user settings of a list not in UTF-8"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let doc = roxmltree::Document::parse(text)
+    let doc = xml_tree::parse(text)
         .map_err(|e| unobserved(format!("stored user settings of a list: {e}")))?;
     let root = doc.root_element();
     if root.tag_name().name() != "UserSettings"
@@ -7792,12 +8030,24 @@ fn wire_element(
     }
     let children: Vec<_> = n.children().filter(|c| c.is_element()).collect();
     if children.is_empty() {
-        let text = n.text().unwrap_or_default();
+        let mut text = n.text().unwrap_or_default().to_string();
+        if let Some((ns, local)) = named_value(n) {
+            text = match stored_prefix(Some(ns)) {
+                Some("") => local.to_string(),
+                Some(p) => format!("{p}:{local}"),
+                None if ns == CONFIG => format!("cfg:{local}"),
+                None => {
+                    return Err(unobserved(format!(
+                        "a value of stored user settings of a list in the namespace {ns}"
+                    )));
+                }
+            };
+        }
         if text.is_empty() {
             s.push_str("/>");
         } else {
             s.push('>');
-            super::xml::escape_text(text, s);
+            super::xml::escape_text(&text, s);
             s.push_str(&format!("</{tag}>"));
         }
         return Ok(());
@@ -7817,7 +8067,7 @@ fn wire_element(
 pub(crate) fn variant_parts(wire: &str) -> Result<(Vec<UserPart>, String), QueryError> {
     const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
     let text = format!("<w{WIRE_ROOT_NS}>{wire}</w>");
-    let doc = roxmltree::Document::parse(&text)
+    let doc = xml_tree::parse(&text)
         .map_err(|e| unobserved(format!("the user settings of a variant: {e}")))?;
     let list = doc.root_element();
     let parts = read_user_settings(list);
@@ -7834,7 +8084,7 @@ pub(crate) fn variant_parts(wire: &str) -> Result<(Vec<UserPart>, String), Query
     for part in user.children().filter(|c| {
         c.is_element()
             && c.attribute((XSI, "type"))
-                .is_some_and(|t| t.rsplit(':').next() == Some("Filter"))
+                .is_some_and(|t| matches!(t.rsplit(':').next(), Some("Filter" | "Order")))
     }) {
         let r = part.range();
         reduced.push_str(&text[at..r.start]);
@@ -7843,8 +8093,9 @@ pub(crate) fn variant_parts(wire: &str) -> Result<(Vec<UserPart>, String), Query
             .find(|c| c.tag_name().name() == "userSettingID")
             .and_then(|c| c.text())
             .unwrap_or_default();
+        let kind = part.attribute((XSI, "type")).unwrap_or_default();
         reduced.push_str(&format!(
-            "<item xsi:type=\"Filter\"><userSettingID>{id}</userSettingID></item>"
+            "<item xsi:type=\"{kind}\"><userSettingID>{id}</userSettingID></item>"
         ));
         at = r.end;
     }
@@ -7854,7 +8105,7 @@ pub(crate) fn variant_parts(wire: &str) -> Result<(Vec<UserPart>, String), Query
 
 pub(crate) fn prefixed_user_settings_content(xml: &str) -> Result<String, QueryError> {
     let text = format!("<w{WIRE_ROOT_NS}>{xml}</w>");
-    let doc = roxmltree::Document::parse(&text)
+    let doc = xml_tree::parse(&text)
         .map_err(|e| unobserved(format!("the user settings of a list: {e}")))?;
     let Some(user) = doc
         .root_element()
@@ -7942,9 +8193,17 @@ fn is_settings_item(n: roxmltree::Node) -> bool {
 }
 
 pub(crate) fn stored_user_order(file: &[u8]) -> Option<Vec<(String, String)>> {
+    let items = stored_order_items(file)?;
+    items
+        .into_iter()
+        .map(|(field, kind, used)| used.then_some((field, kind)))
+        .collect()
+}
+
+pub(crate) fn stored_order_items(file: &[u8]) -> Option<Vec<(String, String, bool)>> {
     let text = std::str::from_utf8(file).ok()?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let doc = roxmltree::Document::parse(text).ok()?;
+    let doc = xml_tree::parse(text).ok()?;
     let root = doc.root_element();
     if root.tag_name().name() != "UserSettings" {
         return None;
@@ -7964,15 +8223,24 @@ pub(crate) fn stored_user_order(file: &[u8]) -> Option<Vec<(String, String)>> {
                     let kids: Vec<roxmltree::Node> =
                         c.children().filter(|k| k.is_element()).collect();
                     let names: Vec<&str> = kids.iter().map(|k| k.tag_name().name()).collect();
+                    let (kids, names, used) = match names.as_slice() {
+                        ["use", rest @ ..] => (
+                            &kids[1..],
+                            rest,
+                            kids[0].text().map(str::trim) != Some("false"),
+                        ),
+                        all => (&kids[..], all, true),
+                    };
                     if c.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
                         != Some("OrderItemField")
-                        || names != ["field", "orderType"]
+                        || *names != ["field", "orderType"]
                     {
                         return None;
                     }
                     order.push((
                         kids[0].text().unwrap_or("").trim().to_string(),
                         kids[1].text().unwrap_or("").trim().to_string(),
+                        used,
                     ));
                 }
                 _ => return None,
@@ -8171,8 +8439,7 @@ pub(crate) fn read_ask(body: &[u8]) -> Result<ListAsk, QueryError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| QueryError::Request("dlist: the body is not UTF-8".into()))?
         .trim_start_matches('\u{feff}');
-    let doc =
-        roxmltree::Document::parse(text).map_err(|e| QueryError::Request(format!("dlist: {e}")))?;
+    let doc = xml_tree::parse(text).map_err(|e| QueryError::Request(format!("dlist: {e}")))?;
     let r = doc.root_element();
     let b = |n: &str| r.attribute(n) == Some("true");
     let typed = |n: &str| {
@@ -8215,11 +8482,9 @@ pub(crate) fn read_ask(body: &[u8]) -> Result<ListAsk, QueryError> {
         Some(l) if has_user_settings => read_user_settings(l),
         _ => Vec::new(),
     };
-    let user_settings_xml = list.filter(|_| has_user_settings).and_then(|l| {
-        l.descendants()
-            .find(|n| n.is_element() && n.tag_name().name() == "userSettings")
-            .map(|n| n.document().input_text()[n.range()].to_string())
-    });
+    let user_settings_xml = list
+        .filter(|_| has_user_settings)
+        .and_then(user_settings_text);
     let search = match r.children().find(|c| c.tag_name().name() == "search") {
         Some(n) => Some(read_search(n)?),
         None => None,
@@ -8527,14 +8792,14 @@ fn matches_search(
     m: &SearchMatcher,
     v: &Value,
     ref_cache: &mut HashMap<RefValue, String>,
-) -> bool {
-    match m {
+) -> Result<bool, QueryError> {
+    Ok(match m {
         SearchMatcher::Empty => match v {
             Value::Undefined | Value::Null => true,
             Value::String(s) => s.to_string_lossy().trim().is_empty(),
             _ => {
                 if let Some(rv) = as_ref(v) {
-                    return rv.is_empty();
+                    return Ok(rv.is_empty());
                 }
                 ex.call_global("ЗначениеЗаполнено", &mut [Arg::Val(v.clone())])
                     .is_ok_and(|b| matches!(b, Value::Bool(false)))
@@ -8549,19 +8814,12 @@ fn matches_search(
                         if let Some(cached) = ref_cache.get(&rv) {
                             cached.clone()
                         } else {
-                            let s = match ex.call_global("Строка", &mut [Arg::Val(other.clone())])
-                            {
-                                Ok(Value::String(s)) => s.to_string_lossy(),
-                                _ => String::new(),
-                            };
+                            let s = super::query::presentation_or_error(ex, other)?;
                             ref_cache.insert(rv, s.clone());
                             s
                         }
                     } else {
-                        match ex.call_global("Строка", &mut [Arg::Val(other.clone())]) {
-                            Ok(Value::String(s)) => s.to_string_lossy(),
-                            _ => String::new(),
-                        }
+                        super::query::presentation_or_error(ex, other)?
                     }
                 }
             };
@@ -8580,7 +8838,7 @@ fn matches_search(
             _ => false,
         },
         SearchMatcher::Exact(want) => bsl_vm::ops::equal(v, want),
-    }
+    })
 }
 
 fn is_default_order(order: &[(String, String)], auto_order: &[&str]) -> bool {
@@ -8643,14 +8901,12 @@ fn apply_user_settings(
     default_user_settings(&rest, t.order_fields, appearance)?;
     *l.user_parts.borrow_mut() = Some(parts.to_vec());
     *l.variant_xml.borrow_mut() = None;
-    let mut next_filter = parts
-        .iter()
-        .find(|p| p.kind == "Filter")
-        .map(|p| p.filter.clone())
-        .unwrap_or_default();
-    let has_user_filter = !next_filter.is_empty();
+    let filter = parts.iter().find(|p| p.kind == "Filter");
+    let mut next_filter = filter.map(|p| p.filter.clone()).unwrap_or_default();
+    let has_user_filter = filter.is_some_and(|p| p.items > 0);
+    *l.sent_settings.borrow_mut() = xml.map(str::to_string);
     for existing in l.user_filter.borrow().iter() {
-        if matches!(existing, FilterNode::Fixed(_)) {
+        if matches!(existing, FilterNode::Fixed(_) | FilterNode::Settings(_)) {
             next_filter.push(existing.clone());
         }
     }
@@ -8718,11 +8974,12 @@ fn apply_composer_changes(
     if ask.empty_user_settings {
         l.user_filter
             .borrow_mut()
-            .retain(|n| matches!(n, FilterNode::Fixed(_)));
+            .retain(|n| matches!(n, FilterNode::Fixed(_) | FilterNode::Settings(_)));
         l.user_order.borrow_mut().clear();
         *l.user_parts.borrow_mut() = None;
         *l.user_settings_xml.borrow_mut() = None;
         *l.variant_xml.borrow_mut() = None;
+        *l.sent_settings.borrow_mut() = None;
     } else if ask.has_user_settings {
         apply_user_settings(
             l,
@@ -9023,7 +9280,9 @@ fn form_order(
     }
     attr.order_items
         .iter()
-        .map(|(_, field, dir)| (field.clone(), dir == "Desc"))
+        .enumerate()
+        .filter(|(k, _)| !attr.order_unused.contains(k))
+        .map(|(_, (_, field, dir))| (field.clone(), dir == "Desc"))
         .collect()
 }
 
@@ -9191,11 +9450,8 @@ pub(crate) fn unchanged_user_settings(
     }
     let t = super::dlist::main_table(cfg, &l.main)?;
     let parts = read_user_settings(value);
-    let (order, rest) = split_user_order(&parts);
-    default_user_settings(&rest, t.order_fields, l.appearance.len())?;
-    set_user_order(l, &t, order)?;
-    *l.user_parts.borrow_mut() = Some(parts);
-    Ok(())
+    let xml = user_settings_text(value);
+    apply_user_settings(l, &t, &parts, xml.as_deref(), l.appearance.len())
 }
 
 struct IdAlloc {
@@ -9584,10 +9840,7 @@ fn make_group_entry(
                 let pr = if empty {
                     String::new()
                 } else {
-                    match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
-                        Ok(Value::String(x)) => x.to_string_lossy(),
-                        _ => name.clone(),
-                    }
+                    super::query::presentation_or_error(ex, v)?
                 };
                 Ok(GroupEntry {
                     key: GroupKeyVal::Ref(vty.to_lowercase(), name.to_lowercase()),
@@ -9605,10 +9858,7 @@ fn make_group_entry(
                 let id = group_id(ex, cfg, &clsid, v)?;
                 let is_non_empty = id != EMPTY_UUID;
                 let pr = if is_non_empty {
-                    match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
-                        Ok(Value::String(x)) => x.to_string_lossy(),
-                        _ => String::new(),
-                    }
+                    super::query::presentation_or_error(ex, v)?
                 } else {
                     String::new()
                 };
@@ -10754,10 +11004,7 @@ fn dlist_group_rows(
                 s.key_column.as_deref().and_then(|c| col(&r.cells, c)),
             ) {
                 let k = k.clone();
-                let pr = match ex.call_global("Строка", &mut [Arg::Val(k)]) {
-                    Ok(Value::String(x)) => x.to_string_lossy(),
-                    _ => String::new(),
-                };
+                let pr = super::query::presentation_or_error(ex, &k)?;
                 keys.push((id.clone(), pr));
             }
         }
@@ -10920,10 +11167,7 @@ fn column_refs(
             let Some(id) = ref_uuid(ex, cfg, &clsid, &v)? else {
                 continue;
             };
-            let pr = match ex.call_global("Строка", &mut [Arg::Val(v)]) {
-                Ok(Value::String(x)) => x.to_string_lossy(),
-                _ => String::new(),
-            };
+            let pr = super::query::presentation_or_error(ex, &v)?;
             match items.iter_mut().find(|(k, _)| *k == clsid) {
                 Some((_, list)) => list.push((id, pr)),
                 None => items.push((clsid, vec![(id, pr)])),
@@ -11231,7 +11475,7 @@ fn opens_from_start(cfg: &Configuration, l: &ListRef) -> Result<bool, QueryError
 }
 
 fn initial_list_view(form_text: &str, attr: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(form_text.trim_start_matches('\u{feff}')).ok()?;
+    let doc = xml_tree::parse(form_text.trim_start_matches('\u{feff}')).ok()?;
     let text = |n: roxmltree::Node, tag: &str| {
         n.children()
             .find(|c| c.tag_name().name() == tag)
@@ -11246,7 +11490,7 @@ fn initial_list_view(form_text: &str, attr: &str) -> Option<String> {
 
 pub(crate) fn take_fixed_filter(l: &ListRef, value: &str) -> Result<(), QueryError> {
     let text = format!("<r {}>{value}</r>", super::call::REQUEST_NS);
-    let doc = roxmltree::Document::parse(&text)
+    let doc = xml_tree::parse(&text)
         .map_err(|e| unobserved(format!("the fixed settings of a list: {e}")))?;
     let composer = doc
         .root_element()
@@ -11667,8 +11911,11 @@ fn dlist_answer_of(
     {
         apply_composer_changes(l, &t, ask)?;
     }
-    let flat =
-        t.hierarchical && (ask.source == Some(0) || ask.search.is_some() || ask.ftext.is_some());
+    let flat = t.hierarchical
+        && (ask.source == Some(0)
+            || ask.search.is_some()
+            || ask.ftext.is_some()
+            || l.flat_without_owner(cfg, &t)?);
     let mut s = shape(
         cfg,
         &t,
@@ -11792,7 +12039,7 @@ fn dlist_answer_of(
         if up {
             let key = ask.after.as_deref().unwrap_or_default();
             let limit = portion_limit(ask.page);
-            if let Some(ord_col) = simple_order_col(&s.order)
+            if let Some(ord_col) = simple_order_col(&s.order).map(|c| sorted_col(&t, c))
                 && let Some(ref_ty) = ref_type_ru(&t)
                 && let Some(rev_order) = reverse_unique_order(&s.order)
                 && parse_uuid_ref_id(key).is_some()
@@ -11953,7 +12200,7 @@ fn dlist_answer_of(
             search_spec.is_none() || search_push.as_ref().is_some_and(|p| p.exact);
 
         if search_is_exact
-            && let Some(ord_col) = simple_order_col(&s.order)
+            && let Some(ord_col) = simple_order_col(&s.order).map(|c| sorted_col(&t, c))
             && let Some(ref_ty) = ref_type_ru(&t)
             && let Some(rev_order) = reverse_unique_order(&s.order)
             && pos_key
@@ -12272,10 +12519,14 @@ fn dlist_answer_of(
     }
     if let Some((col_name, matcher)) = &search_spec {
         let mut ref_cache: HashMap<RefValue, String> = HashMap::new();
-        all.retain(|r| {
+        let mut found = Vec::with_capacity(all.len());
+        for r in all {
             let v = col(&r.cells, col_name).unwrap_or(&Value::Undefined);
-            matches_search(ex, matcher, v, &mut ref_cache)
-        });
+            if matches_search(ex, matcher, v, &mut ref_cache)? {
+                found.push(r);
+            }
+        }
+        all = found;
     }
     if let Some((clsids, target)) = &type_search {
         let mut kept = Vec::with_capacity(all.len());
@@ -12529,7 +12780,7 @@ fn register_record_position(
         "<k xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
 xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{key_xml}</k>"
     );
-    let doc = roxmltree::Document::parse(&doc_text)
+    let doc = xml_tree::parse(&doc_text)
         .map_err(|e| QueryError::Request(format!("dlist: the record key: {e}")))?;
     let fields: Vec<(String, String)> = doc
         .root_element()
@@ -12806,7 +13057,7 @@ fn open_response(out: &mut String, s: &Shape, level: &str, not_found: bool) {
     }
     a.sort_by(|x, y| x.0.cmp(y.0));
     a.push(("level", level));
-    if s.source.starts_with("ПланСчетов.") {
+    if s.source.starts_with("ПланСчетов.") || s.items_hierarchy() {
         a.push(("hierarhy", "true"));
     }
     if s.catalog || not_found {
@@ -12869,7 +13120,24 @@ fn dlist_manual(
         && ask.check_c.is_none()
         && ask.check_sl.is_none()
         && ask.check_cp_value.as_deref() == Some(EMPTY_UUID);
-    if !from_start && !group_from_start && !group_scroll && !root_refresh {
+    let nothing = |c: &Option<(String, String)>| {
+        c.as_ref()
+            .is_none_or(|(_, fields)| fields.contains(EMPTY_UUID))
+    };
+    let root_rows = !ask.backward
+        && ask.level == -1
+        && ask.parent.as_deref().is_none_or(|p| p == EMPTY_UUID)
+        && (ask.forward || from_end_ask(ask))
+        && ask.current.is_none()
+        && ask.check_on.is_empty()
+        && !ask.include_current
+        && nothing(&ask.check_c)
+        && nothing(&ask.check_sl)
+        && nothing(&ask.check_tp)
+        && nothing(&ask.check_fv)
+        && nothing(&ask.check_lv)
+        && !ask.check_cp;
+    if !from_start && !group_from_start && !group_scroll && !root_refresh && !root_rows {
         return Err(unobserved(
             "dlist of a list with a query of its own (the rows after the first portion: scrolling, refresh)",
         ));
@@ -12886,8 +13154,12 @@ fn dlist_manual(
         .form
         .attribute(&m.attr)
         .ok_or_else(|| unobserved("dlist of a list with a query of its own without its value"))?;
-    let mut l = super::dlist::manual_list(ex, cfg, items, &form_text, &m.attr, Some(&value))?;
-    l.stored = super::descr::stored_field_map(cfg, m.form, &m.attr)?;
+    let with_added = super::created::with_added_columns(form, items);
+    let mut l = super::dlist::manual_list(ex, cfg, &with_added, &form_text, &m.attr, Some(&value))?;
+    l.set_map(
+        super::descr::stored_field_map(cfg, m.form, &m.attr)?,
+        || Ok(super::dlist::manual_list(ex, cfg, items, &form_text, &m.attr, None)?.ids()),
+    )?;
     if l.group_field.is_some() {
         return Err(unobserved(
             "dlist of a grouped dynamic list with a query of its own",
@@ -12977,8 +13249,76 @@ fn dlist_manual(
         return Ok(out);
     }
     if l.table.hierarchical {
+        if !root_rows {
+            return Err(unobserved(
+                "dlist of a list with a query of its own over a hierarchical catalog (the portion around a row, the opened \
+                 folders)",
+            ));
+        }
+        if l.on_get.is_some() {
+            return Err(unobserved(
+                "dlist of a list with a query of its own and ПриПолученииДанныхНаСервере over a hierarchical catalog",
+            ));
+        }
+        let (s, all) = manual_rows(app, ex, &l)?;
+        if ask.source.is_some_and(|v| (v != 0) != s.with_parent) {
+            return Err(unobserved(
+                "dlist of a list with a query of its own in another view than that of its form",
+            ));
+        }
+        let level: Vec<&Row> = all
+            .iter()
+            .filter(|r| !s.with_parent || r.parent.as_deref().is_none_or(|p| p == EMPTY_UUID))
+            .collect();
+        if from_end_ask(ask) {
+            let from = level.len().saturating_sub(portion_limit(ask.page));
+            let rows: Vec<Row> = level[from..].iter().rev().map(|r| (*r).clone()).collect();
+            return rows_before_answer(ex, cfg, &s, &l.table, &rows, false, ask);
+        }
+        let size = ask.page.saturating_add(3);
+        let from =
+            match ask.after.as_deref() {
+                Some(key) => level
+                    .iter()
+                    .position(|r| r.key.as_deref() == Some(key))
+                    .ok_or_else(|| {
+                        unobserved(
+                            "dlist of a list with a query of its own after a row not at its root",
+                        )
+                    })?
+                    + 1,
+                None => 0,
+            };
+        let forward: Vec<&Row> = level[from..].iter().take(size).copied().collect();
+        let p = Portion {
+            lil: from + forward.len() >= level.len(),
+            fif: from == 0,
+            backward_fif: false,
+            forward,
+            backward: Vec::new(),
+            backward_asked: false,
+            level: "-1",
+            parent: None,
+            chain: Vec::new(),
+            opened: Vec::new(),
+        };
+        let mut out = String::from(super::xml::PROLOG);
+        open_response(&mut out, &s, p.level, false);
+        let descr = ask.need_descr || !ask.has_digest;
+        write_portion(&mut out, ex, cfg, &s, &l.table, &p, descr)?;
+        leaf(
+            &mut out,
+            "normalizeKeys",
+            &[],
+            if s.normalize_keys { "true" } else { "false" },
+        );
+        out.push_str("</response>");
+        return Ok(out);
+    }
+    if !from_start {
         return Err(unobserved(
-            "dlist of a list with a query of its own over a hierarchical catalog read from the start",
+            "dlist of a list with a query of its own (the rows after the first portion: scrolling, refresh) over a catalog \
+             without folders",
         ));
     }
     let (s, all) = manual_rows(app, ex, &l)?;
@@ -13050,13 +13390,14 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         + 1;
     let ref_cell = || Cell::Ref { clsid: key.clone() };
     if l.aliased && !l.table.hierarchical {
+        let ref_shown = l.shown.iter().any(|c| c == "Ссылка");
         let mut fields = vec![
             RowField {
-                id: id_of("Ссылка"),
+                id: if ref_shown { id_of("Ссылка") } else { 0 },
                 en: "Ссылка".to_string(),
                 ru: "Ссылка".to_string(),
                 pattern: ref_pattern(&key)?,
-                service: false,
+                service: !ref_shown,
                 column: Some("Ссылка".to_string()),
                 cell: ref_cell(),
             },
@@ -13148,6 +13489,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             },
             manual: true,
             own_columns: l.own.clone(),
+            unseen: Vec::new(),
             appearance: Vec::new(),
             cas: Default::default(),
             doc_pictures: Default::default(),
@@ -13338,6 +13680,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             },
             manual: true,
             own_columns: l.own.clone(),
+            unseen: Vec::new(),
             appearance: Vec::new(),
             cas: Default::default(),
             doc_pictures: Default::default(),
@@ -13452,6 +13795,12 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         folder.service = false;
         folder.id = always_id(k);
     }
+    if l.aliased
+        && let Some((_, id)) = l.used_fields().iter().find(|(n, _)| n == "ЭтоГруппа")
+    {
+        folder.service = false;
+        folder.id = *id;
+    }
     if !l.items_hierarchy {
         fields.push(folder);
     }
@@ -13505,10 +13854,16 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
                     | "Description"
                     | "Code"
             ) && !l.shown.contains(c));
-        if column {
+        let role =
+            *c == l.description || super::dlist::MANUAL_SERVICE.iter().any(|(_, ru)| ru == c);
+        let hidden = l.shown.contains(c) && l.hidden.contains(c) && !role;
+        if hidden && !l.aliased {
+            always.push((c.as_str(), id_of(c)));
+        } else if column {
             always.push((c.as_str(), always_id(k)));
         }
     }
+    always.extend(l.always_hidden.iter().map(|c| (c.as_str(), id_of(c))));
     always.sort_by_key(|(n, _)| bsl_prim::fold_name(n).replace('ё', "е"));
     ids_of.extend(always);
     for (c, id) in ids_of {
@@ -13624,6 +13979,14 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         },
         manual: true,
         own_columns: l.own.clone(),
+        unseen: l
+            .always
+            .iter()
+            .filter(|c| !l.shown.contains(c))
+            .chain(&l.hidden)
+            .cloned()
+            .chain(["ЭтоГруппа".to_string()])
+            .collect(),
         appearance: l.code_appearance.clone(),
         cas: Default::default(),
         doc_pictures: Default::default(),
@@ -13838,6 +14201,7 @@ fn write_dsfd_manual_grouped(
         main_field: String::new(),
         manual: true,
         own_columns: Vec::new(),
+        unseen: Vec::new(),
         appearance: Vec::new(),
         cas: Default::default(),
         doc_pictures: Default::default(),
@@ -14001,7 +14365,7 @@ fn manual_rows(
         }
     }
     s.select.retain(|(a, _)| !appearance_cols.contains(a));
-    if !l.table.hierarchical && l.rows_order.is_none() && !all.is_empty() {
+    if !l.table.hierarchical && l.rows_order.is_empty() && !all.is_empty() {
         return Err(unobserved(
             "the rows of a dynamic list of a catalog without folders without an order of its rows",
         ));

@@ -294,10 +294,148 @@ pub fn refused(what: &str) -> ResponseData {
 pub const REFUSAL_HEADER: &str = "X-Yellowcode-Refusal";
 
 pub fn refused_going_on(what: &str, standard: bool) -> ResponseData {
+    let catcher = if standard {
+        Catcher::Standard
+    } else {
+        Catcher::Code
+    };
+    let mut r = refusal(400, &esc(what), catcher);
+    r.headers
+        .push((REFUSAL_HEADER.to_owned(), "501".to_owned()));
+    r
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Catcher {
+    Code,
+    Standard,
+    List,
+    Silent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    Class(Catcher),
+    Empty,
+    Done,
+    Missing,
+    AsItIs,
+}
+
+pub fn refusal_of(method: &str, path: &str, cmd: Option<&str>) -> Refusal {
+    use Catcher::{Code, List, Silent, Standard};
+    let rest = path.strip_prefix("/e1cib/").unwrap_or(path);
+    let (head, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    match (head, cmd) {
+        (
+            "login"
+            | "logout"
+            | "desktop"
+            | "additionalAuthSettings"
+            | "users"
+            | "seanceChangePassword",
+            _,
+        )
+        | ("misc", Some("startInfo" | "getPanels" | "foVer"))
+        | ("tempstorage" | "pictureCollection" | "formpict" | "metadata" | "data", _) => {
+            Refusal::AsItIs
+        }
+        (
+            "logForm",
+            Some(
+                "call"
+                | "callWOContext"
+                | "synchException"
+                | "queryEnumSearchResult"
+                | "queryTypesAvailability"
+                | "queryTypeRestriction"
+                | "queryEnumValuesList"
+                | "queryValuesList",
+            ),
+        ) => Refusal::Class(Code),
+        (
+            "logForm",
+            Some("saveElementSettings" | "processFormsClose" | "cancelQuerySearchResult"),
+        ) => Refusal::Done,
+        ("types", _) if tail.is_empty() => Refusal::AsItIs,
+        ("types", _) if method == "POST" => Refusal::Class(Code),
+        ("logForm", _) => Refusal::Class(Standard),
+        ("dlist", Some("query")) => Refusal::Class(List),
+        ("misc", Some("post" | "move" | "delete")) => Refusal::Class(List),
+        ("misc", Some("savePanels" | "trdata" | "refs" | "syncLFEFChoiceHistory"))
+        | ("dcs", Some("getFieldInfo" | "getInitialInfo")) => Refusal::Empty,
+        ("misc", None) if tail.starts_with("values") || tail.starts_with("PDValueName") => {
+            Refusal::Missing
+        }
+        ("misc", None) if tail == "trdata" || tail.starts_with("typeClientMiscInfo") => {
+            Refusal::Empty
+        }
+        ("userSettings", Some("load" | "loadDefault")) | ("helpservice", _) => Refusal::Missing,
+        ("cmi", _) if tail == "cmiStartData" => Refusal::AsItIs,
+        ("cmi", _) if tail.starts_with("command/") && method == "POST" => Refusal::Class(Code),
+        ("cmi", None) => Refusal::Empty,
+        ("dcs", Some("startDetailsProcessingExecute" | "loadDetailsPart" | "getChildFields")) => {
+            Refusal::Class(Standard)
+        }
+        ("modules" | "uobjects" | "files" | "extmd" | "opersec" | "addin" | "ecs", _)
+        | ("misc", Some("updateInterface" | "findInHelp" | "gsQuery" | "gsFetch")) => {
+            Refusal::Class(Code)
+        }
+        _ => Refusal::Class(Silent),
+    }
+}
+
+pub fn survivable(method: &str, path: &str, cmd: Option<&str>, r: ResponseData) -> ResponseData {
+    let Some(what) = refused_text(&r) else {
+        return r;
+    };
+    let how = refusal_of(method, path, cmd);
+    if !matches!(
+        how,
+        Refusal::Class(Catcher::Code | Catcher::Standard | Catcher::List)
+    ) {
+        eprintln!(
+            "yellowcode: refused {method} {path} {}: {what}",
+            cmd.unwrap_or_default()
+        );
+    }
+    let mut out = match how {
+        Refusal::AsItIs => return r,
+        Refusal::Class(catcher) => return caught(r, catcher),
+        Refusal::Empty => empty(204),
+        Refusal::Done => empty(200),
+        Refusal::Missing => exception(404, "HTTP: Not found"),
+    };
+    out.headers
+        .push((REFUSAL_HEADER.to_owned(), "501".to_owned()));
+    out
+}
+
+pub fn caught(r: ResponseData, catcher: Catcher) -> ResponseData {
+    match refused_text(&r) {
+        Some(text) => refusal(501, &text, catcher),
+        None => r,
+    }
+}
+
+fn refused_text(r: &ResponseData) -> Option<String> {
+    const MARK: &str = ">Не реализовано в реплике: ";
+    if r.status != 501 {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&r.body);
+    if !body.contains("xsi:type=\"Exception\"") {
+        return None;
+    }
+    let (_, rest) = body.split_once(MARK)?;
+    rest.split_once("</descr>").map(|(text, _)| text.to_owned())
+}
+
+fn refusal(status: u16, what: &str, catcher: Catcher) -> ResponseData {
     const NS: &str = "xmlns:d3p1=\"http://v8.1c.ru/8.2/bsl\" xsi:type=\"d3p1:RuntimeException\" \
 clsid=\"8d366056-4d5a-4d88-a207-0ae535b7d28e\" reason=\"36\"";
     const CORE: &str = "xmlns=\"http://v8.1c.ru/8.1/data/core\"";
-    let text = esc(&format!("Не реализовано в реплике: {what}"));
+    let text = format!("Не реализовано в реплике: {what}");
     let inside = format!(
         "<descr {CORE}>{text}</descr><d3p1:source/><d3p1:message>{text}</d3p1:message>\
 <category {CORE}>00000000000000000010100000</category>\
@@ -305,21 +443,30 @@ clsid=\"8d366056-4d5a-4d88-a207-0ae535b7d28e\" reason=\"36\"";
     );
     let root = "xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
 xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"";
-    let body = if standard {
-        format!(
-            "<exception {root} xmlns:lfexc=\"http://v8.1c.ru/8.2/managed-application/logformexception\" \
+    const LFEXC: &str = "xmlns:lfexc=\"http://v8.1c.ru/8.2/managed-application/logformexception\"";
+    let body = match catcher {
+        Catcher::Standard => format!(
+            "<exception {root} {LFEXC} \
 xsi:type=\"lfexc:LogFormException\" clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"-52\"><descr {CORE}/>\
 <inner {CORE} {NS}>{inside}</inner><lfexc:string0/><lfexc:string1/><lfexc:string2/><lfexc:string3/></exception>"
-        )
-    } else {
-        format!("<exception {root} {NS}>{inside}</exception>")
+        ),
+        Catcher::List => format!(
+            "<exception {root} {LFEXC} \
+xsi:type=\"lfexc:UniversalListException\" clsid=\"eece8795-ccc9-4865-8779-0482cfe4a31e\" reason=\"1\">\
+<descr {CORE}>{text}</descr><inner {CORE} {NS}>{inside}</inner></exception>"
+        ),
+        Catcher::Code => format!("<exception {root} {NS}>{inside}</exception>"),
+        Catcher::Silent => format!(
+            "<exception {root} xmlns:d1p1=\"http://v8.1c.ru/8.1/data/core\" \
+xsi:type=\"d1p1:Exception\" clsid=\"374efc33-18bc-4ea8-9286-be8158faf95d\"><d1p1:descr>{text}</d1p1:descr>\
+<d1p1:data>77u/ezM3NGVmYzMzLTE4YmMtNGVhOC05Mjg2LWJlODE1OGZhZjk1ZCwiIiwKezAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMH0s\
+IiIsIjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDB9</d1p1:data>\
+<d1p1:category>00000000000000000000000000</d1p1:category><d1p1:creationStack/></exception>"
+        ),
     };
-    let mut r = answer(
-        400,
+    answer(
+        status,
         Some(XML),
         format!("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>{body}").into_bytes(),
-    );
-    r.headers
-        .push((REFUSAL_HEADER.to_owned(), "501".to_owned()));
-    r
+    )
 }

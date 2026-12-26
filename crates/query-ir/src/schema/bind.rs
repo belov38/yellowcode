@@ -153,6 +153,7 @@ fn slots(role: StdRole, kind: Option<MdKind>, list: Option<StdRole>) -> Vec<Slot
         R::Type if kind == Some(MdKind::ChartOfAccounts) => vec![S(StdField::Kind)],
         R::LineNumber => vec![S(StdField::LineNo)],
         R::Period | R::RegistrationPeriod => vec![S(StdField::Period)],
+        R::PeriodAdjustment => vec![S(StdField::PeriodAdjustment)],
         R::Recorder | R::RecalculationObject => vec![S(StdField::Recorder)],
         R::Active => vec![S(StdField::Active)],
         R::RecordKind => vec![S(StdField::RecordKind), S(StdField::Correspond)],
@@ -195,7 +196,6 @@ fn slots(role: StdRole, kind: Option<MdKind>, list: Option<StdRole>) -> Vec<Slot
         | R::Type
         | R::BalancedAccount
         | R::BalancedExtDimension(_)
-        | R::PeriodAdjustment
         | R::ExtDimensionTypes
         | R::LeadingCalculationTypes
         | R::BaseCalculationTypes
@@ -253,6 +253,10 @@ impl StorageBinding {
             .collect();
         v.sort_by_key(|(n, _)| *n);
         v
+    }
+
+    pub fn type_numbers(&self) -> crate::value::type_order::TypeNumbers {
+        crate::value::type_order::TypeNumbers::new(self.ref_atoms(), self.route_point_refs())
     }
 
     pub fn enum_order(&self, table: QTableId, value: Guid) -> Option<u32> {

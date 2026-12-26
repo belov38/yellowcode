@@ -26,6 +26,10 @@ pub enum ObjectAutonumerationMode {
 pub struct CompatibilityMode(pub u32);
 
 impl CompatibilityMode {
+    pub fn has_exchange_date(self) -> bool {
+        self.0 == 0 || self.0 >= 80322
+    }
+
     pub fn xml_name(self) -> String {
         match self.0 {
             0 => "Version8_2_16".into(),

@@ -490,7 +490,13 @@ fn is_query_result(t: &QType) -> bool {
     !t.null && t.atom_count() == 1 && t.others == [Other::QueryResult]
 }
 
-pub(crate) fn temp_schema(name: String, q: &tir::Query, open: bool) -> TempSchema {
+pub(crate) fn temp_schema(
+    name: String,
+    q: &tir::Query,
+    open: bool,
+    schema: &crate::QuerySchema,
+) -> TempSchema {
+    let balances = crate::ir::temp_balances(q, schema);
     let columns = q
         .parts
         .first()
@@ -532,6 +538,7 @@ pub(crate) fn temp_schema(name: String, q: &tir::Query, open: bool) -> TempSchem
                             scale,
                             nonneg: false,
                         }),
+                        balance: balances.get(idx).copied().unwrap_or_default(),
                     }
                 })
                 .collect()

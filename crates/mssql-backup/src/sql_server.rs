@@ -1,3 +1,5 @@
+use crate::sql_catalog::ColumnTypes;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid SQL backup path, task token or backup set position")]
@@ -25,6 +27,7 @@ pub fn validate_backup_set(backup_set: u32) -> Result<(), Error> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectionMode {
     Data,
+    DataLarge,
     FramedResearch,
     OrderedFolder,
     LegacyResearch,
@@ -92,6 +95,13 @@ SET @check=CONVERT(nvarchar(max),N'USE ')+QUOTENAME(@db)+N'; SELECT @owned=CASE 
 EXEC sys.sp_executesql @check,N'@token nvarchar(32), @owned bit OUTPUT',@token=@token,@owned=@owned OUTPUT;
 IF @owned<>1 THROW 51000,'temporary database ownership mismatch',1;
 "#;
+
+fn large_case(field: &str, above: u64, value: &str) -> String {
+    format!(
+        "CASE WHEN DATALENGTH({field})>{above} THEN '{marker}'+CONVERT(varchar(20),DATALENGTH({field}))+':'+CONVERT(varchar(16),%%physloc%%,2) ELSE {value} END",
+        marker = crate::sql_json_row::LARGE_MARKER
+    )
+}
 
 fn valid_table_name(table: &str) -> bool {
     !table.is_empty()
@@ -333,11 +343,20 @@ GO
     }
 
     pub fn framed_config_script(&self) -> String {
+        self.framed_config_script_for(ColumnTypes::Current)
+    }
+
+    pub fn framed_config_script_for(&self, types: ColumnTypes) -> String {
+        let (part_no, order) = if types == ColumnTypes::Format82 {
+            ("0", "")
+        } else {
+            ("PartNo", ",PartNo")
+        };
         checked(format!(
             r#"{}IF DB_ID(@db) IS NULL THROW 51000,'temporary database missing',1;
 {}
 IF DATABASEPROPERTYEX(@db,'Updateability')<>'READ_ONLY' THROW 51000,'temporary database is not read-only',1;
-DECLARE @query nvarchar(max)=CONVERT(nvarchar(max),N'USE ')+QUOTENAME(@db)+N'; SELECT N''YC_ROWS_BEGIN''; SELECT N''R''+(SELECT N''0x''+CONVERT(varchar(max),CONVERT(varbinary(max),CONVERT(nvarchar(max),FileName)),2) AS [name], CONVERT(varchar(33),Creation,126) AS [creation], CONVERT(varchar(33),Modified,126) AS [modified], CONVERT(bigint,Attributes) AS [attributes], CONVERT(bigint,PartNo) AS [part_no], CONVERT(bigint,DataSize) AS [data_size], CONVERT(bigint,DATALENGTH(BinaryData)) AS [stored_size], CONVERT(varbinary(max),BinaryData) AS [data] FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) FROM dbo.CONFIG ORDER BY FileName COLLATE Latin1_General_100_BIN2,PartNo; SELECT N''YC_ROWS_END:''+CONVERT(nvarchar(20),COUNT_BIG(*)) FROM dbo.CONFIG';
+DECLARE @query nvarchar(max)=CONVERT(nvarchar(max),N'USE ')+QUOTENAME(@db)+N'; SELECT N''YC_ROWS_BEGIN''; SELECT N''R''+(SELECT N''0x''+CONVERT(varchar(max),CONVERT(varbinary(max),CONVERT(nvarchar(max),FileName)),2) AS [name], CONVERT(varchar(33),Creation,126) AS [creation], CONVERT(varchar(33),Modified,126) AS [modified], CONVERT(bigint,Attributes) AS [attributes], CONVERT(bigint,{part_no}) AS [part_no], CONVERT(bigint,DataSize) AS [data_size], CONVERT(bigint,DATALENGTH(BinaryData)) AS [stored_size], CONVERT(varbinary(max),BinaryData) AS [data] FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) FROM dbo.CONFIG ORDER BY FileName COLLATE Latin1_General_100_BIN2{order}; SELECT N''YC_ROWS_END:''+CONVERT(nvarchar(20),COUNT_BIG(*)) FROM dbo.CONFIG';
 EXEC(@query);
 GO
 "#,
@@ -365,7 +384,7 @@ GO
             r#"{}IF DB_ID(@db) IS NULL THROW 51000,'temporary database missing',1;
 {}
 IF DATABASEPROPERTYEX(@db,'Updateability')<>'READ_ONLY' THROW 51000,'temporary database is not read-only',1;
-DECLARE @query nvarchar(max)=CONVERT(nvarchar(max),N'USE ')+QUOTENAME(@db)+N'; SELECT ''0x''+CONVERT(varchar(max),[SerializedData],2) AS [schema], (SELECT [Offset] FROM dbo._YearOffset) AS [year_offset] FROM dbo.DBSCHEMA FOR JSON PATH, INCLUDE_NULL_VALUES';
+DECLARE @query nvarchar(max)=CONVERT(nvarchar(max),N'USE ')+QUOTENAME(@db)+N'; SELECT ''0x''+CONVERT(varchar(max),CONVERT(varbinary(max),[SerializedData]),2) AS [schema], (SELECT [Offset] FROM dbo._YearOffset) AS [year_offset] FROM dbo.DBSCHEMA FOR JSON PATH, INCLUDE_NULL_VALUES';
 EXEC(@query);
 GO
 "#,
@@ -485,6 +504,27 @@ GO
     }
 
     pub fn support_script(&self) -> String {
+        self.support_script_for(true)
+    }
+
+    pub fn support_script_for(&self, compromised_table: bool) -> String {
+        self.support_script_with(compromised_table, true)
+    }
+
+    pub fn support_script_with(&self, compromised_table: bool, config_cas_tables: bool) -> String {
+        let compromised = if compromised_table {
+            "CASE WHEN EXISTS(SELECT 1 FROM dbo.V8CMSDPWDS) THEN 1 ELSE 0 END"
+        } else {
+            "0"
+        };
+        let (config_cas, config_cas_save) = if config_cas_tables {
+            (
+                "CASE WHEN EXISTS(SELECT 1 FROM dbo.ConfigCAS) THEN 1 ELSE 0 END",
+                "CASE WHEN EXISTS(SELECT 1 FROM dbo.ConfigCASSave) THEN 1 ELSE 0 END",
+            )
+        } else {
+            ("0", "0")
+        };
         checked(format!(
             r#"{}IF DB_ID(@db) IS NULL THROW 51000,'temporary database missing',1;
 {}
@@ -493,15 +533,15 @@ DECLARE @query nvarchar(max)=CONVERT(nvarchar(max),N'USE ')+QUOTENAME(@db)+N'; S
 CASE WHEN EXISTS(SELECT 1 FROM dbo.V8USERS) THEN 1 ELSE 0 END AS [users],
 CASE WHEN EXISTS(SELECT 1 FROM dbo.Params WHERE FileName COLLATE Latin1_General_100_CI_AS=N''users.usr'') THEN 1 ELSE 0 END AS [legacy_users],
 CASE WHEN EXISTS(SELECT 1 FROM dbo.V8USERPWDPLCS) THEN 1 ELSE 0 END AS [policies],
-CASE WHEN EXISTS(SELECT 1 FROM dbo.V8CMSDPWDS) THEN 1 ELSE 0 END AS [compromised],
+{compromised} AS [compromised],
 CASE WHEN EXISTS(SELECT 1 FROM dbo.V8USERSMATKEYS) THEN 1 ELSE 0 END AS [auth_keys],
 CASE WHEN EXISTS(SELECT 1 FROM dbo.BinaryDataStorageContent) THEN 1 ELSE 0 END AS [storage_content],
 CASE WHEN EXISTS(SELECT 1 FROM dbo.BinaryDataStorageVersion) THEN 1 ELSE 0 END AS [storage_version],
 CASE WHEN EXISTS(SELECT 1 FROM dbo.ExternalBinDataStrgsList) THEN 1 ELSE 0 END AS [external_stores],
 CASE WHEN EXISTS(SELECT 1 FROM dbo.ExternalBinDataStrgsBList) THEN 1 ELSE 0 END AS [external_blobs],
-CASE WHEN EXISTS(SELECT 1 FROM dbo.ConfigCAS) THEN 1 ELSE 0 END AS [config_cas],
-CASE WHEN EXISTS(SELECT 1 FROM dbo.ConfigCASSave) THEN 1 ELSE 0 END AS [config_cas_save],
-CASE WHEN (SELECT COUNT_BIG(*) FROM dbo.SchemaStorage)=1 AND (SELECT COUNT_BIG(*) FROM dbo.DBSchema)=1 AND EXISTS(SELECT 1 FROM dbo.SchemaStorage s CROSS JOIN dbo.DBSchema d WHERE s.SchemaID=0 AND s.Status=100 AND DATALENGTH(s.CurrentSchema)=DATALENGTH(d.SerializedData) AND s.CurrentSchema=d.SerializedData AND DATALENGTH(s.NewGenCreated)=14 AND s.NewGenCreated=0xEFBBBF7B302C0D0A7B307D0D0A7D AND DATALENGTH(s.NewGenDropped)=14 AND s.NewGenDropped=0xEFBBBF7B302C0D0A7B307D0D0A7D) THEN 0 ELSE 1 END AS [schema_unstable],
+{config_cas} AS [config_cas],
+{config_cas_save} AS [config_cas_save],
+CASE WHEN (SELECT COUNT_BIG(*) FROM dbo.SchemaStorage)=1 AND (SELECT COUNT_BIG(*) FROM dbo.DBSchema)=1 AND EXISTS(SELECT 1 FROM dbo.SchemaStorage s CROSS JOIN dbo.DBSchema d WHERE s.SchemaID=0 AND s.Status=100 AND DATALENGTH(s.CurrentSchema)=DATALENGTH(d.SerializedData) AND s.CurrentSchema=CONVERT(varbinary(max),d.SerializedData) AND DATALENGTH(s.NewGenCreated)=14 AND s.NewGenCreated=0xEFBBBF7B302C0D0A7B307D0D0A7D AND DATALENGTH(s.NewGenDropped)=14 AND s.NewGenDropped=0xEFBBBF7B302C0D0A7B307D0D0A7D) THEN 0 ELSE 1 END AS [schema_unstable],
 CASE WHEN (SELECT COUNT_BIG(*) FROM dbo.IBVersion)=1 AND EXISTS(SELECT 1 FROM dbo.IBVersion WHERE IBVersion=7 AND PlatformVersionReq=80313) THEN 0 ELSE 1 END AS [version_unverified],
 (SELECT COUNT_BIG(*) FROM dbo.IBVersion) AS [ib_version_rows],
 (SELECT TOP (1) CONVERT(bigint,IBVersion) FROM dbo.IBVersion ORDER BY IBVersion,PlatformVersionReq) AS [ib_version],
@@ -654,6 +694,27 @@ impl SqlPlan {
             &columns,
             actual,
             ProjectionMode::OrderedFolder,
+            ColumnTypes::Current,
+        )
+    }
+
+    pub fn folder_table_script_typed(
+        &self,
+        head: &dtfile::TableHead,
+        actual: &[crate::sql_catalog::SqlColumn],
+        types: ColumnTypes,
+    ) -> Result<String, Error> {
+        let columns = crate::sql_folder::folder_columns(head, types)
+            .map_err(|_| Error::InvalidTable("unsupported folder layout"))?;
+        if actual.len() != columns.len() {
+            return Err(Error::InvalidTable("unexpected folder catalog columns"));
+        }
+        self.data_table_script_inner(
+            &head.phys_name,
+            &columns,
+            actual,
+            ProjectionMode::OrderedFolder,
+            types,
         )
     }
 
@@ -663,7 +724,17 @@ impl SqlPlan {
         columns: &[ibschema::columns::Column],
         actual: &[crate::sql_catalog::SqlColumn],
     ) -> Result<String, Error> {
-        self.data_table_script_inner(table, columns, actual, ProjectionMode::Data)
+        self.data_table_script_typed(table, columns, actual, ColumnTypes::Current)
+    }
+
+    pub fn data_table_script_typed(
+        &self,
+        table: &str,
+        columns: &[ibschema::columns::Column],
+        actual: &[crate::sql_catalog::SqlColumn],
+        types: ColumnTypes,
+    ) -> Result<String, Error> {
+        self.data_table_script_inner(table, columns, actual, ProjectionMode::Data, types)
     }
 
     pub fn framed_data_table_script(
@@ -672,7 +743,13 @@ impl SqlPlan {
         columns: &[ibschema::columns::Column],
         actual: &[crate::sql_catalog::SqlColumn],
     ) -> Result<String, Error> {
-        self.data_table_script_inner(table, columns, actual, ProjectionMode::FramedResearch)
+        self.data_table_script_inner(
+            table,
+            columns,
+            actual,
+            ProjectionMode::FramedResearch,
+            ColumnTypes::Current,
+        )
     }
 
     pub fn legacy_data_table_script(
@@ -681,7 +758,13 @@ impl SqlPlan {
         columns: &[ibschema::columns::Column],
         actual: &[crate::sql_catalog::SqlColumn],
     ) -> Result<String, Error> {
-        self.data_table_script_inner(table, columns, actual, ProjectionMode::LegacyResearch)
+        self.data_table_script_inner(
+            table,
+            columns,
+            actual,
+            ProjectionMode::LegacyResearch,
+            ColumnTypes::Current,
+        )
     }
 
     pub fn legacy_framed_data_table_script(
@@ -690,7 +773,13 @@ impl SqlPlan {
         columns: &[ibschema::columns::Column],
         actual: &[crate::sql_catalog::SqlColumn],
     ) -> Result<String, Error> {
-        self.data_table_script_inner(table, columns, actual, ProjectionMode::LegacyFramedResearch)
+        self.data_table_script_inner(
+            table,
+            columns,
+            actual,
+            ProjectionMode::LegacyFramedResearch,
+            ColumnTypes::Current,
+        )
     }
 
     fn data_table_script_inner(
@@ -699,6 +788,7 @@ impl SqlPlan {
         columns: &[ibschema::columns::Column],
         actual: &[crate::sql_catalog::SqlColumn],
         mode: ProjectionMode,
+        types: ColumnTypes,
     ) -> Result<String, Error> {
         use ibschema::columns::ColType;
         if !valid_table_name(table) || columns.is_empty() {
@@ -710,7 +800,7 @@ impl SqlPlan {
         ) {
             crate::sql_catalog::validate_legacy_columns(columns, actual)?;
         } else {
-            crate::sql_catalog::validate_columns(columns, actual)?;
+            crate::sql_catalog::validate_columns_typed(columns, actual, types)?;
         }
         let quote = |name: &str| format!("[{}]", name.replace(']', "]]"));
         let mut projections = Vec::with_capacity(columns.len());
@@ -721,6 +811,12 @@ impl SqlPlan {
                 .ok_or(Error::InvalidTable("validated SQL column missing"))?;
             let field = quote(&physical.name);
             let alias = quote(&column.name);
+            let large = match column.ty {
+                ColType::I => Some(crate::sql_values::LARGE_VALUE_BYTES),
+                ColType::NT => Some(crate::sql_values::MAX_VALUE_BYTES as u64),
+                _ => None,
+            }
+            .filter(|_| mode == ProjectionMode::DataLarge);
             let value = match column.ty {
                 ColType::I if physical.sql_type.eq_ignore_ascii_case("image") => {
                     format!("'0x'+CONVERT(varchar(max),CONVERT(varbinary(max),{field}),2)")
@@ -740,6 +836,10 @@ impl SqlPlan {
                 ColType::DT => format!("CONVERT(varchar(33),{field},126)"),
                 ColType::RV => return Err(Error::InvalidTable("rowversion cannot be projected")),
             };
+            let value = match large {
+                Some(above) => large_case(&field, above, &value),
+                None => value,
+            };
             projections.push(format!("{value} AS {alias}"));
         }
         let order = if mode == ProjectionMode::OrderedFolder {
@@ -750,11 +850,21 @@ impl SqlPlan {
                     .map(|column| quote(&column.name))
                     .ok_or(Error::InvalidTable("folder ordering column missing"))
             };
-            format!(
-                " ORDER BY {} COLLATE Latin1_General_100_BIN2,{}",
-                physical("FILENAME")?,
-                physical("PARTNO")?
-            )
+            if columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case("PARTNO"))
+            {
+                format!(
+                    " ORDER BY {} COLLATE Latin1_General_100_BIN2,{}",
+                    physical("FILENAME")?,
+                    physical("PARTNO")?
+                )
+            } else {
+                format!(
+                    " ORDER BY {} COLLATE Latin1_General_100_BIN2",
+                    physical("FILENAME")?
+                )
+            }
         } else {
             String::new()
         };
@@ -924,6 +1034,31 @@ GO
         &self,
         tables: &[crate::sql_batch::Table<'_>],
     ) -> Result<String, Error> {
+        self.data_batch_script_typed(tables, ColumnTypes::Current)
+    }
+
+    pub fn data_batch_script_typed(
+        &self,
+        tables: &[crate::sql_batch::Table<'_>],
+        types: ColumnTypes,
+    ) -> Result<String, Error> {
+        self.data_batch_script_mode(tables, types, ProjectionMode::Data)
+    }
+
+    pub fn data_batch_script_large(
+        &self,
+        tables: &[crate::sql_batch::Table<'_>],
+        types: ColumnTypes,
+    ) -> Result<String, Error> {
+        self.data_batch_script_mode(tables, types, ProjectionMode::DataLarge)
+    }
+
+    fn data_batch_script_mode(
+        &self,
+        tables: &[crate::sql_batch::Table<'_>],
+        types: ColumnTypes,
+        mode: ProjectionMode,
+    ) -> Result<String, Error> {
         const OWNED: &str = "DECLARE @owned bit=0, @check nvarchar(max);";
         const QUERY: &str = "DECLARE @query nvarchar(max)=";
         const END: &str = "\nEXEC(@query);\nGO\n";
@@ -935,7 +1070,8 @@ GO
             "{declarations}SET XACT_ABORT ON;\nDECLARE @owned bit, @check nvarchar(max), @query nvarchar(max);\n"
         );
         for table in tables {
-            let one = self.data_table_script(table.name, table.columns, table.actual)?;
+            let one =
+                self.data_table_script_inner(table.name, table.columns, table.actual, mode, types)?;
             let (Some(body), 1, 1) = (
                 one.strip_prefix(&declarations)
                     .and_then(|body| body.strip_suffix(END)),
@@ -968,10 +1104,62 @@ GO
         actual: &[crate::sql_catalog::SqlColumn],
     ) -> Result<String, Error> {
         let [key, offset, number, data] = storage_columns(actual)?;
+        let payload = large_case(
+            &data,
+            crate::sql_values::LARGE_VALUE_BYTES,
+            &format!("'0x'+CONVERT(varchar(max),{data},2)"),
+        );
         let query = format!(
-            "SELECT N'YC_T:1'; IF EXISTS (SELECT 1 FROM dbo.[BINARYDATA]) SELECT '0x'+CONVERT(varchar(max),{key},2) AS [key],CONVERT(varchar(100),{offset}) AS [offset],CONVERT(varchar(100),{number}) AS [number],'0x'+CONVERT(varchar(max),{data},2) AS [data] FROM dbo.[BINARYDATA] FOR JSON PATH, INCLUDE_NULL_VALUES ELSE SELECT N'[]'; SELECT CONVERT(nvarchar(max),N'YC_T_END:1:')+CONVERT(nvarchar(20),COUNT_BIG(*)) FROM dbo.[BINARYDATA]"
+            "SELECT N'YC_T:1'; IF EXISTS (SELECT 1 FROM dbo.[BINARYDATA]) SELECT '0x'+CONVERT(varchar(max),{key},2) AS [key],CONVERT(varchar(100),{offset}) AS [offset],CONVERT(varchar(100),{number}) AS [number],\n{payload} AS [data] FROM dbo.[BINARYDATA] FOR JSON PATH, INCLUDE_NULL_VALUES ELSE SELECT N'[]'; SELECT CONVERT(nvarchar(max),N'YC_T_END:1:')+CONVERT(nvarchar(20),COUNT_BIG(*)) FROM dbo.[BINARYDATA]"
         )
         .replace('\'', "''");
+        Ok(checked(format!(
+            r#"{}IF DB_ID(@db) IS NULL THROW 51000,'temporary database missing',1;
+{}
+IF DATABASEPROPERTYEX(@db,'Updateability')<>'READ_ONLY' THROW 51000,'temporary database is not read-only',1;
+DECLARE @query nvarchar(max)=CONVERT(nvarchar(max),N'USE ')+QUOTENAME(@db)+N'; {}';
+EXEC(@query);
+GO
+"#,
+            self.declarations(),
+            CHECK_OWNERSHIP,
+            query
+        )))
+    }
+
+    pub fn large_value_script(
+        &self,
+        table: &str,
+        column: &crate::sql_catalog::SqlColumn,
+        len: u64,
+        physloc: &[u8; 8],
+    ) -> Result<String, Error> {
+        if !valid_table_name(table) {
+            return Err(Error::InvalidTable("invalid table name"));
+        }
+        let field = format!("[{}]", column.name.replace(']', "]]"));
+        let bytes = if column.sql_type.eq_ignore_ascii_case("varbinary") {
+            field.clone()
+        } else if column.sql_type.eq_ignore_ascii_case("image") {
+            format!("CONVERT(varbinary(max),{field})")
+        } else {
+            return Err(Error::InvalidTable(
+                "a large value of a column that is not binary",
+            ));
+        };
+        let table = format!("dbo.[{}]", table.replace(']', "]]"));
+        let location: String = physloc.iter().map(|b| format!("{b:02X}")).collect();
+        let at = format!("%%physloc%% = 0x{location}");
+        let piece = crate::sql_large::PIECE_BYTES;
+        let mut statements = Vec::new();
+        for n in 0..crate::sql_large::pieces(len) {
+            let index = n + 1;
+            let start = n * piece + 1;
+            statements.push(format!(
+                "SELECT N'YC_T:{index}'; IF EXISTS (SELECT 1 FROM {table} WHERE {at}) SELECT CONVERT(varchar(20),DATALENGTH({field})) AS [len],'0x'+CONVERT(varchar(max),SUBSTRING({bytes},{start},{piece}),2) AS [data] FROM {table} WHERE {at} FOR JSON PATH, INCLUDE_NULL_VALUES ELSE SELECT N'[]'; SELECT CONVERT(nvarchar(max),N'YC_T_END:{index}:')+CONVERT(nvarchar(20),COUNT_BIG(*)) FROM {table} WHERE {at};"
+            ));
+        }
+        let query = statements.join("\n").replace('\'', "''");
         Ok(checked(format!(
             r#"{}IF DB_ID(@db) IS NULL THROW 51000,'temporary database missing',1;
 {}

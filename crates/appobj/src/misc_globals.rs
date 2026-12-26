@@ -1,6 +1,7 @@
 use crate::Application;
 use crate::meta::{MdKey, MdPath, arg_value, key_with_app, member_name};
 use crate::model::{ObjId, ObjKind};
+use crate::rights::Records;
 use crate::session::call_ctx;
 use crate::session_info::outside_call;
 use bsl_prim::fold_name;
@@ -173,9 +174,7 @@ fn access_parameters(
     ty: TypeIdx,
 ) -> CallResult<Value> {
     let ctx = call_ctx(ex).ok_or_else(outside_call)?;
-    if !ctx.sess.user().no_users {
-        return Err(refused(ACCESS, "сеанс с пользователями").into());
-    }
+    let user = ctx.sess.user().clone();
     if !matches!(arg_value(ex, args, 3)?, Value::Undefined) {
         return Err(refused(ACCESS, "четвёртый параметр").into());
     }
@@ -222,7 +221,49 @@ fn access_parameters(
         }
         _ => return Err(refused(ACCESS, "поля не строка").into()),
     }
-    Ok(Value::Object(Rc::new(AccessParameters { ty })))
+    let (mut allowed, mut restricted) = (true, false);
+    if !user.no_users {
+        let named = match arg_value(ex, args, 0)? {
+            Value::String(s) => fold_name(&s.to_string_lossy()),
+            _ => return Err(refused(ACCESS, "право не задано, сеанс с пользователями").into()),
+        };
+        let right = RIGHTS
+            .iter()
+            .find(|(ru, en)| fold_name(ru) == named || fold_name(en) == named)
+            .and_then(|(_, en)| md_model::parts::Right::from_name(en))
+            .ok_or_else(|| refused(ACCESS, "право вне словаря"))?;
+        let md = app.model().obj(obj).md;
+        let target = md_model::parts::RightTarget::Object(md);
+        allowed = app.has_right(&user, crate::RightTarget::Object(md), crate::Right(right));
+        restricted = match crate::rights::records(app, &user, &target, right) {
+            Records::Free => !allowed,
+            Records::Restricted => true,
+            Records::Mixed => {
+                return Err(refused(ACCESS, "ограничение рядом с ролью без прав на поля").into());
+            }
+        };
+        let fields = match arg_value(ex, args, 2)? {
+            Value::String(s) => s.to_string_lossy().split(',').any(|n| !n.trim().is_empty()),
+            _ if restricted => {
+                return Err(refused(ACCESS, "поля не заданы, сеанс с пользователями").into());
+            }
+            _ => true,
+        };
+        if restricted && !fields {
+            if !allowed {
+                return Err(refused(ACCESS, "право не дано, поля не названы").into());
+            }
+            restricted = false;
+        }
+        if restricted && ex.effective_flags().privileged {
+            return Err(refused(ACCESS, "ограничение в привилегированном режиме").into());
+        }
+    }
+    Ok(Value::Object(Rc::new(AccessParameters {
+        ty,
+        allowed,
+        restricted,
+    })))
 }
 
 fn is_array(o: &dyn HostObject) -> bool {
@@ -257,6 +298,8 @@ fn check_fields(app: &Application, obj: ObjId, fields: &str) -> CallResult<()> {
 
 struct AccessParameters {
     ty: TypeIdx,
+    allowed: bool,
+    restricted: bool,
 }
 
 impl HostObject for AccessParameters {
@@ -268,8 +311,10 @@ impl HostObject for AccessParameters {
     }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
         match member_name(catalog(), self.ty, m) {
-            Some((false, "Доступность", _)) => Ok(Value::Bool(true)),
-            Some((false, "ОграничениеУсловием", _)) => Ok(Value::Bool(false)),
+            Some((false, "Доступность", _)) => Ok(Value::Bool(self.allowed)),
+            Some((false, "ОграничениеУсловием", _)) => {
+                Ok(Value::Bool(self.restricted))
+            }
             _ => Err(refused("ПараметрыДоступа", "член").into()),
         }
     }

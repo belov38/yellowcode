@@ -2,8 +2,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use query_ir::lower::RegisterRowsKindL;
-use query_ir::{ExecError, PExpr, QStr, QValue};
+use std::ops::Bound;
+
+use query_ir::lower::{
+    BalanceAreaExactL, BalanceAreasL, BalanceBuf, BalanceExt1L, BalanceFieldCheckL,
+    BalanceTableAreasL, BalanceValueCheckL, RegisterRowsKindL, RegisterRowsL,
+};
+use query_ir::{AggL, ExecError, PExpr, QBytes, QShared, QStr, QValue, ValueSet};
+
+use ibschema::storage::{FieldId, IndexId, TableId};
 
 use crate::model::{row_model, rows_model};
 use crate::ops::{BoxOp, Cx, Op};
@@ -13,7 +20,10 @@ use crate::source::Row;
 const ENTRY_MAX_BYTES: u64 = 8 << 20;
 const TOTAL_MAX_BYTES: u64 = 64 << 20;
 
+const KEY_MIN_BYTES: u64 = 1 << 10;
+
 struct Entry {
+    plan: VtPlan,
     epoch: u64,
     rows: Arc<Vec<Row>>,
     bytes: u64,
@@ -22,9 +32,19 @@ struct Entry {
 
 #[derive(Default)]
 struct Entries {
-    map: HashMap<String, Entry>,
+    map: HashMap<String, Vec<Entry>>,
     bytes: u64,
     clock: u64,
+}
+
+impl Entries {
+    fn keep(&mut self, keep: impl Fn(&Entry) -> bool) {
+        self.map.retain(|_, list| {
+            list.retain(&keep);
+            !list.is_empty()
+        });
+        self.bytes = self.map.values().flatten().map(|x| x.bytes).sum();
+    }
 }
 
 #[derive(Default)]
@@ -37,56 +57,48 @@ impl VtCache {
         VtCache::default()
     }
 
-    fn get(&self, key: &str, epoch: u64) -> Option<Arc<Vec<Row>>> {
+    fn get(&self, key: &VtKey, epoch: u64) -> Option<Arc<Vec<Row>>> {
         let mut e = self.entries.lock().ok()?;
         e.clock += 1;
         let clock = e.clock;
-        let entry = e.map.get_mut(key)?;
-        if entry.epoch != epoch {
-            return None;
-        }
+        let entry = e
+            .map
+            .get_mut(&key.print)?
+            .iter_mut()
+            .find(|x| x.epoch == epoch && x.plan == key.plan)?;
         entry.used = clock;
         Some(entry.rows.clone())
     }
 
-    fn put(&self, key: String, epoch: u64, rows: Vec<Row>, bytes: u64) {
+    fn put(&self, key: VtKey, epoch: u64, rows: Vec<Row>, bytes: u64) {
+        let bytes = bytes.saturating_add(key.bytes());
         let Ok(mut e) = self.entries.lock() else {
             return;
         };
-        e.map.retain(|_, x| x.epoch == epoch);
-        e.bytes = e.map.values().map(|x| x.bytes).sum();
-        if let Some(old) = e.map.remove(&key) {
-            e.bytes = e.bytes.saturating_sub(old.bytes);
-        }
+        e.keep(|x| x.epoch == epoch);
+        e.keep(|x| x.plan != key.plan);
         while e.bytes.saturating_add(bytes) > TOTAL_MAX_BYTES {
-            let Some(lru) = e
-                .map
-                .iter()
-                .min_by_key(|(_, x)| x.used)
-                .map(|(k, _)| k.clone())
-            else {
+            let Some(lru) = e.map.values().flatten().map(|x| x.used).min() else {
                 break;
             };
-            if let Some(old) = e.map.remove(&lru) {
-                e.bytes = e.bytes.saturating_sub(old.bytes);
-            }
+            e.keep(|x| x.used != lru);
         }
         e.clock += 1;
         let used = e.clock;
         e.bytes = e.bytes.saturating_add(bytes);
-        e.map.insert(
-            key,
-            Entry {
-                epoch,
-                rows: Arc::new(rows),
-                bytes,
-                used,
-            },
-        );
+        e.map.entry(key.print).or_default().push(Entry {
+            plan: key.plan,
+            epoch,
+            rows: Arc::new(rows),
+            bytes,
+            used,
+        });
     }
 
     pub fn len(&self) -> usize {
-        self.entries.lock().map_or(0, |e| e.map.len())
+        self.entries
+            .lock()
+            .map_or(0, |e| e.map.values().map(Vec::len).sum())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -127,18 +139,73 @@ impl VtCacheView {
     }
 }
 
-pub(crate) fn key(p: &Plan) -> Option<String> {
+pub(crate) struct VtKey {
+    print: String,
+    plan: VtPlan,
+}
+
+impl VtKey {
+    fn bytes(&self) -> u64 {
+        let print = u64::try_from(self.print.len()).unwrap_or(u64::MAX);
+        print.saturating_mul(2).saturating_add(KEY_MIN_BYTES)
+    }
+}
+
+#[derive(PartialEq)]
+enum VtPlan {
+    Empty,
+    Scan {
+        table: TableId,
+        fields: Vec<FieldId>,
+    },
+    IdLookup {
+        table: TableId,
+        ids: Vec<PExpr>,
+        fields: Vec<FieldId>,
+    },
+    IndexRange {
+        table: TableId,
+        index: IndexId,
+        lo: Bound<Vec<PExpr>>,
+        hi: Bound<Vec<PExpr>>,
+        desc: bool,
+        fields: Vec<FieldId>,
+        skip: usize,
+    },
+    IndexPoints {
+        table: TableId,
+        index: IndexId,
+        prefix: Vec<PExpr>,
+        values: Vec<PExpr>,
+        fields: Vec<FieldId>,
+        skip: usize,
+    },
+    Filter {
+        input: Box<VtPlan>,
+        pred: PExpr,
+    },
+    Project {
+        input: Box<VtPlan>,
+        exprs: Vec<PExpr>,
+    },
+    Aggregate {
+        input: Box<VtPlan>,
+        keys: Vec<PExpr>,
+        aggs: Vec<AggL>,
+    },
+    RegisterRows {
+        chart: Option<Box<VtPlan>>,
+        step: Box<RegisterRowsL>,
+    },
+}
+
+pub(crate) fn key(p: &Plan) -> Option<VtKey> {
     let Plan::Project { input, exprs } = p else {
         return None;
     };
-    let agg: &Plan = match &**input {
-        Plan::Filter { input, pred } => {
-            if !pure(pred) {
-                return None;
-            }
-            input
-        }
-        other => other,
+    let (agg, pred): (&Plan, _) = match &**input {
+        Plan::Filter { input, pred } => (input, Some(pred)),
+        other => (other, None),
     };
     let Plan::Aggregate {
         input,
@@ -149,64 +216,318 @@ pub(crate) fn key(p: &Plan) -> Option<String> {
     else {
         return None;
     };
-    let exprs_pure = exprs.iter().chain(keys.iter()).all(pure)
-        && aggs.iter().filter_map(|a| a.arg.as_ref()).all(pure);
-    let mut balances = false;
-    (exprs_pure && rows_pure(input, &mut balances) && balances).then(|| format!("{p:?}"))
+    if !reads_balances(input) {
+        return None;
+    }
+    let rows = owned_rows(input)?;
+    let mut plan = VtPlan::Aggregate {
+        input: Box::new(rows),
+        keys: owned_all(keys)?,
+        aggs: aggs
+            .iter()
+            .map(|a| {
+                let mut a = a.clone();
+                a.arg.as_mut().is_none_or(own).then_some(a)
+            })
+            .collect::<Option<_>>()?,
+    };
+    if let Some(pred) = pred {
+        plan = VtPlan::Filter {
+            input: Box::new(plan),
+            pred: owned(pred)?,
+        };
+    }
+    Some(VtKey {
+        print: format!("{p:?}"),
+        plan: VtPlan::Project {
+            input: Box::new(plan),
+            exprs: owned_all(exprs)?,
+        },
+    })
 }
 
-fn rows_pure(p: &Plan, balances: &mut bool) -> bool {
+fn reads_balances(p: &Plan) -> bool {
     match p {
-        Plan::Empty | Plan::Scan { .. } => true,
-        Plan::IdLookup { ids, .. } => ids.iter().all(pure),
-        Plan::IndexRange { lo, hi, .. } => bound_pure(lo) && bound_pure(hi),
-        Plan::IndexPoints { prefix, values, .. } => prefix.iter().chain(values).all(pure),
-        Plan::Filter { input, pred } => pure(pred) && rows_pure(input, balances),
-        Plan::Project { input, exprs } => exprs.iter().all(pure) && rows_pure(input, balances),
-        Plan::RegisterRows {
-            chart,
-            step,
-            observation,
-        } => {
-            let unsecured = match &step.rows {
-                RegisterRowsKindL::AccountingBalance(a) => !a.secured && a.chart_input.is_none(),
-                RegisterRowsKindL::AccountingBalanceAndTurnovers(a) => {
-                    !a.secured && a.chart_input.is_none()
-                }
-                _ => false,
-            };
-            *balances |= unsecured;
-            unsecured
-                && observation.is_none()
-                && chart.as_deref().is_none_or(|c| rows_pure(c, balances))
+        Plan::Filter { input, .. } | Plan::Project { input, .. } => reads_balances(input),
+        Plan::RegisterRows { chart, step, .. } => {
+            matches!(
+                step.rows,
+                RegisterRowsKindL::AccountingBalance(_)
+                    | RegisterRowsKindL::AccountingBalanceAndTurnovers(_)
+            ) || chart.as_deref().is_some_and(reads_balances)
         }
         _ => false,
     }
 }
 
-fn bound_pure(b: &std::ops::Bound<Vec<PExpr>>) -> bool {
-    match b {
-        std::ops::Bound::Unbounded => true,
-        std::ops::Bound::Included(v) | std::ops::Bound::Excluded(v) => v.iter().all(pure),
+fn owned_rows(p: &Plan) -> Option<VtPlan> {
+    Some(match p {
+        Plan::Empty => VtPlan::Empty,
+        Plan::Scan {
+            table,
+            name: _,
+            fields,
+        } => VtPlan::Scan {
+            table: *table,
+            fields: fields.clone(),
+        },
+        Plan::IdLookup {
+            table,
+            name: _,
+            ids,
+            fields,
+        } => VtPlan::IdLookup {
+            table: *table,
+            ids: owned_all(ids)?,
+            fields: fields.clone(),
+        },
+        Plan::IndexRange {
+            table,
+            name: _,
+            index,
+            index_name: _,
+            lo,
+            hi,
+            desc,
+            fields,
+            skip,
+        } => VtPlan::IndexRange {
+            table: *table,
+            index: *index,
+            lo: owned_bound(lo)?,
+            hi: owned_bound(hi)?,
+            desc: *desc,
+            fields: fields.clone(),
+            skip: *skip,
+        },
+        Plan::IndexPoints {
+            table,
+            name: _,
+            index,
+            index_name: _,
+            prefix,
+            values,
+            fields,
+            skip,
+        } => VtPlan::IndexPoints {
+            table: *table,
+            index: *index,
+            prefix: owned_all(prefix)?,
+            values: owned_all(values)?,
+            fields: fields.clone(),
+            skip: *skip,
+        },
+        Plan::Filter { input, pred } => VtPlan::Filter {
+            input: Box::new(owned_rows(input)?),
+            pred: owned(pred)?,
+        },
+        Plan::Project { input, exprs } => VtPlan::Project {
+            input: Box::new(owned_rows(input)?),
+            exprs: owned_all(exprs)?,
+        },
+        Plan::RegisterRows {
+            chart,
+            step,
+            observation: None,
+        } => {
+            let step = owned_step(step)?;
+            VtPlan::RegisterRows {
+                chart: match chart {
+                    Some(c) => Some(Box::new(owned_rows(c)?)),
+                    None => None,
+                },
+                step: Box::new(step),
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn owned_step(step: &RegisterRowsL) -> Option<RegisterRowsL> {
+    let mut step = step.clone();
+    let areas = match &mut step.rows {
+        RegisterRowsKindL::AccountingBalance(a) if !a.secured && a.chart_input.is_none() => {
+            if let Some(ext) = &a.ext1 {
+                a.ext1 = Some(QShared::from(Arc::new(owned_ext(ext))));
+            }
+            &mut a.areas
+        }
+        RegisterRowsKindL::AccountingBalanceAndTurnovers(a)
+            if !a.secured && a.chart_input.is_none() =>
+        {
+            if !a.bounds.iter_mut().flatten().all(own) {
+                return None;
+            }
+            &mut a.areas
+        }
+        _ => return None,
+    };
+    if let BalanceAreasL::Exact(BalanceTableAreasL {
+        main,
+        options,
+        chart,
+        section,
+        ext_dims,
+    }) = areas
+    {
+        for BalanceAreaExactL {
+            common_attribute: _,
+            field: _,
+            value,
+        } in [main, options, chart, section, ext_dims]
+            .into_iter()
+            .flatten()
+        {
+            *value = owned_value(value)?;
+        }
+    }
+    Some(step)
+}
+
+fn owned_buf<T: Clone>(v: &BalanceBuf<T>) -> BalanceBuf<T> {
+    BalanceBuf::Ordinary(v.as_slice().to_vec())
+}
+
+fn owned_ext(ext: &BalanceExt1L) -> BalanceExt1L {
+    let BalanceExt1L {
+        section,
+        owner,
+        ordinal,
+        turnover_only,
+        dim_kind,
+        kind_ref_table,
+        requested_kinds,
+        physical_values,
+        ed,
+        ext_flag_fields,
+        slots,
+        value_check,
+        shared_checks,
+    } = ext;
+    BalanceExt1L {
+        section: *section,
+        owner: *owner,
+        ordinal: *ordinal,
+        turnover_only: *turnover_only,
+        dim_kind: *dim_kind,
+        kind_ref_table: *kind_ref_table,
+        requested_kinds: requested_kinds.as_ref().map(owned_buf),
+        physical_values: owned_buf(physical_values),
+        ed: *ed,
+        ext_flag_fields: owned_buf(ext_flag_fields),
+        slots: owned_buf(slots),
+        value_check: owned_check(value_check),
+        shared_checks: BalanceBuf::Ordinary(
+            shared_checks
+                .iter()
+                .map(|BalanceFieldCheckL { field, value }| BalanceFieldCheckL {
+                    field: *field,
+                    value: owned_check(value),
+                })
+                .collect(),
+        ),
     }
 }
 
-fn pure(e: &PExpr) -> bool {
-    let mut ok = true;
-    crate::plan::walk(e, &mut |x| {
-        if matches!(
-            x,
-            PExpr::Outer { .. }
-                | PExpr::InQuery { .. }
-                | PExpr::SectionAgg { .. }
-                | PExpr::Func { .. }
-                | PExpr::StoredSize { .. }
-                | PExpr::RecordInInterval { .. }
-        ) {
-            ok = false;
+fn owned_check(check: &BalanceValueCheckL) -> BalanceValueCheckL {
+    let BalanceValueCheckL {
+        nullable,
+        undefined,
+        boolean,
+        number,
+        string,
+        date,
+        uuid,
+        reference_tags,
+    } = check;
+    BalanceValueCheckL {
+        nullable: *nullable,
+        undefined: *undefined,
+        boolean: *boolean,
+        number: *number,
+        string: *string,
+        date: *date,
+        uuid: *uuid,
+        reference_tags: owned_buf(reference_tags),
+    }
+}
+
+fn owned_bound(b: &Bound<Vec<PExpr>>) -> Option<Bound<Vec<PExpr>>> {
+    Some(match b {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(v) => Bound::Included(owned_all(v)?),
+        Bound::Excluded(v) => Bound::Excluded(owned_all(v)?),
+    })
+}
+
+fn owned_all(v: &[PExpr]) -> Option<Vec<PExpr>> {
+    v.iter().map(owned).collect()
+}
+
+fn owned(e: &PExpr) -> Option<PExpr> {
+    let mut e = e.clone();
+    own(&mut e).then_some(e)
+}
+
+fn own(e: &mut PExpr) -> bool {
+    match e {
+        PExpr::Outer { .. }
+        | PExpr::InQuery { .. }
+        | PExpr::SectionAgg { .. }
+        | PExpr::Func { .. }
+        | PExpr::StoredSize { .. }
+        | PExpr::RecordInInterval { .. } => false,
+        PExpr::Col(_) | PExpr::Unit(_) => true,
+        PExpr::Lit(v) => match owned_value(v) {
+            Some(value) => {
+                *v = value;
+                true
+            }
+            None => false,
+        },
+        PExpr::Set(set) => {
+            let values: Option<Vec<QValue>> = set.values.iter().map(owned_value).collect();
+            match values {
+                Some(values) => {
+                    *set = Arc::new(ValueSet { values });
+                    true
+                }
+                None => false,
+            }
         }
-    });
-    ok
+        PExpr::Neg(x) | PExpr::Not(x) => own(x),
+        PExpr::Arith { first, steps, .. } => own(first) && steps.iter_mut().all(|(_, x, _)| own(x)),
+        PExpr::And(v) | PExpr::Or(v) => v.iter_mut().all(own),
+        PExpr::Compare(_, a, b) => own(a) && own(b),
+        PExpr::PointInTime { date, reference } => own(date) && own(reference),
+        PExpr::InList { l, rhs, .. } => l.iter_mut().all(own) && rhs.iter_mut().all(own),
+        PExpr::Between { l, lo, hi, .. } => own(l) && own(lo) && own(hi),
+        PExpr::IsNull { l, .. } | PExpr::Refs { l, .. } => own(l),
+        PExpr::Like { l, pat, .. } => own(l) && own(pat),
+        PExpr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            operand.as_deref_mut().is_none_or(own)
+                && whens.iter_mut().all(|(w, t)| own(w) && own(t))
+                && else_.as_deref_mut().is_none_or(own)
+        }
+        PExpr::PredefName { x, names } => {
+            for (_, name) in names {
+                *name = QStr(name.0.as_ref().into());
+            }
+            own(x)
+        }
+        PExpr::Cast { x, .. } | PExpr::TypeOf { x, .. } | PExpr::TypeOrder { x, .. } => own(x),
+    }
+}
+
+fn owned_value(v: &QValue) -> Option<QValue> {
+    match v {
+        QValue::Binary(b) => Some(QValue::Binary(QBytes::from(&b[..]))),
+        other => detached(other),
+    }
 }
 
 fn detached(v: &QValue) -> Option<QValue> {
@@ -238,14 +559,14 @@ struct Record {
 }
 
 pub(crate) struct CachedVt<'a> {
-    key: String,
+    key: Option<VtKey>,
     state: State<'a>,
 }
 
 impl<'a> CachedVt<'a> {
-    pub(crate) fn new(key: String, inner: BoxOp<'a>) -> CachedVt<'a> {
+    pub(crate) fn new(key: VtKey, inner: BoxOp<'a>) -> CachedVt<'a> {
         CachedVt {
-            key,
+            key: Some(key),
             state: State::Start(inner),
         }
     }
@@ -261,7 +582,8 @@ impl<'a> CachedVt<'a> {
         };
         let view = view.and_then(|v| Some((v.cache.clone()?, v)));
         if let Some((cache, view)) = &view
-            && let Some(rows) = cache.get(&self.key, view.epoch)
+            && let Some(key) = &self.key
+            && let Some(rows) = cache.get(key, view.epoch)
         {
             if let Some(c) = &view.counters {
                 c.hits.fetch_add(1, Ordering::Relaxed);
@@ -336,8 +658,9 @@ impl<'a> Op<'a> for CachedVt<'a> {
                     None => {
                         if let Some(r) = record.take() {
                             cx.mem.shrink(r.bytes);
-                            r.cache
-                                .put(std::mem::take(&mut self.key), r.epoch, r.rows, r.bytes);
+                            if let Some(key) = self.key.take() {
+                                r.cache.put(key, r.epoch, r.rows, r.bytes);
+                            }
                         }
                         Ok(None)
                     }

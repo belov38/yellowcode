@@ -31,7 +31,10 @@ enum Op {
     FindRows,
     Unload,
     UnloadColumn,
-    Later,
+    UnloadColumns,
+    LoadColumn,
+    Move,
+    GroupBy,
     Sort,
 }
 
@@ -71,8 +74,8 @@ const METHODS: &[Method] = &[
     m("Удалить", "Delete", false, 1, Some(1), Op::Delete),
     m("Очистить", "Clear", false, 0, Some(0), Op::Clear),
     m("Загрузить", "Load", false, 1, Some(1), Op::Load),
-    m("Сдвинуть", "Move", false, 2, Some(2), Op::Later),
-    m("Свернуть", "GroupBy", false, 1, Some(2), Op::Later),
+    m("Сдвинуть", "Move", false, 2, Some(2), Op::Move),
+    m("Свернуть", "GroupBy", false, 1, Some(2), Op::GroupBy),
     m("Выгрузить", "Unload", true, 0, Some(2), Op::Unload),
     m(
         "ВыгрузитьКолонку",
@@ -81,6 +84,22 @@ const METHODS: &[Method] = &[
         1,
         None,
         Op::UnloadColumn,
+    ),
+    m(
+        "ВыгрузитьКолонки",
+        "UnloadColumns",
+        true,
+        0,
+        Some(1),
+        Op::UnloadColumns,
+    ),
+    m(
+        "ЗагрузитьКолонку",
+        "LoadColumn",
+        false,
+        2,
+        Some(2),
+        Op::LoadColumn,
     ),
     m("Найти", "Find", true, 1, Some(2), Op::Find),
     m("НайтиСтроки", "FindRows", true, 1, Some(1), Op::FindRows),
@@ -94,6 +113,13 @@ fn internal(text: &str) -> HostError {
 
 fn off_bound() -> HostError {
     HostError::key(bsl_stdlib::bind::msg::RANGE)
+}
+
+fn foreign_line() -> HostError {
+    HostError::text(
+        "Недопустимое значение параметра (параметр номер '2') (Строка не принадлежит коллекции)",
+        "Invalid parameter value (parameter number '2') (Row does not belong to collection)",
+    )
 }
 
 fn value_mismatch(n: usize) -> HostError {
@@ -534,6 +560,256 @@ impl ObjTab {
         Ok(Value::Undefined)
     }
 
+    fn load_column(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let source = crate::meta::arg_value(ex, args, 0)?;
+        let plain = platform_catalog::catalog()
+            .find_type("Массив")
+            .is_some_and(|t| source.type_id() == TypeId::of_catalog(t));
+        let items = plain
+            .then(|| bsl_stdlib::array_items(&source))
+            .flatten()
+            .ok_or_else(|| crate::meta::type_mismatch(1))?;
+        let def = self.def()?;
+        let col = match crate::meta::arg_value(ex, args, 1)? {
+            Value::String(name) => column_index(def, &name.to_string_lossy()),
+            Value::Number(n) => usize::try_from(n.trunc_to_i64_saturating())
+                .ok()
+                .and_then(|i| {
+                    (0..def.fields.len())
+                        .filter(|c| Some(*c) != self.line_col())
+                        .nth(i)
+                }),
+            _ => None,
+        }
+        .filter(|c| Some(*c) != self.line_col());
+        let Some((col, field)) = col.and_then(|c| Some((c, def.fields.get(c)?))) else {
+            return Err(HostError::text(
+                "Недопустимое значение параметра (параметр номер '2') (Колонка не принадлежит коллекции)",
+                "Invalid parameter value (parameter number '2') (Column does not belong to collection)",
+            )
+            .into());
+        };
+        let count = self.rows.borrow().len().min(items.len());
+        let mut cast = Vec::with_capacity(count);
+        let mut live = self.bytes.get();
+        for v in items.into_iter().take(count) {
+            ex.charge(1)?;
+            let v = crate::values::typedesc::cast_to_field(&self.app, ex, field, v)?;
+            live = live.saturating_add(budget::value_heap(&v));
+            budget::reserve(ex, live)?;
+            cast.push(v);
+        }
+        if count == 0 {
+            return Ok(Value::Undefined);
+        }
+        for (row, v) in self.rows.borrow_mut().iter_mut().zip(cast) {
+            if let Some(cell) = row.get_mut(col) {
+                *cell = v;
+            }
+        }
+        self.bytes.set(Self::measure(&self.rows.borrow()));
+        self.changed();
+        Ok(Value::Undefined)
+    }
+
+    fn shift(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let line = crate::meta::arg_value(ex, args, 0)?;
+        let len = self.rows.borrow().len();
+        let from = match &line {
+            Value::Number(n) => usize::try_from(n.trunc_to_i64_saturating())
+                .ok()
+                .filter(|at| *at < len)
+                .ok_or_else(off_bound)?,
+            other => {
+                let row = other
+                    .as_object()
+                    .and_then(|o| o.as_any().downcast_ref::<ObjTabRow>())
+                    .ok_or_else(|| crate::meta::type_mismatch(1))?;
+                Some(row)
+                    .filter(|r| std::ptr::eq(&*r.tab, self))
+                    .and_then(|r| self.position_of(r.id, r.hint.get()))
+                    .ok_or_else(foreign_line)?
+            }
+        };
+        if matches!(crate::meta::arg_value(ex, args, 1)?, Value::Undefined) {
+            return Err(crate::meta::type_mismatch(2).into());
+        }
+        let offset = bsl_stdlib::bind::arg_i64(ex, args.get(1), 2)?;
+        let to = i64::try_from(from)
+            .ok()
+            .and_then(|at| at.checked_add(offset))
+            .and_then(|at| usize::try_from(at).ok())
+            .filter(|at| *at < len)
+            .ok_or_else(|| HostError::key(bsl_stdlib::bind::msg::BAD_OFFSET))?;
+        if from == to {
+            return Ok(Value::Undefined);
+        }
+        ex.charge(len as u64)?;
+        {
+            let mut rows = self.rows.borrow_mut();
+            let mut ids = self.ids.borrow_mut();
+            let row = rows.remove(from);
+            rows.insert(to, row);
+            let id = ids.remove(from);
+            ids.insert(to, id);
+        }
+        self.renumber(from.min(to));
+        self.changed();
+        Ok(Value::Undefined)
+    }
+
+    fn group(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let keys = self.group_columns(ex, args, 0)?;
+        let sums = self.group_columns(ex, args, 1)?;
+        let def = self.def()?;
+        if let Some(both) = keys.iter().find(|k| sums.contains(k)) {
+            let name = def.fields.get(*both).map_or("", |f| f.name.as_str());
+            return Err(HostError::text(
+                &format!(
+                    "Колонка \"{name}\" не может одновременно быть колонкой группировки и колонкой суммирования"
+                ),
+                &format!("Column \"{name}\" cannot be both grouping column and summation column"),
+            )
+            .into());
+        }
+        let source: Vec<(Vec<Value>, u64)> = {
+            let rows = self.rows.borrow();
+            let ids = self.ids.borrow();
+            rows.iter().cloned().zip(ids.iter().copied()).collect()
+        };
+        let columns: Vec<usize> = keys.iter().chain(&sums).copied().collect();
+        let cells = (source.len() as u64).saturating_mul(columns.len() as u64);
+        budget::reserve(
+            ex,
+            self.bytes
+                .get()
+                .saturating_mul(2)
+                .saturating_add(cells.saturating_mul(128)),
+        )?;
+        let table = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
+        let table_columns = ex.get_member(&table, "Колонки")?;
+        let names: Vec<String> = (0..columns.len()).map(|i| format!("К{i}")).collect();
+        for name in &names {
+            ex.call_method(
+                &table_columns,
+                "Добавить",
+                &mut [Arg::Val(Value::from(name.as_str()))],
+                false,
+            )?;
+        }
+        for (row, _) in &source {
+            ex.charge(1)?;
+            let line = ex.call_method(&table, "Добавить", &mut [], true)?;
+            for (i, at) in columns.iter().enumerate() {
+                let key = Value::from(i64::try_from(i).unwrap_or(i64::MAX));
+                ex.index_set(
+                    &line,
+                    &key,
+                    row.get(*at).cloned().unwrap_or(Value::Undefined),
+                )?;
+            }
+        }
+        let (by, of) = names.split_at(keys.len());
+        ex.call_method(
+            &table,
+            "Свернуть",
+            &mut [
+                Arg::Val(Value::from(by.join(",").as_str())),
+                Arg::Val(Value::from(of.join(",").as_str())),
+            ],
+            false,
+        )?;
+        let count = match ex.call_method(&table, "Количество", &mut [], true)? {
+            Value::Number(n) => usize::try_from(n.trunc_to_i64_saturating()).unwrap_or(0),
+            _ => return Err(internal("a count that is not a number").into()),
+        };
+        let kept: Vec<usize> = sums
+            .iter()
+            .copied()
+            .filter(|c| {
+                source
+                    .iter()
+                    .any(|(row, _)| !matches!(row.get(*c), Some(Value::Number(_)) | None))
+            })
+            .collect();
+        if count < source.len()
+            && let Some(f) = kept.first().and_then(|c| def.fields.get(*c))
+        {
+            return Err(HostError::not_implemented(
+                &format!("ТабличнаяЧасть.{}", def.name),
+                &format!("Свернуть: сумма значений не типа Число, колонка {}", f.name),
+            )
+            .into());
+        }
+        let mut rows = Vec::with_capacity(count);
+        let mut ids = Vec::with_capacity(count);
+        let mut lines = source.iter();
+        for n in 0..count {
+            let at = Value::from(i64::try_from(n).unwrap_or(i64::MAX));
+            let grouped = ex.index_get(&table, &at)?;
+            let mut row = self.blank_line(ex)?;
+            for (i, at) in columns.iter().enumerate() {
+                let key = Value::from(i64::try_from(i).unwrap_or(i64::MAX));
+                let value = ex.index_get(&grouped, &key)?;
+                let Some(f) = def.fields.get(*at) else {
+                    continue;
+                };
+                let cast = crate::values::typedesc::cast_to_field(&self.app, ex, f, value)?;
+                if let Some(cell) = row.get_mut(*at) {
+                    *cell = cast;
+                }
+            }
+            let first = lines
+                .find(|(line, _)| {
+                    keys.iter().all(|k| match (line.get(*k), row.get(*k)) {
+                        (Some(a), Some(b)) => bsl_vm::ops::equal(a, b),
+                        _ => false,
+                    })
+                })
+                .ok_or_else(|| internal("a group without its first line"))?;
+            for c in &kept {
+                if let (Some(cell), Some(v)) = (row.get_mut(*c), first.0.get(*c)) {
+                    *cell = v.clone();
+                }
+            }
+            ids.push(first.1);
+            rows.push(row);
+        }
+        self.bytes.set(Self::measure(&rows));
+        *self.rows.borrow_mut() = rows;
+        *self.ids.borrow_mut() = ids;
+        self.renumber(0);
+        self.changed();
+        Ok(Value::Undefined)
+    }
+
+    fn group_columns(&self, ex: &mut Execution, args: &[Arg], n: usize) -> CallResult<Vec<usize>> {
+        let list = match crate::meta::arg_value(ex, args, n)? {
+            Value::Undefined => return Ok(Vec::new()),
+            Value::String(s) if s.is_empty() => return Ok(Vec::new()),
+            other => other,
+        };
+        let columns = {
+            let rows = self.rows.borrow();
+            TabView {
+                app: &self.app,
+                obj: self.obj,
+                tab: self.tab,
+                rows: rows.as_slice(),
+                bytes: self.bytes.get(),
+            }
+            .listed_columns(ex, list)?
+        };
+        if self.line_col().is_some_and(|c| columns.contains(&c)) {
+            return Err(HostError::text(
+                "Использование колонки НомерСтроки в данной операции недопустимо",
+                "The LineNumber column cannot be used in this operation",
+            )
+            .into());
+        }
+        Ok(columns)
+    }
+
     fn load(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let source = crate::meta::arg_value(ex, args, 0)?;
         let table = source
@@ -597,6 +873,7 @@ impl ObjTab {
                 Op::Total => return view.total(ex, args),
                 Op::Unload => return view.unload(ex, args),
                 Op::UnloadColumn => return view.unload_column(ex, args),
+                Op::UnloadColumns => return view.unload_columns(ex, args),
                 _ => view.find_index(ex, args)?,
             }
         };
@@ -728,7 +1005,7 @@ impl HostObject for ObjTab {
             }
             Op::Load => self.load(ex, args),
             Op::Sort => self.sort(ex, args),
-            Op::Total | Op::Find | Op::Unload | Op::UnloadColumn => {
+            Op::Total | Op::Find | Op::Unload | Op::UnloadColumn | Op::UnloadColumns => {
                 self.view_call(method.op, ex, args)
             }
             Op::FindRows => {
@@ -756,7 +1033,9 @@ impl HostObject for ObjTab {
                 }
                 Ok(bsl_stdlib::new_array(lines))
             }
-            Op::Later => Err(HostError::not_implemented(&self.type_name(), method.ru).into()),
+            Op::LoadColumn => self.load_column(ex, args),
+            Op::Move => self.shift(ex, args),
+            Op::GroupBy => self.group(ex, args),
         }
     }
 

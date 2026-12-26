@@ -18,6 +18,26 @@ pub(super) enum DrCrSelection {
     CtAndMain { point: BslDate },
 }
 
+pub(super) fn adjustment_field(cx: &Cx<'_>, main: ibschema::storage::TableId) -> Option<FieldId> {
+    let info = cx.src.map().try_table(main)?;
+    info.field_by_std(ibschema::names::StdField::PeriodAdjustment)
+}
+
+pub(super) fn adjusted_after(
+    row: &Row,
+    adjustment: Option<FieldId>,
+    period: BslDate,
+    end: Option<BslDate>,
+) -> Result<bool, ExecError> {
+    let Some(field) = adjustment.filter(|_| end == Some(period)) else {
+        return Ok(false);
+    };
+    match value(row, field)? {
+        QValue::Number(n) => Ok(!n.is_zero()),
+        _ => Err(fatal("period adjustment is not Number")),
+    }
+}
+
 pub(crate) fn check_cancel(env: &ExecEnv<'_>) -> Result<(), ExecError> {
     if env.cancel.load(Ordering::Relaxed) || env.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return Err(ExecError::Fatal("выполнение прервано".into()));
@@ -70,6 +90,7 @@ pub(super) fn selection(
 pub(super) struct Cursor<'a> {
     phase: u8,
     iter: Option<RowIter<'a>>,
+    adjustment: Option<FieldId>,
     main_fields: Vec<FieldId>,
     ct_fields: Vec<FieldId>,
     charge: u64,
@@ -78,12 +99,14 @@ pub(super) struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     pub(super) fn new(step: &AccountingRowsL, cx: &Cx<'_>) -> Result<Self, ExecError> {
         let has_extdims = !step.ext_dims.is_empty();
+        let adjustment = step.date_bounds[1].and_then(|_| adjustment_field(cx, step.inputs.main));
         let main = step
             .keys
             .len()
             .checked_add(step.ext_dims.len())
             .and_then(|n| n.checked_add(step.resources.len()))
             .and_then(|n| n.checked_add(2))
+            .and_then(|n| n.checked_add(usize::from(adjustment.is_some())))
             .and_then(|n| n.checked_add(usize::from(step.area.is_some())))
             .ok_or_else(|| fatal("main field count overflow"))?;
         let ct = if has_extdims {
@@ -105,6 +128,7 @@ impl<'a> Cursor<'a> {
         let mut main_fields = Vec::with_capacity(main);
         let mut ct_fields = Vec::with_capacity(ct);
         main_fields.extend([step.inputs.main_period, step.inputs.main_active]);
+        main_fields.extend(adjustment);
         if !has_extdims {
             ct_fields.push(step.inputs.ct_period);
         }
@@ -144,6 +168,7 @@ impl<'a> Cursor<'a> {
         Ok(Self {
             phase: 0,
             iter: None,
+            adjustment,
             main_fields,
             ct_fields,
             charge,
@@ -209,6 +234,9 @@ impl<'a> Cursor<'a> {
                     || step.date_bounds[1]
                         .is_some_and(|end| end != BslDate::EMPTY && *period > end))
             {
+                continue;
+            }
+            if !is_ct && adjusted_after(&row, self.adjustment, *period, step.date_bounds[1])? {
                 continue;
             }
             if let DrCrSelection::CtAndMain { point } = mode

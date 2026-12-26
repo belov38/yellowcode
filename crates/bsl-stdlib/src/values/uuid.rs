@@ -114,12 +114,14 @@ pub(super) fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         Value::Undefined if args.iter().all(|a| matches!(a, Arg::Omitted)) => {
             Ok(new_uuid(random_v4()))
         }
-        Value::String(s) => match parse_uuid(s.units()) {
+        Value::String(s) => match read_uuid(s.units()) {
             Some(b) => Ok(new_uuid(b)),
             None => Err(value_mismatch(1).into()),
         },
-        Value::Number(_) => Err(new_not_implemented()),
-        _ => Err(value_mismatch(1).into()),
+        v => match uuid_bytes(&v) {
+            Some(b) => Ok(new_uuid(b)),
+            None => Err(value_mismatch(1).into()),
+        },
     }
 }
 
@@ -153,6 +155,10 @@ pub fn parse_uuid(units: &[u16]) -> Option<[u8; 16]> {
         nibbles += 1;
     }
     Some(out)
+}
+
+pub(crate) fn read_uuid(units: &[u16]) -> Option<[u8; 16]> {
+    parse_uuid(units.get(..36)?)
 }
 
 pub fn uuid_string(b: &[u8; 16]) -> String {

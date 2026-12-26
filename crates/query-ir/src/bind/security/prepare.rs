@@ -24,6 +24,7 @@ pub(crate) struct Security {
     pub drcr_areas: HashMap<QTableId, crate::lower::vt::DrCrAreaL>,
     pub balance_areas: HashMap<SrcId, crate::lower::BalanceAreasL>,
     pub turnovers_areas: HashMap<QTableId, crate::lower::TurnoversAreasL>,
+    pub presentations: Vec<(QTableId, crate::lower::PresentRestriction)>,
     max_depth: u32,
 }
 impl Drop for Security {
@@ -207,9 +208,16 @@ pub(in crate::bind) fn prepare_with_admission(
     query_syntax::with_deep_stack(stmt.max_depth, || {
         super::accounting::membership_guard(stmt, &decisions, &aliases, schema)
     })?;
+    let deferred_present = crate::lower::has_inline_present(stmt)
+        || (decisions.iter()).any(|(_, source, _)| {
+            crate::lower::is_accounting_balance(schema, source.table)
+                || crate::lower::is_accounting_turnovers(schema, source.table)
+                || crate::lower::is_accounting_balance_and_turnovers(schema, source.table)
+        });
     if decisions.iter().any(|(key, _, access)| {
         let deferred = match key {
-            Occurrence::Presentation(..) | Occurrence::HierarchyTarget(..) => true,
+            Occurrence::Presentation(..) => deferred_present,
+            Occurrence::HierarchyTarget(..) => true,
             Occurrence::Target(path, _) => matches!(path.root, Root::Opaque(_)),
             _ => false,
         };
@@ -242,6 +250,7 @@ pub(in crate::bind) fn prepare_with_admission(
                 drcr_areas: drcr_areas(&decisions, ctx)?,
                 balance_areas: balance_areas(&decisions, ctx)?,
                 turnovers_areas: turnovers_areas(stmt, &decisions, ctx)?,
+                presentations: Vec::new(),
                 max_depth: 0,
             },
         ));
@@ -337,6 +346,17 @@ pub(in crate::bind) fn prepare_with_admission(
             let Access::Restricted(predicates) = decision else {
                 continue;
             };
+            if matches!(key, Occurrence::Presentation(..)) {
+                let allowed = secured.allowed;
+                present_restriction(
+                    &mut security,
+                    &source,
+                    (predicates, allowed),
+                    &session,
+                    (storage, map),
+                )?;
+                continue;
+            }
             let src = match key {
                 Occurrence::Direct(view)
                     if crate::lower::is_accounting_balance(schema, source.table)
@@ -409,17 +429,7 @@ pub(in crate::bind) fn prepare_with_admission(
             };
             let mut conditions = Vec::with_capacity(predicates.len());
             for predicate in predicates {
-                if predicate.is_full()
-                    && storage
-                        .table(predicate.table())
-                        .and_then(|t| map.try_table(t))
-                        .is_some_and(|t| !t.separators.is_empty())
-                {
-                    return Err(ExecError::Later {
-                        what: "Q7b-FullFormAreaIdentity",
-                        stage: "Q7c",
-                    });
-                }
+                full_form_area(&predicate, storage, map)?;
                 let mut policy = predicate.read_stmt(schema)?;
                 let mut ids = Vec::with_capacity(policy.sources.len());
                 for (i, s) in policy.sources.iter().enumerate() {
@@ -572,6 +582,59 @@ pub(in crate::bind) fn prepare_with_admission(
         }
         Ok((Some(secured), security))
     })
+}
+
+fn present_restriction(
+    security: &mut Security,
+    source: &SourceTable,
+    (predicates, allowed): (Vec<std::sync::Arc<crate::AccessPredicate>>, bool),
+    session: &HashMap<String, crate::QValue>,
+    (storage, map): (&crate::StorageBinding, &ibschema::storage::StorageMap),
+) -> Result<(), ExecError> {
+    let table = source.table;
+    let denied = predicates.is_empty().then(|| source.full_name.clone());
+    if (security.presentations.iter()).any(|(t, r)| *t == table && r.predicates == predicates) {
+        return Ok(());
+    }
+    let mut params = HashMap::new();
+    for predicate in &predicates {
+        full_form_area(predicate, storage, map)?;
+        for name in &predicate.params {
+            let folded = bsl_prim::fold_name(name);
+            let value = (session.get(&folded).cloned())
+                .ok_or_else(|| ExecError::Fatal("unprepared session value".into()))?;
+            params.insert(folded, value);
+        }
+    }
+    (security.presentations).push((
+        table,
+        crate::lower::PresentRestriction {
+            allowed,
+            denied,
+            predicates,
+            params,
+        },
+    ));
+    Ok(())
+}
+
+fn full_form_area(
+    predicate: &crate::AccessPredicate,
+    storage: &crate::StorageBinding,
+    map: &ibschema::storage::StorageMap,
+) -> Result<(), ExecError> {
+    if predicate.is_full()
+        && storage
+            .table(predicate.table())
+            .and_then(|t| map.try_table(t))
+            .is_some_and(|t| !t.separators.is_empty())
+    {
+        return Err(ExecError::Later {
+            what: "Q7b-FullFormAreaIdentity",
+            stage: "Q7c",
+        });
+    }
+    Ok(())
 }
 
 fn policy_source(stmt: &mut StmtS, table: QTableId) -> Result<SrcId, ExecError> {

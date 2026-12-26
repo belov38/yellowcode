@@ -1,6 +1,6 @@
 use super::{
-    Direction, Op, OpError, PointKind, QueryRef, column_name, expr, is_null_filler, null_item,
-    operator_mut, query_mut, unique,
+    Direction, Op, OpError, PointKind, QueryRef, column_name, columns, expr, null_item,
+    operator_mut, query_mut,
 };
 use crate::model::*;
 use crate::open::Ctx;
@@ -8,18 +8,19 @@ use crate::{canon, to_ast};
 use bsl_prim::fold_name;
 use query_syntax::ast::{self, ControlPoint, GroupKind, Hierarchy, IndexKind, IntoKind, ItemKind};
 
-fn no_item(what: &'static str, index: usize) -> OpError {
+pub(super) fn no_item(what: &'static str, index: usize) -> OpError {
     OpError::NoItem { what, index }
 }
 
-pub(super) fn apply(s: &mut Schema, op: &Op, _ctx: &Ctx<'_>) -> Result<(), OpError> {
+pub(super) fn apply(s: &mut Schema, op: &Op, ctx: &Ctx<'_>) -> Result<(), OpError> {
     match op {
         Op::AddField {
             q,
             op,
             expr: text,
             alias,
-        } => add_field(s, q, *op, text, alias.as_deref()),
+            column,
+        } => columns::add_field(s, q, *op, text, alias.as_deref(), *column, ctx),
         Op::SetField {
             q,
             op,
@@ -27,12 +28,29 @@ pub(super) fn apply(s: &mut Schema, op: &Op, _ctx: &Ctx<'_>) -> Result<(), OpErr
             expr: text,
         } => set_field(s, q, *op, *column, text),
         Op::RemoveField { q, op, column } => remove_field(s, q, *op, *column),
+        Op::RemoveListed { q, op, index } => remove_listed(s, q, *op, *index),
+        Op::SetListed {
+            q,
+            op,
+            index,
+            expr: text,
+        } => set_listed(s, q, *op, *index, text),
+        Op::ClearFields { q, op } => clear_fields(s, q, *op),
+        Op::SetCell {
+            q,
+            op,
+            column,
+            from,
+            expr: text,
+        } => columns::set_cell(s, q, *op, *column, *from, text.as_deref(), ctx),
         Op::SetAlias { q, column, alias } => {
             let query = query_mut(s, q)?;
-            pad_names(query);
+            columns::keep_names(query);
             let n = query.names.len();
             let slot = query.names.get_mut(*column).ok_or(no_item("column", n))?;
-            *slot = Some(alias.clone());
+            if let Some(old) = slot.replace(alias.clone()) {
+                rename_column(query, &old, alias);
+            }
             if let Some(ast::SelectItem { alias: a, .. }) = query
                 .operators
                 .first_mut()
@@ -122,7 +140,22 @@ pub(super) fn apply(s: &mut Schema, op: &Op, _ctx: &Ctx<'_>) -> Result<(), OpErr
         }
         Op::AddOrder { q, expr: text, dir } => {
             let e = expr(s, text)?;
-            query_mut(s, q)?.order.push(order_item(e, *dir));
+            let query = query_mut(s, q)?;
+            let text = |e: &ast::Expr| fold_name(&query_syntax::print::expr_sexpr(&canon::expr(e)));
+            let new = text(&e);
+            if query.order.iter().any(|o| text(&o.expr) == new) {
+                return Ok(());
+            }
+            let empty = query.operators.iter().all(|o| o.fields.is_empty());
+            if empty && matches!(&e.kind, ast::ExprKind::Path(p) if p.parts.len() == 1) {
+                return Err(OpError::Unsupported(
+                    "Порядок.Добавить: колонка запроса без полей",
+                ));
+            }
+            query.order.push(order_item(e, *dir));
+            if let Some(t) = &mut query.track {
+                t.order.push(None);
+            }
             Ok(())
         }
         Op::SetOrderDir { q, index, dir } => {
@@ -140,6 +173,9 @@ pub(super) fn apply(s: &mut Schema, op: &Op, _ctx: &Ctx<'_>) -> Result<(), OpErr
                 return Err(no_item("order", *index));
             }
             query.order.remove(*index);
+            if let Some(t) = &mut query.track {
+                t.order.remove(*index);
+            }
             Ok(())
         }
         Op::SetAutoorder { q, on } => {
@@ -373,6 +409,64 @@ fn set_field(
     Ok(())
 }
 
+fn remove_listed(s: &mut Schema, q: &QueryRef, oi: usize, index: usize) -> Result<(), OpError> {
+    let query = query_mut(s, q)?;
+    columns::keep_names(query);
+    let op = query.operators.get_mut(oi).ok_or(OpError::NoOperator(oi))?;
+    let mut listed = op.listed();
+    if index >= listed.len() {
+        return Err(no_item("field", index));
+    }
+    let gone = listed.remove(index);
+    if !op.listing.is_empty() {
+        op.listing = listed;
+    }
+    if let Listed::Column(column) = gone {
+        if let Some(f) = op.fields.get_mut(column) {
+            *f = null_item();
+        }
+        drop_unset(query, &[column]);
+    }
+    Ok(())
+}
+
+fn set_listed(
+    s: &mut Schema,
+    q: &QueryRef,
+    oi: usize,
+    index: usize,
+    text: &str,
+) -> Result<(), OpError> {
+    let e = expr(s, text)?;
+    let op = operator_mut(s, q, oi)?;
+    let mut listed = op.listed();
+    match listed.get_mut(index) {
+        None => Err(no_item("field", index)),
+        Some(Listed::Column(column)) => {
+            let column = *column;
+            set_field(s, q, oi, column, text)
+        }
+        Some(Listed::Displaced(f)) => {
+            f.kind = ItemKind::Expr(e);
+            op.listing = listed;
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn drop_unset(query: &mut SelectQuery, of: &[usize]) {
+    for c in (0..query.names.len()).rev() {
+        if of.contains(&c) && !query.operators.iter().any(|o| o.sets(c)) {
+            remove_column(query, c);
+        }
+    }
+}
+
+pub(super) fn drop_all_unset(query: &mut SelectQuery) {
+    let all: Vec<usize> = (0..query.names.len()).collect();
+    drop_unset(query, &all);
+}
+
 fn remove_field(s: &mut Schema, q: &QueryRef, oi: usize, column: usize) -> Result<(), OpError> {
     let query = query_mut(s, q)?;
     pad_names(query);
@@ -380,14 +474,105 @@ fn remove_field(s: &mut Schema, q: &QueryRef, oi: usize, column: usize) -> Resul
     if column >= op.fields.len() {
         return Err(no_item("field", column));
     }
+    remove_column(query, column);
+    Ok(())
+}
+
+pub(super) fn remove_column(query: &mut SelectQuery, column: usize) {
     for o in &mut query.operators {
         if column < o.fields.len() {
             o.fields.remove(column);
+            o.relist(|c| match c.cmp(&column) {
+                std::cmp::Ordering::Less => Some(c),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(c - 1),
+            });
         }
     }
     if column < query.names.len() {
-        query.names.remove(column);
+        let name = query.names.remove(column);
+        if let Some(t) = &mut query.track {
+            t.columns.remove(column);
+        }
+        forget_column(query, name.as_deref());
     }
+}
+
+fn rename_column(query: &mut SelectQuery, old: &str, new: &str) {
+    let key = fold_name(old);
+    let source = query
+        .operators
+        .first()
+        .is_some_and(|o| crate::names::alias_set(&o.sources).contains(&key));
+    if source || key == fold_name(new) {
+        return;
+    }
+    let mut rename = |p: &mut ast::Path, _: bool| {
+        if let Some(first) = p.parts.first_mut().filter(|f| fold_name(&f.text) == key) {
+            first.text = new.into();
+        }
+    };
+    for o in &mut query.order {
+        super::paths::paths_mut(&mut o.expr, &mut rename);
+    }
+    if let Some(IndexKind::Fields { fields, .. }) = &mut query.index {
+        for f in fields {
+            super::paths::paths_mut(f, &mut rename);
+        }
+    }
+    if let Some(t) = &mut query.totals {
+        for it in &mut t.items {
+            super::paths::paths_mut(&mut it.expr, &mut rename);
+        }
+    }
+}
+
+fn forget_column(query: &mut SelectQuery, name: Option<&str>) {
+    let Some(key) = name.map(fold_name) else {
+        return;
+    };
+    let other = |e: &ast::Expr| {
+        !matches!(&e.kind, ast::ExprKind::Path(p)
+            if matches!(p.parts.as_slice(), [one] if fold_name(&one.text) == key))
+    };
+    query.retain_order(|o| other(&o.expr));
+    if let Some(IndexKind::Fields { fields, .. }) = &mut query.index {
+        fields.retain(other);
+        if fields.is_empty() {
+            query.index = None;
+        }
+    }
+    if let Some(t) = &mut query.totals {
+        let names_it = |e: &ast::Expr| {
+            let mut found = false;
+            super::paths::paths_mut(&mut e.clone(), &mut |p: &mut ast::Path, _: bool| {
+                found |= matches!(p.parts.as_slice(), [one] if fold_name(&one.text) == key);
+            });
+            found
+        };
+        t.items.retain(|i| !names_it(&i.expr));
+        t.points.retain(|p| match p {
+            ast::ControlPoint::Overall(_) => true,
+            ast::ControlPoint::Field { expr, .. } => !names_it(expr),
+        });
+        if t.items.is_empty() && t.points.is_empty() {
+            query.totals = None;
+        }
+    }
+}
+
+fn clear_fields(s: &mut Schema, q: &QueryRef, oi: usize) -> Result<(), OpError> {
+    let query = query_mut(s, q)?;
+    columns::keep_names(query);
+    let op = query.operators.get_mut(oi).ok_or(OpError::NoOperator(oi))?;
+    let set: Vec<usize> = (0..op.fields.len()).filter(|c| op.sets(*c)).collect();
+    for f in &mut op.fields {
+        *f = null_item();
+    }
+    op.listing.clear();
+    op.loose.clear();
+    op.group = None;
+    drop_unset(query, &set);
     Ok(())
 }
 
@@ -403,64 +588,27 @@ fn move_column(s: &mut Schema, q: &QueryRef, column: usize, to: usize) -> Result
     }
     for o in &mut query.operators {
         if column < o.fields.len() && to < o.fields.len() {
+            o.listing = o.listed();
             let f = o.fields.remove(column);
             o.fields.insert(to, f);
+            o.relist(|c| {
+                Some(if c == column {
+                    to
+                } else if column < c && c <= to {
+                    c - 1
+                } else if to <= c && c < column {
+                    c + 1
+                } else {
+                    c
+                })
+            });
         }
     }
     let n = query.names.remove(column);
     query.names.insert(to, n);
-    Ok(())
-}
-
-fn add_field(
-    s: &mut Schema,
-    q: &super::QueryRef,
-    oi: usize,
-    text: &str,
-    alias: Option<&str>,
-) -> Result<(), OpError> {
-    let e = expr(s, text)?;
-    let item = ast::SelectItem {
-        kind: ItemKind::Expr(e),
-        alias: None,
-        span: super::SP,
-    };
-    let query = query_mut(s, q)?;
-    let width = query.operators.first().map_or(0, |o| o.fields.len());
-    while query.names.len() < width {
-        query.names.push(None);
+    if let Some(t) = &mut query.track {
+        let c = t.columns.remove(column);
+        t.columns.insert(to, c);
     }
-    let op = query.operators.get(oi).ok_or(OpError::NoOperator(oi))?;
-    if let Some(col) = op.fields.iter().position(is_null_filler) {
-        if let Some(f) = query
-            .operators
-            .get_mut(oi)
-            .and_then(|o| o.fields.get_mut(col))
-        {
-            *f = item;
-        }
-        if let (Some(a), Some(n)) = (alias, query.names.get_mut(col)) {
-            *n = Some(a.to_string());
-        }
-        return Ok(());
-    }
-    let name = match (alias, oi) {
-        (Some(a), _) => Some(a.to_string()),
-        (None, 0) => None,
-        (None, _) => column_name(op, &item).map(|n| {
-            unique(&n, &|c| {
-                query
-                    .names
-                    .iter()
-                    .flatten()
-                    .any(|x| fold_name(x) == fold_name(c))
-            })
-        }),
-    };
-    for (k, o) in query.operators.iter_mut().enumerate() {
-        o.fields
-            .push(if k == oi { item.clone() } else { null_item() });
-    }
-    query.names.push(name);
     Ok(())
 }

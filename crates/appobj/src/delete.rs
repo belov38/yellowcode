@@ -4,9 +4,7 @@ use crate::data_lock;
 use crate::events;
 use crate::exchange_params::ExchangeParams;
 use crate::meta::arg_value;
-use crate::model::{
-    FieldDef, FieldRole, ObjDef, ObjId, ObjKind, Posting, RecordsDeletion, StdAttr, TypeAtom,
-};
+use crate::model::{FieldDef, FieldRole, ObjDef, ObjId, ObjKind, StdAttr, TypeAtom};
 use crate::objects::{ObjectInstance, not_selected, stored_instance};
 use crate::predefined::AreaKey;
 use crate::read::{read_fresh, read_view, store_call_error};
@@ -87,7 +85,22 @@ enum Removed {
     Recorded(ObjId),
 }
 
-fn recorders(app: &Application, def: &ObjDef) -> Result<Vec<(ObjId, TableId, IndexId)>, HostError> {
+struct Recorded {
+    reg: ObjId,
+    table: TableId,
+    index: IndexId,
+    area: Vec<FieldValue>,
+}
+
+impl Recorded {
+    fn key(&self, recorder: &FieldValue) -> Vec<FieldValue> {
+        let mut key = self.area.clone();
+        key.push(recorder.clone());
+        key
+    }
+}
+
+fn recorders(app: &Application, def: &ObjDef) -> Result<Vec<Recorded>, HostError> {
     let model = app.model();
     let map = app.store().storage();
     let mut out = Vec::new();
@@ -105,23 +118,34 @@ fn recorders(app: &Application, def: &ObjDef) -> Result<Vec<(ObjId, TableId, Ind
             .indexes
             .iter()
             .position(|ix| {
-                ix.prefix == 0
+                begins_with_separators(ti, ix)
                     && ix
                         .fields
-                        .first()
+                        .get(ix.prefix)
                         .and_then(|f| ti.field(*f))
                         .is_some_and(|f| f.std == Some(StdField::Recorder))
             })
             .and_then(|k| u16::try_from(k).ok())
             .map(IndexId::Named)
             .ok_or_else(|| refuse(def, Op::Delete, "регистр без индекса по регистратору"))?;
-        out.push((reg, st.main, index));
+        out.push(Recorded {
+            reg,
+            table: st.main,
+            index,
+            area: area_of(app, ti)?,
+        });
     }
     Ok(out)
 }
 
 pub(crate) fn delete_document(ex: &mut Execution, inst: &ObjectInstance) -> CallResult<Value> {
     inst.live()?;
+    if inst.state.borrow().is_new {
+        return Err(not_selected().into());
+    }
+    if inst.state.borrow().modified.get() {
+        return Err(modified_error().into());
+    }
     let def = inst.app.model().obj(inst.obj);
     let posted = match def
         .fields
@@ -132,53 +156,9 @@ pub(crate) fn delete_document(ex: &mut Execution, inst: &ObjectInstance) -> Call
         None => false,
     };
     if posted {
-        crate::posting::undo_check(inst, "Удалить", events::Event::BeforeDelete)?;
+        crate::posting::undo_check(inst, "Удалить")?;
     }
-    let unrecord = if !posted && def.behavior.posting == Posting::Deny {
-        let txn = CallTxn::of_call(ex).ok_or_else(|| internal("a deletion outside a call"))?;
-        Unrecord::Deny(deny_check(inst, inst.written_in(&txn)).err())
-    } else {
-        Unrecord::No
-    };
-    delete_with(ex, inst, posted, unrecord)
-}
-
-enum Unrecord {
-    No,
-    Deny(Option<bsl_vm::CallError>),
-}
-
-fn deny_check(inst: &ObjectInstance, written: bool) -> CallResult<()> {
-    let app = inst.app.clone();
-    let model = app.model();
-    let def = model.obj(inst.obj);
-    let refuse = |what: &str| -> bsl_vm::CallError {
-        refuse(def, Op::Delete, &format!("документ с движениями: {what}")).into()
-    };
-    if def.behavior.register_records_deletion != RecordsDeletion::AutoDelete {
-        return Err(refuse("удаление движений не AutoDelete"));
-    }
-    for md in &def.behavior.register_records {
-        if model.by_uuid(*md).map(|o| model.obj(o).kind) != Some(ObjKind::AccumulationRegister) {
-            return Err(refuse("движения не в регистре накопления"));
-        }
-    }
-    if events::handled(inst, events::Event::BeforeDelete) {
-        return Err(refuse("обработчик ПередУдалением"));
-    }
-    if inst.loading() {
-        return Err(refuse("ОбменДанными.Загрузка документа"));
-    }
-    if inst.state.borrow().modified.get() {
-        return Err(refuse("объект изменён"));
-    }
-    if crate::regread::sets_touched(inst)? {
-        return Err(refuse("движения документа прочитаны или изменены"));
-    }
-    if written {
-        return Err(refuse("документ, записанный в этой транзакции"));
-    }
-    Ok(())
+    delete_with(ex, inst, true)
 }
 
 struct Walk<'a> {
@@ -188,8 +168,7 @@ struct Walk<'a> {
     def: &'a ObjDef,
     masters: HashMap<ObjId, Rc<Vec<Master>>>,
     top: Option<(Rc<ExchangeParams>, bool)>,
-    posted: bool,
-    unrecord: Unrecord,
+    movements: Option<Rc<ObjectInstance>>,
 }
 
 fn admit(
@@ -226,6 +205,9 @@ fn admit_user(
         Op::Delete => data_write(ex, app, def.md, &["Delete"])?,
         Op::Mark(_) => data_write(ex, app, def.md, &["Update"])?,
     };
+    if asked == DataWrite::Allowed && matches!(op, Op::Mark(_)) {
+        crate::write::stored_is_read(ex, app, def.md)?;
+    }
     if matches!(op, Op::Mark(_)) {
         return match asked {
             DataWrite::NoUsers | DataWrite::Privileged | DataWrite::Allowed => Ok(()),
@@ -450,10 +432,19 @@ fn matching<R: ReadTxn + ?Sized>(
     m: &Master,
     probe: &Probe,
     target: (u32, RefId),
-) -> StoreResult<Vec<RowHandle>> {
+    whole: bool,
+) -> StoreResult<Vec<(RowHandle, Vec<FieldValue>)>> {
     let hit = |row: &[FieldValue]| matches!(row.get(usize::from(m.field.0)), Some(FieldValue::Ref { table, id }) if (*table, *id) == target);
     let fields = [m.field];
     let rows = match probe {
+        Probe::Index { index, key } | Probe::Area { index, key } if whole => rd.range(
+            m.table,
+            *index,
+            Bound::Included(key.as_slice()),
+            Bound::Included(key.as_slice()),
+            Direction::Forward,
+        )?,
+        Probe::All if whole => rd.scan(m.table)?,
         Probe::Index { index, key } | Probe::Area { index, key } => rd.range_fields(
             m.table,
             *index,
@@ -468,7 +459,7 @@ fn matching<R: ReadTxn + ?Sized>(
     for item in rows {
         let (h, row) = item?;
         if hit(&row) {
-            out.push(h);
+            out.push((h, row));
         }
     }
     Ok(out)
@@ -615,22 +606,22 @@ impl Walk<'_> {
         Ok(())
     }
 
-    fn has_records(
+    fn has_records<'r>(
         &self,
         ex: &mut Execution,
-        recorded: &[(ObjId, TableId, IndexId)],
+        recorded: impl IntoIterator<Item = &'r Recorded>,
         value: &FieldValue,
     ) -> CallResult<bool> {
         let txn = self.txn.clone();
         let mut view = read_view(ex, Some(&*txn), self.app)?;
         let _memory = open_read(ex, &mut view)?;
-        let key = [value.clone()];
-        for (_, table, index) in recorded {
+        for register in recorded {
+            let key = register.key(value);
             let found = view
                 .txn()
                 .range(
-                    *table,
-                    *index,
+                    register.table,
+                    register.index,
                     Bound::Included(key.as_slice()),
                     Bound::Included(key.as_slice()),
                     Direction::Forward,
@@ -642,6 +633,24 @@ impl Walk<'_> {
             }
         }
         Ok(false)
+    }
+
+    fn register_records(
+        &self,
+        ex: &mut Execution,
+        register: &Recorded,
+        value: &FieldValue,
+    ) -> CallResult<()> {
+        let Some(g) = crate::changes::of_records(ex, self.app, register.reg)? else {
+            return Ok(());
+        };
+        let key = g.changes.key_recorder(value)?;
+        self.txn
+            .with_write(&**self.app, |w| {
+                let nodes = g.nodes(&*w)?;
+                g.apply(w, &nodes, &key)
+            })
+            .map_err(|e| e.call_error(ex))
     }
 
     fn remove(
@@ -680,7 +689,10 @@ impl Walk<'_> {
         };
         let mut probes = Vec::with_capacity(masters.len());
         for m in masters.iter() {
-            probes.push(probe(app, m, &value)?);
+            probes.push((
+                probe(app, m, &value)?,
+                crate::totals::Slices::of(app, m.reg)?,
+            ));
         }
         let target = (layout.number, r.id);
         let (params, auto_before) = match self.top.take() {
@@ -692,7 +704,7 @@ impl Walk<'_> {
             }
         };
         let registration =
-            crate::changes::Registration::for_write(app, r.obj, &params, auto_before)?;
+            crate::changes::Registration::for_write(ex, app, r.obj, &params, auto_before)?;
         let change_key = match &registration {
             Some(reg) => reg.changes.key_ref(layout.number, r.id)?,
             None => Vec::new(),
@@ -702,6 +714,7 @@ impl Walk<'_> {
             layout.column(StdField::OwnerId),
             layout.column(StdField::Marked),
         );
+        let number_period = layout.column(StdField::NumberPrefix);
         let mut taken = 0u64;
         let document = layout.def.kind == ObjKind::Document;
         if document {
@@ -718,19 +731,19 @@ impl Walk<'_> {
             Vec::new()
         };
         let queue = crate::history::Queue::for_write(ex, app, &self.txn, r.obj)?;
-        let mut posted = std::mem::take(&mut self.posted);
-        if let Unrecord::Deny(refusal) = std::mem::replace(&mut self.unrecord, Unrecord::No)
-            && self.has_records(ex, &recorded, &value)?
-        {
-            if let Some(e) = refusal {
-                return Err(e);
+        if let Some(inst) = self.movements.take() {
+            for register in &recorded {
+                if crate::regread::set_has_handlers(app, register.reg)
+                    || self.has_records(ex, [register], &value)?
+                {
+                    crate::regread::remove_own_records(ex, &inst, &self.txn, register.reg, r)?;
+                } else {
+                    self.register_records(ex, register, &value)?;
+                }
             }
-            posted = true;
-        }
-        if posted {
-            let regs: Vec<ObjId> = recorded.iter().map(|(reg, _, _)| *reg).collect();
-            for reg in regs {
-                crate::regread::remove_records(ex, self.app, &self.txn, reg, r)?;
+        } else if document {
+            for register in &recorded {
+                self.register_records(ex, register, &value)?;
             }
         }
         let mut history_master = None;
@@ -761,17 +774,20 @@ impl Walk<'_> {
                     marked: matches!(cell(marked), Some(FieldValue::Bool(true))),
                     owner: cell(owner),
                 };
-                let recorder = [value.clone()];
-                for (reg, table, index) in &recorded {
+                if document {
+                    crate::codes::number_deleted(&layout, cell(number_period));
+                }
+                for register in &recorded {
+                    let recorder = register.key(&value);
                     let mut rows = w.range(
-                        *table,
-                        *index,
+                        register.table,
+                        register.index,
                         Bound::Included(recorder.as_slice()),
                         Bound::Included(recorder.as_slice()),
                         Direction::Forward,
                     )?;
                     if rows.next().transpose()?.is_some() {
-                        return Ok(Removed::Recorded(*reg));
+                        return Ok(Removed::Recorded(register.reg));
                     }
                 }
                 w.delete(layout.table, handle)?;
@@ -788,8 +804,8 @@ impl Walk<'_> {
                         w.delete(*table, h)?;
                     }
                 }
-                for (m, p) in masters.iter().zip(&probes) {
-                    let handles = matching(&*w, m, p, target)?;
+                for (m, (p, slices)) in masters.iter().zip(&probes) {
+                    let handles = matching(&*w, m, p, target, slices.is_some())?;
                     if handles.is_empty() {
                         continue;
                     }
@@ -800,8 +816,15 @@ impl Walk<'_> {
                         history_master = Some(m.reg);
                     }
                     taken = taken.saturating_add(handles.len() as u64);
-                    for h in handles {
-                        w.delete(m.table, h)?;
+                    for (h, _) in &handles {
+                        w.delete(m.table, *h)?;
+                    }
+                    if let Some(slices) = slices {
+                        slices.refresh(
+                            w,
+                            handles.iter().map(|(_, row)| row),
+                            std::iter::empty(),
+                        )?;
                     }
                 }
                 if let Some(reg) = &registration {
@@ -914,15 +937,10 @@ impl Walk<'_> {
 }
 
 pub(crate) fn delete(ex: &mut Execution, inst: &ObjectInstance) -> CallResult<Value> {
-    delete_with(ex, inst, false, Unrecord::No)
+    delete_with(ex, inst, false)
 }
 
-fn delete_with(
-    ex: &mut Execution,
-    inst: &ObjectInstance,
-    posted: bool,
-    unrecord: Unrecord,
-) -> CallResult<Value> {
+fn delete_with(ex: &mut Execution, inst: &ObjectInstance, document: bool) -> CallResult<Value> {
     let inst = inst.rc()?;
     let app = inst.app.clone();
     let def = app.model().obj(inst.obj);
@@ -931,6 +949,9 @@ fn delete_with(
         let st = inst.state.borrow();
         if st.is_new {
             return Err(not_selected().into());
+        }
+        if st.modified.get() {
+            return Err(modified_error().into());
         }
         st.r.ok_or_else(|| internal("a stored object without a reference"))?
     };
@@ -962,13 +983,13 @@ fn delete_with(
         def,
         masters: HashMap::new(),
         top: Some((params, auto_before)),
-        posted,
-        unrecord,
+        movements: (document && !loading).then(|| inst.clone()),
     };
     let data = crate::values::refs::ref_value(&app, r)?;
-    let presentation = ex.present(&data)?.to_string_lossy();
     txn.begin();
-    let ended = match walk.delete(ex, &inst, r, &version, loading).and_then(|()| {
+    let presentation = crate::present::of_event(ex, &data);
+    let ended = match presentation.and_then(|presentation| {
+        walk.delete(ex, &inst, r, &version, loading)?;
         crate::event_log::data_event(
             ex,
             &app,
@@ -1058,8 +1079,7 @@ pub(crate) fn set_mark(
         def,
         masters: HashMap::new(),
         top: None,
-        posted: false,
-        unrecord: Unrecord::No,
+        movements: None,
     };
     txn.begin();
     let mut assigned = None;
@@ -1125,9 +1145,6 @@ pub(crate) fn set_mark_document(
         .ok_or_else(|| internal("a mark outside a call"))?
         .check()
         .map_err(|e| e.host())?;
-    if inst.loading() {
-        return Err(crate::write::load_mode_error().into());
-    }
     let flag = |ex: &mut Execution, std: StdAttr| -> CallResult<bool> {
         match def.fields.iter().position(|f| f.std == Some(std)) {
             Some(i) => Ok(matches!(inst.attr(ex, i)?, Value::Bool(true))),
@@ -1141,32 +1158,20 @@ pub(crate) fn set_mark_document(
     let write = match (mark, posted, marked) {
         (true, true, false) => DocWrite::Mark(true),
         (false, false, true) | (true, false, false) => DocWrite::Mark(false),
-        (true, false, true) if !written => return Ok(Value::Undefined),
-        (true, false, true) => return Err(refuse(def, op, "повторная пометка документа").into()),
+        (true, false, true) | (false, _, false) => return Ok(Value::Undefined),
         (true, true, true) => {
             return Err(refuse(def, op, "повторная пометка проведённого документа").into());
         }
-        (false, true, _) => {
+        (false, true, true) => {
             return Err(refuse(def, op, "снятие пометки проведённого документа").into());
         }
-        (false, false, false) => {
-            return Err(refuse(def, op, "снятие пометки непомеченного документа").into());
-        }
     };
+    if inst.loading() && write != DocWrite::Mark(true) {
+        return Err(crate::write::load_mode_error().into());
+    }
     let method = op.method();
     if write == DocWrite::Mark(true) {
-        crate::posting::undo_check(&inst, method, events::Event::OnWrite)?;
-        crate::posting::before_write_check(&inst, method, "пометке удаления")?;
-    } else {
-        crate::posting::before_write_check(&inst, method, "пометке удаления")?;
-        crate::posting::untouched_sets(
-            &inst,
-            if mark {
-                "до пометки"
-            } else {
-                "до снятия пометки"
-            },
-        )?;
+        crate::posting::undo_check(&inst, method)?;
     }
     if written && !(posted && write == DocWrite::Mark(true)) {
         return Err(refuse(def, op, "документ, записанный в этой транзакции").into());

@@ -11,19 +11,33 @@ pub fn cast_value(ex: &mut Execution, td: &TypeDescription, v: Value) -> Result<
         v
     } else if is_point_in_time_only(td) && becomes_empty_point(&v) {
         return crate::values::moment::new_point_in_time(ex, BslDate::EMPTY, &Value::Undefined);
-    } else if matches!(v, Value::Undefined) {
-        default(ex, td.types[0], td.types.len() == 1)?
-    } else {
+    } else if td.types.len() > 1 {
+        if matches!(v, Value::Undefined | Value::Null) {
+            return Ok(Value::Undefined);
+        }
+        let string = td.types.contains(&TypeId::STRING).then_some(TypeId::STRING);
         let mut converted = None;
-        for t in &td.types {
-            if let Some(value) = convert(ex, *t, &v)? {
-                converted = Some(value);
+        for t in string.iter().chain(&td.types) {
+            converted = convert(ex, *t, &v)?;
+            if converted.is_some() {
                 break;
             }
         }
         match converted {
             Some(v) => v,
-            None => default(ex, td.types[0], td.types.len() == 1)?,
+            None => return Ok(Value::Undefined),
+        }
+    } else {
+        let [t] = td.types[..] else {
+            return Ok(v);
+        };
+        let converted = match &v {
+            Value::Undefined => None,
+            v => convert(ex, t, v)?,
+        };
+        match converted {
+            Some(v) => v,
+            None => default(ex, t)?,
         }
     };
     match value {
@@ -150,7 +164,7 @@ fn convert(ex: &mut Execution, t: TypeId, v: &Value) -> Result<Option<Value>, Ex
         _ => None,
     })
 }
-fn default(ex: &mut Execution, t: TypeId, single: bool) -> Result<Value, Exception> {
+fn default(ex: &mut Execution, t: TypeId) -> Result<Value, Exception> {
     let app = ex
         .runtime()
         .types()
@@ -165,16 +179,16 @@ fn default(ex: &mut Execution, t: TypeId, single: bool) -> Result<Value, Excepti
         TypeId::DATE => Value::Date(BslDate::EMPTY),
         TypeId::BOOL => Value::Bool(false),
         TypeId::NULL => Value::Null,
-        TypeId::TYPE if single => Value::Type(TypeId::UNDEFINED),
+        TypeId::TYPE => Value::Type(TypeId::UNDEFINED),
         _ if t == TypeId::of_catalog(crate::collections::types().uuid) => {
             crate::values::new_uuid([0; 16])
         }
         _ if t == TypeId::of_catalog(crate::collections::types().binary) => {
             crate::values::new_binary_data(Vec::new())
         }
-        _ => match instance_kind(ex, t).filter(|_| single) {
+        _ => match instance_kind(ex, t) {
             Some(kind) => return new_instance(ex, kind),
-            None => Value::Undefined,
+            None => crate::enums::unfilled_value(t).unwrap_or(Value::Undefined),
         },
     })
 }
@@ -183,7 +197,9 @@ fn default(ex: &mut Execution, t: TypeId, single: bool) -> Result<Value, Excepti
 pub(crate) enum InstanceKind {
     Constructed(&'static str),
     Fixed(&'static str, &'static str),
+    Settings(&'static str),
     Storage,
+    Black,
     Refused(&'static str),
 }
 
@@ -223,7 +239,23 @@ pub(crate) fn instance_kind(ex: &mut Execution, t: TypeId) -> Option<InstanceKin
             InstanceKind::Fixed("ФиксированноеСоответствие", "Соответствие")
         }
         "ХранилищеЗначения" => InstanceKind::Storage,
-        "Цвет" => InstanceKind::Refused("Цвет"),
+        "НастройкиКомпоновкиДанных" => {
+            InstanceKind::Constructed("НастройкиКомпоновкиДанных")
+        }
+        "ОтборКомпоновкиДанных" => {
+            InstanceKind::Constructed("ОтборКомпоновкиДанных")
+        }
+        "ПорядокКомпоновкиДанных" => InstanceKind::Settings("Порядок"),
+        "ВыбранныеПоляКомпоновкиДанных" => {
+            InstanceKind::Settings("Выбор")
+        }
+        "УсловноеОформлениеКомпоновкиДанных" => {
+            InstanceKind::Settings("УсловноеОформление")
+        }
+        "ЗначенияПараметровДанныхКомпоновкиДанных" => {
+            InstanceKind::Settings("ПараметрыДанных")
+        }
+        "Цвет" => InstanceKind::Black,
         "Шрифт" => InstanceKind::Refused("Шрифт"),
         "Граница" => InstanceKind::Refused("Граница"),
         "КлючИЗначение" => InstanceKind::Refused("КлючИЗначение"),
@@ -238,10 +270,18 @@ pub(crate) fn new_instance(ex: &mut Execution, kind: InstanceKind) -> Result<Val
             let empty = ex.construct_by_name(mutable, &mut [])?;
             ex.construct_by_name(fixed, &mut [bsl_vm::Arg::Val(empty)])
         }
+        InstanceKind::Settings(part) => {
+            let settings = ex.construct_by_name("НастройкиКомпоновкиДанных", &mut [])?;
+            ex.get_member(&settings, part)
+        }
         InstanceKind::Storage => ex.construct_by_name(
             "ХранилищеЗначения",
             &mut [bsl_vm::Arg::Val(Value::Undefined)],
         ),
+        InstanceKind::Black => {
+            let zero = || bsl_vm::Arg::Val(Value::from(0i64));
+            ex.construct_by_name("Цвет", &mut [zero(), zero(), zero()])
+        }
         InstanceKind::Refused(name) => Err(ex.error(bsl_vm::HostError::not_implemented(
             name,
             "ЗначениеПоУмолчанию",

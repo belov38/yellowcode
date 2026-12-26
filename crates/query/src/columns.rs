@@ -157,6 +157,26 @@ pub(crate) fn description(
     host: &dyn crate::QueryHost,
     ty: &query_ir::QType,
 ) -> CallResult<Value> {
+    let ids = type_ids(ex, host, ty)?;
+    let (number, string, date) = qualifiers(ty);
+    let mut td = bsl_stdlib::TypeDescription::new(&ids, number, string, date, None, ex.runtime());
+    if let Some(sets) = &ty.sets {
+        let own = query_ir::QType {
+            null: ty.null,
+            ..sets.own.clone()
+        };
+        let beside = type_ids(ex, host, &own)?;
+        let (number, string, date) = qualifiers(&own);
+        let names = sets.names.iter().map(|n| n.to_string()).collect();
+        td = td.with_sets(names, &beside, (number, string, date, None));
+    }
+    Ok(bsl_stdlib::new_type_description(td))
+}
+fn type_ids(
+    ex: &mut Execution,
+    host: &dyn crate::QueryHost,
+    ty: &query_ir::QType,
+) -> CallResult<Vec<TypeId>> {
     let mut ids = Vec::new();
     for (_, atom) in host.schema().atom_uuid(ty) {
         let Value::Type(t) = values::to_value(ex, host, &query_ir::QValue::Type(atom))? else {
@@ -164,6 +184,14 @@ pub(crate) fn description(
         };
         ids.push(t);
     }
+    Ok(ids)
+}
+type Qualifiers = (
+    Option<bsl_stdlib::NumberQualifiers>,
+    Option<bsl_stdlib::StringQualifiers>,
+    Option<bsl_stdlib::DateQualifiers>,
+);
+fn qualifiers(ty: &query_ir::QType) -> Qualifiers {
     let number = ty.number.map(|n| bsl_stdlib::NumberQualifiers {
         digits: u32::from(n.digits),
         fraction: u32::from(n.scale),
@@ -188,9 +216,7 @@ pub(crate) fn description(
             query_ir::DateQ::DateTime => bsl_stdlib::DateParts::DateTime,
         },
     });
-    Ok(bsl_stdlib::new_type_description(
-        bsl_stdlib::TypeDescription::new(&ids, number, string, date, None, ex.runtime()),
-    ))
+    (number, string, date)
 }
 pub(crate) fn columns(
     ex: &mut Execution,

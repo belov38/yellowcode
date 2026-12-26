@@ -309,7 +309,8 @@ impl Typed<'_> {
                                 )?;
                             }
                             TKind::Param(name)
-                                if tir::AccountingArguments::plain_date(expression) =>
+                                if tir::AccountingArguments::plain_date(expression)
+                                    || periods == 1 =>
                             {
                                 self.collector.accounting_params.push((
                                     binding.src,

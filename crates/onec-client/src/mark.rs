@@ -1,5 +1,3 @@
-use roxmltree::Document;
-
 use crate::answer::NS_WS;
 use crate::object::ObjectError;
 use crate::session::{Session, SessionError};
@@ -62,7 +60,7 @@ fn delete_answer(status: u16, body: &[u8]) -> Result<Result<String, DeleteRefuse
         return Err(bad("nothing deleted (no list table)".to_string()));
     }
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| bad(e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| bad(e.to_string()))?;
     let root = doc.root_element();
     if xml::is_exception(body) {
         let mut texts: Vec<String> = root
@@ -117,7 +115,7 @@ fn mark_now_answer(status: u16, body: &[u8]) -> Result<bool, ObjectError> {
     if status != 200 {
         return Err(bad("not 200"));
     }
-    let doc = Document::parse(&text).map_err(|e| bad(&e.to_string()))?;
+    let doc = xml_tree::parse(&text).map_err(|e| bad(&e.to_string()))?;
     match doc.root_element().text().map(str::trim) {
         Some("true") => Ok(true),
         Some("false") => Ok(false),
@@ -127,7 +125,7 @@ fn mark_now_answer(status: u16, body: &[u8]) -> Result<bool, ObjectError> {
 
 fn mark_answer(status: u16, body: &[u8]) -> Result<Result<String, String>, ObjectError> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text)
+    let doc = xml_tree::parse(&text)
         .map_err(|e| ObjectError::WriteAnswer(format!("misc/delete: {e}")))?;
     let root = doc.root_element();
     if xml::is_exception(body) {

@@ -165,6 +165,38 @@ pub fn cut(text: String) -> String {
     out
 }
 
+pub fn expr_text(e: &ast::Expr, script: ScriptVariant) -> String {
+    piece::expr(&canon::expr(e), script)
+}
+
+pub fn item_text(it: &ast::SelectItem, script: ScriptVariant) -> String {
+    let mut item = it.clone();
+    if let ast::ItemKind::Expr(e) = &mut item.kind {
+        *e = canon::expr(e);
+    }
+    piece::item(&item, script)
+}
+
+pub fn group_texts(g: Option<&GroupKind>, script: ScriptVariant) -> Vec<(usize, String)> {
+    match g {
+        None => Vec::new(),
+        Some(GroupKind::Exprs(es)) => es
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !matches!(e.kind, ast::ExprKind::Param(_)))
+            .map(|(i, e)| (i, expr_text(e, script)))
+            .collect(),
+        Some(GroupKind::Sets(sets)) => sets
+            .iter()
+            .enumerate()
+            .map(|(i, set)| {
+                let set: Vec<_> = set.iter().map(canon::expr).collect();
+                (i, piece::group_set(&set, script))
+            })
+            .collect(),
+    }
+}
+
 fn rows<T>(
     tab: &'static str,
     truncated: &mut Vec<&'static str>,
@@ -488,36 +520,19 @@ fn condition_rows(list: &[ast::Expr], script: ScriptVariant) -> impl Iterator<It
 }
 
 fn group(g: Option<&GroupKind>, script: ScriptVariant, t: &mut Vec<&'static str>) -> GroupTab {
-    match g {
-        None => GroupTab::default(),
-        Some(GroupKind::Exprs(es)) => GroupTab {
-            kind: Some("exprs"),
-            rows: rows(
-                "group",
-                t,
-                es.iter()
-                    .enumerate()
-                    .filter(|(_, e)| !matches!(e.kind, ast::ExprKind::Param(_)))
-                    .map(|(i, e)| Row {
-                        index: i,
-                        text: cut(piece::expr(&canon::expr(e), script)),
-                    }),
-            ),
-        },
-        Some(GroupKind::Sets(sets)) => GroupTab {
-            kind: Some("sets"),
-            rows: rows(
-                "group",
-                t,
-                sets.iter().enumerate().map(|(i, set)| Row {
-                    index: i,
-                    text: cut(piece::group_set(
-                        &set.iter().map(canon::expr).collect::<Vec<_>>(),
-                        script,
-                    )),
-                }),
-            ),
-        },
+    GroupTab {
+        kind: g.map(|g| match g {
+            GroupKind::Exprs(_) => "exprs",
+            GroupKind::Sets(_) => "sets",
+        }),
+        rows: rows(
+            "group",
+            t,
+            group_texts(g, script).into_iter().map(|(index, text)| Row {
+                index,
+                text: cut(text),
+            }),
+        ),
     }
 }
 

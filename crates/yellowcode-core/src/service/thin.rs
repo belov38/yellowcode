@@ -20,9 +20,10 @@ pub use onec_client::value::{
     Value,
 };
 pub use onec_client::xml::{
-    CallParam, CallPart, XmlError, build_call_response, build_call_response_parts,
+    CallParam, CallPart, XmlError, build_call_response, build_call_response_parts, call_enum,
     parse_call_request, parse_call_request_parts,
 };
+pub use onec_client::xml_tree;
 pub use sha1::Sha1;
 pub use sha2::{Digest, Sha256};
 
@@ -134,7 +135,7 @@ pub fn parameter_default(
     })
 }
 
-pub use infobase::extensions::{ExtensionFacts, ExtensionLogic};
+pub use infobase::extensions::{ExtensionFacts, ExtensionLogic, ROOT_KIND as EXTENSION_ROOT};
 
 fn served_extensions(base: &infobase::Infobase) -> Result<(), String> {
     match base.extension_logic().served_refusal() {

@@ -3,10 +3,17 @@ use crate::errors::{self, keys};
 use crate::locks::{Conflict, Held, LockControl, LockMode, LockTable};
 use crate::session::call_ctx;
 use bsl_vm::{CallError, Category, CategorySet, Execution, HostError};
-use ibschema::store::{ReadTxn, StoreError, StoreResult, WriteTxn};
+use ibschema::Row;
+use ibschema::fields::FieldValue;
+use ibschema::storage::{FieldId, IndexId, StorageMap, TableId};
+use ibschema::store::{
+    Direction, IndexAccess, IndexPosition, PositionedRows, ReadSeek, ReadTxn, RowHandle, RowIter,
+    StoreError, StoreResult, WriteTxn,
+};
 use memory_budget::{Limits, MemoryBudget};
 use platform_catalog::messages::Lang;
 use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::ops::Bound;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -554,7 +561,12 @@ impl CallTxn {
                     return Ok(View::Own(own));
                 }
             }
-            Err(_) => return Err(TxnError::InUse),
+            Err(_) => {
+                return self
+                    .writer_ref()
+                    .map(|w| View::Lent(Lent(w)))
+                    .ok_or(TxnError::InUse);
+            }
         }
         env.txn_reader()
             .map(View::Snapshot)
@@ -661,13 +673,112 @@ fn holds(ranges: &RefCell<Vec<(u64, u64)>>, id: u64) -> bool {
 pub(crate) enum View<'a> {
     Snapshot(Box<dyn ReadTxn + Send>),
     Own(RefMut<'a, Box<dyn WriteTxn>>),
+    Lent(Lent<'a>),
+}
+
+pub(crate) struct Lent<'a>(Ref<'a, Box<dyn WriteTxn>>);
+
+impl ReadTxn for Lent<'_> {
+    fn enforces_unique(&self, t: TableId, i: IndexId) -> StoreResult<bool> {
+        self.0.enforces_unique(t, i)
+    }
+    fn collated_indexes(&self) -> bool {
+        self.0.collated_indexes()
+    }
+    fn scan(&self, t: TableId) -> StoreResult<RowIter<'_>> {
+        self.0.scan(t)
+    }
+    fn scan_after(&self, t: TableId, after: RowHandle) -> StoreResult<RowIter<'_>> {
+        self.0.scan_after(t, after)
+    }
+    fn range(
+        &self,
+        t: TableId,
+        i: IndexId,
+        lo: Bound<&[FieldValue]>,
+        hi: Bound<&[FieldValue]>,
+        dir: Direction,
+    ) -> StoreResult<RowIter<'_>> {
+        self.0.range(t, i, lo, hi, dir)
+    }
+    fn indexes(&self, t: TableId) -> StoreResult<Vec<IndexAccess>> {
+        self.0.indexes(t)
+    }
+    fn index_named(&self, t: TableId, name: &str) -> StoreResult<Option<IndexAccess>> {
+        self.0.index_named(t, name)
+    }
+    fn range_after(
+        &self,
+        t: TableId,
+        i: IndexId,
+        lo: Bound<&[FieldValue]>,
+        hi: Bound<&[FieldValue]>,
+        dir: Direction,
+        after: Option<&IndexPosition>,
+    ) -> StoreResult<PositionedRows<'_>> {
+        self.0.range_after(t, i, lo, hi, dir, after)
+    }
+    fn get(&self, t: TableId, h: RowHandle) -> StoreResult<Row> {
+        self.0.get(t, h)
+    }
+    fn scan_fields(
+        &self,
+        t: TableId,
+        fields: &[FieldId],
+        after: Option<RowHandle>,
+    ) -> StoreResult<RowIter<'_>> {
+        self.0.scan_fields(t, fields, after)
+    }
+    fn range_fields(
+        &self,
+        t: TableId,
+        i: IndexId,
+        lo: Bound<&[FieldValue]>,
+        hi: Bound<&[FieldValue]>,
+        dir: Direction,
+        fields: &[FieldId],
+    ) -> StoreResult<RowIter<'_>> {
+        self.0.range_fields(t, i, lo, hi, dir, fields)
+    }
+    fn get_fields(&self, t: TableId, h: RowHandle, fields: &[FieldId]) -> StoreResult<Row> {
+        self.0.get_fields(t, h, fields)
+    }
+    fn range_after_fields(
+        &self,
+        t: TableId,
+        i: IndexId,
+        lo: Bound<&[FieldValue]>,
+        hi: Bound<&[FieldValue]>,
+        dir: Direction,
+        after: Option<&IndexPosition>,
+        fields: &[FieldId],
+    ) -> StoreResult<PositionedRows<'_>> {
+        self.0.range_after_fields(t, i, lo, hi, dir, after, fields)
+    }
+    fn open_blob(
+        &self,
+        t: TableId,
+        h: RowHandle,
+        f: FieldId,
+    ) -> StoreResult<Box<dyn ReadSeek + '_>> {
+        self.0.open_blob(t, h, f)
+    }
+    fn row_count_estimate(&self, t: TableId) -> StoreResult<u64> {
+        self.0.row_count_estimate(t)
+    }
+    fn storage_map(&self) -> Option<&StorageMap> {
+        self.0.storage_map()
+    }
+    fn scan_end(&self, t: TableId) -> StoreResult<RowHandle> {
+        self.0.scan_end(t)
+    }
 }
 
 impl View<'_> {
     pub(crate) fn read_memory(&mut self, limit: u64) -> StoreResult<MemoryBudget> {
         match self {
             View::Snapshot(t) => t.read_memory(limit),
-            View::Own(_) => {
+            View::Own(_) | View::Lent(_) => {
                 MemoryBudget::try_new(Limits::new(limit)).map_err(StoreError::from_budget)
             }
         }
@@ -683,17 +794,18 @@ impl View<'_> {
                 let r: &mut dyn ReadTxn = &mut ***w;
                 r
             }
+            View::Lent(w) => w,
         }
     }
 
     pub(crate) fn is_own(&self) -> bool {
-        matches!(self, View::Own(_))
+        matches!(self, View::Own(_) | View::Lent(_))
     }
 
     pub(crate) fn into_snapshot(self) -> Option<Box<dyn ReadTxn + Send>> {
         match self {
             View::Snapshot(t) => Some(t),
-            View::Own(_) => None,
+            View::Own(_) | View::Lent(_) => None,
         }
     }
 }

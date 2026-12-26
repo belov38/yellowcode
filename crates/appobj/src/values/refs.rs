@@ -79,11 +79,11 @@ impl RefObject {
 
     fn point_in_time(&self, ex: &mut Execution) -> CallResult<Value> {
         if self.r.is_empty() {
-            return Err(self.not_implemented("МоментВремени: пустая ссылка").into());
+            return Err(crate::objects::not_selected().into());
         }
         let row = read_object_row(ex, &self.app, self.r)?;
         if !row.found {
-            return Err(self.not_implemented("МоментВремени: битая ссылка").into());
+            return Err(crate::objects::not_selected().into());
         }
         let def = self.app.model().obj(self.r.obj);
         let i = def
@@ -153,6 +153,13 @@ pub fn ref_value(app: &Application, r: RefValue) -> Result<Value, HostError> {
         no,
         app: arc,
     })))
+}
+
+pub(crate) fn app_of(v: &Value) -> Option<Arc<Application>> {
+    v.as_object()?
+        .as_any()
+        .downcast_ref::<RefObject>()
+        .map(|o| o.app.clone())
 }
 
 pub fn as_ref(v: &Value) -> Option<RefValue> {

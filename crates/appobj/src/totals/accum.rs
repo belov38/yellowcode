@@ -1,20 +1,23 @@
 use super::{Change, Edit, Movement, RecordKind, TotalsPlan, refusal};
 use crate::Application;
-use crate::model::{FieldRole, ObjDef};
+use crate::model::{AccumRegType, FieldRole, ObjDef, ObjKind};
 use crate::read::store_error;
 use bsl_prim::Number;
 use bsl_vm::HostError;
 use ibschema::fields::FieldValue;
 use ibschema::logical::TypeCode;
 use ibschema::names::{StdField, role};
-use ibschema::storage::{FieldId, IndexId, StorageMap, TableId, TableInfo};
+use ibschema::storage::{FieldId, IndexId, TableId, TableInfo};
 use ibschema::store::{Direction, ReadTxn, RowHandle};
 use ibschema::totals::{
-    CURRENT_TOTALS_PERIOD, MIN_PERIOD_INITIAL, SPLITTER_FILE_MODE, USE_TOTALS_ON,
+    CURRENT_TOTALS_PERIOD, MIN_PERIOD_INITIAL, OPT_PERIODICITY, OPT_REPETITION_FACTOR,
+    SPLITTER_FILE_MODE, USE_TOTALS_ON,
 };
 use ibschema::values::Uuid16;
 use ibschema::{DateTime, Numeric, Row};
 use query_ir::convert::{number_from_q, number_to_q};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Bound;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,7 @@ struct Layout {
     dims: Vec<FieldId>,
     res: Vec<(FieldId, u32, u32)>,
     splitter: Option<FieldId>,
+    hash: Option<DimHash>,
     index: IndexId,
     key: Vec<KeyPart>,
     area: Vec<(FieldId, FieldValue)>,
@@ -39,6 +43,7 @@ enum KeyPart {
     Period,
     Dim(usize),
     Splitter,
+    Hash,
 }
 
 struct Touched {
@@ -46,6 +51,66 @@ struct Touched {
     dims: Vec<FieldValue>,
     found: Option<(RowHandle, Row)>,
     delta: Vec<Number>,
+}
+
+fn same_value(a: &FieldValue, b: &FieldValue) -> bool {
+    match (a, b) {
+        (FieldValue::Number(x), FieldValue::Number(y)) => x.eq_value(y),
+        _ => a == b,
+    }
+}
+
+fn same_dims(a: &[FieldValue], b: &[FieldValue]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_value(x, y))
+}
+
+#[derive(Default)]
+struct Places(HashMap<u64, Vec<usize>>);
+
+impl Places {
+    fn hash(period: DateTime, dims: &[FieldValue]) -> u64 {
+        let mut h = DefaultHasher::new();
+        let date = |d: DateTime, h: &mut DefaultHasher| {
+            (d.year, d.month, d.day, d.hour, d.minute, d.second).hash(h);
+        };
+        date(period, &mut h);
+        for v in dims {
+            match v {
+                FieldValue::Ref { table, id } => (table, id).hash(&mut h),
+                FieldValue::String(s) => s.hash(&mut h),
+                FieldValue::Date(d) => date(*d, &mut h),
+                FieldValue::Bool(b) => b.hash(&mut h),
+                FieldValue::Number(n) => {
+                    let (int, frac) = n
+                        .digits()
+                        .split_at(n.digits().len().saturating_sub(n.scale() as usize));
+                    let int = int.iter().skip_while(|d| **d == 0);
+                    let frac = frac.iter().rev().skip_while(|d| **d == 0);
+                    int.for_each(|d| d.hash(&mut h));
+                    frac.for_each(|d| d.hash(&mut h));
+                }
+                _ => {}
+            }
+        }
+        h.finish()
+    }
+
+    fn at(
+        &mut self,
+        period: DateTime,
+        dims: &[FieldValue],
+        next: usize,
+        same: impl Fn(usize) -> bool,
+    ) -> (usize, bool) {
+        let places = self.0.entry(Places::hash(period, dims)).or_default();
+        match places.iter().find(|i| same(**i)) {
+            Some(i) => (*i, true),
+            None => {
+                places.push(next);
+                (next, false)
+            }
+        }
+    }
 }
 
 pub(crate) fn service(app: &Application, def: &ObjDef, name: &str) -> Option<TableId> {
@@ -75,22 +140,35 @@ fn is_zero(n: &Numeric) -> bool {
     n.digits().iter().all(|d| *d == 0)
 }
 
-fn settings_row(
+pub(super) fn settings_row(
+    app: &Application,
     view: &dyn ReadTxn,
-    map: &StorageMap,
     def: &ObjDef,
     t: TableId,
-) -> Result<Option<Row>, HostError> {
+    refusal: &dyn Fn(&str) -> HostError,
+) -> Result<Option<(RowHandle, Row)>, HostError> {
+    let map = app.store().storage();
     let info = map.table(t);
-    let mine = |row: &Row| matches!(std_value(info, row, StdField::RegId), Some(FieldValue::Uuid(u)) if *u == def.md);
+    let area = if def.kind == ObjKind::AccountingRegister {
+        Vec::new()
+    } else {
+        super::acc::area_of(app, info, &def.name)
+            .map_err(|_| refusal("разделённые настройки без области данных"))?
+    };
+    let mine = |row: &Row| {
+        matches!(std_value(info, row, StdField::RegId), Some(FieldValue::Uuid(u)) if *u == def.md)
+            && area
+                .iter()
+                .all(|(f, v)| row.get(usize::from(f.0)).is_some_and(|x| same_value(x, v)))
+    };
     let mut found = None;
     for r in view.scan(t).map_err(|e| store_error(&e))? {
-        let (_, row) = r.map_err(|e| store_error(&e))?;
+        let (h, row) = r.map_err(|e| store_error(&e))?;
         if mine(&row) {
             if found.is_some() {
-                return Err(refusal(&def.name, "несколько строк настроек итогов"));
+                return Err(refusal("несколько строк настроек итогов"));
             }
-            found = Some(row);
+            found = Some((h, row));
         }
     }
     Ok(found)
@@ -101,36 +179,42 @@ fn settings(
     view: &dyn ReadTxn,
     def: &ObjDef,
     kind: Kind,
-) -> Result<Calc, HostError> {
+    splitter: bool,
+) -> Result<(Calc, Vec<Edit>), HostError> {
     let map = app.store().storage();
     let name = &def.name;
     let t = service(app, def, role::ACCUMULATION_REGISTER_TOTALS_OPTIONS)
         .ok_or_else(|| refusal(name, "нет таблицы настроек итогов"))?;
     let info = map.table(t);
-    let row = settings_row(view, map, def, t)?
-        .ok_or_else(|| refusal(name, "нет строки настроек итогов"))?;
+    let mut made = Vec::new();
+    let row = match settings_row(app, view, def, t, &|what| refusal(name, what))? {
+        Some((_, row)) => row,
+        None if !splitter && info.separators.is_empty() => {
+            let row = initial_settings(info, def)?;
+            made.push(Edit::Insert {
+                table: t,
+                values: row.clone(),
+            });
+            row
+        }
+        None => return Err(refusal(name, "нет строки настроек итогов")),
+    };
     let on = Numeric::from_i64(i64::from(USE_TOTALS_ON));
     if !matches!(std_value(info, &row, StdField::UseTotals), Some(FieldValue::Number(n)) if n.eq_value(&on))
     {
         return Err(refusal(name, "использование итогов выключено"));
     }
-    if !matches!(
-        std_value(info, &row, StdField::ActualPeriod),
-        Some(FieldValue::Bool(true))
-    ) {
-        return Err(refusal(name, "нет текущих итогов"));
-    }
-    if !matches!(std_value(info, &row, StdField::MinPeriod), Some(FieldValue::Date(d)) if *d == MIN_PERIOD_INITIAL)
-    {
-        return Err(refusal(name, "минимальный период итогов не начальный"));
-    }
+    let current = match std_value(info, &row, StdField::ActualPeriod) {
+        Some(FieldValue::Bool(true)) => true,
+        Some(FieldValue::Bool(false)) if kind == Kind::Balance => false,
+        _ => return Err(refusal(name, "нет текущих итогов")),
+    };
     let calculated = match std_value(info, &row, StdField::Period) {
         Some(FieldValue::Date(d)) if *d != DateTime::EMPTY => Some(*d),
         Some(FieldValue::Date(_) | FieldValue::Null) | None => None,
         Some(_) => return Err(refusal(name, "период рассчитанных итогов не дата")),
     };
     match (kind, calculated) {
-        (Kind::Balance, None) => return Err(refusal(name, "итоги не рассчитаны")),
         (Kind::Balance, Some(p)) if p != month_start(p) => {
             return Err(refusal(name, "период рассчитанных итогов не начало месяца"));
         }
@@ -149,30 +233,93 @@ fn settings(
         Some(FieldValue::Date(_) | FieldValue::Null) | None => None,
         Some(_) => return Err(refusal(name, "первый рассчитанный период не дата")),
     };
+    if !current && calculated.is_none() {
+        return Err(refusal(name, "нет ни текущих, ни рассчитанных итогов"));
+    }
     if let Some(t) = service(app, def, role::ACCUMULATION_REGISTERS_AGGREGATES_OPTIONS) {
         let info = map.table(t);
-        let row = settings_row(view, map, def, t)?
-            .ok_or_else(|| refusal(name, "нет строки настроек агрегатов"))?;
-        if !matches!(
-            std_value(info, &row, StdField::AggMode),
-            Some(FieldValue::Bool(false))
-        ) {
-            return Err(refusal(name, "режим агрегатов"));
+        match settings_row(app, view, def, t, &|what| refusal(name, what))? {
+            Some((_, row))
+                if matches!(
+                    std_value(info, &row, StdField::AggMode),
+                    Some(FieldValue::Bool(false))
+                ) => {}
+            Some(_) => return Err(refusal(name, "режим агрегатов")),
+            None => {
+                let area = super::acc::area_of(app, info, name)?;
+                made.push(Edit::Insert {
+                    table: t,
+                    values: initial_aggregates(info, def, &area)?,
+                });
+            }
         }
     }
-    Ok(Calc {
+    let calc = Calc {
+        current,
         last: calculated,
         first,
-    })
+    };
+    Ok((calc, made))
+}
+
+fn initial_aggregates(
+    info: &TableInfo,
+    def: &ObjDef,
+    area: &[(FieldId, FieldValue)],
+) -> Result<Row, HostError> {
+    let number = |n: i64| FieldValue::Number(Numeric::from_i64(n));
+    info.fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if let Some((_, v)) = area.iter().find(|(a, _)| usize::from(a.0) == i) {
+                return Ok(v.clone());
+            }
+            Ok(match f.std {
+                Some(StdField::RegId) => FieldValue::Uuid(def.md),
+                Some(StdField::AggMode) => FieldValue::Bool(false),
+                Some(StdField::EnableUse) => FieldValue::Bool(true),
+                Some(StdField::FillStartDate | StdField::FillEndDate) => {
+                    FieldValue::Date(DateTime::EMPTY)
+                }
+                Some(StdField::DeltaPeriodic | StdField::BufferPeriodic) => number(2),
+                Some(StdField::State) => number(0),
+                _ => return Err(refusal(&def.name, "в настройках агрегатов другие поля")),
+            })
+        })
+        .collect()
+}
+
+fn initial_settings(info: &TableInfo, def: &ObjDef) -> Result<Row, HostError> {
+    let number = |n: u32| FieldValue::Number(Numeric::from_i64(i64::from(n)));
+    info.fields
+        .iter()
+        .map(|f| {
+            Ok(match f.std {
+                Some(StdField::RegId) => FieldValue::Uuid(def.md),
+                Some(StdField::Period | StdField::MinCalculatedPeriod) => {
+                    FieldValue::Date(DateTime::EMPTY)
+                }
+                Some(StdField::ActualPeriod) => FieldValue::Bool(true),
+                Some(StdField::Periodicity) => number(OPT_PERIODICITY),
+                Some(StdField::RepetitionFactor) => number(OPT_REPETITION_FACTOR),
+                Some(StdField::UseTotals) => number(USE_TOTALS_ON),
+                Some(StdField::MinPeriod) => FieldValue::Date(MIN_PERIOD_INITIAL),
+                Some(StdField::UseSplitter) => FieldValue::Bool(false),
+                _ => return Err(refusal(&def.name, "в настройках итогов другие поля")),
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
 struct Calc {
+    current: bool,
     last: Option<DateTime>,
     first: Option<DateTime>,
 }
 
-fn field_by_md(info: &TableInfo, md: Uuid16) -> Option<FieldId> {
+pub(super) fn field_by_md(info: &TableInfo, md: Uuid16) -> Option<FieldId> {
     let i = info.fields.iter().position(|f| f.md == Some(md))?;
     Some(FieldId(u16::try_from(i).ok()?))
 }
@@ -212,7 +359,12 @@ impl Layout {
                 _ => {}
             }
         }
-        let keyed = 1 + dims.len() + usize::from(splitter.is_some());
+        let hashed = super::dim_hash::of_totals(info, def)?;
+        let hash = info
+            .field_by_std(StdField::DimHash)
+            .zip(hashed)
+            .map(|(field, dims)| DimHash { field, dims });
+        let keyed = 1 + dims.len() + usize::from(splitter.is_some()) + usize::from(hash.is_some());
         if info.fields.len() != area.len() + keyed + res.len() {
             return Err(refusal(name, "в таблице итогов другие поля"));
         }
@@ -221,15 +373,18 @@ impl Layout {
                 Some(KeyPart::Period)
             } else if Some(f) == splitter {
                 Some(KeyPart::Splitter)
+            } else if hash.as_ref().is_some_and(|h| h.field == f) {
+                Some(KeyPart::Hash)
             } else {
                 dims.iter().position(|d| *d == f).map(KeyPart::Dim)
             }
         };
+        let in_key = keyed - hash.as_ref().map_or(0, |h| h.dims.len());
         let index = info.indexes.iter().enumerate().find(|(_, ix)| {
-            ix.unique
+            ix.unique == hash.is_none()
                 && !ix.absent
                 && ix.prefix == area.len()
-                && ix.fields.len() == area.len() + keyed
+                && ix.fields.len() == area.len() + in_key
                 && ix.fields.iter().skip(ix.prefix).all(|f| part(*f).is_some())
         });
         let Some((k, ix)) = index else {
@@ -256,10 +411,28 @@ impl Layout {
             dims,
             res,
             splitter,
+            hash,
             index,
             key,
             area,
         })
+    }
+
+    fn has_months(&self, view: &dyn ReadTxn) -> Result<bool, HostError> {
+        let area: Vec<FieldValue> = self.area.iter().map(|(_, v)| v.clone()).collect();
+        let whole = if area.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Included(area.as_slice())
+        };
+        let mut rows = view
+            .range(self.table, self.index, whole, whole, Direction::Forward)
+            .map_err(|e| store_error(&e))?;
+        let Some(first) = rows.next() else {
+            return Ok(false);
+        };
+        let (_, row) = first.map_err(|e| store_error(&e))?;
+        Ok(row.get(usize::from(self.period.0)) != Some(&FieldValue::Date(CURRENT_TOTALS_PERIOD)))
     }
 
     fn find(
@@ -269,10 +442,12 @@ impl Layout {
         period: DateTime,
         dims: &[FieldValue],
     ) -> Result<Option<(RowHandle, Row)>, HostError> {
+        let hash = self.hash_of(name, dims)?;
         let mut prefix: Vec<FieldValue> = self.area.iter().map(|(_, v)| v.clone()).collect();
         prefix.extend(self.key.iter().filter_map(|p| match p {
             KeyPart::Period => Some(FieldValue::Date(period)),
             KeyPart::Dim(i) => dims.get(*i).cloned(),
+            KeyPart::Hash => hash.clone(),
             KeyPart::Splitter => None,
         }));
         let rows = view
@@ -287,12 +462,22 @@ impl Layout {
         let mut found = None;
         for r in rows {
             let (h, row) = r.map_err(|e| store_error(&e))?;
+            if let Some(hash) = &self.hash
+                && !hash.dims.iter().all(|i| {
+                    let stored = self.dims.get(*i).and_then(|f| row.get(usize::from(f.0)));
+                    stored
+                        .zip(dims.get(*i))
+                        .is_some_and(|(x, v)| same_value(x, v))
+                })
+            {
+                continue;
+            }
             let same = row.get(usize::from(self.period.0)) == Some(&FieldValue::Date(period))
                 && self
                     .dims
                     .iter()
                     .zip(dims)
-                    .all(|(f, v)| row.get(usize::from(f.0)) == Some(v));
+                    .all(|(f, v)| row.get(usize::from(f.0)).is_some_and(|x| same_value(x, v)));
             if !same {
                 return Err(refusal(name, "строка итогов с ключом, равным по индексу"));
             }
@@ -307,26 +492,6 @@ impl Layout {
             found = Some((h, row));
         }
         Ok(found)
-    }
-
-    fn key_less(&self, a: &Touched, b: &Touched) -> Option<bool> {
-        for part in &self.key {
-            let ord = match part {
-                KeyPart::Period => a.period.cmp(&b.period),
-                KeyPart::Dim(i) => match (a.dims.get(*i)?, b.dims.get(*i)?) {
-                    (
-                        FieldValue::Ref { table: ta, id: ia },
-                        FieldValue::Ref { table: tb, id: ib },
-                    ) if ta == tb => ia.cmp(ib),
-                    _ => return None,
-                },
-                KeyPart::Splitter => std::cmp::Ordering::Equal,
-            };
-            if ord != std::cmp::Ordering::Equal {
-                return Some(ord == std::cmp::Ordering::Less);
-            }
-        }
-        Some(false)
     }
 
     fn resources(&self, name: &str, row: &Row) -> Result<Vec<Number>, HostError> {
@@ -353,7 +518,13 @@ impl Layout {
         Ok(n)
     }
 
-    fn new_row(&self, info: &TableInfo, t: &Touched, res: Vec<Numeric>) -> Row {
+    fn new_row(
+        &self,
+        name: &str,
+        info: &TableInfo,
+        t: &Touched,
+        res: Vec<Numeric>,
+    ) -> Result<Row, HostError> {
         let mut row = vec![FieldValue::Null; info.fields.len()];
         put(&mut row, self.period, FieldValue::Date(t.period));
         for (f, v) in &self.area {
@@ -369,8 +540,23 @@ impl Layout {
             let zero = Numeric::from_i64(i64::from(SPLITTER_FILE_MODE));
             put(&mut row, s, FieldValue::Number(zero));
         }
-        row
+        if let (Some(h), Some(v)) = (&self.hash, self.hash_of(name, &t.dims)?) {
+            put(&mut row, h.field, v);
+        }
+        Ok(row)
     }
+
+    fn hash_of(&self, name: &str, dims: &[FieldValue]) -> Result<Option<FieldValue>, HostError> {
+        self.hash
+            .as_ref()
+            .map(|h| super::dim_hash::value(name, &h.dims, dims))
+            .transpose()
+    }
+}
+
+struct DimHash {
+    field: FieldId,
+    dims: Vec<usize>,
 }
 
 fn month_start(d: DateTime) -> DateTime {
@@ -380,21 +566,6 @@ fn month_start(d: DateTime) -> DateTime {
         minute: 0,
         second: 0,
         ..d
-    }
-}
-
-fn previous_month(d: DateTime) -> DateTime {
-    if d.month <= 1 {
-        DateTime {
-            year: d.year.saturating_sub(1),
-            month: 12,
-            ..d
-        }
-    } else {
-        DateTime {
-            month: d.month - 1,
-            ..d
-        }
     }
 }
 
@@ -420,7 +591,7 @@ fn periods(kind: Kind, calc: Calc, period: DateTime) -> Vec<DateTime> {
             Kind::Turnovers => month_start(period),
         }];
     };
-    let mut out = vec![CURRENT_TOTALS_PERIOD];
+    let mut out = Vec::new();
     let mut p = next_month(month_start(period));
     if let Some(first) = calc.first {
         p = p.max(first);
@@ -429,13 +600,62 @@ fn periods(kind: Kind, calc: Calc, period: DateTime) -> Vec<DateTime> {
         out.push(p);
         p = next_month(p);
     }
+    if calc.current {
+        out.push(CURRENT_TOTALS_PERIOD);
+    }
     out
 }
 
-fn check(name: &str, kind: Kind, layout: &Layout, m: &Movement) -> Result<(), HostError> {
-    if !m.active {
-        return Err(refusal(name, "неактивное движение"));
+fn signed(m: &Movement, removed: bool) -> Vec<Number> {
+    let negative = removed != (m.kind == RecordKind::Expense);
+    m.res
+        .iter()
+        .map(|r| {
+            let n = number_to_q(r);
+            if negative { n.neg() } else { n }
+        })
+        .collect()
+}
+
+fn net(steps: &mut Vec<(&Movement, bool)>) {
+    let sums = |by_kind: bool| -> Vec<bool> {
+        let mut groups: Vec<(&Movement, Vec<Number>)> = Vec::new();
+        let mut places = Places::default();
+        let mut of = Vec::with_capacity(steps.len());
+        for (m, removed) in steps.iter() {
+            let delta = signed(m, *removed);
+            let (i, known) = places.at(m.period, &m.dims, groups.len(), |i| {
+                groups.get(i).is_some_and(|(g, _)| {
+                    g.period == m.period
+                        && (!by_kind || g.kind == m.kind)
+                        && same_dims(&g.dims, &m.dims)
+                })
+            });
+            of.push(i);
+            if !known {
+                groups.push((m, delta));
+            } else if let Some((_, sum)) = groups.get_mut(i) {
+                for (s, d) in sum.iter_mut().zip(&delta) {
+                    *s = s.add(d);
+                }
+            }
+        }
+        let changed = |i: &usize| {
+            groups
+                .get(*i)
+                .is_some_and(|(_, sum)| sum.iter().any(|n| !n.is_zero()))
+        };
+        of.iter().map(changed).collect()
+    };
+    if !sums(false).contains(&true) {
+        steps.clear();
+        return;
     }
+    let mut kept = sums(true).into_iter();
+    steps.retain(|_| kept.next().unwrap_or(true));
+}
+
+fn check(name: &str, kind: Kind, layout: &Layout, m: &Movement) -> Result<(), HostError> {
     let kind_ok = match kind {
         Kind::Balance => matches!(m.kind, RecordKind::Receipt | RecordKind::Expense),
         Kind::Turnovers => m.kind == RecordKind::Turnover,
@@ -462,6 +682,9 @@ pub(super) fn plan(
     ) {
         (Some(t), None) => (Kind::Balance, t),
         (None, Some(t)) => (Kind::Turnovers, t),
+        (None, None) if def.behavior.register_type == Some(AccumRegType::Turnovers) => {
+            return without_table(app, view, def, ch);
+        }
         _ => return Err(refusal(name, "регистр без таблицы итогов")),
     };
     if kind == Kind::Turnovers && aggregate_mode(app, view, def)? {
@@ -477,63 +700,58 @@ pub(super) fn plan(
         ch.added.iter().map(|m| m.period),
         &|what| refusal(name, what),
     )? {
+        if ch.removed.iter().chain(ch.added).any(|m| !m.active) {
+            return Err(refusal(name, "итоги выключены: неактивное движение"));
+        }
         return Ok(p);
     }
-    let calc = settings(app, view, def, kind)?;
     let map = app.store().storage();
     let layout = Layout::new(app, def, table)?;
+    let (calc, made) = settings(app, view, def, kind, layout.splitter.is_some())?;
+    if kind == Kind::Balance && calc.last.is_none() && layout.has_months(view)? {
+        return Err(refusal(
+            name,
+            "месячные строки итогов без рассчитанного периода",
+        ));
+    }
     let mut touched: Vec<Touched> = Vec::new();
-    let steps = ch
-        .removed
-        .iter()
-        .map(|m| (m, true))
-        .chain(ch.added.iter().map(|m| (m, false)));
-    for (m, removed) in steps {
+    let mut places = Places::default();
+    let mut steps = Vec::with_capacity(ch.removed.len() + ch.added.len());
+    let taken = ch.removed.iter().map(|m| (m, true));
+    for (m, removed) in taken.chain(ch.added.iter().map(|m| (m, false))) {
         check(name, kind, &layout, m)?;
-        let negative = removed != (m.kind == RecordKind::Expense);
-        let delta: Vec<Number> = m
-            .res
-            .iter()
-            .map(|r| {
-                let n = number_to_q(r);
-                if negative { n.neg() } else { n }
-            })
-            .collect();
-        for (k, p) in periods(kind, calc, m.period).into_iter().enumerate() {
-            let i = match touched
-                .iter()
-                .position(|t| t.period == p && t.dims == m.dims)
+        if m.active {
+            steps.push((m, removed));
+        }
+    }
+    if ch.over {
+        net(&mut steps);
+    }
+    if !steps.is_empty() {
+        super::dim_hash::no_strings(app, def)?;
+    }
+    for (m, removed) in steps {
+        let delta = signed(m, removed);
+        for p in periods(kind, calc, m.period) {
+            let (i, known) = places.at(p, &m.dims, touched.len(), |i| {
+                touched
+                    .get(i)
+                    .is_some_and(|t| t.period == p && same_dims(&t.dims, &m.dims))
+            });
+            if !known {
+                let found = layout.find(view, name, p, &m.dims)?;
+                touched.push(Touched {
+                    period: p,
+                    dims: m.dims.clone(),
+                    found,
+                    delta: vec![Number::zero(); layout.res.len()],
+                });
+            }
+            if removed
+                && kind == Kind::Turnovers
+                && touched.get(i).is_some_and(|t| t.found.is_none())
             {
-                Some(i) => i,
-                None => {
-                    let found = layout.find(view, name, p, &m.dims)?;
-                    touched.push(Touched {
-                        period: p,
-                        dims: m.dims.clone(),
-                        found,
-                        delta: vec![Number::zero(); layout.res.len()],
-                    });
-                    touched.len() - 1
-                }
-            };
-            if touched.get(i).is_some_and(|t| t.found.is_none()) {
-                if removed {
-                    return Err(refusal(name, "нет строки итогов снимаемого движения"));
-                }
-                if k > 0 {
-                    let current = touched.iter().any(|t| {
-                        t.period == CURRENT_TOTALS_PERIOD && t.dims == m.dims && t.found.is_some()
-                    });
-                    if !current {
-                        return Err(refusal(name, "новое сочетание измерений задним числом"));
-                    }
-                    if layout
-                        .find(view, name, previous_month(p), &m.dims)?
-                        .is_some()
-                    {
-                        return Err(refusal(name, "пропуск месячной строки итогов"));
-                    }
-                }
+                return Err(refusal(name, "нет строки итогов снимаемого движения"));
             }
             if let Some(t) = touched.get_mut(i) {
                 for (s, d) in t.delta.iter_mut().zip(&delta) {
@@ -544,12 +762,8 @@ pub(super) fn plan(
     }
     let info = map.table(table);
     let mut out = TotalsPlan::default();
-    let mut inserts: Vec<&Touched> = Vec::new();
+    out.edits.extend(made);
     for t in &touched {
-        if t.delta.iter().all(Number::is_zero) && t.found.is_none() {
-            out.commit_refusal
-                .get_or_insert_with(|| format!("итоги {name}: новая строка итогов без изменения"));
-        }
         let base = match &t.found {
             Some((_, row)) => layout.resources(name, row)?,
             None => vec![Number::zero(); layout.res.len()],
@@ -573,35 +787,39 @@ pub(super) fn plan(
                 });
             }
             None => {
-                inserts.push(t);
                 out.edits.push(Edit::Insert {
                     table,
-                    values: layout.new_row(info, t, new),
+                    values: layout.new_row(name, info, t, new)?,
                 });
             }
         }
     }
-    let same_period = inserts
-        .first()
-        .is_none_or(|first| inserts.iter().all(|t| t.period == first.period));
-    if inserts.len() > 1
-        && !same_period
-        && !inserts
-            .windows(2)
-            .all(|w| matches!(w, [a, b] if layout.key_less(a, b) == Some(true)))
-    {
-        out.commit_refusal
-            .get_or_insert_with(|| format!("итоги {name}: несколько новых строк итогов"));
-    }
     Ok(out)
 }
 
+fn without_table(
+    app: &Application,
+    view: &dyn ReadTxn,
+    def: &ObjDef,
+    ch: &Change<'_>,
+) -> Result<TotalsPlan, HostError> {
+    if aggregate_mode(app, view, def)? {
+        return new_turnovers(app, def, ch);
+    }
+    let (_, made) = settings(app, view, def, Kind::Turnovers, true)?;
+    Ok(TotalsPlan {
+        edits: made,
+        ..TotalsPlan::default()
+    })
+}
+
 fn aggregate_mode(app: &Application, view: &dyn ReadTxn, def: &ObjDef) -> Result<bool, HostError> {
+    let name = &def.name;
     let Some(t) = service(app, def, role::ACCUMULATION_REGISTERS_AGGREGATES_OPTIONS) else {
         return Ok(false);
     };
     let map = app.store().storage();
-    let Some(row) = settings_row(view, map, def, t)? else {
+    let Some((_, row)) = settings_row(app, view, def, t, &|what| refusal(name, what))? else {
         return Ok(false);
     };
     let info = map.table(t);

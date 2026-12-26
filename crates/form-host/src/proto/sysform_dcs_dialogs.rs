@@ -183,7 +183,7 @@ fn parse_bool_params(body: &[u8]) -> BTreeMap<String, bool> {
     let Ok(text) = std::str::from_utf8(body) else {
         return out;
     };
-    let Ok(doc) = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')) else {
+    let Ok(doc) = xml_tree::parse(text.trim_start_matches('\u{feff}')) else {
         return out;
     };
     let Some(prms) = doc
@@ -616,10 +616,9 @@ fn make_opened(
         rights: Default::default(),
         fid: fid.to_string(),
         form,
-        descr,
+        descr: descr.into(),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,

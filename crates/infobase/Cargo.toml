@@ -10,6 +10,7 @@ autobenches = false
 
 [features]
 calibration = []
+stand-writes = []
 
 [dependencies]
 thiserror = "2"

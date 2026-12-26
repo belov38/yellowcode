@@ -1,6 +1,6 @@
 use crate::model::Uuid16;
 use bsl_vm::{BslDate, Value};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -131,7 +131,9 @@ pub(crate) struct JobRecord {
     #[allow(dead_code)]
     pub location: String,
     pub separated: bool,
+    pub area: Option<Vec<u8>>,
     pub cancel: Arc<AtomicBool>,
+    pub(crate) not_taken: AtomicBool,
     live: Mutex<Live>,
     changed: Condvar,
 }
@@ -147,6 +149,7 @@ pub(crate) struct NewJob {
     pub location: String,
     pub begin: BslDate,
     pub separated: bool,
+    pub area: Option<Vec<u8>>,
 }
 
 impl JobRecord {
@@ -161,7 +164,9 @@ impl JobRecord {
             scheduled: n.scheduled,
             location: n.location,
             separated: n.separated,
+            area: n.area,
             cancel: Arc::new(AtomicBool::new(false)),
+            not_taken: AtomicBool::new(false),
             live: Mutex::new(Live {
                 state: JobState::Active,
                 begin: n.begin,
@@ -183,6 +188,10 @@ impl JobRecord {
 
     pub(crate) fn state(&self) -> JobState {
         self.lock().state
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        !self.not_taken.load(Ordering::SeqCst) && self.state() == JobState::Active
     }
 
     pub(crate) fn add_messages(&self, m: impl IntoIterator<Item = SentMessage>) {
@@ -214,6 +223,9 @@ impl JobRecord {
 
     pub(crate) fn wait(&self, timeout: Option<Duration>) -> Live {
         let deadline = timeout.map(|t| Instant::now() + t);
+        if self.not_taken.load(Ordering::SeqCst) {
+            return self.live();
+        }
         let mut l = self.lock();
         while l.state == JobState::Active {
             match deadline {
@@ -250,7 +262,30 @@ impl Jobs {
     }
 
     pub(crate) fn add(&self, r: Arc<JobRecord>) {
+        Jobs::push(&mut self.lock(), r);
+    }
+
+    pub(crate) fn add_unless_active(&self, r: &Arc<JobRecord>) -> bool {
+        let fold = |r: &JobRecord| {
+            let names = (bsl_prim::fold_name(&r.key), bsl_prim::fold_name(&r.method));
+            (names, r.area.clone())
+        };
         let mut all = self.lock();
+        if !r.key.is_empty() && r.area.is_some() {
+            let own = fold(r);
+            if all
+                .iter()
+                .any(|o| o.scheduled.is_none() && o.state() == JobState::Active && fold(o) == own)
+            {
+                r.not_taken.store(true, Ordering::SeqCst);
+                return false;
+            }
+        }
+        Jobs::push(&mut all, r.clone());
+        true
+    }
+
+    fn push(all: &mut Vec<Arc<JobRecord>>, r: Arc<JobRecord>) {
         all.push(r);
         let finished = all.iter().filter(|r| r.state() != JobState::Active).count();
         if finished > FINISHED_CAP

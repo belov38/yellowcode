@@ -1,5 +1,5 @@
 use crate::Application;
-use crate::model::{ObjId, ObjKind};
+use crate::model::{ObjId, ObjKind, Uuid16};
 use bsl_prim::fold_name;
 use bsl_vm::HostError;
 use ibschema::Row;
@@ -62,6 +62,35 @@ fn refs(v: Option<&MdValue>) -> &[MdRef] {
         Some(MdValue::Ref(r)) => std::slice::from_ref(r),
         _ => &[],
     }
+}
+
+pub(crate) fn hides_documents(app: &Application, user: &crate::SessionUser, md: Uuid16) -> bool {
+    let model = app.model();
+    let Some(journal) = model.config.object(md) else {
+        return true;
+    };
+    let kinds = refs(journal.prop("RegisteredDocuments"));
+    let read_and_seen = |id: Uuid16| {
+        ["Read", "View"].iter().all(|r| {
+            md_model::parts::Right::from_name(r).is_some_and(|r| {
+                app.has_right(user, crate::RightTarget::Object(id), crate::Right(r))
+            })
+        })
+    };
+    if kinds.is_empty() || !read_and_seen(md) {
+        return true;
+    }
+    let shown = model
+        .config
+        .of_kind(MdKind::Document)
+        .filter(|d| {
+            model
+                .by_uuid(d.id)
+                .is_some_and(|obj| kinds.iter().any(|r| names_object(app, r, obj)))
+        })
+        .filter(|d| read_and_seen(d.id))
+        .count();
+    shown < kinds.len()
 }
 
 impl<'a> Journals<'a> {

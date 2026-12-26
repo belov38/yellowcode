@@ -81,6 +81,8 @@ pub struct FormRecords {
     pub(crate) structure: String,
 }
 
+pub(crate) const NO_OBJECT: &str = "object field of root";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FormData {
     pub object: String,
@@ -165,7 +167,7 @@ fn form_data(r: &Reader, main_id: Option<&str>) -> Result<FormData, AnswerError>
         .iter()
         .filter(|f| main_id.is_none_or(|id| f.attribute("id") == Some(id)))
         .find_map(|f| object_of(*f).map(|s| (attr(*f, "name"), s)))
-        .ok_or_else(|| r.missing("object field of root"))?;
+        .ok_or_else(|| r.missing(NO_OBJECT))?;
     let object = object.ok_or_else(|| r.missing("name of the object field of root"))?;
     let rows_name = collections.get(&main).cloned().unwrap_or(main);
     let rows = structures

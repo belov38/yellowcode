@@ -817,7 +817,7 @@ impl FormRun {
         };
         let columns = self.coll_columns(c);
         let text = crate::xml::value_text(answer);
-        let doc = roxmltree::Document::parse(&text).map_err(|e| format!("getFragment: {e}"))?;
+        let doc = xml_tree::parse(&text).map_err(|e| format!("getFragment: {e}"))?;
         let fragment = super::ws_children(doc.root_element(), "fragment")
             .next()
             .ok_or("getFragment: no fragment")?;

@@ -17,18 +17,20 @@ use crate::{
     bak_logscan::Limits,
     bak_pagemap::OpenOptions,
     bak_read::ReadSet,
+    bak_replay::Replayed,
     config_cf::CfOptions,
     media::MediaInfo,
 };
 
-pub const SERVER_MAJOR: u8 = 16;
+pub const SERVER_MAJORS: &[u8] = &[16, 17];
 
 pub fn idle_options(cf: CfOptions) -> DirectOptions {
     DirectOptions {
         cf,
-        server_major: Some(SERVER_MAJOR),
+        server_majors: Some(SERVER_MAJORS),
         refuse_adr: true,
         idle_window_first: true,
+        replay: None,
         ..DirectOptions::default()
     }
 }
@@ -39,26 +41,36 @@ fn strict_check<R: Read + Seek>(
     footprint: &Footprint,
     header_of: &mut PageLsns<'_>,
 ) -> Verdict {
-    check_pages_with_rules(
-        log,
-        input,
-        footprint,
-        Limits::DEFAULT,
-        WindowRules::STRICT,
-        header_of,
-    )
+    rules_check(log, input, footprint, WindowRules::STRICT, header_of)
+}
+
+fn rules_check<R: Read + Seek>(
+    log: &mut R,
+    input: &LogInput<'_>,
+    footprint: &Footprint,
+    rules: WindowRules,
+    header_of: &mut PageLsns<'_>,
+) -> Verdict {
+    check_pages_with_rules(log, input, footprint, Limits::DEFAULT, rules, header_of)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Window {
+    Idle,
+    Busy,
 }
 
 pub(crate) fn window_first<R: Read + Seek>(
     container: &mut R,
     media: &MediaInfo,
-) -> Result<(), Scope> {
+    replay: bool,
+) -> Result<Window, Scope> {
     if let Some(header) = &media.header
-        && header.software.major != SERVER_MAJOR
+        && !SERVER_MAJORS.contains(&header.software.major)
     {
         return Err(Scope::ServerVersion {
             found: Some((header.software.major, header.software.build)),
-            expected: SERVER_MAJOR,
+            expected: SERVER_MAJORS,
         });
     }
     let input = LogInput {
@@ -66,11 +78,31 @@ pub(crate) fn window_first<R: Read + Seek>(
         regions: &media.log_regions,
         regions_complete: media.log_regions_complete,
     };
-    let footprint = Footprint::new(&ReadSet::new(), &[], &[], &[]);
+    let footprint = Footprint::of_files(&ReadSet::new(), &[]);
     let verdict = strict_check(container, &input, &footprint, &mut |_| {
         Err("no page has been read yet".to_owned())
     });
-    idle_decision(&verdict)
+    match idle_decision(&verdict) {
+        Ok(()) => Ok(Window::Idle),
+        Err(Scope::LogWindowNotIdle { .. }) if replay => {
+            let unprotected = match &verdict {
+                Verdict::Proven(proof) => proof.window.scan.blocks_without_checksum > 0,
+                Verdict::Refused(refusal) => {
+                    matches!(refusal.reason, Reason::BusyWindowWithoutChecksums)
+                        || refusal
+                            .window
+                            .as_ref()
+                            .is_some_and(|window| window.scan.blocks_without_checksum > 0)
+                }
+            };
+            if unprotected {
+                Err(Scope::NoLogBlockChecksums)
+            } else {
+                Ok(Window::Busy)
+            }
+        }
+        Err(scope) => Err(scope),
+    }
 }
 
 pub fn idle_decision(verdict: &Verdict) -> Result<(), Scope> {
@@ -81,12 +113,14 @@ pub fn idle_decision(verdict: &Verdict) -> Result<(), Scope> {
             (ProofKind::Idle, LogIntegrity::NotRead) => Err(Scope::LogNotProven {
                 what: "the log of the backup holds no block".to_owned(),
             }),
-            (ProofKind::OutsideTheFootprint, _) => Err(Scope::LogWindowNotIdle {
-                what: format!(
-                    "{} records, none of them in what the reader read",
-                    proof.window.scan.records
-                ),
-            }),
+            (ProofKind::OutsideTheFootprint | ProofKind::Replayed, _) => {
+                Err(Scope::LogWindowNotIdle {
+                    what: format!(
+                        "{} records, none of them in what the reader read",
+                        proof.window.scan.records
+                    ),
+                })
+            }
         },
         Verdict::Refused(refusal) => Err(match &refusal.reason {
             Reason::Records
@@ -105,13 +139,11 @@ pub fn idle_decision(verdict: &Verdict) -> Result<(), Scope> {
 }
 
 fn gate_verdict(facts: &GateFacts<'_>) -> Verdict {
-    let footprint = Footprint::new(
-        facts.read_set,
-        &facts.map.region2_extents,
-        &facts.map.unmarked_region2_extents,
-        &facts.map.uncopied_extents,
-    )
-    .with_structure(facts.map.structural_page_checks.unprotected);
+    gate_verdict_with(facts, WindowRules::STRICT)
+}
+
+fn gate_verdict_with(facts: &GateFacts<'_>, rules: WindowRules) -> Verdict {
+    let footprint = Footprint::of_facts(facts.read_set, facts.map);
     let input = LogInput {
         header: facts.backup.header.as_ref(),
         regions: &facts.backup.log_regions,
@@ -119,17 +151,82 @@ fn gate_verdict(facts: &GateFacts<'_>) -> Verdict {
     };
     let mut container = facts.container.borrow_mut();
     let mut log: &mut dyn ReadSeek = &mut *container;
-    strict_check(&mut log, &input, &footprint, &mut |page| {
+    rules_check(&mut log, &input, &footprint, rules, &mut |page| {
         (facts.page_lsn)(page)
     })
+}
+
+pub fn replay_decision(
+    verdict: &Verdict,
+    replayed: &Replayed,
+    read_set: &ReadSet,
+) -> Result<(), Scope> {
+    match verdict {
+        Verdict::Proven(proof) => match (proof.kind, proof.window.log_integrity()) {
+            (ProofKind::Idle | ProofKind::Replayed, LogIntegrity::Checksums) => {}
+            (_, LogIntegrity::Structure) => return Err(Scope::NoLogBlockChecksums),
+            (_, LogIntegrity::NotRead) => {
+                return Err(Scope::LogNotProven {
+                    what: "the log of the backup holds no block".to_owned(),
+                });
+            }
+            (ProofKind::OutsideTheFootprint, LogIntegrity::Checksums) => {
+                return Err(Scope::LogNotProven {
+                    what: "the check of the log did not run with the rules of the replay"
+                        .to_owned(),
+                });
+            }
+        },
+        Verdict::Refused(refusal) => {
+            return Err(match &refusal.reason {
+                Reason::BusyWindowWithoutChecksums => Scope::NoLogBlockChecksums,
+                Reason::LogWindowLimit { .. } => Scope::LogWindowLimit {
+                    what: refusal.to_string(),
+                },
+                _ => Scope::LogNotProven {
+                    what: refusal.to_string(),
+                },
+            });
+        }
+    }
+    let footprint = Footprint::new(read_set, &[], &[], &[]);
+    let mut read = replayed
+        .skipped_pages()
+        .iter()
+        .filter(|page| footprint.read_page_in(crate::bak_read::FIRST_FILE, **page));
+    if let Some(page) = read.next() {
+        let more = read.count();
+        return Err(Scope::LogNotProven {
+            what: format!(
+                "page {page} was read{}, and records of the window change it that the replay does not repeat",
+                if more > 0 {
+                    format!(" (and {more} more such pages)")
+                } else {
+                    String::new()
+                }
+            ),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn idle_gate<'s>(
     refused: &'s RefCell<Option<Scope>>,
 ) -> impl FnOnce(&GateFacts<'_>) -> Result<(), GateRefusal> + 's {
     move |facts| {
-        let verdict = gate_verdict(facts);
-        match idle_decision(&verdict) {
+        let (verdict, decision) = match facts.replay {
+            Some(replayed) => {
+                let verdict = gate_verdict_with(facts, WindowRules::REPLAYED);
+                let decision = replay_decision(&verdict, replayed, facts.read_set);
+                (verdict, decision)
+            }
+            None => {
+                let verdict = gate_verdict(facts);
+                let decision = idle_decision(&verdict);
+                (verdict, decision)
+            }
+        };
+        match decision {
             Ok(()) => {
                 if let Verdict::Proven(proof) = verdict {
                     facts.outcome.record(proof);
@@ -172,6 +269,7 @@ pub struct Outcome {
     pub warnings: Vec<Scope>,
     pub log_records: Option<u64>,
     pub proven: bool,
+    pub replay: Option<crate::bak_replay::Report>,
 }
 
 pub fn warn_options(cf: CfOptions) -> DirectOptions {
@@ -197,16 +295,25 @@ fn warnings_of(report: &DirectReport, verdict: Option<&Verdict>) -> Vec<Scope> {
         .header
         .as_ref()
         .map(|header| (header.software.major, header.software.build));
-    if configured.map(|(major, _)| major) != Some(SERVER_MAJOR)
-        || logged.is_some_and(|(major, _)| major != SERVER_MAJOR)
-    {
+    let other = |version: &(u8, u16)| !SERVER_MAJORS.contains(&version.0);
+    if configured.as_ref().is_none_or(other) || logged.as_ref().is_some_and(other) {
         let found = configured
-            .filter(|(major, _)| *major != SERVER_MAJOR)
-            .or(logged.filter(|(major, _)| *major != SERVER_MAJOR))
+            .filter(other)
+            .or(logged.filter(other))
             .or(configured);
         warnings.push(Scope::ServerVersion {
             found,
-            expected: SERVER_MAJOR,
+            expected: SERVER_MAJORS,
+        });
+    } else if let (Some((configured, _)), Some((logged, _))) = (configured, logged)
+        && configured != logged
+    {
+        warnings.push(Scope::ServerVersionsDiffer { configured, logged });
+    }
+    if let Some(sums) = report.backup.frame_sums {
+        warnings.push(Scope::FrameSums {
+            mismatched: sums.mismatched,
+            read: sums.read,
         });
     }
     if report.backup.accelerated_recovery || report.config.unreleased_rows > 0 {
@@ -214,8 +321,17 @@ fn warnings_of(report: &DirectReport, verdict: Option<&Verdict>) -> Vec<Scope> {
     }
     match verdict.map(idle_decision) {
         Some(Ok(())) => {
-            let unmarked = report.map.unmarked_region2_extents.len();
-            let uncopied = report.map.uncopied_extents.len();
+            let others = &report.map.other_files;
+            let unmarked = report.map.unmarked_region2_extents.len()
+                + others
+                    .iter()
+                    .map(|other| other.unmarked_region2_extents.len())
+                    .sum::<usize>();
+            let uncopied = report.map.uncopied_extents.len()
+                + others
+                    .iter()
+                    .map(|other| other.uncopied_extents.len())
+                    .sum::<usize>();
             if unmarked > 0 || uncopied > 0 {
                 warnings.push(Scope::LogNotProven {
                     what: format!(
@@ -246,16 +362,47 @@ pub fn convert_cf(
     cf: CfOptions,
     mode: Mode,
 ) -> Result<Outcome, Error> {
-    if mode == Mode::Strict {
-        let report = convert_cf_idle(source, output, cf)?;
-        let log_records = report.gate.as_ref().map(|proof| proof.window.scan.records);
-        return Ok(Outcome {
-            report,
-            warnings: Vec::new(),
-            log_records,
-            proven: true,
-        });
-    }
+    convert_cf_detailed(source, output, cf, mode).map_err(|refused| refused.error)
+}
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Refused {
+    pub error: Error,
+    pub log_not_applied: bool,
+}
+
+pub fn convert_cf_detailed(
+    source: &Path,
+    output: &Path,
+    cf: CfOptions,
+    mode: Mode,
+) -> Result<Outcome, Refused> {
+    let strict_refusal = |error| Refused {
+        error,
+        log_not_applied: false,
+    };
+    let warn_refusal = |error| Refused {
+        error,
+        log_not_applied: true,
+    };
+    let strict = match convert_cf_idle(source, output, cf) {
+        Ok(report) => {
+            let log_records = report.gate.as_ref().map(|proof| proof.window.scan.records);
+            let replay = report.replay.clone();
+            return Ok(Outcome {
+                report,
+                warnings: Vec::new(),
+                log_records,
+                proven: true,
+                replay,
+            });
+        }
+        Err(error) if mode == Mode::Strict || !error.suggests_server() => {
+            return Err(strict_refusal(error));
+        }
+        Err(error) => error,
+    };
     let seen: RefCell<Option<Verdict>> = RefCell::new(None);
     let gate = |facts: &GateFacts<'_>| -> Result<(), GateRefusal> {
         let verdict = gate_verdict(facts);
@@ -265,20 +412,31 @@ pub fn convert_cf(
         *seen.borrow_mut() = Some(verdict);
         Ok(())
     };
-    let report = convert_cf_direct(source, output, &warn_options(cf), gate)?;
+    let report =
+        convert_cf_direct(source, output, &warn_options(cf), gate).map_err(warn_refusal)?;
     let verdict = seen.into_inner();
-    let warnings = warnings_of(&report, verdict.as_ref());
+    let mut warnings = warnings_of(&report, verdict.as_ref());
+    if let Error::Scope(replay @ Scope::LogReplay { .. }) = strict {
+        match warnings
+            .iter_mut()
+            .find(|scope| matches!(scope, Scope::LogWindowNotIdle { .. }))
+        {
+            Some(scope) => *scope = replay,
+            None => warnings.push(replay),
+        }
+    }
     let log_records = verdict.as_ref().and_then(window_records);
     Ok(Outcome {
         proven: warnings.is_empty(),
         report,
         warnings,
         log_records,
+        replay: None,
     })
 }
 
 pub fn unapplied_log_records(source: &Path) -> Option<u64> {
-    let mut file = std::fs::File::open(source).ok()?;
+    let mut file = crate::bak_compressed::Backup::open(source).ok()?;
     let media = crate::media::inspect_checked(&mut file).ok()?;
     let input = LogInput {
         header: media.header.as_ref(),

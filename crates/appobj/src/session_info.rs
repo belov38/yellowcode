@@ -121,17 +121,12 @@ fn run_mode(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
 fn client_connection_speed(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
     let sess = &call_ctx(ex).ok_or_else(outside_call)?.sess;
     let value = match sess.app() {
-        AppKind::HttpService => "Normal",
+        AppKind::HttpService | AppKind::BackgroundJob => "Normal",
         AppKind::ThinClient => match sess.client_speed {
             ClientConnectionSpeed::Normal => "Normal",
             ClientConnectionSpeed::Low => "Low",
             ClientConnectionSpeed::Unknown => return Ok(Value::Undefined),
         },
-        AppKind::BackgroundJob => {
-            return Err(refused_speed(
-                "ПолучитьСкоростьКлиентскогоСоединения (фоновое задание)",
-            ));
-        }
         AppKind::Cli => return Err(refused_speed("ПолучитьСкоростьКлиентскогоСоединения (CLI)")),
     };
     bsl_stdlib::api::system_enum_value("ClientConnectionSpeed", value)
@@ -291,10 +286,27 @@ pub(crate) fn register(app: &Application, reg: &mut Registry) {
         Arc::new(move |ex, _| {
             let privileged = ex.effective_flags().privileged;
             let ctx = call_ctx(ex).ok_or_else(outside_call)?;
-            if !ctx.sess.user().no_users && !privileged {
-                return Err(
-                    refused("ПолучитьСеансыИнформационнойБазы", "сеанс с пользователями").into(),
-                );
+            let user = ctx.sess.user();
+            if !user.no_users && !privileged {
+                let app = app_ref.upgrade().ok_or_else(|| {
+                    refused("ПолучитьСеансыИнформационнойБазы", "приложение недоступно")
+                })?;
+                let has = |name: &str| {
+                    md_model::parts::Right::from_name(name).is_some_and(|r| {
+                        app.has_right(user, crate::RightTarget::Configuration, crate::Right(r))
+                    })
+                };
+                match (has("ActiveUsers"), has("Administration")) {
+                    (true, true) => {}
+                    (false, _) => return Err(crate::users::access_denied().into()),
+                    (true, false) => {
+                        return Err(refused(
+                            "ПолучитьСеансыИнформационнойБазы",
+                            "сеанс с правом АктивныеПользователи без Администрирования",
+                        )
+                        .into());
+                    }
+                }
             }
             if ctx.sess.presence.is_none() {
                 return Err(refused(

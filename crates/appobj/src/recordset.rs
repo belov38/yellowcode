@@ -1,7 +1,8 @@
 mod filter;
 mod record;
 pub(crate) use record::indexed_member;
-mod store;
+pub(crate) mod store;
+pub(crate) use store::{listed_names, number_or_place};
 
 use crate::exchange_params::ExchangeParams;
 use crate::meta::{MdKey, MdPath, arg_value, member_name, no_field, value_of};
@@ -208,29 +209,62 @@ fn column_type(
     obj: ObjId,
     col: &Column,
 ) -> CallResult<Value> {
-    let model = app.model();
-    let def = model.obj(obj);
-    let described = |id| {
-        let owner = model.config.objects.iter().find(|o| o.id == def.md)?;
-        owner.children.iter().find(|c| c.id == id)?.type_desc()
-    };
     match col.source {
-        Source::Field(i) => {
-            let f = def
-                .fields
-                .get(i)
-                .ok_or_else(|| internal("a column without a field"))?;
-            let Some(id) = f.md.filter(|_| f.std.is_none()) else {
-                return crate::values::typedesc::from_standard(app, ex, &f.types);
-            };
-            let td = described(id).ok_or_else(|| internal("a field without a description"))?;
-            crate::values::typedesc::from_metadata(app, ex, td)
-        }
-        Source::Separator(i) => match model.config.objects.get(i).and_then(|o| o.prop("Type")) {
+        Source::Field(i) => field_column_type(app, ex, obj, i),
+        Source::Separator(i) => match app
+            .model()
+            .config
+            .objects
+            .get(i)
+            .and_then(|o| o.prop("Type"))
+        {
             Some(md_model::Value::Type(td)) => crate::values::typedesc::from_metadata(app, ex, td),
             _ => Err(internal("a separator without a type").into()),
         },
     }
+}
+
+pub(crate) fn separator_column(
+    app: &Application,
+    ex: &mut Execution,
+    name: &str,
+) -> CallResult<Value> {
+    let object = app
+        .model()
+        .config
+        .objects
+        .iter()
+        .find(|o| o.kind == MdKind::CommonAttribute && o.name == name)
+        .ok_or_else(|| internal("no such separator"))?;
+    let Some(md_model::Value::Type(td)) = object.prop("Type") else {
+        return Err(internal("a separator without a type").into());
+    };
+    crate::values::typedesc::from_metadata(app, ex, td)
+}
+
+pub(crate) fn field_column_type(
+    app: &Application,
+    ex: &mut Execution,
+    obj: ObjId,
+    field: usize,
+) -> CallResult<Value> {
+    let model = app.model();
+    let def = model.obj(obj);
+    let f = def
+        .fields
+        .get(field)
+        .ok_or_else(|| internal("a column without a field"))?;
+    let Some(id) = f.md.filter(|_| f.std.is_none()) else {
+        return crate::values::typedesc::from_standard(app, ex, &f.types);
+    };
+    let td = model
+        .config
+        .objects
+        .iter()
+        .find(|o| o.id == def.md)
+        .and_then(|o| o.children.iter().find(|c| c.id == id)?.type_desc())
+        .ok_or_else(|| internal("a field without a description"))?;
+    crate::values::typedesc::from_metadata(app, ex, td)
 }
 
 pub(crate) fn field_type(
@@ -313,11 +347,11 @@ pub(crate) fn manager_get(
     let refuse = |what: &str| -> CallError {
         refusal(def, "Менеджер", &format!("Получить: {what}")).into()
     };
-    if def.behavior.write_mode == Some(crate::model::InfoRegWriteMode::RecorderSubordinate) {
-        return Err(refuse("регистр, подчинённый регистратору"));
-    }
-    if def.behavior.periodicity.unwrap_or_default() != crate::model::Periodicity::Nonperiodical {
-        return Err(refuse("периодический регистр"));
+    if def.behavior.write_mode == Some(crate::model::InfoRegWriteMode::RecorderSubordinate)
+        || def.behavior.periodicity.unwrap_or_default() != crate::model::Periodicity::Nonperiodical
+        || crate::regread::has_separator_column(app, obj)
+    {
+        return crate::regread::info_get_exact(ex, app, obj, args);
     }
     let core = SetCore {
         app: app.clone(),
@@ -420,6 +454,45 @@ fn url_component(s: &str) -> String {
     out
 }
 
+fn key_value(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    def: &ObjDef,
+    col: &Column,
+    v: &Value,
+) -> CallResult<Option<Value>> {
+    let v = if accepts_key_value(app, &col.types, v) {
+        v.clone()
+    } else {
+        let simple = |a: &TypeAtom| {
+            matches!(
+                a,
+                TypeAtom::String | TypeAtom::Number | TypeAtom::Date | TypeAtom::Bool
+            )
+        };
+        if matches!(v, Value::Object(_)) || !col.types.atoms.iter().any(simple) {
+            return Ok(None);
+        }
+        let td = crate::values::typedesc::description_of(app, ex, &col.types)?;
+        bsl_stdlib::cast_value(ex, &td, v.clone())?
+    };
+    Ok(Some(match col.source {
+        Source::Field(k) => match def.fields.get(k) {
+            Some(f) => record_period(def, f, v),
+            None => v,
+        },
+        Source::Separator(_) => v,
+    }))
+}
+
+fn of_key_type(app: &Application, types: &TypeSet, v: &Value) -> bool {
+    let wide = TypeSet {
+        atoms: types.atoms.clone(),
+        ..TypeSet::default()
+    };
+    accepts_key_value(app, &wide, v)
+}
+
 pub(crate) fn create_key(
     ex: &mut Execution,
     app: &Arc<Application>,
@@ -437,19 +510,28 @@ pub(crate) fn create_key(
     };
     let mut fields = Vec::new();
     for col in columns(app, obj)?.iter().filter(|c| c.key) {
-        let wanted = fold_name(&col.name);
-        let value = match entries.iter().find(|(k, _)| fold_name(k) == wanted) {
+        let given = |name: &str| {
+            let wanted = fold_name(name);
+            entries.iter().find(|(k, _)| fold_name(k) == wanted)
+        };
+        let given = match col.std.map(StdAttr::names) {
+            Some((ru, en)) => given(ru).or_else(|| given(en)),
+            None => given(&col.name),
+        };
+        let value = match given {
             None => None,
             Some((_, Value::Undefined)) => Some(empty_value(app, ex, obj, col)?),
-            Some((_, v)) if accepts_key_value(app, &col.types, v) => Some(v.clone()),
-            Some(_) => {
-                return Err(refusal(
-                    def,
-                    "Менеджер",
-                    &format!("СоздатьКлючЗаписи: значение поля {}", col.name),
-                )
-                .into());
-            }
+            Some((_, v)) => match key_value(ex, app, def, col, v)? {
+                Some(v) => Some(v),
+                None => {
+                    return Err(refusal(
+                        def,
+                        "Менеджер",
+                        &format!("СоздатьКлючЗаписи: значение поля {}", col.name),
+                    )
+                    .into());
+                }
+            },
         };
         fields.push(KeyField {
             name: col.name.clone(),
@@ -471,6 +553,71 @@ pub(crate) fn create_key(
         ty,
         fields,
     })))
+}
+
+pub(crate) fn construct_key(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    obj: ObjId,
+    args: &[Arg],
+) -> CallResult<Value> {
+    let given = arg_value(ex, args, 0)?;
+    if matches!(given, Value::Undefined) {
+        let empty = [Arg::Val(bsl_stdlib::new_structure(Vec::new()))];
+        return create_key(ex, app, obj, &empty);
+    }
+    if !is_structure(&given) {
+        return Err(crate::meta::type_mismatch(1).into());
+    }
+    let def = app.model().obj(obj);
+    let entries =
+        bsl_stdlib::structure_fields(&given).ok_or_else(|| refusal(def, "КлючЗаписи", "Новый"))?;
+    let cols = columns(app, obj)?;
+    let taken = |c: &Column| {
+        c.key && c.sep.is_none() && (c.std.is_none() || c.std == Some(StdAttr::Period))
+    };
+    let mut fields: Vec<(String, Value)> = Vec::with_capacity(entries.len());
+    for (i, (name, value)) in entries.iter().enumerate() {
+        let wanted = fold_name(name);
+        let col = cols.iter().find(|c| {
+            fold_name(&c.name) == wanted
+                || c.std.is_some_and(|s| {
+                    fold_name(s.names().0) == wanted || fold_name(s.names().1) == wanted
+                })
+        });
+        if let Some(c) = col.filter(|c| c.key && !taken(c)) {
+            return Err(refusal(def, "КлючЗаписи", &format!("Новый: поле {}", c.name)).into());
+        }
+        let col = col
+            .filter(|c| taken(c) && of_key_type(app, &c.types, value))
+            .ok_or_else(|| {
+                let mut e = crate::meta::type_mismatch(i + 1);
+                if let bsl_vm::error::MsgRef::Key(k) = &mut e.msg {
+                    k.suffix = format!(" ({name})");
+                }
+                e
+            })?;
+        fields.push((col.name.clone(), value.clone()));
+    }
+    let dimensions = cols.iter().filter(|c| taken(c) && c.std.is_none()).count();
+    let all = cols.iter().filter(|c| taken(c)).count();
+    if fields.len() < dimensions || fields.len() > all {
+        let given = fields.len();
+        return Err(HostError::text(
+            &format!(
+                "Недопустимое значение параметра (параметр номер '1') (Ключ должен содержать {all} значений. Передано {given})"
+            ),
+            &format!("Invalid parameter value (parameter number '1') (The key must contain {all} values. Passed {given})"),
+        )
+        .into());
+    }
+    let key = bsl_stdlib::new_structure(
+        fields
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.clone()))
+            .collect(),
+    );
+    create_key(ex, app, obj, &[Arg::Val(key)])
 }
 
 pub(crate) struct SetCore {
@@ -507,7 +654,7 @@ impl SetCore {
     }
 }
 
-fn index_off_bound() -> HostError {
+pub(crate) fn index_off_bound() -> HostError {
     HostError::key(bsl_stdlib::bind::msg::INDEX_OFFBOUND)
 }
 
@@ -597,23 +744,27 @@ pub(crate) fn movements_flags(v: &Value) -> Option<(ObjId, bool, bool, bool)> {
     ))
 }
 
-pub(crate) fn movements_select(v: &Value) {
-    if let Some(rs) = v
-        .as_object()
-        .and_then(|o| o.as_any().downcast_ref::<RecordSet>())
-    {
-        rs.core.write_flag.set(true);
+pub(crate) fn movements_select(v: &Value, on: bool) {
+    if let Some(rs) = movements_record_set(v) {
+        rs.core.write_flag.set(on);
     }
 }
 
-pub(crate) fn movements_written(v: &Value) {
-    if let Some(rs) = v
-        .as_object()
-        .and_then(|o| o.as_any().downcast_ref::<RecordSet>())
-    {
-        rs.core.write_flag.set(false);
+pub(crate) fn movements_modified_off(v: &Value) {
+    if let Some(rs) = movements_record_set(v) {
         rs.core.modified.set(false);
     }
+}
+
+pub(crate) fn movements_emptied(v: &Value) {
+    if let Some(rs) = movements_record_set(v) {
+        rs.replace_records(Vec::new());
+        rs.core.modified.set(false);
+    }
+}
+
+fn movements_record_set(v: &Value) -> Option<&RecordSet> {
+    v.as_object()?.as_any().downcast_ref::<RecordSet>()
 }
 
 pub(crate) fn remove_by_recorder(
@@ -791,6 +942,139 @@ impl RecordSet {
         Ok(Value::Object(r))
     }
 
+    fn by_recorder(&self) -> bool {
+        self.core.movements.get()
+            || self.core.def().behavior.write_mode
+                == Some(crate::model::InfoRegWriteMode::RecorderSubordinate)
+    }
+
+    fn place(&self, ex: &mut Execution, args: &[Arg], len: usize) -> CallResult<usize> {
+        let Value::Number(n) = arg_value(ex, args, 0)? else {
+            return Err(crate::meta::type_mismatch(1).into());
+        };
+        Ok(usize::try_from(n.trunc_to_i64_saturating())
+            .ok()
+            .filter(|i| *i < len)
+            .ok_or_else(off_bound)?)
+    }
+
+    fn ordered(&self) -> CallResult<()> {
+        if self.by_recorder() {
+            return Ok(());
+        }
+        Err(HostError::text(
+            "Метод не доступен для данного вида регистра",
+            "The method is not available for this kind of register",
+        )
+        .into())
+    }
+
+    fn insert(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        self.ordered()?;
+        let len = self.state.borrow().records.len();
+        let at = self.place(ex, args, len + 1)?;
+        let rec = Record::blank(ex, &self.core, self.core.cols()?)?;
+        self.state.borrow_mut().records.insert(at, rec.clone());
+        self.core.modified.set(true);
+        let rec: ObjRef = rec;
+        Ok(Value::Object(rec))
+    }
+
+    fn index_of(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let v = arg_value(ex, args, 0)?;
+        let record = v
+            .as_object()
+            .and_then(|o| o.as_any().downcast_ref::<Record>())
+            .ok_or_else(|| crate::meta::type_mismatch(1))?;
+        let st = self.state.borrow();
+        let at = st.records.iter().position(|x| std::ptr::eq(&**x, record));
+        Ok(Value::from(
+            at.map_or(-1, |i| i64::try_from(i).unwrap_or(-1)),
+        ))
+    }
+
+    fn shift(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
+        self.ordered()?;
+        let len = self.state.borrow().records.len();
+        let from = self.place(ex, args, len)?;
+        let offset = bsl_stdlib::bind::arg_i64(ex, args.get(1), 2)?;
+        let to = i64::try_from(from)
+            .ok()
+            .and_then(|at| at.checked_add(offset))
+            .and_then(|at| usize::try_from(at).ok())
+            .filter(|at| *at < len)
+            .ok_or_else(|| HostError::key(bsl_stdlib::bind::msg::BAD_OFFSET))?;
+        if from != to {
+            let mut st = self.state.borrow_mut();
+            let record = st.records.remove(from);
+            st.records.insert(to, record);
+            drop(st);
+            self.core.modified.set(true);
+        }
+        Ok(())
+    }
+
+    fn load_column(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
+        let source = arg_value(ex, args, 0)?;
+        let items =
+            bsl_stdlib::array_items(&source).ok_or_else(|| crate::meta::type_mismatch(1))?;
+        let name = arg_value(ex, args, 1)?;
+        let Value::String(wanted) = &name else {
+            return Err(self.refusal("ЗагрузитьКолонку: колонка не строкой").into());
+        };
+        let wanted = fold_name(&wanted.to_string_lossy());
+        if !self
+            .core
+            .cols()?
+            .iter()
+            .any(|c| fold_name(&c.name) == wanted)
+        {
+            return Err(self
+                .refusal("ЗагрузитьКолонку: колонка, которой нет")
+                .into());
+        }
+        let records = self.state.borrow().records.clone();
+        for (record, v) in records.into_iter().zip(items) {
+            ex.charge(1)?;
+            let record: ObjRef = record;
+            ex.index_set(&Value::Object(record), &name, v)?;
+        }
+        Ok(())
+    }
+
+    fn total(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let values = store::unload_column(ex, self, args)?;
+        let items = bsl_stdlib::array_items(&values).ok_or_else(|| internal("a column"))?;
+        let mut sum = bsl_prim::Number::from_i64(0);
+        for v in &items {
+            let Value::Number(n) = v else {
+                return Err(self.refusal("Итог: колонка не типа Число").into());
+            };
+            sum = sum.add(n);
+        }
+        Ok(Value::Number(sum))
+    }
+
+    fn set_active(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
+        let on = arg_value(ex, args, 0)?;
+        if !matches!(on, Value::Bool(_)) {
+            return Err(self
+                .refusal("УстановитьАктивность: значение не Булево")
+                .into());
+        }
+        self.ordered()
+            .map_err(|_| self.refusal("УстановитьАктивность: независимый регистр"))?;
+        let key = Value::from("Активность");
+        let records = self.state.borrow().records.clone();
+        for record in records {
+            ex.charge(1)?;
+            let record: ObjRef = record;
+            ex.index_set(&Value::Object(record), &key, on.clone())?;
+        }
+        self.core.modified.set(true);
+        Ok(())
+    }
+
     fn add(&self, ex: &mut Execution) -> CallResult<Value> {
         let cols = self.core.cols()?;
         let rec = Record::blank(ex, &self.core, cols)?;
@@ -883,7 +1167,7 @@ impl HostObject for RecordSet {
                 let me: ObjRef = self.rc()?;
                 Ok(Value::Object(me))
             }
-            Some((false, "Записывать", _)) if self.core.movements.get() => {
+            Some((false, "Записывать", _)) if self.by_recorder() => {
                 Ok(Value::Bool(self.core.write_flag.get()))
             }
             _ => Err(self.refusal(&member_ru(ex, self.ty, m)).into()),
@@ -892,9 +1176,10 @@ impl HostObject for RecordSet {
 
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         match (member(ex, self.ty, m), v) {
-            (Some((false, "Записывать", _)), Value::Bool(b)) if self.core.movements.get() =>
-            {
-                self.core.write_flag.set(b);
+            (Some((false, "Записывать", _)), v) if self.by_recorder() => {
+                let on = crate::regread::as_flag(self.core.write_flag.get(), &v)
+                    .ok_or_else(|| self.refusal("Записывать: значение не Булево"))?;
+                self.core.write_flag.set(on);
                 Ok(())
             }
             (Some((false, "ЗаписьИсторииДанных", _)), _) => {
@@ -904,7 +1189,18 @@ impl HostObject for RecordSet {
         }
     }
 
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        crate::set_exports::find(self.module(), name)
+    }
+
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        crate::set_exports::kind(self.module(), m)
+    }
+
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        if let Some(answer) = crate::set_exports::call(ex, || self.module(), m, args) {
+            return answer;
+        }
         match member(ex, self.ty, m) {
             Some((true, "Количество", _)) => Ok(Value::from(
                 i64::try_from(self.state.borrow().records.len()).unwrap_or(i64::MAX),
@@ -922,11 +1218,28 @@ impl HostObject for RecordSet {
                 ))
             }
             Some((true, "Выгрузить", _)) => store::unload(ex, self, args),
-            Some((true, "ВыгрузитьКолонки", _)) => store::unload_columns(ex, self),
+            Some((true, "ВыгрузитьКолонки", _)) => {
+                store::unload_columns(ex, self, args)
+            }
             Some((true, "ВыгрузитьКолонку", _)) => {
                 store::unload_column(ex, self, args)
             }
             Some((true, "Добавить", _)) => self.add(ex),
+            Some((true, "Вставить", _)) => self.insert(ex, args),
+            Some((true, "Индекс", _)) => self.index_of(ex, args),
+            Some((true, "Итог", _)) => self.total(ex, args),
+            Some((true, "Сдвинуть", _)) => {
+                self.shift(ex, args)?;
+                Ok(Value::Undefined)
+            }
+            Some((true, "ЗагрузитьКолонку", _)) => {
+                self.load_column(ex, args)?;
+                Ok(Value::Undefined)
+            }
+            Some((true, "УстановитьАктивность", _)) => {
+                self.set_active(ex, args)?;
+                Ok(Value::Undefined)
+            }
             Some((true, "Удалить", _)) => self.delete(ex, args),
             Some((true, "Получить", _)) => {
                 let i = arg_value(ex, args, 0)?;
@@ -1008,6 +1321,14 @@ impl HostObject for SetCtx {
         self.target()?.set(ex, m, v)
     }
 
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        self.set.upgrade()?.find_member(name)
+    }
+
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        self.set.upgrade()?.member_kind(m)
+    }
+
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         self.target()?.call(ex, m, args)
     }
@@ -1035,6 +1356,26 @@ impl HostObject for SetCtx {
                     .is_some_and(|o| o.set.as_ptr() == self.set.as_ptr()),
         )
     }
+}
+
+pub(crate) fn record_moment(
+    ex: &mut Execution,
+    record: &dyn HostObject,
+) -> CallResult<Option<Value>> {
+    let Some(period) = record.find_member("Период") else {
+        return Ok(None);
+    };
+    let Value::Date(date) = record.get(ex, period)? else {
+        return Ok(None);
+    };
+    let recorder = match record.find_member("Регистратор") {
+        Some(m) => Some(record.get(ex, m)?).filter(|v| as_ref(v).is_none_or(|r| !r.is_empty())),
+        None => None,
+    }
+    .unwrap_or(Value::Undefined);
+    Ok(Some(bsl_stdlib::api::new_point_in_time(
+        ex, date, &recorder,
+    )?))
 }
 
 struct KeyField {
@@ -1255,6 +1596,23 @@ impl RecordKey {
     }
 }
 
+pub(crate) fn as_boolean(app: &Application, ex: &mut Execution, v: Value) -> CallResult<Value> {
+    let mut boolean = crate::model::TypeSet::default();
+    boolean.atoms.push(TypeAtom::Bool);
+    let td = crate::values::typedesc::description_of(app, ex, &boolean)?;
+    Ok(bsl_stdlib::cast_value(ex, &td, v)?)
+}
+
+pub(crate) fn unstored_std(ru: &str) -> Option<Value> {
+    Some(match ru {
+        "Активность" => Value::Bool(true),
+        "НомерСтроки" => Value::Number(bsl_prim::Number::zero()),
+        "Регистратор" => Value::Undefined,
+        "Период" => Value::Date(bsl_prim::BslDate::EMPTY),
+        _ => return None,
+    })
+}
+
 impl HostObject for RecordKey {
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.bytes(read_budget::slots::<KeyField>(self.fields.capacity()))?;
@@ -1276,10 +1634,25 @@ impl HostObject for RecordKey {
     }
 
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let place = m.0.checked_sub(FIELD_BASE).map(|i| i as usize);
+        let recorder = || matches!(member(ex, self.ty, m), Some((false, "Регистратор", _)));
+        if place == Some(self.fields.len())
+            || (place.is_none()
+                && self.of_information_register()
+                && recorder()
+                && self.field(ex, m).is_err())
+        {
+            return Ok(Value::Undefined);
+        }
         let f = self.field(ex, m)?;
         match &f.value {
             Some(v) => Ok(v.clone()),
-            None => Err(self.refusal(&f.name).into()),
+            None => {
+                let def = self.app.model().obj(self.obj);
+                let fd = def.fields.iter().find(|d| d.name == f.name);
+                let fd = fd.ok_or_else(|| self.refusal(&f.name))?;
+                Ok(crate::values::field::default_of(&self.app, fd)?)
+            }
         }
     }
 
@@ -1298,18 +1671,50 @@ impl HostObject for RecordKey {
         Err(self.refusal(&member_ru(ex, self.ty, m)).into())
     }
 
+    fn lacks_property(&self, name: &str) -> bool {
+        self.find_member(name).is_none()
+            && [
+                "Активность",
+                "Active",
+                "НомерСтроки",
+                "LineNumber",
+                "Регистратор",
+                "Recorder",
+                "Период",
+                "Period",
+            ]
+            .iter()
+            .any(|n| fold_name(n) == fold_name(name))
+    }
+
     fn find_member(&self, name: &str) -> Option<MemberId> {
         let wanted = fold_name(name);
-        let i = self
-            .fields
-            .iter()
-            .position(|f| fold_name(&f.name) == wanted)?;
+        let is = |n: &str| fold_name(n) == wanted;
+        let std = [StdAttr::Period, StdAttr::Recorder, StdAttr::LineNumber]
+            .into_iter()
+            .map(StdAttr::names)
+            .find(|(ru, en)| is(ru) || is(en));
+        let place = self.fields.iter().position(|f| is(&f.name)).or_else(|| {
+            let (ru, en) = std?;
+            let (ru, en) = (fold_name(ru), fold_name(en));
+            self.fields.iter().position(|f| {
+                let n = fold_name(&f.name);
+                n == ru || n == en
+            })
+        });
+        let i = match place {
+            Some(i) => i,
+            None if self.of_information_register() && std == Some(StdAttr::Recorder.names()) => {
+                self.fields.len()
+            }
+            None => return None,
+        };
         FIELD_BASE.checked_add(u32::try_from(i).ok()?).map(MemberId)
     }
 
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
         let i = usize::try_from(m.0.checked_sub(FIELD_BASE)?).ok()?;
-        (i < self.fields.len()).then_some(MemberKind::Property {
+        (i <= self.fields.len()).then_some(MemberKind::Property {
             readable: true,
             writable: false,
         })

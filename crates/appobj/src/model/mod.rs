@@ -5,6 +5,7 @@ mod recorders;
 mod stdattrs;
 mod storage;
 mod types;
+mod words;
 
 pub use behavior::*;
 pub use extra::*;
@@ -260,12 +261,34 @@ fn common_flags(o: &MdObject) -> CommonFlags {
     }
 }
 
+fn numerator_of<'a>(cfg: &'a Configuration, r: &MdRef) -> Option<&'a MdObject> {
+    let name = r.name.rsplit('.').next().unwrap_or(&r.name);
+    cfg.objects
+        .iter()
+        .filter(|o| o.kind == MdKind::DocumentNumerator)
+        .find(|o| match r.id {
+            Some(id) => o.id == id,
+            None => fold_name(&o.name) == fold_name(name),
+        })
+}
+
 impl AppModel {
     pub fn build(config: Arc<Configuration>) -> crate::error::Result<AppModel> {
         let cfg: &Configuration = &config;
         let script = cfg.script_variant();
         let lock = cfg.data_lock_control_mode();
         let mut diagnostics = Vec::new();
+
+        let mut unknown_words = Vec::new();
+        let mut of_common = None;
+        for o in &cfg.objects {
+            if let Some(what) = words::unknown(o) {
+                if o.kind == MdKind::CommonAttribute && of_common.is_none() {
+                    of_common = Some(what.clone());
+                }
+                unknown_words.push(what);
+            }
+        }
 
         let mut src: Vec<(ObjKind, &MdObject)> = Vec::new();
         let mut kind_ranges = Vec::with_capacity(KINDS.len());
@@ -306,6 +329,8 @@ impl AppModel {
             src.get(id.0 as usize).map(|(_, o)| o.id)
         };
 
+        let numerator = |r: &MdRef| numerator_of(cfg, r);
+
         let recorder_docs = recorders::index(&src, &by_uuid, &resolve, &mut diagnostics);
 
         let mut cx = Ctx {
@@ -318,8 +343,13 @@ impl AppModel {
         for (i, (kind, o)) in src.iter().enumerate() {
             let id = ObjId(i as u32);
             let mut unknown = Vec::new();
-            let mut behavior = behavior::parse(*kind, o, lock, &resolve, &mut unknown);
-            behavior.unknown = unknown.first().cloned();
+            let mut behavior = behavior::parse(*kind, o, lock, &resolve, &numerator, &mut unknown);
+            behavior.unknown = unknown
+                .first()
+                .cloned()
+                .or_else(|| words::unknown(o))
+                .or_else(|| of_common.clone());
+            behavior.exchange_date = config.compatibility_mode().has_exchange_date();
             unknown_words.append(&mut unknown);
             let owners: Vec<ObjId> = behavior
                 .owners
@@ -353,6 +383,7 @@ impl AppModel {
                         doc,
                         lock,
                         &resolve,
+                        &numerator,
                         &mut Vec::new(),
                     )))
                 });

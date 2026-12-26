@@ -454,6 +454,8 @@ impl ListRef {
             user_filter: Default::default(),
             user_settings_xml: Default::default(),
             variant_xml: Default::default(),
+            sent_settings: Default::default(),
+            written: Default::default(),
             sent_version: Default::default(),
             from_pool: false,
             chars: Vec::new(),

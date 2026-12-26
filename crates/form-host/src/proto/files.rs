@@ -144,8 +144,7 @@ fn reference(ex: &mut Execution, local: &str, uuid: &str) -> Result<Value, Query
 
 pub(super) fn file_url(ex: &mut Execution, body: &[u8]) -> Result<Vec<u8>, QueryError> {
     let text = request_doc(body)?;
-    let doc = roxmltree::Document::parse(&text)
-        .map_err(|e| QueryError::Request(format!("files: {e}")))?;
+    let doc = xml_tree::parse(&text).map_err(|e| QueryError::Request(format!("files: {e}")))?;
     let child = |n: &str| {
         doc.root_element()
             .children()
@@ -226,7 +225,10 @@ pub struct LinkedData {
 
 pub fn linked_data(ex: &mut Execution, location: &str) -> Result<LinkedData, String> {
     let text = |e: QueryError| match e {
-        QueryError::Unobserved(t) | QueryError::Request(t) | QueryError::Code(t) => t,
+        QueryError::Unobserved(t)
+        | QueryError::Request(t)
+        | QueryError::Code(t)
+        | QueryError::Rows(t) => t,
         other => format!("{other:?}"),
     };
     let bytes = linked_bytes(ex, location).map_err(text)?;
@@ -406,8 +408,7 @@ fn zip_stored(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, QueryError> {
 
 pub(super) fn archive(ex: &mut Execution, body: &[u8]) -> Result<Vec<u8>, QueryError> {
     let text = request_doc(body)?;
-    let doc = roxmltree::Document::parse(&text)
-        .map_err(|e| QueryError::Request(format!("files: {e}")))?;
+    let doc = xml_tree::parse(&text).map_err(|e| QueryError::Request(format!("files: {e}")))?;
     let root = doc.root_element();
     let storage = root
         .children()

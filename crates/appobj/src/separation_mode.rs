@@ -124,6 +124,66 @@ pub(crate) fn conditionally_off(
     ))
 }
 
+pub(crate) fn condition_is_off(
+    app: &Application,
+    ex: &mut Execution,
+    ca: &md_model::MdObject,
+) -> CallResult<bool> {
+    let Some(cond) =
+        named_prop(ca, "ConditionalSeparation").and_then(|t| t.strip_prefix("Constant."))
+    else {
+        return Ok(false);
+    };
+    let model = app.model();
+    let Some(obj) = model
+        .objects
+        .iter()
+        .position(|o| {
+            o.kind == crate::model::ObjKind::Constant && fold_name(&o.name) == fold_name(cond)
+        })
+        .and_then(|i| u32::try_from(i).ok())
+        .map(crate::model::ObjId)
+    else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        crate::managers::constants::read_value(
+            ex,
+            app,
+            obj,
+            crate::managers::constants::Reader::Service,
+        )?,
+        Value::Bool(false)
+    ))
+}
+
+pub(crate) fn guard_separation_on(app: &Application, name: &str, value: &Value) -> CallResult<()> {
+    if matches!(value, Value::Bool(false))
+        || app
+            .users()
+            .is_none_or(|users| users.cards().next().is_none())
+    {
+        return Ok(());
+    }
+    let target = fold_name(&format!("Constant.{name}"));
+    let condition = app
+        .model()
+        .config
+        .objects
+        .iter()
+        .filter(|o| o.kind == MdKind::CommonAttribute)
+        .filter(|o| text(o, "DataSeparation") == Some("Separate"))
+        .any(|ca| named_prop(ca, "ConditionalSeparation").is_some_and(|t| fold_name(t) == target));
+    if condition {
+        return Err(HostError::not_implemented(
+            "Константа",
+            &format!("{name}: включение разделения данных в базе с пользователями"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) fn guard_conditional_constant(
     app: &Application,
     ex: &Execution,
@@ -265,7 +325,12 @@ pub fn separators_conditionally_off(
                 "the separator {name}: the constant {cond} of its condition"
             ));
         };
-        match crate::managers::constants::read_value(ex, app, obj, false) {
+        match crate::managers::constants::read_value(
+            ex,
+            app,
+            obj,
+            crate::managers::constants::Reader::Service,
+        ) {
             Ok(Value::Bool(false)) => {}
             Ok(Value::Bool(true)) => {
                 return Err(format!(

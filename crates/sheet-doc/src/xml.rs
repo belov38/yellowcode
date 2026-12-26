@@ -1,5 +1,5 @@
 use crate::model::{Area, Cell, ColumnSet, Format, FormatItem, Kind, Merge, Named, Row, Sheet};
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 use std::rc::Rc;
 
 pub const NS: &str = "http://v8.1c.ru/8.2/data/spreadsheet";
@@ -51,7 +51,7 @@ fn raw<'i>(src: &'i str, n: Node) -> &'i str {
 
 pub fn read(text: &str) -> Result<Sheet, XmlError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let doc = Document::parse(text).map_err(|e| bad(e.to_string()))?;
+    let doc = xml_tree::parse(text).map_err(|e| bad(e.to_string()))?;
     let root = doc.root_element();
     if root.tag_name().namespace() != Some(NS) {
         return Err(bad("not a spreadsheet document"));

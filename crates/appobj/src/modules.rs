@@ -117,6 +117,62 @@ pub(crate) struct ExtMethod {
     pub intercept: bool,
 }
 
+fn hooks_of(
+    base: &bsl_compiler::CompiledModule,
+    base_text: &str,
+    (extension, text, module): (&str, &str, &bsl_compiler::CompiledModule),
+    layer: usize,
+    hooks: &mut Vec<(u32, Interceptor)>,
+    missing: &mut dyn FnMut(String) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    for (method, code) in (0u32..).zip(module.methods.iter()) {
+        let Some(x) = &code.intercept else {
+            continue;
+        };
+        let (kind, target) = match x {
+            Intercept::Before(t) => (InterceptKind::Before, t),
+            Intercept::After(t) => (InterceptKind::After, t),
+            Intercept::Around(t) => (InterceptKind::Around, t),
+            Intercept::ChangeAndValidate(t) => (InterceptKind::Replace, t),
+        };
+        let Some((target_idx, _)) = base.method(target) else {
+            missing(format!(
+                "расширение «{extension}» перехватывает метод {target}, которого нет в модуле"
+            ))?;
+            continue;
+        };
+        let around = kind == InterceptKind::Around;
+        let taken = hooks.iter().any(|(m, h)| {
+            *m == target_idx
+                && h.layer == layer
+                && (h.kind == kind
+                    || kind != InterceptKind::Replace
+                        && h.kind != InterceptKind::Replace
+                        && (around || h.kind == InterceptKind::Around))
+        });
+        if taken {
+            eprintln!(
+                "yellowcode: расширение «{extension}»: {} метода {target}: метод уже перехвачен этим расширением: not called, as in 1C",
+                code.name.name
+            );
+            continue;
+        }
+        if kind != InterceptKind::Replace
+            || crate::intercepts::unchanged_part_matches(base_text, target, text, &code.name.name)
+        {
+            hooks.push((
+                target_idx,
+                Interceptor {
+                    layer,
+                    kind,
+                    method,
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
 const INTERCEPTS: [&str; 8] = [
     "перед",
     "после",
@@ -436,8 +492,15 @@ impl Modules {
             return;
         };
         for m in list {
-            let Some(base_ref) = self.module_ref(&format!("{}.{}.{}", m.kind, m.object, m.module))
-            else {
+            if m.object.is_empty() && !crate::intercepts::intercepts(&m.text) {
+                continue;
+            }
+            let path = if m.object.is_empty() {
+                m.module.clone()
+            } else {
+                format!("{}.{}.{}", m.kind, m.object, m.module)
+            };
+            let Some(base_ref) = self.module_ref(&path) else {
                 continue;
             };
             let Some(base) = self.entry(base_ref) else {
@@ -723,6 +786,67 @@ impl Modules {
         Ok(inst)
     }
 
+    pub fn form_hooks(
+        &self,
+        module_name: &str,
+        base: &bsl_compiler::CompiledModule,
+        layers: &[(&str, &str, &bsl_compiler::CompiledModule, bool)],
+    ) -> std::result::Result<Vec<(u32, Interceptor)>, String> {
+        let text = match self
+            .module_ref(module_name)
+            .and_then(|m| self.entry(m))
+            .map(|e| &e.source)
+        {
+            Some(Source::Config(at)) => self.names.module_at(*at).map_or(&[][..], |s| s.text),
+            _ => &[][..],
+        };
+        let text = String::from_utf8_lossy(text);
+        let mut hooks: Vec<(u32, Interceptor)> = Vec::new();
+        for (at, &(extension, ext_text, module, safe)) in layers.iter().enumerate() {
+            if safe {
+                continue;
+            }
+            let before = hooks.len();
+            let mut note = |why: String| {
+                eprintln!("yellowcode: {module_name}: {why}: not called, as in 1C");
+                Ok(())
+            };
+            hooks_of(
+                base,
+                &text,
+                (extension, ext_text, module),
+                at,
+                &mut hooks,
+                &mut note,
+            )?;
+            let mut added = hooks.split_off(before);
+            let same: Vec<u32> = added.iter().map(|(_, x)| x.method).collect();
+            added.retain(|(m, x)| {
+                x.kind != InterceptKind::Replace
+                    || !hooks
+                        .iter()
+                        .any(|(n, y)| n == m && y.kind == InterceptKind::Replace)
+            });
+            for (k, code) in (0u32..).zip(module.methods.iter()) {
+                if let Some(Intercept::ChangeAndValidate(target)) = &code.intercept
+                    && base.method(target).is_some()
+                    && !added.iter().any(|(_, x)| x.method == k)
+                {
+                    let why = if same.contains(&k) {
+                        "метод уже изменён расширением, применённым раньше"
+                    } else {
+                        "изменяется другой текст метода, чем в модуле"
+                    };
+                    eprintln!(
+                        "yellowcode: {module_name}: расширение «{extension}», &ИзменениеИКонтроль(\"{target}\"): {why}: not called, as in 1C"
+                    );
+                }
+            }
+            hooks.append(&mut added);
+        }
+        Ok(hooks)
+    }
+
     pub(crate) fn attach_layers(
         &self,
         ex: &mut Execution,
@@ -768,44 +892,15 @@ impl Modules {
                     return Err(ex.error(unrestored_refusal(&name)));
                 }
             };
-            let layer = layers.len();
-            for (k, code) in compiled.methods.iter().enumerate() {
-                let Some(x_) = &code.intercept else {
-                    continue;
-                };
-                let (kind, target) = match x_ {
-                    Intercept::Before(t) => (InterceptKind::Before, t),
-                    Intercept::After(t) => (InterceptKind::After, t),
-                    Intercept::Around(t) => (InterceptKind::Around, t),
-                    Intercept::ChangeAndValidate(t) => (InterceptKind::Replace, t),
-                };
-                let Some((target_idx, _)) = inst.module().method(target) else {
-                    let why = format!(
-                        "расширение «{}» перехватывает метод {target}, которого нет в модуле",
-                        x.extension
-                    );
-                    return Err(self.layer_refusal(ex, m, &why));
-                };
-                if kind == InterceptKind::Replace
-                    && !crate::intercepts::unchanged_part_matches(
-                        &base_text,
-                        target,
-                        &x.text,
-                        &code.name.name,
-                    )
-                {
-                    continue;
-                }
-                let method = u32::try_from(k).map_err(|_| invalid_ref(l))?;
-                hooks.push((
-                    target_idx,
-                    Interceptor {
-                        layer,
-                        kind,
-                        method,
-                    },
-                ));
-            }
+            hooks_of(
+                inst.module(),
+                &base_text,
+                (&x.extension, &x.text, &compiled),
+                layers.len(),
+                &mut hooks,
+                &mut Err,
+            )
+            .map_err(|why| self.layer_refusal(ex, m, &why))?;
             let li = ex.instantiate(&compiled, same_context(ctx))?;
             layers.push(Layer { inst: li, safe });
         }

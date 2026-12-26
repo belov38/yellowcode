@@ -331,7 +331,7 @@ const FRAGMENT_ROWS: usize = 35;
 type PartialAsk = (usize, String, Vec<String>, usize);
 
 fn partial_collections(text: &str) -> Result<Vec<PartialAsk>, String> {
-    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
+    let doc = xml_tree::parse(text).map_err(|e| e.to_string())?;
     let Some(props) = doc
         .root_element()
         .children()
@@ -373,13 +373,73 @@ fn partial_collections(text: &str) -> Result<Vec<PartialAsk>, String> {
     Ok(out)
 }
 
+pub(crate) fn not_the_form_of_an_object(e: SessionError, answer: &[u8]) -> SessionError {
+    match &e {
+        SessionError::Object(ObjectError::Answer(AnswerError::Missing { field, .. }))
+            if field == crate::formdescr::NO_OBJECT => {}
+        _ => return e,
+    }
+    let text = xml::value_text(answer);
+    let Ok(doc) = xml_tree::parse(&text) else {
+        return e;
+    };
+    let named = |n: &Node, name: &str| n.is_element() && n.tag_name().name() == name;
+    let form = doc
+        .root_element()
+        .children()
+        .filter(|n| named(n, "name"))
+        .filter_map(|n| n.text())
+        .find(|n| n.contains(".Форма."))
+        .unwrap_or("the form opened")
+        .to_string();
+    let mut forms: Vec<(String, Vec<String>)> = Vec::new();
+    for pair in doc
+        .root_element()
+        .children()
+        .filter(|n| named(n, "props"))
+        .flat_map(|n| n.descendants())
+        .filter(|n| named(n, "pair"))
+    {
+        let part = |name: &str| pair.children().find(|n| named(n, name));
+        let (Some(key), Some(value)) = (part("Key"), part("Value")) else {
+            continue;
+        };
+        let kind = key
+            .attribute((crate::xml::NS_XSI, "type"))
+            .and_then(|t| t.split_once(':'))
+            .map_or("", |(_, t)| t);
+        let (Some(kind), Some(form)) = (kind.strip_prefix("EnumRef."), value.text()) else {
+            continue;
+        };
+        let kind = format!("{kind}.{}", key.text().unwrap_or(""));
+        match forms.iter_mut().find(|(f, _)| f == form) {
+            Some((_, kinds)) => kinds.push(kind),
+            None => forms.push((form.to_string(), vec![kind])),
+        }
+    }
+    let list = if forms.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = forms
+            .iter()
+            .map(|(f, kinds)| format!("{f} ({})", kinds.join(", ")))
+            .collect();
+        format!("; it opens other forms: {}", list.join("; "))
+    };
+    ObjectError::Shape(format!(
+        "{form} is not a form of an object: it has no main attribute of one{list}. Name the form of the object and the \
+parameters of its opening (`remote create --form … --param-json …`)"
+    ))
+    .into()
+}
+
 fn open_tag_len(n: Node) -> usize {
     let text = &n.document().input_text()[n.range()];
     text.find('>').map_or(0, |i| i + 1)
 }
 
 fn fragment_items(text: &str, asked: &[String]) -> Result<Vec<(String, String)>, String> {
-    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
+    let doc = xml_tree::parse(text).map_err(|e| e.to_string())?;
     let coll = doc
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "collection")

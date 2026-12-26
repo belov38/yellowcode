@@ -299,6 +299,7 @@ fn list_files(
     dir: &Path,
     images: &std::collections::HashSet<String>,
     restored_texts: &RestoredTexts,
+    with_xml: bool,
 ) -> crate::Result<Vec<ExportedFile>> {
     let mut found = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), String::new())];
@@ -314,8 +315,13 @@ fn list_files(
                 stack.push((entry.path(), format!("{rel}/")));
             } else {
                 let without_text = images.contains(&rel);
+                let is_template_payload = (rel.starts_with("CommonTemplates/")
+                    || rel.contains("/Templates/"))
+                    && rel.contains("/Ext/");
                 let part = if rel.ends_with(".bsl") || without_text {
                     "modules"
+                } else if with_xml && rel.ends_with(".xml") && !is_template_payload {
+                    "xml"
                 } else {
                     "templates"
                 };
@@ -353,7 +359,7 @@ pub fn export(cfg: Configuration, scope: &Scope, out: &Path) -> crate::Result<Ex
     reason = "the parts of one export: model, images, scope, module filter, restore, output"
 )]
 pub fn export_with_modules(
-    mut cfg: Configuration,
+    cfg: Configuration,
     images: &[ImageModule],
     scope: &Scope,
     modules: &[(String, ModuleKind)],
@@ -362,16 +368,37 @@ pub fn export_with_modules(
     out: &Path,
     err: &mut dyn Write,
 ) -> crate::Result<Exported> {
+    export_with_modules_and_xml(
+        cfg, images, scope, modules, elements, restore, false, out, err,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parts of one export: model, images, scope, module filter, restore, with_xml, output"
+)]
+pub fn export_with_modules_and_xml(
+    mut cfg: Configuration,
+    images: &[ImageModule],
+    scope: &Scope,
+    modules: &[(String, ModuleKind)],
+    elements: &[String],
+    restore: Option<&RestoreOptions>,
+    with_xml: bool,
+    out: &Path,
+    err: &mut dyn Write,
+) -> crate::Result<Exported> {
     check_output_dir(out)?;
     prune(&mut cfg, scope);
     restrict_to_modules(&mut cfg, modules, elements);
     normalize_names(&mut cfg)?;
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    dump(
-        &cfg,
-        out,
-        &DumpOptions::only(&[Part::Modules, Part::Templates]),
-    )?;
+    let dump_opts = if with_xml {
+        DumpOptions::only(&[Part::Objects, Part::Modules, Part::Templates, Part::Rights])
+    } else {
+        DumpOptions::only(&[Part::Modules, Part::Templates])
+    };
+    dump(&cfg, out, &dump_opts)?;
     for (file, source) in ordinary_form_modules(&cfg) {
         write_new(out, &file, source)?;
     }
@@ -408,7 +435,7 @@ pub fn export_with_modules(
         }
         image_files.insert(file);
     }
-    let files = list_files(out, &image_files, &restored_texts)?;
+    let files = list_files(out, &image_files, &restored_texts, with_xml)?;
     let modules = files
         .iter()
         .filter(|f| f.part == "modules" && f.restored != Some(true))
@@ -580,6 +607,24 @@ pub fn run_with_memory_limit(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> crate::Result<()> {
+    run_with_memory_limit_and_xml(src, scope, output, format, limit, restore, false, out, err)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the options of the `export` command line"
+)]
+pub fn run_with_memory_limit_and_xml(
+    src: PathBuf,
+    scope: ScopeArgs,
+    output: PathBuf,
+    format: Format,
+    limit: Option<String>,
+    restore: Option<RestoreOptions>,
+    with_xml: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> crate::Result<()> {
     check_output_dir(&output)?;
     let memory = source::OpenMemory::resolve(limit)?;
     let options = LoadOptions::default();
@@ -610,13 +655,14 @@ pub fn run_with_memory_limit(
     };
     let split = split_module_addresses(&cfg, &images, &scope)?;
     let resolved = Scope::resolve(&cfg, &split.args)?;
-    let exported = export_with_modules(
+    let exported = export_with_modules_and_xml(
         cfg,
         &images,
         &resolved,
         &split.modules,
         &split.elements,
         restore.as_ref(),
+        with_xml,
         &output,
         err,
     )

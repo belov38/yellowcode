@@ -1,8 +1,9 @@
 use super::codec::{InternalReader, InternalWriter, ValueCodec};
 use super::kind::{guid_text, parse_guid, type_by_guid, type_guid};
 use crate::typedesc::{
-    AllowedLength, AllowedSign, BinaryQualifiers, DateParts, DateQualifiers, NumberQualifiers,
-    StringQualifiers, TypeDescription, idx, new_type_description,
+    AllowedLength, AllowedSign, BinaryQualifiers, DateParts, DateQualifiers, NS_CONFIG,
+    NumberQualifiers, StringQualifiers, TypeDescription, UNKNOWN, idx, new_type_description,
+    with_type_sets,
 };
 use brace::Node;
 use bsl_vm::{Exception, Execution, ObjRef, TypeId, TypeIdx, Value};
@@ -40,13 +41,28 @@ impl ValueCodec for Description {
         let Some(td) = value.as_any().downcast_ref::<TypeDescription>() else {
             return Ok(None);
         };
-        writer.account(ex, (td.types().len() as u64 + 1) * size_of::<Node>() as u64)?;
+        let mut sets = set_guids(ex, td);
+        let (types, (number, string, date, binary)) = if sets.len() == td.sets().len() {
+            (td.written_types(), td.written_qualifiers())
+        } else {
+            sets.clear();
+            (td.types(), td.qualifiers())
+        };
+        let count = types.len().saturating_add(sets.len()).saturating_add(1);
+        writer.account(ex, count as u64 * size_of::<Node>() as u64)?;
         let mut pattern = Vec::new();
         pattern
-            .try_reserve_exact(td.types().len().saturating_add(1))
+            .try_reserve_exact(count)
             .map_err(|_| ex.out_of_memory())?;
         pattern.push(Node::str("Pattern"));
-        for &ty in td.types() {
+        let mut sets = sets.into_iter().peekable();
+        for &ty in types {
+            while let Some(set) =
+                sets.next_if(|set| type_guid(ex, ty).is_none_or(|of_type| *set < of_type))
+            {
+                writer.account(ex, 256)?;
+                pattern.push(set_node(&set));
+            }
             if ty == TypeId::UNDEFINED {
                 continue;
             }
@@ -56,7 +72,7 @@ impl ValueCodec for Description {
                 TypeId::NULL => vec![Node::str("L")],
                 TypeId::TYPE => vec![Node::str("T")],
                 TypeId::NUMBER => {
-                    let q = td.number();
+                    let q = number.unwrap_or_default();
                     if q == NumberQualifiers::default() {
                         vec![Node::str("N")]
                     } else {
@@ -69,16 +85,16 @@ impl ValueCodec for Description {
                     }
                 }
                 TypeId::STRING => {
-                    let q = td.string();
+                    let q = string.unwrap_or_default();
                     length_fields("S", q.length, q.allowed)
                 }
-                TypeId::DATE => match td.date().parts {
+                TypeId::DATE => match date.unwrap_or_default().parts {
                     DateParts::DateTime => vec![Node::str("D")],
                     DateParts::Date => vec![Node::str("D"), Node::str("D")],
                     DateParts::Time => vec![Node::str("D"), Node::str("T")],
                 },
                 _ if ty == TypeId::of_catalog(idx("BinaryData")) => {
-                    let q = td.binary();
+                    let q = binary.unwrap_or_default();
                     length_fields("R", q.length, q.allowed)
                 }
                 _ => {
@@ -89,6 +105,10 @@ impl ValueCodec for Description {
                 }
             };
             pattern.push(Node::List(fields));
+        }
+        for set in sets {
+            writer.account(ex, 256)?;
+            pattern.push(set_node(&set));
         }
         Ok(Some(vec![Node::List(pattern)]))
     }
@@ -122,6 +142,7 @@ impl ValueCodec for Description {
         let mut string = None;
         let mut date = None;
         let mut binary = None;
+        let mut sets = Vec::new();
         for entry in entries {
             let Some(fields) = entry.as_list() else {
                 return Err(reader.format_error(ex));
@@ -168,7 +189,13 @@ impl ValueCodec for Description {
                         .filter(|text| text.len() == 36)
                         .and_then(parse_guid)
                         .ok_or_else(|| reader.format_error(ex))?;
-                    type_by_guid(ex, &guid).ok_or_else(|| reader.format_error(ex))?
+                    match type_by_guid(ex, &guid) {
+                        Some(ty) => ty,
+                        None => {
+                            sets.push(set_by_guid(ex, &guid));
+                            continue;
+                        }
+                    }
                 }
                 _ => return Err(reader.format_error(ex)),
             };
@@ -176,15 +203,43 @@ impl ValueCodec for Description {
         }
         let n = types.len() as u64;
         ex.charge(n.saturating_mul(u64::from(n.max(1).ilog2()) + 1))?;
-        Ok(new_type_description(TypeDescription::new(
-            &types,
-            number,
-            string,
-            date,
-            binary,
-            ex.runtime(),
-        )))
+        Ok(new_type_description(with_type_sets(
+            ex,
+            types,
+            sets,
+            (number, string, date, binary),
+        )?))
     }
+}
+
+fn set_guids(ex: &Execution, td: &TypeDescription) -> Vec<[u8; 16]> {
+    if td.sets().is_empty() {
+        return Vec::new();
+    }
+    let app = ex.runtime().app();
+    let prefix = format!("{{{NS_CONFIG}}}");
+    let guid = |clark: &String| match clark.strip_prefix(UNKNOWN) {
+        Some(text) => parse_guid(text),
+        None => app
+            .serializer()?
+            .type_set_guid(clark.strip_prefix(&prefix)?),
+    };
+    let mut out: Vec<[u8; 16]> = td.sets().iter().filter_map(guid).collect();
+    out.sort_unstable();
+    out
+}
+
+fn set_by_guid(ex: &Execution, guid: &[u8; 16]) -> String {
+    let app = ex.runtime().app();
+    let known = app.serializer().and_then(|s| s.type_set_by_guid(guid));
+    match known {
+        Some(local) => format!("{{{NS_CONFIG}}}{local}"),
+        None => format!("{UNKNOWN}{}", guid_text(guid)),
+    }
+}
+
+fn set_node(guid: &[u8; 16]) -> Node {
+    Node::List(vec![Node::str("#"), Node::Atom(guid_text(guid))])
 }
 
 fn length_fields(tag: &str, length: u32, allowed: AllowedLength) -> Vec<Node> {

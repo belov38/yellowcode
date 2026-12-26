@@ -1,0 +1,73 @@
+exit 0
+--- stdout
+Применить правки модулей, макетов, ролей и объектов метаданных к .cf и записать новый .cf
+
+Usage: yellowcode config patch [OPTIONS] --from <DIR> <BASE.cf>
+
+Arguments:
+  <BASE.cf>  Исходный файл конфигурации (.cf)
+
+Options:
+      --from <DIR>              Каталог с правками в раскладке выгрузки XML 1С
+      --platform-build <BUILD>  Точная версия эмулируемой платформы (не режим совместимости конфигурации) [default: 8.5.1.1529]
+      --output <OUT.cf>         Путь к новому файлу .cf (не должен существовать)
+      --progress <MODE>         Ход работы в stderr: auto — строка на терминале, always — строки для журнала, never — без него (по умолчанию переменная YELLOWCODE_PROGRESS, иначе auto) [possible values: auto, always, never]
+      --dry-run                 Проверить каталог правок и показать планируемые изменения без записи файла
+      --format <FORMAT>         Формат вывода [default: text] [possible values: json, text]
+  -h, --help                    Print help
+
+Накладывает правки из каталога в раскладке выгрузки XML конфигуратора на исходный файл `.cf` и записывает новый файл `.cf` без пересборки нетронутых объектов (их сжатые байты копируются один в один). Исходный файл только читается; существующий `--output` не перезаписывается. После записи результат повторно открывается и проверяется.
+
+Поддерживаемая раскладка каталога `--from`:
+  Модули конфигурации:
+    Ext/ManagedApplicationModule.bsl
+    Ext/SessionModule.bsl
+    Ext/OrdinaryApplicationModule.bsl
+    Ext/ExternalConnectionModule.bsl
+
+  Модули объектов, команд, перерасчётов и форм:
+    CommonModules/<Имя>/Ext/Module.bsl
+    Documents/<Имя>/Ext/ObjectModule.bsl
+    Documents/<Имя>/Ext/ManagerModule.bsl
+    Catalogs/<Имя>/Ext/ObjectModule.bsl
+    Catalogs/<Имя>/Ext/ManagerModule.bsl
+    InformationRegisters/<Имя>/Ext/RecordSetModule.bsl
+    InformationRegisters/<Имя>/Ext/ManagerModule.bsl
+    AccumulationRegisters/<Имя>/Ext/RecordSetModule.bsl
+    Constants/<Имя>/Ext/ValueManagerModule.bsl
+    <Папка>/<Имя>/Commands/<Команда>/Ext/CommandModule.bsl
+    CalculationRegisters/<Имя>/Recalculations/<Перерасчёт>/Ext/RecordSetModule.bsl
+    CommonForms/<Форма>/Ext/Form/Module.bsl
+    <Папка>/<Имя>/Forms/<Форма>/Ext/Form/Module.bsl
+
+  Управляемые формы (определение формы + опционально модуль):
+    CommonForms/<Форма>/Ext/Form.xml (+ опционально Ext/Form/Module.bsl)
+    <Папка>/<Имя>/Forms/<Форма>/Ext/Form.xml (+ опционально Ext/Form/Module.bsl)
+
+  Макеты (СКД, табличные, текстовые, HTML, двоичные, макет оформления):
+    CommonTemplates/<Имя>/Ext/Template.* (и сопутствующие файлы в Ext/)
+    <Папка>/<Имя>/Templates/<Макет>/Ext/Template.*
+
+  Роли (обновление прав существующей роли и добавление новой роли):
+    Roles/<Имя>/Ext/Rights.xml       — обновить права существующей роли
+    Roles/<Имя>.xml                  — добавить новую роль (+ опционально Roles/<Имя>/Ext/Rights.xml)
+
+  Объекты метаданных (обновление свойств/реквизитов и добавление новых объектов из XML):
+    Catalogs/<Имя>.xml
+    Documents/<Имя>.xml
+    InformationRegisters/<Имя>.xml
+    AccumulationRegisters/<Имя>.xml
+    Enums/<Имя>.xml
+    Constants/<Имя>.xml
+    CommonModules/<Имя>.xml
+
+Примеры:
+  # Проверить правки без записи файла
+  yellowcode config patch base.cf --from edits --dry-run
+
+  # Собрать пропатченный .cf для «Сравнить, объединить с конфигурацией из файла...»
+  yellowcode config patch base.cf --from edits --output patched.cf
+
+  # Машиночитаемый отчёт в JSON
+  yellowcode config patch base.cf --from edits --output patched.cf --format json
+--- stderr

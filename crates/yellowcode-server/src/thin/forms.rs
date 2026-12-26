@@ -25,6 +25,7 @@ pub(super) struct FormAnswer {
     pub content_type: Option<String>,
     pub body: Vec<u8>,
     pub messages: bool,
+    pub written: Vec<String>,
 }
 
 impl FormsWorker {
@@ -86,7 +87,12 @@ pub(super) fn run(
                 } else {
                     forms.answer(app, &mut Ready(ex), &req.method, &req.path, &req.body)
                 };
+                let mut written = appobj::take_work_history(ex);
+                if !written.is_empty() && !super::configuration_right(ex, "SaveUserData")? {
+                    written.clear();
+                }
                 Ok(FormAnswer {
+                    written,
                     status: r.status,
                     content_type: r
                         .headers

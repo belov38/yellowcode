@@ -28,12 +28,16 @@ mod readonly;
 mod remote;
 mod scope;
 mod server;
+mod short_help;
 mod telemetry;
 
 pub const VERSION: &str = yellowcode_core::VERSION;
 
 const EXAMPLES: &str = "\
 Примеры:
+  # Найти обработчик в демоконфигурации https://yellowcode.dev/demo.cf
+  yellowcode config grep -F ПередЗаписью demo.cf
+
   # Показать справочники и документы конфигурации
   yellowcode config metadata tree configuration.cf --kind Справочник,Документ --depth 2 --format text
 
@@ -66,6 +70,11 @@ const EXAMPLES: &str = "\
 нужен ответ пользователя, 5 — у remote form: действие недоступно без пользователя; у yellowcode config grep, как у
 grep, 1 — нет совпадений, 2 — ошибка.
 
+Работайте с копией базы. Сверяйте итоги запросов с 1С, в том числе при отсутствии ошибок.
+YELLOWCODE_READONLY=1 запрещает перечисленные ниже операции. Открытие удалённой формы и формирование
+отчёта могут выполнить код конфигурации и изменить данные даже в этом режиме.
+
+Краткая справка: yellowcode <команда> -h
 Справка по команде: yellowcode <команда> --help";
 
 #[derive(Parser)]
@@ -119,7 +128,7 @@ enum Command {
     Ext(ext::Command),
     #[command(
         subcommand,
-        about = "Данные файловой информационной базы: запросы, таблицы, пользователи, HTTP-сервис",
+        about = "Данные файловой информационной базы: запросы, таблицы, пользователи, проверка файла, HTTP-сервис",
         after_help = ib::EXAMPLES
     )]
     Ib(ib::Command),
@@ -203,7 +212,7 @@ pub fn run_with_terminals(
 ) -> i32 {
     yellowcode_core::reason::install_panic_hook();
     let args: Vec<OsString> = args.into_iter().collect();
-    let parsed = cli_command()
+    let parsed = short_help::for_args(cli_command(), &args)
         .try_get_matches_from(&args)
         .and_then(|matches| {
             Cli::from_arg_matches(&matches)
@@ -460,6 +469,7 @@ fn run_parsed(
         }
     };
     let grep_command = matches!(cli.command, Some(Command::Config(config::Command::Grep(_))));
+    let mut deferred = None;
     let result = match cli.command {
         Some(Command::Open(args)) => {
             let explicit = matches.value_source("platform_build") == Some(ValueSource::CommandLine);
@@ -468,7 +478,21 @@ fn run_parsed(
         Some(Command::Config(command)) => config::run(command, &mut output, err),
         Some(Command::Ext(command)) => ext::run(command, &mut output).map(|()| 0),
         Some(Command::Ib(command)) => {
-            ib::run(command, cli.platform_build, input, &mut output, err, tty)
+            use yellowcode_core::service::query::Report;
+            let report = if stderr_terminal {
+                Report::AfterError(&mut deferred)
+            } else {
+                Report::Immediate
+            };
+            ib::run(
+                command,
+                cli.platform_build,
+                input,
+                &mut output,
+                err,
+                tty,
+                report,
+            )
         }
         Some(Command::Convert(args)) => {
             convert::run(args, &mut output, err, convert_trace.as_ref())
@@ -498,7 +522,7 @@ fn run_parsed(
     if let Some(reporter) = &reporter {
         reporter.stop();
     }
-    match result {
+    let code = match result {
         Ok(code) => {
             bak_report::end(report, code, None, err);
             convert_report::end(convert_trace, code, None, err);
@@ -535,5 +559,9 @@ fn run_parsed(
             }
             code
         }
+    };
+    if let Some(record) = deferred {
+        let _ = record.write(err);
     }
+    code
 }

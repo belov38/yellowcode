@@ -618,3 +618,89 @@ pub fn texts(ex: &mut Execution, v: &Value) -> Result<Option<Vec<CellText>>, Exc
     }
     Ok(Some(out))
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AreaTexts {
+    pub rows: Vec<Vec<String>>,
+}
+
+pub fn area_texts(
+    ex: &mut Execution,
+    v: &Value,
+) -> Result<Option<Result<AreaTexts, &'static str>>, Exception> {
+    let Some(range) = v
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<obj::Range>())
+    else {
+        return Ok(None);
+    };
+    let (sheet, a) = range.sheet_and_area();
+    let sheet = sheet.borrow();
+    let (top, bottom) = if a.has_rows() {
+        (a.top, a.bottom.saturating_add(1))
+    } else {
+        (0, sheet.height)
+    };
+    let (left, right) = if a.has_columns() {
+        (a.left, a.right.saturating_add(1))
+    } else {
+        (0, sheet.width())
+    };
+    let below = |m: &model::Merge| {
+        m.row
+            .is_some_and(|r| r.saturating_add(m.height) >= sheet.height)
+    };
+    if !a.has_rows() && sheet.merges.iter().any(below) {
+        return Ok(Some(Err("объединение ниже последней строки")));
+    }
+    let count = u64::from(bottom.saturating_sub(top));
+    ex.charge(count)?;
+    ex.reserve(count.saturating_mul(24))?;
+    let mut rows = Vec::new();
+    for r in top..bottom {
+        let mut row: Vec<String> = Vec::new();
+        let cells = sheet.rows.get(&r).map(|row| row.cells.range(left..right));
+        for (c, cell) in cells.into_iter().flatten() {
+            ex.charge(1)?;
+            let text = match cell_source_text(cell) {
+                Ok(t) => t,
+                Err(e) => return Ok(Some(Err(e))),
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if sheet.under_merge(r, *c) {
+                return Ok(Some(Err("текст ячейки под объединением")));
+            }
+            ex.reserve(text.len() as u64)?;
+            let at = usize::try_from(c - left).unwrap_or(usize::MAX);
+            row.resize(at, String::new());
+            row.push(text);
+        }
+        rows.push(row);
+    }
+    Ok(Some(Ok(AreaTexts { rows })))
+}
+
+fn cell_source_text(cell: &model::Cell) -> Result<String, &'static str> {
+    if cell.fmt.as_ref().is_some_and(|f| f.contains_value())
+        || cell.value.is_some()
+        || cell.raw_value.is_some()
+    {
+        return Err("ячейка со значением");
+    }
+    if cell.markup.is_some() || !cell.formatted.is_empty() {
+        return Err("ячейка с форматированной строкой");
+    }
+    if let Some(p) = &cell.parameter {
+        let text = cell.plain_text();
+        if cell.shown.is_some()
+            || cell.fill_type() != "Parameter"
+            || !(text.is_empty() || text == *p)
+        {
+            return Err("ячейка с параметром и текстом");
+        }
+        return Ok(p.clone());
+    }
+    Ok(cell.shown.clone().unwrap_or_else(|| cell.plain_text()))
+}

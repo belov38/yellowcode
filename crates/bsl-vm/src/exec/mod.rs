@@ -112,7 +112,7 @@ impl Execution {
     pub(crate) fn frame_flags(&self) -> ExecFlags {
         self.exec.frames.last().map_or(
             ExecFlags {
-                safe_mode: false,
+                safe_mode: self.caller_safe_mode,
                 privileged: self.opts.privileged,
             },
             Frame::mode_flags,

@@ -163,10 +163,16 @@ enum Stage {
     Refused,
 }
 
+struct UserTypes {
+    xml: String,
+    version: String,
+}
+
 pub struct ThinServer {
     process: Arc<RuntimeProcess>,
     model: Model,
     windows: Mutex<HashMap<Vec<String>, SharedWindow>>,
+    types_by_rights: Mutex<HashMap<Vec<bool>, Arc<UserTypes>>>,
     config: ThinConfig,
     instance_id: String,
     nobody: String,
@@ -512,10 +518,14 @@ impl ThinServer {
             Arc::clone(&sessions),
             Arc::clone(&pending),
         );
+        process
+            .application()
+            .set_module_ids(model.module_ids.clone());
         Ok(ThinServer {
             process,
             model,
             windows: Mutex::new(HashMap::new()),
+            types_by_rights: Mutex::default(),
             config,
             instance_id,
             nobody: wire::guid(&nobody),
@@ -705,6 +715,7 @@ impl ThinServer {
                 shown: &shown,
             }),
         );
+        let r = wire::survivable(&req.method, &req.path, query(req, "cmd"), r);
         let mut sessions = self.lock();
         if sessions.contains_key(&id) && self.process.session_number(handle).is_none() {
             sessions.remove(&id);
@@ -832,12 +843,19 @@ impl ThinServer {
                     None => refused(&format!("{method} {p}")),
                 }
             }
-            ("GET", "/e1cib/types") => match (&self.model.types_xml, self.types_view_differs(live))
-            {
-                (Ok(_), Some(name)) => refused(&format!(
-                    "типы конфигурации (types) для пользователя, чьё право просмотра {name} не такое, как у сеанса без пользователей"
-                )),
-                (Ok(t), None) => cached(xml(t.clone()), "public"),
+            ("GET", "/e1cib/types") => match (
+                &self.model.types_xml,
+                live.and_then(|l| self.types_of(l.handle)),
+            ) {
+                (Ok(_), Some(own)) => cached(xml(own.xml.clone()), "private"),
+                (Ok(t), None) => cached(
+                    xml(t.clone()),
+                    if self.process.has_users() {
+                        "private"
+                    } else {
+                        "public"
+                    },
+                ),
                 (Err(r), _) => refused(&format!("типы конфигурации (types): {r}")),
             },
             ("POST", "/e1cib/misc") if cmd == Some("gsQuery") => match live {
@@ -859,6 +877,10 @@ impl ThinServer {
             ("POST", "/e1cib/misc") if cmd == Some("startInfo") => match live {
                 Some(l) => self.start_info(req, l),
                 None => refused("стартовые параметры (misc?cmd=startInfo) вне сеанса"),
+            },
+            ("POST", "/e1cib/misc") if cmd == Some("writeIssues") => match live {
+                Some(_) => evlog::write_issues(&req.body),
+                None => refused("сообщения клиента о модулях вне сеанса"),
             },
             ("POST", "/e1cib/misc") if cmd == Some("writeLogEvent") => match live {
                 Some(l) => {
@@ -1441,6 +1463,10 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         };
         self.process.application().open_notifications(number);
         let m = &self.model;
+        let own_types = self.types_of(handle);
+        let types_version = own_types
+            .as_ref()
+            .map_or(m.types_hash.as_str(), |t| t.version.as_str());
         let (user_id, roles, cred_ans6, ticks) = match user {
             Some(r) => (
                 r.user.uuid.to_string(),
@@ -1475,7 +1501,7 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
             esc(&self.config.alias),
             esc(&self.config.locale),
             m.langs,
-            m.types_hash,
+            types_version,
             cv = m.confver,
             c = m.compat,
             modality = m.modality,
@@ -1603,11 +1629,12 @@ clientId=\"\" admin=\"true\"/>"
         )
     }
 
-    fn types_view_differs(&self, live: Option<&Live<'_>>) -> Option<String> {
-        let user = live
-            .filter(|_| self.process.has_users())
-            .and_then(|l| self.process.session_user(l.handle))
-            .filter(|u| !u.no_users)?;
+    fn types_of(&self, handle: SessionHandle) -> Option<Arc<UserTypes>> {
+        if !self.process.has_users() {
+            return None;
+        }
+        let user = self.process.session_user(handle).filter(|u| !u.no_users)?;
+        let common = self.model.types_xml.as_ref().ok()?;
         let app = self.process.application();
         let anonymous = appobj::SessionUser {
             uuid: Default::default(),
@@ -1628,13 +1655,29 @@ clientId=\"\" admin=\"true\"/>"
                     .collect()
             })
         };
-        let (a, b) = (views(base.as_deref()), views(own.as_deref()));
-        c.objects
-            .iter()
-            .filter(|o| model::is_ref_group_kind(o.kind))
-            .zip(a.iter().zip(&b))
-            .find(|(_, (x, y))| x != y)
-            .map(|(o, _)| format!("{}.{}", o.kind.as_str(), o.name))
+        let mine = views(own.as_deref());
+        if mine == views(base.as_deref()) {
+            return None;
+        }
+        let mut known = self
+            .types_by_rights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(t) = known.get(&mine) {
+            return Some(t.clone());
+        }
+        let xml = with_access(app, own.as_deref(), |access| {
+            model::types_with_access(common, c, &|o| (access.has)(&o.id.to_string(), "View"))
+        });
+        let made = Arc::new(UserTypes {
+            version: model::text_version(&xml),
+            xml,
+        });
+        if known.len() >= 64 {
+            known.clear();
+        }
+        known.insert(mine, made.clone());
+        Some(made)
     }
 
     fn desktop(&self, live: Option<&Live<'_>>, prefix: &str) -> Result<String, ResponseData> {
@@ -2025,6 +2068,7 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
 
     fn start_data(&self, live: Option<&Live<'_>>, w: &Window) -> Result<String, ResponseData> {
         let mut start = w.cmi_xml.replace(model::CONFVER_SLOT, &self.model.confver);
+        self.option_rows(live)?;
         let hidden = self.main_options(live, w)?;
         if w.shortcuts.hides(&hidden) {
             let full = w.shortcuts.xml(&std::collections::HashSet::new());
@@ -2268,18 +2312,10 @@ ibscm=\"{ibscm}\" ibscmr=\"true\" choi=\"{choi}\"/>"
 
     fn configuration_rights(&self, handle: SessionHandle) -> Result<(bool, bool), ResponseData> {
         let read = self.process.client_call(&self.context(), handle, |_, ex| {
-            let mut has = |right: &str| -> Result<bool, crate::process::ProcessError> {
-                let md = ex.global_property("Метаданные")?;
-                let mut args = [
-                    bsl_vm::Arg::Val(bsl_vm::Value::from(right)),
-                    bsl_vm::Arg::Val(md),
-                ];
-                Ok(matches!(
-                    ex.call_global("ПравоДоступа", &mut args)?,
-                    bsl_vm::Value::Bool(true)
-                ))
-            };
-            Ok((has("TechnicalSpecialistMode")?, has("SaveUserData")?))
+            Ok((
+                configuration_right(ex, "TechnicalSpecialistMode")?,
+                configuration_right(ex, "SaveUserData")?,
+            ))
         });
         read.map_err(|e| exception(e.status(), &e.to_string()))
     }
@@ -2293,6 +2329,30 @@ ibscm=\"{ibscm}\" ibscmr=\"true\" choi=\"{choi}\"/>"
             s.options = Some(o.clone());
         }
         Ok(o)
+    }
+
+    fn option_rows(&self, live: Option<&Live<'_>>) -> Result<(), ResponseData> {
+        let (Some(live), Ok(split)) = (live, &self.model.hiding_split) else {
+            return Ok(());
+        };
+        let names: Vec<String> = split.known.iter().map(|(n, _)| n.clone()).collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let read = self
+            .process
+            .client_call(&self.context(), live.handle, |_, ex| {
+                for name in &names {
+                    let mut args = [bsl_vm::Arg::Val(bsl_vm::Value::from(name.as_str()))];
+                    if let Err(e @ bsl_vm::Exception::Fatal(_)) =
+                        ex.call_global("ПолучитьФункциональнуюОпцию", &mut args)
+                    {
+                        return Err(e.into());
+                    }
+                }
+                Ok(())
+            });
+        read.map_err(|e| exception(e.status(), &e.to_string()))
     }
 
     fn options(&self, handle: SessionHandle) -> Result<Options, ResponseData> {
@@ -2309,6 +2369,7 @@ ibscm=\"{ibscm}\" ibscmr=\"true\" choi=\"{choi}\"/>"
         let names = self.model.options.clone();
         let read = self.process.client_call(&self.context(), handle, |_, ex| {
             let mut out = Vec::with_capacity(names.len());
+            appobj::read_options_without_rows(ex, true);
             for name in &names {
                 let mut args = [bsl_vm::Arg::Val(bsl_vm::Value::from(name.as_str()))];
                 out.push(
@@ -2943,6 +3004,22 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
         }
     }
 
+    fn add_written(&self, live: &Live<'_>, links: Vec<String>) {
+        if links.is_empty() {
+            return;
+        }
+        let user = self.history_user_uuid(Some(live));
+        let items: Vec<(String, onecd::DateTime, bool)> = self.process.with_execution(|_, ex| {
+            links
+                .into_iter()
+                .map(|l| (l, history::resolve_item_date(ex, None), false))
+                .collect()
+        });
+        if let Err(e) = history::write_items(self.process.application(), user, &items) {
+            eprintln!("yellowcode: work history of the written objects: {e}");
+        }
+    }
+
     fn add_history_items(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
         let added = history::parse_add_items(&req.body);
         if added.is_empty() {
@@ -2982,10 +3059,11 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             });
         match read {
             Ok(Ok(record)) => {
-                let items = record
-                    .and_then(|r| r.text)
-                    .and_then(|t| favorites::parse_stored(&t))
-                    .unwrap_or_default();
+                let text = record.and_then(|r| r.text).unwrap_or_default();
+                let items = favorites::parse_stored(&text).unwrap_or_else(|_| {
+                    eprintln!("yellowcode: the favorites kept for the user are not read");
+                    Vec::new()
+                });
                 if items.is_empty() {
                     xml(EMPTY_RESPONSE)
                 } else {
@@ -3007,6 +3085,18 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             .process
             .client_call(&self.context(), l.handle, |app, ex| {
                 let user = favorites_user(ex);
+                let key = favorites::OBJECT_KEY;
+                let kept = appobj::system_settings_record(app, key, "", &user);
+                let read = match kept.map(|r| r.map(|r| r.text)) {
+                    Ok(None) => true,
+                    Ok(Some(Some(text))) => favorites::parse_stored(&text).is_ok(),
+                    Ok(Some(None)) => appobj::system_settings_files(app, key, "", &user)
+                        .is_ok_and(|f| f.is_none()),
+                    Err(_) => false,
+                };
+                if !read {
+                    return Ok(Ok(None));
+                }
                 Ok(appobj::save_system_settings_text(
                     app,
                     ex,
@@ -3014,10 +3104,14 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
                     "",
                     &user,
                     &text,
-                ))
+                )
+                .map(Some))
             });
         match saved {
-            Ok(Ok(_)) => empty(200),
+            Ok(Ok(Some(_))) => empty(200),
+            Ok(Ok(None)) => {
+                refused("избранное не сохранено: прежнее не прочитано, сохранение удалило бы его")
+            }
             Ok(Err(e)) => refused(&format!("избранное: {e}")),
             Err(e) => refused(&format!("избранное: {e}")),
         }
@@ -3299,13 +3393,17 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
             body: req.body.clone(),
             functions_menu,
         };
-        match forms::run(
+        let mut done = forms::run(
             &jobs,
             Arc::clone(&self.process),
             self.context(),
             live.handle,
             request,
-        ) {
+        );
+        if let Ok(a) = &mut done {
+            self.add_written(live, std::mem::take(&mut a.written));
+        }
+        match done {
             Ok(a) if a.status == 501 => {
                 let what = String::from_utf8_lossy(&a.body);
                 let what = what
@@ -3320,7 +3418,8 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
                     && matches!(cmd, Some("call" | "synchException" | "query"))
                 {
                     eprintln!("yellowcode: refused (501 answered as 400): {what}");
-                    wire::refused_going_on(what, standard_method(&req.body))
+                    let standard = cmd == Some("query") || standard_method(&req.body);
+                    wire::refused_going_on(what, standard)
                 } else {
                     refused(what)
                 }
@@ -3559,6 +3658,41 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                             } else {
                                 bsl_vm::Arg::Place(bsl_vm::Place::temp(v))
                             });
+                            continue;
+                        }
+                        w::CallParam::SettingsComposer(xml) => {
+                            if !*by_val {
+                                return Ok(Called::Refused(format!(
+                                    "компоновщик настроек в параметре {} серверного вызова не по значению",
+                                    i + 1
+                                )));
+                            }
+                            match form_host::proto::composer_of_call_param(ex, xml) {
+                                Ok(v) => args.push(bsl_vm::Arg::Val(v)),
+                                Err(e) => {
+                                    return Ok(Called::Refused(format!(
+                                        "компоновщик настроек параметра серверного вызова: {e}"
+                                    )));
+                                }
+                            }
+                            continue;
+                        }
+                        w::CallParam::FormData(xml) => {
+                            if !*by_val {
+                                return Ok(Called::Refused(format!(
+                                    "данные формы в параметре {} серверного вызова не по значению",
+                                    i + 1
+                                )));
+                            }
+                            let config = &app.model().config;
+                            match form_host::proto::form_data_of_call_param(ex, config, xml) {
+                                Ok(v) => args.push(bsl_vm::Arg::Val(v)),
+                                Err(e) => {
+                                    return Ok(Called::Refused(format!(
+                                        "данные формы параметра серверного вызова: {e}"
+                                    )));
+                                }
+                            }
                             continue;
                         }
                         w::CallParam::Value(p) => p,
@@ -4525,6 +4659,14 @@ impl appobj::ParamsSource for BaseParams {
     }
 }
 
+struct UnreadParams(String);
+
+impl appobj::ParamsSource for UnreadParams {
+    fn read(&self, _name: &str) -> Result<Option<Vec<u8>>, String> {
+        Err(self.0.clone())
+    }
+}
+
 pub fn open_process(
     base: &yellowcode_core::service::thin::FileBase,
     alias: &str,
@@ -4624,7 +4766,7 @@ pub fn open_process_at(
                 Ok(p) => Some(Arc::new(p)),
                 Err(e) => {
                     eprintln!("yellowcode: PARAMS table is not read for params_source: {e}");
-                    None
+                    Some(Arc::new(UnreadParams(e.to_string())))
                 }
             },
             password_policies: base.password_policy_rows(),
@@ -4691,12 +4833,6 @@ pub fn open_process_at(
         .map(Arc::new)
         .map_err(|e| format!("cannot open the application: {e}"))?;
     if let Some(sink) = separating {
-        if process.has_users() {
-            return Err(
-                "the users of a base with data separation are not served (only a base without users was observed)"
-                    .to_owned(),
-            );
-        }
         let separators = process
             .with_execution(appobj::separators_conditionally_off)
             .map_err(|why| format!("the data separation of the base is not served: {why}"))?;
@@ -4996,6 +5132,15 @@ fn xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(inner)
 }
 
+fn char_reference(ent: &str) -> Option<char> {
+    let n = ent.strip_prefix('#')?;
+    let code = match n.strip_prefix('x') {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => n.parse().ok()?,
+    };
+    char::from_u32(code)
+}
+
 fn unescape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -5008,6 +5153,7 @@ fn unescape_xml(s: &str) -> String {
                 "gt" => out.push('>'),
                 "quot" => out.push('"'),
                 "apos" => out.push('\''),
+                _ if char_reference(ent).is_some() => out.extend(char_reference(ent)),
                 _ => {
                     out.push('&');
                     out.push_str(ent);
@@ -5215,4 +5361,19 @@ fn constant_open(config: &md_model::Configuration, link: &str) -> bool {
             Some(md_model::Value::Bool(false))
         ),
     }
+}
+
+fn configuration_right(
+    ex: &mut bsl_vm::Execution,
+    right: &str,
+) -> Result<bool, crate::process::ProcessError> {
+    let md = ex.global_property("Метаданные")?;
+    let mut args = [
+        bsl_vm::Arg::Val(bsl_vm::Value::from(right)),
+        bsl_vm::Arg::Val(md),
+    ];
+    Ok(matches!(
+        ex.call_global("ПравоДоступа", &mut args)?,
+        bsl_vm::Value::Bool(true)
+    ))
 }

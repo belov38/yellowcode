@@ -80,12 +80,23 @@ pub fn run(
     err: &mut dyn Write,
     tty: bool,
 ) -> crate::Result<i32> {
+    run_with_report(args, out, err, tty, super::query::Report::Immediate)
+}
+
+pub fn run_with_report(
+    args: Request,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    tty: bool,
+    report: super::query::Report<'_>,
+) -> crate::Result<i32> {
     args.check()?;
     let (memory, reserve) = args.memory.resolve()?;
-    super::query::recorded(
+    super::query::recorded_with_report(
         super::control::CliMemory::new(memory, reserve),
         out,
         err,
+        report,
         |out, err, memory, diagnostic| run_with_memory(args, out, err, tty, memory, diagnostic),
     )
 }

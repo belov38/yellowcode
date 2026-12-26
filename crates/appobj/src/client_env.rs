@@ -83,6 +83,13 @@ impl HostObject for ServerObject {
                 bsl_stdlib::api::system_enum_value("ClientApplicationInterfaceVariant", variant)
                     .ok_or_else(|| self.refuse(ru).into())
             }
+            (Kind::ClientApplication, _, true)
+                if ru == "ТипПриложения"
+                    && call_ctx(ex).is_some_and(|c| c.sess.app() == AppKind::ThinClient) =>
+            {
+                bsl_stdlib::api::system_enum_value("ClientApplicationType", "ThinClient")
+                    .ok_or_else(|| self.refuse(ru).into())
+            }
             (Kind::BinaryDataStorage, "GetBinaryDataStorageAvailability", true) => {
                 Ok(Value::Bool(false))
             }

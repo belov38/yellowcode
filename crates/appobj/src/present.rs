@@ -1,4 +1,5 @@
 use crate::Application;
+use crate::events::{Event, Owner, Param};
 use crate::model::{ObjDef, ObjId, ObjKind, StdAttr};
 use crate::objects::ObjectInstance;
 use crate::read::{ReadRow, field_index, read_object_row};
@@ -8,6 +9,8 @@ use crate::values::text::broken_ref_text;
 use bsl_prim::Str;
 use bsl_vm::{Arg, CallError, CallResult, Execution, ModuleInstanceRef, Place, Value};
 use ibschema::values::RefId;
+use query_exec::MissingPresentation;
+use query_ir::QStr;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -22,6 +25,7 @@ pub const HANDLER_WEIGHT: u32 = 208;
 pub(crate) struct PresentationCache {
     done: HashMap<RefValue, Vec<u16>>,
     fields: HashMap<ObjId, FieldsInfo>,
+    subscribed: HashMap<ObjId, (bool, bool)>,
 }
 
 #[derive(Clone)]
@@ -68,7 +72,7 @@ pub fn ref_presentation(ex: &mut Execution, app: &Application, r: RefValue) -> C
     if !row.found {
         return Ok(broken(app, r));
     }
-    present_row(ex, app, r.obj, Some(r), &row)
+    present_of(ex, app, r.obj, Some(r), &Of::Row(row))
 }
 
 pub(crate) fn query_presentation(
@@ -80,7 +84,7 @@ pub(crate) fn query_presentation(
     if !row.found {
         return Ok(broken(app, r));
     }
-    present_row(ex, app, r.obj, None, &row)
+    present_of(ex, app, r.obj, None, &Of::Row(row))
 }
 
 pub fn object_presentation(
@@ -88,7 +92,7 @@ pub fn object_presentation(
     app: &Application,
     o: &ObjectInstance,
 ) -> CallResult<Str> {
-    let (obj, _, row) = o.presentation_parts();
+    let obj = o.obj;
     let def = app.model().obj(obj);
     if matches!(def.kind, ObjKind::DataProcessor | ObjKind::Report) {
         let lang = ex.script_variant();
@@ -101,7 +105,7 @@ pub fn object_presentation(
             format!("{}{object}.{}", def.kind.name(lang), def.name).as_str(),
         ));
     }
-    present_row(ex, app, obj, None, &row)
+    present_of(ex, app, obj, None, &Of::Object(o))
 }
 
 fn broken(app: &Application, r: RefValue) -> Str {
@@ -113,15 +117,48 @@ fn broken(app: &Application, r: RefValue) -> Str {
     Str::from(broken_ref_text(no, &r.id).as_str())
 }
 
-fn present_row(
+pub fn stops(e: &bsl_vm::Exception) -> bool {
+    use bsl_vm::FatalKind as K;
+    let info = match e {
+        bsl_vm::Exception::Catchable(info) => info,
+        bsl_vm::Exception::Fatal(f) => {
+            return match f.kind {
+                K::Cancelled | K::Budget | K::Memory | K::StackOverflow => true,
+                K::ModuleInit | K::Internal | K::Later { .. } => false,
+            };
+        }
+    };
+    let mut at = Some(info);
+    while let Some(i) = at {
+        let text = i.description.to_string_lossy();
+        if text.contains("Не реализовано в реплике")
+            || text.contains("Not implemented in the replica")
+            || text.starts_with("internal:")
+        {
+            return false;
+        }
+        at = i.cause.as_ref();
+    }
+    true
+}
+
+pub(crate) fn of_event(ex: &mut Execution, v: &Value) -> CallResult<String> {
+    match ex.present(v) {
+        Ok(s) => Ok(s.to_string_lossy()),
+        Err(e) if stops(&e) => Err(CallError::Exc(e)),
+        Err(_) => Ok(String::new()),
+    }
+}
+
+fn present_of(
     ex: &mut Execution,
     app: &Application,
     obj: ObjId,
     key: Option<RefValue>,
-    row: &Rc<ReadRow>,
+    of: &Of<'_>,
 ) -> CallResult<Str> {
     let Some(handler) = handler_of(ex, app, obj)? else {
-        return standard(ex, app, obj, row);
+        return standard(ex, app, obj, of);
     };
     if let Some(k) = key
         && let Some(c) = cache(ex)
@@ -129,7 +166,7 @@ fn present_row(
     {
         return Ok(Str::from_units(s));
     }
-    let r = run_handler(ex, app, obj, row, &handler);
+    let r = run_handler(ex, app, obj, of, &handler);
     if let Some(k) = key
         && let Some(c) = cache(ex)
         && let Ok(s) = &r
@@ -140,9 +177,53 @@ fn present_row(
 }
 
 struct Handler {
-    module: bsl_vm::ModuleRef,
+    module: Option<bsl_vm::ModuleRef>,
     present: Option<String>,
     fields: Option<String>,
+    subscribed_present: bool,
+    subscribed_fields: bool,
+}
+
+impl Handler {
+    fn presents(&self) -> bool {
+        self.present.is_some() || self.subscribed_present
+    }
+}
+
+fn subscribed(ex: &mut Execution, app: &Application, obj: ObjId) -> (bool, bool) {
+    if let Some(found) = cache(ex).and_then(|c| c.subscribed.get(&obj).copied()) {
+        return found;
+    }
+    let def = app.model().obj(obj);
+    let to = |event| crate::events::has_subscription(app, def, "Manager", event);
+    let found = (
+        to(Event::PresentationGetProcessing),
+        to(Event::PresentationFieldsGetProcessing),
+    );
+    if let Some(c) = cache(ex) {
+        c.subscribed.insert(obj, found);
+    }
+    found
+}
+
+fn run_subscriptions(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+    event: Event,
+    params: &[Param],
+) -> CallResult<()> {
+    let shared = app.arc().ok_or_else(|| {
+        bsl_vm::HostError::text("internal: the application", "internal: the application")
+    })?;
+    let owner = Owner {
+        app,
+        def: app.model().obj(obj),
+        module: None,
+        source: crate::managers::of_object(&shared, ex, obj).map_err(CallError::Exc)?,
+        category: "Manager",
+    };
+    crate::events::run_for(ex, &owner, event, params, None).map(|_| ())
 }
 
 pub(crate) fn has_handler(ex: &mut Execution, app: &Application, obj: ObjId) -> bool {
@@ -161,30 +242,31 @@ fn handler_of(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResult<O
         )
         .into());
     }
-    let Some(module) = app
+    let (subscribed_present, subscribed_fields) = subscribed(ex, app, obj);
+    let module = app
         .modules()
-        .of_object(obj, md_model::ModuleKind::ManagerModule)
-    else {
-        return Ok(None);
-    };
-    let compiled = app
-        .modules()
-        .compiled_or_fatal(module, ex.lang())
-        .map_err(CallError::Exc)?;
-    let find = |names: [&str; 2]| {
-        names
-            .iter()
-            .find_map(|n| compiled.method(n).map(|(_, m)| m.name.name.to_string()))
-    };
-    let present = find([PRESENT_HANDLER, PRESENT_HANDLER_EN]);
-    let fields = find([FIELDS_HANDLER, FIELDS_HANDLER_EN]);
-    if present.is_none() && fields.is_none() {
-        return Ok(None);
+        .of_object(obj, md_model::ModuleKind::ManagerModule);
+    let (mut present, mut fields) = (None, None);
+    if let Some(module) = module {
+        let compiled = app
+            .modules()
+            .compiled_or_fatal(module, ex.lang())
+            .map_err(CallError::Exc)?;
+        let find = |names: [&str; 2]| {
+            names
+                .iter()
+                .find_map(|n| compiled.method(n).map(|(_, m)| m.name.name.to_string()))
+        };
+        present = find([PRESENT_HANDLER, PRESENT_HANDLER_EN]);
+        fields = find([FIELDS_HANDLER, FIELDS_HANDLER_EN]);
     }
-    Ok(Some(Handler {
+    let any = present.is_some() || fields.is_some() || subscribed_present || subscribed_fields;
+    Ok(any.then_some(Handler {
         module,
         present,
         fields,
+        subscribed_present,
+        subscribed_fields,
     }))
 }
 
@@ -230,27 +312,77 @@ pub(crate) fn query_presentation_missing(
     ex: &mut Execution,
     app: &Application,
     r: RefValue,
-) -> CallResult<Option<Str>> {
+) -> CallResult<Option<MissingPresentation>> {
     let Some(handler) = handler_of(ex, app, r.obj)? else {
         return Ok(None);
     };
-    if handler.present.is_none() {
+    let inst = handler
+        .module
+        .map(|m| app.instance_in_call(ex, m).map_err(CallError::Exc))
+        .transpose()?;
+    if handler.fields.is_some() || handler.subscribed_fields {
+        let names = data_fields(ex, app, r.obj, inst.as_ref(), &handler)?.names;
+        let def = app.model().obj(r.obj);
+        let reference = |n: &String| {
+            (field_index(def, n).and_then(|i| def.fields.get(i)))
+                .is_some_and(|f| f.std == Some(StdAttr::Ref))
+        };
+        if names.first().is_some_and(|n| !reference(n)) {
+            return Ok(Some(match names.iter().any(reference) {
+                true => MissingPresentation::NullBesideReference {
+                    is_null: app.modules().compat() >= bsl_prim::CompatMode::Version(8, 3, 13),
+                },
+                false => MissingPresentation::Null,
+            }));
+        }
+    }
+    if !handler.presents() {
         return Ok(None);
     }
-    let row = read_object_row(ex, app, r)?;
-    run_present(ex, app, r.obj, &row, &handler, true)
+    Ok(run_present(ex, app, r.obj, &Of::Missing(r), &handler)?
+        .map(|s| MissingPresentation::Text(QStr::from_str(&s.to_string_lossy()))))
 }
 
 fn run_handler(
     ex: &mut Execution,
     app: &Application,
     obj: ObjId,
-    row: &Rc<ReadRow>,
+    of: &Of<'_>,
     h: &Handler,
 ) -> CallResult<Str> {
-    match run_present(ex, app, obj, row, h, false)? {
+    match run_present(ex, app, obj, of, h)? {
         Some(s) => Ok(s),
-        None => standard(ex, app, obj, row),
+        None => standard(ex, app, obj, of),
+    }
+}
+
+enum Of<'a> {
+    Row(Rc<ReadRow>),
+    Object(&'a ObjectInstance),
+    Missing(RefValue),
+}
+
+fn is_ref(app: &Application, obj: ObjId, i: usize) -> bool {
+    app.model().obj(obj).fields.get(i).and_then(|f| f.std) == Some(StdAttr::Ref)
+}
+
+impl Of<'_> {
+    fn value(
+        &self,
+        ex: &mut Execution,
+        app: &Application,
+        obj: ObjId,
+        i: usize,
+    ) -> CallResult<Value> {
+        match self {
+            Of::Row(row) => row.value(ex, app, obj, i),
+            Of::Object(o) if is_ref(app, obj, i) && o.state.borrow().r.is_none() => {
+                Ok(Value::Undefined)
+            }
+            Of::Object(o) => o.attr(ex, i),
+            Of::Missing(r) if is_ref(app, obj, i) => Ok(crate::values::refs::ref_value(app, *r)?),
+            Of::Missing(_) => Ok(Value::Null),
+        }
     }
 }
 
@@ -258,25 +390,34 @@ fn run_present(
     ex: &mut Execution,
     app: &Application,
     obj: ObjId,
-    row: &Rc<ReadRow>,
+    of: &Of<'_>,
     h: &Handler,
-    missing: bool,
 ) -> CallResult<Option<Str>> {
-    let inst = app.instance_in_call(ex, h.module).map_err(CallError::Exc)?;
-    let info = data_fields(ex, app, obj, &inst, h)?;
-    let Some(present) = &h.present else {
-        return Ok((!info.standard).then(|| Str::from("<>")));
-    };
-    let names = info.names;
+    let inst = h
+        .module
+        .map(|m| app.instance_in_call(ex, m).map_err(CallError::Exc))
+        .transpose()?;
+    let info = data_fields(ex, app, obj, inst.as_ref(), h)?;
     let def = app.model().obj(obj);
+    if !h.presents() {
+        if info.standard {
+            return Ok(None);
+        }
+        if !matches!(def.kind, ObjKind::Document) {
+            return Ok(Some(Str::from("<>")));
+        }
+        return match of {
+            Of::Row(_) | Of::Object(_) => {
+                document_of_fields(ex, app, obj, of, &info.names).map(Some)
+            }
+            Of::Missing(_) => Ok(None),
+        };
+    }
+    let names = info.names;
     let mut data: Vec<(&str, Value)> = Vec::with_capacity(names.len());
     for n in &names {
         if let Some(i) = field_index(def, n) {
-            let value = if missing && def.fields.get(i).and_then(|f| f.std) != Some(StdAttr::Ref) {
-                Value::Null
-            } else {
-                row.value(ex, app, obj, i)?
-            };
+            let value = of.value(ex, app, obj, i)?;
             data.push((n.as_str(), value));
         }
     }
@@ -287,8 +428,22 @@ fn run_present(
         Arg::Place(presentation.clone()),
         Arg::Place(standard.clone()),
     ];
-    ex.call_weighted(&inst, present, &mut args, HANDLER_WEIGHT)
-        .map_err(CallError::Exc)?;
+    let shown = args.first().and_then(|a| match a {
+        Arg::Val(v) => Some(v.clone()),
+        Arg::Place(_) | Arg::Omitted => None,
+    });
+    if let (Some(inst), Some(present)) = (&inst, &h.present) {
+        ex.call_weighted(inst, present, &mut args, HANDLER_WEIGHT)
+            .map_err(CallError::Exc)?;
+    }
+    if h.subscribed_present {
+        let params = [
+            Param::Val(shown.unwrap_or(Value::Undefined)),
+            Param::Ref(presentation.clone()),
+            Param::Ref(standard.clone()),
+        ];
+        run_subscriptions(ex, app, obj, Event::PresentationGetProcessing, &params)?;
+    }
     if matches!(standard.temp_value(), Some(Value::Bool(false))) {
         return match presentation.temp_value() {
             Some(Value::String(s)) => Ok(Some(s)),
@@ -299,11 +454,44 @@ fn run_present(
     Ok(None)
 }
 
+fn document_of_fields(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+    of: &Of<'_>,
+    names: &[String],
+) -> CallResult<Str> {
+    let def = app.model().obj(obj);
+    let mut read = |a: StdAttr| -> CallResult<String> {
+        let at = names
+            .iter()
+            .filter_map(|n| field_index(def, n))
+            .find(|i| def.fields.get(*i).and_then(|f| f.std) == Some(a));
+        let Some(i) = at else {
+            return Ok(String::new());
+        };
+        let v = of.value(ex, app, obj, i)?;
+        let text = match a {
+            StdAttr::Date => date_text(ex, app, obj, &v)?,
+            _ => ex.present(&v).map_err(CallError::Exc)?,
+        };
+        Ok(text.to_string_lossy())
+    };
+    let number = if numbered(def) {
+        Some(read(StdAttr::Number)?)
+    } else {
+        None
+    };
+    let date = read(StdAttr::Date)?;
+    let text = numbered_text(&title(app, obj), number.as_deref(), &date);
+    Ok(Str::from(text.as_str()))
+}
+
 fn data_fields(
     ex: &mut Execution,
     app: &Application,
     obj: ObjId,
-    inst: &ModuleInstanceRef,
+    inst: Option<&ModuleInstanceRef>,
     h: &Handler,
 ) -> CallResult<FieldsInfo> {
     let default = FieldsInfo {
@@ -312,9 +500,9 @@ fn data_fields(
             .collect(),
         standard: true,
     };
-    let Some(name) = &h.fields else {
+    if h.fields.is_none() && !h.subscribed_fields {
         return Ok(default);
-    };
+    }
     if let Some(f) = cache(ex).and_then(|c| c.fields.get(&obj).cloned()) {
         return Ok(f);
     }
@@ -323,9 +511,29 @@ fn data_fields(
     }
     let fields = Place::temp(bsl_stdlib::new_array(Vec::new()));
     let standard = Place::temp(Value::Bool(true));
-    let mut args = [Arg::Place(fields.clone()), Arg::Place(standard.clone())];
-    match ex.call_weighted(inst, name, &mut args, HANDLER_WEIGHT) {
-        Ok(_) => {}
+    let mut ran = Ok(());
+    if let (Some(inst), Some(name)) = (inst, &h.fields) {
+        let mut args = [Arg::Place(fields.clone()), Arg::Place(standard.clone())];
+        ran = ex
+            .call_weighted(inst, name, &mut args, HANDLER_WEIGHT)
+            .map(|_| ());
+    }
+    if ran.is_ok() && h.subscribed_fields {
+        let params = [Param::Ref(fields.clone()), Param::Ref(standard.clone())];
+        ran = match run_subscriptions(
+            ex,
+            app,
+            obj,
+            Event::PresentationFieldsGetProcessing,
+            &params,
+        ) {
+            Ok(()) => Ok(()),
+            Err(CallError::Exc(e)) => Err(e),
+            Err(CallError::Host(e)) => Err(ex.error(e)),
+        };
+    }
+    match ran {
+        Ok(()) => {}
         Err(bsl_vm::Exception::Catchable(_)) => return Ok(default),
         Err(e) => {
             if let Some(c) = cache(ex) {
@@ -361,68 +569,95 @@ fn data_fields(
 }
 
 fn standard_fields(def: &ObjDef) -> Vec<String> {
-    let has = |a: StdAttr| def.fields.iter().any(|f| f.std == Some(a));
-    let name = |a: StdAttr| a.names().0.to_string();
-    if has(StdAttr::Description) || has(StdAttr::Code) {
-        let attr =
-            if def.behavior.present_by_code && has(StdAttr::Code) || !has(StdAttr::Description) {
-                StdAttr::Code
-            } else {
-                StdAttr::Description
-            };
-        return vec![name(attr)];
+    let has = |a: StdAttr| {
+        def.fields.iter().any(|f| f.std == Some(a))
+            && (a != StdAttr::Number || numbered(def))
+            && (a != StdAttr::Description || named(def))
+    };
+    let mut out = Vec::new();
+    if has(StdAttr::Date) {
+        out.extend([StdAttr::Number, StdAttr::Date]);
+        out.extend((def.kind == ObjKind::Task).then_some(StdAttr::Description));
+    } else {
+        out.push(coded_attr(def));
     }
-    if has(StdAttr::Number) && has(StdAttr::Date) {
-        return vec![name(StdAttr::Number), name(StdAttr::Date)];
-    }
-    Vec::new()
+    out.into_iter()
+        .filter(|a| has(*a))
+        .map(|a| a.names().0.to_string())
+        .collect()
 }
 
-fn standard(ex: &mut Execution, app: &Application, obj: ObjId, row: &ReadRow) -> CallResult<Str> {
+pub(crate) fn coded_attr(def: &ObjDef) -> StdAttr {
+    if def.behavior.present_by_code {
+        StdAttr::Code
+    } else {
+        StdAttr::Description
+    }
+}
+
+pub(crate) fn coded_text(text: Str) -> Str {
+    if text.to_string_lossy().trim().is_empty() {
+        Str::from("<>")
+    } else {
+        text
+    }
+}
+
+pub(crate) fn numbered(def: &ObjDef) -> bool {
+    def.behavior.number_length > 0
+}
+
+fn named(def: &ObjDef) -> bool {
+    def.behavior.description_length > 0
+}
+
+pub(crate) fn numbered_text(head: &str, number: Option<&str>, date: &str) -> String {
+    match number {
+        Some(n) => format!("{head} {} от {date}", n.trim()),
+        None => format!("{head} от {date}"),
+    }
+}
+
+pub(crate) fn title(app: &Application, obj: ObjId) -> String {
     let def = app.model().obj(obj);
-    let attr = |ex: &mut Execution, a: StdAttr| -> CallResult<Option<Str>> {
+    let lang = &app.model().lang_code;
+    crate::types::localized(&def.object_presentation, lang).map_or_else(
+        || strict_synonym(&def.synonym, &def.name, lang),
+        str::to_string,
+    )
+}
+
+fn standard(ex: &mut Execution, app: &Application, obj: ObjId, of: &Of<'_>) -> CallResult<Str> {
+    let def = app.model().obj(obj);
+    let field = |ex: &mut Execution, a: StdAttr| -> CallResult<Option<Value>> {
         match def.fields.iter().position(|f| f.std == Some(a)) {
-            Some(i) => {
-                let v = row.value(ex, app, obj, i)?;
-                Ok(Some(ex.present(&v).map_err(CallError::Exc)?))
-            }
+            Some(i) => of.value(ex, app, obj, i).map(Some),
             None => Ok(None),
         }
     };
-    let fields = standard_fields(def);
-    let has_number = fields.len() == 2;
-    if has_number {
-        let number = attr(ex, StdAttr::Number)?.unwrap_or_default();
-        let date = match def.fields.iter().position(|f| f.std == Some(StdAttr::Date)) {
-            Some(i) => {
-                let v = row.value(ex, app, obj, i)?;
-                date_text(ex, app, obj, &v)?
+    let text = |ex: &mut Execution, a: StdAttr| -> CallResult<Option<Str>> {
+        match field(ex, a)? {
+            Some(v) => ex.present(&v).map(Some).map_err(CallError::Exc),
+            None => Ok(None),
+        }
+    };
+    if let Some(date) = field(ex, StdAttr::Date)? {
+        let date = date_text(ex, app, obj, &date)?.to_string_lossy();
+        let number = text(ex, StdAttr::Number)?
+            .filter(|_| numbered(def))
+            .map(|s| s.to_string_lossy());
+        let name = match def.kind {
+            ObjKind::Task if named(def) => {
+                text(ex, StdAttr::Description)?.map(|s| s.to_string_lossy())
             }
-            None => Str::default(),
+            _ => None,
         };
-        let lang = &app.model().lang_code;
-        let title = crate::types::localized(&def.object_presentation, lang).map_or_else(
-            || strict_synonym(&def.synonym, &def.name, lang),
-            str::to_string,
-        );
-        let text = format!(
-            "{title} {} от {}",
-            number.to_string_lossy().trim_end_matches(' '),
-            date.to_string_lossy()
-        );
-        return Ok(Str::from(text.as_str()));
+        let head = name.unwrap_or_else(|| title(app, obj));
+        return Ok(Str::from(
+            numbered_text(&head, number.as_deref(), &date).as_str(),
+        ));
     }
-    match fields.first().map(String::as_str) {
-        Some(n) if n == StdAttr::Code.names().0 => {
-            let code = attr(ex, StdAttr::Code)?.unwrap_or_default();
-            Ok(code)
-        }
-        Some(_) => {
-            let d = attr(ex, StdAttr::Description)?.unwrap_or_default();
-            Ok(if d.is_empty() { Str::from("<>") } else { d })
-        }
-        None => Ok(Str::from("<>")),
-    }
+    Ok(coded_text(text(ex, coded_attr(def))?.unwrap_or_default()))
 }
 
 pub(crate) fn date_text(

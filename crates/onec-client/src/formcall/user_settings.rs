@@ -45,7 +45,7 @@ fn read<T>(
     f: impl FnOnce(&str, roxmltree::Node) -> Result<T, String>,
 ) -> Result<T, String> {
     let text = format!("{WRAP}{raw}</w>");
-    let doc = roxmltree::Document::parse(&text).map_err(|e| format!("the composer: {e}"))?;
+    let doc = xml_tree::parse(&text).map_err(|e| format!("the composer: {e}"))?;
     let user = doc
         .descendants()
         .find(|n| named(n, "userSettings"))
@@ -209,7 +209,7 @@ pub(crate) fn composer_with(raw: &str, edits: &[(usize, Part, Value)]) -> Result
             let mut x = span(text, item).to_string();
             for (_, part, v) in edits.iter().filter(|(j, _, _)| *j == i) {
                 let one = format!("{WRAP}{open}>{x}</userSettings></w>");
-                let doc = roxmltree::Document::parse(&one).map_err(|e| format!("the item: {e}"))?;
+                let doc = xml_tree::parse(&one).map_err(|e| format!("the item: {e}"))?;
                 let it = doc
                     .descendants()
                     .find(|n| named(n, "item"))

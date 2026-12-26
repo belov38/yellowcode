@@ -164,6 +164,56 @@ fn get_common(ex: &mut Execution, app: &Application, args: &mut [Arg]) -> CallRe
     body(ex, app, id, true, MEMBER)
 }
 
+const KINDS: [TemplateType; 10] = [
+    TemplateType::SpreadsheetDocument,
+    TemplateType::BinaryData,
+    TemplateType::ActiveDocument,
+    TemplateType::HTMLDocument,
+    TemplateType::TextDocument,
+    TemplateType::GeographicalSchema,
+    TemplateType::DataCompositionSchema,
+    TemplateType::DataCompositionAppearanceTemplate,
+    TemplateType::GraphicalSchema,
+    TemplateType::AddIn,
+];
+
+pub(crate) fn appearance_templates(
+    app: &Arc<Application>,
+) -> Result<Vec<dcs_objects::OwnTemplate>, String> {
+    let model = app.model();
+    let mut out = Vec::new();
+    for o in model.config.of_kind(MdKind::CommonTemplate) {
+        let kind = match o.prop("TemplateType") {
+            Some(md_model::Value::Text(s)) => KINDS.into_iter().find(|k| k.name() == s.as_str()),
+            _ => o.template.as_ref().and_then(|t| t.kind),
+        };
+        match kind {
+            Some(TemplateType::DataCompositionAppearanceTemplate) => {
+                let (weak, id) = (Arc::downgrade(app), o.id);
+                out.push(dcs_objects::OwnTemplate {
+                    name: o.name.clone(),
+                    presentation: crate::types::synonym(&o.synonym, &o.name, &model.lang_code),
+                    body: Arc::new(move || {
+                        let app = weak.upgrade().ok_or("приложение закрыто")?;
+                        let reader = app
+                            .options()
+                            .templates
+                            .as_ref()
+                            .ok_or("тела макетов недоступны")?;
+                        let t = reader.read(id, true)?.ok_or("макет не прочитан")?;
+                        file(&t, "Template.xml")
+                            .map(<[u8]>::to_vec)
+                            .ok_or_else(|| "макет без Template.xml".to_string())
+                    }),
+                });
+            }
+            Some(_) => {}
+            None => return Err(format!("вид общего макета {}", o.name)),
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn common_binary(
     app: &Application,
     name: &str,

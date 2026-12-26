@@ -100,66 +100,59 @@ fn text_of(markup: &str) -> String {
     out
 }
 
+fn content_items(v: &Value) -> Option<Vec<Value>> {
+    if crate::collections::is_fixed_array(v) {
+        return None;
+    }
+    crate::collections::array_items(v)
+}
+
 fn push_part(
     ex: &mut Execution,
     v: &Value,
-    single: bool,
+    arg: usize,
     depth: usize,
     out: &mut String,
-) -> CallResult<Option<()>> {
-    match v {
-        Value::String(s) => {
-            let text = s.to_string_lossy();
-            ex.reserve((out.len() + text.len() * 2) as u64 * 3)?;
-            escape(&text, out);
-            Ok(Some(()))
-        }
-        Value::Object(_) => {
-            if let Some(f) = formatted_of(v) {
-                ex.reserve((out.len() + f.markup.len()) as u64 * 3)?;
-                out.push_str(&f.markup);
-                return Ok(Some(()));
-            }
-            if let Some(r) = super::picture::library_ref(v) {
-                let Some(img) = image_tag(r) else {
-                    return Ok(None);
-                };
-                ex.reserve((out.len() + img.len()) as u64 * 3)?;
-                out.push_str(&img);
-                return Ok(Some(()));
-            }
-            let Some(items) = crate::collections::array_items(v) else {
-                return Ok(None);
-            };
-            if depth >= MAX_DEPTH {
-                return Ok(None);
-            }
-            for item in &items {
-                match item {
-                    Value::String(_) | Value::Object(_) => {}
-                    Value::Number(_) | Value::Undefined | Value::Bool(_)
-                        if single && depth == 0 =>
-                    {
-                        return Err(value_mismatch(1).into());
-                    }
-                    _ => return Ok(None),
-                }
-                if push_part(ex, item, single, depth + 1, out)?.is_none() {
-                    return Ok(None);
-                }
-            }
-            Ok(Some(()))
-        }
-        _ => Ok(None),
+) -> CallResult<bool> {
+    if let Value::String(s) = v {
+        let text = s.to_string_lossy();
+        ex.reserve((out.len() + text.len() * 2) as u64 * 3)?;
+        escape(&text, out);
+        return Ok(true);
     }
+    if let Some(f) = formatted_of(v) {
+        ex.reserve((out.len() + f.markup.len()) as u64 * 3)?;
+        out.push_str(&f.markup);
+        return Ok(true);
+    }
+    if super::picture::is_picture(v) {
+        let img = image_tag(v);
+        ex.reserve((out.len() + img.len()) as u64 * 3)?;
+        out.push_str(&img);
+        return Ok(true);
+    }
+    let Some(items) = content_items(v) else {
+        return Ok(false);
+    };
+    if depth >= MAX_DEPTH {
+        return Err(unsupported());
+    }
+    ex.charge(items.len() as u64)?;
+    for item in &items {
+        if !push_part(ex, item, arg, depth + 1, out)? {
+            return Err(value_mismatch(arg).into());
+        }
+    }
+    Ok(true)
 }
 
-fn image_tag(r: super::picture::LibraryRef) -> Option<String> {
-    match r {
-        super::picture::LibraryRef::Guid(g) => {
-            Some(format!("<img 0:{}/>", crate::serial::kind::guid_text(&g)))
+fn image_tag(v: &Value) -> String {
+    match super::picture::library_ref(v) {
+        Some(super::picture::LibraryRef::Guid(g)) => {
+            format!("<img 0:{}/>", crate::serial::kind::guid_text(&g))
         }
-        super::picture::LibraryRef::Id(_) => None,
+        Some(super::picture::LibraryRef::Id(id)) => format!("<img {id}/>"),
+        None => "<img 0/>".to_string(),
     }
 }
 
@@ -191,16 +184,15 @@ fn back_color_tag(v: &Value) -> Option<String> {
     let c = v.as_object()?.as_any().downcast_ref::<Color>()?;
     match &c.kind {
         ColorKind::Abs(r, g, b) => Some(format!("bgcolor {}", hex(*r, *g, *b))),
+        ColorKind::Auto => Some("bgcolor #000000".to_string()),
+        ColorKind::Web(n) => web_hex(n).map(|h| format!("bgcolor #{h:06x}")),
         ColorKind::Style { id: Some(id), .. } => Some(format!("bgcolorstyle {id}")),
         _ => None,
     }
 }
 
-fn link_tag(link: &str) -> Option<String> {
-    let plain = !link
-        .chars()
-        .any(|c| c == '<' || c == '>' || c.is_whitespace() || c.is_control());
-    plain.then(|| format!("link {link}"))
+fn is_color(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| o.as_any().is::<Color>())
 }
 
 pub(super) fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
@@ -208,101 +200,70 @@ pub(super) fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     for i in 0..args.len() {
         vals.push(arg_value(ex, args.get(i))?);
     }
-    if vals.is_empty() {
+    let Some((first, rest)) = vals.split_first() else {
         return Err(unsupported());
+    };
+    if !matches!(first, Value::String(_))
+        && formatted_of(first).is_none()
+        && !super::picture::is_picture(first)
+        && content_items(first).is_none()
+    {
+        return Err(type_mismatch(1).into());
     }
-    let none = |v: &Value| matches!(v, Value::Undefined);
-    let at = |i: usize| vals.get(i).cloned().unwrap_or(Value::Undefined);
-    let described = vals.len() <= 5
-        && (none(&at(1)) || font_data(&at(1)).is_some())
-        && (none(&at(4)) || matches!(at(4), Value::String(_)));
-    if described {
-        return described_form(ex, &vals);
+    let described = rest.iter().take(4).enumerate().all(|(i, v)| {
+        matches!(v, Value::Undefined)
+            || match i {
+                0 => font_data(v).is_some(),
+                1 | 2 => is_color(v),
+                _ => matches!(v, Value::String(_)),
+            }
+    });
+    if described && vals.len() > 5 {
+        return Err(value_mismatch(5).into());
     }
     let mut markup = String::new();
-    for v in &vals {
-        let part = matches!(v, Value::String(_)) || formatted_of(v).is_some();
-        if !part || push_part(ex, v, false, 0, &mut markup)?.is_none() {
-            return Err(unsupported());
-        }
-    }
-    Ok(new_formatted(markup))
-}
-
-fn described_form(ex: &mut Execution, vals: &[Value]) -> CallResult<Value> {
-    let at = |i: usize| vals.get(i).cloned().unwrap_or(Value::Undefined);
-    let font = at(1);
-    let color = at(2);
-    let back = at(3);
-    let link = match at(4) {
-        Value::String(s) => Some(s.to_string_lossy()).filter(|l| !l.is_empty()),
-        _ => None,
-    };
-    let mut tags: Vec<String> = Vec::new();
-    let mut kinds: Vec<char> = Vec::new();
-    if let Some(f) = font_data(&font) {
-        let Some(font_tags) = f.formatted_tags(ex) else {
-            return Err(unsupported());
-        };
-        tags.extend(font_tags);
-        kinds.push('f');
-    }
-    if crate::collections::array_items(&color).is_some() {
-        return Err(type_mismatch(2).into());
-    }
-    if !matches!(color, Value::Undefined) {
-        tags.push(text_color_tag(ex, &color).ok_or_else(unsupported)?);
-        kinds.push('c');
-    }
-    if !matches!(back, Value::Undefined) {
-        tags.push(back_color_tag(&back).ok_or_else(unsupported)?);
-        kinds.push('b');
-    }
-    if let Some(l) = &link {
-        tags.push(link_tag(l).ok_or_else(unsupported)?);
-        kinds.push('l');
-    }
-    let known = matches!(
-        kinds.as_slice(),
-        [] | [_] | ['f', 'c'] | ['c', 'b'] | ['c', 'l']
-    );
-    if !known {
-        return Err(unsupported());
-    }
-    let first = at(0);
-    if let (['l'], Some(r)) = (kinds.as_slice(), super::picture::library_ref(&first)) {
-        let img = image_tag(r).ok_or_else(unsupported)?;
-        let tag = tags.first().ok_or_else(unsupported)?;
-        ex.reserve((tag.len() + img.len() + 5) as u64 * 3)?;
-        return Ok(new_formatted(format!("<{tag}>{img}</>")));
-    }
-    if tags.is_empty() {
-        let mut markup = String::new();
-        if push_part(ex, &first, vals.len() == 1, 0, &mut markup)?.is_none() {
-            return Err(unsupported());
+    if !described {
+        for (i, v) in vals.iter().enumerate() {
+            if !push_part(ex, v, i + 1, 0, &mut markup)? {
+                return Err(type_mismatch(i + 1).into());
+            }
         }
         return Ok(new_formatted(markup));
     }
-    let Value::String(s) = &first else {
-        return Err(unsupported());
-    };
-    let text = s.to_string_lossy();
-    if text.is_empty() {
-        return Err(unsupported());
+    push_part(ex, first, 1, 0, &mut markup)?;
+    let mut tags: Vec<String> = Vec::new();
+    let given = |i: usize| rest.get(i).filter(|v| !matches!(v, Value::Undefined));
+    if let Some(f) = given(0).and_then(font_data) {
+        tags.extend(f.formatted_tags(ex).ok_or_else(unsupported)?);
+    }
+    if let Some(c) = given(1) {
+        tags.push(text_color_tag(ex, c).ok_or_else(unsupported)?);
+    }
+    if let Some(c) = given(2) {
+        tags.push(back_color_tag(c).ok_or_else(unsupported)?);
+    }
+    if let Some(Value::String(l)) = given(3)
+        && !l.is_empty()
+    {
+        ex.reserve((markup.len() + l.len() * 4) as u64 * 3)?;
+        tags.push(format!("link {}", l.to_string_lossy()));
+    }
+    if tags.is_empty() {
+        return Ok(new_formatted(markup));
     }
     let tag_len: usize = tags.iter().map(|t| t.len() + 5).sum();
-    ex.reserve((text.len() * 2 + tag_len) as u64 * 3)?;
-    let mut markup = String::new();
+    ex.reserve((markup.len() + tag_len) as u64 * 3)?;
+    let mut out = String::with_capacity(markup.len() + tag_len);
     for t in &tags {
-        markup.push('<');
-        markup.push_str(t);
-        markup.push('>');
+        out.push('<');
+        out.push_str(t);
+        out.push('>');
     }
-    escape(&text, &mut markup);
+    out.push_str(&markup);
     for _ in &tags {
-        markup.push_str("</>");
+        out.push_str("</>");
     }
-    Ok(new_formatted(markup))
+    Ok(new_formatted(out))
 }
 
 impl HostObject for Formatted {
@@ -337,7 +298,7 @@ impl HostObject for Formatted {
     }
 
     fn is_empty_value(&self) -> bool {
-        self.markup.is_empty()
+        text_of(&self.markup).is_empty()
     }
 
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {

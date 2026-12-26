@@ -64,20 +64,13 @@ pub fn period_presentation(
             PeriodError::Unobserved
         });
     }
-    if begin == BslDate::EMPTY
-        && [Period::Day, Period::Month, Period::Quarter, Period::Year]
-            .into_iter()
-            .any(|p| is_whole(begin, end, p))
-    {
-        return Err(PeriodError::Unobserved);
-    }
     let all = &words().period;
     let patterns = all
         .get(&language)
         .or_else(|| all.get(FALLBACK_LANGUAGE))
         .filter(|p| p.len() > QUARTER);
     let pick = |i: usize| patterns.map(|p| render_date_pattern(&p[i], begin, loc));
-    let whole = |p| is_whole(begin, end, p);
+    let whole = |p| begin != BslDate::EMPTY && is_whole(begin, end, p);
     let found = if whole(Period::Day) {
         pick(DAY)
     } else if whole(Period::Month) {
@@ -105,37 +98,35 @@ pub fn period_presentation(
         ));
     }
     let closed = |d: BslDate, from: bool| {
-        let (year, month, edge) = if from {
-            (
-                begin_of(d, Period::Year) == d,
-                begin_of(d, Period::Month) == d,
-                clock(d) == (0, 0, 0),
-            )
-        } else {
-            (
-                end_of(d, Period::Year) == d,
-                end_of(d, Period::Month) == d,
-                clock(d) == (23, 59, 59),
-            )
+        let asked = matches!(
+            (name, language.as_str()),
+            ("ru_RU" | "ru", "ru") | ("en", "en") | ("de", "de")
+        );
+        let day_only = matches!((name, language.as_str()), ("en_US", "en") | ("de_DE", "de"));
+        let edge = |p| {
+            if from {
+                begin_of(d, p) == d
+            } else {
+                end_of(d, p) == d
+            }
         };
-        let ru = name == "ru_RU" && language == "ru";
-        if year {
-            patterns
-                .filter(|_| ru)
-                .map(|p| render_date_pattern(&p[YEAR], d, loc))
-        } else if month {
-            None
-        } else if edge {
-            patterns
-                .filter(|_| {
-                    matches!(
-                        (name, language.as_str()),
-                        ("ru_RU", "ru") | ("en_US", "en") | ("de_DE", "de")
-                    )
-                })
-                .map(|p| render_date_pattern(&p[DAY], d, loc))
-        } else {
-            ru.then(|| date_to_string(d, loc))
+        let unit = [
+            (Period::Year, YEAR),
+            (Period::Quarter, QUARTER),
+            (Period::Month, MONTH),
+            (Period::Day, DAY),
+        ]
+        .into_iter()
+        .find(|(p, _)| edge(*p));
+        if matches!(unit, Some((_, DAY))) && language != "ru" && d.parts().year < 1583 {
+            return None;
+        }
+        match unit {
+            Some((_, i)) if asked || (day_only && i == DAY) => {
+                patterns.map(|p| render_date_pattern(&p[i], d, loc))
+            }
+            None if asked => Some(date_to_string(d, loc)),
+            _ => None,
         }
     };
     if begin == BslDate::EMPTY {

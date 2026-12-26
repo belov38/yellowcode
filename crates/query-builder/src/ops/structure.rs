@@ -57,7 +57,7 @@ pub(super) fn apply(s: &mut Schema, op: &Op, ctx: &Ctx<'_>) -> Result<(), OpErro
             let n = query.operators.first().map_or(0, |o| o.fields.len());
             let mut o = Operator::empty();
             o.fields = (0..n).map(|_| null_item()).collect();
-            query.operators.push(o);
+            super::columns::push_operator(query, o);
             Ok(())
         }
         Op::RemoveOperator { q, op } => {
@@ -68,7 +68,29 @@ pub(super) fn apply(s: &mut Schema, op: &Op, ctx: &Ctx<'_>) -> Result<(), OpErro
             if query.operators.len() == 1 {
                 return Err(OpError::LastOperator);
             }
+            super::columns::keep_names(query);
             query.operators.remove(*op);
+            super::lists::drop_all_unset(query);
+            Ok(())
+        }
+        Op::KeepLastOperator { q } => {
+            let query = query_mut(s, q)?;
+            super::columns::keep_names(query);
+            let last = query.operators.len().saturating_sub(1);
+            query.operators.drain(..last);
+            super::lists::drop_all_unset(query);
+            Ok(())
+        }
+        Op::MoveOperator { q, op, to } => {
+            let query = query_mut(s, q)?;
+            for i in [*op, *to] {
+                if i >= query.operators.len() {
+                    return Err(OpError::NoOperator(i));
+                }
+            }
+            super::columns::keep_names(query);
+            let o = query.operators.remove(*op);
+            query.operators.insert(*to, o);
             Ok(())
         }
         Op::SetUnionAll { q, op, all } => {
@@ -200,12 +222,12 @@ fn add_table(
     if let Some(nid) = id {
         for (i, (rid, ralias)) in roots.iter().enumerate() {
             let Some(rid) = *rid else { continue };
-            let above = link_conds(ctx.schema, ru, (nid, &alias), (rid, ralias));
+            let above = link_conds(&s.unlinked, ctx.schema, ru, (nid, &alias), (rid, ralias));
             if !above.is_empty() {
                 plan = Plan::Above(i, above);
                 break;
             }
-            let under = link_conds(ctx.schema, ru, (rid, ralias), (nid, &alias));
+            let under = link_conds(&s.unlinked, ctx.schema, ru, (rid, ralias), (nid, &alias));
             if !under.is_empty() {
                 plan = Plan::Under(i, under);
                 break;
@@ -277,6 +299,7 @@ fn root_table(qs: &QuerySchema, r: &Source) -> Option<QTableId> {
 }
 
 fn link_conds(
+    unlinked: &HashSet<[u8; 16]>,
     qs: &QuerySchema,
     ru: bool,
     from: (QTableId, &str),
@@ -304,6 +327,7 @@ fn link_conds(
     qs.table(from.0)
         .fields
         .iter()
+        .filter(|f| !f.md.is_some_and(|m| unlinked.contains(m.as_bytes())))
         .filter(|f| {
             f.role != FieldRole::Std(StdRole::Ref)
                 && f.nested.is_none()
@@ -331,6 +355,8 @@ fn add_subquery(
     oi: usize,
     alias: Option<&str>,
 ) -> Result<(), OpError> {
+    super::nesting(q.nested.len() + 1)?;
+    s.max_depth = super::deeper(s.max_depth, super::LEVEL)?;
     let op = operator_mut(s, q, oi)?;
     let alias = pick_alias(&op.sources, alias, "ВложенныйЗапрос")?;
     op.sources.push(Source {
@@ -344,6 +370,7 @@ fn add_subquery(
 fn remove_source(s: &mut Schema, q: &QueryRef, oi: usize, alias: &str) -> Result<(), OpError> {
     let key = fold_name(alias);
     let query = query_mut(s, q)?;
+    super::columns::keep_names(query);
     let op = query.operators.get_mut(oi).ok_or(OpError::NoOperator(oi))?;
     let path = find_path(&op.sources, alias).ok_or_else(|| OpError::NoSource(alias.to_string()))?;
     let (last, parent) = path
@@ -392,31 +419,24 @@ fn remove_source(s: &mut Schema, q: &QueryRef, oi: usize, alias: &str) -> Result
         .fields
         .iter()
         .enumerate()
-        .filter(|(_, it)| item_refers(it, &key))
+        .filter(|(i, it)| !op.loose.contains(i) && item_refers(it, &key))
         .map(|(i, _)| i)
         .collect();
+    op.listing.retain(|l| match l {
+        Listed::Displaced(f) => !item_refers(f, &key),
+        Listed::Column(c) => !cols.contains(c),
+    });
+    for &c in &cols {
+        if let Some(f) = op.fields.get_mut(c) {
+            *f = null_item();
+        }
+    }
     if oi == 0 {
-        query.order.retain(|o| !expr_refers(&o.expr, &key));
-        for &c in cols.iter().rev() {
-            for o in &mut query.operators {
-                if c < o.fields.len() {
-                    o.fields.remove(c);
-                }
-            }
-            if c < query.names.len() {
-                query.names.remove(c);
-            }
-        }
-    } else {
-        for &c in &cols {
-            if let Some(f) = query
-                .operators
-                .get_mut(oi)
-                .and_then(|o| o.fields.get_mut(c))
-            {
-                *f = null_item();
-            }
-        }
+        query.retain_order(|o| !expr_refers(&o.expr, &key));
+    }
+    super::lists::drop_unset(query, &cols);
+    if let Some(t) = &mut query.track {
+        t.cleared = cols;
     }
     Ok(())
 }
@@ -447,8 +467,15 @@ fn set_source_alias(
     source_at_mut(&mut op.sources, &path)
         .ok_or_else(|| OpError::NoSource(alias.to_string()))?
         .alias = Some(alias_of(to));
-    for it in &mut op.fields {
-        rename_item(it, &key, to);
+    for (i, it) in op.fields.iter_mut().enumerate() {
+        if !op.loose.contains(&i) {
+            rename_item(it, &key, to);
+        }
+    }
+    for l in &mut op.listing {
+        if let Listed::Displaced(it) = l {
+            rename_item(it, &key, to);
+        }
     }
     for e in op.filter.iter_mut().chain(op.having.iter_mut()) {
         rename_expr(e, &key, to);

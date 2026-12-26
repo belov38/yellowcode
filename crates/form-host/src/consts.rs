@@ -26,7 +26,7 @@ pub(crate) fn used(items: &[form_model::Item], attr: &str) -> Vec<String> {
 
 pub(crate) fn used_in(items: &[form_model::Item], attr: &str, text: &str) -> Vec<String> {
     let mut out = used(items, attr);
-    let Ok(doc) = roxmltree::Document::parse(text) else {
+    let Ok(doc) = xml_tree::parse(text) else {
         return out;
     };
     let Some(a) = doc

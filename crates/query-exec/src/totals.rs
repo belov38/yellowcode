@@ -7,9 +7,10 @@ use builder::{
 use payload::{PaidValue, PaidVec};
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bsl_prim::{Collation, Strength};
 use ibschema::storage::FieldId;
@@ -33,8 +34,8 @@ pub enum RecordType {
 
 pub use query_ir::totals::{
     AggArg, AggFunc, AggSpec, ArithOp, DependentSpec, HierDepSpec, HierDepStep, HierFieldRead,
-    HierFieldTransform, HierTableSpec, HierarchyMode, KeySource, OrderKey, PeriodsSpec, PointSpec,
-    TotalsExpr, TotalsSpec,
+    HierFieldTransform, HierKey, HierTableSpec, HierarchyMode, KeySource, OrderKey, PeriodsSpec,
+    PointSpec, TotalsExpr, TotalsSpec,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +67,67 @@ pub struct TotalsTree {
     pub totals: Vec<Row>,
     pub max_number_limbs: u64,
     pub error: Option<TotalsError>,
+    pub first_rows: FirstRows,
+}
+
+#[derive(Default)]
+pub struct FirstRows(OnceLock<FirstRowColumns>);
+
+type FirstRowColumns = Arc<Mutex<HashMap<usize, FirstRowIndex>>>;
+
+type FirstRowIndex = Arc<HashMap<Key, u32>>;
+
+impl FirstRows {
+    pub(crate) fn share(&self) -> Self {
+        Self(OnceLock::from(Arc::clone(self.columns())))
+    }
+
+    fn columns(&self) -> &FirstRowColumns {
+        self.0.get_or_init(Arc::default)
+    }
+
+    pub(crate) fn of(
+        &self,
+        rows: &[Row],
+        col: usize,
+        coll: ExecCollation<'_>,
+    ) -> Result<FirstRowIndex, ExecError> {
+        let mut columns = self
+            .columns()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = columns.get(&col) {
+            return Ok(Arc::clone(index));
+        }
+        let mut index = HashMap::new();
+        for (n, row) in rows.iter().enumerate() {
+            if let Some(v) = row.get(col) {
+                let n = u32::try_from(n).map_err(|_| fatal("too many rows"))?;
+                index.entry(try_key_of_totals(v, coll)?).or_insert(n);
+            }
+        }
+        let index = Arc::new(index);
+        columns.insert(col, Arc::clone(&index));
+        Ok(index)
+    }
+}
+
+impl Clone for FirstRows {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for FirstRows {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for FirstRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FirstRows")
+    }
 }
 
 impl TotalsTree {
@@ -148,12 +210,12 @@ pub(crate) fn compare_keys(a: &[Key], b: &[Key], order: &[OrderKey]) -> Ordering
 }
 
 pub(crate) fn record_keys(
-    order: &[OrderKey],
+    spec: &TotalsSpec,
     i: usize,
     row: &Row,
     first: Option<&Row>,
 ) -> Vec<QValue> {
-    order
+    spec.order
         .iter()
         .map(|k| match k.source {
             KeySource::Row(c) => row.get(c).cloned().unwrap_or(QValue::Null),
@@ -167,7 +229,12 @@ pub(crate) fn record_keys(
             }
             KeySource::FirstRow { .. } | KeySource::Point { .. } | KeySource::Null => QValue::Null,
         })
+        .map(|v| type_rank(spec, &v).unwrap_or(v))
         .collect()
+}
+
+fn type_rank(spec: &TotalsSpec, v: &QValue) -> Option<QValue> {
+    spec.types.as_ref().and_then(|types| types.rank(v))
 }
 
 fn record_key_value<'v>(
@@ -459,9 +526,10 @@ pub fn build(
 ) -> Result<TotalsTree, ExecError> {
     let n = u32::try_from(rows.len()).map_err(|_| fatal("too many rows"))?;
     let all = all_row_ids(n, mem, env)?;
-    run(&spec, rows, Some(src), env, coll, mem, &all, &[], 0)
+    run(&spec, rows, Some(src), env, coll, mem, &all, &[], 0, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_sub(
     spec: &TotalsSpec,
     rows: &[Row],
@@ -470,6 +538,7 @@ pub(crate) fn build_sub(
     level: u32,
     coll: ExecCollation<'_>,
     limbs: u64,
+    first_rows: &FirstRows,
 ) -> Result<TotalsTree, ExecError> {
     let cancel = AtomicBool::new(false);
     let env = ExecEnv {
@@ -484,7 +553,8 @@ pub(crate) fn build_sub(
         evictor: None,
     };
     let mem = MemBudget::new(u64::MAX);
-    run(spec, rows, None, &env, coll, &mem, subset, ctx, level)
+    let jump = Some(first_rows);
+    run(spec, rows, None, &env, coll, &mem, subset, ctx, level, jump)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,6 +568,7 @@ fn run(
     subset: &[u32],
     ctx: &[(usize, QValue)],
     level: u32,
+    jump: Option<&FirstRows>,
 ) -> Result<TotalsTree, ExecError> {
     let known = spec.points.iter().all(|point| point.column.is_none());
     let (records, links, totals) = if known {
@@ -532,6 +603,9 @@ fn run(
         totals,
         ticks: 0,
         infos: BuilderHash::new(mem),
+        trees: None,
+        holders: None,
+        jump,
         div_zero: Cell::new(false),
     };
     let r = b
@@ -540,6 +614,8 @@ fn run(
     let error = b.div_zero.get().then_some(TotalsError::DivisionByZero);
     let (records, links, totals) = (b.records, b.links, b.totals);
     drop(b.infos);
+    drop(b.trees);
+    drop(b.holders);
     let roots = r?;
     let copy_charge = crate::model::totals_spec_copy_model(spec, mem, Some(env))?;
     mem.grow(copy_charge)?;
@@ -556,13 +632,42 @@ fn run(
         totals,
         max_number_limbs: env.max_number_limbs,
         error,
+        first_rows: jump.map(FirstRows::share).unwrap_or_default(),
     })
 }
 
 struct NodeInfo<'m, 'a> {
     parent: Option<PaidValue<'m, 'a>>,
-    folder: bool,
     keys: PaidVec<'m, 'a, Option<PaidValue<'m, 'a>>>,
+}
+
+struct OnlyTree<'m, 'a> {
+    parents: BuilderKeySet<'m, 'a>,
+    upper: BuilderKeySet<'m, 'a>,
+    tables: BuilderVec<'m, 'a, (u32, u8)>,
+}
+
+const EMPTY_VALUE: u8 = 1;
+const ANY_VALUE: u8 = 2;
+const ROOT_PARENT: u8 = 4;
+
+impl OnlyTree<'_, '_> {
+    fn flags(&self, table: u32) -> u8 {
+        self.tables.iter().find(|t| t.0 == table).map_or(0, |t| t.1)
+    }
+
+    fn mark(&mut self, table: u32, flag: u8, env: &ExecEnv<'_>) -> Result<(), ExecError> {
+        if let Some(known) = self.tables.iter_mut().find(|t| t.0 == table) {
+            known.1 |= flag;
+            return Ok(());
+        }
+        self.tables.push((table, flag), env)
+    }
+
+    fn holds_roots(&self, table: u32) -> bool {
+        let both = EMPTY_VALUE | ANY_VALUE;
+        self.flags(table) & both == both
+    }
 }
 
 struct Group<'m, 'a> {
@@ -575,8 +680,15 @@ struct Node<'m, 'a> {
     parent: Option<usize>,
     children: BuilderVec<'m, 'a, usize>,
     group: Option<usize>,
+    upper: bool,
     first: usize,
     depth: u32,
+}
+
+impl Node<'_, '_> {
+    fn is_hierarchy(&self) -> bool {
+        self.upper || !self.children.is_empty()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -597,11 +709,18 @@ struct Builder<'b, 'e> {
     totals: Vec<Row>,
     ticks: u64,
     infos: BuilderHash<'b, 'e, (u32, [u8; 16]), Option<NodeInfo<'b, 'e>>>,
+    trees: Option<BuilderVec<'b, 'e, Option<OnlyTree<'b, 'e>>>>,
+    holders: Option<BuilderVec<'b, 'e, Option<BuilderKeyMap<'b, 'e, u32>>>>,
+    jump: Option<&'b FirstRows>,
     div_zero: Cell<bool>,
 }
 
 fn cell_of(rows: &[Row], r: u32, c: usize) -> Option<&QValue> {
     rows.get(r as usize).and_then(|x| x.get(c))
+}
+
+fn empty_ref(table: u32) -> QValue {
+    QValue::Ref { table, id: [0; 16] }
 }
 
 fn is_empty_ref(v: &QValue) -> bool {
@@ -632,7 +751,9 @@ impl<'b, 'e> Builder<'b, 'e> {
     ) -> Result<BuilderOrderKeys<'b, 'e>, ExecError> {
         let mut keys = BuilderOrderKeys::new(self.spec.order.len(), self.mem, self.env)?;
         for order in &self.spec.order {
-            keys.push(record_key_value(order, i, row, first), self.coll, self.env)?;
+            let value = record_key_value(order, i, row, first);
+            let rank = type_rank(self.spec, value);
+            keys.push(rank.as_ref().unwrap_or(value), self.coll, self.env)?;
         }
         Ok(keys)
     }
@@ -734,7 +855,7 @@ impl<'b, 'e> Builder<'b, 'e> {
                 let groups = self.group(rows, |b, r| b.cell(r, col))?;
                 let mut made = group_stage(groups.len(), self.mem, self.env)?;
                 for g in groups {
-                    let src_row = g.rows.first().copied();
+                    let src_row = self.group_row(i, col, &g)?;
                     let inner = self.point_context(i, col, &g.value, src_row, ctx)?;
                     let row = self.total_row(&g.rows, &inner)?;
                     made.push((g, row), self.env)?;
@@ -758,7 +879,7 @@ impl<'b, 'e> Builder<'b, 'e> {
                 }
                 let mut out = group_output_ids(made.len(), self.mem, self.env)?;
                 for (g, row) in made {
-                    let src_row = g.rows.first().copied();
+                    let src_row = self.group_row(i, col, &g)?;
                     out.push(
                         self.group_record(i, col, &g, row, ctx, level, src_row)?,
                         self.env,
@@ -798,6 +919,9 @@ impl<'b, 'e> Builder<'b, 'e> {
         inner.push_copy(col, value, self.mem, Some(self.env))?;
         for dep in deps {
             let val = match src_row {
+                Some(_) if dep.by_value && dep.hier == Some(HierDepSpec::SelfRef) => {
+                    PaidValue::copy(value, self.mem, Some(self.env))?
+                }
                 Some(r) => PaidValue::copy(
                     cell_of(self.rows, r, dep.column).unwrap_or(&QValue::Null),
                     self.mem,
@@ -840,6 +964,103 @@ impl<'b, 'e> Builder<'b, 'e> {
             }
         }
         Ok(None)
+    }
+
+    fn node_row(
+        &mut self,
+        i: usize,
+        col: usize,
+        only: bool,
+        group: Option<usize>,
+        value: &QValue,
+        groups: &[Group<'b, 'e>],
+    ) -> Result<Option<u32>, ExecError> {
+        if self.by_value(i) {
+            return self.value_row(i, col, value);
+        }
+        let found = self.matching_row(i, col, only, group, groups)?;
+        let computed = self
+            .spec
+            .points
+            .get(i)
+            .is_some_and(|p| p.dependent.iter().any(|d| d.hier.is_none()));
+        if found.is_some() || !computed || !matches!(value, QValue::Ref { .. }) {
+            return Ok(found);
+        }
+        self.value_row(i, col, value)
+    }
+
+    fn by_value(&self, i: usize) -> bool {
+        self.spec
+            .points
+            .get(i)
+            .is_some_and(|p| p.dependent.iter().any(|d| d.by_value))
+    }
+
+    fn group_row(
+        &mut self,
+        i: usize,
+        col: usize,
+        g: &Group<'b, 'e>,
+    ) -> Result<Option<u32>, ExecError> {
+        if (i > 0 || self.jump.is_some()) && self.by_value(i) {
+            return self.value_row(i, col, &g.value);
+        }
+        Ok(g.rows.first().copied())
+    }
+
+    fn value_row(
+        &mut self,
+        i: usize,
+        col: usize,
+        value: &QValue,
+    ) -> Result<Option<u32>, ExecError> {
+        if let Some(shared) = self.jump {
+            let index = shared.of(self.rows, col, self.coll)?;
+            return Ok(index.get(&try_key_of_totals(value, self.coll)?).copied());
+        }
+        let every = self.by_value(i);
+        if self.holders.is_none() {
+            let holders = hierarchy_slots(self.spec.points.len(), self.mem, self.env)?;
+            self.holders = Some(holders);
+        }
+        let slot = |b: &Self| {
+            b.holders
+                .as_ref()
+                .and_then(|h| h.get(i))
+                .is_some_and(Option::is_some)
+        };
+        if !slot(self) {
+            let mut map = BuilderKeyMap::<u32>::new(self.mem);
+            let rows = self.rows;
+            for (n, row) in rows.iter().enumerate() {
+                self.tick()?;
+                let Some(v) = row.get(col) else {
+                    continue;
+                };
+                if !every && !matches!(v, QValue::Ref { .. }) {
+                    continue;
+                }
+                let mut key =
+                    crate::ops::hier::TotalsKey::new(v, self.mem, self.coll, Some(self.env))?;
+                if map.get(key.as_key()).is_none() {
+                    key.retain()?;
+                    let n = u32::try_from(n).map_err(|_| fatal("too many rows"))?;
+                    map.insert(key, n)?;
+                }
+            }
+            if let Some(slot) = self.holders.as_mut().and_then(|h| h.get_mut(i)) {
+                *slot = Some(map);
+            }
+        }
+        let key = crate::ops::hier::TotalsKey::new(value, self.mem, self.coll, Some(self.env))?;
+        Ok(self
+            .holders
+            .as_ref()
+            .and_then(|h| h.get(i))
+            .and_then(Option::as_ref)
+            .and_then(|map| map.get(key.as_key()))
+            .copied())
     }
 
     fn resolve_hier_dep(
@@ -888,38 +1109,14 @@ impl<'b, 'e> Builder<'b, 'e> {
                         }
                     }
                     let next = match branch.transform {
-                        HierFieldTransform::Identity => {
-                            let raw = row
-                                .get(usize::from(branch.field.0))
-                                .unwrap_or(&QValue::Null);
-                            PaidValue::copy(raw, self.mem, Some(self.env))?
-                        }
-                        HierFieldTransform::InvertBool => {
-                            let raw = row
-                                .get(usize::from(branch.field.0))
-                                .unwrap_or(&QValue::Null);
-                            let val = match raw {
-                                QValue::Bool(b) => QValue::Bool(!*b),
-                                _ => QValue::Null,
-                            };
-                            PaidValue::copy(&val, self.mem, Some(self.env))?
-                        }
-                        HierFieldTransform::NonZeroUuid => {
-                            let raw = row
-                                .get(usize::from(branch.field.0))
-                                .unwrap_or(&QValue::Null);
-                            let val = match raw {
-                                QValue::Null => QValue::Null,
-                                QValue::Binary(bytes) => {
-                                    QValue::Bool(bytes.as_ref() != [0u8; 16].as_slice())
-                                }
-                                QValue::Uuid(bytes) => QValue::Bool(*bytes != [0u8; 16]),
-                                _ => QValue::Bool(true),
-                            };
-                            PaidValue::copy(&val, self.mem, Some(self.env))?
-                        }
                         HierFieldTransform::RefSelf => {
                             PaidValue::copy(&current, self.mem, Some(self.env))?
+                        }
+                        transform => {
+                            let raw = row
+                                .get(usize::from(branch.field.0))
+                                .unwrap_or(&QValue::Null);
+                            PaidValue::copy(&transform.value(raw), self.mem, Some(self.env))?
                         }
                     };
                     current = next;
@@ -1000,6 +1197,92 @@ impl<'b, 'e> Builder<'b, 'e> {
         }
     }
 
+    fn only_tree(&mut self, i: usize, col: usize) -> Result<OnlyTree<'b, 'e>, ExecError> {
+        let (mem, env, coll) = (self.mem, self.env, self.coll);
+        let mut seen = BuilderKeySet::new(mem);
+        let mut tree = OnlyTree {
+            parents: BuilderKeySet::new(mem),
+            upper: BuilderKeySet::new(mem),
+            tables: BuilderVec::new(0, mem, env)?,
+        };
+        let rows = self.rows;
+        for row in rows {
+            self.tick()?;
+            let Some(value @ QValue::Ref { table, .. }) = row.get(col) else {
+                continue;
+            };
+            if !seen.insert(value, coll, Some(env))? {
+                continue;
+            }
+            if self.empty_of_table(i, value) {
+                tree.mark(*table, EMPTY_VALUE, env)?;
+                continue;
+            }
+            let mut cur = PaidValue::copy(value, mem, Some(env))?;
+            let mut ancestor = false;
+            loop {
+                self.tick()?;
+                let parent = match self.info(i, &cur)? {
+                    Some(info) => match &info.parent {
+                        Some(parent) => Some(PaidValue::copy(parent, mem, Some(env))?),
+                        None => None,
+                    },
+                    None if !ancestor => break,
+                    None => None,
+                };
+                if !ancestor {
+                    tree.mark(*table, ANY_VALUE, env)?;
+                }
+                let Some(parent) = parent else {
+                    if ancestor {
+                        tree.mark(*table, ROOT_PARENT, env)?;
+                    }
+                    break;
+                };
+                if ancestor {
+                    tree.upper.insert(&parent, coll, Some(env))?;
+                }
+                if !tree.parents.insert(&parent, coll, Some(env))? {
+                    break;
+                }
+                cur = parent;
+                ancestor = true;
+            }
+        }
+        for k in 0..tree.tables.len() {
+            if let Some(&(table, _)) = tree.tables.get(k)
+                && tree.holds_roots(table)
+                && tree.flags(table) & ROOT_PARENT != 0
+            {
+                tree.upper.insert(&empty_ref(table), coll, Some(env))?;
+            }
+        }
+        Ok(tree)
+    }
+
+    fn take_tree(&mut self, i: usize, col: usize) -> Result<OnlyTree<'b, 'e>, ExecError> {
+        if let Some(tree) = self
+            .trees
+            .as_mut()
+            .and_then(|trees| trees.get_mut(i))
+            .and_then(Option::take)
+        {
+            return Ok(tree);
+        }
+        self.only_tree(i, col)
+    }
+
+    fn keep_tree(&mut self, i: usize, tree: OnlyTree<'b, 'e>) -> Result<(), ExecError> {
+        if self.trees.is_none() {
+            let trees = hierarchy_slots(self.spec.points.len(), self.mem, self.env)?;
+            self.trees = Some(trees);
+        }
+        if let Some(slot) = self.trees.as_mut().and_then(|trees| trees.get_mut(i)) {
+            *slot = Some(tree);
+        }
+        Ok(())
+    }
+
     fn info(&mut self, i: usize, v: &QValue) -> Result<Option<&NodeInfo<'b, 'e>>, ExecError> {
         let Some(table) = self.table_of(i, v) else {
             return Ok(None);
@@ -1023,34 +1306,18 @@ impl<'b, 'e> Builder<'b, 'e> {
                     }
                     _ => None,
                 };
-                let folder = table
-                    .folder
-                    .is_some_and(|field| *at(field) == QValue::Bool(false));
                 let mut keys = PaidVec::new(self.spec.order.len(), self.mem, Some(self.env))?;
                 for index in 0..self.spec.order.len() {
                     let value = match table.keys.get(index).copied().flatten() {
-                        Some((field, invert)) => {
-                            let value = at(field);
-                            let inverted;
-                            let value = if let QValue::Bool(value) = value
-                                && invert
-                            {
-                                inverted = QValue::Bool(!*value);
-                                &inverted
-                            } else {
-                                value
-                            };
-                            Some(PaidValue::copy(value, self.mem, Some(self.env))?)
+                        Some(key) => {
+                            let value = key.value(at(key.field));
+                            Some(PaidValue::copy(&value, self.mem, Some(self.env))?)
                         }
                         None => None,
                     };
                     keys.push(value)?;
                 }
-                Some(NodeInfo {
-                    parent,
-                    folder,
-                    keys,
-                })
+                Some(NodeInfo { parent, keys })
             } else {
                 None
             };
@@ -1067,64 +1334,35 @@ impl<'b, 'e> Builder<'b, 'e> {
         self.infos.insert(key, info)
     }
 
-    fn parents_among(
-        &mut self,
-        i: usize,
-        col: usize,
-        rows: &[u32],
-    ) -> Result<BuilderKeySet<'b, 'e>, ExecError> {
-        let mut seen = BuilderKeySet::new(self.mem);
-        let mut out = BuilderKeySet::new(self.mem);
-        for &r in rows {
-            self.tick()?;
-            let v = self.cell(r, col)?;
-            if !seen.insert(&v, self.coll, Some(self.env))? {
-                continue;
-            }
-            let coll = self.coll;
-            let env = self.env;
-            if let Some(p) = self.info(i, &v)?.and_then(|n| n.parent.as_ref()) {
-                out.insert(p, coll, Some(env))?;
-            }
-        }
-        Ok(out)
-    }
-
     fn only_key(
         &mut self,
         i: usize,
         v: PaidValue<'b, 'e>,
-        parents: &BuilderKeySet<'b, 'e>,
+        tree: &OnlyTree<'b, 'e>,
     ) -> Result<PaidValue<'b, 'e>, ExecError> {
-        if self.empty_of_table(i, &v) {
-            return Ok(v);
-        }
-        let Some(table) = self.table_of(i, &v) else {
+        let QValue::Ref { table, .. } = &*v else {
             return Ok(PaidValue::null(self.mem));
         };
+        let table = *table;
+        if self.empty_of_table(i, &v) {
+            return Ok(if tree.holds_roots(table) {
+                v
+            } else {
+                PaidValue::null(self.mem)
+            });
+        }
         let mem = self.mem;
         let env = self.env;
         let coll = self.coll;
         let Some(info) = self.info(i, &v)? else {
             return Ok(PaidValue::null(mem));
         };
-        let parent_itself = match table.folder {
-            Some(_) => info.folder,
-            None => parents.contains(&v, coll, Some(env))?,
-        };
-        if parent_itself {
+        if tree.parents.contains(&v, coll, Some(env))? {
             return Ok(v);
         }
         match &info.parent {
             Some(parent) => PaidValue::copy(parent, mem, Some(env)),
-            None => PaidValue::copy(
-                &QValue::Ref {
-                    table: table.number,
-                    id: [0; 16],
-                },
-                mem,
-                Some(env),
-            ),
+            None => PaidValue::copy(&empty_ref(table), mem, Some(env)),
         }
     }
 
@@ -1163,7 +1401,8 @@ impl<'b, 'e> Builder<'b, 'e> {
             {
                 input = field;
             }
-            keys.push(input, self.coll, self.env)?;
+            let rank = type_rank(spec, input);
+            keys.push(rank.as_ref().unwrap_or(input), self.coll, self.env)?;
         }
         work.check()?;
         Ok(keys)
@@ -1182,20 +1421,27 @@ impl<'b, 'e> Builder<'b, 'e> {
             .points
             .get(i)
             .is_some_and(|p| p.hierarchy == HierarchyMode::Only);
-        let parents = if only {
-            self.parents_among(i, col, rows)?
+        let outer = self
+            .spec
+            .points
+            .get(..i)
+            .is_some_and(|above| above.iter().any(|p| p.column.is_some()));
+        let tree = if only || outer {
+            Some(self.take_tree(i, col)?)
         } else {
-            BuilderKeySet::new(self.mem)
+            None
         };
         let groups = self.group(rows, |b, r| {
             let v = b.cell(r, col)?;
-            if only {
-                b.only_key(i, v, &parents)
-            } else {
-                Ok(v)
+            match &tree {
+                Some(tree) if only => b.only_key(i, v, tree),
+                _ => Ok(v),
             }
         })?;
-        let mut nodes = self.nodes(i, &groups, only)?;
+        let mut nodes = self.nodes(i, &groups, tree.as_ref(), only)?;
+        if let Some(tree) = tree {
+            self.keep_tree(i, tree)?;
+        }
         let order = post_order(&nodes, self.mem, self.env)?;
         hierarchy_first_and_depth(&mut nodes, &order, self.env)?;
         let under = hierarchy_under(&nodes, &groups, &order, self.mem, self.env)?;
@@ -1205,9 +1451,9 @@ impl<'b, 'e> Builder<'b, 'e> {
             hierarchy_slots(groups.len(), self.mem, self.env)?;
         for k in 0..nodes.len() {
             let Some(node) = nodes.get(k) else { continue };
-            let src_row = self.matching_row(i, col, only, node.group, &groups)?;
+            let src_row = self.node_row(i, col, only, node.group, &node.value, &groups)?;
             let inner = self.point_context(i, col, &node.value, src_row, ctx)?;
-            if !node.children.is_empty() {
+            if node.is_hierarchy() {
                 let rows = hierarchy_total_rows(&under, k, self.mem, self.env)?;
                 let row = self.total_row(&rows, &inner)?;
                 if let Some(slot) = node_rows.get_mut(k) {
@@ -1233,7 +1479,7 @@ impl<'b, 'e> Builder<'b, 'e> {
             group_keys = hierarchy_list(groups.len(), self.mem, self.env)?;
             for k in 0..nodes.len() {
                 let (value, group, is_hier) = match nodes.get(k) {
-                    Some(n) => (&*n.value, n.group, !n.children.is_empty()),
+                    Some(n) => (&*n.value, n.group, n.is_hierarchy()),
                     None => continue,
                 };
                 let row_of_node = if is_hier {
@@ -1270,7 +1516,7 @@ impl<'b, 'e> Builder<'b, 'e> {
             hierarchy_list(nodes.len(), self.mem, self.env)?;
         for node in nodes.iter() {
             let mut kids = hierarchy_child_kids(node, self.mem, self.env)?;
-            if !node.children.is_empty() {
+            if node.is_hierarchy() {
                 hierarchy_arrange(&mut kids, &arranging, self.mem, self.env)?;
             }
             kids_of.push(kids, self.env)?;
@@ -1281,7 +1527,7 @@ impl<'b, 'e> Builder<'b, 'e> {
             let Some(node) = nodes.get(k) else { continue };
             let lvl = level + node.depth;
             let group = node.group.and_then(|g| groups.get(g));
-            let id = if node.children.is_empty() {
+            let id = if !node.is_hierarchy() {
                 let (Some(g), Some(gi)) = (group, node.group) else {
                     continue;
                 };
@@ -1289,7 +1535,7 @@ impl<'b, 'e> Builder<'b, 'e> {
                     .get_mut(gi)
                     .and_then(Option::take)
                     .ok_or_else(|| fatal("missing total row"))?;
-                let src_row = self.matching_row(i, col, only, Some(gi), &groups)?;
+                let src_row = self.node_row(i, col, only, Some(gi), &g.value, &groups)?;
                 self.group_record(i, col, g, row, ctx, lvl, src_row)?
             } else {
                 let children = hierarchy_child_ids(
@@ -1303,7 +1549,8 @@ impl<'b, 'e> Builder<'b, 'e> {
                                     .get_mut(gi)
                                     .and_then(Option::take)
                                     .ok_or_else(|| fatal("missing total row"))?;
-                                let src_row = self.matching_row(i, col, only, Some(gi), &groups)?;
+                                let src_row =
+                                    self.node_row(i, col, only, Some(gi), &g.value, &groups)?;
                                 return self
                                     .group_record(i, col, g, row, ctx, lvl + 1, src_row)
                                     .map(Some);
@@ -1332,6 +1579,7 @@ impl<'b, 'e> Builder<'b, 'e> {
         &mut self,
         i: usize,
         groups: &[Group<'b, 'e>],
+        tree: Option<&OnlyTree<'b, 'e>>,
         only: bool,
     ) -> Result<BuilderVec<'b, 'e, Node<'b, 'e>>, ExecError> {
         let mut nodes: BuilderVec<'b, 'e, Node<'b, 'e>> = BuilderVec::new(0, self.mem, self.env)?;
@@ -1359,6 +1607,7 @@ impl<'b, 'e> Builder<'b, 'e> {
                             parent: None,
                             children,
                             group: None,
+                            upper: false,
                             first: gi,
                             depth: 0,
                         },
@@ -1405,6 +1654,7 @@ impl<'b, 'e> Builder<'b, 'e> {
                         parent: None,
                         children,
                         group: None,
+                        upper: false,
                         first: gi,
                         depth: 0,
                     },
@@ -1416,17 +1666,19 @@ impl<'b, 'e> Builder<'b, 'e> {
                 cur = p;
             }
         }
-        if only {
-            let tables = self
-                .spec
-                .points
-                .get(i)
-                .map_or(&[][..], |p| p.hier.as_slice());
-            let folders = hierarchy_folders(tables, self.mem, self.env)?;
-            let empties = hierarchy_empties(&nodes, &folders, self.mem, self.env, |value| {
-                self.empty_of_table(i, value)
-            })?;
-            hierarchy_link_empties(&mut nodes, empties, self.env)?;
+        if let Some(tree) = tree {
+            if only {
+                let held = hierarchy_held(tree, self.mem, self.env)?;
+                hierarchy_add_empties(&mut nodes, &held, self.mem, self.env)?;
+                let empties = hierarchy_empties(&nodes, &held, self.mem, self.env, |value| {
+                    self.empty_of_table(i, value)
+                })?;
+                hierarchy_link_empties(&mut nodes, empties, self.env)?;
+            }
+            let above = if only { &tree.upper } else { &tree.parents };
+            for node in nodes.iter_mut() {
+                node.upper = above.contains(&node.value, self.coll, Some(self.env))?;
+            }
         }
         hierarchy_children(&mut nodes, self.env)?;
         Ok(nodes)
@@ -1753,9 +2005,8 @@ fn aggregate_paid<'v, 'm, 'a>(
                 let mut count = 0u64;
                 for &r in rows {
                     payload::checkpoint(env)?;
-                    let Some(value) = get(r) else { continue };
-                    let QValue::Number(_) = value else {
-                        return Err(later("ИТОГИ: СУММА/СРЕДНЕЕ не числа"));
+                    let Some(value @ QValue::Number(_)) = get(r) else {
+                        continue;
                     };
                     if agg.distinct && !seen.insert(try_key_of_totals(value, coll)?) {
                         continue;
@@ -2144,7 +2395,7 @@ fn hierarchy_child_kids<'m, 'a>(
     mem: &'m MemBudget<'a>,
     env: &ExecEnv<'_>,
 ) -> Result<BuilderVec<'m, 'a, Kid>, ExecError> {
-    let capacity = if node.children.is_empty() {
+    let capacity = if !node.is_hierarchy() {
         0
     } else {
         node.children
@@ -2154,7 +2405,7 @@ fn hierarchy_child_kids<'m, 'a>(
     };
     let mut kids = BuilderVec::new(capacity, mem, env)?;
     let mut work = LedgerWork::new(env);
-    if !node.children.is_empty() {
+    if node.is_hierarchy() {
         if let Some(group) = node.group {
             kids.push(Kid::Own(group), env)?;
         }
@@ -2230,7 +2481,7 @@ fn hierarchy_fields<'m, 'a>(
     mem: &'m MemBudget<'a>,
     env: &ExecEnv<'_>,
 ) -> Result<BuilderVec<'m, 'a, FieldId>, ExecError> {
-    let mut capacity = 2usize + usize::from(table.folder.is_some());
+    let mut capacity = 2usize;
     let mut count_work = LedgerWork::new(env);
     for key in &table.keys {
         count_work.step()?;
@@ -2244,36 +2495,73 @@ fn hierarchy_fields<'m, 'a>(
     let mut fields = BuilderVec::new(capacity, mem, env)?;
     fields.push(table.id, env)?;
     fields.push(table.parent, env)?;
-    if let Some(folder) = table.folder {
-        fields.push(folder, env)?;
-    }
     let mut work = LedgerWork::new(env);
-    for (field, _) in table.keys.iter().flatten() {
+    for key in table.keys.iter().flatten() {
         work.step()?;
-        fields.push(*field, env)?;
+        fields.push(key.field, env)?;
     }
     work.check()?;
     Ok(fields)
 }
-fn hierarchy_folders<'m, 'a>(
-    tables: &[HierTableSpec],
+fn hierarchy_held<'m, 'a>(
+    tree: &OnlyTree<'_, '_>,
     mem: &'m MemBudget<'a>,
     env: &ExecEnv<'_>,
 ) -> Result<BuilderVec<'m, 'a, u32>, ExecError> {
-    let mut out = BuilderVec::new(tables.len(), mem, env)?;
+    let mut out = BuilderVec::new(tree.tables.len(), mem, env)?;
     let mut work = LedgerWork::new(env);
-    for table in tables {
+    for (table, _) in tree.tables.iter() {
         work.step()?;
-        if table.folder.is_some() {
-            out.push(table.number, env)?;
+        if tree.holds_roots(*table) {
+            out.push(*table, env)?;
         }
     }
     work.check()?;
     Ok(out)
 }
+fn hierarchy_add_empties<'m, 'a>(
+    nodes: &mut BuilderVec<'m, 'a, Node<'m, 'a>>,
+    held: &[u32],
+    mem: &'m MemBudget<'a>,
+    env: &ExecEnv<'_>,
+) -> Result<(), ExecError> {
+    let mut work = LedgerWork::new(env);
+    for &number in held {
+        let (mut root, mut own) = (false, false);
+        for node in nodes.iter() {
+            work.step()?;
+            if let QValue::Ref { table, .. } = &*node.value
+                && *table == number
+            {
+                if is_empty_ref(&node.value) {
+                    own = true;
+                } else {
+                    root |= node.parent.is_none();
+                }
+            }
+        }
+        if root && !own {
+            let value = PaidValue::copy(&empty_ref(number), mem, Some(env))?;
+            let children = BuilderVec::new(0, mem, env)?;
+            nodes.push(
+                Node {
+                    value,
+                    parent: None,
+                    children,
+                    group: None,
+                    upper: false,
+                    first: usize::MAX,
+                    depth: 0,
+                },
+                env,
+            )?;
+        }
+    }
+    work.check()
+}
 fn hierarchy_empties<'m, 'a>(
     nodes: &[Node<'_, '_>],
-    folders: &[u32],
+    held: &[u32],
     mem: &'m MemBudget<'a>,
     env: &ExecEnv<'_>,
     mut empty: impl FnMut(&QValue) -> bool,
@@ -2284,7 +2572,7 @@ fn hierarchy_empties<'m, 'a>(
         work.step()?;
         if empty(&node.value)
             && let QValue::Ref { table, .. } = &*node.value
-            && folders.contains(table)
+            && held.contains(table)
         {
             out.push((*table, index), env)?;
         }

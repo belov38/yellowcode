@@ -423,7 +423,7 @@ struct UrlParams {
 
 fn params(body: &[u8]) -> Result<UrlParams, QueryError> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(e.to_string()))?;
     let mut out = UrlParams {
         ask: false,
@@ -566,14 +566,13 @@ actionPurpose=\"Finish\"><lf:handlers><lf:handler handlerName=\"CopyUrlToClipboa
         fid,
         form_id: URL_FORM_ID.into(),
         form,
-        descr: url_descr(),
+        descr: url_descr().into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
         added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,

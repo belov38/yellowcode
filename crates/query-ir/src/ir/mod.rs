@@ -9,14 +9,16 @@ pub mod stats;
 
 pub(crate) use from_tir::build_restriction;
 pub use from_tir::build_stmt;
+pub(crate) use from_tir::temp_balances;
 pub(crate) use from_tir::visit_expr as visit_expr_in_place;
 pub(crate) use from_tir::visit_rel;
 pub(crate) use from_tir::{
-    UnionPresent, distinct_movement_presentation, distinct_paired_presentation, is_pure_ref_type,
-    union_presentation,
+    PartOrder, TREE, hierarchy_union_shape, orders_parts, uniform_union_autoorder,
+    union_autoorder_col_orderable,
 };
 pub(crate) use from_tir::{
-    hierarchy_union_shape, uniform_union_autoorder, union_autoorder_col_orderable,
+    UnionPresent, distinct_movement_presentation, distinct_paired_presentation, is_pure_ref_type,
+    keeps_other_values, union_presentation,
 };
 pub use print::print;
 
@@ -41,6 +43,7 @@ pub enum ColSel {
 pub struct StmtS {
     pub qr8: Vec<Qr8Param>,
     pub static_analysis: bool,
+    pub to_temp: bool,
     pub root: Rel,
     pub columns: Vec<ColumnInfo>,
     pub sources: Vec<SourceS>,
@@ -51,6 +54,7 @@ pub struct StmtS {
     pub auto_number: Option<u16>,
     pub nested: Vec<NestedS>,
     pub present: Vec<u16>,
+    pub present_inline: Vec<u16>,
     pub totals: Option<crate::totals::TotalsS>,
     pub max_depth: u32,
 }
@@ -324,6 +328,69 @@ pub enum ExprKind {
         args: Vec<Expr>,
     },
     Unit(Kw),
+}
+
+impl Expr {
+    pub(crate) fn columns_mut(&mut self, f: &mut dyn FnMut(SrcId, &mut ColSel)) {
+        match &mut self.kind {
+            ExprKind::Col { src, col } => f(*src, col),
+            ExprKind::Lit(_)
+            | ExprKind::Param(_)
+            | ExprKind::Value(_)
+            | ExprKind::KeyRef(_)
+            | ExprKind::AggRef(_)
+            | ExprKind::Out(_)
+            | ExprKind::Unit(_) => {}
+            ExprKind::Deref { base: x, .. }
+            | ExprKind::LocalKey { orig: x, .. }
+            | ExprKind::OuterKey { orig: x, .. }
+            | ExprKind::Neg(x)
+            | ExprKind::Not(x)
+            | ExprKind::SectionAgg { owner: x, .. }
+            | ExprKind::IsNull { l: x, .. }
+            | ExprKind::Refs { l: x, .. }
+            | ExprKind::Cast { x, .. } => x.columns_mut(f),
+            ExprKind::Arith { first, steps } => {
+                first.columns_mut(f);
+                for (_, x, _) in steps {
+                    x.columns_mut(f);
+                }
+            }
+            ExprKind::And(l) | ExprKind::Or(l) | ExprKind::Func { args: l, .. } => {
+                l.iter_mut().for_each(|x| x.columns_mut(f));
+            }
+            ExprKind::Compare(_, a, b) => {
+                a.columns_mut(f);
+                b.columns_mut(f);
+            }
+            ExprKind::InList { l, rhs, .. } => {
+                l.iter_mut().chain(rhs).for_each(|x| x.columns_mut(f));
+            }
+            ExprKind::InQuery { l, .. } => l.iter_mut().for_each(|x| x.columns_mut(f)),
+            ExprKind::Between { l, lo, hi, .. } => {
+                for x in [l, lo, hi] {
+                    x.columns_mut(f);
+                }
+            }
+            ExprKind::Like { l, pat, .. } => {
+                l.columns_mut(f);
+                pat.columns_mut(f);
+            }
+            ExprKind::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                for x in operand.iter_mut().chain(else_) {
+                    x.columns_mut(f);
+                }
+                for (c, r) in whens {
+                    c.columns_mut(f);
+                    r.columns_mut(f);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

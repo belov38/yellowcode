@@ -417,11 +417,15 @@ impl AccountingArguments {
         })
     }
 
+    pub(crate) fn balance_bound(expression: &TExpr) -> bool {
+        Self::plain_date(expression) || matches!(&expression.kind, TKind::Param(_))
+    }
+
     pub(crate) fn supports_balance(self, args: &[Option<TExpr>]) -> bool {
         !self.deferred
             && self.date_slots & !1 == 0
             && match args.first().and_then(Option::as_ref) {
-                Some(e) => self.date_slots & 1 != 0 && Self::plain_date(e),
+                Some(e) => self.date_slots & 1 != 0 && Self::balance_bound(e),
                 None => self.date_slots & 1 == 0,
             }
             && args.iter().enumerate().skip(1).all(|(i, arg)| {

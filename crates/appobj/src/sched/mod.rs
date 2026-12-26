@@ -107,7 +107,10 @@ impl Manager {
     }
 
     fn admit(&self, ex: &mut Execution, member: &str) -> CallResult<()> {
-        if call_ctx(ex).is_some_and(|c| c.sess.user().no_users) {
+        let user = call_ctx(ex).map(|c| c.sess.user().clone());
+        let admitted =
+            user.is_some_and(|u| u.no_users || crate::access_right::administers(ex, &self.app, &u));
+        if admitted {
             Ok(())
         } else {
             Err(self

@@ -126,6 +126,7 @@ version = "0.1.0"
 dependencies = [
  "brace",
  "bsl-compiler",
+ "bsl-lib",
  "bsl-prim",
  "bsl-stdlib",
  "bsl-syntax",
@@ -980,6 +981,7 @@ dependencies = [
  "query-syntax",
  "roxmltree",
  "sheet-doc",
+ "xml-tree",
 ]
 
 [[package]]
@@ -1393,6 +1395,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sheet-doc",
+ "xml-tree",
  "yellowcode-core",
 ]
 
@@ -2606,7 +2609,9 @@ dependencies = [
 name = "mdconf"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "brace",
+ "config-rows",
  "md-forms",
  "md-graphics",
  "md-model",
@@ -2614,6 +2619,11 @@ dependencies = [
  "mdconf-core",
  "mdschema",
  "memory-budget",
+ "rand 0.9.5",
+ "serde",
+ "sha1 0.10.7",
+ "unicode-normalization",
+ "v8cont",
  "zraw",
 ]
 
@@ -3090,11 +3100,12 @@ dependencies = [
  "thiserror 2.0.21",
  "v8users",
  "webpki-roots",
+ "xml-tree",
 ]
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.61"
+version = "0.1.0-alpha.62"
 dependencies = [
  "cf-fixtures",
  "dunce",
@@ -3108,6 +3119,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tempfile",
  "ui-style",
+ "windows-sys 0.61.2",
  "yellowcode-core",
  "yellowcode-http",
  "yellowcode-telemetry",
@@ -4330,6 +4342,7 @@ dependencies = [
  "bsl-vm",
  "platform-catalog",
  "roxmltree",
+ "xml-tree",
 ]
 
 [[package]]
@@ -6158,6 +6171,13 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "xml-tree"
+version = "0.1.0"
+dependencies = [
+ "roxmltree",
 ]
 
 [[package]]

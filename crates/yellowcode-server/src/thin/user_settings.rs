@@ -195,6 +195,31 @@ fn appobj_to_wire(
     }
 }
 
+fn answer_of(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    val: &UserSettingValue,
+) -> Result<Result<Vec<u8>, String>, ProcessError> {
+    Ok(appobj_to_wire(ex, cfg, val)?
+        .and_then(|wv| w::build_user_setting_response(&wv).map_err(|e| e.to_string())))
+}
+
+fn reads_setting(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    val: &UserSettingValue,
+    gone: &mut Option<ProcessError>,
+) -> Result<(), String> {
+    match answer_of(ex, cfg, val) {
+        Ok(read) => read.map(drop),
+        Err(e) => {
+            let why = e.to_string();
+            *gone = Some(e);
+            Err(why)
+        }
+    }
+}
+
 const NS_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
 
 fn search_value_from_wire(ex: &mut Execution, v: &w::SearchValue) -> values::Converted<Value> {
@@ -257,7 +282,7 @@ fn xml_error_response(err: w::XmlError) -> ResponseData {
 fn storage_error_response(err: UserSettingsError) -> ResponseData {
     match err {
         UserSettingsError::BadRequest(msg) => exception(400, &msg),
-        UserSettingsError::NotImplemented(msg) => refused(&msg),
+        UserSettingsError::NotImplemented(msg) | UserSettingsError::Unread(msg) => refused(&msg),
         UserSettingsError::Internal(msg) => exception(500, &msg),
     }
 }
@@ -310,7 +335,7 @@ impl ThinServer {
         enum LoadOutcome {
             NotModified(String),
             NoContent(Option<String>),
-            Ok(Option<String>, w::WireSetting),
+            Ok(Option<String>, Vec<u8>),
             StorageErr(UserSettingsError),
             Refuse(String),
         }
@@ -354,8 +379,8 @@ impl ThinServer {
                         };
                         match loaded.value {
                             None => Ok(LoadOutcome::NoContent(out_etag)),
-                            Some(val) => match appobj_to_wire(ex, &app.model().config, &val)? {
-                                Ok(wv) => Ok(LoadOutcome::Ok(out_etag, wv)),
+                            Some(val) => match answer_of(ex, &app.model().config, &val)? {
+                                Ok(body) => Ok(LoadOutcome::Ok(out_etag, body)),
                                 Err(why) => Ok(LoadOutcome::Refuse(why)),
                             },
                         }
@@ -386,18 +411,15 @@ impl ThinServer {
                     .push(("Cache-Control".to_owned(), cache.to_owned()));
                 r
             }
-            Ok(LoadOutcome::Ok(tag, wv)) => match w::build_user_setting_response(&wv) {
-                Ok(bytes) => {
-                    let mut r = xml(bytes);
-                    if let Some(tag) = tag {
-                        r.headers.push(("ETag".to_owned(), format!("\"{tag}\"")));
-                    }
-                    r.headers
-                        .push(("Cache-Control".to_owned(), cache.to_owned()));
-                    r
+            Ok(LoadOutcome::Ok(tag, body)) => {
+                let mut r = xml(body);
+                if let Some(tag) = tag {
+                    r.headers.push(("ETag".to_owned(), format!("\"{tag}\"")));
                 }
-                Err(e) => xml_error_response(e),
-            },
+                r.headers
+                    .push(("Cache-Control".to_owned(), cache.to_owned()));
+                r
+            }
             Ok(LoadOutcome::StorageErr(e)) => storage_error_response(e),
             Ok(LoadOutcome::Refuse(why)) => refused(&format!("userSettings?cmd=load: {why}")),
             Err(e) => call_error_response(req, live, e),
@@ -464,12 +486,13 @@ impl ThinServer {
 
         let res = self
             .process
-            .client_call_in(&self.context(), live.handle, None, |_, ex| {
+            .client_call_in(&self.context(), live.handle, None, |app, ex| {
                 let value = match wire_to_appobj(ex, &wire_val)? {
                     Ok(v) => v,
                     Err(why) => return Ok(SaveOutcome::Refuse(why)),
                 };
-                match user_settings_save(
+                let mut gone = None;
+                let saved = user_settings_save(
                     &app_arc,
                     ex,
                     storage_kind,
@@ -477,7 +500,12 @@ impl ThinServer {
                     &settings_key,
                     user_id,
                     &value,
-                ) {
+                    &mut |ex, old| reads_setting(ex, &app.model().config, old, &mut gone),
+                );
+                if let Some(e) = gone {
+                    return Err(e);
+                }
+                match saved {
                     Ok(_) => Ok(SaveOutcome::Ok),
                     Err(e) => Ok(SaveOutcome::StorageErr(e)),
                 }
@@ -509,7 +537,7 @@ impl ThinServer {
 
         let res = self
             .process
-            .client_call_in(&self.context(), live.handle, None, |_, ex| {
+            .client_call_in(&self.context(), live.handle, None, |app, ex| {
                 let mut items = Vec::with_capacity(wire_items.len());
                 for wi in &wire_items {
                     let value = match wire_to_appobj(ex, &wi.value)? {
@@ -524,7 +552,14 @@ impl ThinServer {
                         value,
                     });
                 }
-                match user_settings_save_array(&app_arc, ex, &items) {
+                let mut gone = None;
+                let saved = user_settings_save_array(&app_arc, ex, &items, &mut |ex, old| {
+                    reads_setting(ex, &app.model().config, old, &mut gone)
+                });
+                if let Some(e) = gone {
+                    return Err(e);
+                }
+                match saved {
                     Ok(()) => Ok(SaveOutcome::Ok),
                     Err(e) => Ok(SaveOutcome::StorageErr(e)),
                 }

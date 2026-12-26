@@ -47,6 +47,7 @@ mod exclusive;
 mod extensions;
 mod find_refs;
 mod fo_version;
+pub mod form_choice;
 mod fts;
 mod functional_option;
 mod hierarchy;
@@ -60,7 +61,7 @@ pub use ib_timezone::ParamsSource;
 pub fn md5(input: &[u8]) -> [u8; 16] {
     ib_timezone::md5(input)
 }
-mod intercepts;
+pub mod intercepts;
 mod journal;
 mod kind_managers;
 pub mod locks;
@@ -74,7 +75,7 @@ pub mod names;
 mod navlink;
 mod numerator;
 mod object_locks;
-pub use object_locks::force_unlock;
+pub use object_locks::{force_unlock, lock_form_data};
 pub mod objects;
 mod objtab;
 mod picture_lib;
@@ -83,7 +84,9 @@ mod platform_values;
 mod posting;
 mod predefined;
 pub mod present;
+mod query_builder;
 mod queryhost;
+pub mod raised;
 mod read;
 mod read_budget;
 mod read_scope;
@@ -102,6 +105,7 @@ mod server_env;
 pub mod session;
 mod session_info;
 mod session_lock;
+mod set_exports;
 mod settings_cfg;
 mod settings_desc;
 mod settings_storage;
@@ -123,15 +127,15 @@ mod xml_strings;
 pub use app::*;
 pub use bgjobs::{FIRST_LOOK_MS, JobHost, JobStart, Planner, ThreadJobHost, local_now, run_job};
 pub use error::{AppError, Result};
-pub use notices::notification_json;
+pub use query::{result_columns as query_columns, rows_failed as query_rows_failed};
 pub use queryhost::CallQueryProvider;
 pub use read_scope::{DataArea, ReadOnlyScope};
 #[doc(hidden)]
-pub use regread::{FormSetEdit, QueryingMethod, form_set_edit};
+pub use regread::{FormSetEdit, QueryingMethod, form_set_edit, record_manager_key_names};
 pub use rights::{Right, RightTarget};
 pub use session::*;
 pub use settings_storage::{
-    ErrorProcessingRecord, SearchHistoryItem, SystemSettingsRecord, UserSettingLoad,
+    ErrorProcessingRecord, ReadsSetting, SearchHistoryItem, SystemSettingsRecord, UserSettingLoad,
     UserSettingSaveItem, UserSettingValue, UserSettingsError, can_save_user_data,
     delete_system_settings_record, error_processing_records, save_settings_parts_in,
     save_system_settings_parts, save_system_settings_text, settings_files_in,

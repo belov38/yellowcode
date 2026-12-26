@@ -400,13 +400,12 @@ fn opened(
         fid,
         form_id: form_id.into(),
         form,
-        descr,
+        descr: descr.into(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
         spec_items: spec.desc.items,
         created_base: None,
-        events: Vec::new(),
         main: None,
         constants: false,
         owner: None,
@@ -654,7 +653,7 @@ struct Kind {
 
 fn kinds(body: &[u8]) -> Result<Vec<Kind>, QueryError> {
     let text = String::from_utf8_lossy(body);
-    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+    let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| QueryError::Request(e.to_string()))?;
     let prms = doc
         .root_element()

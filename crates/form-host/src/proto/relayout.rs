@@ -25,7 +25,7 @@ pub(crate) fn query_layouter(
     body: &str,
 ) -> Result<String, QueryError> {
     let text = body.trim_start_matches('\u{feff}');
-    let doc = roxmltree::Document::parse(text).map_err(|e| QueryError::Request(e.to_string()))?;
+    let doc = xml_tree::parse(text).map_err(|e| QueryError::Request(e.to_string()))?;
     let r = doc.root_element();
     if child(r, "needReexpand").is_some_and(|n| n.text() == Some("true")) {
         return Err(unobserved("queryLayouter with needReexpand"));
@@ -43,7 +43,7 @@ pub(crate) fn query_layouter(
     }
     let before = super::call::item_state(o, &flat);
     if let Some(elchs) = child(r, "elchs") {
-        super::call::apply_elchs(o, &flat, elchs, false)?;
+        super::call::apply_elchs(ex, o, &flat, elchs, false)?;
     }
     let after = super::call::item_state(o, &flat);
     for (id, p, v) in &after {
@@ -88,7 +88,7 @@ pub(crate) fn query_layouter(
         .into_iter()
         .filter(|(i, p, _)| !(*p == "Заголовок" && forced.contains(i)))
         .collect();
-    let pre = super::call::title_layout(ex, &o.spec_items, &flat, &before, &after)?;
+    let pre = super::call::title_layout(ex, &o.form, &o.spec_items, &flat, &before, &after)?;
     Ok(answer(text, r, &pre))
 }
 

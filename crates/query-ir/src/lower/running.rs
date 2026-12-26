@@ -26,6 +26,27 @@ impl RunningBalanceL {
         raw::width(self.dims, self.resources) + self.period_fields.len()
     }
 }
+pub(super) fn wanted_components(shape: &VtShape, used: &HashSet<QFieldId>) -> Vec<(usize, usize)> {
+    let read = |fs: &[(QFieldId, usize)]| -> Vec<usize> {
+        fs.iter()
+            .filter(|(f, _)| used.contains(f))
+            .map(|(_, c)| *c)
+            .collect()
+    };
+    let mut components: Vec<usize> = Vec::new();
+    for (_, fs) in &shape.resources {
+        for c in read(fs) {
+            if !components.contains(&c) {
+                components.push(c);
+            }
+        }
+    }
+    let resources = shape.resources.iter().enumerate();
+    resources
+        .filter(|(_, (_, fs))| !read(fs).is_empty())
+        .flat_map(|(r, _)| components.iter().map(move |c| (r, *c)))
+        .collect()
+}
 fn col(i: usize) -> R<PExpr> {
     u16::try_from(i)
         .map(PExpr::Col)
@@ -149,6 +170,7 @@ impl Lower<'_> {
                 PeriodField::Unit(kw) => cut(begin(*kw, col(0)?)),
                 PeriodField::Recorder => col(1)?,
                 PeriodField::LineNumber => col(2)?,
+                PeriodField::Adjustment => return internal("the adjustment of this register"),
             });
         }
         let mut keys = vec![
@@ -181,6 +203,7 @@ impl Lower<'_> {
                         zero()
                     }
                 }
+                PeriodField::Adjustment => return internal("the adjustment of this register"),
             }));
         }
         let nk = keys.len();
@@ -235,16 +258,7 @@ impl Lower<'_> {
             input: input.take(),
             keys: sort,
         };
-        let mut wanted: Vec<_> = shape
-            .resources
-            .iter()
-            .enumerate()
-            .flat_map(|(r, (_, fs))| {
-                fs.iter()
-                    .filter(|(f, _)| used.contains(f))
-                    .map(move |(_, c)| (r, *c))
-            })
-            .collect();
+        let mut wanted = wanted_components(shape, used);
         if wanted.is_empty() {
             for r in 0..nr {
                 wanted.extend([raw::BALANCE, raw::RECEIPT, raw::EXPENSE].map(|c| (r, c)));

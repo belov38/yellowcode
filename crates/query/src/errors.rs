@@ -73,6 +73,21 @@ pub(crate) fn is_poisoned_transaction(text: &str) -> bool {
             | "Errors occurred earlier in this transaction!"
     )
 }
+pub(crate) fn of_the_rows(e: &BatchError) -> bool {
+    match e {
+        BatchError::Exec(ExecError::Runtime(_)) => true,
+        BatchError::Compile(_)
+        | BatchError::Exec(
+            ExecError::Rights(_)
+            | ExecError::Host(_)
+            | ExecError::Fatal(_)
+            | ExecError::Later { .. }
+            | ExecError::Memory(_)
+            | ExecError::Structure(_)
+            | ExecError::Native(_),
+        ) => false,
+    }
+}
 pub(crate) fn batch_error(ex: &Execution, text: &str, e: BatchError) -> CallError {
     let lang = match ex.lang() {
         bsl_vm::Lang::Ru => query_syntax::Lang::Ru,

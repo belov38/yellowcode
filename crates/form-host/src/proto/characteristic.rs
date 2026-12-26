@@ -919,8 +919,7 @@ pub(crate) fn with_columns(
         let table = &c.table_name;
         let text = out.trim_start_matches('\u{feff}');
         let lead = out.len() - text.len();
-        let doc =
-            roxmltree::Document::parse(text).map_err(|e| format!("the layout of the form: {e}"))?;
+        let doc = xml_tree::parse(text).map_err(|e| format!("the layout of the form: {e}"))?;
         let Some(hippo) = doc.descendants().find(|n| n.tag_name().name() == "hippo") else {
             return Err("the layout of the form without hippo".into());
         };

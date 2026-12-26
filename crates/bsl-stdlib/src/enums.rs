@@ -98,6 +98,33 @@ pub fn enum_value(t: TypeIdx, name: &str) -> Option<Value> {
     member_fn(t)?(t, find_value(t, name)?)
 }
 
+pub fn unfilled_value(t: TypeId) -> Option<Value> {
+    static BY_TYPE: OnceLock<HashMap<TypeId, (TypeIdx, &'static str)>> = OnceLock::new();
+    let (t, name) = BY_TYPE
+        .get_or_init(|| {
+            let mut map = HashMap::new();
+            for (i, info) in catalog().types().iter().enumerate() {
+                let Ok(i) = u16::try_from(i) else { break };
+                let given = match info.name_en.as_str() {
+                    "AccountType" => Some("АктивноПассивный"),
+                    "FileNamesEncodingInArchiveFile" => Some("Авто"),
+                    _ => None,
+                };
+                let first = info.values.iter().find(|v| match given {
+                    Some(name) => v.name_ru == name,
+                    None => v.ordinal == Some(0),
+                });
+                if let Some(v) = first {
+                    let i = TypeIdx(i);
+                    map.insert(TypeId::of_catalog(i), (i, v.name_ru.as_str()));
+                }
+            }
+            map
+        })
+        .get(&t)?;
+    enum_value(*t, name)
+}
+
 const OLD_NAMES: &[(&str, &str, &str, &str)] = &[
     (
         "UsualGroupRepresentation",

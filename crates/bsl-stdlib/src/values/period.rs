@@ -6,7 +6,7 @@ use crate::ui::{enum_val, model_names, model_ordinal};
 use crate::xdto::{XdtoCodec, XdtoCtx, XdtoData};
 use brace::Node;
 use bsl_lib::xdto::QName;
-use bsl_prim::{BslDate, boost_hash};
+use bsl_prim::{BslDate, Str, boost_hash};
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, ObjRef, SharedObject,
     SharedValue, TypeId, Value,
@@ -68,6 +68,10 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = yoe + era * 400 + i64::from(m <= 2);
     (y, m, d)
+}
+
+fn year_of(z: i64) -> i64 {
+    civil_from_days(z).0
 }
 
 fn days_of(d: BslDate) -> i64 {
@@ -193,6 +197,17 @@ fn shift_months(z: i64, delta: i64) -> i64 {
     first + i64::from(d.min(days_in_month(ny, nm))) - 1
 }
 
+pub fn standard_period_days(
+    name: &str,
+    today: YearMonthDay,
+) -> Option<(YearMonthDay, YearMonthDay)> {
+    let (y, m, d) = today;
+    let (first, last) = period_days(name, days_from_civil(y, m, d))?;
+    Some((civil_from_days(first), civil_from_days(last)))
+}
+
+pub type YearMonthDay = (i64, u32, u32);
+
 fn period_days(name: &str, today: i64) -> Option<(i64, i64)> {
     let z = today;
     match name {
@@ -201,7 +216,7 @@ fn period_days(name: &str, today: i64) -> Option<(i64, i64)> {
         "Tomorrow" => return Some((z + 1, z + 1)),
         "Last7Days" => return Some((z - 6, z)),
         "Next7Days" => return Some((z, z + 6)),
-        "Month" => return Some((shift_months(z, -1) + 1, z)),
+        "Month" => return Some((shift_months(z + 1, -1), z)),
         _ => {}
     }
     if let Some(u) = name
@@ -237,7 +252,15 @@ fn period_days(name: &str, today: i64) -> Option<(i64, i64)> {
         }
         let end = match unit.months() {
             Some(m) => shift_months(z, sign * m),
-            None => (start + (z - unit_start(unit, z))).min(unit_end(unit, start)),
+            None => {
+                let last = unit_end(unit, start);
+                let end = (start + (z - unit_start(unit, z))).min(last);
+                if unit == Unit::Week && year_of(end) != year_of(start) {
+                    last
+                } else {
+                    end
+                }
+            }
         };
         return Some((start, end));
     }
@@ -378,7 +401,43 @@ impl StdPeriod {
     }
 }
 
+pub(crate) fn beginning_date(ex: &Execution, v: &Value) -> Option<BslDate> {
+    let o = v.as_object()?;
+    Some(o.as_any().downcast_ref::<StdBegin>()?.date(ex))
+}
+
 impl HostObject for StdPeriod {
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        let st = self.st.get();
+        if variant_name(&period_variant_type(), st.variant) != "Custom" {
+            let v = self.variant_value();
+            return Ok(Some(ex.present(&v)?));
+        }
+        if self.is_empty_value() {
+            return Ok(Some(Str::from("")));
+        }
+        let mut sides = Vec::with_capacity(2);
+        for d in [st.start, st.end] {
+            sides.push(if d == BslDate::EMPTY {
+                String::new()
+            } else {
+                let text = ex.call_global(
+                    "Формат",
+                    &mut [Arg::Val(Value::Date(d)), Arg::Val(Value::from("ДЛФ=D"))],
+                )?;
+                ex.present(&text)?.to_string_lossy()
+            });
+        }
+        Ok(Some(Str::from(sides.join(" - ").as_str())))
+    }
+
+    fn is_empty_value(&self) -> bool {
+        let st = self.st.get();
+        variant_name(&period_variant_type(), st.variant) == "Custom"
+            && st.start == BslDate::EMPTY
+            && st.end == BslDate::EMPTY
+    }
+
     fn retained_memory(&self, visit: &mut dyn bsl_vm::RetainedMemory) -> Result<bool, Exception> {
         visit.mutable();
         Ok(true)
@@ -519,6 +578,24 @@ impl StdBegin {
 }
 
 impl HostObject for StdBegin {
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        let st = self.st.get();
+        let v = if is_custom(&begin_variant_type(), st.variant) {
+            Value::Date(st.date)
+        } else {
+            enum_val(
+                types().begin_variant,
+                variant_name(&begin_variant_type(), st.variant),
+            )
+        };
+        Ok(Some(ex.present(&v)?))
+    }
+
+    fn is_empty_value(&self) -> bool {
+        let st = self.st.get();
+        is_custom(&begin_variant_type(), st.variant) && st.date == BslDate::EMPTY
+    }
+
     fn retained_memory(&self, visit: &mut dyn bsl_vm::RetainedMemory) -> Result<bool, Exception> {
         visit.mutable();
         Ok(true)

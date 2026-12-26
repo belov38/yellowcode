@@ -19,6 +19,8 @@ enum Miss {
 
 const NOT_BRACE: &str = "rights:not_brace";
 
+pub(crate) const STANDARD_SECTION: &str = "28db313d-dbc2-4b83-8c4a-d2aeee708062";
+
 impl Miss {
     fn key(&self) -> String {
         match self {
@@ -52,15 +54,27 @@ pub(crate) fn unresolved_ids(tree: &Node, known: impl Fn(Guid) -> bool) -> Vec<G
     out
 }
 
-pub(crate) fn mentioned(bytes: &[u8], ids: &[Guid]) -> Vec<Guid> {
+fn is_header(bytes: &[u8], at: usize, len: usize) -> bool {
+    let named = bytes
+        .get(at + len..)
+        .and_then(|b| b.strip_prefix(b"}"))
+        .map(<[u8]>::trim_ascii_start)
+        .and_then(|b| b.strip_prefix(b","))
+        .is_some_and(|b| b.trim_ascii_start().starts_with(b"\""));
+    named || bytes.get(..at).is_some_and(|b| b.ends_with(b"{1,0,"))
+}
+
+pub(crate) fn defined(bytes: &[u8], ids: &[Guid]) -> Vec<Guid> {
     ids.iter()
         .copied()
         .filter(|id| {
             let lower = id.to_string();
             let upper = lower.to_ascii_uppercase();
-            [lower, upper]
-                .iter()
-                .any(|t| memchr::memmem::find(bytes, t.as_bytes()).is_some())
+            *id != Guid::NIL
+                && [lower, upper].iter().any(|t| {
+                    memchr::memmem::find_iter(bytes, t.as_bytes())
+                        .any(|at| is_header(bytes, at, t.len()))
+                })
         })
         .collect()
 }
@@ -110,7 +124,7 @@ fn parent_guids(bytes: &[u8]) -> Option<Vec<Guid>> {
     }
 }
 
-pub(crate) fn mentioned_in<'n, B, E>(
+pub(crate) fn defined_in<'n, B, E>(
     names: impl IntoIterator<Item = &'n str>,
     skip: impl Fn(&str) -> bool,
     vendor: &VendorEntries,
@@ -128,8 +142,9 @@ where
         if skip(name) || vendor.contains(name) {
             continue;
         }
+        seen.extend(Guid::parse(name).filter(|id| ids.contains(id)));
         if let Some(bytes) = raw(name)? {
-            seen.extend(mentioned(&bytes, ids));
+            seen.extend(defined(&bytes, ids));
         }
         if seen.len() == ids.len() {
             break;
@@ -196,13 +211,21 @@ fn resolve(
             .and_then(|n| n.at(0))
             .and_then(Node::text)
             .ok_or(Miss::Malformed)?;
-        let nm = kind
-            .and_then(|k| schema.std_attr(k, sid))
-            .ok_or(Miss::Unresolved)?;
+        let class = r.get(3).and_then(|n| n.at(1)).and_then(Node::text);
+        let (word, nm) = if class == Some(STANDARD_SECTION) {
+            let nm = kind.and_then(|k| crate::objects::overlay::std_section(k, sid));
+            ("StandardTabularSection", nm)
+        } else {
+            (
+                "StandardAttribute",
+                kind.and_then(|k| schema.std_attr(k, sid)),
+            )
+        };
+        let nm = nm.ok_or(Miss::Unresolved)?;
         let sid: i32 = sid.trim().parse().map_err(|_| Miss::Malformed)?;
         return Ok(Resolved {
             target: RightTarget::StandardAttribute { owner: id, id: sid },
-            full_name: format!("{own}.StandardAttribute.{nm}"),
+            full_name: format!("{own}.{word}.{nm}"),
         });
     }
     let target = if id == cfg.id {
@@ -492,7 +515,9 @@ pub(crate) fn load(cx: &LoadCtx, cfg: &mut Configuration) -> Result<()> {
         let Some(role) = cfg.objects.get(i) else {
             continue;
         };
-        let name = format!("{}.0", role.id);
+        let role = role.id;
+        let name = format!("{role}.0");
+        let there = ids.iter().copied().find(|id| !removed.contains(id));
         let dangling: HashSet<Guid> = ids.into_iter().filter(|id| removed.contains(id)).collect();
         let res = if dangling.is_empty() {
             Err(Miss::Unresolved)
@@ -507,6 +532,9 @@ pub(crate) fn load(cx: &LoadCtx, cfg: &mut Configuration) -> Result<()> {
                 }
             }
         };
+        if let (Err(Miss::Unresolved), Some(id)) = (&res, there) {
+            miss(cfg, &[&format!("rights:unread:{role}:{id}")]);
+        }
         store(cfg, i, res);
     }
     Ok(())
@@ -543,14 +571,17 @@ fn removed_objects(
     let parents = cx.entries.raw(&format!("{}.4", cfg.header_id))?;
     let vendor = VendorEntries::of(cfg.id, parents.as_deref().map(Vec::as_slice));
     drop(parents);
-    let seen = mentioned_in(
+    let seen = defined_in(
         cx.entries.list().iter().map(|m| m.name.as_str()),
         |name| rights_entries.contains(name),
         &vendor,
         &ids,
         |name| cx.entries.raw(name).map_err(scan_error),
     )?;
-    Ok(ids.into_iter().filter(|id| !seen.contains(id)).collect())
+    Ok(ids
+        .into_iter()
+        .filter(|id| !seen.contains(id) && !cfg.index.missing.contains(id))
+        .collect())
 }
 
 fn scan_error(error: crate::Error) -> crate::Error {

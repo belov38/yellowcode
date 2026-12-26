@@ -830,6 +830,7 @@ fn host_packages(
         attribute_qualified: false,
         types,
         anonymous_types: Vec::new(),
+        from_schema: false,
         globals: Vec::new(),
     }])
 }

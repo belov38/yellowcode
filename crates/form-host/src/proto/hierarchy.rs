@@ -63,7 +63,7 @@ pub(crate) fn hierarchy(
     let text = std::str::from_utf8(body)
         .map_err(|_| QueryError::Request("the body is not UTF-8".into()))?
         .trim_start_matches('\u{feff}');
-    let doc = roxmltree::Document::parse(text).map_err(|e| QueryError::Request(e.to_string()))?;
+    let doc = xml_tree::parse(text).map_err(|e| QueryError::Request(e.to_string()))?;
     let r = doc.root_element();
     let ty = r
         .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))

@@ -9,7 +9,7 @@ use crate::store1cd::Store1cd;
 use ibschema::dbnames::DbNames;
 use ibschema::logical::LogicalSchema;
 use ibschema::rules::{self, Built, RulesOptions};
-use ibschema::storage::{StorageMap, TableId};
+use ibschema::storage::{FieldId, StorageMap, TableId};
 use ibschema::store::{Store, WriterGate};
 use mdconf::ConfigurationExt;
 use mdconf::{Configuration, LoadMeter, LoadOptions, LoadProfile};
@@ -31,18 +31,59 @@ const PINNED_WHY: &str =
     "the object of a pinned table that differs from the rules is read only as a whole";
 
 const ACCOUNTING_READ_ONLY_WHY: &str = "the accounting register has tables in a form the rules do not build (a \
-     shortened totals key, EDHash or a NOT NULL ext dimension value): read only as a whole";
+     NOT NULL ext dimension value with a type that is not a reference, or EDHash or a shortened totals key with a \
+     string among the ext dimensions or the dimensions without an accounting flag): read only as a whole";
 
-fn read_only_objects(built: &Built, actual: &LogicalSchema, map: &StorageMap) -> Vec<TableId> {
-    let names = crate::config::read_only_tables(built, actual);
-    built
-        .objects
-        .iter()
-        .filter(|o| o.tables.iter().any(|t| names.contains(&t.logical)))
-        .flat_map(|o| o.tables.iter())
-        .filter(|t| !t.logical.contains('.'))
-        .filter_map(|t| map.table_by_name(&t.logical))
-        .collect()
+const ACCOUNTING_EMPTY_ONLY_WHY: &str = "a string that is not empty in a dimension of an accounting register with \
+     EDHash or a shortened totals key: its totals were not compared with 1C";
+
+#[derive(Default)]
+struct AccountingTables {
+    closed: Vec<TableId>,
+    empty_only: Vec<(TableId, Vec<FieldId>)>,
+}
+
+impl AccountingTables {
+    fn of(
+        built: &Built,
+        actual: &LogicalSchema,
+        map: &StorageMap,
+        opts: &OpenOptions,
+    ) -> AccountingTables {
+        let mut forms = crate::config::accounting_forms(built, actual);
+        let mut empty_only = Vec::new();
+        for (name, fields) in &forms.empty_only {
+            let found = map.table_by_name(name).and_then(|t| {
+                let info = map.try_table(t)?;
+                let ids: Option<Vec<FieldId>> =
+                    fields.iter().map(|f| info.field_by_name(f)).collect();
+                Some((t, ids?))
+            });
+            match found {
+                Some(of) => empty_only.push(of),
+                None => forms.closed.push(name.clone()),
+            }
+        }
+        let closed = (built.objects.iter())
+            .filter(|o| o.tables.iter().any(|t| forms.closed.contains(&t.logical)))
+            .flat_map(|o| o.tables.iter())
+            .filter(|t| !t.logical.contains('.'))
+            .filter_map(|t| map.table_by_name(&t.logical))
+            .collect();
+        #[cfg(feature = "stand-writes")]
+        if opts.write_accounting_strings {
+            return AccountingTables::default();
+        }
+        #[cfg(not(feature = "stand-writes"))]
+        let _ = opts;
+        AccountingTables { closed, empty_only }
+    }
+
+    fn guard(&self, store: Store1cd) -> Store1cd {
+        store
+            .refusing_writes(&self.closed, ACCOUNTING_READ_ONLY_WHY)
+            .refusing_strings(&self.empty_only, ACCOUNTING_EMPTY_ONLY_WHY)
+    }
 }
 
 const EXTENSIONS_WHY: &str = "extensions";
@@ -76,6 +117,8 @@ pub struct OpenOptions {
     pub warn_write: Option<WarnWrite>,
     pub restore_modules: Option<Arc<dyn mdconf::ModuleRestorer>>,
     pub lazy_templates: bool,
+    #[cfg(feature = "stand-writes")]
+    pub write_accounting_strings: bool,
 }
 
 impl Default for OpenOptions {
@@ -96,6 +139,8 @@ impl OpenOptions {
             schema_check: SchemaCheck::Strict,
             load_profile: LoadProfile::Full,
             warn_write: None,
+            #[cfg(feature = "stand-writes")]
+            write_accounting_strings: false,
             restore_modules: None,
             lazy_templates: false,
         }
@@ -456,7 +501,7 @@ impl Infobase {
         let mut write_refusal = None;
         let mut pinned = Vec::new();
         let mut closed = Vec::new();
-        let mut read_only = Vec::new();
+        let mut accounting = AccountingTables::default();
         let kept_schema = MaybeCharged::Legacy(Arc::clone(&schema));
         let main_schema = Arc::clone(&schema);
         let mut extension_rows = false;
@@ -551,10 +596,11 @@ impl Infobase {
                                                     map.set_scheduled_jobs(
                                                         rules::scheduled_job_links(&cfg, &dbnames),
                                                     );
-                                                    read_only = read_only_objects(
+                                                    accounting = AccountingTables::of(
                                                         &rebuilt.built,
                                                         &merged_arc,
                                                         &map,
+                                                        &opts,
                                                     );
                                                     if let Some(request) = &opts.warn_write {
                                                         (pinned, closed) = pin::check_pin(
@@ -625,7 +671,7 @@ impl Infobase {
                                     raw.db(),
                                 )?;
                             }
-                            read_only = read_only_objects(&built, &actual, &map);
+                            accounting = AccountingTables::of(&built, &actual, &map, &opts);
                             if !diff.is_empty() {
                                 if !pinned_open {
                                     write_refusal.get_or_insert_with(|| {
@@ -731,7 +777,7 @@ impl Infobase {
         };
         let (mut refused, unobserved) = moved_refusals(&map, &moved, composed);
         refused.extend(unlisted_twins(raw.db(), &map, &moved));
-        let store = Arc::new(
+        let store = accounting.guard(
             Store1cd::new_with_extension_tables(
                 Arc::clone(raw.db_arc()),
                 Arc::new(map),
@@ -741,9 +787,9 @@ impl Infobase {
             )?
             .refusing_writes(&unobserved, EXTENSIONS_UNOBSERVED_WHY)
             .refusing_writes(&refused, EXTENSIONS_WHY)
-            .refusing_writes(&closed, PINNED_WHY)
-            .refusing_writes(&read_only, ACCOUNTING_READ_ONLY_WHY),
+            .refusing_writes(&closed, PINNED_WHY),
         );
+        let store = Arc::new(store);
         let map = Arc::clone(store.map());
         Ok(Infobase {
             path: file,
@@ -835,7 +881,7 @@ impl Infobase {
         let mut composable = false;
 
         let mut write_refusal = None;
-        let mut read_only = Vec::new();
+        let mut accounting = AccountingTables::default();
         let plain_map = |grow: &dyn Fn(u64, bool) -> Result<()>,
                          schema: &memory_budget::Charged<Arc<LogicalSchema>>|
          -> Result<StorageMap> {
@@ -964,10 +1010,11 @@ impl Infobase {
                                                         &rebuilt.built,
                                                     ) {
                                                         Ok(map) => {
-                                                            read_only = read_only_objects(
+                                                            accounting = AccountingTables::of(
                                                                 &rebuilt.built,
                                                                 &rebuilt.schema,
                                                                 &map,
+                                                                opts,
                                                             );
                                                             let new_schema_len = rebuilt.schema_len;
                                                             let new_schema = rebuilt.schema;
@@ -1042,7 +1089,7 @@ impl Infobase {
                                 diff.extend(notes);
                                 map
                             };
-                            read_only = read_only_objects(&built, &schema, &map);
+                            accounting = AccountingTables::of(&built, &schema, &map, opts);
                             if !diff.is_empty() {
                                 write_refusal.get_or_insert_with(|| {
                                     "schema differs from the rules".to_string()
@@ -1129,7 +1176,7 @@ impl Infobase {
         };
         drop(old_schema);
         drop(extension_schema);
-        let store = Arc::new(
+        let store = accounting.guard(
             Store1cd::new_with_extension_tables(
                 Arc::clone(&db),
                 Arc::new(map),
@@ -1137,9 +1184,9 @@ impl Infobase {
                 write_refusal.clone(),
                 &moved,
             )?
-            .refusing_writes(&moved, EXTENSIONS_WHY)
-            .refusing_writes(&read_only, ACCOUNTING_READ_ONLY_WHY),
+            .refusing_writes(&moved, EXTENSIONS_WHY),
         );
+        let store = Arc::new(store);
         let map = Arc::clone(store.map());
         lease.shrink(readers).map_err(memory)?;
         probe("open:done");

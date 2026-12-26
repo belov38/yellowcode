@@ -14,6 +14,320 @@ struct Ctx {
     refs: Vec<(Option<usize>, usize, QName)>,
 }
 
+fn property_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+const MAX_NAMES_TOTAL: usize = 2_000_000;
+
+#[derive(Default)]
+struct Names(std::collections::HashMap<String, usize>);
+
+impl Names {
+    fn has(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    fn add(&mut self, name: String) {
+        *self.0.entry(name).or_default() += 1;
+    }
+
+    fn drop_one(&mut self, name: &str) {
+        if let Some(n) = self.0.get_mut(name) {
+            *n -= 1;
+            if *n == 0 {
+                self.0.remove(name);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Added {
+    names: Vec<String>,
+    elements: Vec<String>,
+}
+
+#[derive(Default)]
+struct Naming {
+    names: Names,
+    elements: Names,
+    work: usize,
+}
+
+impl Naming {
+    fn spend(&mut self) -> Result<(), XdtoParseError> {
+        self.work += 1;
+        if self.work > MAX_NAMES_TOTAL {
+            return perr("XSD: too many properties with those of the base types");
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self, added: &Added) {
+        for n in &added.names {
+            self.names.drop_one(n);
+        }
+        for n in &added.elements {
+            self.elements.drop_one(n);
+        }
+    }
+
+    fn walk(
+        &mut self,
+        types: &mut [TypeDef],
+        children: &[Vec<usize>],
+        rank: &[usize],
+        roots: Vec<usize>,
+        seen: &mut [bool],
+        first: &mut Option<(usize, XdtoParseError)>,
+    ) {
+        enum Step {
+            Enter(usize),
+            Leave(Added),
+        }
+        let mut stack: Vec<Step> = roots.into_iter().rev().map(Step::Enter).collect();
+        while let Some(step) = stack.pop() {
+            let i = match step {
+                Step::Leave(added) => {
+                    self.leave(&added);
+                    continue;
+                }
+                Step::Enter(i) => i,
+            };
+            if seen.get(i).copied() != Some(false) {
+                continue;
+            }
+            if let Some(s) = seen.get_mut(i) {
+                *s = true;
+            }
+            let Some(TypeDef::Object(o)) = types.get_mut(i) else {
+                continue;
+            };
+            let mut added = Added::default();
+            let named = self.name_type(o, &mut added);
+            stack.push(Step::Leave(added));
+            match named {
+                Ok(()) => stack.extend(
+                    children
+                        .get(i)
+                        .into_iter()
+                        .flatten()
+                        .rev()
+                        .map(|c| Step::Enter(*c)),
+                ),
+                Err(e) => {
+                    let r = rank.get(i).copied().unwrap_or(usize::MAX);
+                    if first.as_ref().is_none_or(|(at, _)| r < *at) {
+                        *first = Some((r, e));
+                    }
+                }
+            }
+        }
+    }
+
+    fn name_type(&mut self, o: &mut ObjectType, added: &mut Added) -> Result<(), XdtoParseError> {
+        let mut elements = std::collections::HashSet::new();
+        let mut attributes = std::collections::HashSet::new();
+        for p in &mut o.properties {
+            if p.form == Form::Text {
+                continue;
+            }
+            self.spend()?;
+            let xml = std::mem::take(&mut p.name);
+            let plain = property_name(&xml);
+            let fault = |fault: Fault| {
+                Err(XdtoParseError {
+                    message: format!("XSD: the property {plain} of {}", o.name.clark()),
+                    fault: Some(fault),
+                })
+            };
+            let own = if p.form == Form::Element {
+                &mut elements
+            } else {
+                &mut attributes
+            };
+            if !own.insert(plain.to_lowercase()) {
+                if p.form != Form::Element {
+                    return perr(format!(
+                        "XSD: two attributes of {} make the property {plain}",
+                        o.name.clark()
+                    ));
+                }
+                return fault(Fault::DuplicateProperty {
+                    ty: o.name.clone(),
+                    name: plain.clone(),
+                });
+            }
+            let mut name = plain.clone();
+            let mut n = 0u32;
+            while self.names.has(&name.to_lowercase()) {
+                self.spend()?;
+                n += 1;
+                name = format!("{plain}{n}");
+            }
+            if p.form == Form::Element && self.elements.has(&xml) {
+                return fault(Fault::InheritedProperty {
+                    ty: o.name.clone(),
+                    name,
+                });
+            }
+            let folded = name.to_lowercase();
+            self.names.add(folded.clone());
+            added.names.push(folded);
+            if p.form == Form::Element {
+                added.elements.push(xml.clone());
+            }
+            p.local_name = (name != xml).then_some(xml);
+            p.name = name;
+        }
+        for n in &added.elements {
+            self.elements.add(n.clone());
+        }
+        Ok(())
+    }
+}
+
+type Imported<'a> = std::collections::HashMap<(&'a str, &'a str), &'a ObjectType>;
+
+fn name_properties(pkg: &mut Package, imported: &[&Package]) -> Result<(), XdtoParseError> {
+    let count = pkg.types.len();
+    let index: std::collections::HashMap<&str, usize> = pkg
+        .types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name().name.as_str(), i))
+        .collect();
+    let mut bases: Vec<Option<usize>> = vec![None; count];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut roots = Vec::new();
+    let mut outer: std::collections::BTreeMap<(String, String), Vec<usize>> = Default::default();
+    for (i, t) in pkg.types.iter().enumerate() {
+        let TypeDef::Object(o) = t else { continue };
+        match &o.base {
+            Some(b) if b.ns != pkg.ns => outer
+                .entry((b.ns.clone(), b.name.clone()))
+                .or_default()
+                .push(i),
+            Some(b) => match index.get(b.name.as_str()) {
+                Some(&at) if matches!(pkg.types.get(at), Some(TypeDef::Object(_))) => {
+                    if let Some(slot) = bases.get_mut(i) {
+                        *slot = Some(at);
+                    }
+                    if let Some(c) = children.get_mut(at) {
+                        c.push(i);
+                    }
+                }
+                _ => roots.push(i),
+            },
+            None => roots.push(i),
+        }
+    }
+    let (rank, order) = declared_order(&bases);
+    let mut seen = vec![false; count];
+    let mut first = None;
+    let mut naming = Naming::default();
+    naming.walk(
+        &mut pkg.types,
+        &children,
+        &rank,
+        roots,
+        &mut seen,
+        &mut first,
+    );
+    let mut known: Imported<'_> = Default::default();
+    for t in imported.iter().flat_map(|p| &p.types) {
+        if let TypeDef::Object(o) = t {
+            known.entry((&o.name.ns, &o.name.name)).or_insert(o);
+        }
+    }
+    for ((ns, name), derived) in outer {
+        let added = enter_imported(&mut naming, &known, &ns, &name)?;
+        naming.walk(
+            &mut pkg.types,
+            &children,
+            &rank,
+            derived,
+            &mut seen,
+            &mut first,
+        );
+        naming.leave(&added);
+    }
+    for i in order {
+        naming.walk(
+            &mut pkg.types,
+            &children,
+            &rank,
+            vec![i],
+            &mut seen,
+            &mut first,
+        );
+    }
+    match first {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn declared_order(bases: &[Option<usize>]) -> (Vec<usize>, Vec<usize>) {
+    let mut rank = vec![usize::MAX; bases.len()];
+    let mut order = Vec::with_capacity(bases.len());
+    let mut met = vec![false; bases.len()];
+    for start in 0..bases.len() {
+        let mut chain = Vec::new();
+        let mut at = Some(start);
+        while let Some(i) = at
+            && let Some(m) = met.get_mut(i)
+            && !*m
+        {
+            *m = true;
+            chain.push(i);
+            at = bases.get(i).copied().flatten();
+        }
+        for i in chain.into_iter().rev() {
+            if let Some(r) = rank.get_mut(i) {
+                *r = order.len();
+            }
+            order.push(i);
+        }
+    }
+    (rank, order)
+}
+
+fn enter_imported(
+    naming: &mut Naming,
+    known: &Imported<'_>,
+    ns: &str,
+    name: &str,
+) -> Result<Added, XdtoParseError> {
+    let mut added = Added::default();
+    let mut met = std::collections::HashSet::new();
+    let mut at = known.get(&(ns, name)).copied();
+    while let Some(o) = at
+        && met.insert((&o.name.ns, &o.name.name))
+    {
+        for p in &o.properties {
+            naming.spend()?;
+            let folded = p.name.to_lowercase();
+            naming.names.add(folded.clone());
+            added.names.push(folded);
+            if p.form == Form::Element {
+                let xml = p.local_name.as_deref().unwrap_or(&p.name).to_string();
+                naming.elements.add(xml.clone());
+                added.elements.push(xml);
+            }
+        }
+        at = o
+            .base
+            .as_ref()
+            .and_then(|b| known.get(&(b.ns.as_str(), b.name.as_str())))
+            .copied();
+    }
+    Ok(added)
+}
+
 fn check_attrs(e: &XmlElement, allowed: &[&str]) -> Result<(), XdtoParseError> {
     for a in &e.attrs {
         if a.qname == "xmlns" || a.prefix == "xmlns" {
@@ -86,6 +400,7 @@ pub fn parse_xsd_with(root: &XmlElement, imported: &[&Package]) -> Result<Packag
         anon: Default::default(),
         pkg: Package {
             ns: root.attr("targetNamespace").unwrap_or("").to_string(),
+            from_schema: true,
             ..Package::default()
         },
         el_q: form_default(root, "elementFormDefault")?,
@@ -155,6 +470,7 @@ pub fn parse_xsd_with(root: &XmlElement, imported: &[&Package]) -> Result<Packag
             p.nillable |= g.nillable;
         }
     }
+    name_properties(&mut ctx.pkg, imported)?;
     Ok(ctx.pkg)
 }
 

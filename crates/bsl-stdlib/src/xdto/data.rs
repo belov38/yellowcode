@@ -480,6 +480,10 @@ pub(crate) fn natural_type(v: &Value) -> Option<QName> {
     Some(QName::new(super::XS, n))
 }
 
+pub(crate) fn is_any_simple(ty: &QName) -> bool {
+    ty.ns == super::XS && ty.name == "anySimpleType"
+}
+
 pub(crate) fn value_to_data(
     ex: &mut Execution,
     m: &Model,
@@ -925,17 +929,33 @@ fn data_to_object(
     } else {
         DataObject::new(ex, factory.clone(), ty).map_err(|e| ex.call_error(e))?
     };
+    let m = &factory.model;
     let mut slots = Vec::with_capacity(props.len());
     for (name, items) in props {
         let mut v = Vec::with_capacity(items.len());
+        ex.charge(o.eps.len() as u64)?;
+        let declared = eprop_of(&o.eps, &name)
+            .map(|p| p.prop.ty.clone())
+            .filter(|t| {
+                !super::is_any(t)
+                    && !is_any_simple(t)
+                    && super::value_type(m, t).is_some()
+                    && !super::is_union(m, t)
+            });
         for mut i in items {
             v.push(match i.take_value() {
-                Some((ty, lexical, value)) => Item::Data(XdtoData::Value {
-                    projection: None,
-                    ty,
-                    lexical,
-                    value,
-                }),
+                Some((ty, lexical, value)) => match &declared {
+                    Some(declared) if !super::is_descendant(m, &ty, declared) => Item::Data(
+                        value_from_text(ex, m, declared, &lexical, false)
+                            .map_err(|e| ex.call_error(e))?,
+                    ),
+                    _ => Item::Data(XdtoData::Value {
+                        projection: None,
+                        ty,
+                        lexical,
+                        value,
+                    }),
+                },
                 None if matches!(i, XdtoData::Nil) => Item::Data(XdtoData::Nil),
                 None => Item::Obj(data_to_object(ex, factory, i, walk)?),
             });

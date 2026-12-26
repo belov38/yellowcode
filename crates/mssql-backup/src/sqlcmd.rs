@@ -61,7 +61,10 @@ pub struct DtReport {
     pub files: u64,
     pub users: u64,
     pub users_with_email: u64,
+    pub unreferenced_storage_rows: u64,
     pub ignored_extra_tables: Vec<String>,
+    pub f2: bool,
+    pub configuration: bool,
 }
 
 pub use process_containment::interrupt::{Kind as Interrupt, Watch as InterruptWatch};
@@ -1451,6 +1454,7 @@ fn convert_dt_inner_owned(
                 } else {
                     None
                 },
+                types: crate::sql_catalog::ColumnTypes::Current,
             };
             let mut buffered = BufWriter::new(output.as_file_mut());
             return export::export_strict(
@@ -1966,9 +1970,13 @@ fn convert_dt_inner_owned(
         }
         dt.end_database().map_err(|e| err(e.to_string()))?;
         drop(resolve);
+        let mut unreferenced_storage_rows = 0;
         if let Some(count) = storage_rows {
             match &storage {
-                Some(spool) => spool.finish(count).map_err(|e| err(e.to_string()))?,
+                Some(spool) => {
+                    unreferenced_storage_rows =
+                        spool.finish(count).map_err(|e| err(e.to_string()))?;
+                }
                 None if count == 0 => {}
                 None => return Err(err("SQL data export failed: binary storage: no spool")),
             }
@@ -1984,7 +1992,10 @@ fn convert_dt_inner_owned(
             files,
             users,
             users_with_email,
+            unreferenced_storage_rows,
             ignored_extra_tables,
+            f2: false,
+            configuration: true,
         })
     })();
     let result = match (cleanup_policy, requested()) {

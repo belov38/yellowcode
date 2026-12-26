@@ -929,6 +929,9 @@ fn write_folder(
 ) -> Result<u64> {
     let head = TableHead::system(&Source::Folder(name.into()))
         .ok_or_else(|| bad(name, "no folder layout"))?;
+    if files.is_none() && name == "DepotFiles" {
+        return Ok(0);
+    }
     writer.begin_table(&head)?;
     let Some(files) = files else {
         writer.end_table()?;
