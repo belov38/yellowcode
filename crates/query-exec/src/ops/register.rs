@@ -292,6 +292,7 @@ pub struct RegisterRows<'a> {
     selected: Option<Rc<SelectedRegister>>,
     cursor: usize,
     observation: Option<crate::observe::RegisterObservation>,
+    totals: bool,
     cur: Option<(Part, RowIter<'a>)>,
     accounting: Option<accounting::Cursor<'a>>,
     turnovers: Option<accounting_turnovers::Cursor<'a>>,
@@ -302,6 +303,11 @@ pub struct RegisterRows<'a> {
 impl<'a> RegisterRows<'a> {
     pub(crate) fn with_chart(mut self, chart: Option<super::BoxOp<'a>>) -> Self {
         self.chart = chart;
+        self
+    }
+
+    pub(crate) fn with_totals(mut self, totals: bool) -> Self {
+        self.totals = totals;
         self
     }
 
@@ -334,6 +340,7 @@ impl<'a> RegisterRows<'a> {
             selected: None,
             cursor: 0,
             observation,
+            totals: false,
             cur: None,
             accounting: None,
             turnovers: None,
@@ -2056,7 +2063,14 @@ impl<'a> RegisterRows<'a> {
                     month_start(d) == Some(d) && calculated.is_some_and(|c| d.ticks() <= c.ticks())
                 });
             cursor.totals_alone(whole);
-            if let Some(view) = cx.src.vt_cache() {
+            let current = RegisterSettings::defaults().min_period;
+            if self.totals {
+                let kept = selected.settings.current && selected.settings.min_period == current;
+                if !kept || !cursor.read_totals(step, self.step.register, current, cx)? {
+                    cx.totals_refused = true;
+                    return Ok(None);
+                }
+            } else if let Some(view) = cx.src.vt_cache() {
                 view.count_computed();
             }
             if let (Some(observation), Some(session)) = (&self.observation, &cx.observation) {

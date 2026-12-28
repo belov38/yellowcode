@@ -26,6 +26,7 @@ enum Op {
     Unload,
     UnloadColumn,
     UnloadColumns,
+    FindRows,
     Later,
 }
 
@@ -93,7 +94,7 @@ const METHODS: &[Method] = &[
         Op::Write,
     ),
     m("Найти", "Find", true, 1, Some(2), Op::Find),
-    m("НайтиСтроки", "FindRows", true, 0, None, Op::Later),
+    m("НайтиСтроки", "FindRows", true, 1, Some(1), Op::FindRows),
     m("Итог", "Total", true, 1, Some(1), Op::Total),
     m("Сортировать", "Sort", false, 0, None, Op::Later),
 ];
@@ -742,6 +743,13 @@ impl HostObject for ReadTab {
             Op::Unload => self.unload(ex, args),
             Op::UnloadColumn => self.view().unload_column(ex, args),
             Op::UnloadColumns => self.view().unload_columns(ex, args),
+            Op::FindRows => {
+                let mut lines = Vec::new();
+                for at in self.view().find_rows(ex, args)? {
+                    lines.push(self.row(ex, at)?);
+                }
+                Ok(bsl_stdlib::new_array(lines))
+            }
             Op::Later => Err(HostError::not_implemented(&self.type_name(), method.ru).into()),
         }
     }

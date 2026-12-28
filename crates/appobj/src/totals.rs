@@ -7,6 +7,7 @@ mod slice;
 pub(crate) use acc::{AccSide, Movements as AccMovements, check as check_accounting};
 pub(crate) use accum::{service, std_value};
 pub(crate) use slice::Slices;
+pub use slice::{SliceDifference, SliceReport, repair_slices, slice_differences};
 
 use crate::Application;
 use crate::model::{FieldRole, ObjId, ObjKind, StdAttr};

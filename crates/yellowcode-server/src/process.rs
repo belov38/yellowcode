@@ -220,6 +220,7 @@ pub struct RuntimeProcess {
     >,
     notice: OnceLock<Notice>,
     told_roles: Mutex<std::collections::HashSet<brace::Guid>>,
+    told_lost_rights: Mutex<std::collections::HashSet<brace::Guid>>,
     idle_clock_offset_ns: std::sync::atomic::AtomicU64,
     separation: OnceLock<LogSeparation>,
     extension_logic: yellowcode_core::service::thin::ExtensionLogic,
@@ -257,6 +258,7 @@ impl RuntimeProcess {
     }
 
     pub fn set_extension_logic(&mut self, logic: yellowcode_core::service::thin::ExtensionLogic) {
+        self.app.set_lost_role_rights(&logic.lost_role_rights());
         self.extension_logic = logic;
     }
 
@@ -335,6 +337,7 @@ impl RuntimeProcess {
                 planner: Mutex::new(planner),
                 notice: OnceLock::new(),
                 told_roles: Mutex::default(),
+                told_lost_rights: Mutex::default(),
                 idle_clock_offset_ns: std::sync::atomic::AtomicU64::new(0),
                 separation: OnceLock::new(),
                 extension_logic: yellowcode_core::service::thin::ExtensionLogic::default(),
@@ -663,6 +666,25 @@ impl RuntimeProcess {
                 user.name,
                 ids.join(", ")
             ));
+        }
+        let lost = self.app.lost_role_rights();
+        if !lost.is_empty()
+            && !user.no_users
+            && self.app.is_full(&user)
+            && let Some(notice) = self.notice.get()
+            && self
+                .told_lost_rights
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(user.uuid)
+        {
+            for (_, role, extension) in lost {
+                notice(&format!(
+                    "the administrator {} entered a base whose extension {extension:?} gives rights to the role {role:?}: they are \
+not applied, its users without a role of full rights are refused",
+                    user.name
+                ));
+            }
         }
         let mut sessions = self.lock();
         if !sessions.accepting {

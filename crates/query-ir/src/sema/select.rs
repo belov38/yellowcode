@@ -1589,7 +1589,8 @@ impl<'scope> Analyzer<'scope> {
                                 matches!(i.expr.kind, TKind::Const(crate::QValue::Null))
                             }))
                         || t.has_unlimited_string()
-                        || t.others.contains(&Other::Storage))
+                        || t.others.contains(&Other::Storage)
+                        || t.others.contains(&Other::PointInTime))
                 {
                     let at = items.get(col).map_or(e.span.start, |i| i.expr.span.start);
                     return Err(self.err(MsgId::SELECT_ERROR_INDEXFIELDSCANTBEDOMAINS, at));

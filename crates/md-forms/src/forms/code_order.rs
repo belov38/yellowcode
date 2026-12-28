@@ -349,3 +349,23 @@ pub(crate) fn with_tooltip_color<'a>(ctx: &str, mut order: Vec<&'a str>) -> Vec<
     order.insert(at, "TextColor");
     order
 }
+
+pub(crate) fn with_user_visible<'a>(ctx: &str, mut order: Vec<&'a str>) -> Vec<&'a str> {
+    const NAME: &str = "UserVisible";
+    if order.contains(&NAME) {
+        return order;
+    }
+    let after = order
+        .iter()
+        .position(|p| *p == "Visible")
+        .map(|i| i.saturating_add(1));
+    let before = || {
+        let own = rank(ctx, NAME)?;
+        order
+            .iter()
+            .position(|p| rank(ctx, p).is_some_and(|r| r > own))
+    };
+    let at = after.or_else(before).unwrap_or(0);
+    order.insert(at, NAME);
+    order
+}

@@ -157,6 +157,10 @@ pub struct CompileModel {
     pub c_bcol: u64,
     pub c_bjoin: u64,
     pub c_btype: u64,
+    pub c_bmember: u64,
+    pub c_bkey: u64,
+    pub c_bkeytype: u64,
+    pub c_bkeytarget: u64,
     pub fixed_lower: u64,
     pub c_lower: u64,
     pub c_lfan: u64,
@@ -184,6 +188,10 @@ impl CompileModel {
         c_bcol: 320,
         c_bjoin: 1024,
         c_btype: 16,
+        c_bmember: 1152,
+        c_bkey: 512,
+        c_bkeytype: 12,
+        c_bkeytarget: 256,
         fixed_lower: 24 << 10,
         c_lower: 768,
         c_lfan: 2560,
@@ -238,7 +246,19 @@ impl CompileModel {
             + self.c_bcol * st.columns
             + self.c_bjoin * (st.joins + st.subqueries)
             + self.c_btype * st.type_refs;
+        let expanded = [
+            (self.c_bmember, st.criterion_members),
+            (self.c_bkey, st.key_nodes),
+            (self.c_bkeytype, st.key_type_refs),
+            (self.c_bkeytarget, st.key_targets),
+            (self.c_bjoin, st.key_queries),
+        ]
+        .into_iter()
+        .fold(0u64, |sum, (cost, count)| {
+            sum.saturating_add(cost.saturating_mul(count))
+        });
         ordinary
+            .saturating_add(expanded)
             .saturating_add(
                 st.drcr_dependencies
                     .saturating_add(st.accounting_dependencies)
@@ -1126,7 +1146,7 @@ fn prepare(
         });
     }
     if let Some(st) = stage {
-        let stats = query_ir::sema::stats::stats(&compiled);
+        let stats = query_ir::sema::stats::stats(&compiled, schema);
         if stats.columns > PUBLIC_MAX_COLUMNS {
             return Err(compile_stage(exec(ExecError::Structure(
                 StructureLimit::Columns,

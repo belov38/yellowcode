@@ -2,19 +2,22 @@ pub mod access;
 mod accounting;
 mod accounting_turnovers;
 pub(crate) use accounting::{check_cancel as check_accounting_cancel, check_drcr_settings_shape};
-mod accounting_balance;
+pub(crate) mod accounting_balance;
 mod accounting_balance_and_turnovers;
 mod security;
 pub(crate) use security::CheckAccess;
 pub mod agg;
 pub(crate) mod dbeng_hash;
 pub mod expr;
+pub(crate) mod from_totals;
 pub mod hier;
 pub mod join;
 pub(crate) mod msvc_sort;
 pub mod nested;
+pub(crate) mod one_group;
 pub(crate) mod portion;
 pub mod present;
+pub(crate) mod recall;
 pub mod register;
 pub mod running;
 pub mod setops;
@@ -92,6 +95,7 @@ pub struct MemBudget<'a> {
     held: Rc<Cell<Held>>,
     lease: Option<&'a Reservation>,
     evictor: Option<&'a dyn Evictor>,
+    whole: Rc<Cell<u64>>,
     slack: Cell<u64>,
     scratch: Cell<u64>,
     row_limit: u64,
@@ -122,6 +126,7 @@ impl<'a> MemBudget<'a> {
             peak: Cell::new(0),
             limit,
             held: Rc::new(Cell::new(Held::default())),
+            whole: Rc::default(),
             lease: None,
             evictor: None,
             slack: Cell::new(0),
@@ -140,12 +145,17 @@ impl<'a> MemBudget<'a> {
                 env.mem_limit
             },
             held: Rc::new(Cell::new(Held::default())),
+            whole: Rc::default(),
             lease: env.lease,
             evictor: env.evictor,
             slack: Cell::new(0),
             scratch: Cell::new(0),
             row_limit: env.memory.map_or(u64::MAX, |m| m.row_limit),
         }
+    }
+
+    pub fn whole(&self) -> u64 {
+        self.whole.get()
     }
 
     pub fn is_leased(&self) -> bool {
@@ -313,6 +323,11 @@ impl<'a> MemBudget<'a> {
         Ok(())
     }
 
+    pub(crate) fn spares(&self, n: u64) -> bool {
+        let used = self.used.get().saturating_add(self.held.get().total());
+        self.lease.is_some() || used.saturating_add(n.saturating_mul(4)) <= self.limit
+    }
+
     pub(crate) fn hold_owned(&self, n: u64) -> Result<OwnedCharge, ExecError> {
         let reservation = if let Some(lease) = self.lease {
             Some(
@@ -396,6 +411,7 @@ impl<'a> MemBudget<'a> {
             peak: Cell::new(0),
             limit: self.limit.saturating_sub(self.used.get()),
             held: self.held.clone(),
+            whole: self.whole.clone(),
             lease: self.lease,
             evictor: self.evictor,
             slack: Cell::new(0),
@@ -449,9 +465,11 @@ pub struct Cx<'a> {
     pub coll: crate::coll::ExecCollation<'a>,
     pub src: &'a dyn DataSource,
     pub outer: Vec<Row>,
+    pub(crate) outer_reads: Option<Rc<recall::Reads>>,
     pub mem: MemBudget<'a>,
     pub temps: Option<&'a crate::temp::TempTables>,
     pub(crate) subs: Rc<subq::SubCache>,
+    pub(crate) totals_refused: bool,
     ticks: u64,
     pub week_start: Option<u32>,
     pub(crate) presenter: Option<&'a dyn present::Presenter>,
@@ -466,9 +484,11 @@ impl<'a> Cx<'a> {
             coll: crate::coll::ExecCollation::Legacy(env.collation),
             src,
             outer: Vec::new(),
+            outer_reads: None,
             mem: MemBudget::of_env(env),
             temps: None,
             subs: Rc::new(subq::SubCache::default()),
+            totals_refused: false,
             ticks: 0,
             week_start: None,
             presenter: None,
@@ -508,9 +528,11 @@ impl<'a> Cx<'a> {
             coll: self.coll,
             src: self.src,
             outer,
+            outer_reads: self.outer_reads.clone(),
             mem: self.mem.child(),
             temps: self.temps,
             subs: self.subs.clone(),
+            totals_refused: false,
             ticks: 0,
             week_start: self.week_start,
             presenter: self.presenter,
@@ -520,6 +542,16 @@ impl<'a> Cx<'a> {
             input_payloads: self.input_payloads.clone(),
             input_structure: None,
         }
+    }
+
+    pub(crate) fn outer_value(&self, depth: u16, col: u16) -> Result<&QValue, ExecError> {
+        let level = self.outer.len().checked_sub(usize::from(depth));
+        let found = level.and_then(|i| Some((i, self.outer.get(i)?.get(usize::from(col))?)));
+        let (level, value) = found.ok_or_else(|| fatal("outer column out of range"))?;
+        if let Some(reads) = &self.outer_reads {
+            reads.note((level, col));
+        }
+        Ok(value)
     }
 
     pub(crate) fn absorb(&self, child: &Cx<'_>) {

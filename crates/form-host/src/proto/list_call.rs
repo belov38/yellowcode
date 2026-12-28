@@ -54,6 +54,9 @@ pub(crate) fn begin(ex: &mut Execution, o: &Opened) -> Before {
         let Some(ops) = crate::items::list_ops(&v) else {
             continue;
         };
+        if let Some(l) = list_of(o, &name) {
+            l.sync_composer(ex, &v);
+        }
         if let Some(c) = crate::items::list_composer(&v) {
             dcs_objects::reset_composer_changes(&c);
         }
@@ -330,8 +333,8 @@ pub(crate) fn finish(
     if before.0.is_empty() {
         return Ok(answer);
     }
-    let fo_hidden = super::fo::hidden(cfg, ex, &o.form_id, &o.form.form.fo_params());
-    let user_hidden = super::elements::user_hidden_with(cfg, &o.form_id, &o.rights);
+    let fo_hidden = super::fo::hidden(cfg, ex, &o.described(cfg), &o.form.form.fo_params());
+    let user_hidden = super::elements::user_hidden_with(cfg, &o.described(cfg), &o.rights);
     let mut rows: std::collections::BTreeMap<i32, String> = Default::default();
     let mut flat = Vec::new();
     super::call::flat_items(&o.spec_items, &mut flat);
@@ -356,6 +359,7 @@ pub(crate) fn finish(
                 .and_then(dcs_objects::composer_changes)
                 .unwrap_or_default(),
         };
+        crate::items::list_settings_changed(&v);
         if let Some(composer) = &composer {
             dcs_objects::reset_composer_changes(composer);
         }
@@ -472,49 +476,13 @@ pub(crate) fn finish(
 }
 
 fn filter_state(ex: &mut Execution, list: &Value) -> Option<String> {
-    fn items(ex: &mut Execution, filter: &Value, out: &mut String) -> Option<()> {
-        let all = ex.get_member(filter, "Элементы").ok()?;
-        let n = match ex.call_method(&all, "Количество", &mut [], true).ok()? {
-            Value::Number(n) => n.to_string().parse::<i64>().ok()?,
-            _ => return None,
-        };
-        for i in 0..n {
-            let arg = &mut [bsl_vm::Arg::Val(Value::from(i))];
-            let item = ex.call_method(&all, "Получить", arg, true).ok()?;
-            if !matches!(ex.get_member(&item, "Использование"), Ok(Value::Bool(true)))
-            {
-                continue;
-            }
-            let mut text = |ex: &mut Execution, m: &str| -> Option<()> {
-                let v = ex.get_member(&item, m).ok()?;
-                out.push_str(&ex.present(&v).ok()?.to_string_lossy());
-                out.push('\n');
-                Some(())
-            };
-            if text(ex, "ТипГруппы").is_some() {
-                out.push('(');
-                items(ex, &item, out)?;
-                out.push(')');
-                continue;
-            }
-            text(ex, "ЛевоеЗначение")?;
-            text(ex, "ВидСравнения")?;
-            let right = ex.get_member(&item, "ПравоеЗначение").ok()?;
-            if super::dlist::write_param_value_xml(out, ex, &right).is_err() {
-                out.push_str(&ex.present(&right).ok()?.to_string_lossy());
-            }
-        }
-        Some(())
-    }
-    let composer = crate::items::list_composer(list)?;
-    let mut out = String::new();
-    for part in ["ФиксированныеНастройки", "Настройки"] {
-        let settings = ex.get_member(&composer, part).ok()?;
-        let filter = ex.get_member(&settings, "Отбор").ok()?;
-        out.push('|');
-        items(ex, &filter, &mut out)?;
-    }
-    Some(out)
+    crate::items::list_composer(list)?;
+    let f = super::query::list_code_filter(ex, list, &[]).ok()?;
+    Some(format!(
+        "{:?}|{:?}",
+        f.fixed_nodes,
+        f.base.nodes(f.user_filter.as_ref())
+    ))
 }
 
 #[derive(Default)]
@@ -554,6 +522,8 @@ struct Kept {
     used: Vec<super::dlist::ListField>,
     hidden: Vec<u32>,
     filter: Vec<super::rows::FilterNode>,
+    settings_filter: super::rows::SettingsFilter,
+    user_given: Option<super::rows::UserFilter>,
 }
 
 impl Kept {
@@ -564,6 +534,8 @@ impl Kept {
             used: l.used.borrow().clone(),
             hidden: l.hidden.borrow().clone(),
             filter: l.user_filter.borrow().clone(),
+            settings_filter: l.settings_filter.borrow().clone(),
+            user_given: l.user_given.borrow().clone(),
         }
     }
 
@@ -573,6 +545,8 @@ impl Kept {
         *l.used.borrow_mut() = self.used;
         *l.hidden.borrow_mut() = self.hidden;
         *l.user_filter.borrow_mut() = self.filter;
+        *l.settings_filter.borrow_mut() = self.settings_filter;
+        *l.user_given.borrow_mut() = self.user_given;
     }
 }
 
@@ -624,6 +598,7 @@ fn change(
             .filter(|p| !had.contains(p))
             .chain(had.iter().filter(|p| !now.contains(p)))
             .map(|(part, _)| part.as_str())
+            .filter(|part| *part != "order" || read_by_code)
             .collect();
         if !changed.is_empty() {
             let changed: Vec<&str> = changed.into_iter().collect();
@@ -743,7 +718,13 @@ xsi:type=\"mng:DCSAvailableSettingsInfoCache\">{cache}</dl:availableSettingsCach
         composer.push_str("</sourceID></source>");
     }
     if c.parts.user_settings {
-        composer.push_str(&super::query::call_settings_part(&full, "userSettings")?);
+        let part = super::query::call_settings_part(&full, "userSettings")?;
+        composer.push_str(&part);
+        if let Some(l) = l {
+            *l.sent_settings.borrow_mut() = Some(part.clone());
+            *l.variant_xml.borrow_mut() = None;
+            *l.composer_user.borrow_mut() = Ok(Some(part));
+        }
     }
     if c.parts.fixed_settings {
         let settings = crate::items::list_composer(v)
@@ -790,8 +771,22 @@ xsi:type=\"mng:DCSAvailableSettingsInfoCache\">{cache}</dl:availableSettingsCach
     if (c.parts.settings || c.parts.user_settings)
         && let Some(l) = l
     {
-        let f = super::query::list_code_filter(ex, v, 0, &[])?;
-        super::rows::take_settings_filter(l, f.settings_nodes);
+        if let Err(e) = &*l.composer_user.borrow() {
+            return Err(unobserved(format!(
+                "the settings of a dynamic list changed by a call after user settings its composer does not take: {e}"
+            )));
+        }
+        let f = super::query::list_code_filter(ex, v, &[])?;
+        *l.settings_filter.borrow_mut() = f.base;
+        l.take_user_filter(f.user_filter.as_ref());
+        let attr = super::dlist::list_attr(&ctx.form_text, name);
+        if let Some(o) = super::dlist_order::changed(ex, &attr, v)? {
+            *l.form_order.borrow_mut() = o.rows;
+        }
+        if c.parts.user_settings {
+            l.user_order.borrow_mut().clear();
+            *l.user_parts.borrow_mut() = None;
+        }
     }
     wire.pending = Some(value);
     Ok(Some(wire))

@@ -46,7 +46,7 @@ pub(crate) fn post(
         let txn = crate::txn::CallTxn::of_call(ex).ok_or_else(|| {
             HostError::not_implemented(&inst.type_name(), "Записать: проведение вне вызова")
         })?;
-        unpost(ex, inst, &txn, r)?;
+        unpost(ex, inst, &txn, r, privileged)?;
     }
     crate::regread::posting_begin(ex, inst, &movements, r, auto_delete)?;
     let handled = crate::events::posting(ex, inst, mode, privileged, new);
@@ -111,6 +111,7 @@ pub(crate) fn unpost(
     inst: &ObjectInstance,
     txn: &Rc<crate::txn::CallTxn>,
     r: RefValue,
+    privileged: bool,
 ) -> CallResult<()> {
     let app = inst.app.clone();
     if app.model().obj(inst.obj).behavior.register_records_deletion
@@ -129,7 +130,7 @@ pub(crate) fn unpost(
             .collect()
     };
     for reg in regs {
-        crate::regread::remove_own_records(ex, inst, txn, reg, r)?;
+        crate::regread::remove_own_records(ex, inst, txn, reg, r, privileged)?;
     }
     Ok(())
 }

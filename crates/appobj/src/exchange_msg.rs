@@ -153,7 +153,8 @@ impl Nodes {
             id,
         }];
         let value = FieldValue::Number(numeric(n)?);
-        in_level(ex, app, Some(self.plan), |w| {
+        let node = RefValue { obj: self.plan, id };
+        in_level(ex, app, Some(node), |w| {
             let found = {
                 let mut it = w.range(
                     self.t.table,
@@ -213,21 +214,35 @@ fn arg_count(v: &Value) -> Option<u64> {
 fn in_level(
     ex: &mut Execution,
     app: &Application,
-    object: Option<ObjId>,
+    object: Option<RefValue>,
     f: impl FnOnce(&mut dyn WriteTxn) -> ibschema::store::StoreResult<()>,
 ) -> CallResult<()> {
     let txn =
         CallTxn::of_call(ex).ok_or_else(|| internal("a write of the exchange outside a call"))?;
     txn.check().map_err(|e| e.host())?;
     txn.begin();
-    if let Some(obj) = object {
-        crate::commit_guard::guard(app, &txn, obj);
+    if let Some(r) = object {
+        crate::commit_guard::guard(app, &txn, r.obj);
     }
-    match txn.with_write(app, f) {
+    let logged = match txn.with_write(app, f) {
+        Ok(()) => match object {
+            Some(r) => crate::values::refs::ref_value(app, r)
+                .map_err(Into::into)
+                .and_then(|v| {
+                    crate::event_log::data_event(ex, app, "_$Data$_.Update", r.obj, Some(v), None)
+                }),
+            None => {
+                txn.no_data_event();
+                Ok(())
+            }
+        },
+        Err(e) => Err(e.call_error(ex)),
+    };
+    match logged {
         Ok(()) => txn.commit(app).map(drop).map_err(|e| e.call_error(ex)),
         Err(e) => {
             let _ = txn.rollback(app);
-            Err(e.call_error(ex))
+            Err(e)
         }
     }
 }

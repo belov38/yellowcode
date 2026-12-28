@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 pub type Shown<'a> = &'a dyn Fn(u32, u32) -> Option<String>;
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -73,6 +73,28 @@ impl Tables {
 pub(crate) struct Wire<'a> {
     pub values: &'a dyn Fn(u32, u32) -> Option<(&'static str, String)>,
     pub objects: &'a dyn Fn(usize) -> Option<String>,
+}
+
+fn write_bands(body: &mut String, t: &mut Tables, sheet: &Sheet, wire: Option<&Wire>, call: bool) {
+    for (name, cell) in crate::settings::BANDS.iter().zip(&sheet.settings.bands) {
+        let Some(cell) = cell else {
+            continue;
+        };
+        let mut row = crate::model::Row::default();
+        row.cells.insert(0, cell.clone());
+        let mut inner = String::new();
+        write_cells(&mut inner, t, 0, &row, &|_, _| None, wire, call, true);
+        let inner = inner
+            .strip_prefix("<c>")
+            .and_then(|x| x.strip_suffix("</c>"))
+            .unwrap_or_default();
+        let zero = if cell.fmt.is_none() && !inner.starts_with("<f>") {
+            "<f>0</f>"
+        } else {
+            ""
+        };
+        let _ = write!(body, "<{name}>{zero}{inner}</{name}>");
+    }
 }
 
 pub fn write(sheet: &Sheet, shown: Shown) -> String {
@@ -307,28 +329,21 @@ fn write_cells(
     }
 }
 
-pub(crate) fn write_call(
-    sheet: &Sheet,
-    shown: Shown,
-    view: Option<&str>,
-    old_rows: bool,
-) -> String {
-    write_with(sheet, shown, None, Some(view.unwrap_or_default()), old_rows)
+pub(crate) fn write_call(sheet: &Sheet, shown: Shown, old_rows: bool) -> String {
+    write_with(sheet, shown, None, true, old_rows)
 }
 
 pub(crate) fn write_mode(sheet: &Sheet, shown: Shown, wire: Option<&Wire>) -> String {
-    write_with(sheet, shown, wire, None, false)
+    write_with(sheet, shown, wire, false, false)
 }
 
 fn write_with(
     sheet: &Sheet,
     shown: Shown,
     wire: Option<&Wire>,
-    call: Option<&str>,
+    call: bool,
     old_rows: bool,
 ) -> String {
-    let view = call;
-    let call = call.is_some();
     let mut t = if wire.is_some() {
         wire_tables(sheet)
     } else {
@@ -337,6 +352,9 @@ fn write_with(
     let mut body = String::new();
     if let Some(l) = &sheet.languages {
         body.push_str(l);
+    }
+    if let Some(l) = sheet.settings.language.as_deref().filter(|l| !l.is_empty()) {
+        let _ = write!(body, "<languageCode>{}</languageCode>", esc(l));
     }
     for (k, set) in sheet.columns.iter().enumerate() {
         let kept = sheet.composed && k == 0 && sheet.columns.len() > 1;
@@ -553,6 +571,8 @@ fn write_with(
             );
         }
     }
+    write_bands(&mut body, &mut t, sheet, wire, call);
+    sheet.settings.write_totals(&mut body);
     if sheet.template_mode && wire.is_none() {
         body.push_str("<templateMode>true</templateMode>");
     }
@@ -657,12 +677,11 @@ fn write_with(
         body.push_str(&drawing_name(name, id));
     }
     others("namedItem", &mut body);
-    if call || sheet.composed {
-        if sheet.other.iter().any(|(n, _)| n == "viewSettings") {
-            others("viewSettings", &mut body);
-        } else if let Some(v) = view {
-            body.push_str(v);
-        }
+    sheet.settings.write_print(&mut body);
+    if sheet.settings.view.is_none() {
+        others("viewSettings", &mut body);
+    } else {
+        sheet.settings.write_view(&mut body);
     }
     for l in &t.lines {
         body.push_str(l);
@@ -694,12 +713,12 @@ fn write_with(
     for (n, raw) in &sheet.other {
         if !matches!(
             n.as_str(),
-            "drawing" | "vgRows" | "vgLevels" | "vg" | "namedItem"
-        ) && !((call || sheet.composed) && n == "viewSettings")
-        {
+            "drawing" | "vgRows" | "vgLevels" | "vg" | "namedItem" | "viewSettings"
+        ) {
             body.push_str(raw);
         }
     }
+    sheet.settings.write_last(&mut body);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<document {}>{body}</document>",
         crate::model::NAMESPACES

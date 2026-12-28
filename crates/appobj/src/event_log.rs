@@ -213,8 +213,6 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
     );
 }
 
-pub(crate) const UNOBSERVED_WRITE: &str = "_$Data$_.NotObserved";
-
 pub(crate) fn data_event(
     ex: &mut Execution,
     app: &Application,
@@ -250,12 +248,25 @@ pub(crate) fn data_event(
     Ok(())
 }
 
+pub(crate) fn records_written(
+    ex: &mut Execution,
+    app: &Application,
+    reg: crate::model::ObjId,
+    recorder: Option<crate::values::refs::RefValue>,
+) -> CallResult<()> {
+    let data = match recorder {
+        Some(r) => Some(crate::values::refs::ref_value(app, r)?),
+        None => None,
+    };
+    data_event(ex, app, "_$Data$_.Update", reg, data, Some(String::new()))
+}
+
 pub(crate) fn job_written(
     ex: &mut Execution,
     app: &Application,
     md: crate::model::Uuid16,
     name: &str,
-    is_new: bool,
+    event: &str,
     description: &str,
 ) -> CallResult<()> {
     let metadata = evlog::Meta::One(evlog::MetaRef {
@@ -264,11 +275,6 @@ pub(crate) fn job_written(
     });
     let node = crate::event_log_read::data_node(app, &Value::from(description))?;
     let token = crate::txn::CallTxn::of_call(ex).and_then(|t| t.log_token());
-    let event = if is_new {
-        "_$Data$_.New"
-    } else {
-        "_$Data$_.Update"
-    };
     let e = new_event(app, ex, evlog::Level::Information, event.to_string())?;
     app.event_sink().write(evlog::Event {
         metadata,
@@ -302,8 +308,8 @@ pub(crate) fn object_written(
     let names: &[&str] = match op {
         None | Some(DocWrite::Write) => &[written],
         Some(DocWrite::Post) => &[written, "_$Data$_.Post"],
-        Some(DocWrite::Unpost) => &["_$Data$_.Update", "_$Data$_.Unpost"],
-        Some(DocWrite::Mark(_)) => &["_$Data$_.MarkDocument"],
+        Some(DocWrite::Unpost | DocWrite::Mark(true)) => &["_$Data$_.Update", "_$Data$_.Unpost"],
+        Some(DocWrite::Mark(false)) => &["_$Data$_.Update"],
     };
     for name in names {
         data_event(ex, app, name, obj, data.clone(), Some(presentation.clone()))?;

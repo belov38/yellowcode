@@ -559,6 +559,7 @@ pub struct AccessCondition {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AccessForm {
     Short {
+        alias: Option<Ident>,
         where_kw: Span,
         cond: Expr,
     },

@@ -25,11 +25,14 @@ mod odata;
 mod password_policies;
 mod templates;
 mod transfer;
+pub use access_right::unhindered;
 pub use templates::{TemplateSource, component_template};
 pub type TemplateId = brace::Guid;
 pub use md_model::templates::Template as ConfigTemplate;
 mod changes;
 pub mod choice_data;
+mod closed;
+pub use closed::{OBJECT_STANDARD_ATTRS, common_applies, is_table};
 mod codes;
 mod commit_guard;
 mod current_language;
@@ -39,6 +42,8 @@ pub mod error;
 pub mod errors;
 mod event_log;
 mod event_log_read;
+mod event_log_structure;
+mod event_names;
 mod event_use;
 mod events;
 mod exchange_msg;
@@ -62,7 +67,7 @@ pub fn md5(input: &[u8]) -> [u8; 16] {
     ib_timezone::md5(input)
 }
 pub mod intercepts;
-mod journal;
+pub mod journal;
 mod kind_managers;
 pub mod locks;
 pub mod log_events;
@@ -91,14 +96,18 @@ mod read;
 mod read_budget;
 mod read_scope;
 mod readtab;
+mod records;
 mod recordset;
 mod regread;
 mod report_builder;
 mod rights;
+mod rls;
 mod sched;
 mod select;
 mod separation_mode;
+mod sequences;
 pub use separation_mode::{LogSeparator, separators_conditionally_off};
+mod row_check;
 pub mod row_filter;
 mod serial;
 mod server_env;
@@ -107,6 +116,7 @@ mod session_info;
 mod session_lock;
 mod set_exports;
 mod settings_cfg;
+pub use settings_cfg::HANDLER_RAISED as HANDLER_OF_A_STORAGE_RAISED;
 mod settings_desc;
 mod settings_storage;
 mod style;
@@ -127,12 +137,15 @@ mod xml_strings;
 pub use app::*;
 pub use bgjobs::{FIRST_LOOK_MS, JobHost, JobStart, Planner, ThreadJobHost, local_now, run_job};
 pub use error::{AppError, Result};
-pub use query::{result_columns as query_columns, rows_failed as query_rows_failed};
+pub use query::{
+    closed_columns as query_closed_columns, result_columns as query_columns,
+    rows_failed as query_rows_failed,
+};
 pub use queryhost::CallQueryProvider;
 pub use read_scope::{DataArea, ReadOnlyScope};
 #[doc(hidden)]
 pub use regread::{FormSetEdit, QueryingMethod, form_set_edit, record_manager_key_names};
-pub use rights::{Right, RightTarget};
+pub use rights::{Right, RightTarget, reads_under_rights};
 pub use session::*;
 pub use settings_storage::{
     ErrorProcessingRecord, ReadsSetting, SearchHistoryItem, SystemSettingsRecord, UserSettingLoad,

@@ -474,6 +474,7 @@ impl Model {
             h.update(&sp.file);
             h.update(sp.copyright.as_bytes());
         }
+        h.update(super::build_id::build_id());
         let forms = form_host::proto::session::forms_token(c);
         h.update((forms.len() as u64).to_le_bytes());
         h.update(forms.as_bytes());

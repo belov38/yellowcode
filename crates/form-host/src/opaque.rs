@@ -39,11 +39,13 @@ pub(crate) fn made_sheet(ex: &mut Execution, v: &Value) -> Result<Option<Value>,
     d.sheet_doc(ex).map(|o| Some(Value::Object(o)))
 }
 
-const DOCUMENT_METHODS: [(&str, &str); 4] = [
+const DOCUMENT_METHODS: [(&str, &str); 6] = [
     ("УстановитьHTML", "SetHTML"),
     ("ПолучитьHTML", "GetHTML"),
     ("ПолучитьТекст", "GetText"),
     ("Элементы", "Items"),
+    ("Добавить", "Add"),
+    ("Удалить", "Delete"),
 ];
 const DOCUMENT_BASE: u32 = 0x4000_0000;
 
@@ -203,10 +205,12 @@ impl HostObject for Opaque {
             0 => (1, 2),
             1 => (2, 2),
             2 => (0, 2),
+            4 => (1, 2),
+            5 => (0, 2),
             _ => return None,
         };
         Some(MemberKind::Method {
-            is_function: self.document_method(m) == Some(2),
+            is_function: matches!(self.document_method(m), Some(2 | 4)),
             min_args: min,
             max_args: Some(max),
         })
@@ -237,7 +241,7 @@ impl HostObject for Opaque {
             Some(0) if self.document.is_some() => {
                 let (paras, plain) = html::set_html_args(ex, args)?;
                 *self.paras.borrow_mut() = paras;
-                html::new_epoch(&self.unseen, plain.then_some("из текста без тегов"));
+                html::new_epoch(&self.unseen, plain.then_some("из строк текста без тегов"));
                 Ok(Value::Undefined)
             }
             Some(1) if self.document.is_some() && self.unseen.get().0.is_some() => Err(self
@@ -249,6 +253,15 @@ impl HostObject for Opaque {
             Some(1) if self.document.is_some() => {
                 let paras = self.paras.borrow().clone();
                 html::get_html_args(ex, args, paras.as_deref().unwrap_or_default())
+            }
+            Some(4) if self.document.is_some() => html::add_args(ex, args, &self.paras),
+            Some(5) if self.document.is_some() => {
+                if args.iter().any(|a| !matches!(a, Arg::Omitted)) {
+                    return Err(self.refuse("Удалить с закладками").into());
+                }
+                *self.paras.borrow_mut() = None;
+                html::new_epoch(&self.unseen, None);
+                Ok(Value::Undefined)
             }
             Some(2)
                 if self.document.is_some() && args.iter().any(|a| !matches!(a, Arg::Omitted)) =>

@@ -1,7 +1,7 @@
 use crate::Application;
+use crate::access_right::{self, Whom};
 use crate::meta::{MdKey, MdPath, arg_value, key_with_app, member_name};
-use crate::model::{ObjId, ObjKind};
-use crate::rights::Records;
+use crate::model::{ObjId, ObjKind, StdAttr};
 use crate::session::call_ctx;
 use crate::session_info::outside_call;
 use bsl_prim::fold_name;
@@ -157,14 +157,6 @@ impl HostObject for ExternalManager {
     }
 }
 
-const RIGHTS: [(&str, &str); 5] = [
-    ("Чтение", "Read"),
-    ("Добавление", "Insert"),
-    ("Изменение", "Update"),
-    ("Удаление", "Delete"),
-    ("Просмотр", "View"),
-];
-
 const ACCESS: &str = "ПараметрыДоступа";
 
 fn access_parameters(
@@ -175,22 +167,30 @@ fn access_parameters(
 ) -> CallResult<Value> {
     let ctx = call_ctx(ex).ok_or_else(outside_call)?;
     let user = ctx.sess.user().clone();
-    if !matches!(arg_value(ex, args, 3)?, Value::Undefined) {
-        return Err(refused(ACCESS, "четвёртый параметр").into());
-    }
-    match arg_value(ex, args, 0)? {
-        Value::Undefined => {}
-        Value::String(s) => {
-            let name = fold_name(&s.to_string_lossy());
-            if !RIGHTS
-                .iter()
-                .any(|(ru, en)| fold_name(ru) == name || fold_name(en) == name)
-            {
-                return Err(refused(ACCESS, &format!("право {}", s.to_string_lossy())).into());
+    let role = match arg_value(ex, args, 3)? {
+        Value::Undefined => None,
+        who => match access_right::third_parameter(&who) {
+            Ok(Whom::Role(id, owner)) if Arc::ptr_eq(&owner, app) => Some(id),
+            Ok(Whom::Role(..)) => return Err(refused(ACCESS, "роль другой конфигурации").into()),
+            Ok(Whom::Session | Whom::User(..)) => {
+                return Err(refused(ACCESS, "пользователь четвёртым параметром").into());
             }
+            Err(what) => return Err(refused(ACCESS, what).into()),
+        },
+    };
+    let right = match arg_value(ex, args, 0)? {
+        Value::Undefined => None,
+        Value::String(s) => {
+            let name = s.to_string_lossy();
+            Some(access_right::known_right(&name).ok_or_else(|| {
+                text(
+                    &format!("Указанное право не существует: {name}"),
+                    &format!("The right specified doesn't exist: {name}"),
+                )
+            })?)
         }
         _ => return Err(refused(ACCESS, "право не строка").into()),
-    }
+    };
     let object = arg_value(ex, args, 1)?;
     let Some((key, owner)) = key_with_app(&object) else {
         return Err(bsl_stdlib::bind::type_mismatch(2).into());
@@ -202,16 +202,41 @@ fn access_parameters(
         return Err(refused(ACCESS, "объект другой конфигурации").into());
     }
     let kind = app.model().obj(obj).kind;
-    if !matches!(kind, ObjKind::Catalog | ObjKind::InformationRegister) {
+    if !matches!(
+        kind,
+        ObjKind::Catalog
+            | ObjKind::Document
+            | ObjKind::DocumentJournal
+            | ObjKind::ExchangePlan
+            | ObjKind::ChartOfCharacteristicTypes
+            | ObjKind::InformationRegister
+            | ObjKind::AccumulationRegister
+            | ObjKind::BusinessProcess
+            | ObjKind::Task
+    ) {
         return Err(refused(
             ACCESS,
             &format!("вид «{}»", kind.name(platform_catalog::messages::Lang::Ru)),
         )
         .into());
     }
-    match arg_value(ex, args, 2)? {
-        Value::Undefined => {}
-        Value::String(s) => check_fields(app, obj, &s.to_string_lossy())?,
+    let answer = |allowed, restricted| {
+        Ok(Value::Object(Rc::new(AccessParameters {
+            ty,
+            allowed,
+            restricted,
+        })))
+    };
+    if role.is_none() && !user.no_users && ex.effective_flags().privileged {
+        return answer(true, false);
+    }
+    let fields = match arg_value(ex, args, 2)? {
+        Value::Undefined => false,
+        Value::String(s) => {
+            let names = s.to_string_lossy();
+            check_fields(app, obj, &names)?;
+            names.split(',').any(|n| !n.trim().is_empty())
+        }
         Value::Object(o) if is_array(o.as_ref()) => {
             return Err(text(
                 "Недопустимое значение параметра (параметр номер '3') (Массив)",
@@ -220,50 +245,38 @@ fn access_parameters(
             .into());
         }
         _ => return Err(refused(ACCESS, "поля не строка").into()),
+    };
+    let asked = match role {
+        Some(id) => crate::SessionUser {
+            roles: vec![id],
+            no_users: false,
+            ..user
+        },
+        None if user.no_users => return answer(true, false),
+        None => user,
+    };
+    let Some(name) = right else {
+        return Err(refused(ACCESS, "право не задано, сеанс с пользователями или роль").into());
+    };
+    if access_right::applies(kind.md_kind(), name) != Some(true) {
+        return Err(refused(ACCESS, &format!("право {name} у этого вида")).into());
     }
-    let (mut allowed, mut restricted) = (true, false);
-    if !user.no_users {
-        let named = match arg_value(ex, args, 0)? {
-            Value::String(s) => fold_name(&s.to_string_lossy()),
-            _ => return Err(refused(ACCESS, "право не задано, сеанс с пользователями").into()),
-        };
-        let right = RIGHTS
-            .iter()
-            .find(|(ru, en)| fold_name(ru) == named || fold_name(en) == named)
-            .and_then(|(_, en)| md_model::parts::Right::from_name(en))
-            .ok_or_else(|| refused(ACCESS, "право вне словаря"))?;
-        let md = app.model().obj(obj).md;
-        let target = md_model::parts::RightTarget::Object(md);
-        allowed = app.has_right(&user, crate::RightTarget::Object(md), crate::Right(right));
-        restricted = match crate::rights::records(app, &user, &target, right) {
-            Records::Free => !allowed,
-            Records::Restricted => true,
-            Records::Mixed => {
-                return Err(refused(ACCESS, "ограничение рядом с ролью без прав на поля").into());
-            }
-        };
-        let fields = match arg_value(ex, args, 2)? {
-            Value::String(s) => s.to_string_lossy().split(',').any(|n| !n.trim().is_empty()),
-            _ if restricted => {
-                return Err(refused(ACCESS, "поля не заданы, сеанс с пользователями").into());
-            }
-            _ => true,
-        };
-        if restricted && !fields {
-            if !allowed {
-                return Err(refused(ACCESS, "право не дано, поля не названы").into());
-            }
-            restricted = false;
+    let right = md_model::parts::Right::from_name(name)
+        .ok_or_else(|| refused(ACCESS, "право вне словаря"))?;
+    let md = app.model().obj(obj).md;
+    if !app.has_right(&asked, crate::RightTarget::Object(md), crate::Right(right)) {
+        if !fields {
+            return Err(refused(ACCESS, "право не дано, поля не названы").into());
         }
-        if restricted && ex.effective_flags().privileged {
-            return Err(refused(ACCESS, "ограничение в привилегированном режиме").into());
-        }
+        return answer(false, true);
     }
-    Ok(Value::Object(Rc::new(AccessParameters {
-        ty,
-        allowed,
-        restricted,
-    })))
+    let restricted = fields
+        && crate::records::any_condition(app, &asked, md, right)
+        && !crate::records::given_plain(app, &asked, md, right);
+    if restricted && crate::records::by_fields(app, &asked, md, right) {
+        return Err(refused(ACCESS, "ограничение по полям").into());
+    }
+    answer(true, restricted)
 }
 
 fn is_array(o: &dyn HostObject) -> bool {
@@ -284,8 +297,25 @@ fn check_fields(app: &Application, obj: ObjId, fields: &str) -> CallResult<()> {
         if known {
             continue;
         }
-        if def.tabular.iter().any(|t| fold_name(&t.name) == folded) {
-            return Err(refused(ACCESS, "имя табличной части").into());
+        let (section, field) = match folded.split_once('.') {
+            Some((section, field)) => (section, Some(field)),
+            None => (folded.as_str(), None),
+        };
+        let of_section = |field: &str| {
+            [StdAttr::LineNumber, StdAttr::Ref].contains(
+                &match crate::read::std_attr_named(field) {
+                    Some(std) => std,
+                    None => return false,
+                },
+            )
+        };
+        if def.tabular.iter().any(|t| {
+            fold_name(&t.name) == section
+                && field.is_none_or(|n| {
+                    of_section(n) || t.fields.iter().any(|f| fold_name(&f.name) == n)
+                })
+        }) {
+            continue;
         }
         return Err(text(
             &format!("Недопустимое значение параметра (параметр номер '3') ({name})"),

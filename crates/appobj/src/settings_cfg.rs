@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 const HANDLER_WEIGHT: u32 = 1000;
 
+pub const HANDLER_RAISED: &str = "an exception of a handler of a settings storage";
+
 const EXPORT_BASE: u32 = 1 << 23;
 
 pub(crate) fn manager(app: &Arc<Application>, name: &str) -> Option<Value> {
@@ -172,7 +174,7 @@ impl ConfigStorage {
                 Err(bsl_vm::CallError::Exc(Exception::Fatal(Rc::new(
                     FatalError {
                         kind: FatalKind::Later {
-                            what: "an exception of a handler of a settings storage",
+                            what: HANDLER_RAISED,
                             stage: "settings storages of the configuration",
                         },
                         text,

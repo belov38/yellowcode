@@ -5,8 +5,8 @@ use crate::compose::{
 use crate::field::{Kind, path_of};
 use crate::table::{
     Axis, Key, KeyIndex, Look, add, columns_id, format_of, fraction_digits, group_path,
-    merge_sort_indices, number_text, read_sel, result_column_indices, sorted, title_of, used_items,
-    width_format, width_of,
+    merge_sort_indices, read_sel, resource_text, result_column_indices, sorted, title_of,
+    used_items, width_format, width_of,
 };
 use bsl_vm::{CallResult, Execution, Value};
 use sheet_doc::model::{Cell, ColumnSet, Format, Merge, Row, Sheet};
@@ -35,10 +35,31 @@ pub(crate) struct Level {
     pub order_by_periods: Vec<usize>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Totals {
+    pub before: bool,
+    pub after: bool,
+}
+
+impl Totals {
+    fn of(place: Option<&str>) -> CallResult<Self> {
+        let (before, after) = match place {
+            None | Some("Auto" | "End") => (false, true),
+            Some("Begin") => (true, false),
+            Some("BeginAndEnd") => (true, true),
+            Some("None") => (false, false),
+            Some(v) => return Err(no(&format!("расположение общих итогов {v}"))),
+        };
+        Ok(Self { before, after })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PivotPlan {
     pub rows: Vec<Level>,
     pub col: Axis,
+    pub row_totals: Totals,
+    pub col_totals: Totals,
     pub res: Vec<PivotRes>,
     pub dims: Vec<String>,
     pub periods: Vec<String>,
@@ -227,13 +248,12 @@ pub(crate) fn plan(
     if col_level.not_empty {
         return Err(no("отбор группировки колонок таблицы"));
     }
-    if col_totals != Some("None") {
-        return Err(no("колонка общих итогов таблицы ресурсов"));
-    }
+    let col_totals = Totals::of(col_totals)?;
     let (outer, outer_totals) = level(ex, row, fields, &periods)?;
-    if outer_totals.is_some() || outer.not_empty {
-        return Err(no("параметры или отбор внешней группировки строк"));
+    if outer.not_empty {
+        return Err(no("отбор внешней группировки строк"));
     }
+    let row_totals = Totals::of(outer_totals)?;
     let mut levels = vec![outer];
     let inner_items = items_of(ex, row, "Структура")?;
     match inner_items.as_slice() {
@@ -272,6 +292,14 @@ pub(crate) fn plan(
     let mut res = Vec::new();
     for path in top_selection {
         if groups.iter().any(|g| fold(g) == fold(path)) {
+            continue;
+        }
+        if levels.len() == 1
+            && matches!(
+                crate::group::serial_of(path),
+                Some((crate::group::Serial::All, _))
+            )
+        {
             continue;
         }
         let i = resource_of(resources, totals, fields, path)?;
@@ -317,9 +345,14 @@ pub(crate) fn plan(
     if res.iter().any(|r| r.agg != Agg::Sum) && periods.is_empty() {
         return Err(no("остатки без поля периода"));
     }
+    if (col_totals.before || col_totals.after) && res.iter().any(|r| r.agg != Agg::Sum) {
+        return Err(no("колонка общих итогов остатка таблицы ресурсов"));
+    }
     Ok(PivotPlan {
         rows: levels,
         col: col_level.axis,
+        row_totals,
+        col_totals,
         res,
         dims,
         periods,
@@ -819,12 +852,13 @@ pub(crate) fn write(
         indent: Some(2),
         ..Look::default()
     });
+    let small = t.rows.len() > 1;
     let empty: Vec<Rc<Format>> = c
         .scales
         .iter()
         .map(|s| {
             format_of(&Look {
-                small: true,
+                small,
                 placement: Some("Block"),
                 format: number(*s),
                 ..Look::default()
@@ -836,7 +870,7 @@ pub(crate) fn write(
         .iter()
         .map(|s| {
             format_of(&Look {
-                small: true,
+                small,
                 right: true,
                 placement: Some("Block"),
                 format: number(*s),
@@ -884,6 +918,18 @@ pub(crate) fn write(
             })
         })
         .collect();
+    let total_empty: Vec<Rc<Format>> = c
+        .scales
+        .iter()
+        .map(|s| {
+            format_of(&Look {
+                font: true,
+                placement: Some("Block"),
+                format: number(*s),
+                ..Look::default()
+            })
+        })
+        .collect();
     let mut sheet = Sheet {
         composed: true,
         default_format: Some(width_format(72)),
@@ -900,7 +946,16 @@ pub(crate) fn write(
             (top, Some(columns_id(ex)?))
         }
     };
-    let width = 1 + ncols * nres;
+    let shift = if t.col_totals.before { 1 } else { 0 };
+    let col_at = |j: usize| 1 + (j + shift) * nres;
+    let total_cols: Vec<usize> = [
+        t.col_totals.before.then_some(1),
+        t.col_totals.after.then_some(col_at(ncols)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let width = 1 + (ncols + total_cols.len()) * nres;
     let mut texts: Vec<Vec<(String, bool, bool)>> = vec![Vec::new(); width];
     let put = |row: &mut Row,
                texts: &mut Vec<Vec<(String, bool, bool)>>,
@@ -964,6 +1019,12 @@ pub(crate) fn write(
     if let Some(title) = &inner_title {
         put(&mut h2, &mut texts, 0, title, &header, None, false);
     }
+    let total_header = format_of(&Look {
+        font: true,
+        quick_change: true,
+        ..Look::default()
+    });
+    let mut heads: Vec<(usize, String, &Rc<Format>, Option<u32>)> = Vec::new();
     for (j, &k) in col_order.iter().enumerate() {
         let text = c
             .keys
@@ -971,16 +1032,24 @@ pub(crate) fn write(
             .and_then(|l| l.get(k))
             .map(|k| k.text.clone())
             .unwrap_or_default();
-        let first = 1 + j * nres;
-        put(
-            &mut h1,
-            &mut texts,
-            first,
-            &text,
+        heads.push((
+            col_at(j),
+            text,
             &header,
             header_ids.get(j).copied().flatten(),
-            false,
-        );
+        ));
+    }
+    for &first in &total_cols {
+        heads.push((first, "Итого".to_string(), &total_header, None));
+    }
+    heads.sort_by_key(|h| h.0);
+    for (first, text, fmt, hid) in heads {
+        put(&mut h1, &mut texts, first, &text, fmt, hid, false);
+        if nres > 1
+            && let Some(list) = texts.get_mut(first)
+        {
+            list.pop();
+        }
         if nres > 1 {
             sheet.merges.push(Merge {
                 row: Some(top),
@@ -1019,7 +1088,7 @@ pub(crate) fn write(
         n => vgs.push(format!("<vg><b>1</b><e>{n}</e><g>Begin</g></vg>")),
     }
     let resource_details =
-        |cid: Option<u32>, n: usize, v: &Value, text: &str, row: Option<u32>, j: usize| {
+        |cid: Option<u32>, n: usize, v: &Value, text: &str, row: Option<u32>, j: Option<usize>| {
             if let Some(d) = details {
                 d.values(
                     cid,
@@ -1030,11 +1099,67 @@ pub(crate) fn write(
                         text: text.to_string(),
                         kind: crate::details::FieldKind::Resource,
                     }],
-                    &[row, header_ids.get(j).copied().flatten()],
+                    &match j {
+                        Some(j) => vec![row, header_ids.get(j).copied().flatten()],
+                        None => vec![row],
+                    },
                 );
             }
         };
-    let mut came_all: Vec<usize> = Vec::new();
+    let cell_ids = |came: &[usize], rest: bool| {
+        let block = || (0..nres).map(|_| id()).collect::<Vec<_>>();
+        let mut ids: Vec<Vec<Option<u32>>> = vec![vec![None; nres]; ncols];
+        let mut total_ids = Vec::new();
+        if t.col_totals.before {
+            total_ids.push(block());
+        }
+        for k in came {
+            if let Some(j) = col_order.iter().position(|x| x == k)
+                && let Some(slot) = ids.get_mut(j)
+            {
+                *slot = block();
+            }
+        }
+        if t.col_totals.after {
+            total_ids.push(block());
+        }
+        if rest {
+            for (j, slot) in ids.iter_mut().enumerate() {
+                if !col_order.get(j).is_some_and(|k| came.contains(k)) {
+                    *slot = block();
+                }
+            }
+        }
+        (ids, total_ids)
+    };
+    let total_cells = |ex: &mut Execution,
+                       row: &mut Row,
+                       texts: &mut Vec<Vec<(String, bool, bool)>>,
+                       set: &[usize],
+                       ids: &[Vec<Option<u32>>],
+                       formats: (&[Rc<Format>], &[Rc<Format>]),
+                       parent: Option<u32>|
+     -> CallResult<()> {
+        for (first, ids) in total_cols.iter().zip(ids) {
+            for (n, res) in t.res.iter().enumerate() {
+                let cid = ids.get(n).copied().flatten();
+                let v = value(ex, c, res.agg, res.fun, n, set)?;
+                let scale = c.scales.get(n).copied().unwrap_or(0);
+                let (text, f) = match &v {
+                    Some(v) => {
+                        let text = resource_text(ex, v, number(scale).as_deref())?;
+                        resource_details(cid, n, v, &text, parent, None);
+                        (text, formats.0.get(n))
+                    }
+                    None => (String::new(), formats.1.get(n)),
+                };
+                if let Some(f) = f {
+                    put(row, texts, first + n, &text, f, cid, false);
+                }
+            }
+        }
+        Ok(())
+    };
     let cells = |ex: &mut Execution,
                  row: &mut Row,
                  texts: &mut Vec<Vec<(String, bool, bool)>>,
@@ -1056,26 +1181,7 @@ pub(crate) fn write(
             }
         }
         let total = total.is_some();
-        let mut ids: Vec<Vec<Option<u32>>> = vec![vec![None; nres]; ncols];
-        for k in &came {
-            if let Some(j) = col_order.iter().position(|x| x == k)
-                && let Some(slot) = ids.get_mut(j)
-            {
-                for s in slot.iter_mut() {
-                    *s = id();
-                }
-            }
-        }
-        if !total {
-            for (j, slot) in ids.iter_mut().enumerate() {
-                let has = col_order.get(j).is_some_and(|k| came.contains(k));
-                if !has {
-                    for s in slot.iter_mut() {
-                        *s = id();
-                    }
-                }
-            }
-        }
+        let (ids, total_ids) = cell_ids(&came, !total);
         for (j, k) in col_order.iter().enumerate() {
             let in_col: Vec<usize> = set
                 .iter()
@@ -1083,7 +1189,7 @@ pub(crate) fn write(
                 .filter(|&i| c.recs.get(i).and_then(|r| r.keys.get(ncol_axis)) == Some(k))
                 .collect();
             for (n, res) in t.res.iter().enumerate() {
-                let col = 1 + j * nres + n;
+                let col = col_at(j) + n;
                 let cid = ids.get(j).and_then(|s| s.get(n)).copied().flatten();
                 if in_col.is_empty() {
                     if let Some(f) = empty.get(n) {
@@ -1094,7 +1200,7 @@ pub(crate) fn write(
                 let v = value(ex, c, res.agg, res.fun, n, &in_col)?;
                 let scale = c.scales.get(n).copied().unwrap_or(0);
                 let text = match &v {
-                    Some(v) => number_text(ex, v, number(scale).as_deref())?,
+                    Some(v) => resource_text(ex, v, number(scale).as_deref())?,
                     None => String::new(),
                 };
                 let f = if total {
@@ -1103,13 +1209,19 @@ pub(crate) fn write(
                     filled.get(n)
                 };
                 if let Some(v) = &v {
-                    resource_details(cid, n, v, &text, parent, j);
+                    resource_details(cid, n, v, &text, parent, Some(j));
                 }
                 if let Some(f) = f {
                     put(row, texts, col, &text, f, cid, false);
                 }
             }
         }
+        let formats = if total {
+            (&total_value[..], &total_empty[..])
+        } else {
+            (&filled[..], &empty[..])
+        };
+        total_cells(ex, row, texts, set, &total_ids, formats, parent)?;
         Ok(came)
     };
     let n_outer = c.keys.first().map_or(0, Vec::len);
@@ -1121,13 +1233,28 @@ pub(crate) fn write(
             bucket.push(i);
         }
     }
-    let has_inner = t.rows.len() > 1;
     let bg = BalanceGroups::from_plan(t);
     let is_period_inner = t.rows.get(1).is_some_and(|inner| {
         bg.count() > 0 && t.periods.iter().any(|p| fold(p) == fold(&inner.axis.path))
     });
-    if has_inner {
-        let _outer_grouping = id();
+    let _outer_grouping = id();
+    let mut came_all: Vec<usize> = Vec::new();
+    for &k in &outer_order {
+        for &i in by_outer.get(k).map(Vec::as_slice).unwrap_or(&[]) {
+            if let Some(ck) = c.recs.get(i).and_then(|rec| rec.keys.get(ncol_axis))
+                && !came_all.contains(ck)
+            {
+                came_all.push(*ck);
+            }
+        }
+    }
+    let all: Vec<usize> = (0..c.recs.len()).collect();
+    if t.row_totals.before {
+        let mut row = new_row();
+        put(&mut row, &mut texts, 0, "Итого", &total_label, None, false);
+        cells(ex, &mut row, &mut texts, &all, Some(&came_all), None)?;
+        sheet.rows.insert(r, row);
+        r += 1;
     }
     for &k in &outer_order {
         let set = by_outer.get(k).map(Vec::as_slice).unwrap_or(&[]);
@@ -1152,11 +1279,6 @@ pub(crate) fn write(
         }
         put(&mut row, &mut texts, 0, &name, &group, name_id, false);
         let outer_came = cells(ex, &mut row, &mut texts, set, None, name_id)?;
-        for ck in &outer_came {
-            if !came_all.contains(ck) {
-                came_all.push(*ck);
-            }
-        }
         sheet.rows.insert(r, row);
         r += 1;
         if let Some(inner) = t.rows.get(1) {
@@ -1263,24 +1385,7 @@ pub(crate) fn write(
                             }
                         }
                     }
-                    let mut ids: Vec<Vec<Option<u32>>> = vec![vec![None; nres]; ncols];
-                    for ck in &came {
-                        if let Some(j) = col_order.iter().position(|x| x == ck)
-                            && let Some(slot) = ids.get_mut(j)
-                        {
-                            for s in slot.iter_mut() {
-                                *s = id();
-                            }
-                        }
-                    }
-                    for (j, slot) in ids.iter_mut().enumerate() {
-                        let has = col_order.get(j).is_some_and(|ck| came.contains(ck));
-                        if !has {
-                            for s in slot.iter_mut() {
-                                *s = id();
-                            }
-                        }
-                    }
+                    let (ids, total_ids) = cell_ids(&came, true);
                     for (j, &ck) in col_order.iter().enumerate() {
                         let in_col: Vec<usize> = inner_set
                             .iter()
@@ -1319,7 +1424,7 @@ pub(crate) fn write(
                                 }
                             }
                             for (n, res) in t.res.iter().enumerate() {
-                                let col = 1 + j * nres + n;
+                                let col = col_at(j) + n;
                                 let cid = ids.get(j).and_then(|s| s.get(n)).copied().flatten();
                                 let mut v = value(ex, c, res.agg, res.fun, n, &in_col)?;
                                 if is_period_inner
@@ -1338,11 +1443,11 @@ pub(crate) fn write(
                                 }
                                 let scale = c.scales.get(n).copied().unwrap_or(0);
                                 let text = match &v {
-                                    Some(v) => number_text(ex, v, number(scale).as_deref())?,
+                                    Some(v) => resource_text(ex, v, number(scale).as_deref())?,
                                     None => String::new(),
                                 };
                                 if let Some(v) = &v {
-                                    resource_details(cid, n, v, &text, inner_item, j);
+                                    resource_details(cid, n, v, &text, inner_item, Some(j));
                                 }
                                 if let Some(f) = inner_filled.get(n) {
                                     put(&mut irow, &mut texts, col, &text, f, cid, false);
@@ -1364,7 +1469,7 @@ pub(crate) fn write(
                         } else if let Some((_, sums)) = carried.iter().find(|(c_ck, _)| *c_ck == ck)
                         {
                             for (n, res) in t.res.iter().enumerate() {
-                                let col = 1 + j * nres + n;
+                                let col = col_at(j) + n;
                                 let cid = ids.get(j).and_then(|s| s.get(n)).copied().flatten();
                                 let val = if matches!(res.agg, Agg::Opening | Agg::Closing) {
                                     bg.res_group
@@ -1378,8 +1483,8 @@ pub(crate) fn write(
                                 match val {
                                     Some(v) => {
                                         let scale = c.scales.get(n).copied().unwrap_or(0);
-                                        let text = number_text(ex, v, number(scale).as_deref())?;
-                                        resource_details(cid, n, v, &text, inner_item, j);
+                                        let text = resource_text(ex, v, number(scale).as_deref())?;
+                                        resource_details(cid, n, v, &text, inner_item, Some(j));
                                         if let Some(f) = inner_filled.get(n) {
                                             put(&mut irow, &mut texts, col, &text, f, cid, false);
                                         }
@@ -1393,7 +1498,7 @@ pub(crate) fn write(
                             }
                         } else {
                             for n in 0..nres {
-                                let col = 1 + j * nres + n;
+                                let col = col_at(j) + n;
                                 let cid = ids.get(j).and_then(|s| s.get(n)).copied().flatten();
                                 if let Some(f) = inner_empty.get(n) {
                                     put(&mut irow, &mut texts, col, "", f, cid, false);
@@ -1401,6 +1506,15 @@ pub(crate) fn write(
                             }
                         }
                     }
+                    total_cells(
+                        ex,
+                        &mut irow,
+                        &mut texts,
+                        &inner_set,
+                        &total_ids,
+                        (&inner_filled, &inner_empty),
+                        inner_item,
+                    )?;
                     sheet.rows.insert(r, irow);
                     r += 1;
                 }
@@ -1415,15 +1529,14 @@ pub(crate) fn write(
             }
         }
     }
-    let all: Vec<usize> = (0..c.recs.len()).collect();
-    let mut row = new_row();
-    put(&mut row, &mut texts, 0, "Итого", &total_label, None, false);
-    if !has_inner {
-        let _total = id();
+    if t.row_totals.after {
+        let mut row = new_row();
+        put(&mut row, &mut texts, 0, "Итого", &total_label, None, false);
+        cells(ex, &mut row, &mut texts, &all, Some(&came_all), None)?;
+        sheet.rows.insert(r, row);
+        r += 1;
     }
-    cells(ex, &mut row, &mut texts, &all, Some(&came_all), None)?;
-    sheet.rows.insert(r, row);
-    sheet.height = r + 1;
+    sheet.height = r;
     let mut set = ColumnSet {
         id: table_id,
         size: u32::try_from(width).unwrap_or(u32::MAX),

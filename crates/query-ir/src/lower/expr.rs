@@ -8,7 +8,7 @@ use crate::ir::{ColSel, Expr, ExprKind, Rel, SrcId, SrcKind};
 use crate::types::QType;
 use crate::value::QValue;
 use query_syntax::Func;
-use query_syntax::ast::BinOp;
+use query_syntax::ast::{BinOp, CmpOp};
 use std::sync::Arc;
 
 fn has_type(e: &Expr) -> bool {
@@ -50,6 +50,37 @@ fn foreign(l: &[Expr], q: &Rel) -> bool {
         && column_types(q).is_none_or(|types| {
             types.iter().any(|t| !t.refs.is_empty()) && !types.iter().any(|t| known(t))
         })
+}
+
+fn moment_date(op: CmpOp, moment: &PExpr, with: &PExpr) -> Option<PExpr> {
+    let (PExpr::PointInTime { date, .. }, PExpr::Lit(QValue::PointInTime(m))) = (moment, with)
+    else {
+        return None;
+    };
+    let op = match op {
+        CmpOp::Lt | CmpOp::Le => CmpOp::Le,
+        CmpOp::Gt | CmpOp::Ge => CmpOp::Ge,
+        CmpOp::Eq => CmpOp::Eq,
+        CmpOp::Ne => return None,
+    };
+    let bound = PExpr::Lit(QValue::Date(m.date));
+    Some(PExpr::Compare(op, date.clone(), Box::new(bound)))
+}
+
+fn moment_compare(op: CmpOp, a: PExpr, b: PExpr) -> PExpr {
+    let mirrored = match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        CmpOp::Eq | CmpOp::Ne => op,
+    };
+    let date = moment_date(op, &a, &b).or_else(|| moment_date(mirrored, &b, &a));
+    let whole = PExpr::Compare(op, Box::new(a), Box::new(b));
+    match date {
+        Some(date) => PExpr::And(vec![date, whole]),
+        None => whole,
+    }
 }
 
 pub(super) fn one_plain_value(l: &[Expr], q: &Rel) -> bool {
@@ -202,10 +233,7 @@ impl Lower<'_> {
                 ExprKind::Not(_) => PExpr::Not(Box::new(acc)),
                 ExprKind::Compare(op, a, b) => {
                     let b_l = self.boxed(b, row)?;
-                    let ordered = !matches!(
-                        op,
-                        query_syntax::ast::CmpOp::Eq | query_syntax::ast::CmpOp::Ne
-                    );
+                    let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
                     if ordered && (has_type(a) || has_type(b)) {
                         PExpr::Compare(
                             *op,
@@ -213,7 +241,7 @@ impl Lower<'_> {
                             Box::new(self.type_order(*b_l)),
                         )
                     } else {
-                        PExpr::Compare(*op, Box::new(acc), b_l)
+                        moment_compare(*op, acc, *b_l)
                     }
                 }
                 _ => return internal("a spine node is neither a unary operator nor a comparison"),
@@ -316,7 +344,7 @@ impl Lower<'_> {
                         let refs = self.ref_numbers(l);
                         let seeds = self.hier_values(rhs, row)?;
                         let unknown = nullable && hier_null(&seeds, &refs);
-                        let closure = self.of_left(RelL::HierarchyClosure { tables, seeds }, l);
+                        let closure = self.of_left(self.closure(tables, seeds), l);
                         let l = self.exprs(l, row)?;
                         let null = unknown.then(|| l.first().cloned()).flatten();
                         self.added += 1;
@@ -396,7 +424,7 @@ impl Lower<'_> {
                 let (mut q, correlated) = self.expr_query(q, true)?;
                 if !tables.is_empty() {
                     let seeds = HierSeeds::Rel(Box::new(q));
-                    q = self.of_left(RelL::HierarchyClosure { tables, seeds }, left);
+                    q = self.of_left(self.closure(tables, seeds), left);
                 }
                 self.added += 1;
                 PExpr::InQuery {
@@ -431,12 +459,33 @@ impl Lower<'_> {
                     hi,
                 }
             }
-            ExprKind::Between { l, not, lo, hi } => PExpr::Between {
-                l: self.boxed(l, row)?,
-                not: *not,
-                lo: self.boxed(lo, row)?,
-                hi: self.boxed(hi, row)?,
-            },
+            ExprKind::Between { l, not, lo, hi } => {
+                let between = PExpr::Between {
+                    l: self.boxed(l, row)?,
+                    not: *not,
+                    lo: self.boxed(lo, row)?,
+                    hi: self.boxed(hi, row)?,
+                };
+                match &between {
+                    PExpr::Between {
+                        l,
+                        not: false,
+                        lo,
+                        hi,
+                        ..
+                    } => {
+                        let dates: Vec<_> = moment_date(CmpOp::Ge, l, lo)
+                            .into_iter()
+                            .chain(moment_date(CmpOp::Le, l, hi))
+                            .collect();
+                        match dates.is_empty() {
+                            true => between,
+                            false => PExpr::And(dates.into_iter().chain([between]).collect()),
+                        }
+                    }
+                    _ => between,
+                }
+            }
             ExprKind::IsNull { l, not } => PExpr::IsNull {
                 l: self.boxed(l, row)?,
                 not: *not,

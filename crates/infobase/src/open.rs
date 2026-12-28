@@ -156,6 +156,8 @@ pub enum Warning {
     ReadOnlyFormat(String),
     SchemaMismatch(Vec<String>),
     UnsupportedObjects(Vec<String>),
+    StoredConfiguration(String),
+    UnlistedUpdates(usize),
 }
 
 pub struct Infobase {
@@ -319,13 +321,27 @@ fn load_config_metered(
     txn: &onecd::ReadTxn,
     budget: &memory_budget::MemoryBudget,
     lease: &Arc<OpenLease>,
+    stored: Option<&mut Option<String>>,
+    unlisted: &mut usize,
 ) -> Result<Option<(Configuration, u64)>> {
     use crate::config::metered::model;
     probe("open:config_index");
-    let src = crate::config::ManagedConfigTxnSource::read_in(txn, "CONFIG", budget)?;
+    let src = match stored {
+        Some(refused) => {
+            let (src, why) =
+                crate::config::ManagedConfigTxnSource::read_or_stored(txn, "CONFIG", budget)?;
+            *refused = why;
+            src
+        }
+        None => crate::config::ManagedConfigTxnSource::read_in(txn, "CONFIG", budget)?,
+    };
     if src.is_empty() {
         return Ok(None);
     }
+    *unlisted = crate::config::updates::unlisted(
+        src.list().iter().map(|meta| meta.name.as_str()),
+        &mut |name| Ok(src.stored(name)?.map(|bytes| bytes.to_vec())),
+    )?;
     let entries = u64::try_from(src.list().len()).unwrap_or(u64::MAX);
     probe("open:config_load");
     lease
@@ -416,12 +432,22 @@ pub(crate) fn configuration_in_budget(
         Arc::clone(&db) as Arc<dyn memory_budget::Evictor + Send>,
     ));
     let txn = db.read();
-    let cfg = load_config_metered(&txn, &budget, &lease).map_err(memory_first)?;
+    let mut stored = None;
+    let cfg = load_config_metered(&txn, &budget, &lease, Some(&mut stored), &mut 0)
+        .map_err(memory_first)?;
     Ok(cfg.map(|(cfg, _)| cfg))
 }
 
 impl Infobase {
     pub fn open(path: &Path, opts: OpenOptions) -> Result<Infobase> {
+        Self::open_with(path, opts, false)
+    }
+
+    pub(crate) fn open_carried_over(path: &Path, opts: OpenOptions) -> Result<Infobase> {
+        Self::open_with(path, opts, true)
+    }
+
+    fn open_with(path: &Path, opts: OpenOptions, stored_configuration: bool) -> Result<Infobase> {
         let file = if path.is_dir() {
             path.join("1Cv8.1CD")
         } else {
@@ -468,8 +494,16 @@ impl Infobase {
         };
         let legacy = db.info().format == Format::V8214;
         if let (Some(fixed), Some(budget)) = (fixed, &opts.memory_budget) {
-            return Self::open_metered(file, &opts, budget.clone(), fixed, db, legacy)
-                .map_err(memory_first);
+            return Self::open_metered(
+                file,
+                &opts,
+                stored_configuration,
+                budget.clone(),
+                fixed,
+                db,
+                legacy,
+            )
+            .map_err(memory_first);
         }
         let raw = RawIb::from_db(db);
 
@@ -514,13 +548,23 @@ impl Infobase {
             write_refusal = Some("raw mode".to_string());
             (StorageMap::from_schema(schema)?, None)
         } else {
-            match crate::config::load_configuration_with(
+            let mut unlisted = 0;
+            let loaded = match crate::config::load_configuration_with(
                 &raw,
                 "CONFIG",
                 opts.load_profile,
                 opts.lazy_templates,
                 opts.restore_modules.clone(),
-            )? {
+                &mut unlisted,
+            ) {
+                Err(Error::DynamicUpdate(why)) if stored_configuration => {
+                    warnings.push(Warning::StoredConfiguration(why));
+                    crate::config::load_configuration_stored(&raw, "CONFIG", opts.load_profile)?
+                }
+                other => other?,
+            };
+            warnings.extend((unlisted > 0).then_some(Warning::UnlistedUpdates(unlisted)));
+            match loaded {
                 None => (StorageMap::from_schema(schema)?, None),
                 Some(mut cfg) => {
                     let warn = opts.schema_check == SchemaCheck::Warn;
@@ -814,6 +858,7 @@ impl Infobase {
     fn open_metered(
         file: PathBuf,
         opts: &OpenOptions,
+        stored_configuration: bool,
         budget: memory_budget::MemoryBudget,
         fixed: memory_budget::Reservation,
         db: Arc<Database>,
@@ -893,7 +938,18 @@ impl Infobase {
             let map = plain_map(&grow, &schema)?;
             (map, None, schema, None)
         } else {
-            match load_config_metered(&txn, &budget, &lease)? {
+            let mut stored = None;
+            let mut unlisted = 0;
+            let loaded = load_config_metered(
+                &txn,
+                &budget,
+                &lease,
+                stored_configuration.then_some(&mut stored),
+                &mut unlisted,
+            )?;
+            warnings.extend((unlisted > 0).then_some(Warning::UnlistedUpdates(unlisted)));
+            warnings.extend(stored.map(Warning::StoredConfiguration));
+            match loaded {
                 None => {
                     let map = plain_map(&grow, &schema)?;
                     (map, None, schema, None)

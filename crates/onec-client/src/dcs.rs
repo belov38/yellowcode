@@ -483,6 +483,16 @@ pub fn find_variant<'v>(variants: &'v [Variant], name: &str) -> Result<&'v Varia
         })
 }
 
+pub fn variant_key(variants: &[Variant], name: &str) -> Result<String, DcsError> {
+    match find_variant(variants, name) {
+        Ok(v) => Ok(v.key.clone()),
+        Err(e) => match Uuid::parse(name.trim()) {
+            Ok(_) => Ok(name.trim().to_string()),
+            Err(_) => Err(e),
+        },
+    }
+}
+
 fn variant_list(v: &[Variant]) -> String {
     if v.is_empty() {
         return "none".into();
@@ -1712,6 +1722,10 @@ fn typed_as(name: &str, ty: &[String], text: &str, types: &RefTypes) -> Result<T
         ),
         "xs:dateTime" => xml_of(date(v, false).map_err(err)?),
         "v8:StandardPeriod" => xml_of(period(v).map_err(err)?),
+        "v8:StandardBeginningDate" => xml_of(format!(
+            "<v8:variant xsi:type=\"v8:StandardBeginningDateVariant\">Custom</v8:variant><v8:date>{}</v8:date>",
+            date(v, false).map_err(err)?
+        )),
         _ => {
             let Some(local) = t.strip_prefix("cfg:") else {
                 return Err(DcsError::NotImplemented {

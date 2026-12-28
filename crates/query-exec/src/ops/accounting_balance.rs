@@ -896,6 +896,7 @@ pub(super) fn index_has_sep_prefix(info: &TableInfo, index: IndexId) -> bool {
 }
 
 mod first;
+pub(crate) use first::serves;
 mod owned;
 
 #[allow(
@@ -925,6 +926,19 @@ impl<'a> Cursor<'a> {
         if let Kind::First(cursor) = &mut self.kind {
             cursor.totals_alone = alone;
         }
+    }
+    pub(super) fn read_totals(
+        &mut self,
+        step: &BalanceRowsL,
+        register: ibschema::values::Uuid16,
+        period: bsl_prim::BslDate,
+        cx: &mut Cx<'a>,
+    ) -> Result<bool, ExecError> {
+        let Kind::First(cursor) = &mut self.kind else {
+            return Ok(false);
+        };
+        cursor.totals = first::Totals::new(step, register, period, cx)?;
+        Ok(cursor.totals.is_some())
     }
     pub(super) fn next(
         &mut self,

@@ -205,9 +205,70 @@ fn presented(ex: &mut Execution, r: &onec_client::Ref) -> Option<String> {
     run.presented(r).map(str::to_string)
 }
 
+pub(super) fn has_text(ex: &mut Execution, v: &VmValue) -> bool {
+    let VmValue::Object(o) = v else {
+        return true;
+    };
+    match o.as_any().downcast_ref::<ServerValue>() {
+        None => true,
+        Some(s) => match &s.value {
+            Some(Value::Ref(r)) => r.is_empty() || presented(ex, r).is_some(),
+            _ => false,
+        },
+    }
+}
+
 fn what_of(v: &Value) -> String {
     v.type_name()
         .map_or_else(|| "Неопределено".to_string(), |t| t.to_string())
+}
+
+pub(super) struct SourceKeyValue {
+    pub(super) ty: TypeId,
+    pub(super) register: String,
+    pub(super) raw: String,
+}
+
+const KEY_IS_EMPTY: MemberId = MemberId(0);
+
+impl HostObject for SourceKeyValue {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        matches!(&*bsl_prim::fold_name(name), "пустой" | "isempty").then_some(KEY_IS_EMPTY)
+    }
+    fn member_kind(&self, _m: MemberId) -> Option<bsl_vm::MemberKind> {
+        Some(bsl_vm::MemberKind::Method {
+            is_function: true,
+            min_args: 0,
+            max_args: Some(0),
+        })
+    }
+    fn call(&self, _ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        Ok(VmValue::Bool(self.raw.is_empty()))
+    }
+    fn get(&self, ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
+        Err(CallError::Exc(not_here(ex, "КлючЗаписи", "?")))
+    }
+    fn set(&self, ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(CallError::Exc(not_here(ex, "КлючЗаписи", "?")))
+    }
+    fn is_empty_value(&self) -> bool {
+        self.raw.is_empty()
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(Str::from(
+            format!("РегистрСведенийКлючЗаписи.{}", self.register).as_str(),
+        )))
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let other = other.as_any().downcast_ref::<SourceKeyValue>()?;
+        Some(self.register == other.register && self.raw == other.raw)
+    }
 }
 
 pub(super) struct RecordKeyValue {

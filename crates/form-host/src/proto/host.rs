@@ -58,6 +58,8 @@ pub struct FormSession {
     settings_pool: std::collections::HashMap<(brace::Guid, String), u32>,
     layout_options: std::collections::HashMap<String, Vec<(String, String)>>,
     call_fop: std::collections::HashMap<String, Vec<(String, String)>>,
+    added_layout: std::collections::HashMap<String, super::relayout::Added>,
+    properties: std::collections::HashMap<String, super::synch_items::Properties>,
     customizations: Vec<super::customize::Customization>,
     customization_changes: u64,
     form_changes: std::collections::HashMap<String, u32>,
@@ -539,6 +541,8 @@ impl FormSession {
             settings_pool: std::collections::HashMap::new(),
             layout_options: std::collections::HashMap::new(),
             call_fop: std::collections::HashMap::new(),
+            added_layout: std::collections::HashMap::new(),
+            properties: std::collections::HashMap::new(),
             customizations: Vec::new(),
             customization_changes: 0,
             form_changes: std::collections::HashMap::new(),
@@ -683,7 +687,7 @@ impl FormSession {
             || (method == "POST"
                 && route == "/e1cib/misc"
                 && query(path, "cmd") == Some("outputUL"))
-            || (method == "POST" && route == "/e1cib/uobjects")
+            || (method == "POST" && matches!(route, "/e1cib/uobjects" | "/e1cib/funcoption"))
     }
 
     fn unopened(&self, id: &str, cmd: &str) -> Option<Response> {
@@ -934,6 +938,12 @@ impl FormSession {
                 },
                 None => not_implemented(&format!("formpict {path}")),
             },
+            ("POST", "/e1cib/funcoption", Some("getFunctionalOption")) => {
+                match self.functional_option(app, exs, body) {
+                    Ok(body) => xml(200, body),
+                    Err(e) => failed(e, "funcoption?cmd=getFunctionalOption", "Отказ"),
+                }
+            }
             ("POST", "/e1cib/logForm", Some("query")) if super::dcs::is_settings_query(body) => {
                 let seq = self.next_seq(0);
                 match self.open_list_settings(cfg, body, seq) {
@@ -1026,6 +1036,7 @@ impl FormSession {
                                 opened.fid.to_lowercase(),
                                 (std::sync::Arc::clone(&ext), ext_form_id),
                             );
+                            self.note_added(&opened.fid, &body);
                             self.forms.push(opened);
                             xml(200, rewritten)
                         }
@@ -1055,6 +1066,7 @@ impl FormSession {
                 match self.open(app, exs, body, seq, true, Some(&choice)) {
                     Ok((body, opened)) => {
                         let key = opened.settings_key.clone();
+                        self.note_added(&opened.fid, &body);
                         self.forms.push(opened);
                         if let (Some(id), Some(key)) =
                             (super::customize::answer_form_id(&body), key)
@@ -1112,6 +1124,9 @@ impl FormSession {
                 }
                 match super::query::query_forms_answer(&answers) {
                     Ok(body) => {
+                        for (a, o) in answers.iter().zip(&opened) {
+                            self.note_added(&o.fid, a);
+                        }
                         self.forms.extend(opened);
                         xml(200, body)
                     }
@@ -1200,6 +1215,10 @@ impl FormSession {
                     counters
                 };
                 if let Some(fid_lc) = call_fid_lc {
+                    if let Ok(answer) = &r {
+                        self.note_properties(&fid_lc, &String::from_utf8_lossy(body));
+                        self.note_added(&fid_lc, answer);
+                    }
                     let req_fop = super::call::request_fop(body);
                     if !req_fop.is_empty() {
                         self.call_fop.insert(fid_lc, req_fop);
@@ -1263,7 +1282,8 @@ impl FormSession {
                 else {
                     return xml(400, unknown_form_body(BASE));
                 };
-                let form_id = self.forms[idx].form_id.clone();
+                let form_id = self.forms[idx].described(cfg);
+                let custom = self.customization(&self.forms[idx].form_id).cloned();
                 let fop = {
                     let ex = match exs.execution(app) {
                         Ok(ex) => ex,
@@ -1271,7 +1291,6 @@ impl FormSession {
                     };
                     self.opened_fop(cfg, ex, &self.forms[idx])
                 };
-                let custom = self.customization(&form_id).cloned();
                 let built = self
                     .elements_and_layout_for(
                         app,
@@ -1280,13 +1299,41 @@ impl FormSession {
                         &fop,
                         custom.as_ref(),
                         Some(&self.forms[idx]),
+                        &[],
                     )
+                    .map_err(|r| {
+                        let why = String::from_utf8_lossy(&r.body);
+                        eprintln!(
+                            "yellowcode: synchException: the form {form_id} is given without its layout ({}): {why}",
+                            r.status
+                        );
+                    })
                     .ok();
                 let ex = match exs.execution(app) {
                     Ok(ex) => ex,
                     Err(e) => return text(500, e.into_bytes()),
                 };
                 let o = &self.forms[idx];
+                let built = built.map(|(elements, layout)| {
+                    super::call::with_items_of_code(
+                        ex,
+                        cfg,
+                        o,
+                        &elements,
+                        &layout,
+                        &self.common_pictures,
+                    )
+                    .unwrap_or_else(|e| {
+                        eprintln!(
+                            "yellowcode: synchException: the form {form_id} is given without the items its code added: {}",
+                            e.told()
+                        );
+                        (elements, layout)
+                    })
+                });
+                let none = super::synch_items::Properties::new();
+                let properties = self.properties.get(&key).unwrap_or(&none);
+                let built = built.map(|(e, l)| super::call::with_title_now(o, properties, e, l));
                 match super::call::synch(
                     app,
                     ex,
@@ -1336,25 +1383,7 @@ impl FormSession {
                 let what = "logForm?cmd=queryLayouter";
                 let read = super::customize::read(&String::from_utf8_lossy(body), "");
                 if let Ok((req, None)) = &read {
-                    let Some(o) = self
-                        .forms
-                        .iter()
-                        .find(|f| f.fid.eq_ignore_ascii_case(&req.fid))
-                    else {
-                        return xml(400, unknown_form_body(BASE));
-                    };
-                    let ex = match exs.execution(app) {
-                        Ok(ex) => ex,
-                        Err(e) => return text(500, e.into_bytes()),
-                    };
-                    return match super::relayout::query_layouter(
-                        ex,
-                        o,
-                        &String::from_utf8_lossy(body),
-                    ) {
-                        Ok(b) => xml(200, b),
-                        Err(e) => failed(e, what, "Отказ"),
-                    };
+                    return self.relayout(app, exs, &req.fid, &String::from_utf8_lossy(body), what);
                 }
                 self.customization_changes += 1;
                 let (req, custom) = match read {
@@ -1686,6 +1715,8 @@ impl FormSession {
                 for fid in &closing {
                     let lc = fid.to_lowercase();
                     self.call_fop.remove(&lc);
+                    self.added_layout.remove(&lc);
+                    self.properties.remove(&lc);
                     self.opened_ext.remove(&lc);
                 }
                 for f in self
@@ -1931,6 +1962,61 @@ impl FormSession {
         }
     }
 
+    fn functional_option(
+        &self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        body: &[u8],
+    ) -> Result<String, QueryError> {
+        const INTERFACE: &str = "bede768a-f13c-42a7-a844-50a54a3a727f";
+        let text = String::from_utf8_lossy(body);
+        let doc = xml_tree::parse(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| QueryError::Request(e.to_string()))?;
+        let child = |name: &str| {
+            doc.root_element()
+                .children()
+                .find(|c| c.tag_name().name() == name)
+                .and_then(|n| n.text())
+                .ok_or_else(|| QueryError::Request(format!("no {name}")))
+        };
+        let (uuid, name) = (child("uuid")?.trim(), child("name")?);
+        let mut args = vec![bsl_vm::Arg::Val(bsl_vm::Value::from(name))];
+        if !uuid.eq_ignore_ascii_case(INTERFACE) {
+            let form = self
+                .forms
+                .iter()
+                .find(|f| f.fid.eq_ignore_ascii_case(uuid))
+                .ok_or_else(|| QueryError::Unobserved(format!("no opened form {uuid}")))?;
+            let params = form.form.form.fo_params();
+            if !matches!(params, bsl_vm::Value::Undefined) {
+                args.push(bsl_vm::Arg::Val(params));
+            }
+        }
+        let ex = exs.execution(app).map_err(QueryError::Code)?;
+        let value = ex
+            .call_global("ПолучитьФункциональнуюОпцию", &mut args)
+            .map_err(|e| QueryError::Code(super::exc_text(&e)))?;
+        let (ty, value) = match &value {
+            bsl_vm::Value::Bool(b) => ("boolean", b.to_string()),
+            bsl_vm::Value::Number(n) => ("decimal", n.to_string()),
+            bsl_vm::Value::String(s) => {
+                let mut text = String::new();
+                super::xml::escape(&s.to_string_lossy(), &mut text);
+                ("string", text)
+            }
+            _ => {
+                return Err(QueryError::Unobserved(format!(
+                    "the value of the option {name}"
+                )));
+            }
+        };
+        Ok(format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+xsi:type=\"xs:{ty}\">{value}</response>"
+        ))
+    }
+
     fn fop_for_fid(
         &self,
         app: &Application,
@@ -1973,9 +2059,96 @@ impl FormSession {
         fop: &[(String, String)],
         custom: Option<&super::customize::Customization>,
     ) -> Result<(String, String), Response> {
-        self.elements_and_layout_for(app, exs, id, fop, custom, None)
+        self.elements_and_layout_for(app, exs, id, fop, custom, None, &[])
     }
 
+    fn note_properties(&mut self, fid: &str, text: &str) {
+        let now = self.properties.entry(fid.to_lowercase()).or_default();
+        super::synch_items::note_properties(now, text);
+    }
+
+    fn note_added(&mut self, fid: &str, body: &str) {
+        self.note_properties(fid, body);
+        let fid = fid.to_lowercase();
+        if body.contains("<hippo>") {
+            super::relayout::note_added(self.added_layout.entry(fid).or_default(), body);
+        }
+    }
+
+    fn relayout(
+        &self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        fid: &str,
+        body: &str,
+        what: &str,
+    ) -> Response {
+        let Some(o) = self.forms.iter().find(|f| f.fid.eq_ignore_ascii_case(fid)) else {
+            return xml(400, unknown_form_body(BASE));
+        };
+        let ext_hit = self.resolve_ext_form(&o.form_id);
+        let _ext_guard = super::extmd::ActiveExtGuard::enter(
+            ext_hit.as_ref().map(|(e, _)| std::sync::Arc::clone(e)),
+        );
+        let cfg: &Configuration = ext_hit
+            .as_ref()
+            .map(|(e, _)| e.overlay_cfg.as_ref())
+            .unwrap_or(&app.model().config);
+        let id = ext_hit
+            .as_ref()
+            .map_or(o.form_id.as_str(), |(_, internal)| internal.as_str());
+        let role_form = super::query::common_of_role(cfg, id);
+        let id = role_form.as_deref().unwrap_or(id);
+        let fop = match exs.execution(app) {
+            Ok(ex) => self.opened_fop(cfg, ex, o),
+            Err(e) => return text(500, e.into_bytes()),
+        };
+        let custom = self.customization(&o.form_id);
+        let none = super::relayout::Added::default();
+        let added = self.added_layout.get(&fid.to_lowercase()).unwrap_or(&none);
+        let laid = |exs: &mut dyn ExecSource, live: &[super::relayout::LiveItem]| match self
+            .elements_and_layout_for(app, exs, id, &fop, custom, None, live)
+        {
+            Ok((elements, layout)) => Some(super::relayout::Laid::of(
+                &elements,
+                layout,
+                added,
+                super::relayout::global_groups(super::elements::description(cfg, id).as_deref()),
+            )),
+            Err(r) => {
+                eprintln!(
+                    "yellowcode: {what}: the layout of {id} is not made, the titles only: {}",
+                    String::from_utf8_lossy(&r.body)
+                );
+                None
+            }
+        };
+        let titles = super::relayout::live_items(o);
+        let first = laid(&mut *exs, &titles);
+        let before = match exs.execution(app) {
+            Ok(ex) => match super::relayout::begin(ex, o, body, first.as_ref(), added) {
+                Ok(b) => b,
+                Err(e) => return failed(e, what, "Отказ"),
+            },
+            Err(e) => return text(500, e.into_bytes()),
+        };
+        let now = super::relayout::live_items(o);
+        let layout = if now == titles {
+            first
+        } else {
+            laid(&mut *exs, &now)
+        };
+        let ex = match exs.execution(app) {
+            Ok(ex) => ex,
+            Err(e) => return text(500, e.into_bytes()),
+        };
+        match super::relayout::finish(ex, o, body, &before, layout.as_ref(), added) {
+            Ok(b) => xml(200, b),
+            Err(e) => failed(e, what, "Отказ"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn elements_and_layout_for(
         &self,
         app: &Application,
@@ -1984,6 +2157,7 @@ impl FormSession {
         fop: &[(String, String)],
         custom: Option<&super::customize::Customization>,
         opened: Option<&super::query::Opened>,
+        live: &[super::relayout::LiveItem],
     ) -> Result<(String, String), Response> {
         let ext_active = super::extmd::active_ext();
         let cfg: &Configuration = ext_active
@@ -2027,10 +2201,12 @@ impl FormSession {
                 return Err(not_implemented(&format!("layouter of {what}")));
             }
         };
-        let elements = match opened {
+        let mut elements = match opened {
             Some(o) => super::call::apply_live_item_props(&elements, o),
-            None => elements,
+            None => super::relayout::with_live_items(elements, live),
         };
+        let moved = opened.and_then(|o| super::call::described_as_now(&elements, o));
+        let as_described = moved.map(|now| std::mem::replace(&mut elements, now));
         let ex = match exs.execution(app) {
             Ok(ex) => ex,
             Err(e) => return Err(text(500, e.into_bytes())),
@@ -2046,7 +2222,8 @@ impl FormSession {
             hidden.extend(c.hidden.iter().cloned());
             hidden.retain(|n| !c.shown.contains(n));
         }
-        let titles = super::elements::field_titles(cfg, id);
+        let mut titles = super::elements::field_titles(cfg, id);
+        super::relayout::emptied_titles(cfg, id, live, &mut titles);
         let form = super::hippo::Form {
             titles: &titles,
             hidden: &hidden,
@@ -2054,7 +2231,15 @@ impl FormSession {
             id,
             pictures: &self.common_pictures,
         };
-        match super::hippo::layouter_with_rights(&elements, &form, &rights) {
+        let mut laid = super::hippo::layouter_with_rights(&elements, &form, &rights);
+        if let (Err(why), Some(described)) = (&laid, as_described) {
+            eprintln!(
+                "yellowcode: synchException: the form {id} is given without the moves of its code: {why}"
+            );
+            laid = super::hippo::layouter_with_rights(&described, &form, &rights);
+            elements = described;
+        }
+        match laid {
             Ok(body) => {
                 let body = self.with_added_columns(id, custom, &elements, &hidden, body);
                 let body = match opened {
@@ -2575,6 +2760,8 @@ impl FormSession {
         self.messages.clear();
         self.layout_options.clear();
         self.call_fop.clear();
+        self.added_layout.clear();
+        self.properties.clear();
     }
 }
 

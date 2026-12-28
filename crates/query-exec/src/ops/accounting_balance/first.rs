@@ -95,6 +95,7 @@ pub(super) struct FirstCursor<'a> {
     ed_state: Option<EdState<'a>>,
     uniform_kind: u8,
     pub(super) totals_alone: bool,
+    pub(super) totals: Option<Totals<'a>>,
     keeps: bool,
     ready: bool,
     iter: Option<RowIter<'a>>,
@@ -351,6 +352,7 @@ impl<'a> FirstCursor<'a> {
             ed_state,
             uniform_kind: 2,
             totals_alone: false,
+            totals: None,
             keeps: false,
             ready: false,
             iter: None,
@@ -617,7 +619,9 @@ impl<'a> FirstCursor<'a> {
         } else {
             None
         };
-        let mut kind_counts = if step.accounts_read.least_ext_key.is_some() && self.totals_alone {
+        let mut kind_counts = if self.totals.is_some()
+            || step.accounts_read.least_ext_key.is_some() && self.totals_alone
+        {
             let mut counts = PaidVec::new(accounts.len(), &cx.mem)?;
             for _ in 0..accounts.len() {
                 counts.push(0u8, &cx.mem)?;
@@ -810,6 +814,17 @@ impl<'a> FirstCursor<'a> {
                 return Err(super::constant_side());
             }
         }
+        if let (Some(totals), Some(counts)) = (self.totals.as_mut(), kind_counts)
+            && !totals.serve(
+                step,
+                counts,
+                &slots,
+                slot_flags.as_ref().map(|f| f.as_slice()),
+            )
+        {
+            self.totals = None;
+            cx.totals_refused = true;
+        }
         self.slots = Some(slots);
         self.slot_flags = slot_flags;
         self.given_kinds = given_kinds;
@@ -817,6 +832,8 @@ impl<'a> FirstCursor<'a> {
             ed_state.slot_kinds = slot_kinds;
         }
         if let Some(ed) = ext.ed
+            && self.totals.is_none()
+            && !cx.totals_refused
             && self.ed_state.as_ref().is_some_and(|state| !state.streaming)
         {
             self.load_ed_fallback(step, ext, ed, cx)?;
@@ -1066,6 +1083,9 @@ impl<'a> FirstCursor<'a> {
     ) -> Result<Option<Row>, ExecError> {
         if !self.ready {
             self.load(step, child, cx)?;
+            if cx.totals_refused {
+                return Ok(None);
+            }
         }
         if std::mem::take(&mut self.keeps) {
             let dims = 2 + step.dims.len() + ext1(step)?.slots.len();
@@ -1074,6 +1094,9 @@ impl<'a> FirstCursor<'a> {
                 out.push(cell, &cx.mem)
             })?;
             return super::owned::output(out, cx).map(Some);
+        }
+        if self.totals.is_some() && self.iter.is_none() {
+            return self.next_total(step, cx);
         }
         loop {
             cancel(cx)?;
@@ -1535,6 +1558,7 @@ impl<'a> FirstCursor<'a> {
 
     pub(super) fn close(&mut self) {
         self.iter = None;
+        self.totals = None;
         self.row = None;
         self.fields = None;
         self.chart_fields = None;
@@ -1983,3 +2007,7 @@ fn copy(
     }
     Ok(value.clone())
 }
+
+mod totals;
+pub(super) use totals::Totals;
+pub(crate) use totals::serves;

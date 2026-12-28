@@ -294,7 +294,10 @@ fn pfs_bytes(page: &[u8]) -> Result<&[u8], Error> {
 }
 
 fn file_header_size(page: &[u8]) -> Result<u32, Error> {
-    let record = page.get(HEADER_SIZE..PAGE_SIZE - 2).ok_or_else(short)?;
+    file_size_of_record(page.get(HEADER_SIZE..PAGE_SIZE - 2).ok_or_else(short)?)
+}
+
+pub(crate) fn file_size_of_record(record: &[u8]) -> Result<u32, Error> {
     let record = FixedVarRecord::parse(record)
         .map_err(|_| Error::Inconsistent("the file header record cannot be parsed"))?;
     let size = record
@@ -395,8 +398,7 @@ fn lead_matches(bytes: &[u8], file: u16, first_page: u64) -> bool {
         .is_ok_and(|found| names_page(&found, file) && u64::from(found.page_id) == first_page)
 }
 
-const LEAD_MISMATCH: Error =
-    Error::Inconsistent("an extent does not lead with its own first page (a damaged backup)");
+const LEAD_MISMATCH: Error = Error::Inconsistent("an extent does not lead with its own first page");
 
 const MISPLACED_ALLOCATION_PAGE: Error = Error::Inconsistent(
     "the first page of an extent is an allocation page that cannot sit where its page id says",
@@ -461,19 +463,24 @@ fn frame_of_another_file<R: Read + Seek>(
     Ok(page_integrity(&page).is_verified())
 }
 
+const FRAME_PAGE: &str = "page of a frame of region 2";
+
 const FRAME_DISAGREES: Error =
     Error::Inconsistent("the first page of an extent disagrees with the other pages of its frame");
 
-fn check_frame<R: Read + Seek>(reader: &mut R, region: Region, frame: u64) -> Result<(), Error> {
+fn check_frame<R: Read + Seek>(
+    reader: &mut R,
+    region: Region,
+    frame: u64,
+) -> Result<Option<FailedPage>, Error> {
     let mut first = [0_u8; PAGE_SIZE];
     read_block(reader, region, frame * FRAME_BLOCKS, &mut first)?;
     let lead = head(&first)?;
-    if page_integrity(&first).is_corrupt() {
-        return Err(Error::Corrupt {
-            page: lead.page_id,
-            what: "first page of an extent of region 1",
-        });
-    }
+    let torn = page_integrity(&first).is_corrupt().then_some(FailedPage {
+        file: region.file,
+        page: lead.page_id,
+        what: "first page of an extent of region 1",
+    });
     let named = u64::from(lead.page_id) / PAGES_PER_EXTENT;
     let mut for_the_lead = 0_u32;
     let mut for_others: Vec<(u64, u32)> = Vec::new();
@@ -481,6 +488,13 @@ fn check_frame<R: Read + Seek>(reader: &mut R, region: Region, frame: u64) -> Re
         let other = head(&read_head(reader, region, frame * FRAME_BLOCKS + slot)?)?;
         if !names_page(&other, region.file) || u64::from(other.page_id) % PAGES_PER_EXTENT != slot {
             continue;
+        }
+        if torn.is_some() {
+            let mut page = [0_u8; PAGE_SIZE];
+            read_block(reader, region, frame * FRAME_BLOCKS + slot, &mut page)?;
+            if page_integrity(&page).is_corrupt() {
+                continue;
+            }
         }
         let extent = u64::from(other.page_id) / PAGES_PER_EXTENT;
         if extent == named {
@@ -491,10 +505,31 @@ fn check_frame<R: Read + Seek>(reader: &mut R, region: Region, frame: u64) -> Re
             for_others.push((extent, 1));
         }
     }
-    if for_the_lead == 0 && for_others.iter().any(|(_, votes)| *votes >= 2) {
-        return Err(FRAME_DISAGREES);
+    if for_the_lead == 0 {
+        if let Some(torn) = torn {
+            return Err(torn.refusal());
+        }
+        if for_others.iter().any(|(_, votes)| *votes >= 2) {
+            return Err(FRAME_DISAGREES);
+        }
     }
-    Ok(())
+    Ok(torn)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FailedPage {
+    file: u16,
+    page: u32,
+    what: &'static str,
+}
+
+impl FailedPage {
+    fn refusal(self) -> Error {
+        Error::Corrupt {
+            page: self.page,
+            what: self.what,
+        }
+    }
 }
 
 fn check_padding<R: Read + Seek>(reader: &mut R, region: Region, from: u64) -> Result<(), Error> {
@@ -1069,13 +1104,13 @@ struct Walk2 {
     unmarked: Vec<(u16, u32)>,
     final_gam: Vec<((u16, u64), Vec<u8>)>,
     checks: PageChecks,
+    torn: Vec<FailedPage>,
 }
 
 fn walk_region2<R: Read + Seek>(
     reader: &mut R,
     region: Region,
     files: &[VoteBounds<'_>],
-    options: &OpenOptions,
 ) -> Result<Walk2, Error> {
     let mut walk = Walk2::default();
     let mut frame = vec![0_u8; FRAME_BYTES];
@@ -1089,11 +1124,16 @@ fn walk_region2<R: Read + Seek>(
         let mut candidates: Vec<((u16, u64), u32)> = Vec::with_capacity(8);
         let mut padding = true;
         let mut beyond = 0_u32;
-        for slot in 0..8_usize {
-            let bytes = frame
-                .get(slot * PAGE_SIZE..slot * PAGE_SIZE + HEAD_BYTES)
+        let mut torn = [false; 8];
+        let mut torn_claim: Option<u32> = None;
+        for (slot, torn) in torn.iter_mut().enumerate() {
+            let page: &[u8; PAGE_SIZE] = frame
+                .get(slot * PAGE_SIZE..(slot + 1) * PAGE_SIZE)
+                .and_then(|bytes| bytes.try_into().ok())
                 .ok_or_else(short)?;
+            let bytes = page.get(..HEAD_BYTES).ok_or_else(short)?;
             padding &= is_filler(bytes);
+            *torn = page_integrity(page).is_corrupt();
             let found = head(bytes)?;
             let identifies = match (found.version, found.kind) {
                 (1, kind) => KNOWN_PAGE_TYPES.contains(&kind),
@@ -1110,6 +1150,10 @@ fn walk_region2<R: Read + Seek>(
                 || u64::from(found.page_id) >= bounds.vote_limit
                 || u64::from(found.page_id) % PAGES_PER_EXTENT != slot as u64
             {
+                continue;
+            }
+            if *torn {
+                torn_claim = torn_claim.or(Some(found.page_id));
                 continue;
             }
             let extent = u64::from(found.page_id) / PAGES_PER_EXTENT;
@@ -1134,6 +1178,12 @@ fn walk_region2<R: Read + Seek>(
         if candidates.is_empty() {
             if padding {
                 break;
+            }
+            if let Some(page) = torn_claim {
+                return Err(Error::Corrupt {
+                    page,
+                    what: FRAME_PAGE,
+                });
             }
             if beyond > 0 {
                 return Err(Error::Inconsistent(
@@ -1222,25 +1272,14 @@ fn walk_region2<R: Read + Seek>(
             current = Some((file, interval));
         }
         let number = u32::try_from(extent).map_err(|_| Error::Limit("pages in the file"))?;
-        for slot in 0..PAGES_PER_EXTENT as usize {
-            let page: &[u8; PAGE_SIZE] = frame
-                .get(slot * PAGE_SIZE..(slot + 1) * PAGE_SIZE)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(short)?;
-            if page_integrity(page).is_corrupt() {
-                return Err(Error::Corrupt {
-                    page: number.saturating_mul(8).saturating_add(slot as u32),
-                    what: "page of a frame of region 2",
-                });
-            }
+        for (slot, _) in (0_u32..).zip(torn).filter(|(_, torn)| *torn) {
+            walk.torn.push(FailedPage {
+                file,
+                page: number.saturating_mul(8).saturating_add(slot),
+                what: FRAME_PAGE,
+            });
         }
         if !marked(file, extent, current, &final_dcm) {
-            if !options.accept_unmarked_frames {
-                return Err(Error::UnprovenFrame {
-                    file,
-                    extent: number,
-                });
-            }
             walk.unmarked.push((file, number));
         }
         walk.frames.push((file, number));
@@ -1249,6 +1288,53 @@ fn walk_region2<R: Read + Seek>(
     }
     check_padding(reader, region, block)?;
     Ok(walk)
+}
+
+fn vouch_by_first_copy<R: Read + Seek>(
+    reader: &mut R,
+    files: &[(Region, Walk1)],
+    region2: Region,
+    walk: &mut Walk2,
+) -> Result<(), Error> {
+    let mut left = Vec::new();
+    let (mut first, mut second) = ([0_u8; PAGE_SIZE], [0_u8; PAGE_SIZE]);
+    for &(file, extent) in &walk.unmarked {
+        let lead = files
+            .iter()
+            .find(|(part, _)| part.file == file)
+            .and_then(|(part, walk)| {
+                let extent = u64::from(extent);
+                let interval = usize::try_from(extent / INTERVAL_EXTENTS).ok()?;
+                let block = walk
+                    .intervals
+                    .get(interval)?
+                    .block_of(extent % INTERVAL_EXTENTS)?;
+                Some((*part, block))
+            });
+        let frame = walk.frames.binary_search(&(file, extent)).ok();
+        let mut repeats = false;
+        if let (Some((part, lead)), Some(frame)) = (lead, frame) {
+            repeats = true;
+            for slot in 0..PAGES_PER_EXTENT {
+                read_block(reader, part, lead + slot, &mut first)?;
+                read_block(
+                    reader,
+                    region2,
+                    frame as u64 * FRAME_BLOCKS + slot,
+                    &mut second,
+                )?;
+                if first != second {
+                    repeats = false;
+                    break;
+                }
+            }
+        }
+        if !repeats {
+            left.push((file, extent));
+        }
+    }
+    walk.unmarked = left;
+    Ok(())
 }
 
 struct FileMap {
@@ -1264,6 +1350,8 @@ struct FileMap {
     data_end: u64,
     verified: Box<[u32; VERIFIED_SLOTS]>,
     pfs: Vec<(u32, Box<[u8]>)>,
+    accept_uncopied: bool,
+    again: Vec<bool>,
 }
 
 impl FileMap {
@@ -1272,6 +1360,70 @@ impl FileMap {
         self.intervals
             .get(usize::try_from(extent / INTERVAL_EXTENTS).ok()?)?
             .block_of(extent % INTERVAL_EXTENTS)
+    }
+
+    fn read_again<R: Read + Seek>(&mut self, reader: &mut R, extent: u32) -> Result<bool, Error> {
+        let number = u64::from(extent) / INTERVAL_EXTENTS;
+        let Ok(index) = usize::try_from(number) else {
+            return Ok(false);
+        };
+        let (Some(interval), Some(again)) =
+            (self.intervals.get_mut(index), self.again.get_mut(index))
+        else {
+            return Ok(false);
+        };
+        if std::mem::replace(again, true) {
+            return Ok(false);
+        }
+        let present = match scan_extents(
+            reader,
+            self.region1,
+            interval.base / FRAME_BLOCKS,
+            count_set(&interval.present),
+            number * INTERVAL_PAGES,
+        ) {
+            Ok(present) => present,
+            Err(Error::Io(error)) => return Err(Error::Io(error)),
+            Err(_) => return Ok(false),
+        };
+        if *interval.present == *present {
+            return Ok(false);
+        }
+        let found = Interval::new(interval.base, present.clone());
+        for extent in 0..INTERVAL_EXTENTS {
+            if word_bit(&present, extent)
+                && !word_bit(&interval.present, extent)
+                && let Some(lead) = found.block_of(extent)
+            {
+                match check_frame(reader, self.region1, lead / FRAME_BLOCKS) {
+                    Ok(None) => {}
+                    Ok(Some(torn)) => return Err(torn.refusal()),
+                    Err(Error::Inconsistent(_)) => return Ok(false),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        for lost in 0..INTERVAL_EXTENTS {
+            if word_bit(&interval.present, lost) && !word_bit(&present, lost) {
+                let Ok(lost) = u32::try_from(number * INTERVAL_EXTENTS + lost) else {
+                    continue;
+                };
+                if self.frames.binary_search(&lost).is_err()
+                    && let Err(at) = self.uncopied.binary_search(&lost)
+                {
+                    if !self.accept_uncopied {
+                        return Err(Error::UncopiedExtent {
+                            file: self.file,
+                            extent: lost,
+                        });
+                    }
+                    self.uncopied.insert(at, lost);
+                }
+            }
+        }
+        *interval = found;
+        self.verified.fill(0);
+        Ok(true)
     }
 
     fn index_bytes(&self) -> usize {
@@ -1349,6 +1501,7 @@ fn account_absent<R: Read + Seek>(
     frames: &[u32],
     final_gam: &[((u16, u64), Vec<u8>)],
     options: &OpenOptions,
+    torn: &mut Vec<FailedPage>,
 ) -> Result<Vec<u32>, Error> {
     let file = region1.file;
     let mut uncopied: Vec<u32> = Vec::new();
@@ -1389,7 +1542,7 @@ fn account_absent<R: Read + Seek>(
         }
     }
     for frame in adopted {
-        check_frame(reader, region1, frame)?;
+        torn.extend(check_frame(reader, region1, frame)?);
     }
     Ok(uncopied)
 }
@@ -1483,12 +1636,21 @@ impl<R: Read + Seek> PageMap<R> {
                 highest: &walk.highest,
             })
             .collect();
-        let walk2 = match region2 {
-            Some(region) => walk_region2(&mut reader, region, &bounds, &options)?,
+        let mut walk2 = match region2 {
+            Some(region) => walk_region2(&mut reader, region, &bounds)?,
             None => Walk2::default(),
         };
         drop(bounds);
+        if let Some(region) = region2 {
+            vouch_by_first_copy(&mut reader, &walks, region, &mut walk2)?;
+        }
+        if !options.accept_unmarked_frames
+            && let Some(&(file, extent)) = walk2.unmarked.first()
+        {
+            return Err(Error::UnprovenFrame { file, extent });
+        }
         let mut page_checks = walk2.checks;
+        let mut torn = std::mem::take(&mut walk2.torn);
         let mut files = Vec::with_capacity(walks.len());
         for (part, walk) in walks {
             let file = part.file;
@@ -1521,12 +1683,15 @@ impl<R: Read + Seek> PageMap<R> {
                 &frames,
                 &walk2.final_gam,
                 &options,
+                &mut torn,
             )?;
             page_checks.verified += walk.checks.verified;
             page_checks.unprotected += walk.checks.unprotected;
             files.push(FileMap {
                 file,
                 region1: part,
+                accept_uncopied: options.accept_uncopied_extents,
+                again: vec![false; walk.intervals.len()],
                 intervals: walk.intervals,
                 frames,
                 frame_base: start as u64,
@@ -1545,13 +1710,41 @@ impl<R: Read + Seek> PageMap<R> {
                 "a region 2 frame belongs to no data file of region 1",
             ));
         }
-        Ok(PageMap {
+        let mut map = PageMap {
             reader,
             region2,
             files,
             checks: info.header_checks.unwrap_or_default(),
             page_checks,
-        })
+        };
+        for torn in torn {
+            if map.is_in_use(torn.file, torn.page, &walk2.final_gam)? {
+                return Err(torn.refusal());
+            }
+        }
+        Ok(map)
+    }
+
+    fn is_in_use(
+        &mut self,
+        file: u16,
+        page: u32,
+        final_gam: &[((u16, u64), Vec<u8>)],
+    ) -> Result<bool, Error> {
+        let number = u64::from(page);
+        if number < 10
+            || number.is_multiple_of(PFS_INTERVAL)
+            || number % INTERVAL_PAGES < PAGES_PER_EXTENT
+        {
+            return Ok(true);
+        }
+        let extent = number / PAGES_PER_EXTENT;
+        let given_back = final_gam
+            .binary_search_by_key(&(file, extent / INTERVAL_EXTENTS), |(key, _)| *key)
+            .ok()
+            .and_then(|index| final_gam.get(index))
+            .is_some_and(|(_, gam)| bit(gam, extent % INTERVAL_EXTENTS));
+        Ok(!given_back && self.is_allocated_in(file, page)?)
     }
 
     fn first(&self) -> Option<&FileMap> {
@@ -1648,11 +1841,26 @@ impl<R: Read + Seek> PageMap<R> {
             read_block(reader, region, block, out)?;
             return Ok(Some(PageOrigin::Region2));
         }
-        let Some(lead) = map.lead_block(extent) else {
+        let mut lead = map.lead_block(extent);
+        let placed = match lead {
+            Some(lead) => ensure_lead(reader, map, extent, lead),
+            None => Err(LEAD_MISMATCH),
+        };
+        match placed {
+            Ok(()) => {}
+            Err(Error::Inconsistent(_)) if map.read_again(reader, extent)? => {
+                lead = map.lead_block(extent);
+                if let Some(lead) = lead {
+                    ensure_lead(reader, map, extent, lead)?;
+                }
+            }
+            Err(_) if lead.is_none() => {}
+            Err(error) => return Err(error),
+        }
+        let Some(lead) = lead else {
             out.fill(0);
             return Ok(None);
         };
-        ensure_lead(reader, map, extent, lead)?;
         read_block(reader, map.region1, lead + slot, out)?;
         Ok(Some(PageOrigin::Region1))
     }

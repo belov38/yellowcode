@@ -211,6 +211,20 @@ pub struct Moment {
     pub reference: Option<(u32, RefId)>,
 }
 
+impl Moment {
+    pub fn compare(&self, other: &Moment) -> std::cmp::Ordering {
+        let dates = self.date.ticks().cmp(&other.date.ticks());
+        match (&self.reference, &other.reference) {
+            (Some(a), Some(b)) => dates.then_with(|| a.cmp(b)),
+            _ => dates,
+        }
+    }
+
+    pub fn recorder(&self) -> Option<(u32, [u8; 16])> {
+        self.reference.filter(|(_, id)| *id != [0; 16])
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Boundary {
     pub point: QValue,

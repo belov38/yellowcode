@@ -7,6 +7,7 @@ use crate::events::{self, Event, Owner, Param};
 use crate::meta::{arg_value, type_mismatch};
 use crate::model::{FieldDef, FieldRole, InfoRegWriteMode, Periodicity, StdAttr};
 use crate::read_budget as budget;
+use crate::row_check::{self, RowRights};
 use crate::session::internal;
 use crate::txn::{CallTxn, Commit};
 use crate::values::field::{from_field, to_field};
@@ -77,20 +78,7 @@ impl<'a> Plan<'a> {
             .storage()
             .try_table(st.main)
             .ok_or_else(|| internal("no main table of the register"))?;
-        let mut fields = Vec::with_capacity(cols.len());
-        for c in cols.iter() {
-            let fid = match c.source {
-                Source::Field(i) => st.fields.get(i).copied().flatten(),
-                Source::Separator(i) => {
-                    let ca = app.model().config.objects.get(i).map(|o| o.id);
-                    ti.separators
-                        .iter()
-                        .find(|s| Some(s.common_attribute) == ca)
-                        .map(|s| s.field)
-                }
-            };
-            fields.push(fid.ok_or_else(|| internal("a column without storage"))?);
-        }
+        let fields = column_fields(core, &cols, ti)?;
         let all_in_set = ti.separators.iter().all(|s| {
             separated_cols
                 .iter()
@@ -330,14 +318,61 @@ impl<'a> Plan<'a> {
         };
         txn.range(self.table, self.index, bound, bound, Direction::Forward)
     }
+}
 
-    fn slot(&self, col: usize, cell: &FieldValue) -> Result<Slot, HostError> {
-        let c = self.cols.get(col).ok_or_else(|| internal("no column"))?;
-        if opaque(self.core, c) {
-            return Ok(Slot::Stored(Some(cell.clone())));
-        }
-        Ok(Slot::Value(from_field(self.app, self.field(col)?, cell)?))
+pub(super) fn column_fields(
+    core: &SetCore,
+    cols: &[Column],
+    ti: &TableInfo,
+) -> Result<Vec<FieldId>, HostError> {
+    let model = core.app.model();
+    let st = model
+        .storage_of(core.obj)
+        .ok_or_else(|| internal("the register has no storage"))?;
+    let mut fields = Vec::with_capacity(cols.len());
+    for c in cols {
+        let fid = match c.source {
+            Source::Field(i) => st.fields.get(i).copied().flatten(),
+            Source::Separator(i) => {
+                let ca = model.config.objects.get(i).map(|o| o.id);
+                ti.separators
+                    .iter()
+                    .find(|s| Some(s.common_attribute) == ca)
+                    .map(|s| s.field)
+            }
+        };
+        fields.push(fid.ok_or_else(|| internal("a column without storage"))?);
     }
+    Ok(fields)
+}
+
+fn slot(core: &SetCore, c: &Column, cell: &FieldValue) -> Result<Slot, HostError> {
+    if opaque(core, c) {
+        return Ok(Slot::Stored(Some(cell.clone())));
+    }
+    let f = core
+        .field(c)
+        .ok_or_else(|| internal("no field of the column"))?;
+    Ok(Slot::Value(from_field(&core.app, f, cell)?))
+}
+
+pub(super) fn record_of(
+    ex: &mut Execution,
+    core: &Rc<SetCore>,
+    cols: &Rc<Vec<Column>>,
+    fields: &[FieldId],
+    row: &Row,
+) -> CallResult<Rc<Record>> {
+    let mut cells = Vec::with_capacity(cols.len());
+    for (c, fid) in cols.iter().zip(fields) {
+        let cell = row
+            .get(usize::from(fid.0))
+            .ok_or_else(|| internal("no cell of the row"))?;
+        cells.push(slot(core, c, cell)?);
+    }
+    let rec = Record::new(ex, core, cols.clone(), cells)?;
+    rec.read.set(true);
+    Ok(rec)
 }
 
 struct Scope {
@@ -380,7 +415,7 @@ fn same(a: &FieldValue, b: &FieldValue) -> bool {
     }
 }
 
-fn stored_error(ru: String, en: String) -> HostError {
+pub(super) fn stored_error(ru: String, en: String) -> HostError {
     let mut e = HostError::text(&ru, &en);
     e.categories = Some(CategorySet::of(&[
         Category::AllErrors,
@@ -389,7 +424,7 @@ fn stored_error(ru: String, en: String) -> HostError {
     e
 }
 
-fn other_error(ru: String, en: String) -> HostError {
+pub(super) fn other_error(ru: String, en: String) -> HostError {
     let mut e = HostError::text(&ru, &en);
     e.categories = Some(CategorySet::of(&[
         Category::AllErrors,
@@ -559,7 +594,7 @@ fn empty_period(
     Ok(stored_error(text(Lang::Ru), text(Lang::En)))
 }
 
-fn cancelled(core: &SetCore) -> HostError {
+pub(super) fn cancelled(core: &SetCore) -> HostError {
     let def = core.def();
     let synonym = crate::types::synonym(&def.synonym, &def.name, &core.app.model().lang_code);
     let text = |lang| {
@@ -577,25 +612,26 @@ fn cancelled(core: &SetCore) -> HostError {
     e
 }
 
-fn admit_user_read(
+pub(super) fn admit_user_read(
     ex: &mut Execution,
     app: &Application,
     obj: crate::model::ObjId,
     manager_get: bool,
 ) -> CallResult<()> {
     let def = app.model().obj(obj);
-    let scope = match def.kind {
-        crate::model::ObjKind::InformationRegister => {
-            if manager_get {
-                crate::rights::ReadFieldScope::InfoRegManagerGet
-            } else {
-                crate::rights::ReadFieldScope::InfoRegRecordSetRead
-            }
+    let read = match def.kind {
+        crate::model::ObjKind::InformationRegister if manager_get => {
+            crate::rights::data_read_register_get(ex, app, def.md)?
         }
-        crate::model::ObjKind::AccumulationRegister => crate::rights::ReadFieldScope::All,
+        crate::model::ObjKind::InformationRegister => {
+            crate::rights::data_read_conditions(ex, app, def.md)?.0
+        }
+        crate::model::ObjKind::AccumulationRegister | crate::model::ObjKind::Sequence => {
+            crate::rights::data_read(ex, app, def.md)?
+        }
         _ => return crate::read::admit_data_read(ex).map_err(Into::into),
     };
-    match crate::rights::data_read_scoped(ex, app, def.md, scope)? {
+    match read {
         crate::rights::DataRead::Allowed => Ok(()),
         crate::rights::DataRead::Denied => Err(crate::rights::access_violation().into()),
     }
@@ -621,6 +657,11 @@ pub(super) fn read(ex: &mut Execution, set: &RecordSet) -> CallResult<Value> {
     }
     let filter = set.filter(ex)?;
     let scope = plan.filter_scope(&filter, "Прочитать")?;
+    let rights = if core.def().kind == crate::model::ObjKind::InformationRegister {
+        RowRights::of(ex, &core.app, core.def().md, &["Read"])?
+    } else {
+        None
+    };
     let txn = CallTxn::of_call(ex);
     let rows: Vec<Row> = {
         let mut view = crate::read::read_view(ex, txn.as_deref(), plan.app)?;
@@ -639,21 +680,13 @@ pub(super) fn read(ex: &mut Execution, set: &RecordSet) -> CallResult<Value> {
             budget::reserve(ex, bytes)?;
             rows.push(row);
         }
+        row_check::admit(rights.as_ref(), &*rd, plan.table, &rows)?;
         rows
     };
     let mut records = Vec::with_capacity(rows.len());
     for row in &rows {
         ex.charge(1)?;
-        let mut cells = Vec::with_capacity(plan.cols.len());
-        for (col, fid) in plan.fields.iter().enumerate() {
-            let cell = row
-                .get(usize::from(fid.0))
-                .ok_or_else(|| internal("no cell of the row"))?;
-            cells.push(plan.slot(col, cell)?);
-        }
-        let rec = Record::new(ex, core, plan.cols.clone(), cells)?;
-        rec.read.set(true);
-        records.push(rec);
+        records.push(record_of(ex, core, &plan.cols, &plan.fields, row)?);
     }
     set.replace_records(records);
     core.modified.set(false);
@@ -703,20 +736,11 @@ pub(super) fn get_record(
     let Some(row) = row else {
         return Ok(None);
     };
-    let mut cells = Vec::with_capacity(plan.cols.len());
-    for (col, fid) in plan.fields.iter().enumerate() {
-        let cell = row
-            .get(usize::from(fid.0))
-            .ok_or_else(|| internal("no cell of the row"))?;
-        cells.push(plan.slot(col, cell)?);
-    }
-    let rec = Record::new(ex, core, plan.cols.clone(), cells)?;
-    rec.read.set(true);
-    Ok(Some(rec))
+    record_of(ex, core, &plan.cols, &plan.fields, &row).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     Replace,
     Append,
     Merge,
@@ -779,7 +803,7 @@ fn no_record(
     Ok(other_error(text(Lang::Ru), text(Lang::En)))
 }
 
-fn admit_user_write(
+pub(super) fn admit_user_write(
     ex: &mut Execution,
     app: &Application,
     obj: crate::model::ObjId,
@@ -789,9 +813,11 @@ fn admit_user_write(
     let def = app.model().obj(obj);
     let supported = matches!(
         def.kind,
-        crate::model::ObjKind::InformationRegister | crate::model::ObjKind::AccumulationRegister
+        crate::model::ObjKind::InformationRegister
+            | crate::model::ObjKind::AccumulationRegister
+            | crate::model::ObjKind::Sequence
     );
-    match crate::write::data_write(ex, app, def.md, &["Update"]) {
+    match crate::write::data_write_by_rows(ex, app, def.md, &["Update"]) {
         Ok(crate::write::DataWrite::NoUsers | crate::write::DataWrite::Privileged) => Ok(()),
         _ if !supported => {
             Err(HostError::not_implemented("P6", "application write security provider").into())
@@ -810,7 +836,13 @@ fn admit_user_write(
     }
 }
 
-pub(super) fn write(ex: &mut Execution, set: &Rc<RecordSet>, args: &[Arg]) -> CallResult<Value> {
+pub(super) fn write(
+    ex: &mut Execution,
+    set: &Rc<RecordSet>,
+    args: &[Arg],
+    privileged: bool,
+    log: bool,
+) -> CallResult<Value> {
     let core = set.core.clone();
     let app = core.app.clone();
     let replace = replace_mode(ex, &core, args)?;
@@ -828,14 +860,22 @@ pub(super) fn write(ex: &mut Execution, set: &Rc<RecordSet>, args: &[Arg]) -> Ca
         return Err(stored_error(text(Lang::Ru), text(Lang::En)).into());
     }
     let plan = Plan::new(&core, "Записать", true)?;
-    admit_user_write(ex, &app, core.obj, replace.0, !set.records().is_empty())?;
+    let past = privileged && !ex.effective_flags().safe_mode;
+    if !past {
+        admit_user_write(ex, &app, core.obj, replace.0, !set.records().is_empty())?;
+    }
     let txn =
         CallTxn::of_call(ex).ok_or_else(|| internal("the write of a record set outside a call"))?;
     txn.check().map_err(|e| e.host())?;
     let modified = core.modified.get();
     txn.begin();
-    let ended = match steps(ex, &plan, &txn, set, replace).and_then(|()| {
-        crate::event_log::data_event(ex, &app, "_$Data$_.Update", core.obj, None, None)
+    let ended = match steps(ex, &plan, &txn, set, replace, past).and_then(|()| {
+        if !log {
+            txn.no_data_event();
+            return Ok(());
+        }
+        let recorder = filter_recorder(ex, set)?;
+        crate::event_log::records_written(ex, &app, core.obj, recorder)
     }) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
@@ -854,6 +894,7 @@ enum Stored {
     Duplicate { record: usize, line: Option<usize> },
     Taken { record: usize },
     Absent { record: usize },
+    Refused(HostError),
 }
 
 fn steps(
@@ -862,6 +903,7 @@ fn steps(
     txn: &Rc<CallTxn>,
     set: &Rc<RecordSet>,
     (mode, replacing): (Mode, Value),
+    past_rights: bool,
 ) -> CallResult<()> {
     let core = &set.core;
     let app = plan.app;
@@ -916,8 +958,20 @@ fn steps(
     }
     let registration =
         crate::changes::Registration::for_write(ex, app, core.obj, &exchange, auto_before)?;
+    if !past_rights && !ex.effective_flags().privileged {
+        crate::write::plans_read(ex, app, core.obj, auto_before)?;
+    }
     let queue = crate::history::Queue::for_write(ex, app, txn, core.obj)?;
     let slices = crate::totals::Slices::of(app, core.obj)?;
+    let rights = if past_rights {
+        None
+    } else {
+        RowRights::of(ex, app, core.def().md, &["Update"])?
+    };
+    if rights.is_some() && !matches!(mode, Mode::Replace | Mode::Append) {
+        let what = "ограничение на уровне записей: режим замещения набора";
+        return Err(crate::write::user_refusal(what).into());
+    }
     let mut removed: Vec<Row> = Vec::new();
     let mut replaced: Vec<Row> = Vec::new();
     let taken = match plan.by_recorder {
@@ -941,6 +995,10 @@ fn steps(
             && let Some(taken) = duplicate_key(plan, &*w, &rows, &keys, &found, in_base)?
         {
             return Ok(taken);
+        }
+        let stored = found.iter().map(|(_, row)| row);
+        if let Err(e) = row_check::admit(rights.as_ref(), &*w, plan.table, stored) {
+            return Ok(Stored::Refused(e));
         }
         if mode == Mode::Replace {
             for (h, row) in found {
@@ -1005,6 +1063,9 @@ fn steps(
                 Err(e) => return Err(e),
             }
         }
+        if let Err(e) = row_check::admit(rights.as_ref(), &*w, plan.table, &rows) {
+            return Ok(Stored::Refused(e));
+        }
         if let Some(slices) = &slices {
             slices.refresh(w, removed.iter(), rows.iter())?;
         }
@@ -1063,6 +1124,7 @@ fn steps(
                 .ok_or_else(|| internal("no such record"))?;
             return Err(duplicate(ex, plan, rec, line)?.into());
         }
+        Ok(Stored::Refused(e)) => return Err(e.into()),
         Err(e) => return Err(e.call_error(ex)),
     }
     if let Some(reg) = &registration {
@@ -1447,12 +1509,7 @@ fn rows_of(
     lines: bool,
     loading: bool,
 ) -> CallResult<Vec<Row>> {
-    let mut hints: Vec<Option<&FieldDef>> = vec![None; plan.ti.fields.len()];
-    for (col, fid) in plan.fields.iter().enumerate() {
-        if let Some(slot) = hints.get_mut(usize::from(fid.0)) {
-            *slot = Some(plan.field(col)?);
-        }
-    }
+    let hints = hints_of(plan.core, &plan.cols, &plan.fields, plan.ti)?;
     let full = full_filter(plan, filter);
     let mut rows = Vec::with_capacity(records.len());
     for (i, rec) in records.iter().enumerate() {
@@ -1503,31 +1560,67 @@ fn rows_of(
                 return Err(outside_filter(ex, plan, rec, line.filter(|_| lines), name)?.into());
             }
         }
-        let mut row = crate::predefined::blank_row(plan.app, plan.ti, &hints);
-        crate::values::field::empty_storages(&mut row, &hints);
-        for (col, fid) in plan.fields.iter().enumerate() {
-            let f = plan.field(col)?;
-            let value = match rec.stored(col) {
-                Some(Some(stored)) => stored,
-                Some(None) => continue,
-                None => to_field(plan.app, f, &rec.value(col)?)?,
-            };
-            if ibschema::fields::encode(plan.ti, *fid, &value).is_err() {
-                return Err(plan
-                    .core
-                    .refusal(&format!(
-                        "Записать: значение поля {} не для его колонки",
-                        f.name
-                    ))
-                    .into());
-            }
-            if let Some(slot) = row.get_mut(usize::from(fid.0)) {
-                *slot = value;
-            }
-        }
-        rows.push(row);
+        rows.push(row_of(
+            plan.core,
+            plan.ti,
+            &plan.cols,
+            &plan.fields,
+            &hints,
+            rec,
+        )?);
     }
     Ok(rows)
+}
+
+pub(super) fn hints_of<'c>(
+    core: &'c SetCore,
+    cols: &'c [Column],
+    fields: &[FieldId],
+    ti: &TableInfo,
+) -> Result<Vec<Option<&'c FieldDef>>, HostError> {
+    let mut hints: Vec<Option<&FieldDef>> = vec![None; ti.fields.len()];
+    for (c, fid) in cols.iter().zip(fields) {
+        if let Some(slot) = hints.get_mut(usize::from(fid.0)) {
+            *slot = Some(
+                core.field(c)
+                    .ok_or_else(|| internal("no field of the column"))?,
+            );
+        }
+    }
+    Ok(hints)
+}
+
+pub(super) fn row_of(
+    core: &SetCore,
+    ti: &TableInfo,
+    cols: &[Column],
+    fields: &[FieldId],
+    hints: &[Option<&FieldDef>],
+    rec: &Record,
+) -> Result<Row, HostError> {
+    let app = &core.app;
+    let mut row = crate::predefined::blank_row(app, ti, hints);
+    crate::values::field::empty_storages(&mut row, hints);
+    for (col, (c, fid)) in cols.iter().zip(fields).enumerate() {
+        let f = core
+            .field(c)
+            .ok_or_else(|| internal("no field of the column"))?;
+        let value = match rec.stored(col) {
+            Some(Some(stored)) => stored,
+            Some(None) => continue,
+            None => to_field(app, f, &rec.value(col)?)?,
+        };
+        if ibschema::fields::encode(ti, *fid, &value).is_err() {
+            return Err(core.refusal(&format!(
+                "Записать: значение поля {} не для его колонки",
+                f.name
+            )));
+        }
+        if let Some(slot) = row.get_mut(usize::from(fid.0)) {
+            *slot = value;
+        }
+    }
+    Ok(row)
 }
 
 pub(crate) fn number_or_place(number: Value, place: usize) -> Value {
@@ -1553,8 +1646,8 @@ pub(crate) fn listed_names(
         v => match ex.call_global("Строка", &mut [Arg::Val(v)])? {
             Value::String(s) => Ok(Some(
                 s.to_string_lossy()
-                    .split(',')
-                    .map(|name| name.trim().to_string())
+                    .split([',', ' '])
+                    .map(str::to_string)
                     .collect(),
             )),
             _ => Err(internal("a text of a value").into()),
@@ -1689,6 +1782,24 @@ fn no_recorder_filter(ex: &mut Execution, set: &RecordSet) -> CallResult<bool> {
     }))
 }
 
+fn filter_recorder(
+    ex: &mut Execution,
+    set: &RecordSet,
+) -> CallResult<Option<crate::values::refs::RefValue>> {
+    let core = &set.core;
+    if core.def().behavior.write_mode != Some(InfoRegWriteMode::RecorderSubordinate) {
+        return Ok(None);
+    }
+    let filter = set.filter(ex)?;
+    let cols = core.cols()?;
+    Ok(filter.items.iter().find_map(|it| {
+        cols.get(it.col)
+            .and_then(|c| core.field(c))
+            .filter(|f| f.std == Some(StdAttr::Recorder))?;
+        crate::values::refs::as_ref(&it.used_value()?)
+    }))
+}
+
 fn new_document(ex: &mut Execution, set: &RecordSet) -> CallResult<bool> {
     let core = &set.core;
     if core.def().behavior.write_mode != Some(InfoRegWriteMode::RecorderSubordinate) {
@@ -1786,6 +1897,12 @@ pub(super) fn load(ex: &mut Execution, set: &RecordSet, args: &[Arg]) -> CallRes
         let rec = Record::blank(ex, core, cols.clone())?;
         for (name, c) in &matched {
             let v = ex.get_member(&row, name)?;
+            let active = (cols.get(*c)).is_some_and(|c| c.std == Some(StdAttr::Active));
+            let v = if active {
+                crate::regread::loaded_activity(&v)
+            } else {
+                v
+            };
             rec.assign(ex, *c, v)?;
         }
         records.push(rec);

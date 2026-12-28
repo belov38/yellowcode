@@ -62,7 +62,13 @@ pub fn try_eq3(
     collator: &ManagedCollation,
     budget: &MemoryBudget,
 ) -> Result<Option<bool>, CollationError> {
-    try_compare(CmpOp::Eq, left, right, collator, budget)
+    collator.check_budget(budget)?;
+    if matches!(left, ValueRef::Null) || matches!(right, ValueRef::Null) {
+        return Ok(None);
+    }
+    Ok(Some(
+        try_cmp(left, right, collator, budget)? == Ordering::Equal,
+    ))
 }
 
 pub fn try_compare(
@@ -76,7 +82,10 @@ pub fn try_compare(
     if matches!(left, ValueRef::Null) || matches!(right, ValueRef::Null) {
         return Ok(None);
     }
-    let order = try_cmp(left, right, collator, budget)?;
+    let order = match (left, right) {
+        (ValueRef::PointInTime(a), ValueRef::PointInTime(b)) => a.compare(b),
+        _ => try_cmp(left, right, collator, budget)?,
+    };
     Ok(Some(match op {
         CmpOp::Eq => order == Ordering::Equal,
         CmpOp::Ne => order != Ordering::Equal,

@@ -18,7 +18,7 @@ pub(super) const DEFAULT_USER_ID: &str = "071523a4-516f-4fce-ba4b-0d11ab7a1893";
 
 pub(super) const DEFAULT_MAX_COUNT: usize = 400;
 
-const TRIM_THRESHOLD: usize = 399;
+const KEPT_ROWS: usize = 399;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -331,6 +331,11 @@ fn new_row_id() -> Result<Uuid16, String> {
     Ok(Uuid16::from_bytes(b))
 }
 
+fn cuts_now() -> Result<bool, String> {
+    let b = random::<4>().map_err(|_| "no random source".to_owned())?;
+    Ok(u32::from_le_bytes(b) % 20 == 0)
+}
+
 fn row_matches_user(
     row: &[FieldValue],
     user_col: usize,
@@ -434,10 +439,10 @@ pub(super) fn write_items(
         }
     }
 
-    if !to_insert.is_empty() && existing.len() > TRIM_THRESHOLD {
+    if existing.len() > KEPT_ROWS && cuts_now()? {
         existing.sort_by_key(|(_, r)| datetime_key(row_date(r, cols.date)));
-        let drop_count = existing.len().saturating_sub(TRIM_THRESHOLD);
-        for (handle, _) in existing.iter().take(drop_count) {
+        let surplus = existing.len().saturating_sub(KEPT_ROWS);
+        for (handle, _) in existing.iter().take(surplus) {
             w.delete(id, *handle).map_err(|e| format!("{e:?}"))?;
         }
     }

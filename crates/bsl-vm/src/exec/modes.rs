@@ -45,6 +45,21 @@ impl Execution {
         })
     }
 
+    pub fn privileged<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(frame) = self.exec.frames.last_mut() else {
+            let before = std::mem::replace(&mut self.opts.privileged, true);
+            let done = f(self);
+            self.opts.privileged = before;
+            return done;
+        };
+        frame.privileged_depth = frame.privileged_depth.saturating_add(1);
+        let done = f(self);
+        if let Some(frame) = self.exec.frames.last_mut() {
+            frame.privileged_depth = frame.privileged_depth.saturating_sub(1);
+        }
+        done
+    }
+
     fn change_mode(&mut self, enabled: bool, safe: bool) -> CallResult<()> {
         let frame = self
             .exec

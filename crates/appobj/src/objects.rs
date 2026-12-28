@@ -59,6 +59,7 @@ pub(crate) struct State {
     pub(crate) exchange: Option<Rc<ExchangeParams>>,
     pub(crate) history: Option<Rc<HistoryParams>>,
     pub(crate) movements: Option<Value>,
+    pub(crate) sequences: Option<Value>,
     pub(crate) module: Option<ModuleInstanceRef>,
     pub(crate) attributes: Vec<Option<Value>>,
     pub(crate) common: Vec<Option<Value>>,
@@ -153,7 +154,9 @@ pub fn fresh_movements(v: &Value) {
         .as_object()
         .and_then(|o| o.as_any().downcast_ref::<ObjectInstance>())
     {
-        o.state.borrow_mut().movements = None;
+        let mut st = o.state.borrow_mut();
+        st.movements = None;
+        st.sequences = None;
     }
 }
 
@@ -523,6 +526,7 @@ fn instance(
             exchange: None,
             history: None,
             movements: None,
+            sequences: None,
             module: None,
             attributes,
             common: Vec::new(),
@@ -1964,6 +1968,9 @@ impl HostObject for ObjectInstance {
             let history: ObjRef = history.clone();
             visit.value(&Value::Object(history))?;
         }
+        if let Some(sequences) = &st.sequences {
+            visit.value(sequences)?;
+        }
         Ok(true)
     }
 
@@ -2011,6 +2018,15 @@ impl HostObject for ObjectInstance {
                 if self.app.model().obj(self.obj).kind == ObjKind::Document =>
             {
                 self.movements(ex)
+            }
+            Some((false, "ПринадлежностьПоследовательностям"))
+                if self.app.model().obj(self.obj).kind == ObjKind::Document =>
+            {
+                if let Some(e) = self.document_after_rollback("ПринадлежностьПоследовательностям")
+                {
+                    return Err(e.into());
+                }
+                crate::sequences::membership(ex, self)
             }
             Some((false, "КомпоновщикНастроек"))
                 if self.app.model().obj(self.obj).kind == ObjKind::Report =>

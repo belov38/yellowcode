@@ -699,7 +699,18 @@ fn users_separated(database: &Path, budget: Option<&memory_budget::MemoryBudget>
                     ..onecd::OpenOptions::read_only()
                 },
             )?;
-            crate::config::load_configuration_profile(&raw, "CONFIG", mdconf::LoadProfile::Query)?
+            match crate::config::load_configuration_profile(
+                &raw,
+                "CONFIG",
+                mdconf::LoadProfile::Query,
+            ) {
+                Err(Error::DynamicUpdate(_)) => crate::config::load_configuration_stored(
+                    &raw,
+                    "CONFIG",
+                    mdconf::LoadProfile::Query,
+                )?,
+                other => other?,
+            }
         }
     };
     let Some(cfg) = cfg else {
@@ -2156,7 +2167,7 @@ fn stream<R: Read>(
 }
 
 fn open_check(path: &Path, opts: &RestoreOptions<'_>) -> Result<Infobase> {
-    let ib = Infobase::open(
+    let ib = Infobase::open_carried_over(
         path,
         OpenOptions {
             locking: Locking::None,
@@ -2172,6 +2183,8 @@ fn open_check(path: &Path, opts: &RestoreOptions<'_>) -> Result<Infobase> {
             | Warning::UnsupportedObjects(_)
             | Warning::Extensions
             | Warning::PendingConfiguration
+            | Warning::StoredConfiguration(_)
+            | Warning::UnlistedUpdates(_)
             | Warning::ReadOnlyFormat(_) => {}
             other => return Err(bad(format!("open warning: {other:?}"))),
         }
@@ -2197,6 +2210,14 @@ fn open_warnings(ib: &Infobase) -> Vec<OpenWarning> {
             }),
             Warning::PendingConfiguration => Some(OpenWarning {
                 kind: "PendingConfiguration",
+                items: 1,
+            }),
+            Warning::UnlistedUpdates(files) => Some(OpenWarning {
+                kind: "UnlistedDynamicUpdates",
+                items: *files,
+            }),
+            Warning::StoredConfiguration(_) => Some(OpenWarning {
+                kind: "DynamicUpdateNotApplied",
                 items: 1,
             }),
             _ => None,

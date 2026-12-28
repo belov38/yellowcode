@@ -496,6 +496,10 @@ fn kid<'a, 'i>(n: roxmltree::Node<'a, 'i>, name: &str) -> Option<roxmltree::Node
 }
 
 pub(crate) fn opening(body: &[u8]) -> Result<Opening, super::query::QueryError> {
+    opening_of(body, false)
+}
+
+pub(crate) fn opening_of(body: &[u8], own: bool) -> Result<Opening, super::query::QueryError> {
     let refuse = |w: String| super::query::QueryError::Unobserved(w);
     let text = std::str::from_utf8(body)
         .map_err(|_| super::query::QueryError::Request("query: not UTF-8".into()))?
@@ -536,9 +540,12 @@ pub(crate) fn opening(body: &[u8]) -> Result<Opening, super::query::QueryError> 
             "ПредставлениеВарианта" if !nil => {
                 out.presentation = val.text().unwrap_or("").to_string();
             }
+            "КлючПользовательскихНастроек" | "ПредставлениеПользовательскихНастроек" if own =>
+                {}
             "КлючПользовательскихНастроек" if nil => {}
             "ПредставлениеПользовательскихНастроек" if val.text().is_none_or(str::is_empty) =>
                 {}
+            _ if own && !PARAMS.contains(&name) => {}
             _ => {
                 return Err(refuse(format!(
                     "the parameter {name} of the settings or the variant form of a report as given"

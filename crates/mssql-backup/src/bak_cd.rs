@@ -108,20 +108,36 @@ impl<'a> Cursor<'a> {
     }
 }
 
+const LONG_PREFIX: u8 = 0x80;
+
 fn resolve(stored: &[u8], anchor: Option<&CdCell>) -> Result<Vec<u8>, Error> {
     let Some(CdCell::Bytes(anchor)) =
         anchor.filter(|cell| matches!(cell, CdCell::Bytes(bytes) if !bytes.is_empty()))
     else {
         return Ok(stored.to_vec());
     };
-    let Some((&prefix, suffix)) = stored.split_first() else {
+    let Some((&first, rest)) = stored.split_first() else {
         return Ok(anchor.clone());
     };
-    let prefix = anchor
-        .get(..usize::from(prefix))
-        .ok_or(Error::Inconsistent(
-            "a compressed value takes a longer prefix than its anchor has",
-        ))?;
+    let (prefix, suffix) = if first & LONG_PREFIX == 0 {
+        (usize::from(first), rest)
+    } else {
+        let Some((&low, rest)) = rest.split_first() else {
+            return Err(Error::Inconsistent(
+                "the prefix length of a compressed value is cut off",
+            ));
+        };
+        let length = (usize::from(first & !LONG_PREFIX) << 8) | usize::from(low);
+        if length < usize::from(LONG_PREFIX) {
+            return Err(Error::Compression(
+                "a prefix length written in two bytes that fits one",
+            ));
+        }
+        (length, rest)
+    };
+    let prefix = anchor.get(..prefix).ok_or(Error::Inconsistent(
+        "a compressed value takes a longer prefix than its anchor has",
+    ))?;
     let mut value = Vec::with_capacity(prefix.len() + suffix.len());
     value.extend_from_slice(prefix);
     value.extend_from_slice(suffix);
@@ -357,6 +373,8 @@ fn compressed_int(bytes: &[u8], signed: bool, column: &ColumnDef) -> Result<i128
     Ok(i128::from(raw) - bias)
 }
 
+const FULL_GROUPS: usize = 12;
+
 fn vardecimal(bytes: &[u8], scale: u8, column: &ColumnDef) -> Result<(bool, u128), Error> {
     let Some((&head, digits)) = bytes.split_first() else {
         return Ok((false, 0));
@@ -366,6 +384,7 @@ fn vardecimal(bytes: &[u8], scale: u8, column: &ColumnDef) -> Result<(bool, u128
     let bits = 8 * digits.len();
     let groups = bits.div_ceil(10);
     let mut mantissa = 0_u128;
+    let mut places = 0_i32;
     for group in 0..groups {
         let mut value = 0_u32;
         for bit in 0..10 {
@@ -382,12 +401,23 @@ fn vardecimal(bytes: &[u8], scale: u8, column: &ColumnDef) -> Result<(bool, u128
                 "a group of digits of a compressed numeric above 999",
             ));
         }
+        let (mut value, mut digits) = (value, 3);
+        if group >= FULL_GROUPS {
+            while digits > 0 && value % 10 == 0 {
+                value /= 10;
+                digits -= 1;
+            }
+        }
+        if digits > 0 && places < 3 * i32::try_from(group).unwrap_or(i32::MAX) {
+            return Err(bad(column, "a compressed numeric beyond 38 digits"));
+        }
         mantissa = mantissa
-            .checked_mul(1000)
+            .checked_mul(10_u128.pow(digits))
             .and_then(|m| m.checked_add(u128::from(value)))
             .ok_or_else(|| bad(column, "a compressed numeric beyond 38 digits"))?;
+        places += i32::try_from(digits).unwrap_or(i32::MAX);
     }
-    let shift = exponent - 3 * i32::try_from(groups).unwrap_or(i32::MAX) + i32::from(scale);
+    let shift = exponent - places + i32::from(scale);
     let scaled = if shift >= 0 {
         10_u128
             .checked_pow(shift.unsigned_abs())

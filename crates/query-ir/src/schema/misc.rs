@@ -95,7 +95,6 @@ fn journals(
             f.std(StdRole::Number, n);
         }
         f.std(StdRole::Posted, QType::boolean());
-        f.std(StdRole::Type, QType::other(Other::Type));
         for c in o.children.iter().filter(|c| c.tag == ChildTag::Column) {
             let col_owner = format!("{owner}.{}", c.name);
             let sources: &[MdRef] = match c.prop("References") {
@@ -124,6 +123,7 @@ fn journals(
                 true,
             );
         }
+        f.std(StdRole::Type, QType::other(Other::Type));
         let used: Vec<&Common> = commons.iter().filter(|c| c.used_by(o)).collect();
         for c in &used {
             f.push(common_field(c), !c.separator);
@@ -227,24 +227,30 @@ fn sequences(b: &mut Builder<'_>, commons: &[Common]) -> Result<(), SchemaError>
         let used: Vec<&Common> = commons.iter().filter(|c| c.used_by(o)).collect();
         meta.commons = used.iter().map(|c| c.name.clone()).collect();
         let recorder = refs_type(docs);
-        let fill = |f: &mut Tf| {
-            f.std(StdRole::Period, QType::date(DateQ::DateTime));
-            f.std(StdRole::Recorder, recorder.clone());
+        let fill = |f: &mut Tf, bounds: bool| {
+            if !bounds {
+                f.std(StdRole::Recorder, recorder.clone());
+                f.std(StdRole::Period, QType::date(DateQ::DateTime));
+            }
             for d in &meta.dims {
                 f.item(d, FieldRole::Dimension);
             }
             for c in &used {
                 f.push(common_field(c), !c.separator);
             }
+            if bounds {
+                f.std(StdRole::Period, QType::date(DateQ::DateTime));
+                f.std(StdRole::Recorder, recorder.clone());
+            }
             f.virt(StdRole::PointInTime, QType::other(Other::PointInTime));
         };
         let mut f = Tf::new(o.kind, tpl);
-        fill(&mut f);
+        fill(&mut f, false);
         flush(b, table, f)?;
         match bounds {
             Some(bt) => {
                 let mut f = Tf::new(o.kind, Some(bt));
-                fill(&mut f);
+                fill(&mut f, true);
                 let kind = TableKind::Virtual(VtKind::SequenceBoundaries);
                 let (t, extra) = sub_table(b, table, &templates::last_segment(bt), kind, None)?;
                 let id = b.add_table(t, &extra)?;

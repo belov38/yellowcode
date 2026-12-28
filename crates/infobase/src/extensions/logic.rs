@@ -199,6 +199,7 @@ impl ExtensionRow {
 pub struct ExtensionStructure {
     pub own: Vec<Guid>,
     pub changed: Vec<(String, String)>,
+    pub role_rights: Vec<String>,
     pub tops: Vec<ExtensionTop>,
 }
 
@@ -257,6 +258,15 @@ impl ExtensionFacts {
 }
 
 impl ExtensionLogic {
+    pub fn lost_role_rights(&self) -> Vec<(String, String)> {
+        self.extensions
+            .iter()
+            .filter(|e| !matches!(&e.info, Ok(info) if !info.active))
+            .filter_map(|e| Some((e, e.structure.as_ref().ok()?)))
+            .flat_map(|(e, s)| s.role_rights.iter().map(|r| (e.name.clone(), r.clone())))
+            .collect()
+    }
+
     pub fn served_refusal(&self) -> Option<String> {
         const OWN: [&str; 13] = [
             "Role",
@@ -1116,6 +1126,16 @@ fn has_intercept(text: &str) -> bool {
     false
 }
 
+fn gives_rights(entry: &brace::Node) -> Option<bool> {
+    let count = |i: usize| entry.at(i)?.at(0)?.text()?.trim().parse::<usize>().ok();
+    let new_objects = match entry.at(3)?.text()?.trim() {
+        "1" => true,
+        "0" | "-1" | "4294967295" => false,
+        _ => return None,
+    };
+    Some(count(1)? > 0 || count(2)? > 0 || new_objects)
+}
+
 fn structure_with(
     read: &ReadEntry<'_>,
     budget: &MemoryBudget,
@@ -1159,6 +1179,7 @@ fn structure_with(
     }
     let top_entries: HashSet<Guid> = tops.iter().map(|t| t.entry).collect();
     let mut changed = Vec::new();
+    let mut role_rights = Vec::new();
     for top in tops {
         match top.belonging {
             ObjectBelonging::Own => continue,
@@ -1206,6 +1227,18 @@ fn structure_with(
                 }
             }
         }
+        let rights = top.kind == "Role"
+            && match parts
+                .get(&top.entry)
+                .and_then(|names| names.iter().find(|n| n.ends_with(".0")))
+            {
+                Some(name) => gives_rights(&*tree(read, budget, name)?)
+                    .ok_or(format!("{name}: the rights of a role are not read"))?,
+                None => false,
+            };
+        if rights {
+            role_rights.push(top.name.clone());
+        }
         if own_descendant || intercept {
             changed.push((top.kind.clone(), top.name.clone()));
         }
@@ -1213,6 +1246,7 @@ fn structure_with(
     Ok(ExtensionStructure {
         own: own.into_iter().collect(),
         changed,
+        role_rights,
         tops: tops
             .iter()
             .map(|t| ExtensionTop {

@@ -1,5 +1,6 @@
 use onecd::{BlobVal, Numeric, Row, RowId, TableDescr, TableRead, Value, WriteTxn};
 
+use crate::config::updates;
 use crate::error::{Error, Result};
 use crate::raw::FolderFile;
 
@@ -236,7 +237,7 @@ pub fn read_file(txn: &WriteTxn<'_>, table: &str, name: &str) -> Result<Option<F
 }
 
 pub fn write_file(txn: &mut WriteTxn<'_>, table: &str, f: &FolderFile) -> Result<()> {
-    let result = write_inner(txn, table, f);
+    let result = no_leftovers(txn, table).and_then(|()| write_inner(txn, table, f));
     if result.is_err() {
         txn.abort();
     }
@@ -479,8 +480,23 @@ fn part_rows(
     Ok(rows)
 }
 
+fn no_leftovers(txn: &WriteTxn<'_>, table: &str) -> Result<()> {
+    if !updates::is_config(table) {
+        return Ok(());
+    }
+    let t = txn.read_table(table)?;
+    let c = Columns::read(t.descr())?;
+    if collect(&t, &c, updates::MARKER_NAME)?.is_some() {
+        return Err(Error::Unsupported(
+            "запись конфигурации в базу, которая хранит динамические обновления конфигурации; база не изменена"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn delete_file(txn: &mut WriteTxn<'_>, table: &str, name: &str) -> Result<bool> {
-    let result = delete_inner(txn, table, name);
+    let result = no_leftovers(txn, table).and_then(|()| delete_inner(txn, table, name));
     if result.is_err() {
         txn.abort();
     }

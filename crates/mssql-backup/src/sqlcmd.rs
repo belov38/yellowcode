@@ -53,7 +53,7 @@ pub struct DtOptions {
     pub ignore_extra_tables: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct DtReport {
     pub tables: usize,
     pub extension_tables: usize,

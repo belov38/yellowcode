@@ -71,8 +71,12 @@ fn of_class(name: &str, c: &types::Class, what: &str, cx: &Ctx) -> Result<Field>
 }
 
 pub(crate) fn recorder(cx: &Ctx, names: &mut Names) -> Result<Field> {
-    let targets = cx
-        .recorders
+    let recorders = if cx.obj.kind == md_model::MdKind::Sequence {
+        &cx.docs
+    } else {
+        &cx.recorders
+    };
+    let targets = recorders
         .iter()
         .map(|d| types::main_target(d, names))
         .collect::<Result<Vec<_>>>()?;

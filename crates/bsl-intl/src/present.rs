@@ -48,7 +48,7 @@ pub fn number_to_string(n: &Number, loc: &Locale) -> String {
     out
 }
 
-fn full_year(pattern: &str) -> String {
+pub(crate) fn full_year(pattern: &str) -> String {
     let mut out = String::new();
     let mut quoted = false;
     let mut prev_y = false;

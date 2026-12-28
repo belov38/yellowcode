@@ -266,6 +266,7 @@ pub mod purpose {
     pub const ACCUM_RG_CHNGR: &str = "AccumRgChngR";
     pub const ACC_RG_CHNGR: &str = "AccRgChngR";
     pub const CRG_CHNGR: &str = "CRgChngR";
+    pub const SEQ_CHNGR: &str = "SeqChngR";
     pub const CHNGR_SUFFIX: &str = "ChngR";
     pub const FLD: &str = "Fld";
     pub const LINE_NO: &str = "LineNo";

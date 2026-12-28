@@ -83,30 +83,119 @@ fn indexes(info: &TableInfo) -> impl Iterator<Item = (IndexId, &IndexInfo)> {
 }
 
 fn through(e: &PExpr, exprs: &[PExpr]) -> Option<PExpr> {
-    let all =
-        |xs: &[PExpr]| -> Option<Vec<PExpr>> { xs.iter().map(|x| through(x, exprs)).collect() };
-    let one = |x: &PExpr| through(x, exprs).map(Box::new);
+    moved(e, &mut |c| match exprs.get(usize::from(c))? {
+        PExpr::Col(inner) => Some(*inner),
+        _ => None,
+    })
+}
+
+fn moved(e: &PExpr, to: &mut dyn FnMut(u16) -> Option<u16>) -> Option<PExpr> {
+    let mut all =
+        |xs: &[PExpr]| -> Option<Vec<PExpr>> { xs.iter().map(|x| moved(x, to)).collect() };
     Some(match e {
-        PExpr::Col(c) => match exprs.get(usize::from(*c))? {
-            PExpr::Col(inner) => PExpr::Col(*inner),
-            _ => return None,
-        },
+        PExpr::Col(c) => PExpr::Col(to(*c)?),
         PExpr::Lit(_) | PExpr::Set(_) => e.clone(),
-        PExpr::Not(x) => PExpr::Not(one(x)?),
+        PExpr::Not(x) => PExpr::Not(Box::new(moved(x, to)?)),
         PExpr::And(xs) => PExpr::And(all(xs)?),
         PExpr::Or(xs) => PExpr::Or(all(xs)?),
-        PExpr::Compare(op, a, b) => PExpr::Compare(*op, one(a)?, one(b)?),
+        PExpr::Compare(op, a, b) => {
+            PExpr::Compare(*op, Box::new(moved(a, to)?), Box::new(moved(b, to)?))
+        }
         PExpr::InList { l, not, rhs } => PExpr::InList {
             l: all(l)?,
             not: *not,
             rhs: all(rhs)?,
         },
         PExpr::IsNull { l, not } => PExpr::IsNull {
-            l: one(l)?,
+            l: Box::new(moved(l, to)?),
             not: *not,
         },
         _ => return None,
     })
+}
+
+struct Lifted<'r> {
+    layer: usize,
+    at: u16,
+    r: &'r RelL,
+    on: PExpr,
+    eq: Vec<(PExpr, PExpr)>,
+    by_id: bool,
+}
+
+struct Early<'p, 'l, 'r> {
+    planner: &'p Planner<'p>,
+    layers: &'l [(Layer<'r>, Vec<u16>)],
+    joins: Vec<Lifted<'r>>,
+    width: usize,
+}
+
+impl Early<'_, '_, '_> {
+    fn column(&mut self, at: usize, c: u16) -> Option<u16> {
+        let layers = self.layers;
+        let mut c = c;
+        for (i, (layer, _)) in layers.iter().enumerate().skip(at) {
+            match layer {
+                Layer::Filter(_) => {}
+                Layer::Project(exprs) => match exprs.get(usize::from(c))? {
+                    PExpr::Col(inner) => c = *inner,
+                    _ => return None,
+                },
+                Layer::Join { lw, .. } => {
+                    if let Some(k) = usize::from(c).checked_sub(*lw) {
+                        return u16::try_from(usize::from(self.join(i)?) + k).ok();
+                    }
+                }
+            }
+        }
+        Some(c)
+    }
+
+    fn join(&mut self, i: usize) -> Option<u16> {
+        if let Some(known) = self.joins.iter().find(|j| j.layer == i) {
+            return Some(known.at);
+        }
+        let layers = self.layers;
+        let (
+            Layer::Join {
+                kind: JoinKind::Left,
+                lw,
+                r,
+                on,
+                eq,
+                by_id,
+            },
+            _,
+        ) = layers.get(i)?
+        else {
+            return None;
+        };
+        if !self.planner.one_row(r, eq, *by_id) {
+            return None;
+        }
+        let eq = (eq.iter())
+            .map(|(a, b)| Some((moved(a, &mut |c| self.column(i + 1, c))?, b.clone())))
+            .collect::<Option<Vec<_>>>()?;
+        moved(on, &mut |c| match usize::from(c) < *lw {
+            true => self.column(i + 1, c),
+            false => Some(c),
+        })?;
+        let at = u16::try_from(self.width).ok()?;
+        let on = moved(on, &mut |c| match usize::from(c).checked_sub(*lw) {
+            Some(k) => u16::try_from(usize::from(at) + k).ok(),
+            None => self.column(i + 1, c),
+        })?;
+        self.width += width(r);
+        self.joins.push(Lifted {
+            layer: i,
+            at,
+            r,
+            on,
+            eq,
+            by_id: *by_id,
+        });
+        Some(at)
+    }
 }
 
 impl Planner<'_> {
@@ -233,8 +322,23 @@ impl Planner<'_> {
         let dropping = layers.iter().position(|(layer, _)| drops(layer));
         let cut = made.into_iter().flatten().chain(dropping).min();
         let mut plan = base;
-        if !ordered && cut.is_none() {
+        let mut chosen = ordered;
+        if !chosen && cut.is_none() {
             plan = top(plan, &columns(&order));
+            chosen = true;
+        }
+        if !chosen && let Some((joins, preds, columns)) = self.early(&layers, fields.len(), keys) {
+            for j in joins {
+                let lw = usize::from(j.at);
+                plan = self.joined(JoinKind::Left, plan, lw, j.r, &j.on, &j.eq, j.by_id, false)?;
+            }
+            plan = Plan::Project {
+                input: Box::new(top(wrap(plan, preds), &columns)),
+                exprs: (0..fields.len())
+                    .filter_map(|c| u16::try_from(c).ok().map(PExpr::Col))
+                    .collect(),
+            };
+            chosen = true;
         }
         for (i, (layer, above)) in layers.iter().enumerate().rev() {
             plan = match layer {
@@ -250,9 +354,18 @@ impl Planner<'_> {
                     on,
                     eq,
                     by_id,
-                } => self.joined(*kind, plan, *lw, r, on, eq, *by_id, false)?,
+                } => {
+                    let mut joined = self.joined(*kind, plan, *lw, r, on, eq, *by_id, false)?;
+                    if !single
+                        && let Plan::HashJoin { r, .. } | Plan::NestedLoopJoin { r, .. } =
+                            &mut joined
+                    {
+                        self.in_any_order(r);
+                    }
+                    joined
+                }
             };
-            if !ordered && cut == Some(i) {
+            if !chosen && cut == Some(i) {
                 plan = top(plan, above);
             }
         }
@@ -273,6 +386,42 @@ impl Planner<'_> {
             keys: keys.to_vec(),
             n,
         }))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn early<'r>(
+        &self,
+        layers: &[(Layer<'r>, Vec<u16>)],
+        width: usize,
+        keys: &[(PExpr, bool)],
+    ) -> Option<(Vec<Lifted<'r>>, Vec<PExpr>, Vec<u16>)> {
+        let mut rows = Early {
+            planner: self,
+            layers,
+            joins: Vec::new(),
+            width,
+        };
+        let mut columns = Vec::with_capacity(keys.len());
+        for (k, _) in keys {
+            let PExpr::Col(c) = k else {
+                return None;
+            };
+            columns.push(rows.column(0, *c)?);
+        }
+        let mut preds = Vec::new();
+        for (i, (layer, _)) in layers.iter().enumerate() {
+            match layer {
+                Layer::Filter(pred) => {
+                    for e in pred {
+                        preds.push(moved(e, &mut |c| rows.column(i + 1, c))?);
+                    }
+                }
+                Layer::Project(_) => {}
+                Layer::Join { kind, .. } if *kind == JoinKind::Left => {}
+                Layer::Join { .. } => return None,
+            }
+        }
+        Some((rows.joins, preds, columns))
     }
 
     fn one_row(&self, r: &RelL, eq: &[(PExpr, PExpr)], by_id: bool) -> bool {

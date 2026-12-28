@@ -385,13 +385,15 @@ pub struct Application {
     predefined: crate::predefined::Predefined,
     numerator: Arc<crate::numerator::Numerator>,
     locks: Arc<crate::locks::LockTable>,
-    last_real_time_day: Mutex<Option<(u32, u32, u32)>>,
+    real_time_marks: Mutex<std::collections::HashMap<String, bsl_prim::BslDate>>,
     poisoned_constants: Arc<Mutex<std::collections::HashSet<crate::model::ObjId>>>,
     users: OnceLock<InfoBaseUsers>,
+    lost_role_rights: OnceLock<Vec<(Uuid16, String, String)>>,
     pub(crate) bg_jobs: crate::bgjobs::record::Jobs,
     pub(crate) job_host: Mutex<Option<Weak<dyn crate::bgjobs::JobHost>>>,
     pub(crate) notices: crate::notices::Notices,
     module_ids: std::sync::OnceLock<std::collections::HashMap<String, String>>,
+    closed_by_roles: std::sync::Mutex<std::collections::HashMap<Vec<Uuid16>, bool>>,
 }
 
 pub(crate) struct QueryCtx {
@@ -482,6 +484,7 @@ impl Application {
             me: me.clone(),
             md: Mutex::new(Weak::new()),
             write_epoch: AtomicU64::new(0),
+            lost_role_rights: OnceLock::new(),
             vt_cache: Default::default(),
             event_usages: Default::default(),
             exclusive: Default::default(),
@@ -496,12 +499,13 @@ impl Application {
             predefined: crate::predefined::Predefined::default(),
             numerator: Arc::default(),
             locks: Arc::default(),
-            last_real_time_day: Mutex::new(None),
+            real_time_marks: Mutex::default(),
             poisoned_constants: Arc::default(),
             users: OnceLock::new(),
             bg_jobs: Default::default(),
             notices: Default::default(),
             module_ids: Default::default(),
+            closed_by_roles: Default::default(),
             job_host: Mutex::new(None),
         }))
     }
@@ -592,11 +596,12 @@ impl Application {
         &self.numerator
     }
 
-    pub(crate) fn last_real_time_day(&self) -> Option<(u32, u32, u32)> {
-        *self
-            .last_real_time_day
+    pub(crate) fn last_real_time_mark(&self, zone: &str) -> Option<bsl_prim::BslDate> {
+        self.real_time_marks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .get(zone)
+            .copied()
     }
 
     pub(crate) fn poisoned_constants(
@@ -605,11 +610,22 @@ impl Application {
         &self.poisoned_constants
     }
 
-    pub(crate) fn note_real_time_day(&self, day: (u32, u32, u32)) {
-        *self
-            .last_real_time_day
+    pub(crate) fn take_real_time_mark(
+        &self,
+        zone: &str,
+        now: bsl_prim::BslDate,
+    ) -> bsl_prim::BslDate {
+        let mut marks = self
+            .real_time_marks
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(day);
+            .unwrap_or_else(|e| e.into_inner());
+        let now = now.trunc_seconds();
+        let taken = match marks.get(zone) {
+            Some(last) if now <= *last => last.add_seconds(&bsl_prim::Number::from(1)),
+            _ => now,
+        };
+        marks.insert(zone.to_string(), taken);
+        taken
     }
 
     #[doc(hidden)]
@@ -1003,6 +1019,41 @@ impl Application {
         self.has_right(ctx.sess.user(), target, right)
     }
 
+    pub(crate) fn closed_to_session(
+        &self,
+        ex: &mut Execution,
+        closes: impl FnOnce(&mut Execution) -> bool,
+    ) -> bool {
+        if ex.effective_flags().privileged {
+            return false;
+        }
+        let Some(ctx) = crate::session::call_ctx(ex) else {
+            return false;
+        };
+        let user = ctx.sess.user();
+        let mut roles = if user.no_users {
+            self.rights.default_roles().to_vec()
+        } else {
+            user.roles.clone()
+        };
+        roles.sort_unstable();
+        let known = |known: &std::sync::Mutex<std::collections::HashMap<Vec<Uuid16>, bool>>| {
+            let known = known
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            known.get(&roles).copied()
+        };
+        if let Some(closed) = known(&self.closed_by_roles) {
+            return closed;
+        }
+        let closed = closes(ex);
+        self.closed_by_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(roles, closed);
+        closed
+    }
+
     pub fn session_has_role_restrictions(&self, ex: &mut Execution) -> bool {
         let Some(ctx) = crate::session::call_ctx(ex) else {
             return false;
@@ -1063,6 +1114,59 @@ impl Application {
         })
     }
 
+    pub fn set_lost_role_rights(&self, lost: &[(String, String)]) {
+        let config = &self.model.config;
+        let found = lost
+            .iter()
+            .filter_map(|(extension, role)| {
+                let name = bsl_prim::fold_name(role);
+                let role = config
+                    .of_kind(md_model::MdKind::Role)
+                    .find(|o| bsl_prim::fold_name(&o.name) == name)?;
+                Some((role.id, role.name.clone(), extension.clone()))
+            })
+            .collect();
+        let _ = self.lost_role_rights.set(found);
+    }
+
+    pub fn lost_role_rights(&self) -> &[(Uuid16, String, String)] {
+        self.lost_role_rights.get().map_or(&[], Vec::as_slice)
+    }
+
+    pub fn is_full(&self, user: &SessionUser) -> bool {
+        use md_model::parts::{Right, RightTarget};
+        let Some(administration) = Right::from_name("Administration") else {
+            return false;
+        };
+        let data: Vec<Right> = ["Read", "Insert", "Update", "Delete"]
+            .iter()
+            .filter_map(|n| Right::from_name(n))
+            .collect();
+        let config = &self.model.config;
+        user.roles
+            .iter()
+            .filter(|id| {
+                !self
+                    .lost_role_rights()
+                    .iter()
+                    .any(|(lost, _, _)| lost == *id)
+            })
+            .filter_map(|id| config.object(*id)?.rights())
+            .any(|r| {
+                r.set_for_new_objects
+                    && r.set_for_attributes_by_default
+                    && r.value(&RightTarget::Configuration, administration)
+                    && !r.objects.iter().any(|o| {
+                        o.rights.iter().any(|v| {
+                            (!v.value && data.contains(&v.right))
+                                || v.restrictions
+                                    .iter()
+                                    .any(|c| !c.condition.trim().is_empty() || !c.fields.is_empty())
+                        })
+                    })
+            })
+    }
+
     fn login_refusal(&self, user: &SessionUser) -> Option<(&'static str, String)> {
         let of_data_area = !user.no_users
             && self.users().is_some_and(|users| {
@@ -1087,6 +1191,21 @@ impl Application {
                 "Пользователь",
                 format!(
                     "вход пользователя {} со вторым фактором аутентификации",
+                    user.name
+                ),
+            ));
+        }
+        let lost = self
+            .lost_role_rights()
+            .iter()
+            .find(|(id, _, _)| !user.no_users && user.roles.contains(id));
+        if let Some((_, role, extension)) = lost
+            && !self.is_full(user)
+        {
+            return Some((
+                "Роль",
+                format!(
+                    "права роли {role} из расширения {extension}: вход пользователя {}",
                     user.name
                 ),
             ));
@@ -1229,6 +1348,11 @@ impl Application {
             log_txn.set_log(crate::txn::TxnLog {
                 sink: self.sink.clone(),
                 base,
+                begun: std::time::Instant::now(),
+                fraction: std::time::Duration::from_micros(
+                    u64::from(ex.env().now_utc().frac_ticks()) * 1_000_000
+                        / bsl_prim::BslDate::TICKS_PER_SECOND.unsigned_abs(),
+                ),
             });
         }
     }

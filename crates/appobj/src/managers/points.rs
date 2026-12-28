@@ -183,13 +183,13 @@ impl HostObject for RoutePoints {
     fn set(&self, _: &mut Execution, _: MemberId, _: Value) -> CallResult<()> {
         Err(not_implemented("ТочкиМаршрута").into())
     }
-    fn call(&self, _: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         match self.catalog_name(m) {
             Some("Количество") => Ok(Value::from(
                 i64::try_from(self.points.len()).unwrap_or(i64::MAX),
             )),
             Some("Получить") => {
-                let Some(Arg::Val(Value::Number(n))) = args.first() else {
+                let Value::Number(n) = bsl_stdlib::bind::arg_value(ex, args.first())? else {
                     return Err(crate::meta::type_mismatch(1).into());
                 };
                 usize::try_from(n.trunc_to_i64_saturating())
@@ -198,7 +198,7 @@ impl HostObject for RoutePoints {
                     .ok_or_else(|| HostError::key(bsl_stdlib::bind::msg::RANGE).into())
             }
             Some("Индекс") => {
-                let Some(Arg::Val(Value::Object(o))) = args.first() else {
+                let Value::Object(o) = bsl_stdlib::bind::arg_value(ex, args.first())? else {
                     return Err(crate::meta::type_mismatch(1).into());
                 };
                 let i = o

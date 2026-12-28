@@ -31,7 +31,7 @@ use std::sync::atomic::AtomicBool;
 
 const ATTR_BASE: u32 = 1 << 20;
 const TAB_BASE: u32 = 1 << 21;
-const MAX_LIMBS: u64 = 4096;
+pub(crate) const MAX_LIMBS: u64 = 4096;
 
 #[derive(Default)]
 pub(crate) struct SelectSpec {
@@ -421,7 +421,11 @@ fn prepare(app: &Application, obj: ObjId, spec: &SelectSpec) -> Result<Prepared,
     })
 }
 
-struct InterimSelectionSecurity;
+struct InterimSelectionSecurity {
+    md: crate::model::Uuid16,
+    conditions: Vec<Arc<query_ir::AccessPredicate>>,
+    session: Option<(Arc<Application>, Arc<crate::records::View>)>,
+}
 
 impl InterimSelectionSecurity {
     fn for_call(
@@ -444,8 +448,20 @@ impl InterimSelectionSecurity {
             ));
         }
         let def = app.model().obj(obj);
-        match crate::rights::data_read(ex, app, def.md)? {
-            crate::rights::DataRead::Allowed => Ok(Self),
+        let (read, conditions) = crate::rights::data_read_conditions(ex, app, def.md)?;
+        match read {
+            crate::rights::DataRead::Allowed => {
+                let session = if conditions.is_empty() {
+                    None
+                } else {
+                    app.arc().zip(crate::records::View::of_call(ex, app))
+                };
+                Ok(Self {
+                    md: def.md,
+                    conditions,
+                    session,
+                })
+            }
             crate::rights::DataRead::Denied
                 if def.kind == ObjKind::ExchangePlan && what == "Выбрать" =>
             {
@@ -465,18 +481,28 @@ impl InterimSelectionSecurity {
 impl query_ir::AccessPolicy for InterimSelectionSecurity {
     fn read_policy(
         &self,
-        _: &query_ir::SourceTable,
+        table: &query_ir::SourceTable,
         _: &query_ir::FieldSet,
     ) -> Result<query_ir::Access, query_ir::HostError> {
-        Ok(query_ir::Access::Unrestricted)
+        if table.object != self.md {
+            return Err(query_ir::HostError::new(
+                "P6: a selection reads its own object alone",
+            ));
+        }
+        Ok(if self.conditions.is_empty() {
+            query_ir::Access::Unrestricted
+        } else {
+            query_ir::Access::Restricted(self.conditions.clone())
+        })
     }
 }
 
 impl query_ir::SessionValues for InterimSelectionSecurity {
     fn session_param(&self, name: &str) -> Result<QValue, query_ir::HostError> {
-        Err(query_ir::HostError::new(format!(
-            "P6: session parameter {name}"
-        )))
+        self.session
+            .as_ref()
+            .and_then(|(app, view)| view.value(app, name))
+            .ok_or_else(|| query_ir::HostError::new(format!("P6: session parameter {name}")))
     }
 
     fn separators(&self) -> Result<Vec<query_ir::SeparatorFilter>, query_ir::HostError> {
@@ -600,9 +626,24 @@ impl Drop for State {
     }
 }
 
+const RECORD_DENIED: &str =
+    "У пользователя недостаточно прав на исполнение операции над базой данных.";
+
+pub(crate) fn is_record_denied(e: &HostError) -> bool {
+    matches!(&e.msg, bsl_vm::error::MsgRef::Text { ru, .. } if ru == RECORD_DENIED)
+}
+
+pub(crate) fn record_denied() -> HostError {
+    HostError::text(
+        RECORD_DENIED,
+        "User does not have sufficient rights to perform the operation on the database.",
+    )
+}
+
 fn execution_error(ex: &Execution, error: query_ir::ExecError) -> bsl_vm::CallError {
     match error {
         query_ir::ExecError::Memory(_) => ex.out_of_memory().into(),
+        query_ir::ExecError::Rights(_) => record_denied().into(),
         _ => exec_error(&error).into(),
     }
 }
@@ -1184,6 +1225,49 @@ pub(crate) fn select(
     Ok(Value::Object(sel))
 }
 
+fn first_row(
+    ex: &Execution,
+    app: &Application,
+    p: &Prepared,
+    security: &InterimSelectionSecurity,
+    view: &mut crate::txn::View<'_>,
+) -> CallResult<(Option<query_exec::Row>, Reservation)> {
+    let lowered = bind(app, &p.ctx, &p.stmt, security)?;
+    let limit = app
+        .options()
+        .query_mem_limit
+        .min(ex.options().memory_limit.unwrap_or(u64::MAX))
+        .saturating_sub(ex.retained_workspace_bytes());
+    let memory = view
+        .read_memory(limit)
+        .map_err(|e| store_call_error(ex, e))?;
+    let request = RequestMemory {
+        budget: memory.clone(),
+        row_limit: limit,
+    };
+    let paid = memory
+        .try_reserve(MemoryCategory::Execution, 0)
+        .map_err(|_| ex.out_of_memory())?;
+    let cancel = AtomicBool::new(false);
+    let env = ExecEnv {
+        collation: p.ctx.collation.as_ref(),
+        native: None,
+        cancel: &cancel,
+        stop: None,
+        mem_limit: app
+            .options()
+            .query_mem_limit
+            .min(ex.options().memory_limit.unwrap_or(u64::MAX)),
+        max_number_limbs: MAX_LIMBS,
+        memory: Some(&request),
+        lease: Some(&paid),
+        evictor: None,
+    };
+    let res = execute_store(&lowered, &*view.txn(), &p.ctx.map, &env)
+        .map_err(|e| execution_error(ex, e))?;
+    Ok((res.rows.into_iter().next(), paid))
+}
+
 pub(crate) fn find_one(
     ex: &mut Execution,
     app: &Application,
@@ -1204,44 +1288,12 @@ pub(crate) fn find_one(
     let found = if p.empty {
         None
     } else {
-        let lowered = bind(app, &p.ctx, &p.stmt, &security)?;
         let call_txn = CallTxn::of_call(ex);
         let mut view = read_view(ex, call_txn.as_deref(), app)?;
-        let limit = app
-            .options()
-            .query_mem_limit
-            .min(ex.options().memory_limit.unwrap_or(u64::MAX))
-            .saturating_sub(ex.retained_workspace_bytes());
-        let memory = view
-            .read_memory(limit)
-            .map_err(|e| store_call_error(ex, e))?;
-        let request = RequestMemory {
-            budget: memory.clone(),
-            row_limit: limit,
-        };
-        let paid = memory
-            .try_reserve(MemoryCategory::Execution, 0)
-            .map_err(|_| ex.out_of_memory())?;
-        let cancel = AtomicBool::new(false);
-        let env = ExecEnv {
-            collation: p.ctx.collation.as_ref(),
-            native: None,
-            cancel: &cancel,
-            stop: None,
-            mem_limit: app
-                .options()
-                .query_mem_limit
-                .min(ex.options().memory_limit.unwrap_or(u64::MAX)),
-            max_number_limbs: MAX_LIMBS,
-            memory: Some(&request),
-            lease: Some(&paid),
-            evictor: None,
-        };
-        let res = execute_store(&lowered, &*view.txn(), &p.ctx.map, &env)
-            .map_err(|e| execution_error(ex, e))?;
+        let (row, paid) = first_row(ex, app, &p, &security, &mut view)?;
         drop(view);
         _found_payment = Some(paid);
-        res.rows.into_iter().next()
+        row
     };
     let id = found
         .as_ref()
@@ -1254,6 +1306,47 @@ pub(crate) fn find_one(
         Some(id) => Ok(crate::values::refs::ref_value(app, RefValue { obj, id })?),
         None => Ok(empty_ref(app, obj)?),
     }
+}
+
+pub(crate) struct Held {
+    statement: Prepared,
+    security: InterimSelectionSecurity,
+}
+
+impl Held {
+    pub(crate) fn of(ex: &mut Execution, app: &Application, r: RefValue) -> CallResult<Held> {
+        let security = InterimSelectionSecurity::for_call(ex, app, r.obj, "чтение ссылки")?;
+        let spec = SelectSpec {
+            exact: Some(("Ссылка".into(), crate::values::refs::ref_value(app, r)?)),
+            top: Some(1),
+            ..SelectSpec::default()
+        };
+        let statement = prepare(app, r.obj, &spec)?;
+        if statement.empty {
+            return Err(HostError::not_implemented(
+                "P6",
+                "проверка записи без чтения базы при ограничении на уровне записей",
+            )
+            .into());
+        }
+        Ok(Held {
+            statement,
+            security,
+        })
+    }
+
+    pub(crate) fn admit(
+        &self,
+        ex: &Execution,
+        app: &Application,
+        view: &mut crate::txn::View<'_>,
+    ) -> CallResult<bool> {
+        first_row(ex, app, &self.statement, &self.security, view).map(|(row, _)| row.is_some())
+    }
+}
+
+pub(crate) fn not_asked() -> HostError {
+    HostError::not_implemented("P6", "чтение записи, которую проверка условия не нашла")
 }
 
 pub(crate) fn this_node(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResult<Value> {

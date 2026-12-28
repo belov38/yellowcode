@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     bak_bytes::{i16_at, i32_at, i64_at, u8_at, u16_at, u32_at},
     bak_checksum::PAGE_SIZE,
+    bak_guard::KeyOrder,
     bak_read::{Error, PageReader, PageSource, TYPE_BOOT},
     bak_record::{PagePtr, PhysSlot, Storage},
     bak_table::{
@@ -15,14 +16,16 @@ use crate::{
 
 pub const BOOT_PAGE: u32 = 9;
 pub const BOOT_ADR_AT: usize = 1848;
+const BOOT_OPTIONS_AT: usize = 134;
+const BOOT_VERSIONING: u8 = 0x80 | 0x10;
 const BOOT_SYSALLOCUNITS_AT: usize = 612;
 const SYSROWSETS_ROWSET: i64 = 5 << 16;
 const SYSALLOCUNITS_UNIT: i64 = 7 << 16;
 const SYSSCHOBJS: i32 = 34;
 const SYSCOLPARS: i32 = 41;
 const SYSRSCOLS: i32 = 3;
-const SYSROWSETS: i32 = 5;
-const SYSALLOCUNITS: i32 = 7;
+pub(crate) const SYSROWSETS: i32 = 5;
+pub(crate) const SYSALLOCUNITS: i32 = 7;
 pub const TABLES_READ: [i32; 5] = [SYSRSCOLS, SYSROWSETS, SYSALLOCUNITS, SYSSCHOBJS, SYSCOLPARS];
 pub const DBO_SCHEMA_ID: i32 = 1;
 pub const MAX_COLUMNS: usize = 4096;
@@ -544,12 +547,57 @@ impl Catalog {
     }
 }
 
+impl Catalog {
+    pub fn units_freed_later<S: PageSource>(
+        &self,
+        reader: &mut PageReader<S>,
+    ) -> Result<Vec<i64>, Error> {
+        let mut units = Vec::new();
+        for_each_allocation_unit(reader, self.first_allocation_page, |record| {
+            if u8_at(record.fixed, 8) == Some(0) {
+                if units.len() >= MAX_ALLOCATION_UNITS {
+                    return Err(Error::Limit("allocation units of a database"));
+                }
+                units.push(
+                    i64_at(record.fixed, 0)
+                        .ok_or(Error::Inconsistent("an allocation unit record is cut off"))?,
+                );
+            }
+            Ok(())
+        })?;
+        Ok(units)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyColumn {
     pub position: u16,
     pub storage: Option<Storage>,
     pub null_bit: u16,
     pub uniquifier: bool,
+    pub order: KeyOrder,
+}
+
+pub fn keys_of_the_catalog() -> [(i32, Vec<KeyColumn>); 5] {
+    let key = |columns: &[(u16, u16, u16)]| {
+        (1..)
+            .zip(columns)
+            .map(|(position, &(offset, width, null_bit))| KeyColumn {
+                position,
+                storage: Some(Storage::Fixed { offset, width }),
+                null_bit,
+                uniquifier: false,
+                order: KeyOrder::Signed,
+            })
+            .collect()
+    };
+    [
+        (SYSRSCOLS, key(&[(4, 8, 1), (16, 4, 3)])),
+        (SYSROWSETS, key(&[(4, 8, 1)])),
+        (SYSALLOCUNITS, key(&[(4, 8, 1)])),
+        (SYSSCHOBJS, key(&[(4, 4, 1)])),
+        (SYSCOLPARS, key(&[(4, 4, 1), (8, 2, 2), (10, 4, 3)])),
+    ]
 }
 
 impl Catalog {
@@ -610,6 +658,7 @@ impl Catalog {
                 storage,
                 null_bit: column.null_bit,
                 uniquifier: column.column_id == 0,
+                order: KeyOrder::of_type(u8::try_from(column.ti & 0xff).unwrap_or(0)),
             });
             Ok(())
         })?;
@@ -844,6 +893,18 @@ pub fn accelerated_recovery<S: PageSource>(reader: &mut PageReader<S>) -> Result
     Ok(flag != 0)
 }
 
+pub fn versions_rows<S: PageSource>(reader: &mut PageReader<S>) -> Result<bool, Error> {
+    let mut page = [0_u8; PAGE_SIZE];
+    if reader.read(BOOT_PAGE, &[TYPE_BOOT], &mut page)?.is_none() {
+        return Err(Error::Inconsistent("the backup has no boot page"));
+    }
+    let options = page
+        .get(BOOT_OPTIONS_AT)
+        .copied()
+        .ok_or(Error::Inconsistent("the boot page is cut off"))?;
+    Ok(options & BOOT_VERSIONING != 0)
+}
+
 fn boot_pointer<S: PageSource>(reader: &mut PageReader<S>) -> Result<PagePtr, Error> {
     let mut page = [0_u8; PAGE_SIZE];
     if reader.read(BOOT_PAGE, &[TYPE_BOOT], &mut page)?.is_none() {
@@ -908,6 +969,16 @@ fn check_null_bits(physical: &[PhysColumn]) -> Result<(), Error> {
     Ok(())
 }
 
+const TI_COMPRESSED_NUMERIC: u32 = 0x80 << 8;
+
+fn type_word(ti: u32, xtype: u8, compressed: bool) -> u32 {
+    if compressed && matches!(xtype, 106 | 108) {
+        ti & !TI_COMPRESSED_NUMERIC
+    } else {
+        ti
+    }
+}
+
 fn assemble(
     sys_columns: &[SysColumn],
     physical: &[PhysColumn],
@@ -947,7 +1018,7 @@ fn assemble(
                 "sysrscols and syscolpars give a column two different types",
             ));
         }
-        let this = column_type(xtype, column.ti)?;
+        let this = column_type(xtype, type_word(column.ti, xtype, compressed))?;
         let slot = found
             .get_mut(index)
             .ok_or(Error::Inconsistent("a column was lost"))?;

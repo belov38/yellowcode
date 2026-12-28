@@ -10,11 +10,13 @@
 #![forbid(unsafe_code)]
 
 pub mod changes;
+mod doc_props;
 pub mod form_xml;
 pub mod model;
 mod moxel_read;
 mod obj;
 mod serial;
+pub mod settings;
 mod shared;
 pub mod xml;
 pub mod xml_out;
@@ -97,15 +99,27 @@ pub fn from_form_xml(uo_v: &str) -> Result<Value, XmlError> {
     Ok(Value::Object(doc))
 }
 
+pub fn from_param(n: roxmltree::Node) -> Result<Value, XmlError> {
+    let sheet = form_xml::read_node(n).map_err(XmlError)?;
+    let doc = obj::new_doc(sheet)
+        .ok_or_else(|| XmlError("the catalog has no SpreadsheetDocument".into()))?;
+    Ok(Value::Object(doc))
+}
+
 pub fn sheet_of(v: &Value) -> Option<model::Sheet> {
     obj::doc_of(v).map(|d| d.sheet.borrow().clone())
 }
 
-pub fn set_sheet(v: &Value, sheet: model::Sheet) -> bool {
+pub fn set_sheet(v: &Value, mut sheet: model::Sheet) -> bool {
     let Some(d) = obj::doc_of(v) else {
         return false;
     };
-    *d.sheet_mut() = sheet;
+    xml::take_view(&mut sheet);
+    let mut at = d.sheet_mut();
+    let view = sheet.settings.view.take();
+    sheet.settings = std::mem::take(&mut at.settings);
+    sheet.settings.take_fixed(view);
+    *at = sheet;
     true
 }
 
@@ -137,11 +151,17 @@ pub fn to_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception
     let Some(doc) = obj::doc_of(v) else {
         return Ok(None);
     };
-    let sheet = doc.sheet.borrow().clone();
+    let mut sheet = doc.sheet.borrow().clone();
+    for cell in sheet.rows.values_mut().flat_map(|r| r.cells.values_mut()) {
+        write_field(ex, cell)?;
+    }
     let mut shown = std::collections::BTreeMap::new();
     for (r, row) in &sheet.rows {
         for (c, cell) in &row.cells {
-            if cell.shown.is_some() || cell.fill_type() != "Text" {
+            if cell.raw_value.is_none()
+                && !obj::waits_for_value(cell)
+                && (cell.shown.is_some() || cell.fill_type() != "Text")
+            {
                 let text = obj::cell_text(ex, cell).map_err(|e| match e {
                     bsl_vm::CallError::Exc(e) => e,
                     bsl_vm::CallError::Host(h) => ex.error(h),
@@ -161,6 +181,36 @@ pub fn to_call_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exce
 
 pub fn to_call_param_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception> {
     to_call_xml_as(ex, v, "m:param")
+}
+
+fn write_field(ex: &mut Execution, cell: &mut model::Cell) -> Result<(), Exception> {
+    if !cell.fmt.as_ref().is_some_and(|f| f.contains_value()) {
+        return Ok(());
+    }
+    if let Some(v) = cell.value.take() {
+        let ty = field_type_name(&v);
+        let text = bsl_stdlib::to_xml_string(ex, &v)?;
+        cell.raw_value = Some(if text.is_empty() {
+            format!("<v xsi:type=\"{ty}\"/>")
+        } else {
+            format!("<v xsi:type=\"{ty}\">{}</v>", xml_out::esc(&text))
+        });
+    }
+    if cell.raw_value.is_some() {
+        cell.shown = None;
+        cell.text.clear();
+        cell.empty_text = false;
+    }
+    Ok(())
+}
+
+fn field_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Date(_) => "xs:dateTime",
+        Value::Number(_) => "xs:decimal",
+        Value::Bool(_) => "xs:boolean",
+        _ => "xs:string",
+    }
 }
 
 fn to_call_xml_as(ex: &mut Execution, v: &Value, tag: &str) -> Result<Option<String>, Exception> {
@@ -217,7 +267,11 @@ fn to_call_xml_as(ex: &mut Execution, v: &Value, tag: &str) -> Result<Option<Str
                 cell.formatted = vec![(String::new(), p), ("#".to_owned(), markup)];
                 continue;
             }
-            if cell.shown.is_some() || cell.fill_type() != "Text" {
+            write_field(ex, cell)?;
+            if cell.raw_value.is_none()
+                && !obj::waits_for_value(cell)
+                && (cell.shown.is_some() || cell.fill_type() != "Text")
+            {
                 let text = obj::cell_text(ex, cell).map_err(|e| match e {
                     bsl_vm::CallError::Exc(e) => e,
                     bsl_vm::CallError::Host(h) => ex.error(h),
@@ -242,13 +296,11 @@ fn to_call_xml_as(ex: &mut Execution, v: &Value, tag: &str) -> Result<Option<Str
         }
     }
     for i in 0..sheet.pictures.len() {
-        let Some(p) = sheet.pictures.get(i).and_then(|d| d.picture.clone()) else {
-            return Err(refuse(
-                ex,
-                "рисунок без картинки из данных (результат вызова)",
-            ));
-        };
-        let index = table_index(ex, &mut pictures, (Some(p.data), p.transparent, p.pixel))?;
+        let picture = sheet.pictures.get(i).and_then(|d| d.picture.clone());
+        let entry = picture.map_or((None, true, model::SheetPicture::NO_PIXEL), |p| {
+            (Some(p.data), p.transparent, p.pixel)
+        });
+        let index = table_index(ex, &mut pictures, entry)?;
         if let Some(d) = sheet.pictures.get_mut(i) {
             d.picture_index = u32::try_from(index + 1).unwrap_or(u32::MAX);
         }
@@ -277,12 +329,11 @@ fn to_call_xml_as(ex: &mut Execution, v: &Value, tag: &str) -> Result<Option<Str
     sheet
         .named
         .sort_by_cached_key(|n| bsl_prim::fold_name(&n.name).to_string());
-    let view = doc.view_settings();
     let old_rows = match ex.env().compat() {
         bsl_prim::CompatMode::Version(a, b, c) => (a, b, c) < (8, 3, 14),
         bsl_prim::CompatMode::DontUse => false,
     };
-    let xml = xml_out::write_call(&sheet, &|_, _| None, view.as_deref(), old_rows);
+    let xml = xml_out::write_call(&sheet, &|_, _| None, old_rows);
     ex.reserve((xml.len() as u64).saturating_mul(4))?;
     form_xml::write_ret(&xml, tag)
         .map(Some)
@@ -442,10 +493,6 @@ pub const EMPTY_CALL_CHANGES: &str =
 
 pub type DrawingObjects<'a> = &'a mut dyn FnMut(&mut Execution, &Value) -> Option<String>;
 
-fn wire_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception> {
-    wire_xml_with(ex, v, &mut |_, _| None)
-}
-
 fn wire_xml_with(
     ex: &mut Execution,
     v: &Value,
@@ -469,13 +516,12 @@ fn wire_xml_with(
     for (r, row) in &sheet.rows {
         for (c, cell) in &row.cells {
             match obj::field_value(ex, cell) {
+                Ok(Some(Value::Undefined)) => {
+                    shown.insert((*r, *c), String::new());
+                    continue;
+                }
                 Ok(Some(value)) => {
-                    let ty = match &value {
-                        Value::Date(_) => "xs:dateTime",
-                        Value::Number(_) => "xs:decimal",
-                        Value::Bool(_) => "xs:boolean",
-                        _ => "xs:string",
-                    };
+                    let ty = field_type_name(&value);
                     let text = bsl_stdlib::to_xml_string(ex, &value)?;
                     values.insert((*r, *c), (ty, text));
                     continue;
@@ -520,11 +566,39 @@ pub fn to_form_xml(
     doc: &[u8; 16],
     depth: usize,
 ) -> Result<Option<String>, Exception> {
-    let Some(xml) = wire_xml(ex, v)? else {
+    to_form_xml_with(ex, v, id, doc, depth, &mut |_, _| None)
+}
+
+pub fn to_form_xml_with(
+    ex: &mut Execution,
+    v: &Value,
+    id: &str,
+    doc: &[u8; 16],
+    depth: usize,
+    objects: DrawingObjects<'_>,
+) -> Result<Option<String>, Exception> {
+    let Some(xml) = wire_xml_with(ex, v, objects)? else {
         return Ok(None);
     };
     let key = form_xml::distributed_key(id, doc);
     form_xml::write(&xml, &key, depth)
+        .map(Some)
+        .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)))
+}
+
+pub fn to_call_data_xml(
+    ex: &mut Execution,
+    v: &Value,
+    id: &str,
+    doc: &[u8; 16],
+    depth: usize,
+    objects: DrawingObjects<'_>,
+) -> Result<Option<String>, Exception> {
+    let Some(xml) = wire_xml_with(ex, v, objects)? else {
+        return Ok(None);
+    };
+    let key = form_xml::distributed_key(id, doc);
+    form_xml::write_call_data(&xml, &key, depth)
         .map(Some)
         .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)))
 }
@@ -535,8 +609,9 @@ pub fn to_synch_xml(
     id: &str,
     doc: &[u8; 16],
     depth: usize,
+    objects: DrawingObjects<'_>,
 ) -> Result<Option<String>, Exception> {
-    let Some(xml) = wire_xml(ex, v)? else {
+    let Some(xml) = wire_xml_with(ex, v, objects)? else {
         return Ok(None);
     };
     let key = form_xml::distributed_key(id, doc);

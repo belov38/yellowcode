@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 pub(crate) mod check;
 pub(crate) mod query;
 pub(crate) mod serve;
+mod slices;
 pub(crate) mod table;
 pub(crate) mod users;
 
@@ -19,7 +20,7 @@ pub(crate) const EXAMPLES: &str = "\
   # Список пользователей базы
   yellowcode ib users list base
 
-  # Проверить файл базы; исправить пустые строковые поля в новом файле
+  # Проверить файл базы; исправить найденное в новом файле
   yellowcode ib check base
   yellowcode ib repair base --output repaired.1CD
 
@@ -41,11 +42,11 @@ pub(crate) enum Command {
     )]
     Users(users::Command),
     #[command(
-        about = "Проверить файл базы: повреждения и пустые строковые поля, записанные не так, как в 1С (только чтение)"
+        about = "Проверить файл базы: повреждения, пустые строковые поля и итоги срезов, записанные не так, как в 1С (только чтение)"
     )]
     Check(check::CheckArgs),
     #[command(
-        about = "Исправить пустые строковые поля в новом файле базы; исходный файл не меняется"
+        about = "Исправить пустые строковые поля и итоги срезов в новом файле базы; исходный файл не меняется"
     )]
     Repair(check::RepairArgs),
     #[command(about = "HTTP-сервис запросов и постраничного чтения таблиц (только чтение)")]

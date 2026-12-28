@@ -83,10 +83,15 @@ pub(super) fn relation(r: &R) -> u32 {
         | R::Distinct(input) => relation(input),
         R::Union { parts, .. } => parts.iter().map(relation).max().unwrap_or(0),
         R::SemiJoin { input, l, q, .. } => relation(input).max(relation(q)).max(es(l)),
-        R::HierarchyClosure { seeds, .. } => match seeds {
-            HierSeeds::Rel(r) => relation(r),
-            HierSeeds::Values(xs) => es(xs),
-        },
+        R::HierarchyClosure {
+            seeds, policies, ..
+        } => {
+            let hidden = policies.iter().flat_map(|p| &p.visible).map(relation).max();
+            hidden.unwrap_or(0).max(match seeds {
+                HierSeeds::Rel(r) => relation(r),
+                HierSeeds::Values(xs) => es(xs),
+            })
+        }
         _ => 0,
     };
     depth.saturating_add(1)

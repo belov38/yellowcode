@@ -2190,7 +2190,7 @@ impl RecordManager {
                 )?;
             }
         }
-        crate::recordset::write_set(ex, &set, replace)
+        crate::recordset::write_set(ex, &set, replace, true)
     }
 }
 
@@ -2655,7 +2655,7 @@ impl AccumSet {
         }
         let def = self.app.model().obj(self.obj);
         let list = ex.get_member(&table, "Колонки")?;
-        let mut matched: Vec<String> = Vec::new();
+        let mut matched: Vec<(String, bool)> = Vec::new();
         for i in 0..count(ex, &list)? {
             let column = row_at(ex, &list, i)?;
             let Value::String(name) = ex.get_member(&column, "Имя")? else {
@@ -2663,15 +2663,12 @@ impl AccumSet {
             };
             let name = name.to_string_lossy();
             let wanted = fold_name(&name);
-            let takes = self.cols.iter().any(|(f, n)| {
-                fold_name(n) == wanted
-                    && !matches!(
-                        def.fields.get(*f).and_then(|f| f.std),
-                        Some(StdAttr::LineNumber | StdAttr::Recorder)
-                    )
-            });
-            if takes {
-                matched.push(name);
+            let taken = (self.cols.iter())
+                .find(|(_, n)| fold_name(n) == wanted)
+                .map(|(f, _)| def.fields.get(*f).and_then(|f| f.std))
+                .filter(|std| !matches!(std, Some(StdAttr::LineNumber | StdAttr::Recorder)));
+            if let Some(std) = taken {
+                matched.push((name, std == Some(StdAttr::Active)));
             }
         }
         let n = count(ex, &table)?;
@@ -2680,8 +2677,9 @@ impl AccumSet {
         for i in 0..n {
             let row = row_at(ex, &table, i)?;
             let record = self.add(ex)?;
-            for name in &matched {
+            for (name, active) in &matched {
                 let v = ex.get_member(&row, name)?;
+                let v = if *active { loaded_activity(&v) } else { v };
                 ex.set_member(&record, name, v)?;
             }
         }
@@ -3040,19 +3038,8 @@ impl HostObject for AccumSet {
             _ => None,
         };
         if let Some(flag) = flag {
-            return match v {
-                Value::Bool(b) => {
-                    flag.set(b);
-                    Ok(())
-                }
-                other => match as_flag(flag.get(), &other) {
-                    Some(b) => {
-                        flag.set(b);
-                        Ok(())
-                    }
-                    None => Err(self.refuse(&format!("{name}: значение не Булево")).into()),
-                },
-            };
+            assign_flag(flag, &v);
+            return Ok(());
         }
         Err(self.refuse(&format!("{name} (запись)")).into())
     }
@@ -3225,13 +3212,24 @@ impl HostObject for AccumSet {
     }
 }
 
-pub(crate) fn as_flag(was: bool, v: &Value) -> Option<bool> {
-    match v {
-        Value::Bool(b) => Some(*b),
-        Value::Number(n) => Some(!n.is_zero()),
-        Value::Undefined => Some(was),
-        _ => None,
-    }
+pub(crate) fn assign_flag(flag: &Cell<bool>, v: &Value) {
+    let on = match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => !n.is_zero(),
+        Value::String(s) => match bsl_prim::fold_name(s.to_string_lossy().trim()).as_str() {
+            "истина" | "true" | "да" => true,
+            "ложь" | "false" | "нет" => false,
+            _ => return,
+        },
+        _ => return,
+    };
+    flag.set(on);
+}
+
+pub(crate) fn loaded_activity(v: &Value) -> Value {
+    let active = Cell::new(true);
+    assign_flag(&active, v);
+    Value::Bool(active.get())
 }
 
 struct AccumFilter {
@@ -3517,7 +3515,8 @@ impl Movements {
                 Some(r) => crate::values::refs::ref_value(&self.app, r)?,
                 None => crate::values::refs::empty_ref(&self.app, self.doc)?,
             };
-            let set = crate::recordset::movements_set(ex, &self.app, obj, recorder)?;
+            let posting = Some(self.posting.clone());
+            let set = crate::recordset::movements_set(ex, &self.app, obj, recorder, posting)?;
             if let Some(slot) = self.sets.borrow_mut().get_mut(i) {
                 *slot = Some(set.clone());
             }

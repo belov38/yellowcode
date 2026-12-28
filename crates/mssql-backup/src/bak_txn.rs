@@ -2,13 +2,45 @@ use std::collections::HashMap;
 
 use crate::{
     bak_logrec::{COMPENSATION, LogRecord, Payload, TransactionKind},
-    bak_logscan::{Operation, TransactionId},
+    bak_logscan::{Context, Operation, TransactionId},
     media::Lsn,
 };
 
-pub const MAX_OPEN_TRANSACTIONS: usize = 100_000;
-pub const MAX_KEPT_RECORDS: usize = 4_000_000;
-pub const MAX_ENDED_TRANSACTIONS: usize = 4_000_000;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max_open: usize,
+    pub max_records: usize,
+    pub max_ended: usize,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits {
+        max_open: 100_000,
+        max_records: 4_000_000,
+        max_ended: 4_000_000,
+    };
+
+    pub fn within_memory(bytes: usize) -> Limits {
+        let half = bytes / 2;
+        Limits {
+            max_open: Limits::DEFAULT.max_open,
+            max_records: half / LINK_COST,
+            max_ended: half / ENDED_COST,
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits::DEFAULT
+    }
+}
+
+pub(crate) const LINK_COST: usize = 2 * size_of::<Link>();
+pub(crate) const ENDED_COST: usize = 2 * size_of::<(TransactionId, Lsn)>();
+
+pub(crate) const LIMIT_RECORDS: &str = "records of open transactions";
+pub(crate) const LIMIT_ENDED: &str = "transactions that ended in the window";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -90,6 +122,7 @@ struct Link {
     previous: Lsn,
     operation: Operation,
     compensation: bool,
+    in_rollback: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +145,7 @@ pub struct Transaction {
     pub compensations: u64,
     pub undo_next: Option<Lsn>,
     links: Vec<Link>,
+    rolling_back: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +178,7 @@ impl Window {
 
 #[derive(Debug, Default)]
 pub struct Transactions {
+    limits: Limits,
     live: HashMap<TransactionId, Transaction>,
     ended: HashMap<TransactionId, Lsn>,
     kept: usize,
@@ -153,8 +188,9 @@ pub struct Transactions {
 
 fn compensated_by(operation: Operation) -> Result<Option<Operation>, ()> {
     use Operation::{
-        DeleteRows, FormatPage, HobtDelta, InsertRows, LockXact, MarkSavepoint, ModifyColumns,
-        ModifyRow, PrepXact,
+        BulkExtAllocation, CreateAllocChain, DeleteRows, FormatPage, HobtDdl, HobtDelta,
+        InsertRows, InvalidateCache, LockXact, MarkSavepoint, ModifyColumns, ModifyRow, PrepXact,
+        RootChange, SetBits, ShrinkNoop,
     };
     match operation {
         InsertRows => Ok(Some(DeleteRows)),
@@ -163,7 +199,13 @@ fn compensated_by(operation: Operation) -> Result<Option<Operation>, ()> {
         ModifyColumns => Ok(Some(ModifyColumns)),
         HobtDelta => Ok(Some(HobtDelta)),
         MarkSavepoint => Ok(Some(LockXact)),
-        FormatPage | PrepXact => Ok(None),
+        SetBits => Ok(Some(SetBits)),
+        RootChange => Ok(Some(RootChange)),
+        HobtDdl => Ok(Some(HobtDdl)),
+        InvalidateCache => Ok(Some(InvalidateCache)),
+        FormatPage | PrepXact | CreateAllocChain | LockXact | ShrinkNoop | BulkExtAllocation => {
+            Ok(None)
+        }
         _ => Err(()),
     }
 }
@@ -183,6 +225,7 @@ impl Transaction {
             compensations: 0,
             undo_next: None,
             links: Vec::new(),
+            rolling_back: false,
         }
     }
 
@@ -220,6 +263,17 @@ impl Transaction {
                 at = Some(link.previous);
                 continue;
             }
+            if (link.in_rollback
+                || matches!(
+                    link.operation,
+                    Operation::InvalidateCache | Operation::MarkSavepoint
+                ))
+                && (compensated_by(link.operation) != Ok(Some(compensation.operation))
+                    || compensation.previous != link.previous)
+            {
+                at = Some(link.previous);
+                continue;
+            }
             match compensated_by(link.operation) {
                 Ok(None) => at = Some(link.previous),
                 Ok(Some(_)) => return Ok(Some(link)),
@@ -246,6 +300,9 @@ impl Transaction {
             if link.operation == Operation::BeginXact {
                 return (steps, true);
             }
+            if link.in_rollback {
+                return (steps, false);
+            }
             if !link.compensation && matches!(compensated_by(link.operation), Ok(Some(_)) | Err(()))
             {
                 steps.push(UndoStep {
@@ -264,7 +321,14 @@ impl Transactions {
         Transactions::default()
     }
 
-    pub fn record(&mut self, record: &LogRecord<'_>) -> Result<(), Error> {
+    pub fn within(limits: Limits) -> Transactions {
+        Transactions {
+            limits,
+            ..Transactions::default()
+        }
+    }
+
+    pub fn record(&mut self, record: &LogRecord<'_>) -> Result<Option<Lsn>, Error> {
         if let Some(previous) = self.last
             && record.lsn <= previous
         {
@@ -276,8 +340,9 @@ impl Transactions {
         self.last = Some(record.lsn);
         let id = record.transaction;
         if id.is_none() {
-            return Ok(());
+            return Ok(None);
         }
+        let mut taken_back = None;
         if let Some(end) = self.ended.get(&id) {
             return Err(Error::AfterEnd {
                 lsn: record.lsn,
@@ -287,7 +352,7 @@ impl Transactions {
         }
         let operation = record.operation;
         if !self.live.contains_key(&id) {
-            if self.live.len() >= MAX_OPEN_TRANSACTIONS {
+            if self.live.len() >= self.limits.max_open {
                 return Err(Error::Limit("transactions open at once"));
             }
             self.live.insert(id, Transaction::new(id, record.lsn));
@@ -361,11 +426,11 @@ impl Transactions {
                 }
                 self.kept = self.kept.saturating_sub(transaction.links.len());
                 self.live.remove(&id);
-                if self.ended.len() >= MAX_ENDED_TRANSACTIONS {
-                    return Err(Error::Limit("transactions that ended in the window"));
+                if self.ended.len() >= self.limits.max_ended {
+                    return Err(Error::Limit(LIMIT_ENDED));
                 }
                 self.ended.insert(id, record.lsn);
-                return Ok(());
+                return Ok(None);
             }
             _ => {
                 if !first && !compensation && record.previous != transaction.last {
@@ -398,6 +463,7 @@ impl Transactions {
                                     found: record.previous,
                                 });
                             }
+                            taken_back = Some(undone.lsn);
                         }
                         None => self.window.compensations_unchecked += 1,
                     }
@@ -420,15 +486,21 @@ impl Transactions {
                 }
             }
         }
-        if self.kept >= MAX_KEPT_RECORDS {
-            return Err(Error::Limit("records of open transactions"));
+        if self.kept >= self.limits.max_records {
+            return Err(Error::Limit(LIMIT_RECORDS));
         }
         self.kept += 1;
+        let of_pages = matches!(operation, Operation::ModifyRow | Operation::SetBits)
+            && matches!(record.context, Context::Pfs | Context::Iam);
+        let in_rollback = !compensation && transaction.rolling_back && of_pages;
+        transaction.rolling_back = compensation
+            || transaction.rolling_back && (of_pages || operation == Operation::InvalidateCache);
         transaction.links.push(Link {
             lsn: record.lsn,
             previous: record.previous,
             operation,
             compensation,
+            in_rollback,
         });
         transaction.records += 1;
         transaction.last = record.lsn;
@@ -437,7 +509,7 @@ impl Transactions {
         } else {
             record.lsn
         });
-        Ok(())
+        Ok(taken_back)
     }
 
     pub fn finish(mut self) -> Window {

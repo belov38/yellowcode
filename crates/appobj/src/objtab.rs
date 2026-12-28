@@ -10,6 +10,7 @@ use bsl_vm::{
 };
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -138,11 +139,28 @@ pub(crate) fn not_writable(name: &str) -> HostError {
         .raw()
 }
 
+#[derive(Clone, Default)]
+struct Edits {
+    whole: bool,
+    stored: usize,
+    assigned: BTreeSet<u64>,
+}
+
+impl Edits {
+    fn of(stored: usize) -> Edits {
+        Edits {
+            stored,
+            ..Edits::default()
+        }
+    }
+}
+
 pub(crate) struct TabState {
     rows: Vec<Vec<Value>>,
     ids: Vec<u64>,
     next_id: u64,
     touched: bool,
+    edits: Edits,
 }
 
 pub(crate) struct ObjTab {
@@ -157,6 +175,7 @@ pub(crate) struct ObjTab {
     next_id: Cell<u64>,
     modified: Rc<Cell<bool>>,
     touched: Cell<bool>,
+    edits: RefCell<Edits>,
     bytes: Cell<u64>,
 }
 
@@ -179,6 +198,7 @@ impl ObjTab {
         };
         let n = rows.len() as u64;
         let bytes = Self::measure(&rows);
+        let edits = RefCell::new(Edits::of(rows.len()));
         Ok(Rc::new_cyclic(|me| ObjTab {
             app: app.clone(),
             obj,
@@ -191,6 +211,7 @@ impl ObjTab {
             next_id: Cell::new(n.saturating_add(1)),
             modified,
             touched: Cell::new(false),
+            edits,
             bytes: Cell::new(bytes),
         }))
     }
@@ -262,6 +283,7 @@ impl ObjTab {
             ids: self.ids.borrow().clone(),
             next_id: self.next_id.get(),
             touched: self.touched.get(),
+            edits: self.edits.borrow().clone(),
         }
     }
 
@@ -271,22 +293,25 @@ impl ObjTab {
             ids,
             next_id,
             touched,
+            edits,
         } = state;
         self.bytes.set(Self::measure(&rows));
         *self.rows.borrow_mut() = rows;
         *self.ids.borrow_mut() = ids;
         self.next_id.set(next_id);
         self.touched.set(touched);
+        *self.edits.borrow_mut() = edits;
     }
 
     pub(crate) fn replace(&self, rows: Vec<Vec<Value>>) {
         self.put(rows);
-        self.touched.set(false);
+        self.clear_touched();
     }
 
     pub(crate) fn fill_from(&self, rows: Vec<Vec<Value>>) {
         self.put(rows);
         self.touched.set(true);
+        self.edits.borrow_mut().whole = true;
     }
 
     fn put(&self, rows: Vec<Vec<Value>>) {
@@ -303,11 +328,34 @@ impl ObjTab {
 
     pub(crate) fn clear_touched(&self) {
         self.touched.set(false);
+        *self.edits.borrow_mut() = Edits::of(self.rows.borrow().len());
+    }
+
+    pub(crate) fn written_by_line(&self) -> Option<Vec<bool>> {
+        let edits = self.edits.borrow();
+        let ids = self.ids.borrow();
+        if edits.whole || ids.len() < edits.stored {
+            return None;
+        }
+        let stored = ids.iter().take(edits.stored);
+        let assigned: Vec<bool> = stored.map(|id| edits.assigned.contains(id)).collect();
+        let count = assigned.iter().filter(|a| **a).count();
+        (count.saturating_mul(4) <= ids.len()).then_some(assigned)
+    }
+
+    fn touch(&self) {
+        self.touched.set(true);
+        self.modified.set(true);
     }
 
     fn changed(&self) {
-        self.touched.set(true);
-        self.modified.set(true);
+        self.edits.borrow_mut().whole = true;
+        self.touch();
+    }
+
+    fn assigned(&self, ids: impl IntoIterator<Item = u64>) {
+        self.edits.borrow_mut().assigned.extend(ids);
+        self.touch();
     }
 
     fn line_col(&self) -> Option<usize> {
@@ -396,7 +444,11 @@ impl ObjTab {
         self.ids.borrow_mut().insert(at, id);
         self.bytes.set(self.bytes.get().saturating_add(grow));
         self.renumber(at);
-        self.changed();
+        if at == len {
+            self.touch();
+        } else {
+            self.changed();
+        }
         self.row_object(ex, at)
     }
 
@@ -1203,7 +1255,7 @@ impl HostObject for ObjTabRow {
                     .saturating_add(grow),
             );
         }
-        self.tab.changed();
+        self.tab.assigned([self.id]);
         Ok(())
     }
 

@@ -263,6 +263,98 @@ clsid=\"8d366056-4d5a-4d88-a207-0ae535b7d28e\" reason=\"36\"><descr>{cause}</des
     )
 }
 
+pub(crate) fn storage_handler_raised(e: &Exception, handler: &str) -> Option<String> {
+    let Exception::Fatal(f) = e else {
+        return None;
+    };
+    let bsl_vm::FatalKind::Later { what, .. } = &f.kind else {
+        return None;
+    };
+    let info = f
+        .cause
+        .as_ref()
+        .filter(|_| *what == appobj::HANDLER_OF_A_STORAGE_RAISED)?;
+    let mut causes = Vec::new();
+    let mut next = info.cause.clone();
+    while let Some(c) = next {
+        causes.push(c.description.to_string_lossy());
+        next = c.cause.clone();
+    }
+    Some(storage_exception(
+        (&info.module_name.to_string_lossy(), info.line),
+        &info.source_line.to_string_lossy(),
+        &info.description.to_string_lossy(),
+        &causes,
+        handler,
+    ))
+}
+
+fn storage_exception(
+    place: (&str, u32),
+    source: &str,
+    message: &str,
+    causes: &[String],
+    handler: &str,
+) -> String {
+    use appobj::raised::exception_data;
+    const CORE: &str = "xmlns=\"http://v8.1c.ru/8.1/data/core\"";
+    const NONE: &str = "<category>00000000000000000000000000</category>";
+    let esc = |t: &str| {
+        let mut o = String::new();
+        super::xml::escape(t, &mut o);
+        o
+    };
+    let (module, line) = (esc(place.0), place.1);
+    let (message, source) = (esc(message), esc(source));
+    let of_platform = |clsid: &str, t: &str, inside: &str| {
+        format!(
+            "<inner xsi:type=\"Exception\" clsid=\"{clsid}\"><descr>{}</descr>{inside}<data>{}</data>{NONE}</inner>",
+            esc(t),
+            exception_data(clsid, t, None)
+        )
+    };
+    const CONTEXT: &str = "f08d92f8-9eb2-4e19-9dd9-977d907cec2d";
+    let inner = causes.iter().rev().fold(String::new(), |inside, t| {
+        if t == "Ошибка формата потока" {
+            let stream = of_platform("e88a796d-7758-48a7-9ba7-781e269e9aa4", t, &inside);
+            of_platform(CONTEXT, "", &stream)
+        } else {
+            of_platform(CONTEXT, t, &inside)
+        }
+    });
+    let handler_text = format!("Ошибка при выполнении обработчика - '{handler}'");
+    let of_handler = esc(&handler_text);
+    let (storage_data, handler_data) = (
+        exception_data(
+            "af13825a-3b42-4676-a807-d4b7a6d15102",
+            &format!("Ошибка при работе с хранилищем настроек\r\n{handler_text}"),
+            Some(0),
+        ),
+        exception_data(
+            "0d2200af-1696-4395-91e5-2872675e6d3d",
+            &handler_text,
+            Some(2),
+        ),
+    );
+    format!(
+        "{}<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \
+xmlns:d1p1=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"d1p1:Exception\" \
+clsid=\"af13825a-3b42-4676-a807-d4b7a6d15102\"><descr {CORE}>Ошибка при работе с хранилищем настроек\n{of_handler}</descr>\
+<inner {CORE} xsi:type=\"Exception\" clsid=\"0d2200af-1696-4395-91e5-2872675e6d3d\"><descr>{of_handler}</descr>\
+<inner xmlns:d3p1=\"http://v8.1c.ru/8.2/bsl\" xsi:type=\"d3p1:RuntimeException\" \
+clsid=\"8d366056-4d5a-4d88-a207-0ae535b7d28e\" reason=\"28\" module=\"{module}\" line=\"{line}\">\
+<descr>{{{module}({line})}}: {message}</descr>{inner}<d3p1:source>{source}</d3p1:source>\
+<d3p1:message>{message}</d3p1:message>\
+<d3p1:stackTraceElement module=\"{module}\" line=\"{line}\"><d3p1:source>{source}</d3p1:source></d3p1:stackTraceElement>\
+<category>00000000000000000000100000</category>\
+<uiHelperUUID>0e0832cd-62d9-46f9-8635-3173f9cf7bba</uiHelperUUID><d3p1:code/><d3p1:additionalInfo/></inner>\
+<data>{handler_data}</data>{NONE}</inner><data {CORE}>{storage_data}</data>\
+<category {CORE}>00000000000000000000000000</category></exception>",
+        super::xml::PROLOG
+    )
+}
+
 pub(crate) fn chosen(
     app: &Application,
     ex: &mut Execution,

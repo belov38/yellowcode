@@ -35,6 +35,8 @@ pub enum Error {
     Sealed(String),
     #[error(transparent)]
     Store(#[from] ibschema::store::StoreError),
+    #[error("{0}")]
+    DynamicUpdate(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("unsupported: {0}")]

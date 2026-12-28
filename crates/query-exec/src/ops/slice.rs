@@ -41,7 +41,7 @@ pub struct Slice {
 fn point(v: &QValue) -> Option<Boundary> {
     let p = match v {
         QValue::Date(d) => (*d, None, true),
-        QValue::PointInTime(m) => (m.date, m.reference, true),
+        QValue::PointInTime(m) => (m.date, m.recorder(), true),
         QValue::Boundary(b) => {
             let (d, r, _) = point(&b.point)?;
             (d, r, b.include)

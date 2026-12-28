@@ -16,7 +16,7 @@ fn owner_word(kind: MdKind) -> Option<&'static str> {
     match kind {
         MdKind::SettingsStorage => Some("ХранилищеНастроек"),
         MdKind::FilterCriterion => Some("КритерийОтбора"),
-        _ => ObjKind::of_md(kind).and_then(super::ru_word),
+        _ => ObjKind::of_md(kind).map(|k| k.name(platform_catalog::messages::Lang::Ru)),
     }
 }
 
@@ -167,9 +167,7 @@ impl AppNamesImpl {
                         MdKind::SettingsStorage
                     }
                     "критерийотбора" | "filtercriterion" => MdKind::FilterCriterion,
-                    _ => ObjKind::from_word(word)
-                        .filter(|k| super::ru_word(*k).is_some())?
-                        .md_kind(),
+                    _ => ObjKind::from_word(word)?.md_kind(),
                 };
                 self.model
                     .config

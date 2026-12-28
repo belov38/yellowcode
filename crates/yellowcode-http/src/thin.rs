@@ -33,6 +33,9 @@ pub fn run(mut config: Config, err: &mut dyn Write) -> Result<(), String> {
         .map(|r| r as Arc<dyn mdconf::ModuleRestorer>);
     yellowcode_core::platform::warm_catalog_in_background();
     let mut base = codec::FileBase::open_restoring(&config.base, restorer)?;
+    if let Some(warning) = base.configuration_warning() {
+        writeln!(err, "yellowcode: warning: {warning}").map_err(|e| e.to_string())?;
+    }
     if let Some(restorer) = &config.restore_modules {
         let restored = restorer.restored();
         if !restored.is_empty() {

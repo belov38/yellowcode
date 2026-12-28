@@ -95,7 +95,7 @@ fn raise_text(ex: &mut Execution, sp_base: usize) -> Result<Exception, Exception
         CategorySet::default(),
         None,
         Str::new(),
-        Value::Undefined,
+        Value::String(Str::new()),
     ))
 }
 
@@ -170,16 +170,11 @@ fn raised(
     code: Str,
     additional: Value,
 ) -> Exception {
-    let mut categories = extra.union(CategorySet::of(&[
+    let categories = extra.union(CategorySet::of(&[
         Category::AllErrors,
         Category::ExceptionRaisedFromScript,
         Category::ScriptRuntimeError,
     ]));
-    let mut cur = cause.as_deref();
-    while let Some(c) = cur {
-        categories = categories.union(c.categories);
-        cur = c.cause.as_deref();
-    }
     let pos = ex.position();
     Exception::Catchable(Rc::new(ErrorInfo {
         description,

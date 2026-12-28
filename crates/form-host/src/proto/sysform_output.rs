@@ -354,6 +354,7 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
             }],
             collections: Vec::new(),
             trees: Vec::new(),
+            modes: Default::default(),
         }
         .into(),
         lists: Vec::new(),

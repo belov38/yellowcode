@@ -8,6 +8,7 @@ use platform_catalog::TypeIdx;
 pub(super) enum Task<'e> {
     Expr(&'e Expr, bool),
     Arg(&'e Arg),
+    Ref(&'e Expr),
     Build(Build<'e>),
 }
 
@@ -65,6 +66,9 @@ pub(super) enum Build<'e> {
         name: &'e Ident,
     },
     RefIndex,
+    RefTernary {
+        span: Span,
+    },
 }
 
 pub(super) enum Val {
@@ -117,6 +121,7 @@ impl Resolver<'_> {
             match t {
                 Task::Expr(e, want) => self.visit(e, want, &mut tasks, &mut vals),
                 Task::Arg(a) => self.visit_arg(a, &mut tasks, &mut vals),
+                Task::Ref(x) => self.visit_ref(x, &mut tasks, &mut vals),
                 Task::Build(b) => self.build(b, &mut vals),
             }
         }
@@ -206,10 +211,14 @@ impl Resolver<'_> {
     }
 
     fn visit_arg<'e>(&mut self, a: &'e Arg, tasks: &mut Vec<Task<'e>>, vals: &mut Vec<Val>) {
-        let Some(mut x) = a.value.as_ref() else {
+        let Some(x) = a.value.as_ref() else {
             vals.push(Val::Arg(IrArg::Omitted));
             return;
         };
+        self.visit_ref(x, tasks, vals);
+    }
+
+    fn visit_ref<'e>(&mut self, mut x: &'e Expr, tasks: &mut Vec<Task<'e>>, vals: &mut Vec<Val>) {
         while let ExprKind::Paren(inner) = &x.kind {
             x = inner;
         }
@@ -219,9 +228,7 @@ impl Resolver<'_> {
                     Some(p @ (Place::Local(_) | Place::ModVar(_) | Place::Outer(_))) => {
                         IrArg::ByRef(p)
                     }
-                    Some(Place::Context(name))
-                        if !is_this(&name) && !self.platform.ctx.is_client() =>
-                    {
+                    Some(Place::Context(name)) if !is_this(&name) => {
                         let this = Place::Context(self.interner.spelled("ЭтотОбъект"));
                         IrArg::ByRef(Place::Member {
                             object: Box::new(IrExpr {
@@ -247,6 +254,16 @@ impl Resolver<'_> {
                 Task::Build(Build::RefIndex),
                 Task::Expr(index, true),
                 Task::Expr(object, true),
+            ]),
+            ExprKind::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => tasks.extend([
+                Task::Build(Build::RefTernary { span: x.span }),
+                Task::Ref(otherwise),
+                Task::Ref(then),
+                Task::Expr(cond, true),
             ]),
             _ => tasks.push(Task::Expr(x, true)),
         }
@@ -340,6 +357,37 @@ impl Resolver<'_> {
                 let index = Box::new(pop_expr(vals));
                 let object = Box::new(pop_expr(vals));
                 vals.push(Val::Arg(IrArg::ByRef(Place::Index { object, index })));
+                return;
+            }
+            Build::RefTernary { span } => {
+                let mut by_ref = false;
+                let mut branch = |v: Option<Val>| match v {
+                    Some(Val::Expr(e) | Val::Arg(IrArg::Value(e))) => e,
+                    Some(Val::Arg(IrArg::ByRef(p))) => {
+                        by_ref = true;
+                        let kind = IrExprKind::Read(p);
+                        IrExpr { kind, span }
+                    }
+                    Some(Val::Arg(IrArg::Choice(e))) => {
+                        by_ref = true;
+                        e
+                    }
+                    Some(Val::Arg(IrArg::Omitted)) | None => hole(span),
+                };
+                let otherwise = Box::new(branch(vals.pop()));
+                let then = Box::new(branch(vals.pop()));
+                let cond = Box::new(pop_expr(vals));
+                let kind = IrExprKind::Ternary {
+                    cond,
+                    then,
+                    otherwise,
+                };
+                let e = IrExpr { kind, span };
+                vals.push(Val::Arg(if by_ref {
+                    IrArg::Choice(e)
+                } else {
+                    IrArg::Value(e)
+                }));
                 return;
             }
         };

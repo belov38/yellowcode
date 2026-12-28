@@ -406,6 +406,17 @@ pub(crate) fn run_for(
     run_with(ex, owner, event, params, cancel, false, true)
 }
 
+pub(crate) fn run_as(
+    ex: &mut Execution,
+    owner: &Owner<'_>,
+    event: Event,
+    params: &[Param],
+    cancel: Option<&Place>,
+    privileged: bool,
+) -> CallResult<bool> {
+    run_with(ex, owner, event, params, cancel, privileged, true)
+}
+
 pub(crate) fn run_module(
     ex: &mut Execution,
     owner: &Owner<'_>,

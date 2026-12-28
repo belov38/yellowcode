@@ -13,6 +13,7 @@ use crate::Result;
 mod dt;
 mod dt_spill;
 mod managed_dt;
+mod updated;
 pub use dt::ManagedSpoolError as ManagedDtSourceError;
 pub use managed_dt::{ManagedDtExtractError, ManagedDtSource};
 
@@ -288,7 +289,9 @@ fn open_inner(
                 CfFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?
             };
             progress("metadata")?;
-            Configuration::load(&cf, opts).map_err(|e| format!("{}: {e}", path.display()).into())
+            updated::with_updates(&cf, |cf| Configuration::load(cf, opts))
+                .and_then(|loaded| loaded)
+                .map_err(|e| format!("{}: {e}", path.display()).into())
         }
         SourceKind::Dt => match memory {
             Some(memory) => dt::open_with_memory(path, opts, memory, progress),
@@ -484,7 +487,9 @@ fn open_snapshot_inner(
             }
             let cf = CfFile::open(path).map_err(|e| classify(path, &e))?;
             progress("metadata").map_err(stop)?;
-            let cfg = Configuration::load(&cf, opts).map_err(|e| classify(path, &e))?;
+            let cfg = updated::with_updates(&cf, |cf| Configuration::load(cf, opts))
+                .and_then(|loaded| loaded)
+                .map_err(|e| classify(path, &e))?;
             Ok((cfg, fp))
         }
         SourceKind::Dt => {
@@ -665,7 +670,9 @@ pub(crate) fn open_snapshot_with_memory_lease(
                 .map_err(|e| classify(path, &e))?;
             drop(list);
             progress("metadata").map_err(|e| OpenError::Cancelled(e.to_string()))?;
-            let cfg = Configuration::load(&cf, &opts).map_err(|e| classify_load(&e))?;
+            let cfg = updated::with_updates(&cf, |cf| Configuration::load(cf, &opts))
+                .and_then(|loaded| loaded)
+                .map_err(|e| classify_load(&e))?;
             (cfg, fp)
         }
         SourceKind::Infobase => managed_config(path, session, |src| {
@@ -742,8 +749,14 @@ fn infobase_options(opts: &LoadOptions) -> LoadOptions {
 pub fn inspect(path: &Path, opts: &LoadOptions) -> Result<ConfigurationInspection> {
     if detect(path)? == SourceKind::Cf {
         let cf = CfFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        cf.inspect_configuration(opts)
-            .map_err(|e| format!("{}: {e}", path.display()).into())
+        let inspected = match updated::has_marker(&cf) {
+            Ok(true) => updated::with_updates(&cf, |cf| Configuration::load(cf, opts))
+                .and_then(|loaded| loaded)
+                .map(|cfg| ConfigurationInspection::Configuration(Box::new(cfg))),
+            Ok(false) => cf.inspect_configuration(opts),
+            Err(e) => Err(e),
+        };
+        inspected.map_err(|e| format!("{}: {e}", path.display()).into())
     } else {
         open(path, opts).map(|cfg| ConfigurationInspection::Configuration(Box::new(cfg)))
     }
@@ -883,9 +896,13 @@ pub(crate) fn open_with_entries_and_memory<T>(
                 let _phase = memory_budget::profile::phase(memory_budget::profile::Phase::CfOpen);
                 CfFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?
             };
-            let mut cfg = load_from(&cf, opts).map_err(|e| format!("{}: {e}", path.display()))?;
-            let extra = post(&mut cfg, &cf)?;
-            Ok((cfg, extra))
+            updated::with_updates(&cf, |cf| -> Result<(Configuration, T)> {
+                let mut cfg =
+                    load_from(cf, opts).map_err(|e| format!("{}: {e}", path.display()))?;
+                let extra = post(&mut cfg, cf)?;
+                Ok((cfg, extra))
+            })
+            .map_err(|e| format!("{}: {e}", path.display()))?
         }
         SourceKind::Dt => {
             let spool = dt::extract_with_memory(path, memory, &mut |_| Ok(()))?;
@@ -951,6 +968,14 @@ pub fn with_config_entries_with_memory<T>(
 ) -> Result<T> {
     with_config_entries_inner(path, Some(memory), consume)
 }
+pub fn with_stored_dt_entries<T>(
+    path: &Path,
+    memory: &OpenMemory,
+    consume: impl FnOnce(&dyn mdconf::EntrySource) -> Result<T>,
+) -> Result<T> {
+    let spool = dt::extract_stored(path, memory)?;
+    consume(&spool).map_err(|e| spool.memory_hint(e))
+}
 fn with_config_entries_inner<T>(
     path: &Path,
     memory: Option<&OpenMemory>,
@@ -964,7 +989,7 @@ fn with_config_entries_inner<T>(
                 let _phase = phase(Phase::CfOpen);
                 CfFile::open(path)?
             };
-            consume(&cf)
+            updated::with_updates(&cf, consume)?
         }
         SourceKind::Dt => {
             let spool = match memory {

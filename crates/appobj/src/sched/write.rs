@@ -140,13 +140,12 @@ pub(crate) fn write(ex: &mut Execution, job: &Job) -> CallResult<()> {
         }
         return Err(e.call_error(ex));
     }
-    let is_new = handle.is_none();
-    if (is_new || values.description.is_empty())
-        && let Some(o) = job.md_object()
-    {
-        let name = o.name.clone();
-        crate::event_log::job_written(ex, &app, job.md(), &name, is_new, &values.description)?;
-    }
+    let event = if handle.is_none() {
+        "_$Data$_.New"
+    } else {
+        "_$Data$_.Update"
+    };
+    log(ex, &app, job, event, &values.description)?;
     if own {
         txn.commit(&*app).map_err(|e| e.call_error(ex))?;
     } else if !plain {
@@ -160,6 +159,19 @@ pub(crate) fn write(ex: &mut Execution, job: &Job) -> CallResult<()> {
     *job.origin.borrow_mut() = super::job::Origin::Stored(Box::new(fresh));
     *job.edit.borrow_mut() = Default::default();
     Ok(())
+}
+
+fn log(
+    ex: &mut Execution,
+    app: &Application,
+    job: &Job,
+    event: &str,
+    description: &str,
+) -> CallResult<()> {
+    let Some(name) = job.md_object().map(|o| o.name.clone()) else {
+        return Ok(());
+    };
+    crate::event_log::job_written(ex, app, job.md(), &name, event, description)
 }
 
 pub(crate) fn delete(ex: &mut Execution, job: &Job) -> CallResult<()> {
@@ -189,6 +201,7 @@ pub(crate) fn delete(ex: &mut Execution, job: &Job) -> CallResult<()> {
         txn.poison();
         return Err(e.call_error(ex));
     }
+    log(ex, &app, job, "_$Data$_.Delete", &r.description)?;
     txn.refuse_commit(COMMIT.to_string());
     job.deleted.set(true);
     Ok(())

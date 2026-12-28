@@ -368,7 +368,7 @@ fn chrc_values(ex: &mut Execution, c: &Chrc, v: &Value) -> CallResult<String> {
         &mut [Arg::Val(Value::from("Вид")), Arg::Val(c.kind.clone())],
         false,
     )?;
-    let result = ex.call_method(&c.query, "Выполнить", &mut [], true)?;
+    let result = crate::run_query(ex, &c.query)?;
     let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
     let mut out = String::new();
     while matches!(

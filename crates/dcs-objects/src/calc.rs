@@ -11,6 +11,125 @@ pub(crate) fn untyped(ex: &mut Execution, t: &Value) -> CallResult<bool> {
     Ok(matches!(n, Value::Number(n) if n.is_zero()))
 }
 
+pub(crate) fn prepared(ex: &mut Execution, expr: &str) -> CallResult<String> {
+    let mut out = String::new();
+    let mut now = None;
+    let mut rest = expr;
+    while let Some(c) = rest.chars().next() {
+        if c == '"' {
+            let end = string_end(rest);
+            let (lit, tail) = rest.split_at(end);
+            let word = lit.trim_matches('"');
+            let unit = UNITS.iter().any(|u| fold(u) == fold(word))
+                && out.trim_end().ends_with(',')
+                && innermost_function(&out)
+                    .is_some_and(|f| DATES.iter().any(|d| fold(d) == fold(f)));
+            out.push_str(if unit { word } else { lit });
+            rest = tail;
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let end = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                .unwrap_or(rest.len());
+            let (word, tail) = rest.split_at(end);
+            let call = tail.trim_start().strip_prefix('(').map(str::trim_start);
+            let after = call.and_then(|t| t.strip_prefix(')'));
+            let today = ["ТекущаяДата", "CurrentDate"]
+                .iter()
+                .any(|n| fold(n) == fold(word));
+            if let (true, Some(after)) = (today, after) {
+                let d = match &now {
+                    Some(d) => String::clone(d),
+                    None => {
+                        let v = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
+                        let f = Value::from("ДФ='yyyy, M, d, H, m, s'");
+                        let args = &mut [bsl_vm::Arg::Val(v), bsl_vm::Arg::Val(f)];
+                        let t = ex.call_global("Формат", args)?;
+                        format!("ДАТАВРЕМЯ({})", ex.present(&t)?.to_string_lossy())
+                    }
+                };
+                out.push_str(&d);
+                now = Some(d);
+                rest = after;
+                continue;
+            }
+            out.push_str(word);
+            rest = tail;
+            continue;
+        }
+        out.push(c);
+        rest = rest.get(c.len_utf8()..).unwrap_or_default();
+    }
+    Ok(out)
+}
+
+const DATES: [&str; 8] = [
+    "РазностьДат",
+    "DateDiff",
+    "ДобавитьКДате",
+    "DateAdd",
+    "НачалоПериода",
+    "BeginOfPeriod",
+    "КонецПериода",
+    "EndOfPeriod",
+];
+const UNITS: [&str; 14] = [
+    "Секунда",
+    "Second",
+    "Минута",
+    "Minute",
+    "Час",
+    "Hour",
+    "День",
+    "Day",
+    "Месяц",
+    "Month",
+    "Квартал",
+    "Quarter",
+    "Год",
+    "Year",
+];
+
+fn string_end(s: &str) -> usize {
+    let mut chars = s.char_indices().skip(1).peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '"' {
+            match chars.peek() {
+                Some((_, '"')) => {
+                    chars.next();
+                }
+                _ => return i + 1,
+            }
+        }
+    }
+    s.len()
+}
+
+fn innermost_function(text: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' if depth == 0 => {
+                let head = text.get(..i)?.trim_end();
+                let at = head
+                    .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .map_or(0, |j| {
+                        j + head
+                            .get(j..)
+                            .and_then(|t| t.chars().next())
+                            .map_or(1, char::len_utf8)
+                    });
+                return head.get(at..);
+            }
+            '(' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(crate) fn chosen(expr: &str, equal: &dyn Fn(&str, &str) -> Option<bool>) -> String {
     let whole = || expr.to_string();
     let Ok((text, e)) = parsed(expr) else {
@@ -189,6 +308,21 @@ fn walk(e: &ast::Expr, f: &mut dyn FnMut(&ast::Path) -> Result<(), String>) -> R
             }
             Ok(())
         }
+        K::Func {
+            func:
+                query_syntax::kw::Func::DateDiff
+                | query_syntax::kw::Func::DateAdd
+                | query_syntax::kw::Func::BeginOfPeriod
+                | query_syntax::kw::Func::EndOfPeriod,
+            distinct: None,
+            args: ast::FuncArgs::List(args),
+            ..
+        } => {
+            for a in args.iter().filter(|a| !of_unit(a)) {
+                walk(a, f)?;
+            }
+            Ok(())
+        }
         K::Func { func, .. } => Err(format!("функция {func:?}")),
         K::In { .. } => Err("В".into()),
         K::Between { .. } => Err("МЕЖДУ".into()),
@@ -196,7 +330,22 @@ fn walk(e: &ast::Expr, f: &mut dyn FnMut(&ast::Path) -> Result<(), String>) -> R
         K::Refs { .. } => Err("ССЫЛКА".into()),
         K::Cast { .. } => Err("ВЫРАЗИТЬ".into()),
         K::TypeOf { .. } => Err("ТИП".into()),
-        K::DateTime { .. } => Err("ДАТАВРЕМЯ".into()),
+        K::DateTime { args, .. } => {
+            for a in args {
+                walk(a, f)?;
+            }
+            Ok(())
+        }
         K::Deref { .. } | K::Tuple(_) | K::Dcs(_) => Err("вид выражения".into()),
+    }
+}
+
+fn of_unit(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ast::ExprKind::Path(p) => match p.parts.as_slice() {
+            [one] => UNITS.iter().any(|u| fold(u) == fold(&one.text)),
+            _ => false,
+        },
+        _ => false,
     }
 }

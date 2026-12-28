@@ -11,6 +11,7 @@ pub struct EventPlan {
     pub chain: FormEventChain,
     pub page: Option<(i64, String)>,
     pub text: Option<String>,
+    pub column: Option<String>,
 }
 
 fn names_event(ev: &str, id: &str, en: Option<&str>, ru: Option<&str>) -> bool {
@@ -55,6 +56,9 @@ impl FormRun {
         let h = match found.first().copied() {
             Some(one) => one,
             None => {
+                if let Some(plan) = self.selection_in_column(item, ev, page, text) {
+                    return plan;
+                }
                 let events: Vec<&str> = handlers.iter().map(|h| h.event_name()).collect();
                 return Err(refused(format!(
                     "--event {target}: {whose} has no handler of the event {ev}; its events with handlers: {}",
@@ -173,6 +177,37 @@ impl FormRun {
             chain,
             page,
             text,
+            column: None,
         })
+    }
+
+    fn selection_in_column(
+        &self,
+        item: Option<&str>,
+        ev: &str,
+        page: Option<&str>,
+        text: Option<&str>,
+    ) -> Option<Result<EventPlan, FormError>> {
+        let (table, column) = item?.rsplit_once('.')?;
+        let table = self.find_item(table.trim())?;
+        let column = self
+            .find_item(&format!("{}{}", table.name, column.trim()))
+            .or_else(|| self.find_item(column.trim()))?;
+        let mut up = column.parent;
+        while up != Some(table.id) {
+            up = self.item(up?)?.parent;
+        }
+        self.view.handlers.iter().find(|h| {
+            h.item.as_deref().is_some_and(|n| same_name(n, &table.name))
+                && h.event_en == Some("Selection")
+                && names_event(ev, &h.event_id, h.event_en, h.event)
+        })?;
+        Some(
+            self.event_plan(&format!("{}.{ev}", table.name), page, text)
+                .map(|plan| EventPlan {
+                    column: Some(column.name.clone()),
+                    ..plan
+                }),
+        )
     }
 }

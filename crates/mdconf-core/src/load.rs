@@ -71,6 +71,8 @@ pub struct LoadOptions {
     pub meter: Option<std::sync::Arc<dyn LoadMeter>>,
     pub objects: Option<ObjectFilter>,
     pub restore_modules: Option<std::sync::Arc<dyn ModuleRestorer>>,
+    pub check_form_translation: bool,
+    pub peek_helps: bool,
 }
 
 impl std::fmt::Debug for LoadOptions {
@@ -86,6 +88,8 @@ impl std::fmt::Debug for LoadOptions {
                 "restore_modules",
                 &self.restore_modules.as_ref().map(|_| "ModuleRestorer"),
             )
+            .field("check_form_translation", &self.check_form_translation)
+            .field("peek_helps", &self.peek_helps)
             .finish()
     }
 }
@@ -100,6 +104,8 @@ impl Default for LoadOptions {
             meter: None,
             objects: None,
             restore_modules: None,
+            check_form_translation: true,
+            peek_helps: false,
         }
     }
 }
@@ -266,7 +272,8 @@ pub(crate) fn load_with(
         "codec stages {uncovered:?} requested but not run"
     );
     let _phase = phase(Phase::Inventory);
-    let entries = Entries::with_meter(src, opts.meter.clone())?;
+    let mut entries = Entries::with_meter(src, opts.meter.clone())?;
+    entries.set_peeks(opts.peek_helps);
     let (format, compat) = configuration_version(&entries)?;
     let resource = mdschema::for_format(format)?;
     load_selected(entries, opts, runner, stages, resource, compat)

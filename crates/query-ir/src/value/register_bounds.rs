@@ -22,7 +22,7 @@ pub enum Bnd {
 fn point_of(v: &QValue) -> Option<Point> {
     match v {
         QValue::Date(d) if *d != BslDate::EMPTY => Some(Point::Date(*d)),
-        QValue::PointInTime(m) if m.date != BslDate::EMPTY => Some(match m.reference {
+        QValue::PointInTime(m) if m.date != BslDate::EMPTY => Some(match m.recorder() {
             Some(r) => Point::Moment(m.date, r),
             None => Point::Date(m.date),
         }),

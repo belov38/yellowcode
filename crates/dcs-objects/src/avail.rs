@@ -92,6 +92,37 @@ fn shape(ex: &mut Execution, set: &Node) -> CallResult<query::DcsQueryShape> {
     shape_of(ex, &text(set, "Name"), &text(set, "Query"))
 }
 
+pub struct ListColumn {
+    pub name: String,
+    pub off: bool,
+    pub types: Vec<String>,
+}
+
+pub fn query_columns(ex: &mut Execution, text: &str) -> Option<Vec<ListColumn>> {
+    let s = shape_of(ex, "", text).ok()?;
+    let types = ex.runtime().types();
+    let named = |v: &Value| match bsl_stdlib::type_description_of(v) {
+        Some(td) => (td.types().iter())
+            .map(|t| {
+                types
+                    .name(*t, platform_catalog::messages::Lang::En)
+                    .to_string()
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let columns = s
+        .columns
+        .iter()
+        .zip(&s.off)
+        .map(|((name, ty), off)| ListColumn {
+            name: name.clone(),
+            off: *off,
+            types: named(ty),
+        });
+    Some(columns.collect())
+}
+
 fn shape_of(ex: &mut Execution, name: &str, query: &str) -> CallResult<query::DcsQueryShape> {
     let q = ex.construct_by_name("Запрос", &mut []).map_err(|_| {
         refuse(&format!(
@@ -1070,6 +1101,7 @@ fn column_title(
     path: &str,
 ) -> CallResult<String> {
     if let Some((i, column)) = columns.first()
+        && fold(column) == fold(path)
         && let Some(set) = sets.get(*i)
         && let Some(t) = crate::detail::synonym(ex, &text(set, "Query"), column)?
     {
@@ -1145,7 +1177,7 @@ fn child_field(
     let synonym = ex.get_member(&a, "Синоним")?;
     let synonym = ex.present(&synonym)?.to_string_lossy();
     let synonym = if synonym.is_empty() {
-        crate::quick::title_of_name(&own_name)
+        own_name.clone()
     } else {
         synonym
     };
@@ -1230,7 +1262,7 @@ fn attribute_of(
     let synonym = ex.get_member(&a, "Синоним")?;
     let synonym = ex.present(&synonym)?.to_string_lossy();
     let synonym = if synonym.is_empty() {
-        crate::quick::title_of_name(&own_name)
+        own_name.clone()
     } else {
         synonym
     };

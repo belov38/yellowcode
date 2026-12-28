@@ -14,6 +14,7 @@ pub use data_param::form_data_of_call_param;
 mod choice;
 mod choice_list;
 mod choice_rebuild;
+mod closed_columns;
 pub mod cmi;
 mod command_layout;
 mod compose;
@@ -26,13 +27,16 @@ mod data_param;
 mod dcs;
 pub mod descr;
 mod details;
-mod dlist;
+pub(crate) mod dlist;
 mod dlist_names;
+mod dlist_order;
 pub(crate) mod elements;
+mod errinfo;
 pub mod extmd;
 pub mod files;
 pub(crate) mod fo;
 mod form_choice;
+mod forms_token;
 mod generated;
 pub mod gsearch;
 mod hierarchy;
@@ -58,6 +62,7 @@ pub(crate) mod report_form;
 pub(crate) mod rights;
 mod rows;
 pub mod session;
+mod synch_items;
 pub(crate) mod sysform;
 pub(crate) mod sysform_allfunc;
 pub(crate) mod sysform_dcs_dialogs;
@@ -84,17 +89,14 @@ pub mod wire;
 mod xml;
 
 pub(crate) fn exc_text(e: &bsl_vm::Exception) -> String {
-    match e {
-        bsl_vm::Exception::Catchable(i) => {
-            let mut t = i.description.to_string_lossy();
-            let mut c = i.cause.clone();
-            while let Some(x) = c {
-                t.push_str(" <- ");
-                t.push_str(&x.description.to_string_lossy());
-                c = x.cause.clone();
-            }
-            t
-        }
-        bsl_vm::Exception::Fatal(f) => format!("fatal: {f:?}"),
+    let (mut t, mut c) = match e {
+        bsl_vm::Exception::Catchable(i) => (i.description.to_string_lossy(), i.cause.clone()),
+        bsl_vm::Exception::Fatal(f) => (f.text.to_string(), f.cause.clone()),
+    };
+    while let Some(x) = c {
+        t.push_str(" <- ");
+        t.push_str(&x.description.to_string_lossy());
+        c = x.cause.clone();
     }
+    t
 }

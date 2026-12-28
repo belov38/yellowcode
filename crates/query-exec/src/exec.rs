@@ -199,10 +199,15 @@ fn charge_legacy_sets(r: &query_ir::RelL, cx: &mut Cx<'_>) -> Result<(), ExecErr
                 exprs(keys.iter().map(|(k, _)| k), b);
             }
             RelL::Union { parts, .. } => parts.iter().for_each(|p| rel(p, b)),
-            RelL::HierarchyClosure { seeds, .. } => match seeds {
-                query_ir::HierSeeds::Values(v) => exprs(v, b),
-                query_ir::HierSeeds::Rel(r) => rel(r, b),
-            },
+            RelL::HierarchyClosure {
+                seeds, policies, ..
+            } => {
+                match seeds {
+                    query_ir::HierSeeds::Values(v) => exprs(v, b),
+                    query_ir::HierSeeds::Rel(r) => rel(r, b),
+                }
+                (policies.iter().flat_map(|p| &p.visible)).for_each(|r| rel(r, b));
+            }
             RelL::SemiJoin { input, l, q, .. } => {
                 rel(input, b);
                 exprs(l, b);

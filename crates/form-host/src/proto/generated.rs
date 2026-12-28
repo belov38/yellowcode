@@ -320,7 +320,7 @@ pub(crate) fn catalog_common_attrs<'a>(
     let full = format!("{}.{}", object.kind.as_str(), object.name);
     cfg.objects
         .iter()
-        .filter(|o| o.kind == MdKind::CommonAttribute && common_applies(o, &full))
+        .filter(|o| o.kind == MdKind::CommonAttribute && appobj::common_applies(o, &full))
         .filter(|ca| {
             let is_sep =
                 matches!(ca.prop("DataSeparation"), Some(Value::Text(t)) if t == "Separate");
@@ -366,30 +366,6 @@ fn catalog_list_refusal(cfg: &Configuration, object: &MdObject, kind: GenKind) -
         ));
     }
     None
-}
-
-fn common_applies(ca: &MdObject, full: &str) -> bool {
-    let auto = !matches!(ca.prop("AutoUse"), Some(Value::Text(t)) if t != "Use");
-    let Some(Value::Xml(content)) = ca.prop("Content") else {
-        return auto;
-    };
-    for item in content.children.iter().filter(|c| c.name == "xr:Item") {
-        let part = |name: &str| {
-            item.children
-                .iter()
-                .find(|c| c.name == name)
-                .and_then(|c| c.text.as_deref())
-        };
-        if part("xr:Metadata") != Some(full) {
-            continue;
-        }
-        return match part("xr:Use") {
-            Some("Use") => true,
-            Some("DontUse") => false,
-            _ => auto,
-        };
-    }
-    auto
 }
 
 fn object_refusal(object: &MdObject, kind: GenKind) -> Option<String> {

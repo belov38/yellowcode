@@ -31,6 +31,7 @@ pub(crate) struct Computed {
     pub hier: Option<crate::hier::Computed>,
     pub group: Option<crate::group::Computed>,
     pub scales: Vec<u32>,
+    pub parts: Vec<crate::group::Computed>,
 }
 
 pub(crate) struct Processor {
@@ -136,6 +137,28 @@ impl HostObject for Processor {
                     hier: None,
                     group: None,
                     scales: Vec::new(),
+                    parts: Vec::new(),
+                }),
+            ));
+            return Ok(Value::Undefined);
+        }
+        if !t.plan.parts.is_empty() {
+            let parts = crate::parts::compute(ex, &t.plan.parts)?;
+            *self.state.borrow_mut() = Some((
+                template.clone(),
+                Rc::new(Computed {
+                    charts: Vec::new(),
+                    series: Vec::new(),
+                    details,
+                    records: None,
+                    table: None,
+                    detail: None,
+                    pivot: None,
+                    grid: None,
+                    hier: None,
+                    group: None,
+                    scales: Vec::new(),
+                    parts,
                 }),
             ));
             return Ok(Value::Undefined);
@@ -156,6 +179,7 @@ impl HostObject for Processor {
                     hier: None,
                     group: None,
                     scales: Vec::new(),
+                    parts: Vec::new(),
                 }),
             ));
             return Ok(Value::Undefined);
@@ -176,6 +200,7 @@ impl HostObject for Processor {
                     hier: Some(hier),
                     group: None,
                     scales: Vec::new(),
+                    parts: Vec::new(),
                 }),
             ));
             return Ok(Value::Undefined);
@@ -196,6 +221,7 @@ impl HostObject for Processor {
                     hier: None,
                     group: Some(group),
                     scales: Vec::new(),
+                    parts: Vec::new(),
                 }),
             ));
             return Ok(Value::Undefined);
@@ -216,6 +242,7 @@ impl HostObject for Processor {
                     hier: None,
                     group: None,
                     scales: Vec::new(),
+                    parts: Vec::new(),
                 }),
             ));
             return Ok(Value::Undefined);
@@ -250,6 +277,7 @@ impl HostObject for Processor {
                 hier: None,
                 group: None,
                 scales,
+                parts: Vec::new(),
             }),
         ));
         Ok(Value::Undefined)
@@ -270,7 +298,7 @@ pub(crate) fn execute(ex: &mut Execution, plan: &Plan) -> CallResult<Value> {
             false,
         )?;
     }
-    Ok(ex.call_method(&q, "Выполнить", &mut [], true)?)
+    Ok(crate::run_query(ex, &q)?)
 }
 
 type Charts = (Vec<Vec<Point>>, Vec<Option<(Value, String)>>, Vec<u32>);

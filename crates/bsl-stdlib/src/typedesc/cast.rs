@@ -157,7 +157,7 @@ fn convert(ex: &mut Execution, t: TypeId, v: &Value) -> Result<Option<Value>, Ex
             }
         }
         (TypeId::DATE, Value::String(s)) => {
-            bsl_intl::calendar::date_from_digits(bsl_lib::trim::trim(s.units()))
+            bsl_intl::parse_date::date_from_string(s.units(), crate::bind::session_locale(ex))
                 .ok()
                 .map(Value::Date)
         }

@@ -143,6 +143,7 @@ pub struct DumpReport {
     pub users: u64,
     pub tables: usize,
     pub rows: u64,
+    pub updates_refused: Option<String>,
 }
 
 fn bad(context: &str, reason: &str) -> Error {
@@ -497,14 +498,17 @@ impl EntrySource for BoundedConfig<'_> {
     }
 }
 
-fn configuration_in(txn: &ReadTxn, profile: LoadProfile) -> Result<Option<mdconf::Configuration>> {
-    let source = match ConfigTxnSource::read(txn, "CONFIG") {
-        Ok(source) => source,
-        Err(Error::Engine(e)) if absent(&e) => return Ok(None),
+fn configuration_in(
+    txn: &ReadTxn,
+    profile: LoadProfile,
+) -> Result<(Option<mdconf::Configuration>, Option<String>)> {
+    let (source, refused) = match ConfigTxnSource::read_or_stored(txn, "CONFIG") {
+        Ok(read) => read,
+        Err(Error::Engine(e)) if absent(&e) => return Ok((None, None)),
         Err(e) => return Err(e),
     };
     if source.is_empty() {
-        return Ok(None);
+        return Ok((None, refused));
     }
     mdconf::Configuration::load(
         &BoundedConfig(source),
@@ -514,7 +518,7 @@ fn configuration_in(txn: &ReadTxn, profile: LoadProfile) -> Result<Option<mdconf
             ..Default::default()
         },
     )
-    .map(Some)
+    .map(|configuration| (Some(configuration), refused))
     .map_err(|source| Error::ConfigTable {
         table: "CONFIG".into(),
         source,
@@ -522,6 +526,7 @@ fn configuration_in(txn: &ReadTxn, profile: LoadProfile) -> Result<Option<mdconf
 }
 
 struct SnapshotMetadata {
+    updates_refused: Option<String>,
     schema: LogicalSchema,
     compatibility: u32,
     use_mvcc: bool,
@@ -539,7 +544,7 @@ impl SnapshotMetadata {
             UsersSelection::Explicit(_) => LoadProfile::Query,
             UsersSelection::Auto(_) => LoadProfile::Full,
         };
-        let configuration = configuration_in(txn, profile)?;
+        let (configuration, updates_refused) = configuration_in(txn, profile)?;
         let users = match selection {
             UsersSelection::Explicit(users) => users,
             UsersSelection::Auto(profile) => auto_users_layout(configuration.as_ref(), profile)?,
@@ -581,6 +586,7 @@ impl SnapshotMetadata {
             Err(e) => return Err(e.into()),
         }
         Ok(Self {
+            updates_refused,
             schema,
             compatibility,
             use_mvcc: use_mvcc(configuration.as_ref()),
@@ -1001,7 +1007,10 @@ fn write_dt_selected(
         "UseMVCC",
         &BinNode::Atom(Atom::int(i128::from(metadata.use_mvcc))),
     )?;
-    let mut report = DumpReport::default();
+    let mut report = DumpReport {
+        updates_refused: metadata.updates_refused.clone(),
+        ..DumpReport::default()
+    };
     for (name, files) in FOLDERS.into_iter().zip(folders) {
         report.files += write_folder(txn, &mut writer, name, files)?;
     }

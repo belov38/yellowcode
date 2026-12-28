@@ -23,7 +23,9 @@ fn catalog_type(name: &str) -> Result<TypeIdx, HostError> {
 }
 
 fn filter_columns(core: &SetCore, cols: &[Column]) -> Vec<usize> {
-    let subordinate = core.def().behavior.write_mode == Some(InfoRegWriteMode::RecorderSubordinate);
+    let sequence = core.def().kind == crate::model::ObjKind::Sequence;
+    let subordinate =
+        sequence || core.def().behavior.write_mode == Some(InfoRegWriteMode::RecorderSubordinate);
     cols.iter()
         .enumerate()
         .filter(|(_, c)| {
@@ -31,7 +33,7 @@ fn filter_columns(core: &SetCore, cols: &[Column]) -> Vec<usize> {
                 return false;
             };
             if matches!(c.source, super::Source::Separator(_)) {
-                return !subordinate;
+                return sequence || !subordinate;
             }
             if subordinate {
                 f.std == Some(StdAttr::Recorder)

@@ -229,6 +229,16 @@ impl FileBase {
         )
     }
 
+    pub fn configuration_warning(&self) -> Option<String> {
+        self.base.warnings().iter().find_map(|w| match w {
+            infobase::Warning::UnlistedUpdates(files) => Some(format!(
+                "в базе остались копии динамических обновлений без записи о них, файлов с отличиями: {files}; читается \
+                 конфигурация без этих копий, как в 1С, она может быть старой"
+            )),
+            _ => None,
+        })
+    }
+
     pub fn user_rows(&self) -> UserRows {
         UserRows(Arc::clone(&self.base))
     }

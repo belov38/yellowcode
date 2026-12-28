@@ -83,7 +83,8 @@ fn resolve<'a>(
 ) -> Result<'a, Resolved<'a>> {
     let r = list(node)?;
     let id = r.get(1).ok_or_else(bad)?.text().and_then(Guid::parse);
-    let standard = r.get(2).ok_or_else(bad)?.text() == Some("1");
+    let form = r.get(2).ok_or_else(bad)?.text();
+    let standard = form == Some("1");
     let id = id.ok_or(Error::Semantic("unresolved_object", None))?;
     let cfg = text(index.memory_budget(), &["Configuration.", &settings.name])?;
     let owner = if id == index.cfg_id {
@@ -95,7 +96,13 @@ fn resolve<'a>(
             .map(|n| n.as_str())
             .ok_or(Error::Semantic("unresolved_object", None))?
     };
-    let (target, name) = if standard {
+    let (target, name) = if form == Some("2") {
+        let (sid, attr) = crate::parts::rights::part_attribute(r);
+        (
+            RightTarget::StandardAttribute { owner: id, id: sid },
+            text(index.memory_budget(), &[owner, ".", &attr])?,
+        )
+    } else if standard {
         let kind = if owner.split('.').count() >= 4 {
             owner.rsplit('.').nth(1)
         } else {

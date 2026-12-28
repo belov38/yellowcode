@@ -167,8 +167,24 @@ pub(crate) fn configured_storage<'c>(
     cfg: &'c md_model::Configuration,
     prop: &str,
 ) -> Option<&'c md_model::MdObject> {
-    let Some(md_model::Value::Ref(r)) = cfg.props.iter().find(|p| p.name == prop).map(|p| &p.value)
-    else {
+    storage_named(
+        cfg,
+        cfg.props.iter().find(|p| p.name == prop).map(|p| &p.value),
+    )
+}
+
+pub(crate) fn variants_storage<'c>(
+    cfg: &'c md_model::Configuration,
+    report: &md_model::MdObject,
+) -> Option<&'c md_model::MdObject> {
+    storage_named(cfg, report.prop("VariantsStorage"))
+}
+
+fn storage_named<'c>(
+    cfg: &'c md_model::Configuration,
+    v: Option<&md_model::Value>,
+) -> Option<&'c md_model::MdObject> {
+    let Some(md_model::Value::Ref(r)) = v else {
         return None;
     };
     let mut storages = cfg
@@ -208,26 +224,40 @@ const VARIANT_FORMS: [(u32, &str, [&str; 2]); 2] = [
 pub(crate) fn variants_form(
     cfg: &md_model::Configuration,
     key: &str,
-) -> Option<(String, [&'static str; 2])> {
+) -> Option<(String, Option<[&'static str; 2]>)> {
     let rest = key.strip_prefix("urn:form:md:")?;
     let (kind, id) = rest.split_once(':')?;
     let kind: u32 = kind.parse().ok()?;
+    let named = |storage: &md_model::MdObject, prop: &str| {
+        let md_model::Value::Ref(r) = storage.prop(prop)? else {
+            return None;
+        };
+        let form = storage.forms.iter().find(|f| {
+            f.kind == md_model::SubKind::Form
+                && (r.id == Some(f.id) || r.name.ends_with(&format!(".{}", f.name)))
+        })?;
+        Some(format!(
+            "ХранилищеНастроек.{}.Форма.{}",
+            storage.name, form.name
+        ))
+    };
+    if let Some(prop) = match kind {
+        10 => Some("DefaultLoadForm"),
+        11 => Some("DefaultSaveForm"),
+        _ => None,
+    } {
+        let storage = cfg.objects.iter().find(|o| {
+            o.kind == md_model::MdKind::SettingsStorage
+                && id.eq_ignore_ascii_case(&o.id.to_string())
+        })?;
+        return Some((named(storage, prop)?, None));
+    }
     if !id.eq_ignore_ascii_case(&cfg.id.to_string()) {
         return None;
     }
     let (_, prop, names) = VARIANT_FORMS.iter().find(|(k, _, _)| *k == kind)?;
     let storage = configured_storage(cfg, "ReportsVariantsStorage")?;
-    let md_model::Value::Ref(r) = storage.prop(prop)? else {
-        return None;
-    };
-    let form = storage.forms.iter().find(|f| {
-        f.kind == md_model::SubKind::Form
-            && (r.id == Some(f.id) || r.name.ends_with(&format!(".{}", f.name)))
-    })?;
-    Some((
-        format!("ХранилищеНастроек.{}.Форма.{}", storage.name, form.name),
-        *names,
-    ))
+    Some((named(storage, prop)?, Some(*names)))
 }
 
 pub(crate) struct Param<'a> {
@@ -613,6 +643,7 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
             }],
             collections: Vec::new(),
             trees: Vec::new(),
+            modes: Default::default(),
         }
         .into(),
         lists: Vec::new(),

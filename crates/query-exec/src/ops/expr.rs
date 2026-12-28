@@ -23,14 +23,7 @@ pub fn eval<'a>(e: &PExpr, row: &[QValue], cx: &Cx<'a>) -> R<QValue> {
             .get(usize::from(*i))
             .cloned()
             .ok_or_else(|| fatal("column out of range"))?,
-        PExpr::Outer { depth, col } => cx
-            .outer
-            .len()
-            .checked_sub(usize::from(*depth))
-            .and_then(|i| cx.outer.get(i))
-            .and_then(|r| r.get(usize::from(*col)))
-            .cloned()
-            .ok_or_else(|| fatal("outer column out of range"))?,
+        PExpr::Outer { depth, col } => cx.outer_value(*depth, *col)?.clone(),
         PExpr::Lit(v) => v.clone(),
         PExpr::RecordInInterval {
             period,

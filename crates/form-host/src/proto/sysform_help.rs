@@ -1111,6 +1111,7 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
             }],
             collections: Vec::new(),
             trees: Vec::new(),
+            modes: Default::default(),
         }
         .into(),
         lists: Vec::new(),

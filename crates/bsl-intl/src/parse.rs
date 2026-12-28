@@ -8,7 +8,7 @@ fn bad() -> LibError {
     LibError::new(msg::CONVERT_2NUMERIC)
 }
 
-fn is_space(u: u16) -> bool {
+pub(crate) fn is_space(u: u16) -> bool {
     matches!(
         u,
         0x09..=0x0D

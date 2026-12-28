@@ -4,8 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use onecd::{
-    Database, FieldType, FileStorage, Format, Locking, OpenOptions, ReadTxn, RecordLayout, Storage,
-    TableDescr, VerifyOptions, VerifyReport,
+    BlobRef, BlobVal, Database, FieldType, FileStorage, Format, Locking, OpenOptions, ReadTxn,
+    RecordLayout, Storage, TableDescr, Value, VerifyOptions, VerifyReport,
 };
 
 use crate::restore::{self, DATABASE_NAME, LOCK_NAME, STAGING_PREFIX};
@@ -360,9 +360,82 @@ fn compare(source: &FileStorage, copy: &FileStorage, changed: u64) -> Result<(),
     Ok(())
 }
 
+fn unlimited_value(value: &Value) -> Option<BlobRef> {
+    match value {
+        Value::Image(BlobVal::Ref(at))
+        | Value::NText(BlobVal::Ref(at))
+        | Value::Text(BlobVal::Ref(at)) => Some(*at),
+        _ => None,
+    }
+}
+
+fn same_rows(source: &Database, copy: &Database, written: &[String]) -> Result<(), RepairError> {
+    let (a, b) = (source.read(), copy.read());
+    let names = a.table_names();
+    if names != b.table_names() {
+        return Err(RepairError::Check("the tables are not the same".into()));
+    }
+    for name in names {
+        if written.iter().any(|w| w.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let differs = |row: u32| RepairError::Check(format!("row {row} of {name} was changed"));
+        let (old, new) = (a.table(&name)?, b.table(&name)?);
+        if old.num_slots() != new.num_slots() {
+            return Err(RepairError::Check(format!("the rows of {name} moved")));
+        }
+        let slots = StringSlot::of(old.descr(), old.layout());
+        let unlimited = (old.descr().fields.iter())
+            .any(|f| matches!(f.ty, FieldType::I | FieldType::NT | FieldType::T));
+        for row in 0..old.num_slots() {
+            let (mut was, now) = (old.raw_record(row)?, new.raw_record(row)?);
+            if was.first() == Some(&LIVE) {
+                for slot in slots.iter().filter(|s| s.is(&now, Fill::Blank)) {
+                    if !slot.is(&was, Fill::Zeros) {
+                        continue;
+                    }
+                    let value = slot.start..slot.end;
+                    for (i, byte) in was
+                        .iter_mut()
+                        .skip(value.start)
+                        .take(value.len())
+                        .enumerate()
+                    {
+                        *byte = Fill::Blank.byte(i, slot.text);
+                    }
+                }
+            }
+            if was != now {
+                return Err(differs(row));
+            }
+            if !unlimited || row == 0 || was.first() != Some(&LIVE) {
+                continue;
+            }
+            let (Some(x), Some(y)) = (old.get(row)?, new.get(row)?) else {
+                return Err(differs(row));
+            };
+            for pair in x.iter().zip(&y) {
+                let (Some(x), Some(y)) = (unlimited_value(pair.0), unlimited_value(pair.1)) else {
+                    continue;
+                };
+                if old.blob_bytes(x)? != new.blob_bytes(y)? {
+                    return Err(differs(row));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub trait Totals {
+    fn find(&mut self, database: &Path) -> Result<u64, String>;
+    fn repair(&mut self, copy: &Path) -> Result<Vec<String>, String>;
+}
+
 pub fn repair(
     source: &Path,
     output: &Path,
+    totals: &mut dyn Totals,
     stage: &mut dyn FnMut(Stage),
 ) -> Result<ZeroedNulls, RepairError> {
     match fs::symlink_metadata(output) {
@@ -385,7 +458,8 @@ pub fn repair(
         });
     }
     let found = find(&db)?;
-    if found.is_empty() {
+    let wrong = totals.find(source).map_err(RepairError::Check)?;
+    if found.is_empty() && wrong == 0 {
         return Ok(found);
     }
 
@@ -425,6 +499,26 @@ pub fn repair(
         return Err(RepairError::Check("NULL strings are left as zeros".into()));
     }
     drop(repaired);
+    if wrong > 0 {
+        let written = totals.repair(&copy).map_err(RepairError::Check)?;
+        let repaired = open_with(&copy, Locking::None)?;
+        same_rows(&db, &repaired, &written)?;
+        if let Some(first) = verify(&repaired)?.violations.first() {
+            return Err(RepairError::Check(format!("after the totals: {first}")));
+        }
+        if !find(&repaired)?.is_empty() {
+            return Err(RepairError::Check(
+                "the totals brought NULL strings as zeros".into(),
+            ));
+        }
+        drop(repaired);
+        if totals.find(&copy).map_err(RepairError::Check)? != 0 {
+            return Err(RepairError::Check(
+                "the totals are left as they were".into(),
+            ));
+        }
+    }
+    File::options().write(true).open(&copy)?.sync_all()?;
     if stamp()? != before {
         return Err(RepairError::SourceChanged);
     }

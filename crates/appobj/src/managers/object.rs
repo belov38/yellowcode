@@ -497,7 +497,12 @@ impl HostObject for ObjMgr {
                 crate::write::admit_insert(ex, &self.app, self.obj, "СоздатьУзел")?;
                 crate::objects::create_node(ex, &self.app, self.obj)
             }
-            "СоздатьНаборЗаписей" if self.kind() == ObjKind::InformationRegister => {
+            "СоздатьНаборЗаписей"
+                if matches!(
+                    self.kind(),
+                    ObjKind::InformationRegister | ObjKind::Sequence
+                ) =>
+            {
                 crate::recordset::create_set(ex, &self.app, self.obj)
             }
             "СоздатьКлючЗаписи" if self.kind() == ObjKind::InformationRegister => {
@@ -649,6 +654,9 @@ impl HostObject for ObjMgr {
             "Индекс" if self.is_enum() => {
                 let v = arg_value(ex, args, 0)?;
                 Ok(Value::from(enums::index_of(&self.app, self.obj, &v)?))
+            }
+            n if self.kind() == ObjKind::Sequence => {
+                crate::sequences::manager_call(ex, &self.app, self.obj, n, args)
             }
             n if crate::regread::serves(self.kind(), n) => {
                 crate::regread::manager_call(ex, &self.app, self.obj, n, args)

@@ -15,6 +15,7 @@ pub mod locale;
 pub mod locale_key;
 pub mod nstr;
 pub mod parse;
+pub mod parse_date;
 pub mod pattern;
 pub mod period;
 pub mod plural;

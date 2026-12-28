@@ -103,6 +103,9 @@ pub fn answer(
                     400,
                     super::call::list_operation_failed_with(inner, &text, &object),
                 ),
+                Err(super::call::ListOpFailed::Refused(r)) => {
+                    xml(400, super::call::list_refused(r))
+                }
                 Err(super::call::ListOpFailed::Query(e)) => done(&what, Err(e)),
             };
         }
@@ -117,6 +120,9 @@ pub fn answer(
                     400,
                     super::call::list_operation_failed_with(inner, &text, &object),
                 ),
+                Err(super::call::ListOpFailed::Refused(r)) => {
+                    xml(400, super::call::list_refused(r))
+                }
                 Err(super::call::ListOpFailed::Query(e)) => done(&what, Err(e)),
             };
         }
@@ -132,6 +138,9 @@ pub fn answer(
                     400,
                     super::call::list_operation_failed_with(inner, &text, &object),
                 ),
+                Err(super::call::ListOpFailed::Refused(r)) => {
+                    xml(400, super::call::list_refused(r))
+                }
                 Err(super::call::ListOpFailed::Query(e)) => done(&what, Err(e)),
             };
         }

@@ -19,6 +19,12 @@ clap = { version = "4", features = ["derive"] }
 memory-budget = { path = "../memory-budget" }
 bak-trace = { path = "../bak-trace" }
 yellowcode-telemetry = { path = "../yellowcode-telemetry" }
+appobj = { path = "../appobj" }
+evlog = { path = "../evlog" }
+infobase = { path = "../infobase" }
+mdconf = { path = "../mdconf" }
+onecd = { path = "../onecd", default-features = false }
+platform-catalog = { path = "../platform-catalog" }
 
 [lints.clippy]
 dbg_macro = "warn"

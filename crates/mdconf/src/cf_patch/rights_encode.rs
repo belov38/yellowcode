@@ -187,6 +187,13 @@ pub fn encode_rights_brace_with_adopted(
     rights: &Rights,
     adopted_ids: &HashSet<Guid>,
 ) -> Result<Vec<u8>> {
+    if let Some(o) = (rights.objects.iter()).find(|o| o.target.owner_of_part().is_some()) {
+        return Err(Error::Build {
+            object: o.full_name.clone(),
+            path: "rights".into(),
+            what: "a standard attribute stored with two parts is not written".into(),
+        });
+    }
     let right_guids = right_guid_map()?;
     let schema = mdschema::schema()?;
     let name_to_id: HashMap<&str, Guid> = cfg

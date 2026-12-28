@@ -105,8 +105,12 @@ fn totals_binding(q: &mut tir::Query) {
         let tir::ControlPoint::Field(field) = point else {
             continue;
         };
+        let mut columns = tir::totals_point_columns(field, &first.items);
+        let (column, other) = (columns.next(), columns.next());
+        drop(columns);
         if field.col.is_none()
-            && let Some(column) = tir::totals_point_column(field, &first.items)
+            && other.is_none()
+            && let Some(column) = column
             && let Some(item) = first.items.get(column)
         {
             field.col = Some(column);

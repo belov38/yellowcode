@@ -2856,6 +2856,37 @@ impl FormRun {
         list.descr.fields.get(i).map(|f| f.ty.clone())
     }
 
+    pub fn register_of_key(&self, f: &crate::FormField) -> Option<&str> {
+        let [id] = f.ty.ids.as_slice() else {
+            return None;
+        };
+        self.types
+            .iter()
+            .find(|t| {
+                t.kind == crate::metadata::MdKind::InformationRegister
+                    && t.type_id.eq_ignore_ascii_case(id)
+            })
+            .map(|t| t.name.as_str())
+    }
+
+    pub fn list_field_is_hidden(&self, table: i64, name: &str) -> bool {
+        let field = self
+            .lists
+            .iter()
+            .find(|l| l.table == table)
+            .and_then(|l| l.descr.fields.get(l.descr.field(name)?));
+        let Some(field) = field.filter(|f| f.service) else {
+            return false;
+        };
+        let path = self.item(table).and_then(|i| i.data_path.as_deref());
+        path.and_then(|p| self.list_used.iter().find(|(a, _)| same_name(a, p)))
+            .is_some_and(|(_, used)| {
+                !used
+                    .iter()
+                    .any(|u| same_name(u, &field.name) || same_name(u, &field.name_ru))
+            })
+    }
+
     pub fn list_dlp_doc_presentation(&self, table: i64, clsid: &str) -> Option<String> {
         let d = self.st.dd.as_ref()?;
         d.parts.iter().find_map(|p| match p {
@@ -3882,6 +3913,9 @@ impl FormRun {
         if no_auto_title(body) {
             run.view.no_auto_title = true;
         }
+        if run.opened.read_only.is_none() && described_read_only(body) {
+            run.view.read_only = true;
+        }
         if auto_save_settings(body) {
             run.view.auto_save_settings = true;
         }
@@ -3974,6 +4008,11 @@ fn form_title(body: &[u8]) -> Option<(String, bool)> {
 fn no_auto_title(body: &[u8]) -> bool {
     let text = xml::value_text(body);
     xml_tree::parse(&text).is_ok_and(|d| d.root_element().attribute("autoTitle") == Some("false"))
+}
+
+fn described_read_only(body: &[u8]) -> bool {
+    let text = xml::value_text(body);
+    xml_tree::parse(&text).is_ok_and(|d| d.root_element().attribute("readOnly") == Some("true"))
 }
 
 fn auto_save_settings(body: &[u8]) -> bool {

@@ -8,7 +8,7 @@ use crate::value::QValue;
 use ibschema::storage::TableId;
 use query_syntax::ast::BinOp;
 use query_syntax::{MsgId, QueryError, with_deep_stack};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(super) fn resolve<'s>(
@@ -410,24 +410,79 @@ fn moment_like(v: &ParamValue) -> bool {
     }
 }
 
+fn boundary_like(v: &ParamValue) -> bool {
+    let is = |x: &QValue| matches!(x, QValue::Boundary(_));
+    match v {
+        ParamValue::Value(x) => is(x),
+        ParamValue::List(xs) => xs.iter().any(is),
+        ParamValue::Table { rows, .. } => rows.iter().flatten().any(is),
+    }
+}
+
 #[derive(Default)]
 struct BoundParamUsage {
     bounds: HashSet<u16>,
-    outside: HashSet<u16>,
+    outside: HashMap<u16, u32>,
+    compared: HashSet<u16>,
 }
-fn vt_bound_expr_params(e: &Expr, in_bound: bool, out: &mut BoundParamUsage) {
-    crate::ir::visit_expr_in_place(e, false, &mut |e| match &e.kind {
-        ExprKind::Param(i) => {
-            if in_bound {
-                out.bounds.insert(*i);
-            } else {
-                out.outside.insert(*i);
+
+fn moment_operands(e: &Expr, compared: &mut Vec<u16>, tested: &mut Vec<u16>) {
+    let param = |x: &Expr| match x.kind {
+        ExprKind::Param(i) => Some(i),
+        _ => None,
+    };
+    let moment =
+        |x: &Expr| param(x).is_none() && x.ty.others.contains(&crate::types::Other::PointInTime);
+    match &e.kind {
+        ExprKind::Compare(_, l, r) => {
+            compared.extend(param(l).filter(|_| moment(r)));
+            compared.extend(param(r).filter(|_| moment(l)));
+        }
+        ExprKind::Between { l, lo, hi, .. } => {
+            if moment(l) {
+                compared.extend(param(lo).into_iter().chain(param(hi)));
+            } else if moment(lo) && moment(hi) {
+                compared.extend(param(l));
             }
         }
-        ExprKind::InQuery { q, .. } => vt_bound_params(q, out),
-        ExprKind::SectionAgg { rel, .. } => vt_bound_params(rel, out),
+        ExprKind::InList {
+            l,
+            hierarchy: false,
+            rhs,
+            ..
+        } if matches!(l.as_slice(), [x] if moment(x)) => {
+            compared.extend(rhs.iter().filter_map(param));
+        }
+        ExprKind::IsNull { l, .. } => tested.extend(param(l)),
         _ => {}
+    }
+}
+
+fn vt_bound_expr_params(e: &Expr, in_bound: bool, out: &mut BoundParamUsage) {
+    let (mut compared, mut tested) = (Vec::new(), Vec::new());
+    crate::ir::visit_expr_in_place(e, false, &mut |e| {
+        moment_operands(e, &mut compared, &mut tested);
+        match &e.kind {
+            ExprKind::Param(i) => {
+                if in_bound {
+                    out.bounds.insert(*i);
+                } else {
+                    *out.outside.entry(*i).or_default() += 1;
+                }
+            }
+            ExprKind::InQuery { q, .. } => vt_bound_params(q, out),
+            ExprKind::SectionAgg { rel, .. } => vt_bound_params(rel, out),
+            _ => {}
+        }
     });
+    if !in_bound {
+        for i in compared.iter().chain(&tested) {
+            if let Some(n) = out.outside.get_mut(i) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        out.compared.extend(compared);
+    }
 }
 fn vt_bound_params(r: &Rel, out: &mut BoundParamUsage) {
     match r {
@@ -446,7 +501,7 @@ fn vt_bound_params(r: &Rel, out: &mut BoundParamUsage) {
             }
         }
         Rel::ParamScan { param, .. } => {
-            out.outside.insert(*param);
+            *out.outside.entry(*param).or_default() += 1;
         }
         Rel::Empty | Rel::Scan { .. } | Rel::TempScan { .. } => {}
         Rel::Subquery { input, .. } | Rel::Distinct(input) | Rel::Top { input, .. } => {
@@ -523,11 +578,12 @@ fn ordinary_total_params(e: &crate::totals::TotalsExpr, out: &mut HashSet<u16>) 
 fn bind_params(stmt: &StmtS, ctx: &BindCtx<'_>, usage: &[Usage]) -> Result<Vec<PBound>, ExecError> {
     let mut out = Vec::with_capacity(stmt.params.len());
     let mut vt_bounds = BoundParamUsage::default();
+    let mut ordinary = HashSet::new();
     with_deep_stack(stmt.max_depth, || {
         vt_bound_params(&stmt.root, &mut vt_bounds);
         if let Some(totals) = &stmt.totals {
             for (e, _) in &totals.items {
-                ordinary_total_params(e, &mut vt_bounds.outside);
+                ordinary_total_params(e, &mut ordinary);
             }
             for periods in totals.points.iter().filter_map(|p| p.periods.as_ref()) {
                 for e in periods.begin.iter().chain(&periods.end) {
@@ -560,8 +616,11 @@ fn bind_params(stmt: &StmtS, ctx: &BindCtx<'_>, usage: &[Usage]) -> Result<Vec<P
             Some(None) => ParamValue::Value(QValue::Undefined),
             None => ctx.params.get(name).ok_or_else(|| not_set(name))?,
         };
+        let slot = i as u16;
         if moment_like(&v)
-            && (!vt_bounds.bounds.contains(&(i as u16)) || vt_bounds.outside.contains(&(i as u16)))
+            && (ordinary.contains(&slot)
+                || vt_bounds.outside.get(&slot).is_some_and(|n| *n > 0)
+                || (vt_bounds.compared.contains(&slot) && boundary_like(&v)))
         {
             return Err(ExecError::Later {
                 what: "МоментВремени вне параметров виртуальной таблицы",

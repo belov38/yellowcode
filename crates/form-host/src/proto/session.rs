@@ -16,7 +16,10 @@ pub(crate) const NS_XS: &str = "http://www.w3.org/2001/XMLSchema";
 pub(crate) const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 pub fn token(seed: &[u8]) -> String {
-    let h = Sha256::digest(seed);
+    hex_token(&Sha256::digest(seed))
+}
+
+pub(crate) fn hex_token(h: &[u8]) -> String {
     let mut s: String = h[..16].iter().map(|b| format!("{b:02x}")).collect();
     s.push_str("00000000");
     s
@@ -68,97 +71,7 @@ pub fn config_token(cfg: &Configuration) -> String {
     token(&seed)
 }
 
-pub fn forms_token(cfg: &Configuration) -> String {
-    let mut forms: Vec<(&String, brace::Guid)> = cfg
-        .index
-        .names
-        .iter()
-        .filter(|(_, n)| n.starts_with("CommonForm.") || n.contains(".Form."))
-        .map(|(id, n)| (n, *id))
-        .collect();
-    forms.sort();
-    let ids: Vec<brace::Guid> = forms.iter().map(|(_, id)| *id).collect();
-    let texts = form_xml_texts(cfg, &ids);
-    let mut seed = Vec::new();
-    for ((name, _), text) in forms.iter().zip(&texts) {
-        let text: &str = text.as_deref().unwrap_or_default();
-        for part in [name.as_bytes(), text.as_bytes()] {
-            seed.extend_from_slice(&(part.len() as u64).to_le_bytes());
-            seed.extend_from_slice(part);
-        }
-    }
-    for m in &cfg.modules {
-        seed.extend_from_slice(&(m.source.len() as u64).to_le_bytes());
-        seed.extend_from_slice(&m.source);
-    }
-    struct Hashing(Sha256);
-    impl std::fmt::Write for Hashing {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            self.0.update(s.as_bytes());
-            Ok(())
-        }
-    }
-    let mut h = Hashing(Sha256::new());
-    for o in &cfg.objects {
-        let parts = (
-            o.kind,
-            o.id,
-            &o.name,
-            &o.synonym,
-            &o.props,
-            &o.children,
-            &o.forms,
-            &o.modules,
-        );
-        let _ = std::fmt::Write::write_fmt(&mut h, format_args!("{parts:?}\n"));
-    }
-    seed.extend_from_slice(&h.0.finalize());
-    token(&seed)
-}
-
-fn form_xml_texts(cfg: &Configuration, ids: &[brace::Guid]) -> Vec<Option<std::sync::Arc<str>>> {
-    const MIN_PER_THREAD: usize = 16;
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(8)
-        .min(ids.len() / MIN_PER_THREAD)
-        .max(1);
-    form_xml_texts_on(cfg, ids, threads)
-}
-
-fn form_xml_texts_on(
-    cfg: &Configuration,
-    ids: &[brace::Guid],
-    threads: usize,
-) -> Vec<Option<std::sync::Arc<str>>> {
-    if threads <= 1 || ids.len() < 2 {
-        return ids
-            .iter()
-            .map(|id| super::descr::form_xml_arc(cfg, *id))
-            .collect();
-    }
-    let chunk = ids.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = ids
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .map(|id| super::descr::form_xml_arc(cfg, *id))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        let mut out = Vec::with_capacity(ids.len());
-        for handle in handles {
-            match handle.join() {
-                Ok(part) => out.extend(part),
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
-        out
-    })
-}
+pub use super::forms_token::forms_token;
 
 pub fn types_token(cfg: &Configuration) -> String {
     token(types_body(cfg).as_bytes())

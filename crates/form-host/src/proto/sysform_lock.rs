@@ -474,6 +474,7 @@ fn blocking_descr() -> Descr {
         }],
         collections: Vec::new(),
         trees: Vec::new(),
+        modes: Default::default(),
     }
 }
 
@@ -485,6 +486,7 @@ fn changed_descr() -> Descr {
         }],
         collections: Vec::new(),
         trees: Vec::new(),
+        modes: Default::default(),
     }
 }
 

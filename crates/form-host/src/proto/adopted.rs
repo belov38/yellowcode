@@ -99,6 +99,22 @@ pub(crate) fn layers(cfg: &Configuration, form_id: brace::Guid) -> Option<Arc<[A
     entry.by_form.get(&form_id).cloned()
 }
 
+pub(crate) fn all_layers(cfg: &Configuration) -> Vec<(brace::Guid, Arc<[AdoptedFormLayer]>)> {
+    let Some((key, _)) = owner_key(cfg) else {
+        return Vec::new();
+    };
+    let map = registry().read().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<_> = map
+        .get(&key)
+        .filter(|entry| entry.owner.strong_count() > 0)
+        .into_iter()
+        .flat_map(|entry| &entry.by_form)
+        .map(|(id, layers)| (*id, layers.clone()))
+        .collect();
+    out.sort_by_key(|(id, _)| *id);
+    out
+}
+
 pub(crate) fn merge_xml(cfg: &Configuration, form_id: brace::Guid, base_xml: Arc<str>) -> Arc<str> {
     let Some((key, _)) = owner_key(cfg) else {
         return base_xml;
@@ -212,6 +228,15 @@ pub(crate) fn call_type_str(call_type: u8) -> &'static str {
     }
 }
 
+fn merged_command_id(taken: &HashSet<i32>, own: Option<i32>) -> i32 {
+    match own {
+        Some(id) if id >= 1_000_000 => taken.iter().copied().max().unwrap_or(0).max(id) + 1,
+        _ => (1..)
+            .find(|n| !taken.contains(n) && Some(*n) != own)
+            .unwrap_or(i32::MAX),
+    }
+}
+
 pub(crate) fn merge_form_xml(
     base_xml: &str,
     layers: &[AdoptedFormLayer],
@@ -227,7 +252,7 @@ pub(crate) fn merge_form_xml(
     let mut max_attr_id: i32 = 0;
 
     let mut cmd_names: HashSet<String> = HashSet::new();
-    let mut max_cmd_id: i32 = 0;
+    let mut cmd_ids: HashSet<i32> = HashSet::new();
 
     let mut item_names: HashSet<String> = HashSet::new();
     let mut item_ids: HashSet<i32> = HashSet::new();
@@ -259,7 +284,7 @@ pub(crate) fn merge_form_xml(
                         cmd_names.insert(fold_name(name));
                     }
                     if let Some(id) = c.attribute("id").and_then(|s| s.parse::<i32>().ok()) {
-                        max_cmd_id = max_cmd_id.max(id);
+                        cmd_ids.insert(id);
                     }
                 }
             }
@@ -312,19 +337,20 @@ pub(crate) fn merge_form_xml(
                     }
                 }
                 "Commands" => {
-                    for c in ch
+                    let mut commands: Vec<_> = ch
                         .children()
                         .filter(|n| n.is_element() && n.tag_name().name() == "Command")
-                    {
-                        let Some(name) = c.attribute("name") else {
-                            continue;
-                        };
+                        .filter_map(|c| Some((c.attribute("name")?, c)))
+                        .collect();
+                    commands.sort_by_cached_key(|(name, _)| fold_name(name));
+                    for (name, c) in commands {
                         let folded = fold_name(name);
                         if !cmd_names.insert(folded) {
                             continue;
                         }
-                        max_cmd_id += 1;
-                        let new_id = max_cmd_id;
+                        let own = c.attribute("id").and_then(|s| s.parse::<i32>().ok());
+                        let new_id = merged_command_id(&cmd_ids, own);
+                        cmd_ids.insert(new_id);
                         let action = c
                             .children()
                             .find(|x| x.is_element() && x.tag_name().name() == "Action")

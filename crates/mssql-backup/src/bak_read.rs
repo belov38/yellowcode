@@ -31,12 +31,14 @@ pub const TYPE_BOOT: u8 = 13;
 pub const TYPE_DCM: u8 = 16;
 pub const TYPE_BCM: u8 = 17;
 
+pub const TYPE_BULK: u8 = 20;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("page map: {0}")]
     PageMap(#[from] bak_pagemap::Error),
     #[error(
-        "page {page} fails its checksum or torn-page check; that check was verified on pages of SQL Server 2014, 2022 and 2025 only, \
+        "page {page} fails its checksum or torn-page check; that check was verified on pages of SQL Server 2014, 2019, 2022 and 2025 only, \
          so on another version a good page may fail it: use --server to let SQL Server read the backup"
     )]
     Corrupt { page: u32 },

@@ -1,7 +1,7 @@
 use crate::Application;
 use crate::model::{ObjId, ObjKind, Uuid16};
 use bsl_prim::fold_name;
-use bsl_vm::HostError;
+use bsl_vm::{HostError, Value};
 use ibschema::Row;
 use ibschema::fields::{FieldValue, encode};
 use ibschema::names::StdField;
@@ -13,6 +13,24 @@ use std::ops::Bound;
 
 fn internal(text: &str) -> HostError {
     HostError::text(&format!("internal: {text}"), &format!("internal: {text}"))
+}
+
+pub fn journals_of(document: &Value) -> Vec<String> {
+    let Value::Object(o) = document else {
+        return Vec::new();
+    };
+    let Some(inst) = o.as_any().downcast_ref::<crate::objects::ObjectInstance>() else {
+        return Vec::new();
+    };
+    let app = &inst.app;
+    (app.model().config.of_kind(MdKind::DocumentJournal))
+        .filter(|md| {
+            refs(md.prop("RegisteredDocuments"))
+                .iter()
+                .any(|r| names_object(app, r, inst.obj))
+        })
+        .map(|md| md.name.clone())
+        .collect()
 }
 
 fn refusal(journal: &str, what: &str) -> HostError {

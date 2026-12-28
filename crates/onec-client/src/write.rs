@@ -1908,7 +1908,7 @@ impl<R: RandomSource> Session<R> {
         let object = object_of(answer, &data, types, asked, &mut unrecognized)?;
         if object.read_only {
             return Err(ObjectError::Change(
-                "the form is read only for the user: no right to change the object".to_string(),
+                "the form is read only: closed by the rights of the user or by the code of the form".to_string(),
             )
             .into());
         }

@@ -276,6 +276,7 @@ fn pieces(s: &mut String, n: &Names, root: Piece) {
             A(IrArg::Omitted) => s.push('_'),
             A(IrArg::Value(e)) => todo.push(E(e)),
             A(IrArg::ByRef(p)) => parts.extend([T("(ref "), P(p), T(")")]),
+            A(IrArg::Choice(e)) => parts.extend([T("(ref "), E(e), T(")")]),
             P(p) => match p {
                 Place::Local(i) => {
                     s.push_str(&format!("(local {})", slot_name(n.slots, *i, "$")));

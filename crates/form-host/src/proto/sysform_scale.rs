@@ -233,6 +233,7 @@ fn descr() -> Descr {
         }],
         collections: Vec::new(),
         trees: Vec::new(),
+        modes: Default::default(),
     }
 }
 

@@ -7,8 +7,8 @@ use crate::{
 
 pub const SECTOR: usize = 512;
 pub const MAX_BLOCK_BYTES: usize = 1 << 20;
-pub const MAX_WINDOW_BYTES: u64 = 512 << 20;
-pub const MAX_RECORDS: u64 = 20_000_000;
+pub const MAX_WINDOW_BYTES: u64 = 64 << 30;
+pub const MAX_RECORDS: u64 = 1_000_000_000;
 const READ_CHUNK: usize = 64 * 1024;
 const FIRST_SECTOR: u8 = 0x10;
 const LAST_SECTOR: u8 = 0x08;
@@ -125,7 +125,7 @@ macro_rules! byte_table {
 }
 
 byte_table! {
-    Operation, 35, [
+    Operation, 36, [
         (FormatPage, 1, "LOP_FORMAT_PAGE"),
         (InsertRows, 2, "LOP_INSERT_ROWS"),
         (DeleteRows, 3, "LOP_DELETE_ROWS"),
@@ -141,6 +141,7 @@ byte_table! {
         (CountDelta, 18, "LOP_COUNT_DELTA"),
         (RootChange, 19, "LOP_ROOT_CHANGE"),
         (InSysXact, 22, "LOP_INSYSXACT"),
+        (ResetVersionInfo, 126, "LOP_RESET_VERSION_INFO"),
         (BeginXact, 128, "LOP_BEGIN_XACT"),
         (CommitXact, 129, "LOP_COMMIT_XACT"),
         (AbortXact, 130, "LOP_ABORT_XACT"),
@@ -165,7 +166,7 @@ byte_table! {
 }
 
 byte_table! {
-    Context, 21, [
+    Context, 23, [
         (Null, 0, "LCX_NULL"),
         (Heap, 1, "LCX_HEAP"),
         (Clustered, 2, "LCX_CLUSTERED"),
@@ -182,9 +183,11 @@ byte_table! {
         (SchemaVersion, 18, "LCX_SCHEMA_VERSION"),
         (MarkAsGhost, 19, "LCX_MARK_AS_GHOST"),
         (BootPage, 20, "LCX_BOOT_PAGE"),
+        (CtrAborted, 22, "LCX_CTR_ABORTED"),
         (BootPageCkpt, 23, "LCX_BOOT_PAGE_CKPT"),
         (DiffMap, 24, "LCX_DIFF_MAP"),
         (MlMap, 25, "LCX_ML_MAP"),
+        (RemoveVersionInfo, 26, "LCX_REMOVE_VERSION_INFO"),
         (UnlinkedReorgPage, 28, "LCX_UNLINKED_REORG_PAGE"),
         (BulkOperationPage, 29, "LCX_BULK_OPERATION_PAGE"),
     ]
@@ -194,8 +197,8 @@ impl Operation {
     pub fn carries_page(self) -> bool {
         use Operation::{
             ClearGamBits, CountDelta, DeleteRows, DeleteSplit, ExpungeRows, FileHdrModify,
-            FormatPage, InSysXact, InsertRows, ModifyColumns, ModifyHeader, ModifyRow, RootChange,
-            SetBits, SetFreeSpace,
+            FormatPage, InSysXact, InsertRows, ModifyColumns, ModifyHeader, ModifyRow,
+            ResetVersionInfo, RootChange, SetBits, SetFreeSpace,
         };
         matches!(
             self,
@@ -214,6 +217,7 @@ impl Operation {
                 | CountDelta
                 | RootChange
                 | InSysXact
+                | ResetVersionInfo
         )
     }
 }
@@ -455,7 +459,6 @@ where
             what: "its length is not a whole number of sectors",
         });
     }
-    reader.seek(SeekFrom::Start(region.offset))?;
     state.summary.streams += 1;
     state.stream_start = true;
     block.clear();
@@ -470,6 +473,7 @@ where
         let Some(buffer) = chunk.get_mut(..want) else {
             return Err(Error::Limit("the size of a log stream"));
         };
+        reader.seek(SeekFrom::Start(region.offset + done))?;
         reader.read_exact(buffer)?;
         for sector in buffer.as_chunks::<SECTOR>().0 {
             sum = stream_step(sum, sector);

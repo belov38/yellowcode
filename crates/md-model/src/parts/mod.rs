@@ -23,7 +23,9 @@ pub use predefined::{
     AccountData, AccountType, CalcTypeData, ExtDimensionType, Predefined, PredefinedCode,
     PredefinedItem,
 };
-pub use rights::{ObjectRights, Restriction, Right, RightTarget, RightValue, Rights};
+pub use rights::{
+    ObjectRights, Restriction, Right, RightTarget, RightValue, Rights, UNKNOWN_PART, part_attribute,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawPart {

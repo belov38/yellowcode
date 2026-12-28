@@ -55,6 +55,13 @@ pub(crate) struct Query {
     manager: RefCell<Value>,
     provider: Arc<dyn QueryHostProvider>,
     rows_failed: Cell<bool>,
+    of_composition: Cell<bool>,
+}
+
+pub fn of_composition(query: &Value) {
+    if let Some(q) = (query.as_object()).and_then(|o| o.as_any().downcast_ref::<Query>()) {
+        q.of_composition.set(true);
+    }
 }
 impl Query {
     pub(crate) fn provider(&self) -> Arc<dyn QueryHostProvider> {
@@ -74,6 +81,7 @@ impl Query {
             manager: RefCell::new(Value::Undefined),
             provider,
             rows_failed: Cell::new(false),
+            of_composition: Cell::new(false),
         })))
     }
     fn columns(&self, ex: &mut Execution) -> CallResult<Value> {
@@ -111,6 +119,9 @@ impl Query {
             .ok_or_else(|| errors::internal("query parameters are not a structure"))?;
         let manager = self.manager.borrow().clone();
         crate::manager::with_host(ex, &*self.provider, |ex, host| {
+            if self.of_composition.get() {
+                host.ask_view();
+            }
             host.prepare_execution(ex)
                 .map_err(|e| errors::batch_error(ex, &text, query_exec::BatchError::Exec(e)))?;
             host.prepare_text(ex, &text)

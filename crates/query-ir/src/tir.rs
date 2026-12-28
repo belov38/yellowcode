@@ -67,18 +67,19 @@ pub struct TotalsField {
 }
 
 pub fn totals_point_column(f: &TotalsField, items: &[Item]) -> Option<usize> {
-    if f.col.is_some() {
-        return f.col;
-    }
-    if !matches!(f.expr.kind, TKind::Field { .. }) {
-        return None;
-    }
-    let mut matching = items
+    f.col.or_else(|| totals_point_columns(f, items).next())
+}
+
+pub fn totals_point_columns<'a>(
+    f: &'a TotalsField,
+    items: &'a [Item],
+) -> impl Iterator<Item = usize> + 'a {
+    let field = matches!(f.expr.kind, TKind::Field { .. });
+    items
         .iter()
         .enumerate()
-        .filter(|(_, item)| same_point_field(&item.expr, &f.expr));
-    let (column, _) = matching.next()?;
-    matching.next().is_none().then_some(column)
+        .filter(move |(_, item)| field && same_point_field(&item.expr, &f.expr))
+        .map(|(column, _)| column)
 }
 
 fn same_point_field(a: &TExpr, b: &TExpr) -> bool {

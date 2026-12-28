@@ -163,7 +163,11 @@ pub(crate) struct Descr {
     pub(crate) structures: Vec<Structure>,
     pub(crate) collections: Vec<Collection>,
     pub(crate) trees: Vec<Collection>,
+    pub(crate) modes: FieldModes,
 }
+
+pub(crate) type FieldModes =
+    std::sync::Arc<std::collections::HashMap<(String, String), super::rights::FieldIMode>>;
 
 pub(crate) struct LiveDescr {
     of: Descr,
@@ -179,7 +183,8 @@ impl LiveDescr {
         at
     }
 
-    pub(crate) fn replace(&self, d: Descr) {
+    pub(crate) fn replace(&self, mut d: Descr) {
+        d.modes = self.latest().of.modes.clone();
         let _ = self.latest().next.set(Box::new(d.into()));
     }
 }
@@ -787,6 +792,20 @@ pub(crate) fn type_element(out: &mut String, t: &FieldType) {
     let a = t.attrs();
     let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
     leaf(out, "uo:type", &a, &ids.join(" "));
+}
+
+fn qualified(
+    mut ty: FieldType,
+    qualifiers: &std::collections::HashMap<String, (bool, bool)>,
+    path: &str,
+) -> FieldType {
+    if let Some((fixed, nonnegative)) = qualifiers.get(path) {
+        ty.fixed_length |= *fixed;
+        if let Some((_, _, sign)) = &mut ty.number {
+            *sign |= *nonnegative;
+        }
+    }
+    ty
 }
 
 fn form_type(cfg: &Configuration, t: &form_model::TypeDesc) -> Result<FieldType, DescrError> {
@@ -2099,6 +2118,7 @@ fn added_columns(
     path: &str,
     d: &mut Descr,
 ) -> Result<(), DescrError> {
+    let qualifiers = crate::open::field_qualifiers(text);
     for (table, column, column_id, ty) in additional_columns(text) {
         let Some(section) = table
             .strip_prefix(&format!("{attr}."))
@@ -2112,7 +2132,11 @@ fn added_columns(
                 "an additional column {column} of {table}, not a tabular section"
             )));
         };
-        let ty = form_type(cfg, &ty)?;
+        let ty = qualified(
+            form_type(cfg, &ty)?,
+            &qualifiers,
+            &format!("{table}.{column}"),
+        );
         let at = st
             .fields
             .iter()
@@ -2130,6 +2154,69 @@ fn added_columns(
         );
     }
     Ok(())
+}
+
+fn not_always_used(text: &str, attr: &str, path: &str, d: &mut Descr) {
+    let Ok(doc) = xml_tree::parse(text) else {
+        return;
+    };
+    let named = |n: roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
+    let table_data = |table: &str| {
+        doc.descendants()
+            .find(|n| named(*n, "Table") && n.attribute("name") == Some(table))
+            .and_then(|t| t.children().find(|c| named(*c, "DataPath")))
+            .and_then(|p| p.text())
+            .map(str::trim)
+    };
+    let covers = |text: &str, field: &str| {
+        text.strip_prefix(field)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    let Some(list) = doc
+        .descendants()
+        .find(|n| named(*n, "Attribute") && n.attribute("name") == Some(attr))
+        .and_then(|a| a.children().find(|c| named(*c, "UseAlways")))
+    else {
+        return;
+    };
+    for field in list.children().filter(|c| named(*c, "Field")) {
+        let Some(field) = field.text().map(str::trim) else {
+            continue;
+        };
+        let elsewhere = doc.descendants().any(|n| {
+            n.is_element()
+                && n.parent() != Some(list)
+                && n.text().map(str::trim).is_some_and(|t| {
+                    covers(t, field)
+                        || t.strip_prefix("Items.")
+                            .and_then(|t| t.split_once(".CurrentData."))
+                            .and_then(|(table, column)| {
+                                Some(format!("{}.{column}", table_data(table)?))
+                            })
+                            .is_some_and(|t| covers(&t, field))
+                })
+        });
+        let always = matches!(
+            field.split('.').collect::<Vec<_>>().as_slice(),
+            [_, "Ref" | "Date" | "DeletionMark" | "Posted"]
+        );
+        if elsewhere || always {
+            continue;
+        }
+        let parts: Vec<&str> = field.split('.').collect();
+        let (owner, name, section) = match parts.as_slice() {
+            [_, name] => (path.to_string(), *name, Some(format!("{path}.{name}"))),
+            [_, section, name] => (format!("{path}.{section}.item"), *name, None),
+            _ => continue,
+        };
+        if let Some(st) = d.structures.iter_mut().find(|s| s.name == owner) {
+            st.fields.retain(|f| f.name.as_deref() != Some(name));
+        }
+        if let Some(section) = section {
+            d.collections.retain(|c| c.name != section);
+            d.structures.retain(|s| s.name != format!("{section}.item"));
+        }
+    }
 }
 
 fn additional_columns(text: &str) -> Vec<(String, String, String, form_model::TypeDesc)> {
@@ -2194,6 +2281,7 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
     let desc = form_desc(cfg, f)
         .ok_or_else(|| DescrError::Unobserved("the description of the form: parse error".into()))?;
     let ids = column_ids(&text);
+    let qualifiers = crate::open::field_qualifiers(&text);
     for a in &desc.attributes {
         let path = format!("root.{}", a.name);
         let ty = match a.ty.types.as_slice() {
@@ -2227,6 +2315,7 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                 let movements = text.contains(&format!("<DataPath>{}.RegisterRecords", a.name));
                 object_structure(cfg, o, &path, movements, &mut d)?;
                 added_columns(cfg, &text, &a.name, &path, &mut d)?;
+                not_always_used(&text, &a.name, &path, &mut d);
                 FieldKind::Object(path)
             }
             _ if matches!(
@@ -2263,7 +2352,11 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                                 if t != table {
                                     continue;
                                 }
-                                let ty = form_type(cfg, &ty)?;
+                                let ty = qualified(
+                                    form_type(cfg, &ty)?,
+                                    &qualifiers,
+                                    &format!("{t}.{column}"),
+                                );
                                 if let Some(st) =
                                     d.structures.iter_mut().find(|s| s.name == nested_item)
                                 {
@@ -2278,7 +2371,11 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                             }
                             kind
                         }
-                        TableOrTreeKind::Other => FieldKind::Value(form_type(cfg, &c.ty)?),
+                        TableOrTreeKind::Other => FieldKind::Value(qualified(
+                            form_type(cfg, &c.ty)?,
+                            &qualifiers,
+                            &format!("{}.{}", a.name, c.name),
+                        )),
                     };
                     fields.push(Field {
                         id: id.to_string(),
@@ -2346,7 +2443,7 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                 });
                 FieldKind::Object(path)
             }
-            _ => FieldKind::Value(form_type(cfg, &a.ty)?),
+            _ => FieldKind::Value(qualified(form_type(cfg, &a.ty)?, &qualifiers, &a.name)),
         };
         root.push(Field {
             id: a.id.to_string(),
@@ -2375,6 +2472,23 @@ impl Descr {
             .iter()
             .chain(self.trees.iter())
             .find(|c| c.name == name)
+    }
+    pub(crate) fn mode(&self, s: &Structure, f: &Field) -> Option<super::rights::FieldIMode> {
+        if self.modes.is_empty() {
+            return None;
+        }
+        [&f.name, &f.name_ru]
+            .into_iter()
+            .flatten()
+            .find_map(|n| (self.modes.get(&(s.name.clone(), bsl_prim::fold_name(n)))).copied())
+    }
+    pub(crate) fn seen(&self, s: &Structure) -> Option<Vec<usize>> {
+        let hidden = |f: &Field| self.mode(s, f) == Some(super::rights::FieldIMode::None);
+        if self.modes.is_empty() || !s.fields.iter().any(hidden) {
+            return None;
+        }
+        let seen = s.fields.iter().enumerate().filter(|(_, f)| !hidden(f));
+        Some(seen.map(|(k, _)| k).collect())
     }
     pub(crate) fn is_tree(&self, name: &str) -> bool {
         self.trees.iter().any(|c| c.name == name)
@@ -2611,12 +2725,18 @@ type CacheMap<K, V> = HashMap<(usize, K), CachedEntry<V>>;
 
 pub(crate) struct ConfigCache<K, V> {
     map: OnceLock<RwLock<CacheMap<K, V>>>,
+    cap: usize,
 }
 
 impl<K: Eq + std::hash::Hash, V: Clone> ConfigCache<K, V> {
     pub(crate) const fn new() -> Self {
+        Self::with_cap(FORM_CACHE_CAP)
+    }
+
+    pub(crate) const fn with_cap(cap: usize) -> Self {
         Self {
             map: OnceLock::new(),
+            cap,
         }
     }
 
@@ -2642,9 +2762,9 @@ impl<K: Eq + std::hash::Hash, V: Clone> ConfigCache<K, V> {
         }
         let value = compute();
         if let Ok(mut guard) = map.write() {
-            if guard.len() >= FORM_CACHE_CAP {
+            if guard.len() >= self.cap {
                 guard.retain(|_, v| v.owner.strong_count() > 0);
-                if guard.len() >= FORM_CACHE_CAP {
+                if guard.len() >= self.cap {
                     guard.clear();
                 }
             }
@@ -2681,9 +2801,9 @@ impl<K: Eq + std::hash::Hash, V: Clone> ConfigCache<K, V> {
         }
         let value = compute()?;
         if let Ok(mut guard) = map.write() {
-            if guard.len() >= FORM_CACHE_CAP {
+            if guard.len() >= self.cap {
                 guard.retain(|_, v| v.owner.strong_count() > 0);
-                if guard.len() >= FORM_CACHE_CAP {
+                if guard.len() >= self.cap {
                     guard.clear();
                 }
             }

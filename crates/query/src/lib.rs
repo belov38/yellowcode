@@ -16,9 +16,9 @@ mod dcs_lineage;
 pub use dcs_lineage::SourceField;
 mod errors;
 mod query_obj;
-pub use query_obj::{result_columns, rows_failed};
+pub use query_obj::{of_composition, result_columns, rows_failed};
 pub mod schema;
-pub use dcs::{DcsQueryShape, dcs_query_shape};
+pub use dcs::{DcsQueryShape, closed_columns, dcs_query_shape};
 pub use result_obj::dcs_format_scale;
 
 pub fn register(reg: &mut bsl_vm::Registry, provider: std::sync::Arc<dyn QueryHostProvider>) {

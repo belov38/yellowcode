@@ -3105,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.62"
+version = "0.1.0-alpha.63"
 dependencies = [
  "cf-fixtures",
  "dunce",
@@ -6184,9 +6184,15 @@ dependencies = [
 name = "yellowcode-cli"
 version = "0.1.0"
 dependencies = [
+ "appobj",
  "bak-trace",
  "clap",
+ "evlog",
+ "infobase",
+ "mdconf",
  "memory-budget",
+ "onecd",
+ "platform-catalog",
  "yellowcode-core",
  "yellowcode-http",
  "yellowcode-telemetry",

@@ -83,7 +83,7 @@ fn separation_off(
         let Some(ca) = app.model().config.objects.iter().find(|o| o.id == id) else {
             return Ok(false);
         };
-        if !crate::history::is_conditionally_off(app, ex, ca)? {
+        if !crate::separation_mode::condition_is_off(app, ex, ca)? {
             return Ok(false);
         }
     }
@@ -890,6 +890,7 @@ pub(crate) fn manager_call(
             Ok(())
         })
     };
+    txn.no_data_event();
     let ended = match done {
         Ok(()) => txn.commit(&**app).map_err(|e| e.call_error(ex)),
         Err(e) => {

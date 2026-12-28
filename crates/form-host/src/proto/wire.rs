@@ -95,9 +95,25 @@ impl Wire for InprocWire {
             reply,
         })
         .map_err(|_| SessionError::Protocol("the replica server is stopped".into()))?;
-        answer
+        let answer = answer
             .recv()
-            .map_err(|_| SessionError::Protocol("the replica server gave no answer".into()))
+            .map_err(|_| SessionError::Protocol("the replica server gave no answer".into()))?;
+        if cfg!(debug_assertions)
+            && answer.status == 200
+            && let Ok(text) = std::str::from_utf8(&answer.body)
+            && answer
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("xml"))
+            && !text.is_empty()
+        {
+            let wrong = xml_tree::undeclared_in_values(text);
+            assert!(
+                wrong.is_empty(),
+                "{path}: the prefixes of these values are not declared: {wrong:?}"
+            );
+        }
+        Ok(answer)
     }
 }
 

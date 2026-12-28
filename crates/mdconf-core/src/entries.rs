@@ -618,6 +618,7 @@ pub struct Entries<'a> {
     held: RefCell<HashMap<String, Hold>>,
     orphans: RefCell<Orphans>,
     refused: std::cell::Cell<Option<memory_budget::MemoryLimit>>,
+    peeks: bool,
     #[cfg(any(test, feature = "testing"))]
     visits: std::cell::Cell<u64>,
 }
@@ -644,6 +645,7 @@ impl<'a> Entries<'a> {
             names,
             cache: RefCell::new(HashMap::new()),
             root: RefCell::new(None),
+            peeks: false,
             meter,
             held: RefCell::new(HashMap::new()),
             orphans: RefCell::new(Orphans::default()),
@@ -844,6 +846,28 @@ impl<'a> Entries<'a> {
             .borrow_mut()
             .insert(name.to_string(), Arc::clone(&data));
         Ok(Some(data))
+    }
+
+    pub(crate) fn set_peeks(&mut self, on: bool) {
+        self.peeks = on;
+    }
+
+    pub(crate) fn peek<const N: usize>(&self, name: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+        use std::io::Read;
+        if !self.peeks
+            || self.meter.is_some()
+            || self.cache.borrow().contains_key(name)
+            || !self.contains(name)
+        {
+            return None;
+        }
+        let stored = self.src.stored_owned(name).ok()??;
+        let head = stored.get(..N.min(stored.len()))?.to_vec();
+        let mut inflated = Vec::new();
+        if let Ok(reader) = zraw::InflateReader::new(stored.as_slice()) {
+            let _ = reader.take(N as u64).read_to_end(&mut inflated);
+        }
+        Some((inflated, head))
     }
 
     pub fn doc(&self, name: &str) -> Result<Option<Arc<EntryData>>> {

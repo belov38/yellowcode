@@ -220,15 +220,10 @@ fn parse(base: &TestBase, repr: &str) -> Result<Parsed, ParamErr> {
                 ty = ty.merge(&t);
                 values.push(v);
             }
-            let constant = values
-                .iter()
-                .filter(|v| matches!(v, QValue::Number(_) | QValue::String(_)))
-                .cloned()
-                .collect();
             return Ok(Parsed {
+                constant: Some(ParamConst::List(values.clone())),
                 value: ParamValue::List(values),
                 shape: ParamShape::List(ty),
-                constant: Some(ParamConst::List(constant)),
             });
         }
     }

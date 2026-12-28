@@ -416,6 +416,12 @@ fn run_parsed(
         let _ = write!(err, "{error}");
         return error.exit_code();
     }
+    if let Some(Command::Convert(args)) = &cli.command
+        && let Some(error) = args.usage_error()
+    {
+        let _ = write!(err, "{error}");
+        return error.exit_code();
+    }
     let user_mutation = matches!(
         &cli.command,
         Some(Command::Ib(ib::Command::Users(command))) if command.is_mutation()

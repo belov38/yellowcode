@@ -1,5 +1,7 @@
 use std::any::Any;
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 use bsl_prim::{Number, Str, fold_name};
 use bsl_vm::{
@@ -7,14 +9,118 @@ use bsl_vm::{
     TypeId, Value as VmValue,
 };
 use onec_client::{Cell, Coll, Value};
+use platform_catalog::{TypeIdx, catalog};
 
 use super::values::{arg_value, from_vm, server_value, to_vm};
 use super::{Shared, Types, WeakShared, stop};
 
 #[derive(Clone, Copy)]
 pub(crate) struct CollTypes {
-    pub(super) collection: TypeId,
-    pub(super) row: TypeId,
+    collection: TypeIdx,
+    tree: TypeIdx,
+    items: TypeIdx,
+    row: TypeIdx,
+    node: TypeIdx,
+    pub(super) structure: TypeIdx,
+}
+
+impl CollTypes {
+    pub(super) const NAMES: [&'static str; 6] = [
+        "ДанныеФормыКоллекция",
+        "ДанныеФормыДерево",
+        "ДанныеФормыКоллекцияЭлементовДерева",
+        "ДанныеФормыЭлементКоллекции",
+        "ДанныеФормыЭлементДерева",
+        "ДанныеФормыСтруктура",
+    ];
+
+    pub(crate) fn of_platform() -> CollTypes {
+        let [collection, tree, items, row, node, structure] =
+            Self::NAMES.map(|name| catalog().find_type(name).unwrap_or(TypeIdx(0)));
+        CollTypes {
+            collection,
+            tree,
+            items,
+            row,
+            node,
+            structure,
+        }
+    }
+}
+
+const OWN: u32 = 1 << 16;
+
+pub(super) fn own(i: usize) -> MemberId {
+    let id = u32::try_from(i).ok().and_then(|i| i.checked_add(OWN));
+    MemberId(id.unwrap_or(u32::MAX))
+}
+
+pub(super) fn own_index(m: MemberId) -> Option<usize> {
+    m.0.checked_sub(OWN).and_then(|i| usize::try_from(i).ok())
+}
+
+pub(super) fn platform_member(t: TypeIdx, m: MemberId) -> Option<&'static str> {
+    let info = catalog().types().get(usize::from(t.0))?;
+    let k = usize::try_from(m.0).ok()?;
+    let name = match k.checked_sub(info.properties.len()) {
+        None => &info.properties.get(k)?.name_ru,
+        Some(j) => &info.methods.get(j)?.name_ru,
+    };
+    Some(name)
+}
+
+pub(super) fn no_field(ex: &mut Execution, t: TypeIdx, m: MemberId) -> CallError {
+    let name = platform_member(t, m).unwrap_or_default();
+    CallError::Exc(ex.error(HostError::text(
+        &format!("Поле объекта не обнаружено ({name})"),
+        &format!("Object field not found ({name})"),
+    )))
+}
+
+pub(super) fn is_member(t: TypeIdx, m: MemberId, name: &str) -> bool {
+    platform_member(t, m).is_some_and(|n| *fold_name(n) == *name)
+}
+
+pub(super) fn property_key(ex: &mut Execution, args: &[Arg]) -> CallResult<Option<String>> {
+    let Some(a) = args.first() else {
+        return Ok(None);
+    };
+    Ok(match arg_value(ex, a)? {
+        VmValue::String(s) => {
+            Some(s.to_string_lossy().trim().to_string()).filter(|s| !s.is_empty())
+        }
+        _ => None,
+    })
+}
+
+pub(super) fn property_answer(
+    ex: &mut Execution,
+    args: &[Arg],
+    found: Option<VmValue>,
+) -> CallResult<VmValue> {
+    let has = found.is_some();
+    if let Some(Arg::Place(p)) = args.get(1) {
+        p.clone().set(ex, found.unwrap_or(VmValue::Undefined))?;
+    }
+    Ok(VmValue::Bool(has))
+}
+
+fn sort_keys(text: &str) -> Option<Vec<(String, bool)>> {
+    let mut keys = Vec::new();
+    for part in text.split(',') {
+        let mut words = part.split_whitespace();
+        let Some(name) = words.next() else {
+            continue;
+        };
+        let asc = !words
+            .next()
+            .is_some_and(|w| matches!(&*fold_name(w), "убыв" | "desc"));
+        if words.next().is_some() {
+            return None;
+        }
+        keys.push((name.to_string(), asc));
+    }
+    Some(keys).filter(|k| !k.is_empty())
 }
 
 fn shared(w: &WeakShared) -> CallResult<Shared> {
@@ -45,6 +151,13 @@ fn receive(
 
 fn host(t: &str) -> CallError {
     HostError::text(t, t).into()
+}
+
+fn bad_value(ex: &mut Execution) -> CallError {
+    CallError::Exc(ex.error(HostError::text(
+        "Недопустимое значение параметра (параметр номер '1')",
+        "Invalid parameter value (parameter number '1')",
+    )))
 }
 
 fn number(n: usize) -> VmValue {
@@ -88,13 +201,57 @@ pub(super) fn row_value(
     c: Coll,
     id: i64,
 ) -> VmValue {
-    VmValue::Object(Rc::new(RowObject {
+    let row = Rc::new(RowObject {
         bridge: bridge.clone(),
         form,
         types,
         coll: c,
         id,
-    }))
+        last: RefCell::new(None),
+    });
+    LIVE_ROWS.with_borrow_mut(|rows| {
+        if rows.len() == rows.capacity() {
+            rows.retain(|r| r.strong_count() > 0);
+        }
+        rows.push(Rc::downgrade(&row));
+    });
+    VmValue::Object(row)
+}
+
+type LastCells = Rc<RefCell<Vec<Option<Cell>>>>;
+
+thread_local! {
+    static LIVE_ROWS: RefCell<Vec<Weak<RowObject>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn keep_rows(bridge: &Shared) {
+    let rows: Vec<Rc<RowObject>> =
+        LIVE_ROWS.with_borrow(|rows| rows.iter().filter_map(Weak::upgrade).collect());
+    let b = bridge.borrow();
+    let mut kept: HashMap<(usize, Coll, i64), LastCells> = HashMap::new();
+    for row in rows {
+        if !row.bridge.upgrade().is_some_and(|r| Rc::ptr_eq(&r, bridge)) {
+            continue;
+        }
+        let form = b.frm(row.form);
+        if form.coll_contains(row.coll, row.id) {
+            let at = (row.form, row.coll, row.id);
+            let cells = match kept.get(&at) {
+                Some(cells) => cells.clone(),
+                None => {
+                    let columns = form.coll_columns(row.coll).len();
+                    let cells: LastCells = Rc::new(RefCell::new(
+                        (0..columns)
+                            .map(|k| form.coll_cell(row.coll, row.id, k).ok())
+                            .collect(),
+                    ));
+                    kept.insert(at, cells.clone());
+                    cells
+                }
+            };
+            row.last.replace(Some(cells));
+        }
+    }
 }
 
 struct Method {
@@ -150,7 +307,7 @@ const METHODS: &[Method] = &[
     m("выгрузить", "unload", true, 0, 2, ALL),
     m("загрузить", "load", false, 1, 1, ALL),
     m("загрузитьколонку", "loadcolumn", false, 2, 2, ALL),
-    m("сортировать", "sort", false, 1, 2, ALL),
+    m("сортировать", "sort", false, 1, 1, T),
 ];
 
 const NOT_ON_CLIENT: &[&str] = &["выгрузить", "загрузить", "загрузитьколонку"];
@@ -182,6 +339,60 @@ impl CollObject {
 
     fn row(&self, id: i64) -> VmValue {
         row_value(&self.bridge, self.form, self.types, self.coll, id)
+    }
+
+    fn type_idx(&self) -> TypeIdx {
+        match self.shape {
+            Shape::Table => self.types.coll.collection,
+            Shape::Tree => self.types.coll.tree,
+            Shape::Items(_) => self.types.coll.items,
+        }
+    }
+
+    fn method(&self, m: MemberId) -> Option<&'static Method> {
+        match own_index(m) {
+            Some(i) => METHODS.get(i),
+            None => {
+                let name = fold_name(platform_member(self.type_idx(), m)?);
+                METHODS.iter().find(|x| x.ru == &*name)
+            }
+        }
+    }
+
+    fn sort(&self, ex: &mut Execution, columns: &VmValue) -> CallResult<VmValue> {
+        let VmValue::String(text) = columns else {
+            return Err(bad_value(ex));
+        };
+        let Some(keys) = sort_keys(&text.to_string_lossy()) else {
+            return Err(bad_value(ex));
+        };
+        let b = shared(&self.bridge)?;
+        let known = b.borrow().frm(self.form).coll_columns(self.coll);
+        let mut by = Vec::with_capacity(keys.len());
+        for (name, asc) in keys {
+            let Some(c) = known.iter().find(|c| named(c, &name)) else {
+                return Err(CallError::Exc(
+                    ex.error(HostError::text("Неизвестная колонка", "Unknown column")),
+                ));
+            };
+            by.push((c.id.clone(), asc));
+        }
+        for id in self.rows(ex)? {
+            receive(ex, &self.bridge, self.form, self.coll, id)?;
+        }
+        let done = {
+            let mut b = b.borrow_mut();
+            let Some((session, run, pending)) = b.form_parts(self.form) else {
+                return Err(host("Форма закрыта"));
+            };
+            let done = session.sort_collection(run, self.coll, &by, pending);
+            if done.is_ok() {
+                pending.clear();
+            }
+            done
+        };
+        done.map_err(|e| CallError::Exc(stop(ex, &e.to_string(), false)))?;
+        Ok(VmValue::Undefined)
     }
 
     fn path(&self) -> String {
@@ -254,14 +465,14 @@ fn cell_vm(ex: &Execution, c: &Cell, t: Types) -> VmValue {
 
 impl HostObject for CollObject {
     fn type_id(&self) -> TypeId {
-        self.types.coll.collection
+        TypeId::of_catalog(self.type_idx())
     }
     fn as_any(&self) -> &dyn Any {
         self
     }
     fn find_member_guarded(
         &self,
-        ex: &mut Execution,
+        _ex: &mut Execution,
         name: &str,
     ) -> Result<Option<MemberId>, Exception> {
         let n = fold_name(name);
@@ -274,20 +485,12 @@ impl HostObject for CollObject {
                 }
         });
         match found {
-            Some(i) => Ok(Some(MemberId(u32::try_from(i).unwrap_or(u32::MAX)))),
-            None if matches!(&*n, "выгрузитьколонку" | "unloadcolumn") => Ok(None),
-            None => Err(stop(
-                ex,
-                &format!(
-                    "{}.{name}: not supported on this client (not implemented)",
-                    self.path()
-                ),
-                false,
-            )),
+            Some(i) => Ok(Some(own(i))),
+            None => Ok(None),
         }
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
-        let x = METHODS.get(m.0 as usize)?;
+        let x = self.method(m)?;
         Some(MemberKind::Method {
             is_function: x.function,
             min_args: x.min,
@@ -301,9 +504,15 @@ impl HostObject for CollObject {
         Err(HostError::text("Нет свойства", "No property").into())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
-        let Some(x) = METHODS.get(m.0 as usize) else {
+        let Some(x) = self.method(m) else {
             return Err(HostError::text("Метод не найден", "No method").into());
         };
+        if args.len() < usize::from(x.min) {
+            return Err(CallError::Exc(ex.error(HostError::text(
+                "Недостаточно фактических параметров",
+                "Not enough actual parameters",
+            ))));
+        }
         let mut vals = Vec::with_capacity(args.len());
         for a in args.iter() {
             vals.push(arg_value(ex, a)?);
@@ -323,6 +532,9 @@ impl HostObject for CollObject {
                 let at = if x.ru == "вставить" {
                     let i = index_of(&arg(0))
                         .ok_or_else(|| host("Неверный тип параметра: ожидается индекс"))?;
+                    if i > self.rows(ex)?.len() {
+                        return Err(bad_value(ex));
+                    }
                     Some(i)
                 } else {
                     None
@@ -336,6 +548,7 @@ impl HostObject for CollObject {
             }
             "удалить" => {
                 let at = self.place(ex, &arg(0))?;
+                keep_rows(&b);
                 let r = b
                     .borrow_mut()
                     .frm_mut(self.form)
@@ -343,6 +556,7 @@ impl HostObject for CollObject {
                 self.changed(ex, r)
             }
             "очистить" => {
+                keep_rows(&b);
                 let r = b
                     .borrow_mut()
                     .frm_mut(self.form)
@@ -350,6 +564,12 @@ impl HostObject for CollObject {
                 self.changed(ex, r)
             }
             "сдвинуть" => {
+                if !matches!(arg(0), VmValue::Number(_)) {
+                    return Err(CallError::Exc(ex.error(HostError::text(
+                        "Несоответствие типов (параметр номер '1')",
+                        "Type mismatch (parameter number '1')",
+                    ))));
+                }
                 let at = self.place(ex, &arg(0))?;
                 let delta = match arg(1) {
                     VmValue::Number(n) => n.to_i64().ok_or_else(|| host("Неверное смещение"))?,
@@ -413,6 +633,7 @@ impl HostObject for CollObject {
                 }
                 Ok(VmValue::Number(sum))
             }
+            "сортировать" => self.sort(ex, &arg(0)),
             "найтистроки" => {
                 let Some(filter) = bsl_stdlib::structure_fields(&arg(0)) else {
                     return Err(host("Неверный тип параметра: ожидается структура"));
@@ -501,19 +722,51 @@ impl HostObject for CollObject {
     }
 }
 
-const ROW_ID: MemberId = MemberId(u32::MAX - 1);
-const ROW_ITEMS: MemberId = MemberId(u32::MAX - 2);
-const ROW_PARENT: MemberId = MemberId(u32::MAX - 3);
-
 pub(super) struct RowObject {
     bridge: WeakShared,
     form: usize,
     types: Types,
     pub(super) coll: Coll,
     pub(super) id: i64,
+    last: RefCell<Option<LastCells>>,
 }
 
 impl RowObject {
+    fn type_idx(&self) -> TypeIdx {
+        let tree = self
+            .bridge
+            .upgrade()
+            .is_some_and(|b| b.borrow().frm(self.form).coll_is_tree(self.coll));
+        if tree {
+            self.types.coll.node
+        } else {
+            self.types.coll.row
+        }
+    }
+
+    fn column(&self, name: &str) -> Option<usize> {
+        let b = self.bridge.upgrade()?;
+        let columns = b.borrow().frm(self.form).coll_columns(self.coll);
+        columns.iter().position(|c| named(c, name))
+    }
+
+    fn column_of(&self, m: MemberId) -> Option<usize> {
+        own_index(m).or_else(|| self.column(platform_member(self.type_idx(), m)?))
+    }
+
+    fn writable(&self, m: MemberId) -> bool {
+        let field = self.column_of(m).and_then(|at| {
+            let b = self.bridge.upgrade()?;
+            let columns = b.borrow().frm(self.form).coll_columns(self.coll);
+            columns.into_iter().nth(at)
+        });
+        field.is_some_and(|f| !f.read_only)
+    }
+
+    fn detached(&self, b: &Shared) -> bool {
+        self.last.borrow().is_some() && !b.borrow().frm(self.form).coll_contains(self.coll, self.id)
+    }
+
     fn gone(&self, ex: &mut Execution) -> CallError {
         CallError::Exc(ex.error(HostError::text(
             "Строка коллекции удалена",
@@ -524,7 +777,7 @@ impl RowObject {
 
 impl HostObject for RowObject {
     fn type_id(&self) -> TypeId {
-        self.types.coll.row
+        TypeId::of_catalog(self.type_idx())
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -538,18 +791,9 @@ impl HostObject for RowObject {
             .bridge
             .upgrade()
             .ok_or_else(|| stop(ex, "the client session is closed", false))?;
-        let tree = b.borrow().frm(self.form).coll_is_tree(self.coll);
-        match &*fold_name(name) {
-            "получитьидентификатор" | "getid" => return Ok(Some(ROW_ID)),
-            "получитьэлементы" | "getitems" if tree => return Ok(Some(ROW_ITEMS)),
-            "получитьродителя" | "getparent" if tree => {
-                return Ok(Some(ROW_PARENT));
-            }
-            _ => {}
-        }
         let columns = b.borrow().frm(self.form).coll_columns(self.coll);
         match columns.iter().position(|c| named(c, name)) {
-            Some(i) => Ok(Some(MemberId(u32::try_from(i).unwrap_or(u32::MAX)))),
+            Some(i) => Ok(Some(own(i))),
             None => {
                 let path = b.borrow().frm(self.form).coll_path(self.coll);
                 Err(stop(
@@ -561,32 +805,57 @@ impl HostObject for RowObject {
         }
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
-        Some(match m {
-            ROW_ID | ROW_ITEMS | ROW_PARENT => MemberKind::Method {
-                is_function: true,
-                min_args: 0,
-                max_args: Some(0),
-            },
-            _ => MemberKind::Property {
-                readable: true,
-                writable: true,
-            },
+        Some(MemberKind::Property {
+            readable: true,
+            writable: self.writable(m),
         })
     }
+    fn writes_read_only(&self, m: MemberId) -> bool {
+        self.writable(m)
+    }
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
-        receive(ex, &self.bridge, self.form, self.coll, self.id)?;
+        let Some(at) = self.column_of(m) else {
+            return Err(no_field(ex, self.type_idx(), m));
+        };
         let b = shared(&self.bridge)?;
-        let c = b
-            .borrow()
-            .frm(self.form)
-            .coll_cell(self.coll, self.id, m.0 as usize);
+        if self.detached(&b) {
+            let cell = self
+                .last
+                .borrow()
+                .as_ref()
+                .and_then(|l| l.borrow().get(at).cloned().flatten());
+            return match cell {
+                Some(c) => Ok(cell_vm(ex, &c, self.types)),
+                None => Err(self.gone(ex)),
+            };
+        }
+        receive(ex, &self.bridge, self.form, self.coll, self.id)?;
+        let c = b.borrow().frm(self.form).coll_cell(self.coll, self.id, at);
         match c {
             Ok(c) => Ok(cell_vm(ex, &c, self.types)),
             Err(_) => Err(self.gone(ex)),
         }
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
+        let Some(at) = self.column_of(m) else {
+            return Err(no_field(ex, self.type_idx(), m));
+        };
         let b = shared(&self.bridge)?;
+        if self.detached(&b) {
+            let v = from_vm(ex, &v)
+                .and_then(|v| b.borrow().frm(self.form).coll_value(self.coll, at, v))
+                .map_err(|e| CallError::Exc(stop(ex, &e, false)))?;
+            let last = self.last.borrow().clone();
+            if let Some(cell) = last
+                .as_ref()
+                .map(|l| l.borrow_mut())
+                .as_mut()
+                .and_then(|l| l.get_mut(at))
+            {
+                *cell = Some(Cell::Value(v));
+            }
+            return Ok(());
+        }
         if !b.borrow().frm(self.form).coll_contains(self.coll, self.id) {
             return Err(self.gone(ex));
         }
@@ -594,21 +863,32 @@ impl HostObject for RowObject {
         let r = b
             .borrow_mut()
             .frm_mut(self.form)
-            .coll_set(self.coll, self.id, m.0 as usize, v);
+            .coll_set(self.coll, self.id, at, v);
         r.map_err(|e| CallError::Exc(stop(ex, &e, false)))
     }
-    fn call(&self, ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
         let b = shared(&self.bridge)?;
-        match m {
-            ROW_ID => Ok(VmValue::Number(Number::from_i64(self.id))),
-            ROW_ITEMS => Ok(VmValue::Object(Rc::new(CollObject {
+        let name = platform_member(self.type_idx(), m).map(fold_name);
+        match name.as_deref() {
+            Some("свойство") => {
+                let key = property_key(ex, args)?;
+                let found = match key.and_then(|k| self.column(&k)) {
+                    Some(at) => Some(self.get(ex, own(at))?),
+                    None => None,
+                };
+                property_answer(ex, args, found)
+            }
+            Some("получитьидентификатор") => {
+                Ok(VmValue::Number(Number::from_i64(self.id)))
+            }
+            Some("получитьэлементы") => Ok(VmValue::Object(Rc::new(CollObject {
                 bridge: self.bridge.clone(),
                 form: self.form,
                 types: self.types,
                 coll: self.coll,
                 shape: Shape::Items(Some(self.id)),
             }))),
-            ROW_PARENT => {
+            Some("получитьродителя") => {
                 if !b.borrow().frm(self.form).coll_contains(self.coll, self.id) {
                     return Err(self.gone(ex));
                 }

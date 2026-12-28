@@ -1,5 +1,6 @@
 use crate::Application;
 use crate::errors::{self, keys};
+use crate::event_names::event_presentation;
 use crate::meta::{arg_value, key_of, type_mismatch};
 use crate::model::{MdPath, ObjKind};
 use crate::values::refs::{RefValue, as_ref, ref_value};
@@ -8,6 +9,7 @@ use evlog::{Event, Level, Meta, TxStatus};
 use ibschema::values::RefId;
 use platform_catalog::messages::Lang;
 use platform_catalog::{TypeIdx, catalog};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const UNLOAD: &str = "ВыгрузитьЖурналРегистрации";
@@ -55,25 +57,6 @@ fn refusal(function: &str, what: &str) -> HostError {
     HostError::not_implemented("Глобальный контекст", &format!("{function}: {what}"))
 }
 
-fn event_presentation(name: &str) -> Option<String> {
-    let known = match name {
-        "_$Data$_.New" => "Данные. Добавление",
-        "_$Data$_.Update" => "Данные. Изменение",
-        "_$Data$_.Delete" => "Данные. Удаление",
-        "_$Data$_.Post" => "Данные. Проведение",
-        "_$Data$_.Unpost" => "Данные. Отмена проведения",
-        "_$Session$_.Start" => "Сеанс. Начало",
-        "_$Session$_.DataZoneChange" => "Сеанс. Изменение текущей области",
-        "_$PerformError$_" => "Ошибка выполнения",
-        "_$Transaction$_.Begin" => "Транзакция. Начало",
-        "_$Transaction$_.Commit" => "Транзакция. Фиксация",
-        "_$Transaction$_.Rollback" => "Транзакция. Отмена",
-        _ if name.starts_with("_$") => return None,
-        _ => return Some(name.to_string()),
-    };
-    Some(known.to_string())
-}
-
 const APP_PRESENTATIONS: [(&str, &str); 18] = [
     ("1CV8", "Толстый клиент"),
     ("1CV8C", "Тонкий клиент"),
@@ -106,29 +89,272 @@ fn app_shown(name: &str) -> &str {
     app_presentation(name).unwrap_or(name)
 }
 
-fn kind_presentation(kind: ObjKind) -> Option<&'static str> {
-    Some(match kind {
-        ObjKind::Catalog => "Справочник",
-        ObjKind::Document => "Документ",
-        ObjKind::InformationRegister => "Регистр сведений",
-        ObjKind::Constant => "Константа",
-        ObjKind::ChartOfCharacteristicTypes => "План видов характеристик",
-        _ => return None,
-    })
+type Words = (&'static str, &'static str, &'static str);
+
+const KINDS: [Words; 43] = [
+    ("Catalog", "Справочник", "Справочник"),
+    ("Document", "Документ", "Документ"),
+    ("InformationRegister", "РегистрСведений", "Регистр сведений"),
+    (
+        "AccumulationRegister",
+        "РегистрНакопления",
+        "Регистр накопления",
+    ),
+    ("Constant", "Константа", "Константа"),
+    ("SessionParameter", "ПараметрСеанса", "Параметр сеанса"),
+    (
+        "ScheduledJob",
+        "РегламентноеЗадание",
+        "Регламентное задание",
+    ),
+    ("ExchangePlan", "ПланОбмена", "План обмена"),
+    ("Enum", "Перечисление", "Перечисление"),
+    ("Report", "Отчет", "Отчет"),
+    ("DataProcessor", "Обработка", "Обработка"),
+    ("DocumentJournal", "ЖурналДокументов", "Журнал документов"),
+    ("Sequence", "Последовательность", "Последовательность"),
+    ("Task", "Задача", "Задача"),
+    ("BusinessProcess", "БизнесПроцесс", "Бизнес-процесс"),
+    ("ChartOfAccounts", "ПланСчетов", "План счетов"),
+    (
+        "AccountingRegister",
+        "РегистрБухгалтерии",
+        "Регистр бухгалтерии",
+    ),
+    (
+        "ChartOfCalculationTypes",
+        "ПланВидовРасчета",
+        "План видов расчета",
+    ),
+    ("CalculationRegister", "РегистрРасчета", "Регистр расчета"),
+    (
+        "ChartOfCharacteristicTypes",
+        "ПланВидовХарактеристик",
+        "План видов характеристик",
+    ),
+    ("CommonModule", "ОбщийМодуль", "Общий модуль"),
+    ("DocumentNumerator", "НумераторДокументов", "Нумератор"),
+    ("CommonAttribute", "ОбщийРеквизит", "Общий реквизит"),
+    (
+        "FunctionalOption",
+        "ФункциональнаяОпция",
+        "Функциональная опция",
+    ),
+    (
+        "FunctionalOptionsParameter",
+        "ПараметрФункциональныхОпций",
+        "Параметр функциональных опций",
+    ),
+    ("Subsystem", "Подсистема", "Подсистема"),
+    ("Language", "Язык", "Язык"),
+    ("Role", "Роль", "Роль"),
+    ("FilterCriterion", "КритерийОтбора", "Критерий отбора"),
+    (
+        "EventSubscription",
+        "ПодпискаНаСобытие",
+        "Подписка на событие",
+    ),
+    ("DefinedType", "ОпределяемыйТип", "Определяемый тип"),
+    ("SettingsStorage", "ХранилищеНастроек", "Хранилище настроек"),
+    ("CommonForm", "ОбщаяФорма", "Общая форма"),
+    ("CommonCommand", "ОбщаяКоманда", "Общая команда"),
+    ("CommandGroup", "ГруппаКоманд", "Группа команд"),
+    ("CommonTemplate", "ОбщийМакет", "Общий макет"),
+    ("CommonPicture", "ОбщаяКартинка", "Общая картинка"),
+    ("XDTOPackage", "ПакетXDTO", "XDTO пакет"),
+    ("WebService", "WebСервис", "Web-сервис"),
+    ("HTTPService", "HTTPСервис", "HTTP-сервис"),
+    ("WSReference", "WSСсылка", "WS-ссылка"),
+    ("StyleItem", "ЭлементСтиля", "Элемент стиля"),
+    ("Style", "Стиль", "Стиль"),
+];
+
+const PARTS: [Words; 11] = [
+    ("Attribute", "Реквизит", "Реквизит"),
+    ("TabularSection", "ТабличнаяЧасть", "Табличная часть"),
+    ("Form", "Форма", "Форма"),
+    ("Command", "Команда", "Команда"),
+    ("Dimension", "Измерение", "Измерение"),
+    ("Resource", "Ресурс", "Ресурс"),
+    ("EnumValue", "ЗначениеПеречисления", "Значение перечисления"),
+    ("Column", "Графа", "Графа"),
+    ("AccountingFlag", "ПризнакУчета", "Признак учета"),
+    (
+        "ExtDimensionAccountingFlag",
+        "ПризнакУчетаСубконто",
+        "Признак учета субконто",
+    ),
+    (
+        "AddressingAttribute",
+        "РеквизитАдресации",
+        "Реквизит адресации",
+    ),
+];
+
+const CONFIGURATION: Words = ("Configuration", "Конфигурация", "Конфигурация");
+
+fn words_of(en: &str) -> Option<&'static Words> {
+    KINDS.iter().find(|w| w.0 == en)
 }
 
-fn scheduled_job_names(app: &Application, uuid: crate::model::Uuid16) -> Option<(String, String)> {
+pub(crate) struct Reader<'a> {
+    app: &'a Application,
+    parts: std::cell::OnceCell<HashMap<crate::model::Uuid16, Shown>>,
+    ids: std::cell::OnceCell<HashSet<crate::model::Uuid16>>,
+    users: std::cell::OnceCell<Option<HashSet<crate::model::Uuid16>>>,
+    tables: std::cell::OnceCell<HashSet<u32>>,
+    told: std::cell::RefCell<HashSet<String>>,
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(app: &'a Application) -> Reader<'a> {
+        Reader {
+            app,
+            parts: Default::default(),
+            ids: Default::default(),
+            users: Default::default(),
+            tables: Default::default(),
+            told: Default::default(),
+        }
+    }
+
+    fn model_is_whole(&self) -> bool {
+        let index = &self.app.model().config.index;
+        self.app.extension_model().refusal().is_none()
+            && self.app.options().unstored_objects.is_empty()
+            && index.too_deep.is_empty()
+            && index.skipped.is_empty()
+    }
+
+    fn table_is_removed(&self, number: u32) -> bool {
+        self.model_is_whole()
+            && !self
+                .tables
+                .get_or_init(|| {
+                    let storage = self.app.store().storage();
+                    storage
+                        .tables()
+                        .iter()
+                        .filter_map(|t| ibschema::fields::ref_number(&t.logical))
+                        .collect()
+                })
+                .contains(&number)
+    }
+
+    fn who(&self, e: &Event) -> Who {
+        let users = self.users.get_or_init(|| {
+            let config = &self.app.model().config;
+            let separated = config.of_kind(md_model::MdKind::CommonAttribute).any(|o| {
+                matches!(o.prop("DataSeparation"), Some(md_model::Value::Text(t)) if t == "Separate")
+            });
+            separated.then(|| {
+                let kept = self.app.users().into_iter().flat_map(|u| u.cards());
+                kept.map(|c| c.user.uuid).collect()
+            })
+        });
+        who(users.as_ref(), e)
+    }
+
+    fn is_there(&self, uuid: crate::model::Uuid16) -> bool {
+        self.ids
+            .get_or_init(|| ids(&self.app.model().config))
+            .contains(&uuid)
+    }
+
+    pub(crate) fn object_names(&self, uuid: crate::model::Uuid16) -> Option<(String, String)> {
+        let o = self
+            .app
+            .model()
+            .config
+            .objects
+            .iter()
+            .find(|o| o.id == uuid)?;
+        let (en, ru, _) = words_of(o.kind.as_str())?;
+        Some((format!("{ru}.{}", o.name), format!("{en}.{}", o.name)))
+    }
+
+    fn tell(&self, what: &str) {
+        if self.told.borrow_mut().insert(what.to_string()) {
+            eprintln!("yellowcode: the event log: {what}");
+        }
+    }
+
+    fn part(&self, uuid: crate::model::Uuid16) -> Option<Shown> {
+        self.parts
+            .get_or_init(|| parts(self.app))
+            .get(&uuid)
+            .cloned()
+    }
+}
+
+fn synonym_of(props: &[md_model::Prop], name: &str, code: &str) -> String {
+    match props.iter().find(|p| p.name == "Synonym").map(|p| &p.value) {
+        Some(md_model::Value::LStr(s)) => crate::types::synonym(s, name, code),
+        _ => name.to_string(),
+    }
+}
+
+fn ids(config: &md_model::Configuration) -> HashSet<crate::model::Uuid16> {
+    let index = &config.index;
+    let mut out: HashSet<_> = index
+        .names
+        .keys()
+        .chain(index.objs.keys())
+        .copied()
+        .collect();
+    out.extend(index.missing.iter().copied());
+    let mut children: Vec<&md_model::Child> = Vec::new();
+    let mut external: Vec<&md_model::ExternalObject> = Vec::new();
+    let mut objects: Vec<&md_model::MdObject> = config.objects.iter().collect();
+    while let Some(o) = objects.pop() {
+        out.insert(o.id);
+        out.extend(o.forms.iter().chain(&o.templates).map(|s| s.id));
+        for r in &o.recalculations {
+            out.insert(r.id);
+            out.extend(r.dimensions.iter().map(|d| d.id));
+        }
+        children.extend(&o.children);
+        external.extend(&o.external);
+        objects.extend(&o.subsystems);
+    }
+    while let Some(o) = external.pop() {
+        out.insert(o.id);
+        out.extend(o.forms.iter().chain(&o.templates).map(|s| s.id));
+        children.extend(&o.children);
+        external.extend(&o.nested);
+    }
+    while let Some(c) = children.pop() {
+        out.insert(c.id);
+        children.extend(&c.children);
+    }
+    out
+}
+
+fn parts(app: &Application) -> HashMap<crate::model::Uuid16, Shown> {
     let model = app.model();
-    let o = model
-        .config
-        .objects
-        .iter()
-        .find(|o| o.id == uuid && o.kind == md_model::MdKind::ScheduledJob)?;
-    let synonym = crate::types::synonym(&o.synonym, &o.name, &model.lang_code);
-    Some((
-        format!("ScheduledJob.{}", o.name),
-        format!("Регламентное задание. {synonym}"),
-    ))
+    let code = &model.lang_code;
+    let mut out = HashMap::new();
+    for o in &model.config.objects {
+        let Some(owner) = words_of(o.kind.as_str()) else {
+            continue;
+        };
+        let mut add = |uuid, tag: &str, name: &str, synonym: String| {
+            if let Some(part) = PARTS.iter().find(|w| w.0 == tag) {
+                let name_ru = format!("{}.{}.{}.{name}", owner.1, o.name, part.1);
+                let name_en = format!("{}.{}.{}.{name}", owner.0, o.name, part.0);
+                let presentation = format!("{}. {synonym}", part.2);
+                out.insert(uuid, Shown::live(name_ru, name_en, presentation));
+            }
+        };
+        for c in &o.children {
+            let synonym = crate::types::synonym(&c.synonym, &c.name, code);
+            add(c.id, &format!("{:?}", c.tag), &c.name, synonym);
+        }
+        for f in &o.forms {
+            add(f.id, "Form", &f.name, synonym_of(&f.props, &f.name, code));
+        }
+    }
+    out
 }
 
 fn data_ref(
@@ -147,13 +373,18 @@ fn data_ref(
     Some((obj, ibschema::values::RefId(id)))
 }
 
-fn data_element(app: &Application, n: &brace::Node) -> Result<String, HostError> {
+fn data_element(reader: &Reader<'_>, n: &brace::Node) -> Result<String, HostError> {
+    let app = reader.app;
     if let Some((obj, id)) = data_ref(app, n) {
+        if id.0 == [0; 16] {
+            return Ok("\t\t<v8e:Data xsi:nil=\"true\"/>\r\n".to_string());
+        }
         let def = app.model().obj(obj);
         let ty = match def.kind {
             ObjKind::Catalog => "CatalogRef",
             ObjKind::Document => "DocumentRef",
             ObjKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
+            ObjKind::ExchangePlan => "ExchangePlanRef",
             _ => {
                 return Err(refusal(UNLOAD, "файл: данные события — ссылка этого вида"));
             }
@@ -164,7 +395,7 @@ fn data_element(app: &Application, n: &brace::Node) -> Result<String, HostError>
             id.to_uuid()
         ));
     }
-    match data_value(app, n)? {
+    match data_value(reader, n)? {
         Value::Undefined => Ok("\t\t<v8e:Data xsi:nil=\"true\"/>\r\n".to_string()),
         Value::String(s) if s.is_empty() => {
             Ok("\t\t<v8e:Data xsi:type=\"xs:string\"/>\r\n".to_string())
@@ -179,34 +410,129 @@ fn data_element(app: &Application, n: &brace::Node) -> Result<String, HostError>
                 "\t\t<v8e:Data xsi:type=\"xs:string\">{text}</v8e:Data>\r\n"
             ))
         }
+        Value::Bool(b) => Ok(format!(
+            "\t\t<v8e:Data xsi:type=\"xs:boolean\">{b}</v8e:Data>\r\n"
+        )),
+        Value::Date(d) => {
+            let p = d.parts();
+            Ok(format!(
+                "\t\t<v8e:Data xsi:type=\"xs:dateTime\">{:04}-{:02}-{:02}T{:02}:{:02}:{:02}</v8e:Data>\r\n",
+                p.year, p.month, p.day, p.hour, p.minute, p.second
+            ))
+        }
+        Value::Number(n) => Ok(format!(
+            "\t\t<v8e:Data xsi:type=\"xs:decimal\">{n}</v8e:Data>\r\n"
+        )),
         _ => Err(refusal(UNLOAD, "файл: данные события")),
     }
 }
 
-pub(crate) fn metadata_names(app: &Application, m: &Meta) -> Result<(String, String), HostError> {
-    match m {
-        Meta::None => Ok((String::new(), String::new())),
-        Meta::One(r) => {
-            let model = app.model();
-            if let Some((_, pres)) = scheduled_job_names(app, r.uuid) {
-                return Ok((r.name.clone(), pres));
-            }
-            let def = model
-                .objects
-                .iter()
-                .find(|d| d.md == r.uuid)
-                .ok_or_else(|| refusal(UNLOAD, "метаданные события не объект конфигурации"))?;
-            let kind = kind_presentation(def.kind).ok_or_else(|| {
-                refusal(
-                    UNLOAD,
-                    &format!("метаданные вида {}", def.kind.name(Lang::Ru)),
-                )
-            })?;
-            let code = &model.lang_code;
-            let synonym = crate::types::synonym(&def.synonym, &def.name, code);
-            Ok((r.name.clone(), format!("{kind}. {synonym}")))
+fn russian_name(name: &str) -> String {
+    match name.strip_prefix("ScheduledJob.") {
+        Some(rest) => format!("РегламентноеЗадание.{rest}"),
+        None => name.to_string(),
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Shown {
+    pub(crate) name: String,
+    name_en: String,
+    pub(crate) presentation: String,
+    filter: (String, String),
+}
+
+impl Shown {
+    fn live(name: String, name_en: String, presentation: String) -> Shown {
+        Shown {
+            filter: (name.clone(), presentation.clone()),
+            name,
+            name_en,
+            presentation,
         }
-        Meta::Many(_) => Err(refusal(UNLOAD, "несколько объектов метаданных события")),
+    }
+}
+
+fn metadata_shown(reader: &Reader<'_>, r: &evlog::MetaRef) -> Shown {
+    let model = reader.app.model();
+    let config = &model.config;
+    let code = &model.lang_code;
+    let name = russian_name(&r.name);
+    let as_kept = || {
+        reader.tell(&format!("the metadata {name} is shown by its name in the log: its kind was not compared with 1C, or the model does not have it"));
+        Shown::live(name.clone(), r.name.clone(), name.clone())
+    };
+    if let Some(o) = config.objects.iter().find(|o| o.id == r.uuid) {
+        let Some((en, ru, kind)) = words_of(o.kind.as_str()) else {
+            return as_kept();
+        };
+        let synonym = crate::types::synonym(&o.synonym, &o.name, code);
+        return Shown::live(
+            format!("{ru}.{}", o.name),
+            format!("{en}.{}", o.name),
+            format!("{kind}. {synonym}"),
+        );
+    }
+    if config.id == r.uuid || config.header_id == r.uuid {
+        let (en, ru, kind) = CONFIGURATION;
+        let own = match config.props.iter().find(|p| p.name == "Name") {
+            Some(md_model::Prop {
+                value: md_model::Value::Text(t),
+                ..
+            }) => t.as_str(),
+            _ => "",
+        };
+        let synonym = synonym_of(&config.props, own, code);
+        let mut shown = Shown::live(
+            format!("{ru}.{own}"),
+            format!("{en}.{own}"),
+            format!("{kind}. {synonym}"),
+        );
+        shown.filter.0 = String::new();
+        return shown;
+    }
+    if let Some(part) = reader.part(r.uuid) {
+        return part;
+    }
+    let removed = name
+        .split_once('.')
+        .filter(|(_, own)| {
+            !own.contains('.') && !reader.is_there(r.uuid) && reader.model_is_whole()
+        })
+        .and_then(|(word, own)| {
+            let words = KINDS
+                .iter()
+                .chain(&PARTS)
+                .chain([&CONFIGURATION])
+                .find(|w| w.1 == word)?;
+            let kind = match words.0 {
+                "Attribute" => "Реквизит табличной части",
+                _ => words.2,
+            };
+            Some(format!("{kind}.{own} <Удалено>"))
+        });
+    let Some(presentation) = removed else {
+        return as_kept();
+    };
+    Shown {
+        name: String::new(),
+        name_en: String::new(),
+        presentation,
+        filter: (name.clone(), format!("{name} <Удалено>")),
+    }
+}
+
+fn path_uuid(app: &Application, path: MdPath) -> Option<crate::model::Uuid16> {
+    let model = app.model();
+    match path {
+        MdPath::Object(o) => Some(model.obj(o).md),
+        MdPath::CommonModule(i) => model.common_modules.get(i).map(|m| m.md),
+        MdPath::SessionParam(i) => model.session_params.get(i).map(|p| p.md),
+        MdPath::Subscription(i) => model.subscriptions.get(i).map(|s| s.md),
+        MdPath::Subsystem(k) => model.subsystem(k).map(|o| o.id),
+        MdPath::Other(i) => model.config.objects.get(i).map(|o| o.id),
+        MdPath::Configuration | MdPath::ConfigurationObject => Some(model.config.id),
+        _ => None,
     }
 }
 
@@ -232,7 +558,35 @@ pub(crate) fn data_node(app: &Application, v: &Value) -> Result<brace::Node, Hos
     })
 }
 
-fn data_value(app: &Application, n: &brace::Node) -> Result<Value, HostError> {
+pub(crate) fn date_kept(t: &str) -> Option<bsl_prim::BslDate> {
+    let part = |a: usize, b: usize| t.get(a..b)?.parse::<u32>().ok();
+    bsl_prim::BslDate::from_parts(
+        part(0, 4)?,
+        part(4, 6)?,
+        part(6, 8)?,
+        part(8, 10)?,
+        part(10, 12)?,
+        part(12, 14)?,
+    )
+}
+
+fn data_kept(reader: &Reader<'_>, e: &Event) -> Option<brace::Node> {
+    let tag = e.data.at(0).and_then(brace::Node::text);
+    if matches!(tag, Some("U" | "B" | "S" | "N" | "D" | "R")) {
+        return None;
+    }
+    if e.event == "_$InfoBase$_.SetPredefinedDataUpdate" {
+        return Some(evlog::data::undefined());
+    }
+    reader.tell(&format!(
+        "the data of the events {} are given as the log keeps them: their structure was not compared with 1C",
+        e.event
+    ));
+    Some(evlog::data::string(&brace::to_text(&e.data)))
+}
+
+fn data_value(reader: &Reader<'_>, n: &brace::Node) -> Result<Value, HostError> {
+    let app = reader.app;
     let bad = || refusal(UNLOAD, "данные события");
     let tag = n.at(0).and_then(brace::Node::text).ok_or_else(bad)?;
     let body = n.at(1);
@@ -245,32 +599,23 @@ fn data_value(app: &Application, n: &brace::Node) -> Result<Value, HostError> {
                 .and_then(bsl_prim::Number::parse)
                 .ok_or_else(bad)?,
         ),
-        "D" => {
-            let t = body.and_then(brace::Node::text).ok_or_else(bad)?;
-            let part = |a: usize, b: usize| t.get(a..b).and_then(|s| s.parse::<u32>().ok());
-            let d = match (
-                part(0, 4),
-                part(4, 6),
-                part(6, 8),
-                part(8, 10),
-                part(10, 12),
-                part(12, 14),
-            ) {
-                (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s)) => {
-                    bsl_prim::BslDate::from_parts(y, mo, d, h, mi, s)
-                }
-                _ => None,
-            };
-            Value::Date(d.ok_or_else(bad)?)
-        }
+        "D" => Value::Date(
+            body.and_then(brace::Node::text)
+                .and_then(date_kept)
+                .ok_or_else(bad)?,
+        ),
         "R" => {
             let t = body.and_then(brace::Node::text).ok_or_else(bad)?;
             let (table, hex) = t.split_once(':').ok_or_else(bad)?;
-            let obj = table
-                .parse::<u32>()
-                .ok()
-                .and_then(|no| app.model().obj_of_ref_number(no))
-                .ok_or_else(bad)?;
+            let number = table.parse::<u32>().ok().ok_or_else(bad)?;
+            let Some(obj) = app.model().obj_of_ref_number(number) else {
+                let text = if reader.table_is_removed(number) {
+                    format!("<Объект не найден> ({table}:{hex})")
+                } else {
+                    format!("{table}:{hex}")
+                };
+                return Ok(Value::from(text.as_str()));
+            };
             let mut id = [0u8; 16];
             for (i, b) in id.iter_mut().enumerate() {
                 *b = hex
@@ -334,20 +679,89 @@ fn transaction_text(all: &[Event], e: &Event) -> String {
         .map_or(e.time, |b| b.time);
     let p = begin.parts();
     format!(
-        "{:02}.{:02}.{:04} {:02}:{:02}:{:02} ({})",
+        "{:02}.{:02}.{:04} {}:{:02}:{:02} ({})",
         p.day, p.month, p.year, p.hour, p.minute, p.second, token.0
     )
 }
 
-fn row(app: &Application, all: &[Event], e: &Event) -> Result<Vec<Value>, HostError> {
-    if e.status == TxStatus::Unfinished {
-        return Err(refusal(UNLOAD, "событие незавершённой транзакции"));
+struct Who {
+    uuid: crate::model::Uuid16,
+    name: String,
+    computer: String,
+    hidden: bool,
+}
+
+impl Who {
+    fn hides_data_of(&self, e: &Event) -> bool {
+        self.hidden && (e.event == "_$Session$_.Authentication" || e.event.starts_with("_$User$_."))
     }
-    let event_pres = event_presentation(&e.event)
-        .ok_or_else(|| refusal(UNLOAD, &format!("событие {}", e.event)))?;
-    let app_pres = app_shown(&e.app);
+}
+
+fn who(users: Option<&HashSet<crate::model::Uuid16>>, e: &Event) -> Who {
+    let nil = crate::model::Uuid16::from_bytes([0; 16]);
+    if e.user.is_none() && e.event == "_$Session$_.AuthenticationError" {
+        return Who {
+            uuid: nil,
+            name: String::new(),
+            computer: e.computer.clone(),
+            hidden: false,
+        };
+    }
     let user = e.user.clone().unwrap_or_else(evlog::UserRef::nobody);
-    let (md, md_pres) = metadata_names(app, &e.metadata)?;
+    if users.is_some_and(|u| !u.contains(&user.uuid)) {
+        return Who {
+            uuid: nil,
+            name: String::new(),
+            computer: String::new(),
+            hidden: true,
+        };
+    }
+    Who {
+        uuid: user.uuid,
+        name: user.name,
+        computer: e.computer.clone(),
+        hidden: false,
+    }
+}
+
+fn metadata_of(e: &Event) -> &[evlog::MetaRef] {
+    match &e.metadata {
+        Meta::None => &[],
+        Meta::One(m) => std::slice::from_ref(m),
+        Meta::Many(all) => all,
+    }
+}
+
+fn row(reader: &Reader<'_>, all: &[Event], e: &Event) -> Result<Vec<Value>, HostError> {
+    let event_pres = event_presentation(&e.event);
+    let app_pres = app_shown(&e.app);
+    let user = reader.who(e);
+    let of_event = metadata_of(e);
+    let shown = of_event.iter().map(|m| metadata_shown(reader, m));
+    let shown = shown.map(|m| {
+        (
+            Value::from(m.name.as_str()),
+            Value::from(m.presentation.as_str()),
+        )
+    });
+    let (md, md_pres) = if e.event.starts_with("_$Access$_.") || matches!(e.metadata, Meta::Many(_))
+    {
+        let (names, presentations) = shown.unzip();
+        (
+            bsl_stdlib::new_array(names),
+            bsl_stdlib::new_array(presentations),
+        )
+    } else {
+        shown
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| (Value::from(""), Value::from("")))
+    };
+    let data = match crate::event_log_structure::read(reader, &e.event, &e.data) {
+        _ if user.hides_data_of(e) => Value::Undefined,
+        Some(s) => s.value,
+        None => data_value(reader, data_kept(reader, e).as_ref().unwrap_or(&e.data))?,
+    };
     Ok(vec![
         enum_of(LEVEL, level_name(e.level))?,
         Value::Date(e.time),
@@ -357,11 +771,11 @@ fn row(app: &Application, all: &[Event], e: &Event) -> Result<Vec<Value>, HostEr
         Value::from(event_pres.as_str()),
         bsl_stdlib::values::new_uuid(*user.uuid.as_bytes()),
         Value::from(user.name.as_str()),
-        Value::from(e.computer.as_str()),
-        Value::from(md.as_str()),
-        Value::from(md_pres.as_str()),
+        Value::from(user.computer.as_str()),
+        md,
+        md_pres,
         Value::from(e.comment.as_str()),
-        data_value(app, &e.data)?,
+        data,
         Value::from(e.data_presentation.as_str()),
         enum_of(STATUS, status_name(e.status))?,
         Value::from(transaction_text(all, e).as_str()),
@@ -390,7 +804,7 @@ enum Cond {
     Status(Vec<TxStatus>),
     App(Vec<String>),
     User(Vec<String>),
-    Metadata(Vec<String>),
+    Metadata(Vec<String>, Vec<crate::model::Uuid16>),
     Data(brace::Node),
     Comment(String),
     From(bsl_prim::BslDate),
@@ -450,24 +864,29 @@ fn condition(app: &Application, key: &str, v: &Value) -> Result<Option<Cond>, Ho
         ),
         "имяприложения" => Cond::App(strings(key, v)?),
         "пользователь" => Cond::User(strings(key, v)?),
-        "метаданные" => Cond::Metadata(
-            items_of(v)
-                .iter()
-                .map(|x| match x {
-                    Value::String(s) => Ok(s.to_string_lossy()),
-                    _ => match key_of(x) {
-                        Some(crate::meta::MdKey::Path(MdPath::Object(obj))) => {
-                            let def = app.model().obj(obj);
-                            Ok(format!("{}.{}", def.kind.name(Lang::Ru), def.name))
+        "метаданные" => {
+            let (mut names, mut objects) = (Vec::new(), Vec::new());
+            for x in items_of(v) {
+                match &x {
+                    Value::String(s) => names.push(s.to_string_lossy()),
+                    Value::Undefined => return Err(type_mismatch(2)),
+                    _ => match key_of(&x) {
+                        Some(crate::meta::MdKey::Path(path)) => {
+                            objects.push(path_uuid(app, path).ok_or_else(|| {
+                                refusal(UNLOAD, "отбор Метаданные: значение не объект конфигурации")
+                            })?);
                         }
-                        _ => Err(refusal(
-                            UNLOAD,
-                            "отбор Метаданные: значение не объект конфигурации",
-                        )),
+                        _ => {
+                            return Err(refusal(
+                                UNLOAD,
+                                "отбор Метаданные: значение не объект конфигурации",
+                            ));
+                        }
                     },
-                })
-                .collect::<Result<_, _>>()?,
-        ),
+                }
+            }
+            Cond::Metadata(names, objects)
+        }
         "данные" => Cond::Data(data_node(app, v)?),
         "комментарий" => match v {
             Value::String(s) => Cond::Comment(s.to_string_lossy().to_lowercase()),
@@ -508,12 +927,16 @@ fn matches(c: &Cond, e: &Event) -> bool {
             let name = e.user.as_ref().map_or("", |u| u.name.as_str());
             s.iter().any(|x| x == name)
         }
-        Cond::Metadata(s) => match &e.metadata {
-            Meta::One(r) => s
-                .iter()
-                .any(|x| bsl_prim::fold_name(x) == bsl_prim::fold_name(&r.name)),
-            _ => false,
-        },
+        Cond::Metadata(s, objects) => metadata_of(e).iter().any(|r| {
+            let (kept, shown) = (
+                bsl_prim::fold_name(&r.name),
+                bsl_prim::fold_name(&russian_name(&r.name)),
+            );
+            objects.contains(&r.uuid)
+                || s.iter()
+                    .map(|x| bsl_prim::fold_name(x))
+                    .any(|x| x == kept || x == shown)
+        }),
         Cond::Data(n) => *n == e.data,
         Cond::Comment(s) => e.comment.to_lowercase().contains(s.as_str()),
         Cond::From(d) => e.time >= *d,
@@ -601,7 +1024,7 @@ fn unload(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Val
         passed = passed.split_off(passed.len() - limit);
     }
     if let Some(path) = file {
-        let xml = file_xml(app, &all, &passed)?;
+        let xml = file_xml(&Reader::new(app), &all, &passed)?;
         crate::read_budget::reserve(ex, xml.len() as u64)?;
         let host = ex.runtime().app().clone();
         host.check(ex, bsl_vm::GuardedOp::File)?;
@@ -612,9 +1035,10 @@ fn unload(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Val
             .map_err(|_| refusal(UNLOAD, "запись файла не удалась"))?;
         return Ok(Value::Undefined);
     }
+    let reader = Reader::new(app);
     let rows: Vec<Vec<Value>> = passed
         .iter()
-        .map(|e| row(app, &all, e))
+        .map(|e| row(&reader, &all, e))
         .collect::<Result<_, _>>()?;
     crate::read_budget::reserve(ex, (rows.len() as u64).saturating_mul(4096))?;
     ex.call_method(&table, "Очистить", &mut [], false)?;
@@ -634,7 +1058,7 @@ fn unload(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Val
     Ok(Value::Undefined)
 }
 
-fn file_xml(app: &Application, all: &[Event], events: &[&Event]) -> Result<Vec<u8>, HostError> {
+fn file_xml(reader: &Reader<'_>, all: &[Event], events: &[&Event]) -> Result<Vec<u8>, HostError> {
     const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<v8e:EventLog xmlns:v8e=\"http://v8.1c.ru/eventLog\" \
                         xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"";
     let mut s = String::from("\u{feff}");
@@ -645,33 +1069,18 @@ fn file_xml(app: &Application, all: &[Event], events: &[&Event]) -> Result<Vec<u
     }
     s.push_str(">\r\n");
     for e in events {
-        let data = data_element(app, &e.data)?;
-        let event_pres = event_presentation(&e.event)
-            .ok_or_else(|| refusal(UNLOAD, &format!("событие {}", e.event)))?;
-        let app_pres = app_shown(&e.app);
-        let user = e.user.clone().unwrap_or_else(evlog::UserRef::nobody);
-        let (md, md_pres) = match &e.metadata {
-            Meta::None => (String::new(), String::new()),
-            m => {
-                let (_, pres) = metadata_names(app, m)?;
-                let Meta::One(r) = m else {
-                    return Err(refusal(UNLOAD, "несколько объектов метаданных события"));
-                };
-                if let Some((name, _)) = scheduled_job_names(app, r.uuid) {
-                    (name, pres)
-                } else {
-                    let model = app.model();
-                    let def = model
-                        .objects
-                        .iter()
-                        .find(|d| d.md == r.uuid)
-                        .ok_or_else(|| {
-                            refusal(UNLOAD, "метаданные события не объект конфигурации")
-                        })?;
-                    (format!("{}.{}", def.kind.name(Lang::En), def.name), pres)
-                }
-            }
+        let user = reader.who(e);
+        let data = match crate::event_log_structure::read(reader, &e.event, &e.data) {
+            _ if user.hides_data_of(e) => data_element(reader, &evlog::data::undefined())?,
+            Some(s) => s.file,
+            None => data_element(reader, data_kept(reader, e).as_ref().unwrap_or(&e.data))?,
         };
+        let event_pres = event_presentation(&e.event);
+        let app_pres = app_shown(&e.app);
+        let metadata: Vec<Shown> = metadata_of(e)
+            .iter()
+            .map(|m| metadata_shown(reader, m))
+            .collect();
         let p = e.time.parts();
         let date = format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
@@ -687,13 +1096,27 @@ fn file_xml(app: &Application, all: &[Event], events: &[&Event]) -> Result<Vec<u
             ("EventPresentation", event_pres),
             ("User", user.uuid.to_string()),
             ("UserName", user.name.clone()),
-            ("Computer", e.computer.clone()),
-            ("Metadata", md),
-            ("MetadataPresentation", md_pres),
-            ("Comment", e.comment.clone()),
+            ("Computer", user.computer.clone()),
         ] {
             element(&mut s, tag, &value);
         }
+        for (tag, of) in [
+            ("Metadata", (|m| &m.name_en) as fn(&Shown) -> &String),
+            ("MetadataPresentation", |m| &m.presentation),
+        ] {
+            let many = e.event.starts_with("_$Access$_.") || matches!(e.metadata, Meta::Many(_));
+            if many && !metadata.is_empty() {
+                s.push_str(&format!("\t\t<v8e:{tag}>\r\n"));
+                for m in &metadata {
+                    let text = escaped(of(m));
+                    s.push_str(&format!("\t\t\t<v8e:Item>{text}</v8e:Item>\r\n"));
+                }
+                s.push_str(&format!("\t\t</v8e:{tag}>\r\n"));
+            } else {
+                element(&mut s, tag, metadata.first().map_or("", |m| of(m)));
+            }
+        }
+        element(&mut s, "Comment", &e.comment);
         s.push_str(&data);
         for (tag, value) in [
             ("DataPresentation", e.data_presentation.clone()),
@@ -718,11 +1141,15 @@ fn element(s: &mut String, tag: &str, value: &str) {
         s.push_str(&format!("\t\t<v8e:{tag}/>\r\n"));
         return;
     }
-    let text = value
+    let text = escaped(value);
+    s.push_str(&format!("\t\t<v8e:{tag}>{text}</v8e:{tag}>\r\n"));
+}
+
+pub(crate) fn escaped(value: &str) -> String {
+    value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    s.push_str(&format!("\t\t<v8e:{tag}>{text}</v8e:{tag}>\r\n"));
+        .replace('>', "&gt;")
 }
 
 fn column_name_error() -> HostError {
@@ -763,11 +1190,6 @@ fn filter_values(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallRes
         _ => return Err(type_mismatch(1).into()),
     };
     let all = events(app, FILTER_VALUES)?;
-    for e in &all {
-        if event_presentation(&e.event).is_none() {
-            return Err(refusal(FILTER_VALUES, &format!("событие {}", e.event)).into());
-        }
-    }
     let mut fields: Vec<(&str, Value)> = Vec::new();
     for name in names {
         let mut pairs: Vec<(Value, Value)> = Vec::new();
@@ -780,8 +1202,12 @@ fn filter_values(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallRes
         };
         let value = match name {
             "Пользователь" => {
+                let reader = Reader::new(app);
                 for e in &all {
-                    let u = e.user.clone().unwrap_or_else(evlog::UserRef::nobody);
+                    let u = reader.who(e);
+                    if u.uuid.as_bytes() == &[0; 16] {
+                        continue;
+                    }
                     add(
                         u.uuid.to_string(),
                         bsl_stdlib::values::new_uuid(*u.uuid.as_bytes()),
@@ -805,8 +1231,7 @@ fn filter_values(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallRes
             }
             "Событие" => {
                 for e in &all {
-                    let p = event_presentation(&e.event)
-                        .ok_or_else(|| refusal(FILTER_VALUES, &format!("событие {}", e.event)))?;
+                    let p = event_presentation(&e.event);
                     add(
                         e.event.clone(),
                         Value::from(e.event.as_str()),
@@ -817,17 +1242,17 @@ fn filter_values(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallRes
                 bsl_stdlib::new_map_of(ex, pairs)
             }
             "Метаданные" => {
+                let reader = &Reader::new(app);
                 for e in &all {
-                    if matches!(e.metadata, Meta::None) {
-                        continue;
+                    for m in metadata_of(e) {
+                        let (n, p) = metadata_shown(reader, m).filter;
+                        add(
+                            n.clone(),
+                            Value::from(n.as_str()),
+                            Value::from(p.as_str()),
+                            &mut pairs,
+                        );
                     }
-                    let (n, p) = metadata_names(app, &e.metadata)?;
-                    add(
-                        n.clone(),
-                        Value::from(n.as_str()),
-                        Value::from(p.as_str()),
-                        &mut pairs,
-                    );
                 }
                 bsl_stdlib::new_map_of(ex, pairs)
             }

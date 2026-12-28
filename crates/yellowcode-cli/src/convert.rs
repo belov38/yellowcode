@@ -1,3 +1,4 @@
+use clap::ValueEnum;
 use std::{io::Write, path::PathBuf};
 use yellowcode_core::plain::convert::{self, Format, Layout, Request};
 
@@ -12,6 +13,10 @@ use yellowcode_core::plain::convert::{self, Format, Layout, Request};
 Память (--memory-limit, для DT -> CF, DT -> 1CD и EPF/ERF <-> XML): загрузка DT в 1CD открывает получившуюся базу для проверки \
 под тем же бюджетом, и проверочному открытию базам уровня УНФ нужно около 1792 МиБ, уровня ERP около 3 ГиБ. Это нижняя \
 граница, а не память всей загрузки. Если памяти не хватает, команда отказывает с MEMORY_LIMIT: поднимите --memory-limit.
+
+CF из DT и 1CD: если конфигурацию обновляли динамически и база хранит остатки обновления, CF содержит обновлённую \
+конфигурацию базы данных, как выгрузка Конфигуратора (строка об этом — в stderr, числа — в dynamicUpdate ответа); с --raw — \
+как конфигурация хранится в базе.
 
 Проект 1C:EDT (каталог с DT-INF/PROJECT.PMF) переводится в выгрузку XML конфигуратора 2.21: описания объектов, \
 модули, предопределённые данные, права, расписания, командный интерфейс, начальная страница, пакеты XDTO, формы, \
@@ -46,6 +51,9 @@ XDTO, справка, макеты и картинки; имя проекта �
 
   # Сохранить конфигурацию из DT в CF
   yellowcode convert backup.dt --to cf --output configuration.cf
+
+  # Сохранить конфигурацию из DT как она хранится, с остатками динамического обновления
+  yellowcode convert backup.dt --to cf --output stored.cf --raw
 
   # Сохранить конфигурацию файловой базы в CF
   yellowcode convert base --to cf --output configuration.cf
@@ -93,6 +101,12 @@ pub(crate) struct Args {
     without_users: bool,
     #[arg(
         long,
+        help = "Только DT -> CF и 1CD -> CF: вернуть конфигурацию как она хранится в базе, не применяя остатки \
+                динамического обновления"
+    )]
+    raw: bool,
+    #[arg(
+        long,
         value_name = "NAME",
         help = "Только XML -> EDT для расширения: имя проекта базовой конфигурации в рабочей области EDT \
                 (Base-Project проекта расширения)"
@@ -133,6 +147,26 @@ impl Args {
         self.without_users
     }
 
+    pub(crate) fn raw(&self) -> bool {
+        self.raw
+    }
+
+    pub(crate) fn usage_error(&self) -> Option<clap::Error> {
+        if !self.raw || matches!(self.to, Format::Cf) {
+            return None;
+        }
+        let to = self.to.to_possible_value()?;
+        let mut cli = <crate::Cli as clap::CommandFactory>::command();
+        cli.build();
+        Some(cli.find_subcommand_mut("convert")?.error(
+            clap::error::ErrorKind::ArgumentConflict,
+            format!(
+                "the argument '--raw' cannot be used with '--to {}': only a CF has a stored form to return",
+                to.get_name()
+            ),
+        ))
+    }
+
     pub(crate) fn users_layout(&self) -> Option<Layout> {
         self.users_layout
     }
@@ -162,6 +196,11 @@ pub(crate) fn run(
     report: Option<&crate::convert_report::Session>,
 ) -> yellowcode_core::Result<i32> {
     let base_project = args.base_project.clone();
+    let run = if args.raw {
+        convert::run_stored
+    } else {
+        convert::run_observed
+    };
     let request: Request = args.into();
     if let Some(base) = base_project {
         return match report {
@@ -175,8 +214,8 @@ pub(crate) fn run(
     match report {
         Some(report) => {
             report.survey_before(&request);
-            convert::run_observed(request, out, err, &mut |step| report.step(step))
+            run(request, out, err, &mut |step| report.step(step))
         }
-        None => convert::run(request, out, err),
+        None => run(request, out, err, &mut |_| {}),
     }
 }

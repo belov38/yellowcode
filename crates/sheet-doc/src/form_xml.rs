@@ -18,6 +18,10 @@ const KNOWN: &[(&str, &str)] = &[
 const OPEN: &str = "<uo:v xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" \
 xmlns:sd=\"http://v8.1c.ru/8.2/data/spreadsheet\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\">";
 
+const CALL_DATA_OPEN: &str = "<uo:v xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" \
+xmlns:sd=\"http://v8.1c.ru/8.2/data/spreadsheet\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
+xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\">";
+
 const SYNCH_OPEN: &str = "<uo:v xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" \
 xmlns:sd=\"http://v8.1c.ru/8.2/data/spreadsheet\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
 xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\">";
@@ -62,6 +66,10 @@ fn esc(s: &str, attr: bool) -> String {
 
 pub(crate) fn write(doc_xml: &str, key: &str, depth: usize) -> Result<String, String> {
     write_with_open(OPEN, doc_xml, key, depth)
+}
+
+pub(crate) fn write_call_data(doc_xml: &str, key: &str, depth: usize) -> Result<String, String> {
+    write_with_open(CALL_DATA_OPEN, doc_xml, key, depth)
 }
 
 pub(crate) fn write_synch(doc_xml: &str, key: &str, depth: usize) -> Result<String, String> {
@@ -275,6 +283,10 @@ pub fn read(uo_v: &str) -> Result<Sheet, String> {
         .children()
         .find(|c| c.is_element() && c.tag_name().name() == "v")
         .ok_or("no uo:v")?;
+    read_node(v)
+}
+
+pub fn read_node(v: Node) -> Result<Sheet, String> {
     let mut inner = String::new();
     for c in v.children().filter(|c| {
         c.is_element()

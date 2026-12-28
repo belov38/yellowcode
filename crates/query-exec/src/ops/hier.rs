@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use ibschema::storage::IndexId;
+use ibschema::storage::{IndexId, TableId};
 use query_ir::{ExecError, HierTable, PExpr, QValue};
 
 use super::join::key_charged;
@@ -213,9 +213,31 @@ pub enum Seeds<'a> {
     Rel(Option<BoxOp<'a>>),
 }
 
+pub struct Policy<'a> {
+    table: TableId,
+    allowed: bool,
+    visible: Vec<BoxOp<'a>>,
+}
+
+impl<'a> Policy<'a> {
+    pub fn new(table: TableId, allowed: bool, visible: Vec<BoxOp<'a>>) -> Self {
+        Self {
+            table,
+            allowed,
+            visible,
+        }
+    }
+}
+
+struct Visible {
+    allowed: bool,
+    ids: HashSet<[u8; 16]>,
+}
+
 pub struct HierarchyClosure<'a> {
     tables: Vec<HierTable>,
     seeds: Seeds<'a>,
+    policies: Vec<Policy<'a>>,
     use_index: bool,
     out: Option<std::vec::IntoIter<Row>>,
     held: u64,
@@ -1032,7 +1054,10 @@ impl<'c, 'a> ClosureBuild<'c, 'a> {
         tables: &[HierTable],
         use_index: bool,
         seeds: Vec<QValue>,
+        policies: &mut [Policy<'a>],
     ) -> Result<(), ExecError> {
+        let mut visible: Vec<Option<Visible>> = Vec::new();
+        visible.resize_with(policies.len(), || None);
         let mut children: Vec<Option<Children>> = Vec::new();
         hierarchy_reserve(
             &mut children,
@@ -1044,9 +1069,10 @@ impl<'c, 'a> ClosureBuild<'c, 'a> {
         children.resize_with(tables.len(), || None);
         let mut seen = HashSet::new();
         let mut seen_model = HierarchyHash::<(Key, ())>::new();
-        for seed in seeds {
+        let mut scratch = WalkScratch::default();
+        for seed in &seeds {
             self.cx.tick()?;
-            let slot = match &seed {
+            let slot = match seed {
                 QValue::Null => continue,
                 QValue::Ref { table, id } => tables
                     .iter()
@@ -1056,10 +1082,31 @@ impl<'c, 'a> ClosureBuild<'c, 'a> {
             };
             let mut pending = false;
             let Some((ti, id)) = slot else {
-                self.add(&seed, &mut seen, &mut seen_model, &mut pending)?;
+                self.add(seed, &mut seen, &mut seen_model, &mut pending)?;
                 continue;
             };
             let table = tables.get(ti).ok_or_else(invalid_size)?;
+            if let Some(at) = policies.iter().position(|p| p.table == table.table) {
+                let (Some(policy), Some(left)) = (policies.get_mut(at), visible.get_mut(at)) else {
+                    return Err(invalid_size());
+                };
+                if left.is_none() {
+                    *left = Some(self.visible(policy)?);
+                }
+                let visible = left.as_ref().ok_or_else(invalid_size)?;
+                let slot = children.get_mut(ti).ok_or_else(invalid_size)?;
+                if slot.is_none() {
+                    *slot = Some(self.children(table, use_index)?);
+                }
+                let children = slot.as_ref().ok_or_else(invalid_size)?;
+                self.walk_visible(
+                    (table, children, visible),
+                    seed,
+                    (&mut seen, &mut seen_model),
+                    &mut scratch,
+                )?;
+                continue;
+            }
             let next_walk = size_add(self.walk, NODE_WALK)?;
             self.cx.mem.grow(NODE_WALK)?;
             self.walk = next_walk;
@@ -1075,15 +1122,12 @@ impl<'c, 'a> ClosureBuild<'c, 'a> {
                     self.add(value, &mut seen, &mut seen_model, &mut pending)?;
                 }
             } else if src
-                .get_by_id_fields(table.table, &seed, &[table.id])?
+                .get_by_id_fields(table.table, seed, &[table.id])?
                 .is_some()
-                && let Some(index) = self.add(&seed, &mut seen, &mut seen_model, &mut pending)?
+                && let Some(index) = self.add(seed, &mut seen, &mut seen_model, &mut pending)?
             {
                 if children.get(ti).is_some_and(Option::is_none) {
-                    let child = match hierarchy_index(table, use_index, self.cx) {
-                        Some(index) => Children::Index(index),
-                        None => Children::Map(self.children_map(table)?),
-                    };
+                    let child = self.children(table, use_index)?;
                     *children.get_mut(ti).ok_or_else(invalid_size)? = Some(child);
                 }
                 let mut queue = Vec::new();
@@ -1158,6 +1202,139 @@ impl<'c, 'a> ClosureBuild<'c, 'a> {
                 self.cx.mem.shrink(NODE_WALK);
             }
         }
+        if self.out.is_empty() {
+            for seed in seeds.iter().filter(|seed| !matches!(seed, QValue::Null)) {
+                self.cx.tick()?;
+                self.add(seed, &mut seen, &mut seen_model, &mut false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn children(&mut self, table: &HierTable, use_index: bool) -> Result<Children, ExecError> {
+        Ok(match hierarchy_index(table, use_index, self.cx) {
+            Some(index) => Children::Index(index),
+            None => Children::Map(self.children_map(table)?),
+        })
+    }
+
+    fn visible(&mut self, policy: &mut Policy<'a>) -> Result<Visible, ExecError> {
+        let mut ids: HashSet<[u8; 16]> = HashSet::new();
+        let mut model = HierarchyHash::<([u8; 16], ())>::new();
+        for input in std::mem::take(&mut policy.visible) {
+            self.input = Some(input);
+            while let Some(row) = match self.input.as_mut() {
+                Some(input) => input.next(self.cx)?,
+                None => None,
+            } {
+                self.cx.tick()?;
+                let Some(QValue::Ref { id, .. }) = row.first() else {
+                    return Err(fatal("a visible row of a hierarchy without a reference"));
+                };
+                if !ids.contains(id) {
+                    let prepared = model.prepare(&self.cx.mem, &mut self.temp)?;
+                    ids.insert(*id);
+                    model.inserted(prepared, ids.capacity(), &self.cx.mem, &mut self.temp)?;
+                }
+            }
+            self.close_input();
+        }
+        Ok(Visible {
+            allowed: policy.allowed,
+            ids,
+        })
+    }
+
+    fn children_of(
+        &mut self,
+        (table, children): (&HierTable, &Children),
+        parent: &QValue,
+        out: &mut Vec<[u8; 16]>,
+    ) -> Result<(), ExecError> {
+        out.clear();
+        let id_of = |value: Option<&QValue>| match value {
+            Some(QValue::Ref { id, .. }) => Ok(*id),
+            _ => Err(fatal("a row of a hierarchy without a reference")),
+        };
+        match children {
+            Children::Index(index) => {
+                let key = std::slice::from_ref(parent);
+                let bound = Bound::Included(key);
+                let src = self.cx.src;
+                for row in
+                    src.range_fields(table.table, *index, bound, bound, false, &[table.id])?
+                {
+                    self.cx.tick()?;
+                    let id = id_of(row?.get(usize::from(table.id.0)))?;
+                    hierarchy_reserve(out, 1, &self.cx.mem, self.cx.env, &mut self.temp)?;
+                    out.push(id);
+                }
+            }
+            Children::Map(map) => {
+                let key = HierarchyKey::new(parent, self.cx)?;
+                let list = map.get(&key.value);
+                drop(key);
+                for value in list.into_iter().flatten() {
+                    hierarchy_check(self.cx.env)?;
+                    let id = id_of(Some(value))?;
+                    hierarchy_reserve(out, 1, &self.cx.mem, self.cx.env, &mut self.temp)?;
+                    out.push(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_visible(
+        &mut self,
+        (table, children, visible): (&HierTable, &Children, &Visible),
+        seed: &QValue,
+        (seen, seen_model): (&mut HashSet<Key>, &mut HierarchyHash<(Key, ())>),
+        scratch: &mut WalkScratch,
+    ) -> Result<(), ExecError> {
+        let QValue::Ref { table: number, id } = seed else {
+            return Err(fatal("a hierarchy seed without a reference"));
+        };
+        let left = visible.ids.contains(id);
+        if !left
+            && *id != [0; 16]
+            && !visible.allowed
+            && (self.cx.src)
+                .get_by_id_fields(table.table, seed, &[table.id])?
+                .is_some()
+        {
+            return Err(super::security::denied());
+        }
+        scratch.queue.clear();
+        if !left || self.add(seed, seen, seen_model, &mut false)?.is_some() {
+            let (mem, env) = (&self.cx.mem, self.cx.env);
+            hierarchy_reserve(&mut scratch.queue, 1, mem, env, &mut self.temp)?;
+            scratch.queue.push(*id);
+        }
+        let mut head = 0usize;
+        while let Some(&id) = scratch.queue.get(head) {
+            head = head.checked_add(1).ok_or_else(invalid_size)?;
+            self.cx.tick()?;
+            let parent = QValue::Ref { table: *number, id };
+            self.children_of((table, children), &parent, &mut scratch.children)?;
+            for id in &scratch.children {
+                if !visible.ids.contains(id) {
+                    if visible.allowed {
+                        continue;
+                    }
+                    return Err(super::security::denied());
+                }
+                let child = QValue::Ref {
+                    table: *number,
+                    id: *id,
+                };
+                if self.add(&child, seen, seen_model, &mut false)?.is_some() {
+                    let (mem, env) = (&self.cx.mem, self.cx.env);
+                    hierarchy_reserve(&mut scratch.queue, 1, mem, env, &mut self.temp)?;
+                    scratch.queue.push(*id);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1199,6 +1376,12 @@ impl Drop for ClosureBuild<'_, '_> {
     }
 }
 
+#[derive(Default)]
+struct WalkScratch {
+    queue: Vec<[u8; 16]>,
+    children: Vec<[u8; 16]>,
+}
+
 enum Children {
     Index(IndexId),
     Map(HashMap<Key, Vec<QValue>>),
@@ -1225,10 +1408,15 @@ impl<'a> HierarchyClosure<'a> {
         Self {
             tables,
             seeds,
+            policies: Vec::new(),
             use_index,
             out: None,
             held: 0,
         }
+    }
+
+    pub fn restricted(self, policies: Vec<Policy<'a>>) -> Self {
+        Self { policies, ..self }
     }
 
     fn seed_values(&mut self, cx: &mut Cx<'a>, held: &mut u64) -> Result<Vec<QValue>, ExecError> {
@@ -1243,7 +1431,7 @@ impl<'a> HierarchyClosure<'a> {
     fn run(&mut self, cx: &mut Cx<'a>) -> Result<Vec<Row>, ExecError> {
         let mut build = ClosureBuild::new(cx);
         let seeds = self.seed_values(build.cx, &mut build.temp)?;
-        build.walk(&self.tables, self.use_index, seeds)?;
+        build.walk(&self.tables, self.use_index, seeds, &mut self.policies)?;
         let (rows, bytes) = build.finish()?;
         self.held = bytes;
         Ok(rows)
@@ -1252,9 +1440,12 @@ impl<'a> HierarchyClosure<'a> {
 
 impl<'a> Op<'a> for HierarchyClosure<'a> {
     fn close(&mut self, cx: &mut Cx<'a>) {
-        self.out = None;
+        self.out = Some(Vec::new().into_iter());
         cx.mem.shrink(std::mem::take(&mut self.held));
         if let Seeds::Rel(Some(q)) = &mut self.seeds {
+            q.close(cx);
+        }
+        for q in self.policies.iter_mut().flat_map(|p| &mut p.visible) {
             q.close(cx);
         }
     }
@@ -1267,7 +1458,7 @@ impl<'a> Op<'a> for HierarchyClosure<'a> {
         match self.out.as_mut().and_then(Iterator::next) {
             Some(r) => Ok(Some(r)),
             None => {
-                self.out = None;
+                self.out = Some(Vec::new().into_iter());
                 cx.mem.shrink(std::mem::take(&mut self.held));
                 Ok(None)
             }

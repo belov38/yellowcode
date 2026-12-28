@@ -905,7 +905,7 @@ pub fn explain_text_budgeted_with_session(
         if let Some(query_ir::TempOut::Put(table)) = &statement.temp_out {
             schemas.insert(table.clone());
         }
-        let stats = query_ir::sema::stats::stats(&statement);
+        let stats = query_ir::sema::stats::stats(&statement, base.schema());
         if stats.columns > query_exec::batch::PUBLIC_MAX_COLUMNS {
             return Err(structure(query_syntax::PublicParseLimit::Columns));
         }
@@ -973,7 +973,7 @@ pub fn explain_text_budgeted_with_session(
         grow(
             memory
                 .model
-                .build(&query_ir::sema::stats::stats(&statement)),
+                .build(&query_ir::sema::stats::stats(&statement, base.schema())),
         )?;
         let used_ext1 = balance_columns_scope::used(&statement, base.schema());
         let origin_source = used_ext1.then(|| unsafe { temp.origin_provider() });

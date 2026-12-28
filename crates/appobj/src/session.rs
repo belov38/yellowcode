@@ -117,6 +117,7 @@ pub struct SessionState {
     computer: String,
     started_at: bsl_prim::BslDate,
     pub(crate) params: Vec<Option<SharedValue>>,
+    pub(crate) records: Option<std::sync::Arc<crate::records::View>>,
     pub(crate) reuse: ReuseStore,
     pub(crate) presentations: crate::present::PresentationCache,
     pub(crate) safe_mode_disabled: bool,
@@ -148,6 +149,7 @@ impl SessionState {
             computer: s.computer,
             started_at: s.started_at,
             params: vec![None; params],
+            records: None,
             reuse: ReuseStore::default(),
             presentations: crate::present::PresentationCache::default(),
             safe_mode_disabled: false,
@@ -229,7 +231,7 @@ pub(crate) struct CallContext {
     pub common: HashMap<ModuleRef, ModuleInstanceRef>,
     pub md_cache: HashMap<crate::meta::MdKey, bsl_vm::ObjRef>,
     pub mgr_cache: HashMap<crate::managers::MgrKey, bsl_vm::ObjRef>,
-    pub read_cache: HashMap<crate::values::refs::RefValue, (u64, Rc<crate::read::ReadRow>)>,
+    pub read_cache: HashMap<crate::values::refs::RefValue, crate::read::CachedRow>,
     pub selections: Vec<std::rc::Weak<crate::select::SelectionObject>>,
     #[allow(dead_code)]
     pub opts: CallOptions,
@@ -240,10 +242,23 @@ pub(crate) struct CallContext {
     pub(crate) options_without_rows: bool,
 }
 
+impl CallContext {
+    pub(crate) fn param_set(&self, i: usize) -> Option<&Value> {
+        match self.params.get(i)? {
+            ParamSlot::Set(v) => Some(v),
+            ParamSlot::Unset | ParamSlot::Running => None,
+        }
+    }
+}
+
 pub fn read_options_without_rows(ex: &mut Execution, on: bool) {
     if let Some(c) = call_ctx(ex) {
         c.options_without_rows = on;
     }
+}
+
+pub fn application(ex: &mut Execution) -> Option<Arc<Application>> {
+    call_ctx(ex)?.query.app()
 }
 
 pub fn note_work_history(ex: &mut Execution, link: String) {
@@ -522,6 +537,7 @@ impl SessionParams {
         self.refuse_fixed_separator(i)?;
         crate::separation_mode::guard_session_param(&self.app, ex, &self.name_of(i))?;
         let c = call_ctx(ex).ok_or_else(|| internal("session parameters outside of a call"))?;
+        c.sess.records = None;
         if let Some(s) = c.params.get_mut(i) {
             *s = ParamSlot::Set(v);
         }
@@ -574,6 +590,7 @@ impl SessionParams {
             self.refuse_fixed_separator(i)?;
         }
         let c = call_ctx(ex).ok_or_else(|| internal("session parameters outside of a call"))?;
+        c.sess.records = None;
         for i in indexes {
             if let Some(s) = c.params.get_mut(i) {
                 *s = ParamSlot::Unset;

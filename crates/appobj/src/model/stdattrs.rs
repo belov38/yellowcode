@@ -300,7 +300,7 @@ fn std_type(a: StdAttr, b: &Behavior, cx: &StdCtx<'_>) -> TypeSet {
         S::LineNumber => TypeSet::number(9, 0, true),
         S::Order => TypeSet::number(10, 0, true),
         S::SentNo | S::ReceivedNo => TypeSet::number(15, 0, true),
-        S::Recorder if cx.kind != ObjKind::Sequence => TypeSet {
+        S::Recorder if cx.kind != ObjKind::Sequence || !cx.recorder_docs.is_empty() => TypeSet {
             atoms: cx
                 .recorder_docs
                 .iter()

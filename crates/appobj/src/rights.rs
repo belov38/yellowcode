@@ -56,6 +56,7 @@ struct RoleRights {
     configuration: Option<Bits>,
     objects: HashMap<Uuid16, Bits>,
     std_attrs: HashMap<(Uuid16, String), Bits>,
+    unknown_parts: HashMap<Uuid16, Bits>,
 }
 
 #[derive(Clone, Copy)]
@@ -135,7 +136,22 @@ impl RightsMatrix {
         }
         for role in config.of_kind(MdKind::Role) {
             let rr = match role.rights() {
-                Some(r) => role_rights(r, &m.index, words),
+                Some(r) => {
+                    let mut unknown: Vec<&str> = (r.objects.iter())
+                        .filter(|o| o.target.owner_of_unknown_part().is_some())
+                        .filter_map(|o| o.full_name.split(".Standard").next())
+                        .collect();
+                    unknown.sort_unstable();
+                    unknown.dedup();
+                    if !unknown.is_empty() {
+                        eprintln!(
+                            "yellowcode: the role {} names fields of {} in a form not known, what it forbids closes all their standard fields",
+                            role.name,
+                            unknown.join(", ")
+                        );
+                    }
+                    role_rights(r, &m.index, words)
+                }
                 None => RoleRights {
                     default: false,
                     attributes_default: false,
@@ -143,6 +159,7 @@ impl RightsMatrix {
                     configuration: None,
                     objects: HashMap::new(),
                     std_attrs: HashMap::new(),
+                    unknown_parts: HashMap::new(),
                 },
             };
             m.role_ix.insert(role.id, m.roles.len());
@@ -184,6 +201,9 @@ impl RightsMatrix {
                 true
             }
             MatrixTarget::StandardAttribute { owner, name } => {
+                if (rr.unknown_parts.get(&owner)).is_some_and(|b| b.get(right_idx)) {
+                    return false;
+                }
                 let key = (owner, bsl_prim::fold_name(name));
                 let own = rr
                     .std_attrs
@@ -236,66 +256,8 @@ pub(crate) enum DataRead {
     Denied,
 }
 
-fn read_refusal(what: &str) -> HostError {
+pub(crate) fn read_refusal(what: &str) -> HostError {
     HostError::not_implemented("P6", &format!("чтение данных под пользователем: {what}"))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadFieldScope {
-    All,
-    InfoRegRecordSetRead,
-    InfoRegManagerGet,
-}
-
-fn conditional(rights: &md_model::parts::Rights, object: &MdTarget, right: MdRight) -> bool {
-    rights
-        .restrictions(object, right)
-        .iter()
-        .any(|r| !r.condition.trim().is_empty() || !r.fields.is_empty())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Records {
-    Free,
-    Restricted,
-    Mixed,
-}
-
-pub(crate) fn records(
-    app: &crate::Application,
-    user: &crate::SessionUser,
-    object: &MdTarget,
-    right: MdRight,
-) -> Records {
-    let config = &app.model().config;
-    let mut found = Records::Free;
-    let mut plain = false;
-    for role in user.roles.iter().filter_map(|id| config.object(*id)) {
-        let Some(rights) = role.rights() else {
-            continue;
-        };
-        if conditional(rights, object, right) {
-            found = Records::Restricted;
-        } else if rights.value(object, right) {
-            if rights.set_for_attributes_by_default {
-                return Records::Free;
-            }
-            plain = true;
-        }
-    }
-    if found == Records::Restricted && plain {
-        return Records::Mixed;
-    }
-    found
-}
-
-pub(crate) fn records_restricted(
-    app: &crate::Application,
-    user: &crate::SessionUser,
-    object: &MdTarget,
-    right: MdRight,
-) -> bool {
-    records(app, user, object, right) == Records::Restricted
 }
 
 pub(crate) fn data_read(
@@ -303,15 +265,45 @@ pub(crate) fn data_read(
     app: &crate::Application,
     md: Uuid16,
 ) -> Result<DataRead, HostError> {
-    data_read_scoped(ex, app, md, ReadFieldScope::All)
+    unconditional(data_read_conditions(ex, app, md)?)
 }
 
-pub(crate) fn data_read_scoped(
+pub(crate) fn data_read_register_get(
     ex: &mut bsl_vm::Execution,
     app: &crate::Application,
     md: Uuid16,
-    scope: ReadFieldScope,
 ) -> Result<DataRead, HostError> {
+    let unread = app
+        .model()
+        .config
+        .object(md)
+        .is_some_and(|obj| !obj.children.iter().any(|c| c.tag == ChildTag::Resource));
+    unconditional(data_read_of(ex, app, md, unread)?)
+}
+
+fn unconditional(
+    (read, conditions): (DataRead, Vec<std::sync::Arc<query_ir::AccessPredicate>>),
+) -> Result<DataRead, HostError> {
+    if !conditions.is_empty() {
+        return Err(read_refusal("ограничение на уровне записей: условие"));
+    }
+    Ok(read)
+}
+
+pub(crate) fn data_read_conditions(
+    ex: &mut bsl_vm::Execution,
+    app: &crate::Application,
+    md: Uuid16,
+) -> Result<(DataRead, Vec<std::sync::Arc<query_ir::AccessPredicate>>), HostError> {
+    data_read_of(ex, app, md, false)
+}
+
+fn data_read_of(
+    ex: &mut bsl_vm::Execution,
+    app: &crate::Application,
+    md: Uuid16,
+    unread: bool,
+) -> Result<(DataRead, Vec<std::sync::Arc<query_ir::AccessPredicate>>), HostError> {
     let privileged = ex.effective_flags().privileged;
     let Some(ctx) = crate::session::call_ctx(ex) else {
         return Err(HostError::not_implemented(
@@ -320,7 +312,7 @@ pub(crate) fn data_read_scoped(
         ));
     };
     if ctx.sess.user().no_users || privileged {
-        return Ok(DataRead::Allowed);
+        return Ok((DataRead::Allowed, Vec::new()));
     }
     let user = ctx.sess.user().clone();
     let Some(read) = MdRight::from_name("Read") else {
@@ -333,73 +325,34 @@ pub(crate) fn data_read_scoped(
     if !read.is_applicable(obj.kind) {
         return Err(read_refusal("вид объекта без права Чтение"));
     }
-    if matches!(
-        scope,
-        ReadFieldScope::InfoRegRecordSetRead | ReadFieldScope::InfoRegManagerGet
-    ) {
-        if !app.has_right(&user, RightTarget::Object(md), Right(read)) {
-            return Ok(DataRead::Denied);
-        }
-        if scope == ReadFieldScope::InfoRegManagerGet
-            && !obj.children.iter().any(|c| c.tag == ChildTag::Resource)
-        {
-            return Ok(DataRead::Allowed);
-        }
+    if !app.has_right(&user, RightTarget::Object(md), Right(read)) {
+        return Ok((DataRead::Denied, Vec::new()));
     }
-    let mut fields = Vec::new();
-    match scope {
-        ReadFieldScope::All | ReadFieldScope::InfoRegRecordSetRead => {
-            let mut stack: Vec<&md_model::Child> = obj.children.iter().collect();
-            while let Some(c) = stack.pop() {
-                fields.push(c.id);
-                stack.extend(c.children.iter());
+    if unread {
+        return Ok((DataRead::Allowed, Vec::new()));
+    }
+    let conditions = match crate::records::in_call(ex, app, &user, md, read)? {
+        crate::records::Records::Conditions(conditions) => conditions,
+        other => match other.refusal() {
+            None => Vec::new(),
+            Some(why) => {
+                return Err(read_refusal(&format!(
+                    "ограничение на уровне записей: {why}"
+                )));
             }
-        }
-        ReadFieldScope::InfoRegManagerGet => {
-            for c in &obj.children {
-                if matches!(c.tag, ChildTag::Dimension | ChildTag::Resource) {
-                    fields.push(c.id);
-                }
-            }
-        }
-    }
-    let check_std_attrs = scope != ReadFieldScope::InfoRegManagerGet;
-    let object = MdTarget::Object(md);
-    if records_restricted(app, &user, &object, read) {
-        return Err(read_refusal("ограничение на уровне записей"));
-    }
+        },
+    };
     if obj.kind == md_model::MdKind::DocumentJournal
-        && app.has_right(&user, RightTarget::Object(md), Right(read))
         && crate::journal::hides_documents(app, &user, md)
     {
         return Err(read_refusal("журнал с видом документа без права"));
     }
-    for role in user.roles.iter().filter_map(|id| config.object(*id)) {
-        let Some(rights) = role.rights() else {
-            continue;
-        };
-        let field_right = rights.objects.iter().any(|o| {
-            let named = match &o.target {
-                MdTarget::Child { id, field: true } => fields.contains(id),
-                MdTarget::StandardAttribute { owner, .. } => check_std_attrs && *owner == md,
-                _ => false,
-            };
-            named && o.rights.iter().any(|rv| rv.right == read)
-        });
-        let fields_by_default = rights.set_for_attributes_by_default
-            || !rights.value(&object, read)
-            || fields.is_empty();
-        if field_right || !fields_by_default {
-            return Err(read_refusal("права на поля"));
-        }
-    }
-    Ok(
-        if app.has_right(&user, RightTarget::Object(md), Right(read)) {
-            DataRead::Allowed
-        } else {
-            DataRead::Denied
-        },
-    )
+    Ok((DataRead::Allowed, conditions))
+}
+
+pub fn reads_under_rights(ex: &mut bsl_vm::Execution) -> bool {
+    !ex.effective_flags().privileged
+        && crate::session::call_ctx(ex).is_some_and(|ctx| !ctx.sess.user().no_users)
 }
 
 pub(crate) fn usable(
@@ -456,15 +409,33 @@ fn role_rights(r: &Rights, index: &HashMap<MdRight, usize>, words: usize) -> Rol
         configuration: None,
         objects: HashMap::new(),
         std_attrs: HashMap::new(),
+        unknown_parts: HashMap::new(),
     };
     let mut seen: HashMap<Option<Uuid16>, Vec<bool>> = HashMap::new();
     let mut seen_std: HashMap<(Uuid16, String), Vec<bool>> = HashMap::new();
     for o in &r.objects {
         if let MdTarget::StandardAttribute { owner, .. } = &o.target {
-            let Some((_, attr_name)) = o.full_name.rsplit_once(".StandardAttribute.") else {
+            if o.target.owner_of_unknown_part().is_some() {
+                let shut = rr
+                    .unknown_parts
+                    .entry(*owner)
+                    .or_insert_with(|| Bits::filled(words, false));
+                for rv in o.rights.iter().filter(|rv| !rv.value) {
+                    if let Some(&i) = index.get(&rv.right) {
+                        shut.set(i, true);
+                    }
+                }
                 continue;
+            }
+            let section = o.full_name.split_once(".StandardTabularSection.");
+            let attr_name = match section {
+                Some((_, section)) => section.replace(".StandardAttribute.", "."),
+                None => match o.full_name.rsplit_once(".StandardAttribute.") {
+                    Some((_, name)) => name.to_string(),
+                    None => continue,
+                },
             };
-            let key = (*owner, bsl_prim::fold_name(attr_name));
+            let key = (*owner, bsl_prim::fold_name(&attr_name));
             let slot = rr
                 .std_attrs
                 .entry(key.clone())

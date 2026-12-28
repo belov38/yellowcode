@@ -161,13 +161,20 @@ pub struct CallTxn {
 pub(crate) struct TxnLog {
     pub(crate) sink: Arc<dyn evlog::EventSink>,
     pub(crate) base: evlog::Event,
+    pub(crate) begun: std::time::Instant,
+    pub(crate) fraction: Duration,
 }
 
 static SERIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl TxnLog {
     fn event(&self, name: &str) -> evlog::Event {
+        let passed = self.begun.elapsed().saturating_add(self.fraction).as_secs();
         evlog::Event {
+            time: self
+                .base
+                .time
+                .add_seconds(&bsl_prim::Number::from(i64::try_from(passed).unwrap_or(0))),
             event: name.to_string(),
             level: evlog::Level::Information,
             server: String::new(),
@@ -199,6 +206,10 @@ impl CallTxn {
     pub(crate) fn log_token(&self) -> Option<evlog::TxnToken> {
         self.data_logged.set(true);
         self.event_token()
+    }
+
+    pub(crate) fn no_data_event(&self) {
+        self.data_logged.set(true);
     }
 
     pub(crate) fn event_token(&self) -> Option<evlog::TxnToken> {
@@ -606,10 +617,9 @@ impl CallTxn {
         {
             let token = evlog::TxnToken(self.log_serial.get());
             if self.wrote.get() && !self.data_logged.get() {
-                log.sink.write(evlog::Event {
-                    txn: Some(token),
-                    ..log.event(crate::event_log::UNOBSERVED_WRITE)
-                });
+                eprintln!(
+                    "yellowcode: a transaction wrote the base without an event in the event log, of a kind not compared with 1C"
+                );
             }
             let (status, name) = if rolled_back {
                 (evlog::TxStatus::RolledBack, "_$Transaction$_.Rollback")

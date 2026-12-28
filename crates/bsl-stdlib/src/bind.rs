@@ -324,7 +324,7 @@ pub fn arg_number_or_mismatch(
 pub fn arg_date(ex: &mut Execution, a: Option<&Arg>) -> CallResult<BslDate> {
     match arg_value(ex, a)? {
         Value::Date(d) => Ok(d),
-        Value::String(s) => bsl_intl::calendar::date_from_digits(bsl_lib::trim::trim(s.units()))
+        Value::String(s) => bsl_intl::parse_date::date_from_string(s.units(), session_locale(ex))
             .map_err(|e| intl_error(e).raw().into()),
         v => crate::values::beginning_date(ex, &v).ok_or_else(|| raw(msg::CONVERT_2DATE)),
     }

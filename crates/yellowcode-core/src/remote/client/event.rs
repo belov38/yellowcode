@@ -101,6 +101,13 @@ pub(super) fn set_state(run: &mut onec_client::FormRun, p: &onec_client::EventPl
         }
         return;
     }
+    if let Some(column) = &p.column {
+        let t = run.current_mut().table_mut(*item);
+        if t.row.is_some() {
+            t.column = Some(column.clone());
+        }
+        return;
+    }
     let mut up = run.item(*item).and_then(|i| i.parent);
     while let Some(id) = up {
         let Some(a) = run.item(id) else { return };

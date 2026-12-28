@@ -263,5 +263,10 @@ pub(super) fn reserve_expansion(
     p.sources = mul(p.sources, COPIES)?;
     p.subqueries = mul(p.subqueries, COPIES)?;
     p.type_refs = mul(p.type_refs, COPIES)?;
+    p.criterion_members = mul(p.criterion_members, COPIES)?;
+    p.key_nodes = mul(p.key_nodes, COPIES)?;
+    p.key_type_refs = mul(p.key_type_refs, COPIES)?;
+    p.key_targets = mul(p.key_targets, COPIES)?;
+    p.key_queries = mul(p.key_queries, COPIES)?;
     Ok(())
 }

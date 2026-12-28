@@ -802,6 +802,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Sequence Manager",
     },
     L5Msg {
+        key: "basic:IDS_SEQUENCE_MDCLASS",
+        ru: "Последовательность",
+        en: "Sequence",
+    },
+    L5Msg {
         key: "basic:IDS_SEQUENCE_RECORDSET_TYPE_PRESENT",
         ru: "Последовательность набор записей",
         en: "Sequence Record set",
@@ -1316,6 +1321,7 @@ pub mod keys {
     pub const REF_NOT_UNIQUE_TABLE: &str = "backend:IDS_SDBLERR_REFSELFISNTUNIQUE";
     pub const SAFE_MODE: &str = "core85:IDS_ERROR_SAFEMODE";
     pub const SEARCH_LIST_BEYOND_LIMITS: &str = "backend:IDS_ERR_SEARCH_LIST_BEYOND_LIMITS";
+    pub const SEQUENCE_CLASS: &str = "basic:IDS_SEQUENCE_MDCLASS";
     pub const SESSION_PARAMS_TYPE: &str = "backend:IDS_SESSIONPARAMS_MANAGER_TYPE_PRESENT";
     pub const SESSION_PARAM_NOT_INITIALIZED: &str = "backend:IDS_SESSION_PARAM_NOT_INITIALIZED";
     pub const SETTINGS_BAD_FORMAT: &str = "mngcore:IDS_ERR_SETTINGSSTORAGE_BADSETTINGSFORMAT";

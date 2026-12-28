@@ -78,6 +78,16 @@ fn unsupported(
     }
 }
 
+fn is_exported(module: &CompiledModule, i: u32) -> bool {
+    module.syms.get(i as usize).is_some_and(|s| {
+        module
+            .vars
+            .iter()
+            .any(|v| v.export && v.name.folded == s.folded)
+            || module.method(&s.name).is_some_and(|(_, m)| m.export)
+    })
+}
+
 pub(super) fn first_unsupported(
     rt: &Runtime,
     module: &CompiledModule,
@@ -94,7 +104,17 @@ pub(super) fn first_unsupported(
         let Some(m) = module.methods.get(i) else {
             continue;
         };
+        let mut after_this = false;
         for (pc, op) in m.code.iter().enumerate() {
+            if let Op::RefMember(i) = *op
+                && after_this
+                && !is_exported(module, i)
+                && let Some(t) = unsupported(rt, module, names, &Op::LoadContext(i))
+            {
+                return Some((t, Some(line_at(m, pc))));
+            }
+            after_this = matches!(*op, Op::LoadContext(i)
+                if module.syms.get(i as usize).is_some_and(|s| is_this(&s.folded)));
             if let Op::CallLocal { method, .. } = op {
                 let callee = *method as usize;
                 if module.methods.get(callee).is_some_and(|c| !c.callable_only) {

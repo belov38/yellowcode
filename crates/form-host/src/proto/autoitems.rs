@@ -1710,7 +1710,7 @@ fn important(
     .collect()
 }
 
-fn kind_word(o: &MdObject) -> &'static str {
+pub(crate) fn kind_word(o: &MdObject) -> &'static str {
     match o.kind {
         MdKind::Catalog => "Справочник",
         MdKind::Document => "Документ",
@@ -4826,6 +4826,7 @@ pub(crate) struct TableShape {
 }
 
 const TABLE_COMMANDS: &[(&str, &str)] = &[
+    ("Choose", "8969c93a-23e5-4bef-941d-aaef315858d2"),
     ("Add", "b0016a68-ec64-4e6d-b905-c71fd62efc4c"),
     ("Copy", "0ae4bea5-23be-42a7-b69e-97b11b29c453"),
     ("Change", "b41f5bbc-ba5d-4888-8cd1-db246a371418"),
@@ -5356,6 +5357,14 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
         return read_only_list_items(name, &b, &g, search, compact);
     }
     let mut menu: Vec<Option<AutoItem>> = Vec::new();
+    if s.choice && !s.platform && matches!(s.data, TableData::ValueTable | TableData::ValueTree) {
+        menu.push(b("КонтекстноеМенюВыбрать", "Выбрать", "Choose"));
+        if super::session::client_interface_variant(cfg) == "Version8_2" {
+            for i in 1..=2 {
+                menu.push(Some(AutoItem::hidden(format!("{name}ВыборСкрытая{i}"))));
+            }
+        }
+    }
     if s.change_row_set {
         menu.push(b("КонтекстноеМенюДобавить", "Добавить", "Add"));
         menu.push(b("КонтекстноеМенюСкопировать", "Скопировать", "Copy"));

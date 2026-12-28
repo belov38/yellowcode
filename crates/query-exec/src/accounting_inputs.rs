@@ -254,14 +254,21 @@ pub(crate) fn walk<'a>(
                     expr(e, d, f)?;
                 }
             }
-            RelL::HierarchyClosure { seeds, .. } => match seeds {
-                HierSeeds::Rel(r) => rel(r, d, f)?,
-                HierSeeds::Values(es) => {
-                    for e in es {
-                        expr(e, d, f)?;
+            RelL::HierarchyClosure {
+                seeds, policies, ..
+            } => {
+                match seeds {
+                    HierSeeds::Rel(r) => rel(r, d, f)?,
+                    HierSeeds::Values(es) => {
+                        for e in es {
+                            expr(e, d, f)?;
+                        }
                     }
                 }
-            },
+                for r in policies.iter().flat_map(|p| &p.visible) {
+                    rel(r, d, f)?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -336,8 +343,21 @@ pub(crate) fn structural_model(r: &RelL) -> Result<u64, ExecError> {
                 v(step.period_fields.len(), std::mem::size_of::<PExpr>())?,
                 v(step.wanted.len(), std::mem::size_of::<(usize, usize)>())?,
             )?,
-            Node::Rel(RelL::HierarchyClosure { tables, seeds }) => {
-                let b = v(tables.len(), std::mem::size_of::<query_ir::HierTable>())?;
+            Node::Rel(RelL::HierarchyClosure {
+                tables,
+                seeds,
+                policies,
+            }) => {
+                let mut b = v(tables.len(), std::mem::size_of::<query_ir::HierTable>())?;
+                if !policies.is_empty() {
+                    b = size_add(
+                        b,
+                        v(policies.len(), std::mem::size_of::<query_ir::HierPolicy>())?,
+                    )?;
+                    for p in policies {
+                        b = size_add(b, v(p.visible.len(), std::mem::size_of::<RelL>())?)?;
+                    }
+                }
                 if let HierSeeds::Values(es) = seeds {
                     size_add(b, v(es.len(), std::mem::size_of::<PExpr>())?)?
                 } else {

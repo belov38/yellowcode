@@ -3,7 +3,6 @@ mod dataid;
 mod decode;
 mod manager;
 mod sep;
-pub(crate) use sep::is_conditionally_off;
 mod versions;
 
 pub(crate) use manager::register;

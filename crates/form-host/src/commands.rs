@@ -20,6 +20,7 @@ pub struct FormCommands {
 pub struct FormCommand {
     t: TypeIdx,
     name: String,
+    id: usize,
     added: bool,
     picture: Option<String>,
     props: RefCell<Vec<(String, Value)>>,
@@ -80,14 +81,25 @@ fn props(
 pub(crate) fn form_commands(
     ex: &mut Execution,
     described: &[(String, String, String, bool)],
+    ids: &[(String, usize)],
     pictures: &[(String, String)],
 ) -> Result<Rc<FormCommands>, Exception> {
     let edits = Rc::new(std::cell::Cell::new(0));
-    let mut list = Vec::new();
+    let mut list: Vec<Rc<FormCommand>> = Vec::new();
+    let mut taken: Vec<usize> = ids.iter().map(|(_, id)| *id).collect();
     for (name, title, action, modifies) in described {
+        let id = (ids.iter().find(|(n, _)| n == name)).map_or_else(
+            || {
+                let id = free_number(taken.iter().copied());
+                taken.push(id);
+                id
+            },
+            |(_, id)| *id,
+        );
         list.push(Rc::new(FormCommand {
             t: type_idx("КомандаФормы"),
             name: name.clone(),
+            id,
             added: false,
             picture: pictures
                 .iter()
@@ -106,6 +118,11 @@ pub(crate) fn form_commands(
     }))
 }
 
+fn free_number(taken: impl Iterator<Item = usize>) -> usize {
+    let taken: std::collections::BTreeSet<usize> = taken.collect();
+    (1..).find(|n| !taken.contains(n)).unwrap_or(usize::MAX)
+}
+
 impl FormCommands {
     fn find(&self, name: &str) -> Option<usize> {
         self.list.borrow().iter().position(|c| same(&c.name, name))
@@ -120,12 +137,12 @@ impl FormCommands {
     }
 
     pub(crate) fn added_numbered(&self) -> Vec<(usize, Rc<FormCommand>)> {
+        debug_assert!(self.numbers_differ(), "two commands of one number");
         self.list
             .borrow()
             .iter()
-            .enumerate()
-            .filter(|(_, c)| c.added)
-            .map(|(i, c)| (i + 1, c.clone()))
+            .filter(|c| c.added)
+            .map(|c| (c.id, c.clone()))
             .collect()
     }
 
@@ -137,8 +154,15 @@ impl FormCommands {
         self.list.borrow().iter().any(|c| c.retitled())
     }
 
+    fn numbers_differ(&self) -> bool {
+        let list = self.list.borrow();
+        list.iter()
+            .enumerate()
+            .all(|(i, c)| !c.added || !list[..i].iter().any(|p| p.id == c.id))
+    }
+
     pub(crate) fn number_of(&self, name: &str) -> Option<usize> {
-        self.find(name).map(|i| i + 1)
+        self.command(name).map(|c| c.id)
     }
 
     fn add(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
@@ -146,9 +170,11 @@ impl FormCommands {
         if self.find(&name).is_some() {
             return Err(HostError::text("Имя не уникально", "Name is not unique!").into());
         }
+        let id = free_number(self.list.borrow().iter().map(|c| c.id));
         let c = Rc::new(FormCommand {
             t: type_idx("КомандаФормы"),
             name: name.clone(),
+            id,
             added: true,
             picture: None,
             props: RefCell::new(props(ex, &name, "", "", false, true)?),
@@ -171,6 +197,13 @@ impl FormCommands {
                 HostError::not_implemented("КомандыФормы", "Удалить: не команда формы").into(),
             );
         };
+        if !c.added {
+            return Err(HostError::text(
+                "Возможно удаление только программно добавленной команды",
+                "Only a command added by code can be deleted",
+            )
+            .into());
+        }
         let i = self.find(&c.name);
         let old = i.map(|i| self.list.borrow_mut().remove(i));
         if old.is_some() {

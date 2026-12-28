@@ -45,6 +45,26 @@ fn on(ex: &mut Execution, name: &str, params: &Value) -> bool {
     !matches!(r, Ok(Value::Bool(false)))
 }
 
+pub(crate) fn no_right(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    full: &str,
+    params: &Value,
+) -> Option<String> {
+    covering(cfg, full).into_iter().find(|name| {
+        let mut args = vec![Arg::Val(Value::from(name.as_str()))];
+        if !matches!(params, Value::Undefined) {
+            args.push(Arg::Val(params.clone()));
+        }
+        let mut r = ex.call_global("ПолучитьФункциональнуюОпцию", &mut args);
+        if r.is_err() && args.len() > 1 {
+            args.truncate(1);
+            r = ex.call_global("ПолучитьФункциональнуюОпцию", &mut args);
+        }
+        matches!(r, Err(e) if super::exc_text(&e).contains("без права Чтение"))
+    })
+}
+
 fn form_owner<'c>(cfg: &'c Configuration, form_id: &str) -> Option<(brace::Guid, &'c MdObject)> {
     let uuid = form_id.strip_prefix("urn:form:md:0:")?;
     cfg.objects.iter().find_map(|o| {
@@ -936,19 +956,32 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><hippo full=\"true\">\
 
 pub(crate) fn call_changes(
     cfg: &Configuration,
+    rights: &super::rights::FormRights,
     form_id: &str,
     before: &BTreeSet<String>,
     after: &BTreeSet<String>,
+    live: Option<(String, String)>,
     pictures: &std::collections::BTreeMap<String, String>,
 ) -> (String, String) {
     if before == after {
         return Default::default();
     }
-    let Ok(elements) = super::elements::elements(cfg, form_id) else {
+    let unseen = super::elements::user_hidden_with(cfg, form_id, rights);
+    let was: BTreeSet<String> = before.union(&unseen).cloned().collect();
+    let hidden: BTreeSet<String> = after.union(&unseen).cloned().collect();
+    if let Some((elements, full)) = live {
+        let titles = super::elements::auto_titles(cfg, form_id);
+        let changes = layout_changes(&elements, &was, &hidden, &titles, Some(&full));
+        let tri = if changes.is_empty() {
+            String::new()
+        } else {
+            tri_of(&full)
+        };
+        return (changes, tri);
+    }
+    let Ok(elements) = super::elements::elements_with(cfg, form_id, &Vec::new(), rights) else {
         return Default::default();
     };
-    let mut hidden = after.clone();
-    hidden.extend(super::elements::user_hidden(cfg, form_id));
     let titles = super::elements::field_titles(cfg, form_id);
     let form = super::hippo::Form {
         titles: &titles,
@@ -957,11 +990,11 @@ pub(crate) fn call_changes(
         id: form_id,
         pictures,
     };
-    let full = super::hippo::layouter(&elements, &form).ok();
+    let full = super::hippo::layouter_with_rights(&elements, &form, rights).ok();
     let changes = layout_changes(
         &elements,
-        before,
-        after,
+        &was,
+        &hidden,
         &super::elements::auto_titles(cfg, form_id),
         full.as_deref(),
     );
@@ -988,13 +1021,14 @@ pub(crate) fn form_tri(
     hidden: &BTreeSet<String>,
     pictures: &std::collections::BTreeMap<String, String>,
 ) -> String {
-    static CACHE: super::descr::ConfigCache<(String, Vec<String>), Option<std::sync::Arc<str>>> =
-        super::descr::ConfigCache::new();
-    let key = (form_id.to_string(), hidden.iter().cloned().collect());
-    let of_all = CACHE.get_or_insert_with(cfg, key, || {
-        let elements = super::elements::elements(cfg, form_id).ok()?;
+    static CACHE: super::descr::ConfigCache<
+        (String, Vec<String>, super::rights::FormRights),
+        Option<std::sync::Arc<str>>,
+    > = super::descr::ConfigCache::new();
+    let laid = || {
+        let elements = super::elements::elements_with(cfg, form_id, &Vec::new(), rights).ok()?;
         let mut hidden = hidden.clone();
-        hidden.extend(super::elements::user_hidden(cfg, form_id));
+        hidden.extend(super::elements::user_hidden_with(cfg, form_id, rights));
         let titles = super::elements::field_titles(cfg, form_id);
         let form = super::hippo::Form {
             titles: &titles,
@@ -1003,9 +1037,16 @@ pub(crate) fn form_tri(
             id: form_id,
             pictures,
         };
-        let layout = super::hippo::layouter(&elements, &form).ok()?;
+        let layout = super::hippo::layouter_with_rights(&elements, &form, rights).ok()?;
         Some(std::sync::Arc::from(tri_of(&layout)))
-    });
+    };
+    let by = if rights.has_element_overrides() {
+        rights.clone()
+    } else {
+        Default::default()
+    };
+    let key = (form_id.to_string(), hidden.iter().cloned().collect(), by);
+    let of_all = CACHE.get_or_insert_with(cfg, key, laid);
     match of_all {
         Some(tri) => tri.to_string(),
         None => super::query::opening_layout_in(cfg, ex, form_id, pictures, rights)
@@ -1026,6 +1067,7 @@ fn created_parent(doc: &Document, parent: &str, created: &BTreeSet<&str>) -> boo
 
 pub(crate) fn client_changes(
     cfg: &Configuration,
+    rights: &super::rights::FormRights,
     form_id: &str,
     hidden: &BTreeSet<String>,
     changes: &[(String, bool, bool)],
@@ -1033,11 +1075,11 @@ pub(crate) fn client_changes(
 ) -> String {
     const HL: &str = "http://v8.1c.ru/8.3/managed-application/logform/hippo";
     const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
-    let Ok(elements) = super::elements::elements(cfg, form_id) else {
+    let Ok(elements) = super::elements::elements_with(cfg, form_id, &Vec::new(), rights) else {
         return String::new();
     };
     let mut hidden = hidden.clone();
-    hidden.extend(super::elements::user_hidden(cfg, form_id));
+    hidden.extend(super::elements::user_hidden_with(cfg, form_id, rights));
     let titles = super::elements::field_titles(cfg, form_id);
     let form = super::hippo::Form {
         titles: &titles,
@@ -1046,10 +1088,18 @@ pub(crate) fn client_changes(
         id: form_id,
         pictures,
     };
-    let full = super::hippo::layouter(&elements, &form).unwrap_or_default();
+    let full = super::hippo::layouter_with_rights(&elements, &form, rights).unwrap_or_default();
     let doc = xml_tree::parse(full.trim_start_matches('\u{feff}')).ok();
+    let all = items_of(&elements);
+    let seen: BTreeSet<&str> = laid_out(&all, &hidden)
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect();
     let mut items = String::new();
     for (name, visible, bar) in changes {
+        if all.iter().any(|i| i.name == *name) && !seen.contains(name.as_str()) {
+            continue;
+        }
         let laid = doc.as_ref().and_then(|doc| {
             doc.descendants()
                 .filter(|n| {
@@ -1150,6 +1200,23 @@ fn created_from(full: &str, of: &str, created: &BTreeSet<&str>) -> Vec<(String, 
             }
         }
         pre.replace_range(at..end, &tag);
+        let mut marks = String::new();
+        if let Some(e) = elem.children().find(|c| c.has_tag_name((HL, "e")))
+            && let Some(from) = pre.find("<hlfl:e ")
+            && let Some(to) = pre[from..].find('>').map(|z| from + z)
+        {
+            let mut tag = pre[from..to].to_string();
+            for attr in ["readOnly", "skip", "def"] {
+                if let Some(v) = e.attribute(attr) {
+                    let a = format!(" {attr}=\"{v}\"");
+                    if tag.contains(&a) {
+                        tag = tag.replacen(&a, "", 1);
+                        marks.push_str(&a);
+                    }
+                }
+            }
+            pre.replace_range(from..to, &tag);
+        }
         let mut tooltip = String::new();
         for c in elem
             .children()
@@ -1158,6 +1225,9 @@ fn created_from(full: &str, of: &str, created: &BTreeSet<&str>) -> Vec<(String, 
             let part = &full[c.range()];
             pre = pre.replacen(part, "", 1);
             tooltip.push_str(&part.replace("d5p1", "d6p1"));
+        }
+        if !marks.is_empty() {
+            tooltip.push_str(&format!("<hlfl:e{marks}/>"));
         }
         let post = if later.is_empty() && tooltip.is_empty() {
             String::new()

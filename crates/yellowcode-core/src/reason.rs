@@ -280,9 +280,9 @@ fn code_of(error: &(dyn std::error::Error + 'static)) -> Option<Hit> {
         return Some(match error {
             infobase::Error::Memory(_) => Strong("limit.memory"),
             infobase::Error::Engine(inner) => engine_code(inner).unwrap_or(Weak("ib.open")),
-            infobase::Error::Unsupported(_) | infobase::Error::UnsupportedStatic(_) => {
-                Strong("ib.unsupported")
-            }
+            infobase::Error::Unsupported(_)
+            | infobase::Error::UnsupportedStatic(_)
+            | infobase::Error::DynamicUpdate(_) => Strong("ib.unsupported"),
             infobase::Error::Config(_) | infobase::Error::ConfigTable { .. } => Weak("config.read"),
             _ => Weak("ib.open"),
         });

@@ -26,7 +26,7 @@ const KIND_STORED: u8 = 0x23;
 const KIND_PAD: u8 = 0x24;
 const KIND_INDEX: u8 = 0x2c;
 const KIND_ENCRYPTED: u8 = 0x10;
-pub const SUM_MAJORS: [u8; 2] = [16, 17];
+pub const SUM_MAJORS: [u8; 3] = [15, 16, 17];
 const SUM_BYTES: u64 = 4;
 const MAX_INDEX_BYTES: u64 = 64 << 20;
 const MAX_PIECES: usize = 64 << 20;
@@ -223,7 +223,7 @@ impl Unpacker {
         let fits = sum == computed;
         if strict && !fits {
             return Err(format!(
-                "the sum of its bytes is {computed:#010x} and its header says {sum:#010x} (the sum was verified on backups of SQL Server 2022 and 2025)"
+                "the sum of its bytes is {computed:#010x} and its header says {sum:#010x} (the sum was verified on backups of SQL Server 2019, 2022 and 2025)"
             ));
         }
         if stored {

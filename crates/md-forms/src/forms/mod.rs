@@ -559,7 +559,7 @@ fn load_form(
             Ok(Some(events)) => events,
             _ => Vec::new(),
         };
-        if d.layout.strict {
+        if d.layout.strict && cx.opts.check_form_translation {
             let mut stats = upgrade::Stats::default();
             if let Err(refusal) = upgrade::translate(&d, &mut stats) {
                 misses.untranslatable(d.layout.serialization, &refusal);

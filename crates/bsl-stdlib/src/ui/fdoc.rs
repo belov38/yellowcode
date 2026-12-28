@@ -1,4 +1,4 @@
-use crate::bind::{arg_value, type_mismatch};
+use crate::bind::{arg_value, type_mismatch, value_mismatch};
 use crate::collections::not_implemented;
 use crate::typedesc::idx;
 use bsl_prim::Str;
@@ -34,6 +34,21 @@ pub struct Run {
 }
 
 pub type Paragraph = Vec<Run>;
+
+pub const BREAK: &str = "\n";
+
+impl Run {
+    fn plain(text: &str) -> Run {
+        Run {
+            text: text.to_string(),
+            bold: false,
+        }
+    }
+
+    pub fn is_break(&self) -> bool {
+        self.text == BREAK
+    }
+}
 
 pub fn paragraphs_bytes(paras: &[Paragraph]) -> u64 {
     paras
@@ -73,6 +88,10 @@ img{border:none;}\nli>p{display:inline;}\n</style>\n</head>\n<body>\n",
             out.push_str("<br>");
         }
         for r in p {
+            if r.is_break() {
+                out.push_str("<br>");
+                continue;
+            }
             if r.bold {
                 out.push_str("<span style=\"font-weight: bold;\">");
             }
@@ -181,13 +200,17 @@ impl<'a> Parser<'a> {
         }
         let mut paras = Vec::new();
         let mut open: Vec<&str> = Vec::new();
+        let mut body = false;
         loop {
             match self.token()? {
                 Token::End => break,
                 Token::Text(t) if t.chars().all(|c| c.is_ascii_whitespace()) => {}
                 Token::Text(t) => return Err(format!("HTML: текст вне абзаца «{t}»")),
-                Token::Open("html", "") if open.is_empty() => open.push("html"),
-                Token::Open("body", "") if open.len() <= 1 => open.push("body"),
+                Token::Open("html", "" | "dir=\"ltr\"") if open.is_empty() => open.push("html"),
+                Token::Open("body", "") if open.len() <= 1 => {
+                    body = true;
+                    open.push("body");
+                }
                 Token::Open("head", "") if open == ["html"] => self.skip_head()?,
                 Token::Open("p", "") => paras.push(self.paragraph()?),
                 Token::Close(name) if open.last() == Some(&name) => {
@@ -205,7 +228,7 @@ impl<'a> Parser<'a> {
         if !open.is_empty() {
             return Err(format!("HTML: не закрыт <{}>", open.join("><")));
         }
-        if paras.is_empty() {
+        if paras.is_empty() && !body {
             return Err("HTML: нет абзацев".into());
         }
         Ok(paras)
@@ -236,16 +259,15 @@ impl<'a> Parser<'a> {
     }
 
     fn paragraph(&mut self) -> Result<Paragraph, String> {
-        let mut runs = Vec::new();
-        let mut brk = false;
+        let mut runs: Paragraph = Vec::new();
         loop {
             match self.token()? {
-                Token::Text(t) if !brk => runs.push(Run {
+                Token::Text(t) => runs.push(Run {
                     text: text(t)?,
                     bold: false,
                 }),
-                Token::Open("br", "") if runs.is_empty() && !brk => brk = true,
-                Token::Open("span", style) if !brk && is_bold(style) => {
+                Token::Open("br", "") => runs.push(Run::plain(BREAK)),
+                Token::Open("span", style) if is_bold(style) => {
                     let t = match self.token()? {
                         Token::Text(t) => text(t)?,
                         _ => return Err("HTML: <span> не с текстом".into()),
@@ -258,8 +280,15 @@ impl<'a> Parser<'a> {
                         _ => return Err("HTML: <span> не с текстом".into()),
                     }
                 }
-                Token::Close("p") if brk || !runs.is_empty() => return Ok(runs),
-                Token::Close("p") => return Err("HTML: пустой <p>".into()),
+                Token::Close("p") => {
+                    if let [before @ .., last] = runs.as_slice()
+                        && last.is_break()
+                        && before.last().is_none_or(Run::is_break)
+                    {
+                        runs.pop();
+                    }
+                    return Ok(runs);
+                }
                 Token::Open(name, attrs) => {
                     return Err(format!(
                         "HTML: <{name}{}{attrs}> в абзаце",
@@ -267,7 +296,6 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 Token::Close(name) => return Err(format!("HTML: </{name}> в абзаце")),
-                Token::Text(t) => return Err(format!("HTML: текст «{t}» после <br>")),
                 Token::End => return Err("HTML: <p> без конца".into()),
             }
         }
@@ -292,9 +320,11 @@ fn text(t: &str) -> Result<String, String> {
     if t.is_empty() {
         return Err("HTML: пустой текст".into());
     }
-    if t.contains(['\n', '\r', '\t']) {
-        return Err("HTML: перевод строки или табуляция в тексте абзаца".into());
+    if t.contains(['\n', '\r']) {
+        return Err("HTML: перевод строки в тексте абзаца".into());
     }
+    let t = t.replace('\t', " ");
+    let t = t.as_str();
     let mut out = String::with_capacity(t.len());
     let mut rest = t;
     while let Some(i) = rest.find('&') {
@@ -306,6 +336,8 @@ fn text(t: &str) -> Result<String, String> {
             "&lt;" => '<',
             "&gt;" => '>',
             "&nbsp;" => '\u{a0}',
+            "&quot;" => '"',
+            "&#39;" => '\'',
             e => return Err(format!("HTML: сущность {e}")),
         });
         rest = &tail[end + 1..];
@@ -328,7 +360,7 @@ pub fn set_html_args(
         Value::String(s) => {
             ex.reserve((s.len() as u64).saturating_mul(2))?;
             let html = s.to_string_lossy();
-            plain = is_text_without_tags(&html);
+            plain = is_text_without_tags(&html) && html.contains('\n');
             let paras =
                 paragraphs_of_html(&html).map_err(|e| refuse(&format!("УстановитьHTML: {e}")))?;
             ex.reserve(paragraphs_bytes(&paras))?;
@@ -373,6 +405,79 @@ pub(super) fn ctor(_: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     })))
 }
 
+pub fn add_args(
+    ex: &mut Execution,
+    args: &[Arg],
+    paras: &RefCell<Option<Vec<Paragraph>>>,
+) -> CallResult<Value> {
+    if args.is_empty() {
+        return Err(HostError::key("bsl:IDS_RTE_PARAMS_NOTENOUGH").raw().into());
+    }
+    let kind = match arg_value(ex, args.get(1))? {
+        Value::Undefined => None,
+        v => Some(added_kind(&v)?),
+    };
+    if kind == Some(Added::Break) {
+        ex.reserve(64)?;
+        last_paragraph(&mut paras.borrow_mut(), |p| p.push(Run::plain(BREAK)));
+        return Ok(Value::Object(Rc::new(TextItem)));
+    }
+    let text = match arg_value(ex, args.first())? {
+        Value::Undefined => String::new(),
+        v => ex.present(&v)?.to_string_lossy(),
+    };
+    ex.reserve((text.len() as u64).saturating_mul(4).saturating_add(64))?;
+    add_text(&mut paras.borrow_mut(), &text);
+    Ok(Value::Object(Rc::new(TextItem)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Added {
+    Text,
+    Break,
+}
+
+fn added_kind(v: &Value) -> CallResult<Added> {
+    let is = |t: &TypeId, name: &str| *t == TypeId::of_catalog(idx(name));
+    match v {
+        Value::Type(t) if is(t, "FormattedDocumentText") => Ok(Added::Text),
+        Value::Type(t) if is(t, "FormattedDocumentLinefeed") => Ok(Added::Break),
+        Value::Type(t) if is(t, "FormattedDocumentPicture") => {
+            Err(refuse("Добавить: картинка").into())
+        }
+        Value::Type(_) => Err(value_mismatch(2).into()),
+        _ => Err(refuse("Добавить: второй параметр не тип").into()),
+    }
+}
+
+fn last_paragraph(paras: &mut Option<Vec<Paragraph>>, add: impl FnOnce(&mut Paragraph)) {
+    let list = paras.get_or_insert_with(Vec::new);
+    if list.is_empty() {
+        list.push(Vec::new());
+    }
+    if let Some(p) = list.last_mut() {
+        add(p);
+    }
+}
+
+fn add_text(paras: &mut Option<Vec<Paragraph>>, text: &str) {
+    for (i, part) in text.replace("\r\n", "\r").split('\r').enumerate() {
+        if i > 0 {
+            paras.get_or_insert_with(Vec::new).push(Vec::new());
+        }
+        last_paragraph(paras, |p| {
+            for (j, line) in part.split('\n').enumerate() {
+                if j > 0 {
+                    p.push(Run::plain(BREAK));
+                }
+                if !line.is_empty() {
+                    p.push(Run::plain(line));
+                }
+            }
+        });
+    }
+}
+
 fn member(t: TypeIdx, m: MemberId) -> Option<(bool, &'static str)> {
     let info = catalog().types().get(usize::from(t.0))?;
     let k = usize::try_from(m.0).ok()?;
@@ -395,12 +500,13 @@ impl Document {
                 Ok(Value::Undefined)
             }
             "ПолучитьHTML" if self.plain.get() => {
-                Err(refuse("ПолучитьHTML: документ из текста без тегов").into())
+                Err(refuse("ПолучитьHTML: документ из строк текста без тегов").into())
             }
             "ПолучитьHTML" => {
                 let paras = self.paras.borrow().clone();
                 match paras {
                     Some(paras) => get_html_args(ex, args, &paras),
+                    None if self.text.borrow().is_empty() => get_html_args(ex, args, &[]),
                     None => Err(refuse("ПолучитьHTML: документ не из HTML").into()),
                 }
             }
@@ -424,6 +530,22 @@ impl Document {
                         Ok(Value::Undefined)
                     }
                 }
+            }
+            "Добавить" => {
+                if self.paras.borrow().is_none() && !self.text.borrow().is_empty() {
+                    return Err(refuse("Добавить: документ из форматированной строки").into());
+                }
+                let added = add_args(ex, args, &self.paras)?;
+                let text = text_of_paragraphs(self.paras.borrow().as_deref().unwrap_or_default());
+                ex.reserve((text.len() as u64).saturating_mul(2))?;
+                *self.text.borrow_mut() = text;
+                Ok(added)
+            }
+            "Удалить" if args.iter().all(|a| matches!(a, Arg::Omitted)) => {
+                self.text.borrow_mut().clear();
+                *self.paras.borrow_mut() = Some(Vec::new());
+                self.plain.set(false);
+                Ok(Value::Undefined)
             }
             "ПолучитьТекст" if args.iter().all(|a| matches!(a, Arg::Omitted)) => {
                 Ok(Value::String(Str::from(self.text.borrow().as_str())))

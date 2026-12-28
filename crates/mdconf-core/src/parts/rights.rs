@@ -176,6 +176,29 @@ fn brace_text(n: Option<&Node>) -> Decoded<String> {
         .replace("\r\n", "\n"))
 }
 
+pub(crate) fn part_attribute(r: &[Node]) -> (i32, String) {
+    let part = |k: usize| {
+        let n = r.get(k)?;
+        let index: i32 = n.at(0).and_then(Node::text)?.trim().parse().ok()?;
+        Some((index, n.at(1).and_then(Node::text)?))
+    };
+    part(3)
+        .zip(part(4))
+        .and_then(|(a, b)| md_model::parts::part_attribute(a, b))
+        .unwrap_or_else(|| (i32::MIN, md_model::parts::UNKNOWN_PART.to_string()))
+}
+
+pub(crate) fn unknown_parts(r: &Rights) -> Vec<&str> {
+    let mut owners: Vec<&str> = (r.objects.iter())
+        .filter(|o| o.target.owner_of_unknown_part().is_some())
+        .filter_map(|o| o.full_name.strip_suffix(md_model::parts::UNKNOWN_PART))
+        .map(|owner| owner.trim_end_matches('.'))
+        .collect();
+    owners.sort_unstable();
+    owners.dedup();
+    owners
+}
+
 struct Resolved {
     target: RightTarget,
     full_name: String,
@@ -193,13 +216,21 @@ fn resolve(
         .ok_or(Miss::Malformed)?
         .text()
         .and_then(Guid::parse);
-    let sa = r.get(2).ok_or(Miss::Malformed)?.text() == Some("1");
+    let form = r.get(2).ok_or(Miss::Malformed)?.text();
+    let sa = form == Some("1");
     let id = id.ok_or(Miss::Unresolved)?;
     let own = if id == cfg.id {
         cfg_full
     } else {
         cfg.full_name(id).ok_or(Miss::Unresolved)?
     };
+    if form == Some("2") {
+        let (sid, name) = part_attribute(r);
+        return Ok(Resolved {
+            target: RightTarget::StandardAttribute { owner: id, id: sid },
+            full_name: format!("{own}.{name}"),
+        });
+    }
     if sa {
         let kind = if own.split('.').count() >= 4 {
             own.rsplit('.').nth(1)
@@ -543,6 +574,13 @@ pub(crate) fn load(cx: &LoadCtx, cfg: &mut Configuration) -> Result<()> {
 fn store(cfg: &mut Configuration, i: usize, res: Decoded<Rights>) {
     match res {
         Ok(r) => {
+            let role = cfg.objects.get(i).map_or("?", |o| &o.name);
+            let unknown: Vec<String> = (unknown_parts(&r).iter())
+                .map(|owner| format!("role_field:unknown_form:{role}:{owner}"))
+                .collect();
+            for key in &unknown {
+                miss(cfg, &[key.as_str()]);
+            }
             if let Some(o) = cfg.objects.get_mut(i) {
                 o.parts.rights = Some(r);
             }

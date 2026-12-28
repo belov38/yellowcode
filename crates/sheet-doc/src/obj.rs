@@ -9,8 +9,8 @@ use std::any::Any;
 use std::cell::{RefCell, RefMut};
 use std::rc::{Rc, Weak};
 
-const DOC: &str = "SpreadsheetDocument";
-const RANGE: &str = "SpreadsheetDocumentRange";
+pub(crate) const DOC: &str = "SpreadsheetDocument";
+pub(crate) const RANGE: &str = "SpreadsheetDocumentRange";
 const PARAMS: &str = "SpreadsheetDocumentTemplateParameters";
 const AREAS: &str = "SpreadsheetDocumentAreaCollection";
 const DRAWINGS: &str = "SpreadsheetDocumentDrawingCollection";
@@ -18,7 +18,7 @@ const DRAWING: &str = "SpreadsheetDocumentDrawing";
 
 const KEY_BASE: u32 = 0x1000_0000;
 
-fn catalog_type(id: &str) -> Option<TypeIdx> {
+pub(crate) fn catalog_type(id: &str) -> Option<TypeIdx> {
     platform_catalog::catalog().find_type(id)
 }
 
@@ -42,7 +42,7 @@ fn member(t: TypeIdx, m: MemberId, method: bool) -> &'static str {
     }
 }
 
-fn refuse(id: &str, member: &str) -> bsl_vm::CallError {
+pub(crate) fn refuse(id: &str, member: &str) -> bsl_vm::CallError {
     HostError::not_implemented(type_name(id), member).into()
 }
 
@@ -72,40 +72,12 @@ fn num(n: u32) -> Value {
 }
 
 fn doc_defaults() -> Vec<(&'static str, Value)> {
-    vec![
-        ("ShowGrid", Value::Bool(true)),
-        ("ShowHeaders", Value::Bool(true)),
-        ("ShowGroups", Value::Bool(true)),
-        ("Protection", Value::Bool(false)),
-        ("ReadOnly", Value::Bool(false)),
-        ("PrintParametersKey", Value::from("")),
-        ("PrintParametersName", Value::from("")),
-        ("WindowOptionsKey", Value::from("")),
-        ("FitToPage", Value::Bool(false)),
-        ("PrintScale", Value::Undefined),
-        ("PageOrientation", enum_value("PageOrientation", "Portrait")),
-        ("TopMargin", Value::from(10i64)),
-        ("BottomMargin", Value::from(10i64)),
-        ("LeftMargin", Value::from(10i64)),
-        ("RightMargin", Value::from(10i64)),
-        ("Copies", Value::from(1i64)),
-        ("PerPage", Value::from(0i64)),
-        ("Collate", Value::Bool(true)),
-        ("BlackAndWhite", Value::Bool(false)),
-        ("PrinterName", Value::from("")),
-        ("PageSize", Value::Undefined),
-        ("FixedTop", Value::from(0i64)),
-        ("FixedLeft", Value::from(0i64)),
-        ("TotalsBelow", Value::Bool(true)),
-        ("TotalsRight", Value::Bool(true)),
-        ("LanguageCode", Value::Undefined),
-        ("TemplateLanguageCode", Value::Undefined),
-    ]
+    vec![("WindowOptionsKey", Value::from(""))]
 }
 
 pub(crate) struct Doc {
     me: Weak<Doc>,
-    ty: TypeIdx,
+    pub(crate) ty: TypeIdx,
     pub(crate) sheet: RefCell<Sheet>,
     props: RefCell<Vec<(&'static str, Value)>>,
     props_changed: std::cell::Cell<bool>,
@@ -216,7 +188,7 @@ impl Doc {
         !self.props_changed.get()
     }
 
-    fn rc(&self) -> CallResult<Rc<Doc>> {
+    pub(crate) fn rc(&self) -> CallResult<Rc<Doc>> {
         self.me.upgrade().ok_or_else(|| refuse(DOC, ""))
     }
 
@@ -273,30 +245,6 @@ impl Doc {
             .iter()
             .find(|(n, _)| *n == en)
             .map(|(_, v)| v.clone())
-    }
-
-    pub(crate) fn view_settings(&self) -> Option<String> {
-        let flag = |en: &str, default: bool| match self.prop(en) {
-            Some(Value::Bool(b)) => b,
-            _ => default,
-        };
-        let grid = flag("ShowGrid", true);
-        let headers = flag("ShowHeaders", true);
-        let groups = flag("ShowGroups", true);
-        let bw = flag("BlackAndWhite", false);
-        if grid && headers && groups && !bw {
-            return None;
-        }
-        Some(format!(
-            "<viewSettings><currentColumn>0</currentColumn><currentRow>0</currentRow><scale>100</scale>\
-<showGrid>{grid}</showGrid><showHeaders>{headers}</showHeaders><showNames>false</showNames>\
-<showGroups>{groups}</showGroups><showGroupsText>true</showGroupsText><showPageBreaks>false</showPageBreaks>\
-<blackAndWhite>{bw}</blackAndWhite><fixationPointColumn>0</fixationPointColumn><fixationPointRow>0</fixationPointRow>\
-<topFixationPointColumn>0</topFixationPointColumn><topFixationPointRow>0</topFixationPointRow>\
-<screenBeginPointColumn>0</screenBeginPointColumn><screenBeginPointRow>0</screenBeginPointRow>\
-<showNamedRowsAndColumns>false</showNamedRowsAndColumns><showNamedRowsAndColumnsText>false</showNamedRowsAndColumnsText>\
-<currentLanguage/><showComments>false</showComments></viewSettings>"
-        ))
     }
 
     fn start_row_group(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
@@ -489,20 +437,12 @@ impl Doc {
     }
 
     fn read_only(&self) -> bool {
-        self.props
-            .borrow()
-            .iter()
-            .any(|(n, v)| *n == "ReadOnly" && matches!(v, Value::Bool(true)))
+        self.sheet.borrow().settings.read_only
     }
 
-    fn language_mark(&self) -> String {
-        match self
-            .props
-            .borrow()
-            .iter()
-            .find(|(n, _)| *n == "LanguageCode")
-        {
-            Some((_, Value::String(s))) if !s.is_empty() => s.to_string_lossy(),
+    pub(crate) fn language_mark(&self) -> String {
+        match self.sheet.borrow().settings.language.as_deref() {
+            Some(l) if !l.is_empty() => l.to_owned(),
             _ => "#".to_string(),
         }
     }
@@ -555,10 +495,8 @@ impl Doc {
         }
         let area = {
             let mut dest = self.sheet_mut();
-            let (top, left) = if join { dest.cursor } else { (dest.height, 0) };
-            let area = dest.place(&piece, top, left, !join);
-            let right = area.right.saturating_add(1);
-            dest.cursor = (top, right);
+            let area = dest.output(&piece, join);
+            let top = area.top;
             for g in &piece.row_groups {
                 dest.row_groups.push(crate::model::RowGroup {
                     start: g.start + top,
@@ -590,12 +528,15 @@ fn has_raw_groups(sheet: &Sheet) -> bool {
 fn materialize(ex: &mut Execution, mut sheet: Sheet) -> CallResult<Sheet> {
     for row in sheet.rows.values_mut() {
         for cell in row.cells.values_mut() {
-            let text = cell_text(ex, cell)?;
             if let Some(p) = &cell.detail_parameter
                 && let Some(v) = cell.value_of(p)
             {
                 cell.details = v.clone();
             }
+            if materialize_field(ex, cell)? {
+                continue;
+            }
+            let text = cell_text(ex, cell)?;
             let substituted = match cell.fill_type().as_str() {
                 "Text" => false,
                 "Parameter" => {
@@ -624,6 +565,60 @@ fn materialize(ex: &mut Execution, mut sheet: Sheet) -> CallResult<Sheet> {
     Ok(sheet)
 }
 
+fn materialize_field(ex: &mut Execution, cell: &mut Cell) -> CallResult<bool> {
+    let Some(fmt) = cell.fmt.clone().filter(|f| f.contains_value()) else {
+        return Ok(false);
+    };
+    let Some(td) = field_type(ex, &fmt) else {
+        return Ok(false);
+    };
+    let v = match cell.fill_type().as_str() {
+        "Text" => match field_value(ex, cell)? {
+            Some(v) => v,
+            None => return Ok(false),
+        },
+        "Parameter" => {
+            let given = cell.parameter.as_deref().and_then(|p| cell.value_of(p));
+            let v = bsl_stdlib::cast_value(ex, &td, given.cloned().unwrap_or(Value::Undefined))?;
+            let nil = matches!(v, Value::Undefined);
+            cell.raw_value = nil.then(|| "<v xsi:nil=\"true\"/>".to_owned());
+            cell.value = (!nil).then(|| v.clone());
+            cell.parameter = None;
+            crate::drop_fill_type(cell);
+            v
+        }
+        _ => {
+            return Err(refuse(
+                DOC,
+                "Вывести (ячейка со значением, заполняемая по шаблону)",
+            ));
+        }
+    };
+    cell.shown = Some(shown_in_field(ex, &v, &td, fmt.format_string().as_deref())?);
+    Ok(true)
+}
+
+pub(crate) fn waits_for_value(cell: &Cell) -> bool {
+    cell.fill_type() == "Parameter" && cell.fmt.as_ref().is_some_and(|f| f.contains_value())
+}
+
+fn field_type(
+    ex: &mut Execution,
+    fmt: &crate::model::Format,
+) -> Option<bsl_stdlib::TypeDescription> {
+    if fmt.text("valueType").is_none() {
+        return Some(bsl_stdlib::TypeDescription::new(
+            &[TypeId::STRING],
+            None,
+            None,
+            None,
+            None,
+            ex.runtime(),
+        ));
+    }
+    Some(value_type_description(ex, &fmt.value_type()?))
+}
+
 fn shown_value(ex: &mut Execution, v: &Value, fmt: Option<&str>) -> CallResult<String> {
     if let Some(f) = fmt.filter(|f| !f.is_empty())
         && matches!(v, Value::Number(_) | Value::Date(_) | Value::Bool(_))
@@ -635,11 +630,36 @@ fn shown_value(ex: &mut Execution, v: &Value, fmt: Option<&str>) -> CallResult<S
     Ok(bsl_stdlib::present::present(ex, v)?.to_string_lossy())
 }
 
+fn text_of_value(ex: &mut Execution, v: &Value, fmt: Option<&str>) -> CallResult<String> {
+    let empty = match v {
+        Value::Number(n) => n.is_zero(),
+        Value::Date(d) => *d == bsl_vm::BslDate::EMPTY,
+        _ => false,
+    };
+    if empty && fmt.is_none_or(str::is_empty) {
+        return Ok(String::new());
+    }
+    shown_value(ex, v, fmt)
+}
+
 pub(crate) fn cell_text(ex: &mut Execution, cell: &Cell) -> CallResult<String> {
+    if waits_for_value(cell) {
+        return Ok(String::new());
+    }
     if let Some(s) = &cell.shown {
         return Ok(s.clone());
     }
     let fmt = cell.fmt.as_ref().and_then(|f| f.format_string());
+    if cell.fill_type() == "Text"
+        && let Some(f) = cell
+            .fmt
+            .clone()
+            .filter(|f| f.contains_value() && f.text("valueType").is_some())
+        && let Some(td) = field_type(ex, &f)
+        && let Some(v) = field_value(ex, cell)?
+    {
+        return shown_in_field(ex, &v, &td, fmt.as_deref());
+    }
     match cell.fill_type().as_str() {
         "Parameter" => {
             let v = cell
@@ -648,7 +668,7 @@ pub(crate) fn cell_text(ex: &mut Execution, cell: &Cell) -> CallResult<String> {
                 .and_then(|p| cell.value_of(p))
                 .cloned()
                 .unwrap_or(Value::Undefined);
-            shown_value(ex, &v, fmt.as_deref())
+            text_of_value(ex, &v, fmt.as_deref())
         }
         "Template" => {
             let text = cell.plain_text();
@@ -663,7 +683,7 @@ pub(crate) fn cell_text(ex: &mut Execution, cell: &Cell) -> CallResult<String> {
                     out.push_str(rest.get(open..open + close + 2).unwrap_or_default());
                 } else {
                     let v = cell.value_of(name).cloned().unwrap_or(Value::Undefined);
-                    out.push_str(&shown_value(ex, &v, fmt.as_deref())?);
+                    out.push_str(&shown_value(ex, &v, None)?);
                 }
                 rest = after.get(close + 1..).unwrap_or_default();
             }
@@ -755,7 +775,7 @@ impl HostObject for Doc {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let en = member(self.ty, m, false);
         match en {
             "TableHeight" => Ok(num(self.sheet.borrow().height)),
@@ -775,10 +795,13 @@ impl HostObject for Doc {
                     doc: self.rc()?,
                 })))
             }
-            _ => self.prop(en).ok_or_else(|| refuse(DOC, en)),
+            _ => match crate::doc_props::get(self, ex, m, en)? {
+                Some(v) => Ok(v),
+                None => self.prop(en).ok_or_else(|| refuse(DOC, en)),
+            },
         }
     }
-    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let en = member(self.ty, m, false);
         if en == "Template" {
             self.sheet_mut().template_mode = matches!(v, Value::Bool(true));
@@ -802,6 +825,10 @@ impl HostObject for Doc {
             self.forget_source();
             self.props_changed.set(true);
             *self.current.borrow_mut() = Some((range.area.clone(), name));
+            return Ok(());
+        }
+        if crate::doc_props::set(self, ex, m, en, &v)? {
+            self.props_changed.set(true);
             return Ok(());
         }
         self.forget_source();
@@ -867,8 +894,8 @@ impl HostObject for Doc {
 
 pub(crate) struct Range {
     ty: TypeIdx,
-    doc: Rc<Doc>,
-    area: Area,
+    pub(crate) doc: Rc<Doc>,
+    pub(crate) area: Area,
     name: Option<String>,
 }
 
@@ -976,7 +1003,7 @@ impl Range {
         (&self.doc.sheet, &self.area)
     }
 
-    fn new(doc: Rc<Doc>, area: Area, name: Option<String>) -> Range {
+    pub(crate) fn new(doc: Rc<Doc>, area: Area, name: Option<String>) -> Range {
         Range {
             ty: catalog_type(RANGE).unwrap_or(doc.ty),
             doc,
@@ -1081,21 +1108,8 @@ impl Range {
         let Some(fmt) = fmt.filter(|f| f.contains_value()) else {
             return Err(inaccessible(ex));
         };
-        let td = match fmt.text("valueType") {
-            None => bsl_stdlib::TypeDescription::new(
-                &[TypeId::STRING],
-                None,
-                None,
-                None,
-                None,
-                ex.runtime(),
-            ),
-            Some(_) => {
-                let Some(vt) = fmt.value_type() else {
-                    return Err(refuse(RANGE, &format!("{member} (тип значения ячейки)")));
-                };
-                value_type_description(ex, &vt)
-            }
+        let Some(td) = field_type(ex, &fmt) else {
+            return Err(refuse(RANGE, &format!("{member} (тип значения ячейки)")));
         };
         Ok((at, td))
     }
@@ -1234,7 +1248,7 @@ fn eighths(length: i64, parts: i64) -> Value {
         .map_or(Value::Undefined, Value::from)
 }
 
-fn font_value(ex: &mut Execution, raw: Option<&str>) -> CallResult<Value> {
+pub(crate) fn font_value(ex: &mut Execution, raw: Option<&str>) -> CallResult<Value> {
     let mut args: Vec<Arg> = Vec::new();
     if raw.is_none() {
         args.push(Arg::Val(Value::from("Arial")));
@@ -1301,19 +1315,8 @@ pub(crate) fn field_value(ex: &mut Execution, cell: &Cell) -> CallResult<Option<
     if let Some(v) = &cell.value {
         return Ok(Some(v.clone()));
     }
-    let td = match fmt.text("valueType") {
-        None => bsl_stdlib::TypeDescription::new(
-            &[TypeId::STRING],
-            None,
-            None,
-            None,
-            None,
-            ex.runtime(),
-        ),
-        Some(_) => match fmt.value_type() {
-            Some(vt) => value_type_description(ex, &vt),
-            None => return Err(refuse(RANGE, "Значение (тип значения ячейки)")),
-        },
+    let Some(td) = field_type(ex, fmt) else {
+        return Err(refuse(RANGE, "Значение (тип значения ячейки)"));
     };
     if let Some(raw) = &cell.raw_value
         && let Some((ty, text)) = raw_value_of(raw)
@@ -1354,6 +1357,19 @@ fn value_type_description(
     if vt.date {
         types.push(TypeId::DATE);
     }
+    if vt.boolean {
+        types.push(TypeId::BOOL);
+    }
+    let string = vt
+        .string_q
+        .map(|(length, fixed)| bsl_stdlib::StringQualifiers {
+            length,
+            allowed: if fixed {
+                bsl_stdlib::AllowedLength::Fixed
+            } else {
+                bsl_stdlib::AllowedLength::Variable
+            },
+        });
     let number = vt
         .number_q
         .map(|(digits, fraction, nonneg)| bsl_stdlib::NumberQualifiers {
@@ -1375,7 +1391,64 @@ fn value_type_description(
                 _ => bsl_stdlib::DateParts::DateTime,
             },
         });
-    bsl_stdlib::TypeDescription::new(&types, number, None, date, None, ex.runtime())
+    bsl_stdlib::TypeDescription::new(&types, number, string, date, None, ex.runtime())
+}
+
+fn value_type_of(td: &bsl_stdlib::TypeDescription) -> Option<crate::model::ValueType> {
+    let mut out = crate::model::ValueType::default();
+    for t in td.types() {
+        match *t {
+            TypeId::NUMBER => {
+                let q = td.number();
+                let nonnegative = q.sign == bsl_stdlib::AllowedSign::Nonnegative;
+                out.number = true;
+                out.number_q = Some((q.digits, q.fraction, nonnegative));
+            }
+            TypeId::STRING => {
+                let q = td.string();
+                out.string = true;
+                out.string_q = Some((q.length, q.allowed == bsl_stdlib::AllowedLength::Fixed));
+            }
+            TypeId::DATE => {
+                out.date = true;
+                let parts = match td.date().parts {
+                    bsl_stdlib::DateParts::Date => "Date",
+                    bsl_stdlib::DateParts::Time => "Time",
+                    bsl_stdlib::DateParts::DateTime => "DateTime",
+                };
+                out.date_parts = Some(parts.to_owned());
+            }
+            TypeId::BOOL => out.boolean = true,
+            _ => return None,
+        }
+    }
+    (!td.types().is_empty()).then_some(out)
+}
+
+fn shown_in_field(
+    ex: &mut Execution,
+    v: &Value,
+    td: &bsl_stdlib::TypeDescription,
+    fmt: Option<&str>,
+) -> CallResult<String> {
+    let own = fmt.filter(|f| !f.is_empty());
+    let by_type = match v {
+        Value::Undefined => return Ok(String::new()),
+        Value::Number(n) if n.is_zero() && own.is_none() => return Ok(String::new()),
+        Value::Date(d) if *d == bsl_vm::BslDate::EMPTY && own.is_none() => {
+            return Ok(String::new());
+        }
+        Value::Number(_) if td.number().fraction > 0 => {
+            Some(format!("ЧДЦ={}", td.number().fraction))
+        }
+        Value::Date(_) => match td.date().parts {
+            bsl_stdlib::DateParts::Date => Some("ДЛФ=D".to_owned()),
+            bsl_stdlib::DateParts::Time => Some("ДЛФ=T".to_owned()),
+            bsl_stdlib::DateParts::DateTime => None,
+        },
+        _ => None,
+    };
+    shown_value(ex, v, own.or(by_type.as_deref()))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -1416,17 +1489,9 @@ impl HostObject for Range {
             "RowHeight" => return Ok(self.row_height()),
             "TextColor" | "BackColor" | "BorderColor" => return self.area_color(ex, en),
             "Value" => {
-                let ((r, c), td) = self.value_field(ex, false, en)?;
-                let v = self
-                    .doc
-                    .sheet
-                    .borrow()
-                    .cell(r, c)
-                    .and_then(|c| c.value.clone());
-                return match v {
-                    Some(v) => Ok(v),
-                    None => Ok(bsl_stdlib::cast_value(ex, &td, Value::Undefined)?),
-                };
+                self.value_field(ex, false, en)?;
+                let cell = self.first().unwrap_or_default();
+                return Ok(field_value(ex, &cell)?.unwrap_or(Value::Undefined));
             }
             "ValueType" => {
                 let (_, td) = self.value_field(ex, false, en)?;
@@ -1446,8 +1511,21 @@ impl HostObject for Range {
         let cell = self.first().unwrap_or_default();
         let text = |o: &Option<String>| Value::from(o.as_deref().unwrap_or_default());
         match en {
+            "Text"
+                if waits_for_value(&cell)
+                    || cell.shown.is_none() && cell.fill_type() == "Parameter" =>
+            {
+                Ok(Value::Undefined)
+            }
+            "Text" if cell.shown.is_none() && cell.fill_type() == "Template" => {
+                Ok(Value::from(cell.plain_text().as_str()))
+            }
             "Text" => Ok(Value::from(cell_text(ex, &cell)?.as_str())),
-            "Parameter" => Ok(text(&cell.parameter)),
+            "Parameter" => Ok(match &cell.parameter {
+                Some(p) => Value::from(p.as_str()),
+                None if cell.fill_type() == "Parameter" => Value::from(""),
+                None => Value::Undefined,
+            }),
             "DetailsParameter" => Ok(text(&cell.detail_parameter)),
             "PictureParameter" => Ok(text(&cell.picture_parameter)),
             "Details" => Ok(cell.details.clone()),
@@ -1473,8 +1551,32 @@ impl HostObject for Range {
         };
         match en {
             "Text" => {
-                let s = bsl_stdlib::present::present(ex, &v)?.to_string_lossy();
+                let field = (self.first().and_then(|c| c.fmt)).is_some_and(|f| f.contains_value());
+                if field || self.area.kind != Kind::Rect {
+                    let name = match ex.lang() {
+                        platform_catalog::messages::Lang::Ru => "Текст",
+                        _ => en,
+                    };
+                    let key = HostError::key("bsl:IDS_RTE_PROP_NONWRITABLE").with_arg(name);
+                    return Err(bsl_vm::CallError::Exc(ex.error(key)));
+                }
+                let formats: Vec<Option<String>> = {
+                    let sheet = self.doc.sheet.borrow();
+                    let own = |(r, c)| sheet.cell(r, c)?.fmt.as_ref()?.format_string();
+                    (sheet.write_targets(&self.area).into_iter().map(own)).collect()
+                };
+                let mut known = std::collections::BTreeMap::new();
+                let mut texts = Vec::with_capacity(formats.len());
+                for f in formats {
+                    if !known.contains_key(&f) {
+                        let s = text_of_value(ex, &v, f.as_deref())?;
+                        known.insert(f.clone(), s);
+                    }
+                    texts.push(known.get(&f).cloned().unwrap_or_default());
+                }
+                let mut texts = texts.into_iter();
                 self.each(|c| {
+                    let s = texts.next().unwrap_or_default();
                     let lang = c.text.first().map(|(l, _)| l.clone()).unwrap_or_default();
                     c.text = vec![(lang, s.clone())];
                     c.formatted.clear();
@@ -1535,28 +1637,36 @@ impl HostObject for Range {
             "Font" => self.each(|c| c.set_prop("Font", v.clone())),
             "Value" => {
                 let ((r, c), td) = self.value_field(ex, true, en)?;
+                let unset = matches!(v, Value::Undefined);
                 let v = bsl_stdlib::cast_value(ex, &td, v)?;
-                let empty = match &v {
-                    Value::Number(n) => n.is_zero(),
-                    Value::String(s) => s.is_empty(),
-                    Value::Date(d) => *d == bsl_vm::BslDate::EMPTY,
-                    _ => false,
-                };
                 let fmt = self
                     .doc
                     .sheet
                     .borrow()
                     .cell(r, c)
                     .and_then(|c| c.fmt.as_ref().and_then(|f| f.format_string()));
-                let text = if empty {
-                    String::new()
-                } else {
-                    shown_value(ex, &v, fmt.as_deref())?
-                };
+                let text = shown_in_field(ex, &v, &td, fmt.as_deref())?;
                 let mut sheet = self.doc.sheet_mut();
                 let cell = sheet.cell_mut(r, c);
-                cell.value = Some(v);
-                cell.shown = Some(text);
+                cell.value = (!unset).then_some(v);
+                cell.raw_value = None;
+                cell.shown = (!unset).then_some(text);
+            }
+            "ValueType" => {
+                let ((r, c), _) = self.value_field(ex, true, en)?;
+                let Some(td) = bsl_stdlib::type_description_of(&v) else {
+                    return Err(HostError::key(msg::PROPERTY_TYPE_MISMATCH).into());
+                };
+                let Some(vt) = value_type_of(&td) else {
+                    return Err(refuse(RANGE, &format!("{en} (тип значения ячейки)")));
+                };
+                let given = self
+                    .first()
+                    .is_some_and(|c| c.value.is_some() || c.raw_value.is_some());
+                let mut sheet = self.doc.sheet_mut();
+                let cell = sheet.cell_mut(r, c);
+                cell.fmt_mut().set_value_type(&vt);
+                cell.shown = given.then(String::new);
             }
             "ContainsValue" => {
                 let Value::Bool(on) = v else {
@@ -1568,6 +1678,10 @@ impl HostObject for Range {
                         c.fmt_mut().set_raw("containsValue", xml.clone());
                     } else {
                         c.fmt_mut().remove("containsValue");
+                        c.fmt_mut().remove("valueType");
+                        if c.value.take().is_some() | c.raw_value.take().is_some() {
+                            c.shown = Some(String::new());
+                        }
                     }
                     c.value = None;
                 });
@@ -1620,7 +1734,7 @@ impl HostObject for Range {
         }
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
-        Ok(None)
+        Ok(Some(Str::from("ОбластьЯчеекТабличногоДокумента")))
     }
 }
 
@@ -1943,6 +2057,41 @@ impl Drawings {
         i.map_or(Ok(None), |i| self.item(i))?
             .ok_or_else(|| HostError::key(msg::RANGE).into())
     }
+
+    fn delete(&self, key: &Value) -> CallResult<()> {
+        if (self.doc.sheet.borrow().other.iter()).any(|(n, _)| n == "drawing") {
+            return Err(refuse(DRAWINGS, "Удалить (рисунки не картинки)"));
+        }
+        let pictures = self.pictures()?;
+        let id = match key {
+            Value::Object(o) => {
+                let any = o.as_any();
+                if let Some(d) = any.downcast_ref::<PictureRef>() {
+                    if !Rc::ptr_eq(&d.doc, &self.doc) {
+                        return Ok(());
+                    }
+                    Some(d.id)
+                } else if let Some(d) = any.downcast_ref::<Drawing>() {
+                    self.doc.forget_source();
+                    let mut charts = self.doc.drawings.borrow_mut();
+                    charts.retain(|c| !std::ptr::eq(Rc::as_ptr(c), d));
+                    return Ok(());
+                } else {
+                    None
+                }
+            }
+            Value::String(_) if !pictures && self.len()? > 0 => {
+                return Err(refuse(DRAWINGS, "Удалить (диаграмма по имени)"));
+            }
+            Value::String(s) => {
+                (self.doc.sheet.borrow().find_drawing(&s.to_string_lossy())).map(|d| d.id)
+            }
+            _ => None,
+        };
+        let id = id.ok_or_else(|| HostError::text("Объект не найден", "Object not found"))?;
+        self.doc.sheet_mut().retain_drawings(|d| d.id != id);
+        Ok(())
+    }
 }
 
 impl HostObject for Drawings {
@@ -1987,6 +2136,18 @@ impl HostObject for Drawings {
             "Get" => {
                 let key = arg_value(ex, args.first())?;
                 self.by_key(ex, &key)
+            }
+            "Clear" => {
+                self.len()?;
+                self.doc.forget_source();
+                self.doc.drawings.borrow_mut().clear();
+                self.doc.sheet_mut().retain_drawings(|_| false);
+                Ok(Value::Undefined)
+            }
+            "Delete" => {
+                let key = arg_value(ex, args.first())?;
+                self.delete(&key)?;
+                Ok(Value::Undefined)
             }
             "Add" => {
                 if !self.doc.sheet.borrow().pictures.is_empty() {

@@ -8,6 +8,7 @@ use bsl_vm::{
 };
 use onec_client::{AttrValue, Cell, FormField, FormRun, FormValue, RawValue, Value};
 
+use super::field_type::{reference_types, to_field};
 use super::items::{FORM_CURRENT, FORM_ITEMS, FORM_URL};
 use super::values::{from_vm, raw_to_vm, server_value, to_vm};
 use super::{Shared, Types, WeakShared, collections, items, stop};
@@ -152,6 +153,24 @@ pub(super) fn collection_changes(ex: &mut Execution) {
         let Some(path) = path else {
             continue;
         };
+        let holds = match pending(&bridge, k, &path) {
+            Some(v) => format!("{v:?}") == before,
+            None => bridge
+                .borrow()
+                .run_at(k)
+                .and_then(|r| r.attributes().get(place))
+                .is_some_and(|a| match &a.value {
+                    AttrValue::Cell(Cell::Value(v)) => format!("{v:?}") == before,
+                    _ => false,
+                }),
+        };
+        if !holds {
+            if let Some(d) = super::host_data(ex) {
+                d.attr_values
+                    .retain(|(at, s, _)| *at != (k, place) || *s != seen);
+            }
+            continue;
+        }
         assign(&bridge, k, path, now);
         if let Some(d) = super::host_data(ex) {
             for e in d.attr_values.iter_mut() {
@@ -210,16 +229,40 @@ pub(super) fn period_changes(ex: &mut Execution) {
     }
 }
 
+fn is_collection(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Structure(_) | Value::Array(_) | Value::Map(_) | Value::ValueList(_)
+    )
+}
+
+fn not_form_data(field: &FormField, v: &Value) -> Option<HostError> {
+    let (ru, en) = match v {
+        Value::Array(a) if !a.fixed => ("Массив", "Array"),
+        Value::Map(m) if !m.is_fixed() => ("Соответствие", "Map"),
+        _ => return None,
+    };
+    field.ty.ids.is_empty().then(|| {
+        HostError::text(
+            &format!("Тип \"{ru}\" не может использоваться в данных формы"),
+            &format!("Type \"{en}\" cannot be used in form data"),
+        )
+    })
+}
+
 fn kept(
     ex: &mut Execution,
     at: (usize, usize),
     seen: &str,
     make: impl FnOnce(&Execution) -> VmValue,
 ) -> VmValue {
+    let sent = seen
+        .strip_prefix(SERVER_KEY)
+        .map(|s| format!("{PENDING_KEY}{s}"));
     let known = super::host_data(ex).and_then(|d| {
         d.attr_values
             .iter()
-            .find(|(k, s, _)| *k == at && s == seen)
+            .find(|(k, s, _)| *k == at && (s == seen || sent.as_ref() == Some(s)))
             .map(|(_, _, v)| v.clone())
     });
     if let Some(v) = known {
@@ -346,6 +389,13 @@ fn not_readable(name: &str) -> HostError {
     )
 }
 
+fn form_data_kept() -> HostError {
+    HostError::text(
+        "Нельзя изменять поле, содержащее объект данных формы",
+        "A field that contains a form data object cannot be changed",
+    )
+}
+
 fn not_writable(name: &str) -> HostError {
     HostError::text(
         &format!("Поле объекта недоступно для записи ({name})"),
@@ -404,6 +454,7 @@ impl HostObject for FormObject {
             .or_else(|| export_var_of(ex, self.form, name))
         {
             Some(m) => Ok(Some(m)),
+            None if matches!(&*fold_name(name), "свойство" | "property") => Ok(None),
             None => Err(unsupported(ex, &format!("ЭтаФорма.{name}"))),
         }
     }
@@ -534,7 +585,7 @@ impl HostObject for FormObject {
         if !matches!(value, AttrValue::Period(_))
             && let Some(v) = pending(&bridge, self.form, &name)
         {
-            if matches!(v, Value::Structure(_) | Value::Array(_)) {
+            if is_collection(&v) {
                 let key = format!("{PENDING_KEY}{v:?}");
                 let known = super::host_data(ex).and_then(|d| {
                     d.attr_values
@@ -557,7 +608,9 @@ impl HostObject for FormObject {
         }
         let t = self.types.server;
         Ok(match value {
-            AttrValue::Cell(Cell::Value(v @ (Value::Structure(_) | Value::Array(_)))) => kept(
+            AttrValue::Cell(Cell::Value(
+                v @ (Value::Structure(_) | Value::Array(_) | Value::Map(_)),
+            )) => kept(
                 ex,
                 (self.form, m.0 as usize),
                 &format!("{SERVER_KEY}{v:?}"),
@@ -647,7 +700,7 @@ impl HostObject for FormObject {
             return super::windows::set(ex, self.form, m, v);
         }
         let bridge = shared(&self.bridge)?;
-        let (name, settable, deny_write, field) = {
+        let (name, settable, form_data, deny_write, field) = {
             let b = bridge.borrow();
             let Some(run) = b.run_at(self.form) else {
                 return Err(HostError::text("Нет реквизита", "No attribute").into());
@@ -665,6 +718,7 @@ impl HostObject for FormObject {
             (
                 a.attribute.field.display_name().to_string(),
                 settable,
+                matches!(a.value, AttrValue::Object { .. } | AttrValue::Rows { .. }),
                 deny_write,
                 a.attribute.field.clone(),
             )
@@ -672,14 +726,34 @@ impl HostObject for FormObject {
         if deny_write {
             return Err(not_writable(&name).into());
         }
+        if form_data {
+            return Err(form_data_kept().into());
+        }
         if !settable {
             return Err(CallError::Exc(unsupported(
                 ex,
                 &format!("{name} (a value of this kind set by code)"),
             )));
         }
-        let v = from_vm(ex, &v).map_err(|e| HostError::text(&e, &e))?;
-        assign(&bridge, self.form, name, adjust_field_value(&field, v));
+        let given = v;
+        let refs = reference_types(&bridge, self.form, &field);
+        let given = to_field(ex, &field, refs.as_deref(), self.types.server, given)?;
+        let v = match from_vm(ex, &given) {
+            Ok(v) => v,
+            Err(e) => return Err(CallError::Exc(unsupported(ex, &format!("{name} ({e})")))),
+        };
+        if let Some(e) = not_form_data(&field, &v) {
+            return Err(e.into());
+        }
+        if let Some(d) = super::host_data(ex) {
+            let at = (self.form, m.0 as usize);
+            d.attr_values.retain(|(k, _, _)| *k != at);
+            if is_collection(&v) {
+                d.attr_values
+                    .push((at, format!("{PENDING_KEY}{v:?}"), given));
+            }
+        }
+        assign(&bridge, self.form, name, v);
         Ok(())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
@@ -774,10 +848,18 @@ impl MainObject {
                     .position(|(t, _, _)| named(t, name))
                     .map(|i| fields.len() + i)
             })?;
-        u32::try_from(k).ok().map(MemberId)
+        Some(collections::own(k))
     }
 
-    fn field(&self, k: usize) -> Option<(String, FormField, Option<Cell>, bool)> {
+    fn own(&self, m: MemberId) -> Option<MemberId> {
+        if collections::own_index(m).is_some() {
+            return Some(m);
+        }
+        self.field_member(collections::platform_member(self.types.coll.structure, m)?)
+    }
+
+    fn field(&self, m: MemberId) -> Option<(String, FormField, Option<Cell>, bool)> {
+        let k = collections::own_index(self.own(m)?)?;
         let bridge = self.bridge.upgrade()?;
         let b = bridge.borrow();
         let a = b.run_at(self.form)?.attributes().get(self.attr)?;
@@ -794,21 +876,15 @@ impl MainObject {
     }
 }
 
-const MAIN_PROPERTY: MemberId = MemberId(u32::MAX - 10);
-
 impl HostObject for MainObject {
     fn type_id(&self) -> TypeId {
-        self.types.main
+        TypeId::of_catalog(self.types.coll.structure)
     }
     fn as_any(&self) -> &dyn Any {
         self
     }
     fn find_member(&self, name: &str) -> Option<MemberId> {
-        let field = self.field_member(name);
-        if field.is_none() && matches!(&*fold_name(name), "свойство" | "property") {
-            return Some(MAIN_PROPERTY);
-        }
-        field
+        self.field_member(name)
     }
     fn lacks_property(&self, name: &str) -> bool {
         let Some(bridge) = self.bridge.upgrade() else {
@@ -833,15 +909,8 @@ impl HostObject for MainObject {
         }
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
-        if m == MAIN_PROPERTY {
-            return Some(MemberKind::Method {
-                is_function: true,
-                min_args: 1,
-                max_args: Some(2),
-            });
-        }
         let (readable, writable) = self
-            .field(m.0 as usize)
+            .field(m)
             .and_then(|(_, f, _, table)| {
                 let bridge = self.bridge.upgrade()?;
                 let b = bridge.borrow();
@@ -859,8 +928,8 @@ impl HostObject for MainObject {
     }
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
         let bridge = shared(&self.bridge)?;
-        let Some((head, f, cell, table)) = self.field(m.0 as usize) else {
-            return Err(HostError::text("Нет поля", "No field").into());
+        let Some((head, f, cell, table)) = self.field(m) else {
+            return Err(collections::no_field(ex, self.types.coll.structure, m));
         };
         if bridge
             .borrow()
@@ -881,13 +950,30 @@ impl HostObject for MainObject {
             });
         }
         if let Some(Cell::Raw(raw)) = &cell {
+            let register = bridge
+                .borrow()
+                .run_at(self.form)
+                .filter(|r| r.attributes().get(self.attr).is_some_and(|a| a.main))
+                .and_then(|r| r.register_of_key(&f))
+                .map(str::to_string);
+            if let Some(register) = register {
+                return Ok(VmValue::Object(Rc::new(super::values::SourceKeyValue {
+                    ty: self.types.server,
+                    register,
+                    raw: raw.clone(),
+                })));
+            }
+        }
+        if let Some(Cell::Raw(raw)) = &cell {
             let read = bridge.borrow().frm(self.form).raw_period(raw);
             if let Some(p) = read
                 && let Some((key, made)) = client_period(ex, &path, &p)?
             {
                 let at = (
                     self.form,
-                    FIELD_PLACES + self.attr * FIELD_PLACES + m.0 as usize,
+                    FIELD_PLACES
+                        + self.attr * FIELD_PLACES
+                        + self.own(m).and_then(collections::own_index).unwrap_or(0),
                 );
                 return Ok(kept(ex, at, &key, |_| made));
             }
@@ -915,15 +1001,12 @@ impl HostObject for MainObject {
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
         let bridge = shared(&self.bridge)?;
-        let Some((head, f, _, table)) = self.field(m.0 as usize) else {
-            return Err(HostError::text("Нет поля", "No field").into());
+        let Some((head, f, _, table)) = self.field(m) else {
+            return Err(collections::no_field(ex, self.types.coll.structure, m));
         };
         let path = format!("{head}.{}", f.display_name());
         if table {
-            return Err(CallError::Exc(unsupported(
-                ex,
-                &format!("{path} (a collection set by code)"),
-            )));
+            return Err(form_data_kept().into());
         }
         let unreadable = bridge
             .borrow()
@@ -943,58 +1026,21 @@ impl HostObject for MainObject {
                 &format!("{path} (a field of an attribute that is not the main one set by code)"),
             )));
         }
+        let refs = reference_types(&bridge, self.form, &f);
+        let v = to_field(ex, &f, refs.as_deref(), self.types.server, v)?;
         let v = from_vm(ex, &v).map_err(|e| HostError::text(&e, &e))?;
-        assign(&bridge, self.form, path, adjust_field_value(&f, v));
+        assign(&bridge, self.form, path, v);
         Ok(())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
-        if m != MAIN_PROPERTY {
+        if !collections::is_member(self.types.coll.structure, m, "свойство") {
             return Err(CallError::Exc(unsupported(ex, "Объект (a method)")));
         }
-        let name = match args.first() {
-            Some(Arg::Val(v)) => v.clone(),
-            Some(Arg::Place(p)) => p.get(ex)?,
-            _ => VmValue::Undefined,
+        let key = collections::property_key(ex, args)?;
+        let found = match key.and_then(|k| self.field_member(&k)) {
+            Some(f) => Some(self.get(ex, f)?),
+            None => None,
         };
-        let VmValue::String(name) = name else {
-            return Err(HostError::text(
-                "Неверный тип параметра (1)",
-                "Invalid parameter type (1)",
-            )
-            .into());
-        };
-        let found = self.field_member(&name.to_string_lossy());
-        let out = match args.get(1) {
-            Some(Arg::Place(p)) => Some(p.clone()),
-            _ => None,
-        };
-        match (found, out) {
-            (Some(f), Some(p)) => {
-                let v = self.get(ex, f)?;
-                p.set(ex, v)?;
-                Ok(VmValue::Bool(true))
-            }
-            (Some(_), None) => Ok(VmValue::Bool(true)),
-            (None, None) => Ok(VmValue::Bool(false)),
-            (None, Some(_)) => Err(CallError::Exc(unsupported(
-                ex,
-                "Объект.Свойство (the value of a name the data has not)",
-            ))),
-        }
-    }
-}
-
-fn adjust_field_value(field: &FormField, v: Value) -> Value {
-    let Value::Date(d) = v else {
-        return v;
-    };
-    if d.is_empty() {
-        return Value::Date(d);
-    }
-    let (y, mo, day, h, mi, s) = d.parts();
-    match field.ty.date_fraction.as_deref() {
-        Some("Date") => Value::Date(onec_client::Date::new(y, mo, day, 0, 0, 0).unwrap_or(d)),
-        Some("Time") => Value::Date(onec_client::Date::new(1, 1, 1, h, mi, s).unwrap_or(d)),
-        _ => Value::Date(d),
+        collections::property_answer(ex, args, found)
     }
 }

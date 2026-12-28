@@ -738,7 +738,6 @@ pub(super) fn design_time_ref(
             {
                 return Ok(None);
             }
-            crate::read::admit_data_read(ex)?;
             let own = crate::txn::CallTxn::of_call(ex);
             let r = app.predefined().by_name(
                 app,

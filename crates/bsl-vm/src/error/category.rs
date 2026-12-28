@@ -164,7 +164,45 @@ const ALL: [Category; 28] = {
     all
 };
 
+const BY_BIT: [Category; 26] = [
+    AccessViolation,
+    LocalFileAccessError,
+    NetworkError,
+    PrinterError,
+    ScriptCompileError,
+    ScriptRuntimeError,
+    ScriptUseError,
+    ExceptionRaisedFromScript,
+    CollaborationSystemError,
+    DataCompositionSettingsError,
+    SessionError,
+    StoredDataError,
+    FullTextSearchError,
+    ExternalDataSourceError,
+    GotoUrlError,
+    DatabaseCopyError,
+    NoPermissionToUseFunctionality,
+    MultimediaToolsError,
+    DocumentConversionError,
+    InvalidPassword,
+    SignatureVerificationError,
+    ConfigurationError,
+    DatabaseTablespaceError,
+    SpeechProcessingError,
+    ForcedShutdown,
+    UnsupportedFormat,
+];
+
 impl Category {
+    pub fn bit(self) -> Option<u32> {
+        let at = BY_BIT.iter().position(|c| *c == self)?;
+        u32::try_from(at).ok()
+    }
+
+    pub fn of_bit(n: usize) -> Option<Category> {
+        BY_BIT.get(n).copied()
+    }
+
     pub fn all() -> &'static [Category] {
         &ALL
     }

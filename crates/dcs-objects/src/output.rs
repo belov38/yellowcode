@@ -53,15 +53,15 @@ fn run(ex: &mut Execution, obj: &Value, name: &str, args: Vec<Value>) -> CallRes
 }
 
 pub(crate) fn shown(ex: &mut Execution, v: &Value) -> CallResult<String> {
+    if matches!(v, Value::Date(d) if *d == bsl_prim::BslDate::EMPTY) {
+        return Ok(String::new());
+    }
     if !crate::compose::is(v, "StandardPeriod") {
         return Ok(ex.present(v)?.to_string_lossy());
     }
     let variant = ex.get_member(v, "Вариант")?;
-    if !matches!(
-        crate::compose::enum_name(&variant),
-        Some("Custom" | "ThisYear" | "ThisMonth" | "LastMonth" | "ThisQuarter" | "Yesterday")
-    ) {
-        return Err(refuse(OUTPUT, "Вывести: вариант периода"));
+    if crate::compose::enum_name(&variant) == Some("Month") {
+        return Err(refuse(OUTPUT, "Вывести: вариант периода Месяц"));
     }
     let begin = ex.get_member(v, "ДатаНачала")?;
     let end = ex.get_member(v, "ДатаОкончания")?;
@@ -78,6 +78,16 @@ pub(crate) fn shown(ex: &mut Execution, v: &Value) -> CallResult<String> {
         parts.push(ex.present(&s)?.to_string_lossy());
     }
     Ok(parts.join(" - "))
+}
+
+fn repeated_areas(ex: &Execution, doc: &Value) {
+    if !crate::compose::before(ex.env().compat(), (8, 3, 22)) {
+        return;
+    }
+    if let Some(mut sheet) = sheet_doc::sheet_of(doc) {
+        crate::widths::count_characters(&mut sheet);
+        sheet_doc::set_sheet(doc, sheet);
+    }
 }
 
 impl HostObject for Output {
@@ -125,11 +135,20 @@ impl HostObject for Output {
                 };
                 let titled = t.plan.pivot.is_some()
                     || t.plan.hier.is_none() && (t.plan.group.is_some() || t.plan.detail.is_some());
-                if t.plan.title.is_some() && t.plan.records.is_none() && !titled {
+                if t.plan.title.is_some()
+                    && t.plan.records.is_none()
+                    && !titled
+                    && t.plan.parts.is_empty()
+                {
                     return Err(refuse(
                         OUTPUT,
                         "Вывести: заголовок настроек над этим результатом",
                     ));
+                }
+                if !t.plan.parts.is_empty() {
+                    crate::parts::write(ex, &doc, &t.plan, &computed.parts)?;
+                    repeated_areas(ex, &doc);
+                    return Ok(doc);
                 }
                 match (
                     &t.plan.records,
@@ -215,6 +234,7 @@ impl HostObject for Output {
                     }
                     _ => write(ex, &doc, &t.plan, &computed)?,
                 }
+                repeated_areas(ex, &doc);
                 Ok(doc)
             }
             _ => Err(refuse(OUTPUT, en)),
@@ -510,30 +530,48 @@ fn write(
                 "Вывести: детальные записи не после одной диаграммы",
             ));
         }
-        ([], [(title, v)]) if plan.query.is_empty() => {
-            let text = format!("{title}: {}", shown(ex, v)?);
-            heading_layout(ex, doc, &text)?;
+        ([], params) if plan.query.is_empty() => {
+            let mut lines = Vec::new();
+            for (i, (title, v)) in params.iter().enumerate() {
+                let label = if i == 0 { "Параметры:" } else { "" };
+                lines.push((label, format!("{title}: {}", shown(ex, v)?)));
+            }
+            for f in crate::table::filter_lines(ex, &plan.filters)? {
+                lines.push(("Отбор:", f));
+            }
+            if !lines.is_empty() {
+                heading_layout(ex, doc, &lines)?;
+            }
         }
         _ => {}
     }
     Ok(())
 }
 
-fn heading_layout(ex: &mut Execution, doc: &Value, text: &str) -> CallResult<()> {
+fn heading_layout(ex: &mut Execution, doc: &Value, lines: &[(&str, String)]) -> CallResult<()> {
     use sheet_doc::model::Sheet;
     let mut sheet = Sheet {
         composed: true,
         default_format: Some(crate::table::width_format(72)),
-        height: 3,
+        height: u32::try_from(lines.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(2),
         ..Sheet::default()
     };
-    params_block(ex, &mut sheet, text)?;
+    let font = crate::appearance::Font {
+        height: 10,
+        ..crate::appearance::Font::default()
+    };
+    info_block_font(ex, &mut sheet, lines, Some(&font))?;
     sheet
         .other
         .push(("vgLevels".to_string(), "<vgLevels>1</vgLevels>".to_string()));
     sheet.other.push((
         "vg".to_string(),
-        "<vg><b>1</b><g>Begin</g></vg>".to_string(),
+        match lines.len() {
+            0 | 1 => "<vg><b>1</b><g>Begin</g></vg>".to_string(),
+            n => format!("<vg><b>1</b><e>{n}</e><g>Begin</g></vg>"),
+        },
     ));
     sheet.other.push((
         "viewSettings".to_string(),
@@ -555,18 +593,6 @@ fn heading_layout(ex: &mut Execution, doc: &Value, text: &str) -> CallResult<()>
         return Err(refuse(OUTPUT, "Вывести: не табличный документ"));
     }
     Ok(())
-}
-
-pub(crate) fn params_block(
-    ex: &mut Execution,
-    sheet: &mut sheet_doc::model::Sheet,
-    text: &str,
-) -> CallResult<()> {
-    let font = crate::appearance::Font {
-        height: 10,
-        ..crate::appearance::Font::default()
-    };
-    params_block_font(ex, sheet, text, Some(&font))
 }
 
 pub(crate) fn params_block_font(
@@ -622,12 +648,28 @@ pub(crate) fn info_block_font(
         line.cells.insert(1, cell(&label, text));
         sheet.rows.insert(1 + i as u32, line);
     }
+    let old = before_8_3_14(ex.env().compat());
     let mut gap = Row {
-        columns_id: Some(gap_id.clone()),
+        columns_id: Some(if old {
+            block_id.clone()
+        } else {
+            gap_id.clone()
+        }),
         fmt: Some(tall),
         ..Row::default()
     };
-    gap.cells.insert(0, cell(&top, ""));
+    if old {
+        gap.cells.insert(0, cell(&label, ""));
+        gap.cells.insert(
+            1,
+            Cell {
+                fmt: Some(label.clone()),
+                ..Cell::default()
+            },
+        );
+    } else {
+        gap.cells.insert(0, cell(&top, ""));
+    }
     sheet.rows.insert(1 + lines.len() as u32, gap);
     sheet.columns.push(ColumnSet {
         size: 1,
@@ -646,15 +688,17 @@ pub(crate) fn info_block_font(
         .items
         .insert(1, crate::table::width_format(widest(&|l| width(&l.1))));
     sheet.columns.push(block);
-    sheet.columns.push(ColumnSet {
-        id: Some(gap_id),
-        size: 1,
-        ..ColumnSet::default()
-    });
+    if !old {
+        sheet.columns.push(ColumnSet {
+            id: Some(gap_id),
+            size: 1,
+            ..ColumnSet::default()
+        });
+    }
     Ok(())
 }
 
-fn title_width(text: &str) -> u32 {
+pub(crate) fn title_width(text: &str) -> u32 {
     let w = crate::widths::text_width(crate::widths::Face::Arial10Bold, text);
     (w * 18).div_ceil(10).min(480)
 }
@@ -840,7 +884,7 @@ pub(crate) fn head_block_styled(
     Ok(4 + n)
 }
 
-fn before_8_3_14(c: bsl_prim::CompatMode) -> bool {
+pub(crate) fn before_8_3_14(c: bsl_prim::CompatMode) -> bool {
     match c {
         bsl_prim::CompatMode::Version(a, b, d) => (a, b, d) < (8, 3, 14),
         _ => false,

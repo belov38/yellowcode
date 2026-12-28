@@ -191,9 +191,42 @@ pub fn read(text: &str) -> Result<Sheet, XmlError> {
             }
             "font" | "line" | "format" => {}
             "baseSheet" | "extensionMethod" => {}
-            other => sheet
-                .other
-                .push((other.to_owned(), raw(text, n).to_owned())),
+            "languageCode" => sheet.settings.language = Some(text_of(n)),
+            "printSettingsName" => sheet.settings.name = Some(text_of(n)),
+            "printSettings" => sheet.settings.print = Some(texts_of(n)),
+            "viewSettings" => sheet.settings.view = Some(texts_of(n)),
+            "printArea" => sheet.settings.print_area = Some(read_area(n)?),
+            name @ ("repeatRows" | "repeatColumns") => {
+                let rows = name == "repeatRows";
+                let (from, to) = if rows {
+                    ("beginRow", "endRow")
+                } else {
+                    ("beginColumn", "endColumn")
+                };
+                let at = |part: &str| child(n, part).map_or(Ok(0), |v| index(v, part, MAX_ROWS));
+                let pair = Some((at(from)?, at(to)?));
+                if rows {
+                    sheet.settings.repeat_rows = pair;
+                } else {
+                    sheet.settings.repeat_columns = pair;
+                }
+            }
+            "output" => sheet.settings.output = Some(text_of(n)),
+            "readOnly" => sheet.settings.read_only = text_of(n) == "true",
+            "protection" => sheet.settings.protection = text_of(n) == "true",
+            "totalsBelow" => sheet.settings.totals[0] = text_of(n) == "true",
+            "totalsRight" => sheet.settings.totals[1] = text_of(n) == "true",
+            other => match crate::settings::BANDS.iter().position(|b| *b == other) {
+                Some(i) => {
+                    let cell = read_cell(text, n, &format)?;
+                    if let Some(slot) = sheet.settings.bands.get_mut(i) {
+                        *slot = Some(cell);
+                    }
+                }
+                None => sheet
+                    .other
+                    .push((other.to_owned(), raw(text, n).to_owned())),
+            },
         }
     }
     if default_columns.is_some() || !sets.is_empty() {
@@ -209,6 +242,32 @@ pub fn read(text: &str) -> Result<Sheet, XmlError> {
     }
     sheet.height = sheet.height.max(last_row.map_or(0, |l| l + 1));
     Ok(sheet)
+}
+
+pub(crate) fn take_view(sheet: &mut Sheet) {
+    let Some((at, raw)) = sheet
+        .other
+        .iter()
+        .enumerate()
+        .find_map(|(i, (n, raw))| (n == "viewSettings").then_some((i, raw)))
+    else {
+        return;
+    };
+    let xml = crate::model::wrap(raw);
+    let read = xml_tree::parse(&xml)
+        .ok()
+        .and_then(|d| d.root_element().first_element_child().map(texts_of));
+    if let Some(view) = read {
+        sheet.settings.view = Some(view);
+        sheet.other.remove(at);
+    }
+}
+
+fn texts_of(n: Node) -> Vec<(String, String)> {
+    n.children()
+        .filter(Node::is_element)
+        .map(|c| (c.tag_name().name().to_owned(), text_of(c)))
+        .collect()
 }
 
 type FormatOf<'f> = dyn Fn(Node, &str) -> Result<Option<Rc<Format>>, XmlError> + 'f;

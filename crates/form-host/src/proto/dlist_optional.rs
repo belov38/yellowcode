@@ -5,6 +5,8 @@ const CHAINED_AFTER: bsl_prim::CompatMode = bsl_prim::CompatMode::Version(8, 3, 
 
 const ALWAYS_FILLED_BEFORE: bsl_prim::CompatMode = bsl_prim::CompatMode::Version(8, 3, 8);
 
+pub(crate) const WHOLE: &str = " {}";
+
 pub(crate) fn source<'a>(
     ex: &bsl_vm::Execution,
     t: &MainTable,
@@ -14,6 +16,9 @@ pub(crate) fn source<'a>(
     let Some(own) = t.own.as_ref() else {
         return Cow::Borrowed(from);
     };
+    if outer.contains(&WHOLE) {
+        return Cow::Borrowed(from);
+    }
     let Some(query) = from
         .strip_prefix('(')
         .and_then(|q| q.strip_suffix(')'))
@@ -21,17 +26,29 @@ pub(crate) fn source<'a>(
     else {
         return Cow::Borrowed(from);
     };
-    let compat = ex.env().compat();
-    let auto_fill = own.auto_fill || compat < ALWAYS_FILLED_BEFORE;
-    match dcs_objects::optional::for_columns(
-        query,
-        &asked(outer),
-        auto_fill,
-        compat > CHAINED_AFTER,
-    ) {
-        Some(q) => Cow::Owned(format!("({q})")),
-        None => Cow::Borrowed(from),
+    match self::query(ex, own.auto_fill, query, &asked(outer)) {
+        Cow::Owned(q) => Cow::Owned(format!("({q})")),
+        Cow::Borrowed(_) => Cow::Borrowed(from),
     }
+}
+
+pub(crate) fn query<'a>(
+    ex: &bsl_vm::Execution,
+    auto_fill: bool,
+    text: &'a str,
+    used: &[String],
+) -> Cow<'a, str> {
+    if !text.contains('{') {
+        return Cow::Borrowed(text);
+    }
+    let compat = ex.env().compat();
+    dcs_objects::optional::for_columns(
+        text,
+        used,
+        auto_fill || compat < ALWAYS_FILLED_BEFORE,
+        compat > CHAINED_AFTER,
+    )
+    .map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 fn asked(outer: &[&str]) -> Vec<String> {

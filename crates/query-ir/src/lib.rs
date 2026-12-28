@@ -56,7 +56,7 @@ pub use bind::{
 };
 pub mod lower;
 pub use lower::{
-    AggL, ArithDec, Dec, HierSeeds, HierTable, NestedL, NestedRowsL, Opd, PExpr,
+    AggL, ArithDec, Dec, HierPolicy, HierSeeds, HierTable, NestedL, NestedRowsL, Opd, PExpr,
     PresentRestriction, PresentTarget, RelL, SizeKind, StmtL,
 };
 pub mod access;

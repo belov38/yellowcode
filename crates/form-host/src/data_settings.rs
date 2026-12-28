@@ -80,7 +80,17 @@ pub(crate) fn now(form: &ServerFormObject, property: &str) -> &'static str {
         .map_or("DontUse", |(_, n)| n)
 }
 
+pub(crate) fn unresolved_step(field: &str) -> Option<&str> {
+    let (id, step) = field.split_once('/')?;
+    let uuid = step.strip_prefix("0:")?;
+    let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    (digits && brace::Guid::parse(uuid).is_some()).then_some(step)
+}
+
 fn step_id(cfg: &md_model::Configuration, types: &[&str], field: &str) -> Option<String> {
+    if let Some(step) = unresolved_step(field) {
+        return Some(step.to_string());
+    }
     let Some((_, rest)) = field.split_once('.') else {
         return Some(String::new());
     };
@@ -308,7 +318,7 @@ pub(crate) fn collect(
     for path in fields {
         let (key, value) = match resolve(ex, form, types, path)? {
             Some(f) => (f.key, f.value),
-            None if !path.contains('.') => {
+            None if !path.contains('.') && unresolved_step(path).is_none() => {
                 return Err(unobserved(ex, "сохраняемое поле без реквизита формы"));
             }
             None => (String::new(), Value::Undefined),

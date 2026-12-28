@@ -30,7 +30,7 @@ pub mod preview_picture;
 pub mod preview_render;
 pub mod preview_wire;
 pub use parse::parse_form_xml;
-pub use props::{GroupKind, HAlign, Location, Props, Spacing, TitleLocation};
+pub use props::{CommandParameter, GroupKind, HAlign, Location, Props, Spacing, TitleLocation};
 #[cfg(feature = "mdconf")]
 pub use resolver::{ResolvedView, ResolverOwner, TitleView, TypeNamesView, TypeView};
 pub use types::{DateParts, NoConfig, Resolved, TypeDesc, TypeKind, TypeResolver};

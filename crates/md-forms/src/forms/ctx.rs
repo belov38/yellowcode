@@ -69,11 +69,27 @@ impl<'a> PathSchema<'a> {
     }
 }
 
+const REPORT_COMPOSER: &str = "u|b9754f01-29e9-11d6-a3c7-0050bae0a776";
+
 pub(crate) const IDX: &str = "e67e2953-cebe-4d97-bb93-12b17e6384f8";
 pub(crate) const ADDCOL: &str = "5bdad865-f2c5-434b-8041-ba4aad3b6687";
 pub(crate) const DL_SPECIAL: [(&str, &str); 1] = [("10000000", "DefaultPicture")];
 const SYS_ANY: [(&str, &str); 1] = [("100000000", "RowsCount")];
-const SYS_EXTRA: [(&str, &str); 1] = [("v8:StandardPeriod|0", "Variant")];
+const SYS_EXTRA: [(&str, &str); 4] = [
+    ("v8:StandardPeriod|0", "Variant"),
+    (
+        "dcsset:SettingsComposer/Settings/ConditionalAppearance|10000",
+        "Use",
+    ),
+    (
+        "dcsset:SettingsComposer/Settings/ConditionalAppearance|10004",
+        "Presentation",
+    ),
+    (
+        "dcsset:SettingsComposer/Settings/ConditionalAppearance|10005",
+        "UseArea",
+    ),
+];
 const STD_EXTRA: [(&str, &str); 7] = [
     ("cfg:ChartOfAccountsObject|-12", "ExtDimensionTypes"),
     ("ChartOfAccountsExtDimensionTypes|-13", "ExtDimensionType"),
@@ -1085,6 +1101,19 @@ impl<'a> FormInfo<'a> {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .or_else(|| lookup(&SYS_EXTRA, &kk).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                let any = format!(
+                    "dcsset:SettingsComposer{}",
+                    kk.strip_prefix(REPORT_COMPOSER)?
+                );
+                self.shared
+                    .tables()
+                    .paths
+                    .get("sys")
+                    .and_then(|m| m.get(any.as_str()))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| lookup(&SYS_EXTRA, &any))
+            })
             .or_else(|| lookup(&SYS_ANY, &k))
             .map(String::from);
         if let Some(nm) = nm {

@@ -2,16 +2,19 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::rc::Rc;
 
+use ibschema::names::StdField;
 use ibschema::storage::{FieldId, IndexId, TableId};
 use query_ir::{ExecError, PExpr, QValue};
 use query_syntax::ast::JoinKind;
 
 use super::access::{fetch_by_id, project_fields};
+use super::recall::{CellAt, Memo, Reads, cell_of};
 use super::{BoxOp, Cx, Op, concat, eval, fatal, nulls, rows_push_growth};
 use crate::eval::{and3, not3, truth};
 use crate::key::Key;
 use crate::model::{
-    HashModel, block, keys_model, row_cap_model, try_charge_key, vec_block, vec_push_growth,
+    HashModel, VALUE_SIZE, block, keys_model, row_cap_model, try_charge_key, vec_block,
+    vec_push_growth,
 };
 use crate::plan::SubqueryId;
 use crate::source::{Row, RowIter};
@@ -222,6 +225,264 @@ pub enum IndexLookup {
     },
 }
 
+type RefKey = (u32, [u8; 16]);
+
+const REMEMBERED_BYTES: u64 = 8 << 20;
+const REMEMBERED_TRIAL: u64 = 4096;
+
+const WHOLE_BYTES: u64 = 64 << 20;
+const WHOLE_PART: u64 = 16;
+const WHOLE_SHARE: u64 = 20;
+const WHOLE_TRIAL: u64 = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Whole {
+    Untried,
+    Read,
+    No,
+}
+
+fn has_room(cx: &Cx<'_>, held: u64, n: u64) -> bool {
+    let mem = &cx.mem;
+    mem.lease.is_some() || held.saturating_add(n) <= mem.limit / 64 && half_is_free(cx, n)
+}
+
+fn has_room_whole(cx: &Cx<'_>, n: u64) -> bool {
+    let mem = &cx.mem;
+    mem.lease.is_some()
+        || mem.whole.get().saturating_add(n) <= mem.limit / WHOLE_PART && half_is_free(cx, n)
+}
+
+fn half_is_free(cx: &Cx<'_>, n: u64) -> bool {
+    let mem = &cx.mem;
+    let taken = mem.used.get().saturating_add(mem.held.get().total());
+    taken.saturating_add(n) <= mem.limit / 2
+}
+
+struct Remembered {
+    area: Vec<QValue>,
+    rows: HashMap<RefKey, Option<Rc<Row>>>,
+    model: HashModel,
+    held: u64,
+    counted: u64,
+    found: u64,
+    read: u64,
+    full: bool,
+    whole: Whole,
+}
+
+impl Remembered {
+    fn new() -> Remembered {
+        let entry = std::mem::size_of::<(RefKey, Option<Rc<Row>>)>() as u64;
+        Remembered {
+            area: Vec::new(),
+            rows: HashMap::new(),
+            model: HashModel::new(entry),
+            held: 0,
+            counted: 0,
+            found: 0,
+            read: 0,
+            full: false,
+            whole: Whole::Untried,
+        }
+    }
+
+    fn in_area(&mut self, area: &[QValue], cx: &Cx<'_>) {
+        let nothing = self.full && self.rows.is_empty() && self.whole != Whole::Read;
+        if nothing || self.area == area {
+            return;
+        }
+        self.drop_rows(cx);
+        self.area = area.to_vec();
+        let n = row_cap_model(&self.area);
+        if has_room(cx, self.held, n) && cx.mem.grow(n).is_ok() {
+            self.held += n;
+        } else {
+            self.forget(cx);
+        }
+    }
+
+    fn get(&mut self, key: &RefKey) -> Option<Option<Rc<Row>>> {
+        let known = match self.rows.get(key) {
+            None if self.whole == Whole::Read => Some(None),
+            known => known.cloned(),
+        };
+        match known {
+            Some(_) => self.found += 1,
+            None => self.read += 1,
+        }
+        known
+    }
+
+    fn read_whole(
+        &mut self,
+        table: TableId,
+        fields: &[FieldId],
+        area: &[QValue],
+        cx: &Cx<'_>,
+    ) -> Result<bool, ExecError> {
+        if self.whole != Whole::Untried || self.read < WHOLE_TRIAL {
+            return Ok(false);
+        }
+        let rows = cx.src.row_count_estimate(table);
+        if rows / WHOLE_SHARE > self.read {
+            return Ok(false);
+        }
+        self.whole = Whole::No;
+        let info = cx.src.map().try_table(table);
+        let Some((id, areas)) = info.and_then(|info| {
+            let key = info.key_index.as_ref()?;
+            let areas = key.fields.get(..key.prefix)?;
+            let plain = key.fields.len() == key.prefix + 1 && areas.len() == area.len();
+            let id = info.field_by_std(StdField::Id)?;
+            (plain && key.fields.last() == Some(&id)).then(|| (id, areas.to_vec()))
+        }) else {
+            return Ok(false);
+        };
+        let entry = std::mem::size_of::<(RefKey, Option<Rc<Row>>)>() as u64;
+        let one =
+            3 * entry + vec_block(fields.len(), VALUE_SIZE) + block(size_of::<Row>() as u64 + 16);
+        if rows == 0 || rows.saturating_mul(one) > WHOLE_BYTES {
+            return Ok(false);
+        }
+        self.drop_rows(cx);
+        let read = self.fill(table, fields, id, &areas, area, cx);
+        if interrupted(cx) {
+            return Err(ExecError::Fatal("выполнение прервано".to_string()));
+        }
+        if !matches!(read, Ok(true)) {
+            self.drop_rows(cx);
+            self.full = false;
+            return Ok(false);
+        }
+        self.area = area.to_vec();
+        self.full = true;
+        self.whole = Whole::Read;
+        Ok(true)
+    }
+
+    fn fill(
+        &mut self,
+        table: TableId,
+        fields: &[FieldId],
+        id: FieldId,
+        areas: &[FieldId],
+        area: &[QValue],
+        cx: &Cx<'_>,
+    ) -> Result<bool, ExecError> {
+        let mut wanted = fields.to_vec();
+        wanted.extend(areas.iter().copied().chain([id]));
+        let own = (area.iter())
+            .map(|v| crate::key::try_key_of(v, cx.coll))
+            .collect::<Result<Vec<_>, _>>()?;
+        for row in cx.src.scan_fields(table, &wanted)? {
+            let row = row?;
+            if interrupted(cx) {
+                return Ok(false);
+            }
+            let cell = |f: FieldId| row.get(usize::from(f.0));
+            let mut same = true;
+            for (f, own) in areas.iter().zip(&own) {
+                let v = cell(*f).ok_or_else(|| fatal("a separator out of a stored row"))?;
+                same &= crate::key::try_key_of(v, cx.coll)? == *own;
+            }
+            let Some(QValue::Ref { table: n, id }) = cell(id).filter(|_| same) else {
+                continue;
+            };
+            let key = (*n, *id);
+            let row = joined_columns(Some(row), fields, cx)?;
+            let bytes = row.as_deref().map_or(0, |r| {
+                row_cap_model(r) + block(std::mem::size_of::<Row>() as u64 + 16)
+            }) + self.model.growth();
+            if self.held.saturating_add(bytes) > WHOLE_BYTES
+                || !has_room_whole(cx, bytes)
+                || cx.mem.grow(bytes).is_err()
+            {
+                return Ok(false);
+            }
+            self.held += bytes;
+            self.rows.insert(key, row);
+            grew(self.model.inserted(), cx, &mut self.held);
+            let others = cx.mem.whole.get().saturating_sub(self.counted);
+            self.counted = self.held;
+            cx.mem.whole.set(others.saturating_add(self.counted));
+        }
+        Ok(true)
+    }
+
+    fn keep(&mut self, key: RefKey, row: &Option<Rc<Row>>, cx: &Cx<'_>) {
+        if self.full {
+            return;
+        }
+        if self.read >= REMEMBERED_TRIAL && self.found < self.read / 4 {
+            self.forget(cx);
+            return;
+        }
+        let bytes = row.as_deref().map_or(0, |r| {
+            row_cap_model(r) + block(std::mem::size_of::<Row>() as u64 + 16)
+        });
+        let n = bytes + self.model.growth();
+        if self.held.saturating_add(n) > REMEMBERED_BYTES || !has_room(cx, self.held, n) {
+            self.full = true;
+            return;
+        }
+        if cx.mem.grow(n).is_err() {
+            self.forget(cx);
+            return;
+        }
+        self.held += n;
+        self.rows.insert(key, row.clone());
+        grew(self.model.inserted(), cx, &mut self.held);
+    }
+
+    fn forget(&mut self, cx: &Cx<'_>) {
+        self.drop_rows(cx);
+        self.full = true;
+    }
+
+    fn drop_rows(&mut self, cx: &Cx<'_>) {
+        if self.whole == Whole::Read {
+            self.whole = Whole::No;
+            self.full = false;
+        }
+        let entry = std::mem::size_of::<(RefKey, Option<Rc<Row>>)>() as u64;
+        self.area = Vec::new();
+        self.rows = HashMap::new();
+        self.model = HashModel::new(entry);
+        let others = (cx.mem.whole.get()).saturating_sub(std::mem::take(&mut self.counted));
+        cx.mem.whole.set(others);
+        cx.mem.shrink(std::mem::take(&mut self.held));
+    }
+}
+
+fn interrupted(cx: &Cx<'_>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    cx.env.cancel.load(Relaxed) || cx.env.stop.is_some_and(|f| f.load(Relaxed))
+}
+
+fn is_point(cx: &Cx<'_>, table: TableId, keys: usize) -> bool {
+    cx.src.map().try_table(table).is_some_and(|info| {
+        info.key_index.as_ref().is_some_and(|k| {
+            k.fields.len() == keys
+                && k.prefix + 1 == keys
+                && k.fields.last().copied() == info.field_by_std(StdField::Id)
+        })
+    })
+}
+
+fn joined_columns(
+    row: Option<Row>,
+    fields: &[FieldId],
+    cx: &Cx<'_>,
+) -> Result<Option<Rc<Row>>, ExecError> {
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let row = project_fields(row, fields, cx)?;
+    cx.mem.shrink_scratch(vec_block(fields.len(), VALUE_SIZE));
+    Ok(Some(Rc::new(row)))
+}
+
 pub struct IndexJoin<'a> {
     kind: JoinKind,
     l: BoxOp<'a>,
@@ -231,6 +492,8 @@ pub struct IndexJoin<'a> {
     cur: Option<Row>,
     iter: Option<RowIter<'a>>,
     cur_matched: bool,
+    by_id: Option<Rc<Row>>,
+    remembered: Remembered,
 }
 
 impl<'a> IndexJoin<'a> {
@@ -250,16 +513,44 @@ impl<'a> IndexJoin<'a> {
             cur: None,
             iter: None,
             cur_matched: false,
+            by_id: None,
+            remembered: Remembered::new(),
         }
     }
 
-    fn open(&self, lrow: &[QValue], cx: &Cx<'a>) -> Result<Option<RowIter<'a>>, ExecError> {
+    fn row_by_id(
+        &mut self,
+        table: TableId,
+        id: &QValue,
+        cx: &Cx<'a>,
+    ) -> Result<Option<Rc<Row>>, ExecError> {
+        let key = match id {
+            QValue::Ref { table, id } => Some((*table, *id)),
+            _ => None,
+        };
+        if let Some(known) = key.as_ref().and_then(|k| self.remembered.get(k)) {
+            return Ok(known);
+        }
+        if let Some(key) = &key
+            && self.remembered.read_whole(table, &self.fields, &[], cx)?
+        {
+            return Ok(self.remembered.get(key).flatten());
+        }
+        let row = joined_columns(fetch_by_id(cx, table, id, &self.fields)?, &self.fields, cx)?;
+        if let Some(key) = key {
+            self.remembered.keep(key, &row, cx);
+        }
+        Ok(row)
+    }
+
+    fn open(&mut self, lrow: &[QValue], cx: &Cx<'a>) -> Result<Option<RowIter<'a>>, ExecError> {
+        if let IndexLookup::Id { table, key } = &self.lookup {
+            let (table, id) = (*table, eval(key, lrow, cx)?);
+            self.by_id = self.row_by_id(table, &id, cx)?;
+            return Ok(None);
+        }
         match &self.lookup {
-            IndexLookup::Id { table, key } => {
-                let k = eval(key, lrow, cx)?;
-                let found = fetch_by_id(cx, *table, &k, &self.fields)?;
-                Ok(found.map(|r| -> RowIter<'a> { Box::new(std::iter::once(Ok(r))) }))
-            }
+            IndexLookup::Id { .. } => Ok(None),
             IndexLookup::Temp { table, index, keys } => {
                 let t = super::temp::table_of(cx, *table)?;
                 let ix = t
@@ -296,6 +587,31 @@ impl<'a> IndexJoin<'a> {
                     vals.push(v);
                 }
                 let src = cx.src;
+                if *skip == 0
+                    && *index == IndexId::Id
+                    && let Some((QValue::Ref { table: n, id }, area)) = vals.split_last()
+                    && is_point(cx, *table, vals.len())
+                {
+                    let key = (*n, *id);
+                    self.remembered.in_area(area, cx);
+                    self.by_id = match self.remembered.get(&key) {
+                        Some(known) => known,
+                        None if (self.remembered).read_whole(*table, &self.fields, area, cx)? => {
+                            self.remembered.get(&key).flatten()
+                        }
+                        None => {
+                            let bounds = Bound::Included(&vals[..]);
+                            let row = src
+                                .range_fields(*table, *index, bounds, bounds, false, &self.fields)?
+                                .next()
+                                .transpose()?;
+                            let row = joined_columns(row, &self.fields, cx)?;
+                            self.remembered.keep(key, &row, cx);
+                            row
+                        }
+                    };
+                    return Ok(None);
+                }
                 if *skip > 0 {
                     let Some(areas) = super::access::data_areas(cx, *table, *index, *skip, false)?
                     else {
@@ -333,6 +649,8 @@ impl<'a> IndexJoin<'a> {
 
 impl<'a> Op<'a> for IndexJoin<'a> {
     fn close(&mut self, cx: &mut Cx<'a>) {
+        self.by_id = None;
+        self.remembered.forget(cx);
         self.l.close(cx);
     }
 
@@ -343,6 +661,7 @@ impl<'a> Op<'a> for IndexJoin<'a> {
         loop {
             if self.cur.is_none() {
                 let Some(row) = self.l.next(cx)? else {
+                    self.remembered.forget(cx);
                     return Ok(None);
                 };
                 self.iter = self.open(&row, cx)?;
@@ -352,6 +671,16 @@ impl<'a> Op<'a> for IndexJoin<'a> {
             let Some(lrow) = self.cur.as_ref() else {
                 continue;
             };
+            if let Some(r) = self.by_id.take() {
+                cx.tick()?;
+                cx.mem
+                    .grow_scratch(vec_block(self.fields.len(), VALUE_SIZE))?;
+                let joined = concat(lrow, &r, cx)?;
+                if holds(&self.on, &joined, cx)? {
+                    self.cur_matched = true;
+                    return Ok(Some(joined));
+                }
+            }
             if let Some(it) = self.iter.as_mut() {
                 for r in it.by_ref() {
                     cx.tick()?;
@@ -722,7 +1051,7 @@ enum Sub<'a> {
         set: Rc<KeySet>,
         id: Option<SubqueryId>,
     },
-    Correlated(Box<dyn FnMut() -> BoxOp<'a> + 'a>),
+    Correlated(Box<dyn FnMut() -> BoxOp<'a> + 'a>, Memo),
 }
 
 pub struct SemiJoin<'a> {
@@ -765,7 +1094,7 @@ impl<'a> SemiJoin<'a> {
             input,
             l,
             not,
-            sub: Sub::Correlated(make),
+            sub: Sub::Correlated(make, Memo::default()),
             held: 0,
         }
     }
@@ -876,20 +1205,39 @@ impl<'a> Op<'a> for SemiJoin<'a> {
             }
             let found = match &mut self.sub {
                 Sub::Hashed { set, .. } => set.probe(&lv),
-                Sub::Correlated(make) => {
+                Sub::Correlated(make, memo) => {
+                    let level = cx.outer.len();
+                    let outer = &cx.outer;
+                    let at = |cell: CellAt| cell_of(cell, outer, &row);
+                    let known = memo.recall(&lv, at, level, cx.outer_reads.as_deref());
+                    if let Some(found) = known {
+                        let keep = if self.not { not3(found) } else { found };
+                        if keep == Some(true) {
+                            return Ok(Some(row));
+                        }
+                        continue;
+                    }
                     cx.mem.grow_scratch(CORRELATED_TREE)?;
                     let mut q = make();
                     let copy = row_cap_model(&row);
                     cx.mem.grow(copy)?;
                     cx.outer.push(row.clone());
                     let mark = cx.mem.mark();
+                    let reads = Rc::new(Reads::default());
+                    let around = cx.outer_reads.replace(reads.clone());
                     let r = run_correlated(&mut q, &lv, width, cx);
                     q.close(cx);
+                    cx.outer_reads = around;
                     cx.outer.pop();
                     drop(q);
                     cx.mem.reset_to(mark);
                     cx.mem.shrink(copy);
-                    r?
+                    let answer = r?;
+                    let outer = &cx.outer;
+                    let at = |cell: CellAt| cell_of(cell, outer, &row);
+                    let around = (level, cx.outer_reads.as_deref());
+                    memo.keep(&lv, at, &reads, answer, around, &cx.mem);
+                    answer
                 }
             };
             let keep = if self.not { not3(found) } else { found };

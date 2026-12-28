@@ -294,7 +294,7 @@ fn fixed_cond(tkey: &str, ru: &str, meta: Option<&ObjMeta>) -> Cond {
             ("*" | "SliceLast" | "SliceFirst", "Регистратор" | "НомерСтроки" | "Активность") => {
                 Cond::If(m.subordinate)
             }
-            ("*", "МоментВремени") => Cond::If(m.subordinate),
+            ("*", "МоментВремени") => Cond::If(m.subordinate && m.recorder_position),
             ("Changes", "Период") => {
                 Cond::If(m.periodic && m.filter_on_period && !m.subordinate)
             }

@@ -246,7 +246,7 @@ pub(crate) fn visible(
         params: restriction,
         host: quiet,
     };
-    let bound = restriction.bind(predicate, refs, &ctx, env.memory)?;
+    let bound = restriction.bind(predicate, Some(refs), &ctx, env.memory)?;
     let result = execute(&bound, src, &env)?;
     if let Some(lease) = env.lease {
         let _ = lease.shrink(crate::exec::result_model(&result));

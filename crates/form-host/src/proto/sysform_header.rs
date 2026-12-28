@@ -464,6 +464,7 @@ fn notifications_descr() -> Descr {
             line_no: None,
         }],
         trees: Vec::new(),
+        modes: Default::default(),
     }
 }
 
@@ -875,6 +876,7 @@ fn history_descr() -> Descr {
             line_no: None,
         }],
         trees: Vec::new(),
+        modes: Default::default(),
     }
 }
 

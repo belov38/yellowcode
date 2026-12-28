@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use dtfile::elements::{RawEvent, RawReader, Source};
 use ibschema::values::ColumnValue;
+use infobase::config::updates;
 use mdconf::{Configuration, EntryMeta, EntrySource, LoadOptions};
 
 use super::OpenMemory;
@@ -281,6 +282,7 @@ pub(super) struct Spool {
     limits: Limits,
     bytes: u64,
     refusal: Mutex<Option<EntryRefusal>>,
+    stored: bool,
 }
 impl Spool {
     fn new(memory: &OpenMemory, limits: Limits) -> Result<Self> {
@@ -301,6 +303,7 @@ impl Spool {
             limits,
             bytes: 0,
             refusal: Mutex::new(None),
+            stored: false,
         })
     }
     fn refuse(
@@ -469,6 +472,81 @@ impl Spool {
         if self.metadata.len() != self.items.len() {
             return Err("DT CONFIG metadata/location length mismatch".into());
         }
+        self.sort_index()?;
+        if !self.stored && self.find(updates::MARKER_NAME).is_some() {
+            self.apply_updates()?;
+            self.sort_index()?;
+        }
+        Ok(())
+    }
+    fn apply_updates(&mut self) -> Result<()> {
+        let names: usize = self.metadata.iter().map(|meta| meta.name.len()).sum();
+        let plan = names
+            .checked_mul(6)
+            .and_then(|n| self.items.len().checked_mul(1024)?.checked_add(n))
+            .ok_or("DT CONFIG index size overflow")?;
+        let _plan = self
+            .budget
+            .try_reserve(Category::Metadata, u64::try_from(plan)?)?;
+        let files = {
+            let described: Vec<updates::Entry<'_>> = self
+                .metadata
+                .iter()
+                .zip(self.items.iter())
+                .map(|(meta, item)| updates::Entry {
+                    name: &meta.name,
+                    parts: updates::parts_of(item.len),
+                    stored_size: item.len,
+                })
+                .collect();
+            updates::updated(&described, &mut |at| {
+                let item = self
+                    .items
+                    .get(at)
+                    .ok_or(infobase::Error::InconsistentStatic(
+                        "an entry of a dynamic update",
+                    ))?;
+                let read = || -> io::Result<Vec<u8>> {
+                    let len = usize::try_from(item.len).map_err(io::Error::other)?;
+                    let mut bytes = vec![0; len];
+                    let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+                    file.seek(SeekFrom::Start(item.offset))?;
+                    file.read_exact(&mut bytes)?;
+                    Ok(bytes)
+                };
+                read().map_err(|e| infobase::Error::Config(mdconf::Error::Io(e)))
+            })?
+        };
+        let Some(files) = files else { return Ok(()) };
+        let mut metadata = BudgetedVec::new(&self.budget, Category::Metadata)?;
+        let mut items = BudgetedVec::new(&self.budget, Category::Metadata)?;
+        metadata.try_reserve(files.len())?;
+        items.try_reserve(files.len())?;
+        for file in files {
+            let lost = "DT CONFIG entry of a dynamic update";
+            let meta = self.metadata.get(file.meta).ok_or(lost)?;
+            let name = file.name.as_ref().unwrap_or(&meta.name);
+            metadata
+                .reservation()
+                .try_grow(u64::try_from(name.len())?)?;
+            metadata.try_push(EntryMeta {
+                name: copy_name(name)?,
+                ctime: meta.ctime,
+                mtime: self.metadata.get(file.data).ok_or(lost)?.mtime,
+                attrs: meta.attrs,
+            })?;
+            let item = self.items.get(file.data).ok_or(lost)?;
+            items.try_push(Item {
+                offset: item.offset,
+                len: item.len,
+            })?;
+        }
+        self.metadata = metadata;
+        self.items = items;
+        Ok(())
+    }
+    fn sort_index(&mut self) -> Result<()> {
+        self.index = BudgetedVec::new(&self.budget, Category::Metadata)?;
         self.index.try_reserve(self.items.len())?;
         for index in 0..self.items.len() {
             self.index.try_push(index)?;
@@ -731,11 +809,15 @@ pub(super) fn extract_with_memory(
     memory: &OpenMemory,
     progress: &mut impl FnMut(&'static str) -> Result<()>,
 ) -> Result<Spool> {
-    extract_inner(path, memory, progress).map_err(memory_hint)
+    extract_inner(path, memory, false, progress).map_err(memory_hint)
+}
+pub(super) fn extract_stored(path: &Path, memory: &OpenMemory) -> Result<Spool> {
+    extract_inner(path, memory, true, &mut |_| Ok(())).map_err(memory_hint)
 }
 fn extract_inner(
     path: &Path,
     memory: &OpenMemory,
+    stored: bool,
     progress: &mut impl FnMut(&'static str) -> Result<()>,
 ) -> Result<Spool> {
     let _phase = memory_budget::profile::phase(memory_budget::profile::Phase::DtExtract);
@@ -789,6 +871,7 @@ fn extract_inner(
         nodes: limits.nodes,
     });
     let mut spool = Spool::new(memory, limits)?;
+    spool.stored = stored;
     let mut selected = false;
     loop {
         (shared_progress.borrow_mut())("dt-config")?;

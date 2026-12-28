@@ -122,6 +122,14 @@ impl ManagedConfigurationGraph {
                     continue;
                 }
             };
+            for owner in crate::parts::rights::unknown_parts(&actual) {
+                self.graph.diagnostics.miss(&[
+                    "role_field:unknown_form:",
+                    id.as_str()?,
+                    ":",
+                    owner,
+                ])?;
+            }
             self.graph.objects = self.graph.objects.install(
                 at,
                 actual,

@@ -229,7 +229,7 @@ fn missing_required_parameter(
     Ok(false)
 }
 
-fn form_text(cfg: &md_model::Configuration, form_id: &str) -> Option<String> {
+pub(crate) fn form_text(cfg: &md_model::Configuration, form_id: &str) -> Option<String> {
     let role = super::query::common_of_role(cfg, form_id);
     let form_id = role.as_deref().unwrap_or(form_id);
     let (id, _, _) = super::elements::locate(cfg, form_id).ok()?;
@@ -506,8 +506,8 @@ fn parameter_not_set(e: &bsl_vm::Exception) -> bool {
     let mut c = i.cause.clone();
     while let Some(x) = c {
         let t = x.description.to_string_lossy();
-        if t.starts_with("Не установлено значение параметра \"")
-            || t.starts_with("Parameter value not specified \"")
+        if t.starts_with("Не установлено значение параметра")
+            || t.starts_with("Parameter value not specified")
         {
             return true;
         }

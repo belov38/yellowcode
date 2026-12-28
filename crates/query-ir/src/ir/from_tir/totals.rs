@@ -568,6 +568,7 @@ impl<'a> Builder<'a> {
             };
             let base = match (&f.alias, selected) {
                 (Some(a), _) => a.clone(),
+                (None, Some(_)) if q.parts.len() > 1 && f.col.is_none() => String::new(),
                 (None, Some(c)) => self.col_names.get(c).cloned().unwrap_or_default(),
                 (None, None) => self.hidden_point_name(&f.expr),
             };

@@ -381,6 +381,7 @@ fn favorites_descr() -> Descr {
             line_no: None,
         }],
         trees: Vec::new(),
+        modes: Default::default(),
     }
 }
 
@@ -763,6 +764,7 @@ fn add_list_descr() -> Descr {
             line_no: None,
         }],
         trees: Vec::new(),
+        modes: Default::default(),
     }
 }
 

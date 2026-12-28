@@ -181,7 +181,7 @@ const ENUM_RIGHTS: [&str; 16] = [
     "Старт",
 ];
 
-fn known_right(name: &str) -> Option<&'static str> {
+pub(crate) fn known_right(name: &str) -> Option<&'static str> {
     static BY_NAME: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
     BY_NAME
         .get_or_init(|| {
@@ -195,7 +195,7 @@ fn known_right(name: &str) -> Option<&'static str> {
         .map(vocabulary_name)
 }
 
-fn applies(kind: MdKind, right: &str) -> Option<bool> {
+pub(crate) fn applies(kind: MdKind, right: &str) -> Option<bool> {
     mdschema::static_rights_tables()
         .rights_by_kind()
         .find(|(name, _)| *name == kind.as_str())
@@ -265,7 +265,7 @@ pub(crate) fn session_has_right(
     }
 }
 
-enum Whom {
+pub(crate) enum Whom {
     Session,
     Role(Uuid16, Arc<Application>),
     User(Vec<Uuid16>, Arc<Application>),
@@ -292,7 +292,7 @@ fn given(args: &[Arg], i: usize) -> bool {
     matches!(args.get(i), Some(Arg::Val(_) | Arg::Place(_)))
 }
 
-fn third_parameter(who: &Value) -> Result<Whom, &'static str> {
+pub(crate) fn third_parameter(who: &Value) -> Result<Whom, &'static str> {
     match user_value(who) {
         Some(UserValue::Anonymous) => Ok(Whom::Session),
         Some(UserValue::OfSessionWithUsers) => user_roles(who)
@@ -877,6 +877,18 @@ fn verify_access_rights(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Valu
     match access_right(ex, &mut two)? {
         Value::Bool(true) => Ok(Value::Undefined),
         Value::Bool(false) => Err(crate::rights::access_violation().into()),
+        _ => Err(internal("ПравоДоступа answered no Boolean").into()),
+    }
+}
+
+pub fn unhindered(ex: &mut Execution, md: &Value, name: &str) -> CallResult<bool> {
+    if let (Some((key, owner)), Some(right)) = (key_with_app(md), known_right(name))
+        && vocabulary_kind(owner.model(), key).and_then(|kind| applies(kind, right)) == Some(false)
+    {
+        return Ok(true);
+    }
+    match access_right(ex, &mut [Arg::Val(Value::from(name)), Arg::Val(md.clone())])? {
+        Value::Bool(given) => Ok(given),
         _ => Err(internal("ПравоДоступа answered no Boolean").into()),
     }
 }

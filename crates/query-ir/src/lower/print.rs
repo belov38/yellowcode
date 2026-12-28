@@ -227,7 +227,11 @@ impl Printer<'_> {
                 self.rel(q);
                 self.w(")");
             }
-            RelL::HierarchyClosure { tables, seeds } => {
+            RelL::HierarchyClosure {
+                tables,
+                seeds,
+                policies,
+            } => {
                 self.w("(hier-closure (");
                 for (i, t) in tables.iter().enumerate() {
                     if i > 0 {
@@ -247,6 +251,15 @@ impl Printer<'_> {
                         self.w(")");
                     }
                     crate::lower::HierSeeds::Rel(r) => self.rel(r),
+                }
+                for p in policies {
+                    let allowed = if p.allowed { " allowed" } else { "" };
+                    let _ = write!(self.out, " (visible{allowed} t{}", p.table.0);
+                    for r in &p.visible {
+                        self.w(" ");
+                        self.rel(r);
+                    }
+                    self.w(")");
                 }
                 self.w(")");
             }

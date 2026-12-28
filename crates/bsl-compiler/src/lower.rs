@@ -179,6 +179,7 @@ struct Loop {
 enum Task<'a> {
     Expr(&'a IrExpr),
     Arg(&'a IrArg),
+    Choice(&'a IrExpr),
     EventOperand(&'a IrExpr),
     Op(Op),
     Jump(Cond, Label),
@@ -598,6 +599,7 @@ impl<'p> Gen<'p> {
             match t {
                 Task::Expr(e) => self.expr(e, &mut tasks),
                 Task::Arg(a) => self.arg(a, &mut tasks),
+                Task::Choice(e) => self.choice(e, &mut tasks),
                 Task::EventOperand(e) => match &e.kind {
                     IrExprKind::Read(Place::Member { object, name }) => {
                         let sym = self.pools.syms.get(name);
@@ -782,24 +784,52 @@ impl<'p> Gen<'p> {
         match a {
             IrArg::Omitted => self.emit(Op::Omitted),
             IrArg::Value(e) => tasks.push(Task::Expr(e)),
-            IrArg::ByRef(p) => match p {
-                Place::Local(i) => self.emit(Op::RefLocal(*i)),
-                Place::ModVar(i) => self.emit(Op::RefModVar(*i)),
-                Place::Outer(i) => self.emit(Op::RefOuter(*i)),
-                Place::Member { object, name } => {
-                    let sym = self.pools.syms.get(name);
-                    tasks.extend([Task::Op(Op::RefMember(sym)), Task::Expr(object)]);
-                }
-                Place::Index { object, index } => tasks.extend([
-                    Task::Op(Op::RefIndex),
-                    Task::Expr(index),
-                    Task::Expr(object),
-                ]),
-                Place::Global(_) | Place::Context(_) => {
-                    let op = self.load_op(p);
-                    self.emit(op);
-                }
-            },
+            IrArg::ByRef(p) => self.place_ref(p, tasks),
+            IrArg::Choice(e) => tasks.push(Task::Choice(e)),
+        }
+    }
+
+    fn place_ref<'a>(&mut self, p: &'a Place, tasks: &mut Vec<Task<'a>>) {
+        match p {
+            Place::Local(i) => self.emit(Op::RefLocal(*i)),
+            Place::ModVar(i) => self.emit(Op::RefModVar(*i)),
+            Place::Outer(i) => self.emit(Op::RefOuter(*i)),
+            Place::Member { object, name } => {
+                let sym = self.pools.syms.get(name);
+                tasks.extend([Task::Op(Op::RefMember(sym)), Task::Expr(object)]);
+            }
+            Place::Index { object, index } => tasks.extend([
+                Task::Op(Op::RefIndex),
+                Task::Expr(index),
+                Task::Expr(object),
+            ]),
+            Place::Global(_) | Place::Context(_) => {
+                let op = self.load_op(p);
+                self.emit(op);
+            }
+        }
+    }
+
+    fn choice<'a>(&mut self, e: &'a IrExpr, tasks: &mut Vec<Task<'a>>) {
+        match &e.kind {
+            IrExprKind::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let (other, end) = (self.label(), self.label());
+                tasks.extend([
+                    Task::Bind(end),
+                    Task::Choice(otherwise),
+                    Task::Bind(other),
+                    Task::Jump(Cond::Always, end),
+                    Task::Choice(then),
+                    Task::Jump(Cond::IfFalse, other),
+                    Task::Expr(cond),
+                ]);
+            }
+            IrExprKind::Read(p) => self.place_ref(p, tasks),
+            _ => tasks.push(Task::Expr(e)),
         }
     }
 }

@@ -25,6 +25,7 @@ pub(super) struct Lower<'a> {
     pub b: &'a Bound<'a>,
     pub predef_names: HashMap<QTableId, Vec<([u8; 16], String)>>,
     pub predef_wanted: Vec<QTableId>,
+    pub hier_policies: Vec<super::HierPolicy>,
     pub stmt: &'a StmtS,
     pub plans: HashMap<(QTableId, QFieldId), Rc<Plan>>,
     pub scan_cols: Vec<Vec<Sf>>,
@@ -195,6 +196,7 @@ impl<'a> Lower<'a> {
             b,
             predef_names,
             predef_wanted: Vec::new(),
+            hier_policies: Vec::new(),
             stmt: b.stmt,
             plans: HashMap::new(),
             scan_cols: vec![Vec::new(); n],
@@ -1317,11 +1319,11 @@ impl<'a> Lower<'a> {
                 SemiSrc::HierQuery(q) => {
                     let (q, correlated) = self.semi_query(q, true)?;
                     let seeds = HierSeeds::Rel(Box::new(q));
-                    (RelL::HierarchyClosure { tables, seeds }, correlated)
+                    (self.closure(tables, seeds), correlated)
                 }
                 SemiSrc::HierList(rhs) => {
                     let seeds = self.hier_values(rhs, &mut row)?;
-                    (RelL::HierarchyClosure { tables, seeds }, false)
+                    (self.closure(tables, seeds), false)
                 }
             };
             self.added += 1;
@@ -1408,6 +1410,18 @@ impl Lower<'_> {
             };
         }
         Ok((q.rel, correlated))
+    }
+
+    pub(super) fn closure(&self, tables: Vec<HierTable>, seeds: HierSeeds) -> RelL {
+        let policies = (self.hier_policies.iter())
+            .filter(|p| tables.iter().any(|t| t.table == p.table))
+            .cloned()
+            .collect();
+        RelL::HierarchyClosure {
+            tables,
+            seeds,
+            policies,
+        }
     }
 
     pub(super) fn hier_tables(&self, l: &[Expr]) -> Vec<HierTable> {

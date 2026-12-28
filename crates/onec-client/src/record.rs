@@ -946,7 +946,7 @@ impl<R: RandomSource> Session<R> {
         }
         if shown.read_only {
             return Err(ObjectError::Change(
-                "the form is read only for the user: no right to change the record".to_string(),
+                "the form is read only: closed by the rights of the user or by the code of the form".to_string(),
             )
             .into());
         }

@@ -873,7 +873,18 @@ pub(crate) fn write_xdto(ex: &mut Execution, v: &Value, depth: usize) -> Option<
 const STYLE_MARK: &str = "d0p0";
 
 pub(crate) fn write_drawing_object(ex: &mut Execution, v: &Value) -> Option<String> {
-    let body = chart_body(ex, v, STYLE_MARK)?;
+    let Some(body) = chart_body(ex, v, STYLE_MARK) else {
+        if let Value::Object(o) = v
+            && let Some(chart) = o.as_any().downcast_ref::<Chart>()
+        {
+            let kind = chart.st.chart_type.borrow();
+            eprintln!(
+                "yellowcode: a chart of the kind {} is left out of a spreadsheet document: not supported",
+                kind.as_ref().and_then(enum_en).unwrap_or("unknown")
+            );
+        }
+        return None;
+    };
     let body = body
         .replace(&format!(" xmlns=\"{NS_CHART}\""), "")
         .replace(

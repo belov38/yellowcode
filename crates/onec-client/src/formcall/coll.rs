@@ -14,7 +14,7 @@ use crate::write::{
 };
 use crate::xml::escape_attr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum CollKey {
     Table(Place),
     Tree(usize),
@@ -35,7 +35,7 @@ impl CollKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Coll(CollKey);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -969,7 +969,7 @@ impl FormRun {
         }
     }
 
-    pub fn coll_set(&mut self, c: Coll, id: i64, col: usize, v: Value) -> Result<(), String> {
+    pub fn coll_value(&self, c: Coll, col: usize, v: Value) -> Result<Value, String> {
         let columns = self.coll_columns(c);
         let column = columns.get(col).ok_or_else(|| format!("no column {col}"))?;
         let path = format!("{}.{}", self.coll_path(c), column.display_name());
@@ -979,8 +979,14 @@ impl FormRun {
             ));
         }
         settable(column, &path).map_err(|e| e.to_string())?;
-        let v = field_value(&Input::Value(v), column, &self.types)
-            .map_err(|e| format!("{path}: {e}"))?;
+        field_value(&Input::Value(v), column, &self.types).map_err(|e| format!("{path}: {e}"))
+    }
+
+    pub fn coll_set(&mut self, c: Coll, id: i64, col: usize, v: Value) -> Result<(), String> {
+        let v = self.coll_value(c, col, v)?;
+        let columns = self.coll_columns(c);
+        let column = columns.get(col).ok_or_else(|| format!("no column {col}"))?;
+        let path = format!("{}.{}", self.coll_path(c), column.display_name());
         let shown;
         let old = match c.0 {
             CollKey::Table(place) => {

@@ -25,6 +25,7 @@ pub struct ItemObject {
     described_choices: RefCell<Option<Vec<(Value, String, bool)>>>,
     collapse: Collapse,
     log: RefCell<Vec<(String, Value)>>,
+    touched: RefCell<Vec<String>>,
     actions: RefCell<Vec<(String, String)>>,
     described_actions: Vec<(String, String)>,
     colors: (Option<String>, Option<String>),
@@ -52,6 +53,7 @@ pub(crate) struct ListUserIds {
     pub(crate) order: String,
     pub(crate) appearance: String,
     pub(crate) items: String,
+    pub(crate) given: String,
 }
 
 const LIST_WIDTH: &str = "ШиринаВыпадающегоСписка";
@@ -139,6 +141,11 @@ struct ListState {
     restrictions: RefCell<[Vec<String>; 3]>,
     mutations: std::cell::Cell<ListMutations>,
     ops: std::cell::Cell<ListOps>,
+    opened: std::cell::Cell<bool>,
+    gone: RefCell<Vec<String>>,
+    auto_order: RefCell<Vec<String>>,
+    table_off: std::cell::Cell<Option<bool>>,
+    settings_changed: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -220,6 +227,7 @@ pub struct ItemsObject {
     top_children: RefCell<std::rc::Weak<ItemsObject>>,
     ops: RefCell<Vec<ItemOp>>,
     choice_set: RefCell<Vec<ChoiceSet>>,
+    moved: RefCell<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -401,6 +409,7 @@ pub(crate) fn dynamic_list(
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
             choice_set: RefCell::new(Vec::new()),
+            moved: RefCell::new(Vec::new()),
         }),
         created: None,
         list: Some(ListState {
@@ -411,11 +420,17 @@ pub(crate) fn dynamic_list(
             restrictions: RefCell::new(Default::default()),
             mutations: std::cell::Cell::new(ListMutations::default()),
             ops: std::cell::Cell::new(ListOps::default()),
+            opened: std::cell::Cell::new(false),
+            gone: RefCell::new(Vec::new()),
+            auto_order: RefCell::new(Vec::new()),
+            table_off: std::cell::Cell::new(None),
+            settings_changed: std::cell::Cell::new(false),
         }),
         choices: Vec::new(),
         described_choices: RefCell::new(None),
         collapse: Collapse::default(),
         log: RefCell::new(Vec::new()),
+        touched: RefCell::new(Vec::new()),
         actions: RefCell::new(Vec::new()),
         described_actions: Vec::new(),
         colors: (None, None),
@@ -508,7 +523,17 @@ impl ItemObject {
             ("ConditionalAppearance", &ids.appearance),
             ("Structure", &ids.items),
         ]);
+        if !ids.given.is_empty() {
+            dcs_objects::load_list_settings(ex, &composer, ids.given.as_bytes())?;
+        }
         let settings = ex.get_member(&composer, "Настройки")?;
+        self.automatic_order(ex, &settings)?;
+        let gone = self.list.as_ref().map(|l| l.gone.borrow().clone());
+        if let Some(gone) = gone.filter(|g| !g.is_empty()) {
+            crate::proto::dlist::drop_from_settings(ex, &settings, &|path| {
+                !gone.iter().any(|g| g == path)
+            })?;
+        }
         let fixed = ex.get_member(&composer, "ФиксированныеНастройки")?;
         let query = match self.prop("ТекстЗапроса") {
             Some(Value::String(s)) => s.to_string_lossy(),
@@ -519,6 +544,9 @@ impl ItemObject {
         dcs_objects::set_list_parameters(&composer, query_parameters(&query));
         for p in query_parameters(&query) {
             add_parameter(ex, &items, &p)?;
+        }
+        if self.list.as_ref().is_some_and(|l| l.opened.get()) {
+            ex.get_member(&composer, "ПользовательскиеНастройки")?;
         }
         dcs_objects::reset_composer_notifications(&composer);
         dcs_objects::reset_composer_changes(&composer);
@@ -535,6 +563,43 @@ impl ItemObject {
         self.props
             .borrow_mut()
             .push((COMPOSER.to_string(), composer));
+        Ok(())
+    }
+
+    fn automatic_order(&self, ex: &mut Execution, settings: &Value) -> CallResult<()> {
+        let Some(list) = &self.list else {
+            return Ok(());
+        };
+        let main = match self.prop("ОсновнаяТаблица") {
+            Some(Value::String(s)) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        let own = matches!(self.prop("ПроизвольныйЗапрос"), Some(Value::Bool(true)));
+        if main.is_empty() || own && main.starts_with("Catalog.") {
+            return Ok(());
+        }
+        let Some(cfg) = list.cfg.as_ref() else {
+            return Ok(());
+        };
+        let Ok(table) = crate::proto::dlist::main_table(cfg, &main) else {
+            return Ok(());
+        };
+        let order = ex.get_member(settings, "Порядок")?;
+        let items = ex.get_member(&order, "Элементы")?;
+        let n = ex.call_method(&items, "Количество", &mut [], true)?;
+        if !matches!(n, Value::Number(n) if n.to_string() == "0") {
+            return Ok(());
+        }
+        let mut name = [Arg::Val(Value::from("ЭлементПорядкаКомпоновкиДанных"))];
+        let ty = ex.call_global("Тип", &mut name)?;
+        for field in table.order_fields {
+            let it = ex.call_method(&items, "Добавить", &mut [Arg::Val(ty.clone())], true)?;
+            let mut path = [Arg::Val(Value::from(*field))];
+            let path = ex.construct_by_name("ПолеКомпоновкиДанных", &mut path)?;
+            ex.set_member(&it, "Поле", path)?;
+            ex.set_member(&it, "Использование", Value::Bool(true))?;
+            list.auto_order.borrow_mut().push((*field).to_string());
+        }
         Ok(())
     }
 
@@ -689,6 +754,71 @@ pub(crate) fn list_ops(v: &Value) -> Option<ListOps> {
     };
     let item = o.as_any().downcast_ref::<ItemObject>()?;
     item.list.as_ref().map(|l| l.ops.get())
+}
+
+pub(crate) fn list_settings_changed(v: &Value) -> bool {
+    let Some(item) = (v.as_object()).and_then(|o| o.as_any().downcast_ref::<ItemObject>()) else {
+        return false;
+    };
+    let Some(list) = &item.list else {
+        return false;
+    };
+    let now = (item.prop(COMPOSER))
+        .and_then(|c| dcs_objects::composer_changes(&c))
+        .is_some_and(|c| c.settings || c.user_settings);
+    list.settings_changed
+        .set(list.settings_changed.get() || now);
+    list.settings_changed.get()
+}
+
+pub(crate) fn settle_list(ex: &mut Execution, v: &Value) -> CallResult<()> {
+    let Some(item) = (v.as_object()).and_then(|o| o.as_any().downcast_ref::<ItemObject>()) else {
+        return Ok(());
+    };
+    let Some(list) = &item.list else {
+        return Ok(());
+    };
+    list.opened.set(true);
+    if let Some(composer) = item.prop(COMPOSER) {
+        ex.get_member(&composer, "ПользовательскиеНастройки")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn list_gone(v: &Value) -> Vec<String> {
+    let item = (v.as_object()).and_then(|o| o.as_any().downcast_ref::<ItemObject>());
+    let list = item.and_then(|i| i.list.as_ref());
+    list.map(|l| l.gone.borrow().clone()).unwrap_or_default()
+}
+
+pub(crate) fn list_auto_order(v: &Value) -> Vec<String> {
+    let item = (v.as_object()).and_then(|o| o.as_any().downcast_ref::<ItemObject>());
+    let list = item.and_then(|i| i.list.as_ref());
+    list.map(|l| l.auto_order.borrow().clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn list_table_off(v: &Value) -> Option<bool> {
+    let item = (v.as_object()).and_then(|o| o.as_any().downcast_ref::<ItemObject>());
+    item.and_then(|i| i.list.as_ref())
+        .and_then(|l| l.table_off.get())
+}
+
+pub(crate) fn set_list_table_off(v: &Value, off: bool) {
+    let item = (v.as_object()).and_then(|o| o.as_any().downcast_ref::<ItemObject>());
+    if let Some(list) = item.and_then(|i| i.list.as_ref()) {
+        list.table_off.set(Some(off));
+    }
+}
+
+pub(crate) fn leave_out_of_list(v: &Value, fields: &[String], counted: u32) {
+    let item = (v.as_object()).and_then(|o| o.as_any().downcast_ref::<ItemObject>());
+    if let Some(list) = item.and_then(|i| i.list.as_ref()) {
+        list.gone.borrow_mut().extend_from_slice(fields);
+        let mut m = list.mutations.get();
+        m.source_events = m.source_events.saturating_add(counted);
+        list.mutations.set(m);
+    }
 }
 
 pub(crate) fn list_composer(v: &Value) -> Option<Value> {
@@ -970,6 +1100,19 @@ fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
     same(&s[byte_end..], suffix).then_some(&s[..byte_end])
 }
 
+pub(crate) fn boolean_value(ex: &mut Execution, v: &Value) -> CallResult<bool> {
+    match v {
+        Value::Bool(b) => return Ok(*b),
+        Value::Number(_) | Value::String(_) => {
+            if let Ok(on) = bsl_vm::ops::to_bool(ex, v) {
+                return Ok(on);
+            }
+        }
+        _ => {}
+    }
+    Err(HostError::key(bsl_stdlib::bind::msg::PROPERTY_TYPE_MISMATCH).into())
+}
+
 pub(crate) fn title_value(ex: &mut Execution, v: Value, formatted: bool) -> CallResult<Value> {
     Ok(match v {
         Value::String(_) => v,
@@ -1022,6 +1165,7 @@ fn make_predefined_context_menu(
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
             choice_set: RefCell::new(Vec::new()),
+            moved: RefCell::new(Vec::new()),
         }),
         created: None,
         list: None,
@@ -1029,6 +1173,7 @@ fn make_predefined_context_menu(
         described_choices: RefCell::new(None),
         collapse: Collapse::default(),
         log: RefCell::new(Vec::new()),
+        touched: RefCell::new(Vec::new()),
         actions: RefCell::new(Vec::new()),
         described_actions: Vec::new(),
         colors: (None, None),
@@ -1087,6 +1232,7 @@ fn make_predefined_ext_tooltip(
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
             choice_set: RefCell::new(Vec::new()),
+            moved: RefCell::new(Vec::new()),
         }),
         created: None,
         list: None,
@@ -1094,6 +1240,7 @@ fn make_predefined_ext_tooltip(
         described_choices: RefCell::new(None),
         collapse: Collapse::default(),
         log: RefCell::new(Vec::new()),
+        touched: RefCell::new(Vec::new()),
         actions: RefCell::new(Vec::new()),
         described_actions: Vec::new(),
         colors: (None, None),
@@ -1250,6 +1397,7 @@ fn make(
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
             choice_set: RefCell::new(Vec::new()),
+            moved: RefCell::new(Vec::new()),
         }),
         created: None,
         list: None,
@@ -1261,6 +1409,7 @@ fn make(
             changed: std::cell::Cell::new(false),
         },
         log: RefCell::new(Vec::new()),
+        touched: RefCell::new(Vec::new()),
         actions: RefCell::new(Vec::new()),
         described_actions: item.props.events.clone(),
         colors: (extra.back_color.clone(), extra.text_color.clone()),
@@ -1317,6 +1466,7 @@ pub(crate) fn all_items(
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
             choice_set: RefCell::new(Vec::new()),
+            moved: RefCell::new(Vec::new()),
         }
     })
 }
@@ -1536,6 +1686,7 @@ impl ItemsObject {
                 top_children: RefCell::new(std::rc::Weak::new()),
                 ops: RefCell::new(Vec::new()),
                 choice_set: RefCell::new(Vec::new()),
+                moved: RefCell::new(Vec::new()),
             }),
             created: Some(Created {
                 parent: group.clone(),
@@ -1547,6 +1698,7 @@ impl ItemsObject {
             described_choices: RefCell::new(None),
             collapse: Collapse::default(),
             log: RefCell::new(Vec::new()),
+            touched: RefCell::new(Vec::new()),
             actions: RefCell::new(Vec::new()),
             described_actions: Vec::new(),
             colors: (None, None),
@@ -1653,13 +1805,7 @@ impl ItemsObject {
         let mut ops = self.ops.borrow_mut();
         let created_here = ops
             .iter()
-            .find_map(|op| match op {
-                ItemOp::Create(n) if same(n, &it.name) => Some(true),
-                ItemOp::Move { item, .. } if same(item, &it.name) => Some(false),
-                ItemOp::Delete { item, .. } if same(item, &it.name) => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false);
+            .any(|op| matches!(op, ItemOp::Create(n) if same(n, &it.name)));
         ops.retain(|op| match op {
             ItemOp::Create(n) => !subtree.iter().any(|d| same(n, d)),
             ItemOp::Move { item, .. } => !subtree.iter().any(|d| same(item, d)),
@@ -1695,7 +1841,7 @@ impl ItemsObject {
         Ok(Value::Undefined)
     }
 
-    fn next_created_offset(&self) -> i32 {
+    pub(crate) fn next_created_offset(&self) -> i32 {
         self.items
             .borrow()
             .iter()
@@ -1906,6 +2052,12 @@ impl ItemsObject {
             None
         };
 
+        if elem.created.is_none() {
+            let mut moved = self.moved.borrow_mut();
+            if !moved.contains(&elem.name) {
+                moved.push(elem.name.clone());
+            }
+        }
         self.ops.borrow_mut().push(ItemOp::Move {
             item: elem.name.clone(),
             parent: target.as_ref().map(|t| t.name.clone()),
@@ -2069,6 +2221,10 @@ impl ItemsObject {
         self.ops.borrow().clone()
     }
 
+    pub(crate) fn moved_of_description(&self) -> Vec<String> {
+        self.moved.borrow().clone()
+    }
+
     pub(crate) fn has_moves(&self) -> bool {
         self.ops
             .borrow()
@@ -2085,6 +2241,7 @@ impl ItemsObject {
             top_children: RefCell::new(std::rc::Weak::new()),
             ops: RefCell::new(Vec::new()),
             choice_set: RefCell::new(Vec::new()),
+            moved: RefCell::new(Vec::new()),
         });
         *self.top_children.borrow_mut() = Rc::downgrade(&top);
         top
@@ -2469,6 +2626,10 @@ impl ItemObject {
         if !same_value {
             self.log.borrow_mut().push((name.to_string(), v.clone()));
         }
+    }
+
+    pub(crate) fn touched(&self) -> Vec<String> {
+        self.touched.borrow().clone()
     }
 
     pub(crate) fn changes(&self) -> Vec<(String, Value)> {
@@ -3025,6 +3186,13 @@ impl HostObject for ItemObject {
             && (name == COMPOSER || LIST_PARTS.iter().any(|(p, _, _)| *p == name))
         {
             self.list_parts(ex)?;
+            if let Some((_, of, part)) = LIST_PARTS.iter().find(|(p, _, _)| *p == name)
+                && *of == "Настройки"
+                && let Some(composer) = self.prop(COMPOSER)
+            {
+                let holder = ex.get_member(&composer, of)?;
+                return Ok(ex.get_member(&holder, part)?);
+            }
         }
         if name == LIST_FIELDS && self.list.is_some() && self.prop(name).is_none() {
             self.props
@@ -3223,6 +3391,12 @@ impl HostObject for ItemObject {
         if name == "Картинка" && !is_picture(&v) {
             return Err(HostError::key(bsl_stdlib::bind::msg::PROPERTY_TYPE_MISMATCH).into());
         }
+        let v = if matches!(name, "ТолькоПросмотр" | "Видимость" | "Доступность")
+        {
+            Value::Bool(boolean_value(ex, &v)?)
+        } else {
+            v
+        };
         if name == "Картинка" && self.created.is_none() && !self.same_picture(ex, &v)? {
             if self.prop(PICTURE_CHANGED).is_none() {
                 let had = match self.prop("Картинка") {
@@ -3331,6 +3505,16 @@ impl HostObject for ItemObject {
                 if !changed {
                     return Ok(());
                 }
+            }
+        }
+        if self.created.is_none() && !self.touched.borrow().iter().any(|n| same(n, name)) {
+            let had = match self.prop(name) {
+                Some(had) => Some(had),
+                None => self.unset(ex, t, k, name)?,
+            };
+            if name == "КнопкаСоздания" || had.is_none_or(|had| !bsl_vm::ops::equal(&had, &v))
+            {
+                self.touched.borrow_mut().push(name.to_string());
             }
         }
         self.note(name, &v);

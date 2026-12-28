@@ -19,15 +19,18 @@ mod compose;
 mod detail;
 mod details;
 mod field;
+mod folders;
 mod grid;
 mod group;
 mod hier;
 mod host_fields;
 mod id;
+mod looks;
 mod node;
 pub mod optional;
 mod output;
 mod param_expr;
+mod parts;
 mod pivot;
 mod process;
 mod quick;
@@ -42,17 +45,18 @@ mod widths;
 mod xdto;
 mod xml;
 
+pub use avail::{ListColumn, query_columns};
 pub use charts::{ChartScales, chart_scales};
 pub use details::{CellDetails, FieldKind, FieldValue, cell_details};
 pub use field::{BALANCE_PERIODS, field_path, new_field, new_parameter};
 pub use host_fields::{FieldsHost, HostField};
 pub use node::{
     ComposerChanges, apply_user_settings_xml, clear_fixed_settings, clear_user_settings,
-    composer_changes, composer_notifications, data_set_fields_matter,
-    data_set_fields_notifications, is_settings, is_user_settings, new_conditional_appearance,
-    new_data_set_fields, new_filter, new_list_composer, new_settings, reset_composer_changes,
-    reset_composer_notifications, restore_variant_settings, set_fields_host, set_list_parameters,
-    settings_with_appearance,
+    composer_changes, composer_notifications, copy_of_settings, data_set_fields_matter,
+    data_set_fields_notifications, is_settings, is_user_settings, load_list_settings,
+    new_conditional_appearance, new_data_set_fields, new_filter, new_list_composer, new_settings,
+    reset_composer_changes, reset_composer_notifications, restore_variant_settings,
+    set_composer_notifications, set_fields_host, set_list_parameters, settings_with_appearance,
 };
 pub use quick::{QuickKind, QuickSetting, quick_settings, title_of_name};
 pub use template_lib::{OwnTemplate, register_library};
@@ -80,6 +84,14 @@ pub fn id_text(v: &bsl_vm::Value) -> Option<String> {
 
 use bsl_vm::{Registry, TypeImpl};
 use std::sync::Arc;
+
+pub(crate) fn run_query(
+    ex: &mut bsl_vm::Execution,
+    q: &bsl_vm::Value,
+) -> Result<bsl_vm::Value, bsl_vm::Exception> {
+    query::of_composition(q);
+    ex.call_method(q, "Выполнить", &mut [], true)
+}
 
 pub fn register(reg: &mut Registry) {
     let c = platform_catalog::catalog();

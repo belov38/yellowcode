@@ -79,14 +79,21 @@ impl QueryHostProvider for CallQueryProvider {
         } else {
             Vec::new()
         };
+        let privileged = ex.effective_flags().privileged;
+        let records = match &user {
+            Some(u) if !u.no_users && !privileged => crate::records::View::of_call(ex, &self.app),
+            _ => None,
+        };
         let host = CallQueryHost {
             provider: self,
             call,
             session: SessionView {
                 user,
-                privileged: ex.effective_flags().privileged,
+                privileged,
                 app: self.app.clone(),
+                records: std::sync::Mutex::new(records),
                 performers: std::sync::Mutex::new(performers),
+                view: std::sync::atomic::AtomicBool::new(false),
             },
             cancel,
             mem_limit: ex
@@ -115,7 +122,9 @@ struct SessionView {
     user: Option<SessionUser>,
     privileged: bool,
     app: Arc<Application>,
+    records: std::sync::Mutex<Option<Arc<crate::records::View>>>,
     performers: std::sync::Mutex<Vec<(String, Option<QValue>)>>,
+    view: std::sync::atomic::AtomicBool,
 }
 
 fn performers(app: &Arc<Application>, ex: &mut Execution) -> Vec<(String, Option<QValue>)> {
@@ -161,6 +170,38 @@ fn performer_value(v: &Value) -> Option<QValue> {
     })
 }
 impl SessionView {
+    fn records(
+        &self,
+        user: &SessionUser,
+        table: &SourceTable,
+        read: md_model::parts::Right,
+    ) -> Result<Vec<Arc<query_ir::AccessPredicate>>, HostError> {
+        use crate::records::Records;
+        if !crate::records::any_condition(&self.app, user, table.object, read) {
+            return Ok(Vec::new());
+        }
+        let view = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let named = matches!(
+            table.part,
+            query_ir::TablePart::Main | query_ir::TablePart::Tabular(_)
+        ) || self.app.model().by_uuid(table.object).is_some_and(|id| {
+            use crate::model::ObjKind::{AccumulationRegister, InformationRegister};
+            let kind = self.app.model().obj(id).kind;
+            matches!(kind, AccumulationRegister | InformationRegister)
+        });
+        let found = view
+            .as_ref()
+            .map(|v| v.records(&self.app, user, table.object, read, named));
+        let why = match found {
+            Some(Records::Free) => return Ok(Vec::new()),
+            Some(Records::Conditions(conditions)) => return Ok(conditions),
+            Some(Records::Restricted(why)) => why,
+            Some(Records::Unset(name)) => format!("параметр сеанса {name} не прочитан до запроса"),
+            None => "вне вызова".into(),
+        };
+        Err(rights_later(&format!("P6-RecordLevelRestriction: {why}")))
+    }
+
     fn admitted(&self) -> bool {
         self.user.is_some()
     }
@@ -189,34 +230,7 @@ impl AccessPolicy for SessionView {
         if !read.is_applicable(obj.kind) {
             return Err(rights_later("P6-ReadNotApplicable"));
         }
-        let mut own_fields: Vec<(brace::Guid, Option<brace::Guid>)> = Vec::new();
-        let mut stack: Vec<(&md_model::Child, Option<brace::Guid>)> =
-            obj.children.iter().map(|c| (c, None)).collect();
-        while let Some((c, section)) = stack.pop() {
-            let section =
-                section.or_else(|| (c.tag == md_model::ChildTag::TabularSection).then_some(c.id));
-            own_fields.push((c.id, section));
-            stack.extend(c.children.iter().map(|k| (k, section)));
-        }
-        let reads_field = |id: &brace::Guid| {
-            let section = own_fields
-                .iter()
-                .find(|(f, _)| f == id)
-                .and_then(|(_, s)| *s);
-            fields.all
-                || fields.fields.contains(id)
-                || matches!(table.part, query_ir::TablePart::Tabular(ts) if Some(ts) == section || ts == *id)
-                || section.is_some_and(|s| {
-                    s == *id
-                        && own_fields
-                            .iter()
-                            .any(|(f, fs)| *fs == Some(s) && fields.fields.contains(f))
-                })
-        };
-        let object = md_model::parts::RightTarget::Object(table.object);
-        if crate::rights::records_restricted(&self.app, user, &object, read) {
-            return Err(rights_later("P6-RecordLevelRestriction"));
-        }
+        let conditions = self.records(user, table, read)?;
         if obj.kind == md_model::MdKind::DocumentJournal
             && self.app.has_right(
                 user,
@@ -227,35 +241,25 @@ impl AccessPolicy for SessionView {
         {
             return Err(rights_later("P6-JournalDocumentRights"));
         }
-        for role in user.roles.iter().filter_map(|id| config.object(*id)) {
-            let Some(rights) = role.rights() else {
-                continue;
-            };
-            let field_right = rights.objects.iter().any(|o| {
-                let named = match &o.target {
-                    md_model::parts::RightTarget::Child { id, field: true } => {
-                        own_fields.iter().any(|(f, _)| f == id) && reads_field(id)
-                    }
-                    md_model::parts::RightTarget::StandardAttribute { owner, .. } => {
-                        *owner == table.object
-                    }
-                    _ => false,
-                };
-                named && o.rights.iter().any(|rv| rv.right == read)
-            });
-            let fields_by_default = rights.set_for_attributes_by_default
-                || !rights.value(&object, read)
-                || !own_fields.iter().any(|(f, _)| reads_field(f));
-            if field_right || !fields_by_default {
-                return Err(rights_later("P6-FieldRights"));
-            }
-        }
         if self.app.has_right(
             user,
             crate::RightTarget::Object(table.object),
             crate::Right(read),
         ) {
-            Ok(Access::Unrestricted)
+            if self.view.load(std::sync::atomic::Ordering::Relaxed)
+                && self.app.reads_closed(user, obj, table, fields)
+            {
+                return Err(rights_later(&format!(
+                    "компоновка данных: поле без права «Просмотр» таблицы {}.{}",
+                    obj.kind.as_str(),
+                    obj.name
+                )));
+            }
+            Ok(if conditions.is_empty() {
+                Access::Unrestricted
+            } else {
+                Access::Restricted(conditions)
+            })
         } else {
             Ok(Access::Deny)
         }
@@ -264,6 +268,15 @@ impl AccessPolicy for SessionView {
 impl SessionValues for SessionView {
     fn session_param(&self, name: &str) -> Result<QValue, HostError> {
         let folded = bsl_prim::fold_name(name);
+        let set = self
+            .records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|view| view.value(&self.app, name));
+        if let Some(v) = set {
+            return Ok(v);
+        }
         match self
             .performers
             .lock()
@@ -404,6 +417,78 @@ impl CallQueryHost<'_> {
         app.types()?.type_of(obj, Category::Ref)
     }
 }
+impl CallQueryHost<'_> {
+    fn prepare_records(&self, ex: &mut Execution, text: &str) -> Result<(), ExecError> {
+        let Some(user) = self.session.user.as_ref() else {
+            return Ok(());
+        };
+        if user.no_users || self.session.privileged {
+            return Ok(());
+        }
+        let Some(read) = md_model::parts::Right::from_name("Read") else {
+            return Ok(());
+        };
+        let app = &self.provider.app;
+        for object in tables_named(app, text) {
+            crate::records::in_call(ex, app, user, object, read).map_err(|_| {
+                ExecError::Host(rights_later("P6-RecordLevelRestriction: вне вызова"))
+            })?;
+        }
+        let view = crate::records::View::of_call(ex, app);
+        *self
+            .session
+            .records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = view;
+        Ok(())
+    }
+}
+
+fn tables_named(app: &Application, text: &str) -> Vec<crate::model::Uuid16> {
+    let mut words: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        for (i, part) in line.split('"').enumerate() {
+            let code = if i % 2 == 0 { part } else { "" };
+            let (code, comment) = match code.split_once("//") {
+                Some((code, _)) => (code, true),
+                None => (code, false),
+            };
+            let mut word = String::new();
+            for c in code.chars().chain([' ']) {
+                if c == '_' || c.is_alphanumeric() {
+                    word.push(c);
+                    continue;
+                }
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                if c == '.' {
+                    words.push(".".into());
+                }
+            }
+            if comment {
+                break;
+            }
+        }
+    }
+    for w in words.windows(3) {
+        let [kind, dot, name] = w else { continue };
+        if dot != "." {
+            continue;
+        }
+        let found = crate::model::ObjKind::from_word(kind)
+            .and_then(|kind| app.model().find(kind, name))
+            .map(|id| app.model().obj(id).md);
+        if let Some(md) = found
+            && !out.contains(&md)
+        {
+            out.push(md);
+        }
+    }
+    out
+}
+
 impl BindHost for CallQueryHost<'_> {
     fn week_start(&self) -> Result<u32, HostError> {
         CallBindHost::new(&self.provider.app).week_start()
@@ -426,6 +511,7 @@ impl QueryHost for CallQueryHost<'_> {
         self.ready()
     }
     fn prepare_text(&self, ex: &mut Execution, text: &str) -> Result<(), ExecError> {
+        self.prepare_records(ex, text)?;
         let folded = bsl_prim::fold_name(text);
         if !folded.contains(&bsl_prim::fold_name("ЗадачиПоИсполнителю"))
             && !folded.contains(&bsl_prim::fold_name("TasksByExecutive"))
@@ -484,6 +570,21 @@ impl QueryHost for CallQueryHost<'_> {
         let set = super::fo_fields::OffSet::new(&self.provider.app, ex);
         let schema = &self.provider.ctx.schema;
         fields.iter().map(|s| set.source_off(schema, s)).collect()
+    }
+    fn source_fields_closed(&self, ex: &mut Execution, fields: &[query::SourceField]) -> Vec<bool> {
+        let app = &self.provider.app;
+        if ex.effective_flags().privileged || !app.session_has_role_restrictions(ex) {
+            return vec![false; fields.len()];
+        }
+        let schema = &self.provider.ctx.schema;
+        let closed = crate::session::call_ctx(ex).and_then(|ctx| {
+            let of = super::closed_fields::Closed::new(app, ctx.sess.user())?;
+            Some(fields.iter().map(|s| of.source(schema, s)).collect())
+        });
+        closed.unwrap_or_else(|| vec![true; fields.len()])
+    }
+    fn ask_view(&self) {
+        (self.session.view).store(true, std::sync::atomic::Ordering::Relaxed);
     }
     fn storage(&self) -> &StorageBinding {
         &self.provider.ctx.binding
@@ -800,7 +901,7 @@ fn moment_of(
             let Some(table) = r.table_number() else {
                 return Ok(None);
             };
-            (!r.r.is_empty()).then_some((table, r.r.id.0))
+            Some((table, r.r.id.0))
         }
         _ => return Ok(None),
     };

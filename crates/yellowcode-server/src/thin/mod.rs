@@ -1,4 +1,5 @@
 mod assets;
+mod build_id;
 mod choice_history;
 mod errors;
 pub(crate) mod evlog;
@@ -4827,6 +4828,12 @@ pub fn open_process_at(
     let process = RuntimeProcess::open(open, users, config)
         .map(|mut p| {
             p.refuse_web_services(extension_services);
+            for (extension, role) in ext_logic.lost_role_rights() {
+                eprintln!(
+                    "yellowcode: the rights the extension {extension:?} gives to the borrowed role {role:?} are not applied: \
+a user of this role without a role of full rights does not enter"
+                );
+            }
             p.set_extension_logic(ext_logic);
             p
         })

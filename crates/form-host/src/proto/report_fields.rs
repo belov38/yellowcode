@@ -3511,11 +3511,28 @@ pub(crate) fn cached_selection_fields(
         .map(|p| kid_text(p, "name"))
         .collect();
     let mut out = String::from("<fields><use>2</use>");
-    for f in fields
+    let resources = resource_paths(schema)?;
+    let of = |f: &&Field| resources.iter().any(|r| is(r, &f.int));
+    let (res, plain): (Vec<&Field>, Vec<&Field>) = fields
         .iter()
         .filter(|f| !params.iter().any(|p| is(p, &f.int)))
-    {
+        .partition(of);
+    for f in plain {
         super::dcs::write_field_as(&mut out, f, FieldUse::Selection, true);
+    }
+    for f in res {
+        let mut one = String::new();
+        super::dcs::write_field_as(&mut one, f, FieldUse::Selection, true);
+        let leaf = match f.kind {
+            Kind::Num { .. } => "",
+            _ => "<isLeaf>true</isLeaf>",
+        };
+        let mark = format!("</valueType><isResource>true</isResource>{leaf}");
+        out.push_str(&if one.contains("</valueType><isLeaf>true</isLeaf>") {
+            one.replace("</valueType><isLeaf>true</isLeaf>", &mark)
+        } else {
+            one.replace("</valueType>", "</valueType><isResource>true</isResource>")
+        });
     }
     out.push_str("</fields>");
     Ok(out)

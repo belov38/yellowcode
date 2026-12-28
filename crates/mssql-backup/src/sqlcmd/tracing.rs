@@ -548,7 +548,6 @@ pub fn failure_refusal(message: &str) -> Option<(&'static str, &'static str)> {
         "interplay",
         "deleted_missing",
         "copy_name",
-        "multipart_copy",
         "versions_missing",
     ];
     let (code, _) = message.strip_prefix(START)?.split_once(']')?;

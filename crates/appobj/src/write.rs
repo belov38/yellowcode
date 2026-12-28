@@ -3,7 +3,6 @@ use crate::errors::{self, keys};
 use crate::model::{ObjDef, ObjId, ObjKind, ObjStorage, StdAttr};
 use crate::objects::{ObjectInstance, WriteStamp};
 use crate::predefined::{AreaKey, blank_row};
-use crate::read::read_fresh;
 use crate::read_budget as budget;
 use crate::txn::{CallTxn, Commit, TxnError};
 use crate::values::field::to_field;
@@ -207,6 +206,7 @@ struct TabJob {
     rows: Vec<Vec<FieldValue>>,
     key_col: Option<usize>,
     line_col: Option<usize>,
+    assigned: Option<Vec<bool>>,
 }
 
 fn same_cell(a: &FieldValue, b: &FieldValue) -> bool {
@@ -217,14 +217,47 @@ fn same_cell(a: &FieldValue, b: &FieldValue) -> bool {
 }
 
 enum LineWrite {
-    Keep,
+    Delete(RowHandle),
     Update(RowHandle, Vec<FieldValue>),
     Insert(Vec<FieldValue>),
 }
 
+struct LineUpdate {
+    handle: RowHandle,
+    had: i64,
+    key: i64,
+    row: Vec<FieldValue>,
+}
+
+fn in_free_order(mut updates: Vec<LineUpdate>) -> Vec<LineWrite> {
+    let mut held: std::collections::HashSet<i64> = updates.iter().map(|u| u.had).collect();
+    let mut out = Vec::with_capacity(updates.len());
+    loop {
+        let before = updates.len();
+        let mut waiting = Vec::new();
+        while let Some(u) = updates.pop() {
+            if u.key == u.had || !held.contains(&u.key) {
+                held.remove(&u.had);
+                out.push(LineWrite::Update(u.handle, u.row));
+            } else {
+                waiting.push(u);
+            }
+        }
+        waiting.reverse();
+        updates = waiting;
+        if updates.is_empty() || updates.len() == before {
+            break;
+        }
+    }
+    out.extend(updates.iter().map(|u| LineWrite::Delete(u.handle)));
+    out.extend(updates.into_iter().map(|u| LineWrite::Insert(u.row)));
+    out
+}
+
 impl TabJob {
-    fn grown(&self, stored: &[(RowHandle, Vec<FieldValue>)]) -> Option<Vec<LineWrite>> {
-        if stored.len() >= self.rows.len() {
+    fn by_line(&self, stored: &[(RowHandle, Vec<FieldValue>)]) -> Option<Vec<LineWrite>> {
+        let assigned = self.assigned.as_ref()?;
+        if stored.len() != assigned.len() || stored.len() > self.rows.len() {
             return None;
         }
         let (line, key) = (self.line_col?, self.key_col?);
@@ -232,27 +265,33 @@ impl TabJob {
             Some(FieldValue::Number(n)) => n.to_string().parse::<i64>().ok(),
             _ => None,
         };
-        let mut next = stored
-            .iter()
-            .map(|(_, r)| int(r, key))
-            .try_fold(0i64, |m, k| k.map(|k| m.max(k)))?;
         let same = |a: &[FieldValue], b: &[FieldValue]| {
             a.iter()
                 .zip(b)
                 .enumerate()
                 .all(|(i, (x, y))| i == key || same_cell(x, y))
         };
-        let mut out = Vec::with_capacity(self.rows.len());
-        let mut matched = 0usize;
+        let mut by_number = std::collections::HashMap::with_capacity(stored.len());
+        for (handle, was) in stored {
+            by_number.insert(int(was, line)?, (*handle, int(was, key)?, was));
+        }
+        let mut old = Vec::with_capacity(assigned.len());
+        let mut next = 0i64;
+        for (row, assigned) in self.rows.iter().zip(assigned) {
+            let at = int(row, line)?;
+            let (handle, had, was) = *by_number.get(&at)?;
+            let stays = !assigned && same(was, row);
+            if stays {
+                next = next.max(had);
+            }
+            old.push((handle, had, stays));
+        }
+        let mut old = old.into_iter();
+        let mut updates = Vec::new();
+        let mut added = Vec::new();
         for row in &self.rows {
-            let old = stored
-                .iter()
-                .find(|(_, old)| int(old, line).is_some() && int(old, line) == int(row, line));
-            if let Some((_, old)) = old
-                && same(old, row)
-            {
-                matched += 1;
-                out.push(LineWrite::Keep);
+            let was = old.next();
+            if was.is_some_and(|(_, _, stays)| stays) {
                 continue;
             }
             next = next.saturating_add(1);
@@ -260,15 +299,19 @@ impl TabJob {
             if let Some(cell) = row.get_mut(key) {
                 *cell = FieldValue::Number(ibschema::Numeric::from_i64(next));
             }
-            out.push(match old {
-                Some((h, _)) => {
-                    matched += 1;
-                    LineWrite::Update(*h, row)
-                }
-                None => LineWrite::Insert(row),
-            });
+            match was {
+                Some((h, had, _)) => updates.push(LineUpdate {
+                    handle: h,
+                    had,
+                    key: next,
+                    row,
+                }),
+                None => added.push(LineWrite::Insert(row)),
+            }
         }
-        (matched == stored.len()).then_some(out)
+        let mut out = in_free_order(updates);
+        out.append(&mut added);
+        Some(out)
     }
 }
 
@@ -413,6 +456,7 @@ fn edits(
                 .zip(ids)
                 .find(|(f, _)| f.std == Some(StdAttr::LineNumber))
                 .and_then(|(_, fid)| fid.map(|f| usize::from(f.0))),
+            assigned: tab.written_by_line(),
         });
     }
     Ok(Edits { main, tabs: jobs })
@@ -471,7 +515,23 @@ pub(crate) fn data_write(
     md: crate::model::Uuid16,
     rights: &[&str],
 ) -> Result<DataWrite, HostError> {
-    asked_rights(ex, app, md, rights, true)
+    asked_rights(ex, app, md, rights, Asked::Rights)
+}
+
+pub(crate) fn data_write_by_rows(
+    ex: &mut Execution,
+    app: &Application,
+    md: crate::model::Uuid16,
+    rights: &[&str],
+) -> Result<DataWrite, HostError> {
+    asked_rights(ex, app, md, rights, Asked::ByRows)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Rights,
+    ByRows,
+    Later,
 }
 
 fn asked_rights(
@@ -479,9 +539,8 @@ fn asked_rights(
     app: &Application,
     md: crate::model::Uuid16,
     rights: &[&str],
-    records: bool,
+    conditions: Asked,
 ) -> Result<DataWrite, HostError> {
-    use md_model::parts::RightTarget as MdTarget;
     let privileged = ex.effective_flags().privileged;
     let Some(ctx) = crate::session::call_ctx(ex) else {
         return Err(HostError::not_implemented(
@@ -489,13 +548,13 @@ fn asked_rights(
             "application write security provider",
         ));
     };
-    let user = ctx.sess.user();
-    if user.no_users {
+    if ctx.sess.user().no_users {
         return Ok(DataWrite::NoUsers);
     }
     if privileged {
         return Ok(DataWrite::Privileged);
     }
+    let user = ctx.sess.user().clone();
     let config = &app.model().config;
     let Some(obj) = config.object(md) else {
         return Err(user_refusal("объект вне конфигурации"));
@@ -510,35 +569,18 @@ fn asked_rights(
         }
         asked.push(right);
     }
-    let mut fields = Vec::new();
-    let mut stack: Vec<&md_model::Child> = obj.children.iter().collect();
-    while let Some(c) = stack.pop() {
-        fields.push(c.id);
-        stack.extend(c.children.iter());
-    }
-    let object = MdTarget::Object(md);
-    if records
-        && asked
-            .iter()
-            .any(|&right| crate::rights::records_restricted(app, user, &object, right))
-    {
-        return Err(user_refusal("ограничение на уровне записей"));
-    }
-    for role in user.roles.iter().filter_map(|id| config.object(*id)) {
-        let Some(granted) = role.rights() else {
-            continue;
-        };
+    if conditions != Asked::Later {
         for &right in &asked {
-            let field_right = granted.objects.iter().any(|o| {
-                let named = match &o.target {
-                    MdTarget::Child { id, field: true } => fields.contains(id),
-                    MdTarget::StandardAttribute { owner, .. } => *owner == md,
-                    _ => false,
-                };
-                named && o.rights.iter().any(|rv| rv.right == right)
-            });
-            if field_right {
-                return Err(user_refusal("права на поля"));
+            let found = crate::records::in_call(ex, app, &user, md, right)?;
+            if conditions == Asked::ByRows
+                && matches!(found, crate::records::Records::Conditions(_))
+            {
+                continue;
+            }
+            if let Some(why) = found.refusal() {
+                return Err(user_refusal(&format!(
+                    "ограничение на уровне записей: {why}"
+                )));
             }
         }
     }
@@ -546,7 +588,7 @@ fn asked_rights(
     Ok(
         if asked
             .iter()
-            .all(|r| app.has_right(user, target, crate::rights::Right(*r)))
+            .all(|r| app.has_right(&user, target, crate::rights::Right(*r)))
         {
             DataWrite::Allowed
         } else {
@@ -565,7 +607,7 @@ pub(crate) fn admit_insert(
         return Ok(());
     }
     let md = app.model().obj(obj).md;
-    match asked_rights(ex, app, md, &["Insert"], false)? {
+    match asked_rights(ex, app, md, &["Insert"], Asked::Later)? {
         DataWrite::NoUsers | DataWrite::Privileged => Ok(()),
         _ if method == "СоздатьГруппу" || method == "СоздатьУзел" => {
             Err(user_refusal(method).into())
@@ -580,7 +622,7 @@ pub(crate) fn stored_is_read(
     app: &Application,
     md: crate::model::Uuid16,
 ) -> CallResult<()> {
-    match data_write(ex, app, md, &["Read"])? {
+    match data_write_by_rows(ex, app, md, &["Read"])? {
         DataWrite::Denied => {
             Err(user_refusal("изменение записанного объекта без права Чтение").into())
         }
@@ -598,7 +640,7 @@ fn admit_write(
     let is_new = inst.state.borrow().is_new;
     let op = document.map(|m| m.op);
     let base_right = if is_new { "Insert" } else { "Update" };
-    let asked = match data_write(ex, app, def.md, &[base_right])? {
+    let asked = match data_write_by_rows(ex, app, def.md, &[base_right])? {
         DataWrite::NoUsers | DataWrite::Privileged => return Ok(()),
         asked => asked,
     };
@@ -639,17 +681,29 @@ fn admit_write(
         }
         None | Some(DocWrite::Write) | Some(DocWrite::Mark(false)) => {}
     }
-    plans_read(ex, app, def)
+    let auto_fill = inst.exchange()?.auto_fill();
+    plans_read(ex, app, def.id, auto_fill)
 }
 
-fn plans_read(ex: &mut Execution, app: &Application, def: &ObjDef) -> CallResult<()> {
+pub(crate) fn plans_read(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+    auto_fill: bool,
+) -> CallResult<()> {
+    if !auto_fill {
+        return Ok(());
+    }
     let Some(ctx) = crate::session::call_ctx(ex) else {
         return Err(outside_call().into());
     };
     let user = ctx.sess.user();
+    if user.no_users {
+        return Ok(());
+    }
     let read = md_model::parts::Right::from_name("Read")
         .ok_or_else(|| internal("the right Read is not known"))?;
-    for (plan, _) in crate::changes::plans_of(app, def.id) {
+    for plan in crate::changes::auto_plans(app, obj) {
         let md = app.model().obj(plan).md;
         if !app.has_right(
             user,
@@ -813,10 +867,18 @@ fn real_time_date(
         _ => None,
     };
     let today = day(&now).ok_or_else(|| internal("ТекущаяДатаСеанса is not a date"))?;
+    let zone = ex.session_time_zone().to_string();
+    let take = |ex: &mut Execution| -> CallResult<()> {
+        let Value::Date(now) = now else {
+            return Err(internal("ТекущаяДатаСеанса is not a date").into());
+        };
+        let taken = inst.app.take_real_time_mark(&zone, now);
+        inst.assign(ex, i, Value::Date(taken))?;
+        Ok(())
+    };
     let given = inst.attr(ex, i)?;
     if matches!(given, Value::Date(d) if d == bsl_prim::BslDate::EMPTY) {
-        inst.assign(ex, i, now)?;
-        inst.app.note_real_time_day(today);
+        take(ex)?;
         return Ok(None);
     }
     let refuse = |what: &str| -> bsl_vm::CallError {
@@ -824,11 +886,11 @@ fn real_time_date(
     };
     let date = day(&given).ok_or_else(|| internal("the date of a document is not a date"))?;
     if date == today {
-        inst.assign(ex, i, now)?;
-        inst.app.note_real_time_day(today);
+        take(ex)?;
         return Ok(None);
     }
-    if inst.app.last_real_time_day() == Some(date) {
+    let last = inst.app.last_real_time_mark(ex.session_time_zone());
+    if last.and_then(|d| day(&Value::Date(d))) == Some(date) {
         return Err(refuse(
             "оперативное проведение документа датой последнего оперативно проведённого документа",
         ));
@@ -983,6 +1045,7 @@ pub(crate) fn write_with(
             inst.restore(snapshot);
             if ctx.document.is_some() {
                 crate::regread::movements_failed(inst)?;
+                crate::sequences::bind(ex, inst)?;
             }
             if let Some((i, v)) = number {
                 inst.assign(ex, i, v)?;
@@ -1006,6 +1069,9 @@ fn steps(
     let (inst, is_new) = (ctx.inst, ctx.is_new);
     let params = inst.exchange()?;
     let auto_before = params.auto_fill();
+    if ctx.document.is_some() {
+        crate::sequences::autofill(ex, inst)?;
+    }
     write_hooks::before_write(ex, ctx)?;
     let other_day = if ctx.document.as_ref().is_some_and(DocumentModes::real_time) {
         real_time_date(ex, inst)?
@@ -1055,6 +1121,9 @@ fn steps(
     }
     if let Some(e) = other_day {
         return Err(e);
+    }
+    if ctx.document.as_ref().is_some_and(DocumentModes::real_time) {
+        crate::sequences::real_time(ex, inst)?;
     }
     write_hooks::assign_code(ex, ctx)?;
     let (id, expected) = {
@@ -1130,6 +1199,12 @@ fn steps(
         None
     };
     let queue = crate::history::Queue::for_write(ex, app, txn, inst.obj)?;
+    let rights: &[&str] = if is_new {
+        &["Insert"]
+    } else {
+        &["Update", "Read"]
+    };
+    let rights = crate::row_check::RowRights::of(ex, app, plan.def.md, rights)?;
     let mut registered = Vec::new();
     let stored = txn.with_write(app, |w: &mut dyn WriteTxn| -> StoreResult<Stored> {
         let mut updated = None;
@@ -1152,6 +1227,9 @@ fn steps(
             if row_version(&row).as_deref() != Some(expected.as_str()) {
                 return Ok(Stored::Conflict);
             }
+            if let Err(e) = crate::row_check::admit(rights.as_ref(), &*w, main_table, [&row]) {
+                return Ok(Stored::Refused(e));
+            }
             apply(&mut row, &edits.main);
             if !edits.main.is_empty() {
                 fill_storages(&mut row, &storages);
@@ -1170,10 +1248,10 @@ fn steps(
                         Direction::Forward,
                     )?
                     .collect::<StoreResult<Vec<(RowHandle, Vec<FieldValue>)>>>()?;
-                if let Some(writes) = job.grown(&stored) {
+                if let Some(writes) = job.by_line(&stored) {
                     for lw in writes {
                         match lw {
-                            LineWrite::Keep => {}
+                            LineWrite::Delete(h) => w.delete(job.table, h)?,
                             LineWrite::Update(h, row) => w.update(job.table, h, &row)?,
                             LineWrite::Insert(row) => drop(w.insert(job.table, &row)?),
                         }
@@ -1187,6 +1265,10 @@ fn steps(
             for row in &job.rows {
                 w.insert(job.table, row)?;
             }
+        }
+        let row = updated.as_ref().unwrap_or(&fresh);
+        if let Err(e) = crate::row_check::admit(rights.as_ref(), &*w, main_table, [row]) {
+            return Ok(Stored::Refused(e));
         }
         if let Some(j) = &journals
             && let Err(e) = j.write(w, id, updated.as_ref().unwrap_or(&fresh), is_new)?
@@ -1222,12 +1304,13 @@ fn steps(
         Err(e) => return Err(e.call_error(ex)),
     }
     if unposts {
-        crate::posting::unpost(ex, inst, txn, RefValue { obj: inst.obj, id })?;
+        let privileged = plan.def.behavior.unpost_in_privileged_mode;
+        crate::posting::unpost(ex, inst, txn, RefValue { obj: inst.obj, id }, privileged)?;
         crate::regread::posting_end(&inst.movements_of(ex)?);
         crate::regread::undoing_finish(inst)?;
     }
     let r = RefValue { obj: inst.obj, id };
-    let row = read_fresh(ex, app, r)?;
+    let row = crate::read::read_written(ex, app, r)?;
     if !row.found {
         return Err(internal("the written row is not found").into());
     }
@@ -1258,6 +1341,9 @@ fn steps(
             was_new,
         });
     }
+    if ctx.document.is_some() {
+        crate::sequences::bind(ex, inst)?;
+    }
     write_hooks::on_write(ex, ctx)?;
     if unposts {
         crate::regread::undoing_unselect(inst)?;
@@ -1269,5 +1355,8 @@ fn steps(
         }
         _ => posted,
     };
+    if ctx.document.is_some() {
+        crate::sequences::finish(ex, inst, r, post, unposts)?;
+    }
     Ok(())
 }

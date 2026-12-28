@@ -11,19 +11,32 @@ impl Parser<'_> {
             TokKind::Word { kws, .. } if kws.contains(Kw::Where) => {
                 let where_kw = self.bump()?.span;
                 let cond = self.expr()?;
-                AccessForm::Short { where_kw, cond }
+                AccessForm::Short {
+                    alias: None,
+                    where_kw,
+                    cond,
+                }
             }
             TokKind::Word { kws, .. } if !reserved_prefix(kws) => {
                 let alias = self.word_ident()?;
-                if !self.at_kw(Kw::From) {
+                if self.at_kw(Kw::Where) {
+                    let where_kw = self.bump()?.span;
+                    let cond = self.expr()?;
+                    AccessForm::Short {
+                        alias: Some(alias),
+                        where_kw,
+                        cond,
+                    }
+                } else if self.at_kw(Kw::From) {
+                    let from = self.from_clause()?;
+                    let where_ = self.clause(Kw::Where)?;
+                    AccessForm::Full {
+                        alias,
+                        from,
+                        where_,
+                    }
+                } else {
                     return Err(self.unexpected());
-                }
-                let from = self.from_clause()?;
-                let where_ = self.clause(Kw::Where)?;
-                AccessForm::Full {
-                    alias,
-                    from,
-                    where_,
                 }
             }
             _ => {

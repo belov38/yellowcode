@@ -24,14 +24,63 @@ struct SheetCopy {
     named: Vec<Named>,
     merges: Vec<crate::model::Merge>,
     other: Vec<(String, String)>,
-    cursor: (u32, u32),
+    cursor: Option<(u32, u32)>,
+    part: crate::model::Kind,
     composed: bool,
     drawing_places: Vec<PlaceCopy>,
     whole: bool,
     content_rows: Option<u32>,
     row_contents: Option<BTreeMap<u32, Option<String>>>,
     pictures: Vec<PictureCopy>,
+    last_drawing: u32,
     row_groups: Vec<crate::model::RowGroup>,
+    settings: SettingsCopy,
+    bands: Vec<Option<CellCopy>>,
+}
+
+struct SettingsCopy {
+    language: Option<String>,
+    name: Option<String>,
+    print: Option<Vec<(String, String)>>,
+    print_area: Option<crate::model::Area>,
+    repeat: [Option<(u32, u32)>; 2],
+    view: Option<Vec<(String, String)>>,
+    output: Option<String>,
+    flags: [bool; 2],
+    totals: [bool; 2],
+}
+
+impl SettingsCopy {
+    fn of(s: &crate::settings::Settings) -> SettingsCopy {
+        SettingsCopy {
+            language: s.language.clone(),
+            name: s.name.clone(),
+            print: s.print.clone(),
+            print_area: s.print_area.clone(),
+            repeat: [s.repeat_rows, s.repeat_columns],
+            view: s.view.clone(),
+            output: s.output.clone(),
+            flags: [s.read_only, s.protection],
+            totals: s.totals,
+        }
+    }
+
+    fn settings(&self) -> crate::settings::Settings {
+        crate::settings::Settings {
+            language: self.language.clone(),
+            name: self.name.clone(),
+            print: self.print.clone(),
+            print_area: self.print_area.clone(),
+            repeat_rows: self.repeat[0],
+            repeat_columns: self.repeat[1],
+            view: self.view.clone(),
+            output: self.output.clone(),
+            read_only: self.flags[0],
+            protection: self.flags[1],
+            totals: self.totals,
+            ..Default::default()
+        }
+    }
 }
 
 struct ColumnsCopy {
@@ -194,11 +243,13 @@ fn sheet_copy(s: &Sheet, f: &mut Formats) -> Option<SheetCopy> {
         merges: s.merges.clone(),
         other: s.other.clone(),
         cursor: s.cursor,
+        part: s.part,
         composed: s.composed,
         drawing_places: s.drawing_places.iter().map(|p| place_copy(p, f)).collect(),
         whole: s.whole,
         content_rows: s.content_rows,
         row_contents: s.row_contents.as_deref().cloned(),
+        last_drawing: s.last_drawing,
         pictures: s
             .pictures
             .iter()
@@ -214,6 +265,16 @@ fn sheet_copy(s: &Sheet, f: &mut Formats) -> Option<SheetCopy> {
             })
             .collect(),
         row_groups: s.row_groups.clone(),
+        settings: SettingsCopy::of(&s.settings),
+        bands: s
+            .settings
+            .bands
+            .iter()
+            .map(|b| match b {
+                Some(c) => cell_copy(c, f).map(Some),
+                None => Some(None),
+            })
+            .collect::<Option<Vec<_>>>()?,
     })
 }
 
@@ -332,11 +393,13 @@ impl SharedDoc {
             merges: s.merges.clone(),
             other: s.other.clone(),
             cursor: s.cursor,
+            part: s.part,
             composed: s.composed,
             drawing_places: s.drawing_places.iter().map(|p| place(p, &m)).collect(),
             whole: s.whole,
             content_rows: s.content_rows,
             row_contents: s.row_contents.clone().map(Rc::new),
+            last_drawing: s.last_drawing,
             pictures: s
                 .pictures
                 .iter()
@@ -352,6 +415,15 @@ impl SharedDoc {
                 })
                 .collect(),
             row_groups: s.row_groups.clone(),
+            settings: {
+                let mut out = s.settings.settings();
+                for (slot, b) in out.bands.iter_mut().zip(&s.bands) {
+                    if let Some(c) = b {
+                        *slot = Some(cell(ex, c, &m)?);
+                    }
+                }
+                out
+            },
         })
     }
 }

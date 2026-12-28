@@ -115,6 +115,7 @@ pub(crate) fn begin(command: Option<&crate::Command>) -> Result<Option<Session>,
             .tag("to", to_tag(args.target()))
             .flag("memory_limit", args.memory_limit_given())
             .flag("without_users", args.without_users())
+            .flag("raw", args.raw())
             .opt_tag("users_layout", args.users_layout().map(layout_tag))
             .tag(
                 "trace_from",

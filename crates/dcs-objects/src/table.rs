@@ -843,6 +843,17 @@ pub(crate) fn number_text(
     Ok(ex.present(&s)?.to_string_lossy())
 }
 
+pub(crate) fn resource_text(
+    ex: &mut Execution,
+    v: &Value,
+    format: Option<&str>,
+) -> CallResult<String> {
+    match v {
+        Value::Number(_) => number_text(ex, v, Some(format.unwrap_or(""))),
+        _ => number_text(ex, v, format),
+    }
+}
+
 pub(crate) fn write(
     ex: &mut Execution,
     doc: &Value,
@@ -1042,7 +1053,7 @@ pub(crate) fn write(
             let cell_id = ids.get(ci).copied().flatten();
             match sum {
                 Some(v) => {
-                    let text = number_text(ex, &v, number_format.as_deref())?;
+                    let text = resource_text(ex, &v, number_format.as_deref())?;
                     let f = value_format(ex, &v, false)?;
                     if let Some(d) = details {
                         d.values(
@@ -1067,7 +1078,7 @@ pub(crate) fn write(
         }
         match c.row_totals.get(ri).cloned().flatten() {
             Some(v) => {
-                let text = number_text(ex, &v, number_format.as_deref())?;
+                let text = resource_text(ex, &v, number_format.as_deref())?;
                 let f = value_format(ex, &v, false)?;
                 if let Some(d) = details {
                     d.values(
@@ -1120,7 +1131,7 @@ pub(crate) fn write(
         let cell_id = id();
         match v {
             Some(v) => {
-                let text = number_text(ex, &v, number_format.as_deref())?;
+                let text = resource_text(ex, &v, number_format.as_deref())?;
                 let f = value_format(ex, &v, true)?;
                 put(&mut sheet, &mut texts, r, ci + 1, &text, &f, cell_id, false);
             }
@@ -1210,21 +1221,29 @@ pub(crate) fn filter_lines(
 }
 
 fn filter_text(ex: &mut Execution, f: &crate::compose::FilterPlan) -> CallResult<String> {
+    if !f.own.is_empty() {
+        return Ok(f.own.clone());
+    }
     let kind = ex.present(&f.kind)?.to_string_lossy();
+    if enum_name(&f.kind).is_some_and(crate::compose::of_blank) {
+        return Ok(format!("{} {kind}", f.title));
+    }
     Ok(format!(
         "{} {kind} {}",
         f.title,
-        filter_value_text(ex, &f.value)?
+        filter_value_text(ex, &f.value, f.format.as_ref())?
     ))
 }
 
-fn filter_value_text(ex: &mut Execution, v: &Value) -> CallResult<String> {
+fn filter_value_text(
+    ex: &mut Execution,
+    v: &Value,
+    format: Option<&crate::compose::ValueFormat>,
+) -> CallResult<String> {
     let text = match v {
         Value::Undefined | Value::Null => String::new(),
         Value::String(_) | Value::Bool(_) => ex.present(v)?.to_string_lossy(),
-        Value::Number(_) | Value::Date(_) => {
-            return Err(no("значение отбора число или дата"));
-        }
+        Value::Number(_) | Value::Date(_) => plain_text(ex, v, format)?,
         _ if crate::compose::is(v, "ValueList") => {
             let mut parts = Vec::new();
             for item in crate::compose::items(ex, v)? {
@@ -1235,7 +1254,7 @@ fn filter_value_text(ex: &mut Execution, v: &Value) -> CallResult<String> {
                     continue;
                 }
                 let value = ex.get_member(&item, "Значение")?;
-                parts.push(list_item_text(ex, &value)?);
+                parts.push(list_item_text(ex, &value, format)?);
             }
             parts.join("; ")
         }
@@ -1259,10 +1278,25 @@ fn filter_value_text(ex: &mut Execution, v: &Value) -> CallResult<String> {
     Ok(format!("\"{text}\""))
 }
 
-fn list_item_text(ex: &mut Execution, v: &Value) -> CallResult<String> {
+fn plain_text(
+    ex: &mut Execution,
+    v: &Value,
+    format: Option<&crate::compose::ValueFormat>,
+) -> CallResult<String> {
+    match format {
+        Some(f) => f.text(ex, v),
+        None => Err(no("значение отбора число или дата")),
+    }
+}
+
+fn list_item_text(
+    ex: &mut Execution,
+    v: &Value,
+    format: Option<&crate::compose::ValueFormat>,
+) -> CallResult<String> {
     match v {
         Value::Undefined | Value::Null => Ok(String::new()),
-        Value::Number(_) | Value::Date(_) => Err(no("значение списка отбора число или дата")),
+        Value::Number(_) | Value::Date(_) => plain_text(ex, v, format),
         Value::String(_) | Value::Bool(_) => Ok(ex.present(v)?.to_string_lossy()),
         _ if ex.runtime().types().app_type(v.type_id()).is_some_and(|i| {
             i.name_ru

@@ -393,11 +393,26 @@ impl AppModel {
                     journal_number = Some(first);
                 }
             }
+            let sequence_docs: Vec<ObjId> = match o.prop("Documents") {
+                Some(Value::RefList(docs)) if *kind == ObjKind::Sequence => docs
+                    .iter()
+                    .filter_map(|d| by_uuid.get(&resolve(d)?).copied())
+                    .filter(|d| {
+                        src.get(d.0 as usize)
+                            .is_some_and(|(k, _)| *k == ObjKind::Document)
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
             let sx = stdattrs::StdCtx {
                 kind: *kind,
                 me: id,
                 owners: &owners,
-                recorder_docs: recorder_docs.get(i).map_or(&[], Vec::as_slice),
+                recorder_docs: if *kind == ObjKind::Sequence {
+                    &sequence_docs
+                } else {
+                    recorder_docs.get(i).map_or(&[], Vec::as_slice)
+                },
                 journal_docs: &journal_docs,
                 journal_number,
                 script,
@@ -484,6 +499,34 @@ impl AppModel {
                         .filter(|d| d.kind == ObjKind::Document)
                     {
                         doc.behavior.sequences.push(s.id);
+                    }
+                }
+            }
+            let mut dimensions = s
+                .children
+                .iter()
+                .filter(|c| c.tag == md_model::ChildTag::Dimension)
+                .peekable();
+            let mapped = dimensions.peek().is_none()
+                || dimensions.any(|d| {
+                    matches!(d.prop("RegisterRecordsMap"), Some(Value::RefList(m)) if !m.is_empty())
+                });
+            if let Some(Value::RefList(registers)) = s.prop("RegisterRecords")
+                && mapped
+                && !registers.is_empty()
+            {
+                if let Some(o) = by_uuid
+                    .get(&s.id)
+                    .and_then(|id| objects.get_mut(id.0 as usize))
+                {
+                    o.behavior.moves_back = true;
+                }
+                for r in registers {
+                    if let Some(register) = resolve(r)
+                        .and_then(|u| by_uuid.get(&u))
+                        .and_then(|id| objects.get_mut(id.0 as usize))
+                    {
+                        register.behavior.bounded_sequences.push(s.id);
                     }
                 }
             }

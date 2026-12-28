@@ -691,7 +691,7 @@ fn main_table(b: &mut Builder<'_>, r: &Reg<'_>) -> Result<(), SchemaError> {
         }
         MdKind::InformationRegister => {
             information_fields(&mut f, r, true);
-            if r.meta.subordinate {
+            if r.meta.subordinate && r.meta.recorder_position {
                 f.virt(StdRole::PointInTime, QType::other(Other::PointInTime));
             }
         }

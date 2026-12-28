@@ -812,6 +812,7 @@ impl Manager {
         let app = &*self.app;
         match txn.with_write(app, |w| tables.transfer(app, w, sep)) {
             Ok(Ok(_)) => {
+                txn.no_data_event();
                 txn.commit(app).map_err(|e| e.call_error(ex))?;
                 Ok(())
             }

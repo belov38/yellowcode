@@ -138,6 +138,7 @@ pub const MAX_COUNT_FIELDS: usize = 8;
 pub struct CountDelta {
     pub action: CountAction,
     pub rowset: u64,
+    pub column: Option<u32>,
     fields: [CountField; MAX_COUNT_FIELDS],
     count: u8,
 }
@@ -205,6 +206,24 @@ pub struct RootChange {
     pub old_page: PageId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HobtAction {
+    Create,
+    Alter,
+    Drop,
+}
+
+impl HobtAction {
+    fn from_number(number: u32) -> Option<HobtAction> {
+        match number {
+            1 => Some(HobtAction::Create),
+            2 => Some(HobtAction::Alter),
+            3 => Some(HobtAction::Drop),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopyVersionInfo {
     pub page_lsn: Lsn,
@@ -261,6 +280,7 @@ pub enum Payload<'a> {
     FormatPage(FormatPage),
     DeleteSplit(DeleteSplit),
     InSysXact { on: bool },
+    ResetVersionInfo,
     SetBits(SetBits),
     SetFreeSpace(SetFreeSpace),
     RootChange(RootChange),
@@ -271,6 +291,8 @@ pub enum Payload<'a> {
     PrepXact(PrepXact),
     MarkSavepoint(MarkSavepoint<'a>),
     Bookkeeping,
+    HobtDdl(HobtAction),
+    InvalidateCache,
     NotDecoded,
 }
 
@@ -312,7 +334,8 @@ fn shape(operation: Operation) -> Shape {
         CopyVersionInfo, CountDelta, CreateAllocChain, CsiRowgroup, DeleteRows, DeleteSplit,
         EndCkpt, ExpungeRows, FileHdrModify, FormatPage, HobtDdl, HobtDelta, InSysXact, InsertRows,
         InvalidateCache, LockXact, MarkSavepoint, MigrateLocks, ModifyColumns, ModifyHeader,
-        ModifyRow, PrepXact, RangeInsert, RootChange, SetBits, SetFreeSpace, ShrinkNoop, XactCkpt,
+        ModifyRow, PrepXact, RangeInsert, ResetVersionInfo, RootChange, SetBits, SetFreeSpace,
+        ShrinkNoop, XactCkpt,
     };
     match operation {
         InsertRows | DeleteRows | ModifyRow | ModifyHeader | ModifyColumns | ExpungeRows
@@ -326,13 +349,14 @@ fn shape(operation: Operation) -> Shape {
         SetFreeSpace => Shape::Fixed(Some(52)),
         DeleteSplit => Shape::Fixed(Some(60)),
         RootChange => Shape::Fixed(Some(96)),
-        CopyVersionInfo => Shape::Fixed(Some(48)),
+        CopyVersionInfo | ResetVersionInfo => Shape::Fixed(Some(48)),
         LockXact | XactCkpt | BufWrite | ShrinkNoop | MigrateLocks | InvalidateCache => {
             Shape::Elements(None)
         }
         CountDelta => Shape::Fixed(Some(208)),
         HobtDelta | CreateAllocChain | BeginCkpt | EndCkpt | HobtDdl => Shape::Fixed(None),
-        BulkExtAllocation | RangeInsert | CsiRowgroup => Shape::Unknown,
+        BulkExtAllocation => Shape::Elements(Some(46)),
+        RangeInsert | CsiRowgroup => Shape::Unknown,
     }
 }
 
@@ -423,6 +447,7 @@ pub fn parse<'a>(record: &Record<'a>) -> Result<LogRecord<'a>, Error> {
             Some(_) => return Err(unknown("the InSysXact byte at 48 is neither 0 nor 1")),
             None => return Err(malformed("a field is cut off")),
         },
+        Operation::ResetVersionInfo => Payload::ResetVersionInfo,
         Operation::SetBits => Payload::SetBits(SetBits {
             first_bit: field(48)?,
             count: field(50)?,
@@ -508,11 +533,21 @@ pub fn parse<'a>(record: &Record<'a>) -> Result<LogRecord<'a>, Error> {
         | Operation::BeginCkpt
         | Operation::XactCkpt
         | Operation::EndCkpt => Payload::Bookkeeping,
-        Operation::HobtDdl
-        | Operation::InvalidateCache
-        | Operation::BulkExtAllocation
-        | Operation::RangeInsert
-        | Operation::CsiRowgroup => Payload::NotDecoded,
+        Operation::HobtDdl => {
+            let number = u32_at(bytes, 32).ok_or_else(|| malformed("a field is cut off"))?;
+            HobtAction::from_number(number).map_or(Payload::NotDecoded, Payload::HobtDdl)
+        }
+        Operation::InvalidateCache => Payload::InvalidateCache,
+        Operation::BulkExtAllocation => {
+            let extents = elements.iter().all(|element| {
+                page_id(element, 0).is_some_and(|first| first.page % 8 == 0) && element.len() == 6
+            });
+            if elements.is_empty() || !extents {
+                return Err(unknown("a list of extents of another form"));
+            }
+            Payload::Bookkeeping
+        }
+        Operation::RangeInsert | Operation::CsiRowgroup => Payload::NotDecoded,
     };
     Ok(LogRecord {
         lsn: record.lsn,
@@ -560,7 +595,9 @@ fn count_delta(bytes: &[u8]) -> Result<CountDelta, Fail> {
             value,
         })
     };
+    let mut column = None;
     if action == CountAction::RowsetColumnCount {
+        column = Some(u32_at(bytes, 80).ok_or_else(cut)?);
         let value = u64_at(bytes, 88).ok_or_else(cut)?;
         let offset = u32_at(bytes, 96).ok_or_else(cut)?;
         let size = u32_at(bytes, 100).ok_or_else(cut)?;
@@ -589,6 +626,7 @@ fn count_delta(bytes: &[u8]) -> Result<CountDelta, Fail> {
     Ok(CountDelta {
         action,
         rowset,
+        column,
         fields,
         count,
     })

@@ -89,10 +89,6 @@ pub struct AppNamesImpl {
     fingerprint: OnceLock<[u8; 32]>,
 }
 
-fn ru_word(kind: ObjKind) -> Option<&'static str> {
-    (kind != ObjKind::Sequence).then(|| kind.name(Lang::Ru))
-}
-
 fn has_object_module(kind: ObjKind) -> bool {
     matches!(
         kind,
@@ -267,9 +263,10 @@ impl AppNamesImpl {
             }
         }
         for def in &model.objects {
-            let (Some(word), Some(&o)) = (ru_word(def.kind), md_index.get(&def.md)) else {
+            let Some(&o) = md_index.get(&def.md) else {
                 continue;
             };
+            let word = def.kind.name(Lang::Ru);
             let Some(obj) = cfg.objects.get(o) else {
                 continue;
             };
@@ -716,7 +713,7 @@ impl AppNamesImpl {
                 extension: Arc::default(),
             });
         }
-        let kind = ObjKind::from_word(word).filter(|k| ru_word(*k).is_some())?;
+        let kind = ObjKind::from_word(word)?;
         let ru = kind.name(Lang::Ru);
         let (template, common_attrs) = match ctx {
             CtxKind::Object if has_object_module(kind) => (format!("{ru}Объект"), true),

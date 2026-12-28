@@ -120,13 +120,7 @@ fn aggregate_value<'v>(
         PExpr::Col(index) => row
             .get(usize::from(*index))
             .ok_or_else(|| fatal("column out of range"))?,
-        PExpr::Outer { depth, col } => cx
-            .outer
-            .len()
-            .checked_sub(usize::from(*depth))
-            .and_then(|index| cx.outer.get(index))
-            .and_then(|row| row.get(usize::from(*col)))
-            .ok_or_else(|| fatal("outer column out of range"))?,
+        PExpr::Outer { depth, col } => cx.outer_value(*depth, *col)?,
         PExpr::Lit(value) => value,
         _ => return eval(expression, row, cx).map(AggregateValue::Produced),
     };

@@ -328,7 +328,14 @@ pub(crate) fn sequence(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableR
     if cx.dims {
         bb.rule(cx, names, "ByDims", true, &[Tok::Dims], None)?;
     }
-    Ok(vec![b.finish(), bb.finish()])
+    let mut out = vec![b.finish(), bb.finish()];
+    out.extend(exchange::change_records(
+        cx,
+        names,
+        purpose::SEQ_CHNGR,
+        exchange::Key::Recorder,
+    )?);
+    Ok(out)
 }
 
 fn process_targets(cx: &Ctx, names: &mut Names, purpose: &str) -> Result<Vec<RefTarget>> {

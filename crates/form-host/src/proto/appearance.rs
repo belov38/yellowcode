@@ -71,6 +71,22 @@ pub(crate) fn opening_part(
     }
 }
 
+pub(crate) fn described_part_of_call(form_text: &str, d: &Descr, lists: ListFieldPath) -> String {
+    let Ok(doc) = xml_tree::parse(form_text.trim_start_matches('\u{feff}')) else {
+        return String::new();
+    };
+    match described_node(&doc) {
+        Some(ca) => part_of(ca, d, 0, lists, true, CALL_SETTINGS_ROOT),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn has_described(form_text: &str) -> bool {
+    form_text.contains("ConditionalAppearance")
+        && xml_tree::parse(form_text.trim_start_matches('\u{feff}'))
+            .is_ok_and(|doc| described_node(&doc).is_some())
+}
+
 fn described_node<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Option<roxmltree::Node<'a, 'i>> {
     doc.root_element()
         .descendants()
@@ -115,8 +131,9 @@ pub(crate) fn code_part_of_call(
     appearance: &bsl_vm::Value,
     d: &Descr,
     offset: i64,
+    lists: ListFieldPath,
 ) -> Result<String, bsl_vm::CallError> {
-    code_part_under(ex, appearance, d, offset, &|_| None, CALL_SETTINGS_ROOT)
+    code_part_under(ex, appearance, d, offset, lists, CALL_SETTINGS_ROOT)
 }
 
 fn code_part_under(

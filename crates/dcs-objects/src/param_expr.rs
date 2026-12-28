@@ -891,7 +891,7 @@ fn predefined(ex: &mut Execution, path: &str) -> Result<Value, Fail> {
     let q = ex
         .construct_by_name("Запрос", &mut [Arg::Val(Value::from(text.as_str()))])
         .map_err(|_| Fail::Refused(format!("ЗНАЧЕНИЕ({path}) без запросов приложения")))?;
-    let r = ex.call_method(&q, "Выполнить", &mut [], true)?;
+    let r = crate::run_query(ex, &q)?;
     let s = ex.call_method(&r, "Выбрать", &mut [], true)?;
     ex.call_method(&s, "Следующий", &mut [], true)?;
     Ok(ex.get_member(&s, "З")?)

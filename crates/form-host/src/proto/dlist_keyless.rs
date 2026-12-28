@@ -174,6 +174,14 @@ pub(crate) fn source(
         (Some(t), fields) if t == "RowKey" && !fields.is_empty() => (true, fields),
         _ => return Err(refuse("its key")),
     };
+    let closed =
+        super::super::closed_columns::closed(ex, attr.query_text.as_deref().unwrap_or_default())?;
+    if key_fields.iter().any(|n| closed.has(None, n)) {
+        return Err(refuse("its key of a field the user does not see"));
+    }
+    let used = (used.into_iter())
+        .filter(|(n, _)| !closed.has(None, n))
+        .collect();
     Ok(Source {
         attr,
         used,
@@ -231,6 +239,10 @@ fn code_settings(
         if count(ex, &items)? != 0 {
             return Ok(true);
         }
+    }
+    let f = super::super::query::list_code_filter(ex, list, &[])?;
+    if !f.base.nodes(f.user_filter.as_ref()).is_empty() {
+        return Ok(true);
     }
     let text = ex.get_member(list, "ТекстЗапроса").map_err(code)?;
     let lines = |t: &str| t.replace("\r\n", "\n");
@@ -467,9 +479,15 @@ pub(super) fn write(
         })?,
         None => Vec::new(),
     };
+    let closed =
+        super::super::closed_columns::closed(ex, attr.query_text.as_deref().unwrap_or_default())?;
+    let open = |n: &str| !closed.has(None, n);
     out.push_str(&base64_lines(&additional_data(
-        &columns,
-        &shown,
+        &columns
+            .into_iter()
+            .filter(|(n, _)| open(n))
+            .collect::<Vec<_>>(),
+        &shown.into_iter().filter(|n| open(n)).collect::<Vec<_>>(),
         !params.is_empty(),
         table,
     )));

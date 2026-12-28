@@ -92,15 +92,18 @@ pub(crate) struct ReportExtension {
     pub variant_presentation: String,
     pub variant_attr: Option<String>,
     pub main: String,
+    pub object: String,
     pub user_settings_key: Value,
     pub user_settings_presentation: String,
     pub variant_modified: bool,
     pub user_settings_modified: bool,
+    pub user_settings_unread: bool,
     pub form_type: Value,
     pub view_mode: Value,
     pub auto_show: Value,
     pub view_application: Value,
     pub quick_items: Option<QuickItemsState>,
+    pub broken: bool,
 }
 
 fn report_extension(m: MemberId) -> Option<&'static str> {
@@ -160,6 +163,7 @@ pub struct ServerFormObject {
     composite_columns: RefCell<Vec<(String, data::TypedColumns)>>,
     changed: RefCell<AttributeChanges>,
     main_changed: std::cell::Cell<bool>,
+    read_only_set: std::cell::Cell<bool>,
     modified: std::cell::Cell<Option<bool>>,
     modified_set: std::cell::Cell<bool>,
     opened_modified: std::cell::Cell<bool>,
@@ -218,11 +222,19 @@ struct WriteSpec {
     document: DocumentForm,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoTime {
+    DontUse,
+    First,
+    Last,
+    CurrentOrFirst,
+    CurrentOrLast,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DocumentForm {
     pub(crate) reposts: bool,
-    pub(crate) times_today: bool,
-    pub(crate) before_first: bool,
+    pub(crate) auto_time: AutoTime,
     pub(crate) regular: bool,
     pub(crate) real_time: bool,
 }
@@ -231,8 +243,7 @@ impl Default for DocumentForm {
     fn default() -> Self {
         DocumentForm {
             reposts: true,
-            times_today: true,
-            before_first: false,
+            auto_time: AutoTime::CurrentOrLast,
             regular: false,
             real_time: false,
         }
@@ -245,8 +256,13 @@ impl DocumentForm {
         let prop = |name: &str| (props.iter().find(|(k, _)| k == name)).map(|(_, v)| v.as_str());
         DocumentForm {
             reposts: prop("RepostOnWrite") != Some("false"),
-            times_today: prop("AutoTime") != Some("DontUse"),
-            before_first: prop("AutoTime") == Some("First"),
+            auto_time: match prop("AutoTime") {
+                Some("DontUse") => AutoTime::DontUse,
+                Some("First") => AutoTime::First,
+                Some("Last") => AutoTime::Last,
+                Some("CurrentOrFirst") => AutoTime::CurrentOrFirst,
+                _ => AutoTime::CurrentOrLast,
+            },
             regular: prop("UsePostingMode") == Some("Regular"),
             real_time: prop("UsePostingMode") == Some("RealTime"),
         }
@@ -696,6 +712,7 @@ impl ServerFormObject {
                 ..AttributeChanges::default()
             }),
             main_changed: std::cell::Cell::new(false),
+            read_only_set: std::cell::Cell::new(false),
             modified: std::cell::Cell::new(None),
             modified_set: std::cell::Cell::new(false),
             opened_modified: std::cell::Cell::new(false),
@@ -1134,6 +1151,15 @@ impl ServerFormObject {
         out
     }
 
+    pub(crate) fn extension_handler(&self, names: &[&str]) -> Option<(String, String)> {
+        self.form_ext_events
+            .borrow()
+            .iter()
+            .flatten()
+            .find(|(e, h, _)| !h.is_empty() && names.contains(&e.as_str()))
+            .map(|(e, h, _)| (e.clone(), h.clone()))
+    }
+
     pub(crate) fn fill_attrs(&self) -> Vec<FormFillAttr> {
         self.fill_attrs.borrow().clone()
     }
@@ -1224,6 +1250,7 @@ impl ServerFormObject {
         let ev = crate::WriteEvents {
             events: &events,
             command: false,
+            posting: crate::open::PostingAsked::Form,
         };
         let mode = if crate::open::is_document(ex, self, &main)? {
             Some(crate::open::mode_of_write(ex, self, &main, "Write")?)
@@ -1231,12 +1258,24 @@ impl ServerFormObject {
             None
         };
         if mode == Some("Posting")
-            && self.document_form().real_time
             && let Some(data) = self.attribute(&main)
             && let Some(object) = crate::data::from_form(ex, &data)?
-            && let Some(e) = crate::open::real_time_day(ex, &object, false)?
         {
-            return Err(e.into());
+            let new = matches!(
+                ex.call_method(&object, "ЭтоНовый", &mut [], true)?,
+                Value::Bool(true)
+            );
+            let kind = (new, false, false);
+            if let Some(refused) =
+                crate::interactive_rights::of_form_write(ex, self, &object, kind, mode, ev.posting)?
+            {
+                return Err(ex.error(refused.error()).into());
+            }
+            if let crate::open::PostingMode::Refused(e) =
+                crate::open::posting_mode(ex, self, &object, ev.posting)?
+            {
+                return Err(e.into());
+            }
         }
         match crate::open::write_form(ex, self, Some(inst), &main, mode, &ev)? {
             crate::WriteOutcome::Written(_) => {
@@ -1735,6 +1774,25 @@ impl ServerFormObject {
         self.put_prop("Заголовок", Value::from(title));
     }
 
+    pub(crate) fn set_read_only(&self, on: bool) {
+        if self.read_only() != on {
+            self.read_only_set.set(true);
+            self.put_prop("ТолькоПросмотр", Value::Bool(on));
+        }
+    }
+
+    pub(crate) fn set_read_only_known(&self, on: bool) {
+        self.put_prop("ТолькоПросмотр", Value::Bool(on));
+    }
+
+    pub(crate) fn take_read_only_set(&self) -> bool {
+        self.read_only_set.replace(false)
+    }
+
+    pub(crate) fn read_only(&self) -> bool {
+        matches!(self.prop("ТолькоПросмотр"), Some(Value::Bool(true)))
+    }
+
     pub(crate) fn title_now(&self) -> String {
         match self.prop("Заголовок") {
             Some(Value::String(s)) => s.to_string_lossy(),
@@ -2192,14 +2250,7 @@ impl HostObject for ServerFormObject {
             return Ok(());
         }
         if name == MODIFIED {
-            let mismatch = || HostError::key(bsl_stdlib::bind::msg::PROPERTY_TYPE_MISMATCH);
-            let on = match &v {
-                Value::Bool(b) => *b,
-                Value::Number(_) | Value::String(_) => {
-                    bsl_vm::ops::to_bool(ex, &v).map_err(|_| mismatch())?
-                }
-                _ => return Err(mismatch().into()),
-            };
+            let on = crate::items::boolean_value(ex, &v)?;
             if self.modified.get().is_some() {
                 self.modified.set(Some(on));
                 self.modified_set.set(true);
@@ -2210,6 +2261,11 @@ impl HostObject for ServerFormObject {
                     HostError::not_implemented(FORM, "Модифицированность (на сервере)").into(),
                 );
             }
+            return Ok(());
+        }
+        if name == "ТолькоПросмотр" {
+            let on = crate::items::boolean_value(ex, &v)?;
+            self.set_read_only(on);
             return Ok(());
         }
         let v = if name == "Заголовок" {

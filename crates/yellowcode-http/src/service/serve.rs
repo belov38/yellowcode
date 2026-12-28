@@ -165,12 +165,10 @@ pub fn run(args: Config, err: &mut dyn Write) -> yellowcode_core::Result<()> {
             let mut diagnostic = RequestDiagnostic::new(console, memory);
             diagnostic.status = refusal.status;
             diagnostic.reason = refusal.reason();
-            let result = send_response_counted(
+            let result = send_refusal(
                 &stream,
                 &refusal_response(refusal),
-                false,
                 REFUSAL_TIMEOUT,
-                "GET, POST",
                 &mut diagnostic.wire_bytes,
             );
             diagnostic.transport = transport_status(&result);
@@ -572,6 +570,46 @@ fn send_response_counted<B: AsRef<[u8]>>(
         head_only,
         (response.status == 405).then_some(allow),
     );
+    *wire_bytes = writer.wire_bytes;
+    let reset = stream.set_nonblocking(false);
+    result.and(reset)
+}
+
+const REFUSAL_BYTES: usize = 1024;
+
+fn send_refusal(
+    stream: &TcpStream,
+    response: &ManagedResponse,
+    timeout: Duration,
+    wire_bytes: &mut u64,
+) -> std::io::Result<()> {
+    let mut buffer = [0u8; REFUSAL_BYTES];
+    let mut unused = buffer.as_mut_slice();
+    http::write_response_with_allow(&mut unused, response, false, None)?;
+    let length = REFUSAL_BYTES - unused.len();
+    let bytes = buffer.get(..length).unwrap_or_default();
+    stream.set_nonblocking(true)?;
+    let mut writer = DeadlineWriter {
+        stream,
+        deadline: Instant::now() + timeout,
+        wire_bytes: 0,
+    };
+    let mut direct = stream;
+    let result = match direct.write(bytes) {
+        Ok(sent) => {
+            writer.wire_bytes = sent as u64;
+            writer.write_all(bytes.get(sent..).unwrap_or_default())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            writer.write_all(bytes)
+        }
+        Err(e) => Err(e),
+    };
     *wire_bytes = writer.wire_bytes;
     let reset = stream.set_nonblocking(false);
     result.and(reset)

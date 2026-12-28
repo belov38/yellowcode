@@ -54,6 +54,7 @@ struct Recorder {
     unresolved: BTreeMap<Vec<u32>, UnresolvedReason>,
     deferred: BTreeMap<usize, Vec<Vec<u32>>>,
     published: BTreeMap<usize, Vec<u32>>,
+    held: BTreeMap<usize, Arc<RelL>>,
     aliases: BTreeMap<Vec<u32>, Vec<u32>>,
     selected: BTreeMap<Vec<u32>, Rc<SelectedRegister>>,
     nodes: usize,
@@ -91,6 +92,7 @@ impl ObservationSession {
             unresolved: BTreeMap::new(),
             deferred: BTreeMap::new(),
             published: BTreeMap::new(),
+            held: BTreeMap::new(),
             aliases: BTreeMap::new(),
             selected: BTreeMap::new(),
             nodes: 0,
@@ -176,6 +178,7 @@ impl ObservationSession {
             unresolved,
             deferred: BTreeMap::new(),
             published: BTreeMap::new(),
+            held: BTreeMap::new(),
             aliases: BTreeMap::new(),
             selected: BTreeMap::new(),
             nodes: seed.nodes,
@@ -276,10 +279,13 @@ impl ObservationSession {
         }
         self.unresolved(path, UnresolvedReason::DeferredSubplan);
         if self.charge(path.len().saturating_mul(4).saturating_add(48)) {
+            (self.0.borrow_mut().held)
+                .entry(id)
+                .or_insert_with(|| rel.clone());
             self.0
                 .borrow_mut()
                 .deferred
-                .entry(Arc::as_ptr(rel) as usize)
+                .entry(id)
                 .or_default()
                 .push(path.to_vec());
         }
@@ -447,6 +453,7 @@ impl ObservationSession {
             }
             Plan::RegisterRows {
                 step,
+                totals: _,
                 observation,
                 chart,
             } => {
@@ -514,6 +521,23 @@ impl ObservationSession {
                 self.plan(input, &child(path, 0));
                 self.expressions(keys.iter().map(|(e, _)| e), &child(path, 1));
             }
+            Plan::FromTotals { plain, .. } => {
+                let plain = std::mem::replace(&mut **plain, Plan::Empty);
+                *plan = plain;
+                self.plan(plan, path);
+            }
+            Plan::OneGroup {
+                row,
+                input,
+                values,
+                on,
+                plain,
+            } => {
+                self.plan(row, &child(path, 0));
+                self.plan(input, &child(path, 1));
+                self.plan(plain, &child(path, 2));
+                self.expressions(values.iter().chain(std::iter::once(&*on)), &child(path, 3));
+            }
             Plan::Portion {
                 fast, slow, keys, ..
             } => {
@@ -531,13 +555,21 @@ impl ObservationSession {
                 self.plan(q, &child(path, 1));
                 self.expressions(l.iter(), &child(path, 2));
             }
-            Plan::HierarchyClosure { tables, seeds, .. } => {
+            Plan::HierarchyClosure {
+                tables,
+                seeds,
+                policies,
+                ..
+            } => {
                 for table in tables {
                     self.table(table.table);
                 }
                 match seeds {
                     ClosureSeeds::Values(es) => self.expressions(es.iter(), &child(path, 0)),
                     ClosureSeeds::Plan(p) => self.plan(p, &child(path, 0)),
+                }
+                for (i, p) in (1u32..).zip(policies.iter_mut().flat_map(|p| &mut p.visible)) {
+                    self.plan(p, &child(path, i));
                 }
             }
             Plan::NestedLoopJoin { l, r, on, .. } => {

@@ -1023,10 +1023,17 @@ fn steps_of(r: &query_ir::RelL, out: &mut Vec<TotalsUseStep>) {
             }
         }
         RelL::Empty | RelL::Scan { .. } | RelL::TempScan { .. } | RelL::Values { .. } => {}
-        RelL::HierarchyClosure { seeds, .. } => match seeds {
-            query_ir::lower::HierSeeds::Values(values) => values.iter().for_each(|e| expr(e, out)),
-            query_ir::lower::HierSeeds::Rel(rel) => steps_of(rel, out),
-        },
+        RelL::HierarchyClosure {
+            seeds, policies, ..
+        } => {
+            match seeds {
+                query_ir::lower::HierSeeds::Values(values) => {
+                    values.iter().for_each(|e| expr(e, out));
+                }
+                query_ir::lower::HierSeeds::Rel(rel) => steps_of(rel, out),
+            }
+            (policies.iter().flat_map(|p| &p.visible)).for_each(|r| steps_of(r, out));
+        }
         RelL::Join { l, r, on, .. } => {
             steps_of(l, out);
             steps_of(r, out);

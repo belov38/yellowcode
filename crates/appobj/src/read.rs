@@ -96,25 +96,36 @@ pub(crate) fn read_fresh(
     app: &Application,
     r: RefValue,
 ) -> CallResult<ReadRow> {
-    admit_read(ex, app, r)?;
-    load_row(ex, app, r, 0)
+    let conditions = admit_read(ex, app, r)?;
+    load_row(ex, app, r, 0, conditions)
 }
 
-fn admit_read(ex: &mut Execution, app: &Application, r: RefValue) -> Result<(), HostError> {
+pub(crate) fn read_written(
+    ex: &mut Execution,
+    app: &Application,
+    r: RefValue,
+) -> CallResult<ReadRow> {
+    admit_read(ex, app, r)?;
+    load_row(ex, app, r, 0, false)
+}
+
+fn admit_read(ex: &mut Execution, app: &Application, r: RefValue) -> CallResult<bool> {
     if r.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let md = app.model().obj(r.obj).md;
-    if crate::rights::data_read(ex, app, md)? == crate::rights::DataRead::Denied {
+    let (read, conditions) = crate::rights::data_read_conditions(ex, app, md)?;
+    if read == crate::rights::DataRead::Denied {
         return Err(HostError::not_implemented(
             "P6",
             "чтение ссылки без права Чтение в сеансе с пользователями",
-        ));
+        )
+        .into());
     }
     if let Some(c) = call_ctx(ex) {
         c.txn.check().map_err(|e| e.host())?;
     }
-    Ok(())
+    Ok(!conditions.is_empty())
 }
 
 pub(crate) fn read_view<'a>(
@@ -144,15 +155,28 @@ pub(crate) fn admit_data_read(ex: &mut Execution) -> Result<(), HostError> {
     }
 }
 
+pub(crate) type CachedRow = (
+    u64,
+    Rc<ReadRow>,
+    Option<std::sync::Arc<crate::records::View>>,
+);
+
 pub(crate) fn read_object_row(
     ex: &mut Execution,
     app: &Application,
     r: RefValue,
 ) -> CallResult<Rc<ReadRow>> {
-    admit_read(ex, app, r)?;
+    let conditions = admit_read(ex, app, r)?;
+    let by = if conditions {
+        crate::records::View::of_call(ex, app)
+    } else {
+        None
+    };
     let epoch = app.write_epoch();
-    if let Some((e, row)) = call_ctx(ex).and_then(|c| c.read_cache.get(&r))
+    if let Some((e, row, held)) = call_ctx(ex).and_then(|c| c.read_cache.get(&r))
         && *e == epoch
+        && (!conditions
+            || matches!((held, &by), (Some(held), Some(by)) if std::sync::Arc::ptr_eq(held, by)))
     {
         return Ok(row.clone());
     }
@@ -161,22 +185,22 @@ pub(crate) fn read_object_row(
             c.read_cache.clear();
         }
         let capacity = c.read_cache.capacity();
-        let map = bsl_vm::retained_hash_bytes::<(RefValue, (u64, Rc<ReadRow>))>(capacity)
+        let map = bsl_vm::retained_hash_bytes::<(RefValue, CachedRow)>(capacity)
             .unwrap_or(u64::MAX)
-            .saturating_add(budget::hash_growth::<(RefValue, (u64, Rc<ReadRow>))>(
+            .saturating_add(budget::hash_growth::<(RefValue, CachedRow)>(
                 capacity,
                 c.read_cache.len(),
             ));
         c.read_cache
             .values()
-            .fold(map, |n, (_, row)| n.saturating_add(row.bytes()))
+            .fold(map, |n, (_, row, _)| n.saturating_add(row.bytes()))
     });
-    let row = Rc::new(load_row(ex, app, r, retained)?);
+    let row = Rc::new(load_row(ex, app, r, retained, conditions)?);
     if let Some(c) = call_ctx(ex) {
         if c.read_cache.len() >= crate::session::READ_CACHE_CAP {
             c.read_cache.clear();
         }
-        c.read_cache.insert(r, (epoch, row.clone()));
+        c.read_cache.insert(r, (epoch, row.clone(), by));
     }
     Ok(row)
 }
@@ -188,7 +212,7 @@ pub(crate) fn read_tabular(
     tab: usize,
     live: u64,
 ) -> CallResult<Vec<Vec<Value>>> {
-    admit_read(ex, app, r)?;
+    let conditions = admit_read(ex, app, r)?;
     let def = app.model().obj(r.obj);
     let (Some(st), Some(td)) = (app.model().storage_of(r.obj), def.tabular.get(tab)) else {
         return Ok(Vec::new());
@@ -202,9 +226,19 @@ pub(crate) fn read_tabular(
     app.predefined().ensure(app, r.obj, &AreaKey::default())?;
     let mut out = Vec::new();
     let mut payload = 0u64;
+    let held = conditions
+        .then(|| crate::select::Held::of(ex, app, r))
+        .transpose()?;
+    let call_txn = CallTxn::of_call(ex);
+    let mut view = read_view(ex, call_txn.as_deref(), app)?;
+    let there = match held {
+        Some(held) => held.admit(ex, app, &mut view)?,
+        None => true,
+    };
     visit(
         ex,
         app,
+        &mut view,
         *table,
         number,
         r,
@@ -258,6 +292,23 @@ pub(crate) fn read_tabular(
             Ok(())
         },
     )?;
+    if !there && !out.is_empty() {
+        return Err(crate::select::not_asked().into());
+    }
+    if let Some(line) = td
+        .fields
+        .iter()
+        .position(|f| f.std == Some(StdAttr::LineNumber))
+    {
+        let number = |row: &Vec<Value>| match row.get(line) {
+            Some(Value::Number(n)) => Some(n.clone()),
+            _ => None,
+        };
+        if !out.is_sorted_by_key(number) {
+            ex.charge(out.len() as u64)?;
+            out.sort_by_cached_key(number);
+        }
+    }
     Ok(out)
 }
 
@@ -273,6 +324,7 @@ fn cell(row: &[FieldValue], fid: FieldId) -> Result<&FieldValue, HostError> {
 fn visit(
     ex: &mut Execution,
     app: &Application,
+    view: &mut View<'_>,
     table: TableId,
     number: u32,
     r: RefValue,
@@ -315,8 +367,6 @@ fn visit(
         table: number,
         id: r.id,
     });
-    let call_txn = CallTxn::of_call(ex);
-    let mut view = read_view(ex, call_txn.as_deref(), app)?;
     let remaining = ex
         .options()
         .memory_limit
@@ -436,7 +486,13 @@ fn convert(app: &Application, f: &FieldDef, v: &FieldValue) -> Result<Value, Hos
     })
 }
 
-fn load_row(ex: &mut Execution, app: &Application, r: RefValue, live: u64) -> CallResult<ReadRow> {
+fn load_row(
+    ex: &mut Execution,
+    app: &Application,
+    r: RefValue,
+    live: u64,
+    conditions: bool,
+) -> CallResult<ReadRow> {
     let model = app.model();
     let def = model.obj(r.obj);
     if !r.is_empty() {
@@ -446,23 +502,45 @@ fn load_row(ex: &mut Execution, app: &Application, r: RefValue, live: u64) -> Ca
         (Some(st), false) => match st.ref_number {
             Some(number) => {
                 let mut found = None;
-                visit(ex, app, st.main, number, r, 1, live, |ex, memory, row| {
-                    let conversions = row
-                        .iter()
-                        .fold(0u64, |n, v| n.saturating_add(budget::conversion_peak(v)));
-                    budget::admit(
-                        ex,
-                        memory,
-                        live.saturating_add(budget::stored_row(row).saturating_mul(2))
-                            .saturating_add(conversions)
-                            .saturating_add(budget::slots::<Value>(def.fields.len()))
-                            .saturating_add(budget::slots::<FieldValue>(def.fields.len()))
-                            .saturating_add(def.fields.len() as u64)
-                            .saturating_add(budget::rc_size::<ReadRow>()),
-                    )?;
-                    found = Some((st, row.to_vec()));
-                    Ok(())
-                })?;
+                let held = conditions
+                    .then(|| crate::select::Held::of(ex, app, r))
+                    .transpose()?;
+                let call_txn = CallTxn::of_call(ex);
+                let mut view = read_view(ex, call_txn.as_deref(), app)?;
+                let there = match held {
+                    Some(held) => held.admit(ex, app, &mut view)?,
+                    None => true,
+                };
+                visit(
+                    ex,
+                    app,
+                    &mut view,
+                    st.main,
+                    number,
+                    r,
+                    1,
+                    live,
+                    |ex, memory, row| {
+                        let conversions = row
+                            .iter()
+                            .fold(0u64, |n, v| n.saturating_add(budget::conversion_peak(v)));
+                        budget::admit(
+                            ex,
+                            memory,
+                            live.saturating_add(budget::stored_row(row).saturating_mul(2))
+                                .saturating_add(conversions)
+                                .saturating_add(budget::slots::<Value>(def.fields.len()))
+                                .saturating_add(budget::slots::<FieldValue>(def.fields.len()))
+                                .saturating_add(def.fields.len() as u64)
+                                .saturating_add(budget::rc_size::<ReadRow>()),
+                        )?;
+                        found = Some((st, row.to_vec()));
+                        Ok(())
+                    },
+                )?;
+                if !there && found.is_some() {
+                    return Err(crate::select::not_asked().into());
+                }
                 found
             }
             None => None,

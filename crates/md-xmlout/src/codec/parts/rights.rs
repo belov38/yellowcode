@@ -38,10 +38,20 @@ pub fn rights_xml(cfg: &Configuration, r: &Rights) -> Option<String> {
         Some(bool_text(r.independent_rights_of_child_objects)),
         &[],
     );
-    let mut objects: Vec<&ObjectRights> = r.objects.iter().collect();
-    objects.sort_by_key(|o| o.target.sort_key(cfg.id));
-    for o in objects {
-        let default = r.default_for(&o.target);
+    let written_as = |o: &ObjectRights| {
+        o.target
+            .owner_of_part()
+            .map_or_else(|| o.target.clone(), RightTarget::Object)
+    };
+    let mut objects: Vec<(&ObjectRights, RightTarget)> =
+        r.objects.iter().map(|o| (o, written_as(o))).collect();
+    objects.sort_by_key(|(_, target)| target.sort_key(cfg.id));
+    for (o, target) in objects {
+        let name = match o.target.owner_of_part() {
+            Some(owner) => cfg.full_name(owner)?,
+            None => &o.full_name,
+        };
+        let default = r.default_for(&target);
         let dropped: HashSet<Right> = o
             .rights
             .iter()
@@ -57,7 +67,7 @@ pub fn rights_xml(cfg: &Configuration, r: &Rights) -> Option<String> {
             continue;
         }
         w.open("object", &[]);
-        w.leaf("name", Some(&o.full_name), &[]);
+        w.leaf("name", Some(name), &[]);
         for rv in written {
             let name = rv.right.name();
             if name.is_empty() {

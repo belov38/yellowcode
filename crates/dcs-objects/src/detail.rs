@@ -378,8 +378,34 @@ fn register_path(
     match next {
         Some(o) => object_path(ex, md, o, rest, vec![title]),
         None if rest.is_empty() => Ok(Some(title)),
+        None if fold(first) == fold("Регистратор") => {
+            let mut found: Option<String> = None;
+            for d in recorders(ex, md, object)? {
+                let Some(t) = object_path(ex, md, d, rest, vec![title.clone()])? else {
+                    continue;
+                };
+                if found.as_ref().is_some_and(|f| *f != t) {
+                    return Ok(None);
+                }
+                found = Some(t);
+            }
+            Ok(found)
+        }
         None => Ok(None),
     }
+}
+
+fn recorders(ex: &mut Execution, md: &Value, register: &Value) -> CallResult<Vec<Value>> {
+    let mut out = Vec::new();
+    for d in crate::compose::items_of(ex, md, "Документы")? {
+        let moves = get(ex, &d, "Движения")?;
+        let mut of = [Arg::Val(register.clone())];
+        let has = ex.call_method(&moves, "Содержит", &mut of, true)?;
+        if matches!(has, Value::Bool(true)) {
+            out.push(d);
+        }
+    }
+    Ok(out)
 }
 
 fn object_path(

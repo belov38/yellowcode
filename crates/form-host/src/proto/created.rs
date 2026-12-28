@@ -140,6 +140,11 @@ fn tdp(out: &mut String, ex: &mut Execution, types: &Value) -> Result<(), QueryE
     Ok(())
 }
 
+fn is_value_list(types: &Value) -> bool {
+    bsl_stdlib::type_description_of(types)
+        .is_some_and(|td| td.types() == [crate::names::type_id("СписокЗначений")])
+}
+
 pub(crate) fn tdp_content(
     out: &mut String,
     ex: &mut Execution,
@@ -272,6 +277,14 @@ pub(crate) fn opening_created(
 
 pub(crate) fn created_count(form: &crate::ServerForm) -> usize {
     items_of(form).map_or(0, |all| all.created().len())
+}
+
+pub(crate) fn created_ids(form: &crate::ServerForm) -> i32 {
+    items_of(form).map_or(0, |all| all.next_created_offset())
+}
+
+pub(crate) fn alive_now(form: &crate::ServerForm, name: &str) -> bool {
+    items_of(form).is_some_and(|all| all.by_name(name).is_some())
 }
 
 fn items_of(form: &crate::ServerForm) -> Option<&ItemsObject> {
@@ -549,11 +562,25 @@ pub(crate) fn alive(
     created_entries(ex, form, items, descr, added, Entries::Alive, base)
 }
 
+pub(crate) fn alive_in_places(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    items: &[Item],
+    descr: &Descr,
+    added: &[crate::AddedAttribute],
+    base: Option<i32>,
+    described: &std::collections::HashSet<String>,
+) -> Result<String, QueryError> {
+    let entries = Entries::InPlaces(described);
+    created_entries(ex, form, items, descr, added, entries, base)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Entries {
+enum Entries<'a> {
     Since(usize),
     Log,
     Alive,
+    InPlaces(&'a std::collections::HashSet<String>),
 }
 
 fn created_entries(
@@ -572,9 +599,9 @@ fn created_entries(
     let (from, use_log) = match entries {
         Entries::Since(from) => (from, from == 0 && all.has_moves()),
         Entries::Log => (0, true),
-        Entries::Alive => (0, false),
+        Entries::Alive | Entries::InPlaces(_) => (0, false),
     };
-    let choice_sets: Vec<_> = if entries == Entries::Alive {
+    let choice_sets: Vec<_> = if matches!(entries, Entries::Alive | Entries::InPlaces(_)) {
         Vec::new()
     } else {
         all.choice_sets()
@@ -655,6 +682,18 @@ fn created_entries(
                 ids: (next + a.number).to_string(),
                 name: name.to_uppercase(),
                 types: AttributeTypes::Code(a.types.clone()),
+                value: true,
+            });
+        }
+        if let Some((head, tail)) = name.split_once('.')
+            && (crate::names::same(tail, "Значение") || crate::names::same(tail, "Value"))
+            && let Some(a) = added.iter().find(|a| crate::names::same(&a.name, head))
+            && is_value_list(&a.types)
+        {
+            return Some(AttributePath {
+                ids: format!("{} 0", next + a.number),
+                name: format!("{}.VALUE", head.to_uppercase()),
+                types: AttributeTypes::Described(String::new()),
                 value: true,
             });
         }
@@ -845,6 +884,10 @@ fn created_entries(
                 }
             }
         }
+    } else if let Entries::InPlaces(described) = entries {
+        for (k, c) in in_places(all, &created, described) {
+            emit_created_at(&mut out, ex, k, &created[k].0, &c)?;
+        }
     } else {
         for (k, (it, c)) in created.iter().enumerate().skip(from) {
             emit_created_at(&mut out, ex, k, it, c)?;
@@ -854,6 +897,43 @@ fn created_entries(
         emit_described_popup_kind_changes(items, all, &mut out);
     }
     Ok(out)
+}
+
+fn in_places(
+    all: &ItemsObject,
+    created: &[(Rc<ItemObject>, Created)],
+    described: &std::collections::HashSet<String>,
+) -> Vec<(usize, Created)> {
+    let places = all.places();
+    let place = |name: &str| places.iter().find(|(n, ..)| crate::names::same(n, name));
+    let depth = |name: &str| {
+        let mut of = place(name).and_then(|(_, p, _)| p.clone());
+        let mut deep = 0;
+        while let Some(p) = of {
+            deep += 1;
+            of = place(&p).and_then(|(_, p, _)| p.clone());
+        }
+        deep
+    };
+    let mut out: Vec<((usize, usize), usize, Created)> = Vec::new();
+    for (k, (it, c)) in created.iter().enumerate() {
+        let mut c = c.clone();
+        let Some((_, parent, index)) = place(it.name()).filter(|(_, _, i)| *i != usize::MAX) else {
+            out.push(((depth(it.name()), usize::MAX), k, c));
+            continue;
+        };
+        c.parent = parent.clone();
+        c.before = places
+            .iter()
+            .filter(|(n, p, i)| {
+                p == parent && i > index && *i != usize::MAX && described.contains(n)
+            })
+            .min_by_key(|(_, _, i)| *i)
+            .map(|(n, ..)| n.clone());
+        out.push(((depth(it.name()), *index), k, c));
+    }
+    out.sort_by_key(|(at, ..)| *at);
+    out.into_iter().map(|(_, k, c)| (k, c)).collect()
 }
 
 fn emit_described_popup_kind_changes(items: &[Item], all: &ItemsObject, out: &mut String) {
@@ -2191,6 +2271,22 @@ fn enum_name(v: &Value, ty: &str) -> Option<&'static str> {
     }
 }
 
+fn added_title(form: &crate::ServerForm, path: &str) -> Option<String> {
+    let changes = form.form.attribute_changes();
+    let same = |a: &str, b: &str| crate::names::same(a, b);
+    let title = match path.rsplit_once('.') {
+        None => &changes.added.iter().rfind(|a| same(&a.name, path))?.title,
+        Some((table, column)) => {
+            &changes
+                .columns
+                .iter()
+                .rfind(|c| same(&c.path, table) && same(&c.name, column))?
+                .title
+        }
+    };
+    (!title.is_empty()).then(|| title.clone())
+}
+
 pub(crate) fn created_field_titles(form: &crate::ServerForm) -> Vec<(String, String)> {
     let Some(all) = items_of(form) else {
         return Vec::new();
@@ -2211,7 +2307,10 @@ pub(crate) fn created_field_titles(form: &crate::ServerForm) -> Vec<(String, Str
                             .find(|c| crate::names::same(&c.path, &p))
                         {
                             Some(c) => c.title.clone(),
-                            None => p.rsplit('.').next()?.to_string(),
+                            None => match added_title(form, &p) {
+                                Some(t) => t,
+                                None => p.rsplit('.').next()?.to_string(),
+                            },
                         }
                     }
                     _ => return None,
@@ -2355,12 +2454,14 @@ pub(crate) fn describe_list_columns(
 
 const TABLE_CLASS: &str = "ac6acc42-89af-4e17-aa9a-6ccb93387a95";
 
-const TABLE_EVENTS: [(&str, &str); 2] = [
+const TABLE_EVENTS: [(&str, &str); 4] = [
     ("Выбор", "1282f000-23b6-4887-87f4-9e8e79db3d32"),
     (
         "ПриАктивизацииСтроки",
         "60edb81d-887b-478e-94ee-7fef2b13393d",
     ),
+    ("ОбработкаВыбора", "8bfdb5eb-62dc-4851-8a2c-e983526356bf"),
+    ("ПриИзменении", "fe115cc8-9e33-4684-a166-bd5136fe7a9f"),
 ];
 
 struct TableAttr {
@@ -2495,17 +2596,22 @@ fn created_table(
         &mut name_part,
         &mut tdp_part,
     )?;
-    if !tdp_part.contains("uo:FormDataCollection") {
+    let list = tdp_part.contains("v8:ValueListType");
+    if !list && !tdp_part.contains("uo:FormDataCollection") {
         return Err(refuse("the data path not of a value table"));
+    }
+    if list && !it.changes().iter().any(|(p, _)| p == "Отображение") {
+        return Err(refuse("a value list without the property Отображение"));
     }
     let live = |p: &str| -> Option<String> {
         match it.property(p) {
             Some(v) if !matches!(v, Value::Undefined) => table_attr_value(&v),
             _ => match p {
                 "Отображение" => Some("List".to_string()),
-                "АвтоВводНовойСтроки"
-                | "РазрешитьНачалоПеретаскивания"
-                | "РазрешитьПеретаскивание" => Some("true".to_string()),
+                "АвтоВводНовойСтроки" => Some("true".to_string()),
+                "РазрешитьНачалоПеретаскивания" | "РазрешитьПеретаскивание" if !list => {
+                    Some("true".to_string())
+                }
                 _ => None,
             },
         }
@@ -2516,10 +2622,31 @@ fn created_table(
             .chain(TABLE_DRAG.iter())
             .find(|a| a.prop == p)
     };
+    let mut now: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let changes: Vec<(String, Value)> = it
         .changes()
         .into_iter()
         .filter(|(p, _)| !p.starts_with(crate::items::ACTION_CHANGE))
+        .filter(|(p, v)| {
+            if p == "ПутьКДанным" {
+                now.insert("АвтоВводНовойСтроки".into(), "true".into());
+                if !list {
+                    now.insert("РазрешитьНачалоПеретаскивания".into(), "true".into());
+                    now.insert("РазрешитьПеретаскивание".into(), "true".into());
+                }
+                return true;
+            }
+            let default = match p.as_str() {
+                "ПоложениеЗаголовка" => "None",
+                "Подвал" => "false",
+                _ => attr_of(p).map_or("", |a| a.default),
+            };
+            let Some(new) = table_attr_value(v).filter(|_| !default.is_empty()) else {
+                return true;
+            };
+            let old = now.insert(p.clone(), new.clone());
+            old.as_deref().unwrap_or(default) != new
+        })
         .collect();
     for (p, _) in &changes {
         if p != "ПутьКДанным" && p != "ЦветРамки" && attr_of(p).is_none() {
@@ -2580,6 +2707,10 @@ fn created_table(
     out.push_str(&prop_part);
     out.push_str(&name_part);
     out.push_str(&tdp_part);
+    if list {
+        out.push_str(LIST_PICTURE);
+        out.push_str(LIST_PICTURE_NAME);
+    }
     if let Some(b) = &border {
         out.push_str(b);
     }
@@ -2601,23 +2732,32 @@ fn created_table(
                 for x in [&prop_part, &tdp_part, &name_part] {
                     line(out, x);
                 }
-                line(
-                    out,
-                    "<lf:addProps><lf:prop><lf:id>13</lf:id><lf:val xsi:nil=\"true\"/></lf:prop></lf:addProps>",
-                );
+                if !list {
+                    line(
+                        out,
+                        "<lf:addProps><lf:prop><lf:id>13</lf:id><lf:val xsi:nil=\"true\"/></lf:prop></lf:addProps>",
+                    );
+                }
                 line(
                     out,
                     "<lf:addProps><lf:prop><lf:id>19</lf:id><lf:val xsi:type=\"xs:string\"/></lf:prop></lf:addProps>",
                 );
-                for p in [
-                    "Отображение",
-                    "АвтоВводНовойСтроки",
-                    "РазрешитьНачалоПеретаскивания",
-                    "РазрешитьПеретаскивание",
-                ] {
+                let own: &[&str] = match list {
+                    true => &["АвтоВводНовойСтроки"],
+                    false => &[
+                        "Отображение",
+                        "АвтоВводНовойСтроки",
+                        "РазрешитьНачалоПеретаскивания",
+                        "РазрешитьПеретаскивание",
+                    ],
+                };
+                for p in own {
                     let a = attr_of(p).ok_or_else(|| refuse(p))?;
                     let v = live(p).ok_or_else(|| refuse(p))?;
                     attr_line(out, a.attr, &v);
+                }
+                if list {
+                    line(out, LIST_PICTURE);
                 }
             }
             "ЦветРамки" => line(out, border.as_deref().unwrap_or_default()),
@@ -2631,8 +2771,14 @@ fn created_table(
     if !events.is_empty() {
         part(out, "lf:table", id, &[("clearEvents", "true")], &events);
     }
+    if list {
+        part(out, "lf:table", id, &[], LIST_PICTURE_NAME);
+    }
     Ok(())
 }
+
+const LIST_PICTURE: &str = "<lf:rowsPicProp><lf:id>3</lf:id></lf:rowsPicProp>";
+const LIST_PICTURE_NAME: &str = "<lf:rowsPicPropName>PICTURE</lf:rowsPicPropName>";
 
 fn creation(out: &mut String, it: &ItemObject, class: &str, id: &str, pid: &str, aid: &str) {
     open(
@@ -5453,26 +5599,41 @@ pub(crate) fn emit_body_button(
     let mut title_esc = String::new();
     escape(&title, &mut title_esc);
 
-    let (repres_attr, middle, e_title, skip_input) = match eff {
+    let (repres_attr, middle, e_title) = match eff {
         Some("Picture") if has_pic => (
             " representation=\"Picture\"",
             format!("{pic}<hlfl:pictTitle>{title_esc}</hlfl:pictTitle>"),
             String::new(),
-            true,
         ),
         Some("PictureAndText") if has_pic => (
-            " representation=\"TextPicture\"",
+            " representation=\"PictureAndText\"",
             pic,
             format!("<hlfl:title>{title_esc}</hlfl:title>"),
-            false,
         ),
         _ => (
             " representation=\"Text\"",
             String::new(),
             format!("<hlfl:title>{title_esc}</hlfl:title>"),
-            true,
         ),
     };
+    let pic_location = b
+        .property("ПоложениеКартинки")
+        .and_then(|v| enum_name(&v, "FormButtonPictureLocation"))
+        .filter(|l| *l != "Auto")
+        .map(|l| format!(" picLocation=\"{l}\""))
+        .unwrap_or_default();
+    let shape = b
+        .property("ОтображениеФигуры")
+        .and_then(|v| enum_name(&v, "ButtonShapeRepresentation"))
+        .filter(|l| *l != "Auto")
+        .map(|l| format!(" shapeRepres=\"{l}\""))
+        .unwrap_or_default();
+    let grid = b
+        .property("ГоризонтальноеПоложениеВГруппе")
+        .and_then(|v| enum_name(&v, "ItemHorizontalLocation"))
+        .filter(|l| *l != "Auto")
+        .map(|l| format!("<hlfl:fe gridHAlign=\"{l}\"/>"))
+        .unwrap_or_default();
     let hyperlink = matches!(
         b.property("Вид")
             .and_then(|v| enum_name(&v, "FormButtonType")),
@@ -5523,8 +5684,8 @@ pub(crate) fn emit_body_button(
     } else {
         pre.push_str(&format!(
             "<hlfl:item name=\"{bn}\" create=\"true\"><hlfl:parent>{bn}#richGroup</hlfl:parent>\
-<hlfl:elem xsi:type=\"hlfl:Button\"{repres_attr}>{middle}\
-<hlfl:e formItem=\"{bn}\"{e_attrs}>{e_title}<hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>"
+<hlfl:elem xsi:type=\"hlfl:Button\"{pic_location}{repres_attr}{shape}>{middle}\
+<hlfl:e formItem=\"{bn}\"{e_attrs}>{e_title}<hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e>{grid}</hlfl:elem></hlfl:item>"
         ));
         (bn.clone(), "Button")
     };
@@ -5544,8 +5705,7 @@ pub(crate) fn emit_body_button(
     } else {
         cmd_tip
     };
-    let skip = matches!(b.property("ПропускатьПриВводе"), Some(Value::Bool(true)))
-        || (skip_input && !matches!(b.property("ПропускатьПриВводе"), Some(Value::Bool(false))));
+    let skip = !matches!(b.property("ПропускатьПриВводе"), Some(Value::Bool(false)));
     let color = b
         .property("ЦветТекста")
         .and_then(|v| data_color_part(ex, "hlfl:txtClr", &v))

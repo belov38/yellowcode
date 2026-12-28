@@ -84,6 +84,7 @@ impl Format {
                     "xs:dateTime" => out.date = true,
                     "xs:decimal" => out.number = true,
                     "xs:string" => out.string = true,
+                    "xs:boolean" => out.boolean = true,
                     _ => return None,
                 },
                 "NumberQualifiers" => {
@@ -103,6 +104,20 @@ impl Format {
                         },
                     ));
                 }
+                "StringQualifiers" => {
+                    let allowed = c
+                        .children()
+                        .find(|x| x.tag_name().name() == "AllowedLength")?
+                        .text()?
+                        .trim()
+                        .to_owned();
+                    let fixed = match allowed.as_str() {
+                        "Fixed" => true,
+                        "Variable" => false,
+                        _ => return None,
+                    };
+                    out.string_q = Some((num(c, "Length")?, fixed));
+                }
                 "DateQualifiers" => {
                     out.date_parts = Some(
                         c.children()
@@ -116,6 +131,41 @@ impl Format {
             }
         }
         Some(out)
+    }
+
+    pub fn set_value_type(&mut self, t: &ValueType) {
+        let mut xml = String::from("<valueType>");
+        for (on, name) in [
+            (t.boolean, "xs:boolean"),
+            (t.string, "xs:string"),
+            (t.date, "xs:dateTime"),
+            (t.number, "xs:decimal"),
+        ] {
+            if on {
+                xml.push_str(&format!("<v8:Type>{name}</v8:Type>"));
+            }
+        }
+        if let Some((digits, fraction, nonnegative)) = t.number_q {
+            let sign = if nonnegative { "Nonnegative" } else { "Any" };
+            xml.push_str(&format!(
+                "<v8:NumberQualifiers><v8:Digits>{digits}</v8:Digits><v8:FractionDigits>{fraction}</v8:FractionDigits>\
+<v8:AllowedSign>{sign}</v8:AllowedSign></v8:NumberQualifiers>"
+            ));
+        }
+        if let Some((length, fixed)) = t.string_q {
+            let allowed = if fixed { "Fixed" } else { "Variable" };
+            xml.push_str(&format!(
+                "<v8:StringQualifiers><v8:Length>{length}</v8:Length><v8:AllowedLength>{allowed}</v8:AllowedLength>\
+</v8:StringQualifiers>"
+            ));
+        }
+        if let Some(parts) = &t.date_parts {
+            xml.push_str(&format!(
+                "<v8:DateQualifiers><v8:DateFractions>{parts}</v8:DateFractions></v8:DateQualifiers>"
+            ));
+        }
+        xml.push_str("</valueType>");
+        self.set_raw("valueType", xml);
     }
 
     pub fn font(&self) -> Option<&str> {
@@ -142,6 +192,8 @@ pub struct ValueType {
     pub date: bool,
     pub number: bool,
     pub string: bool,
+    pub boolean: bool,
+    pub string_q: Option<(u32, bool)>,
     pub number_q: Option<(u32, u32, bool)>,
     pub date_parts: Option<String>,
 }
@@ -311,11 +363,12 @@ pub struct ColumnSet {
     pub default: Option<Rc<Format>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
     Rect,
     Rows,
     Columns,
+    #[default]
     Table,
 }
 
@@ -547,14 +600,17 @@ pub struct Sheet {
     pub named: Vec<Named>,
     pub merges: Vec<Merge>,
     pub other: Vec<(String, String)>,
-    pub cursor: (u32, u32),
+    pub cursor: Option<(u32, u32)>,
+    pub part: Kind,
     pub composed: bool,
     pub drawing_places: Vec<DrawingPlace>,
     pub whole: bool,
     pub content_rows: Option<u32>,
     pub row_contents: Option<Rc<BTreeMap<u32, Option<String>>>>,
     pub pictures: Vec<PictureDrawing>,
+    pub last_drawing: u32,
     pub row_groups: Vec<RowGroup>,
+    pub settings: crate::settings::Settings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -720,6 +776,17 @@ impl Sheet {
                     .iter()
                     .find(|d| bsl_prim::fold_name(&format!("D{}", d.id)) == key)
             })
+    }
+
+    pub fn retain_drawings(&mut self, keep: impl Fn(&PictureDrawing) -> bool) {
+        let gone = self
+            .pictures
+            .iter()
+            .filter(|d| !keep(d))
+            .map(|d| d.id)
+            .max();
+        self.last_drawing = self.last_drawing.max(gone.unwrap_or(0));
+        self.pictures.retain(keep);
     }
 
     pub fn find_named(&self, name: &str) -> Option<&Named> {
@@ -893,6 +960,8 @@ impl Sheet {
             height,
             template_mode: self.template_mode,
             default_format: self.default_format.clone(),
+            settings: self.settings.of_area(),
+            part: a.kind,
             ..Sheet::default()
         };
         if a.has_columns() {
@@ -1029,10 +1098,86 @@ impl Sheet {
         Some(id)
     }
 
+    pub fn output(&mut self, src: &Sheet, join: bool) -> Area {
+        let kind = match src.part {
+            Kind::Table if join => Kind::Rect,
+            Kind::Table => Kind::Rows,
+            k => k,
+        };
+        let empty = self.rows.values().all(|r| r.cells.is_empty()) && self.height == 0;
+        let beside = self.cursor.filter(|_| join && kind == Kind::Rect);
+        let (top, left) = match (kind, beside) {
+            (Kind::Columns, _) => (0, self.width()),
+            (_, Some(at)) => at,
+            _ => (self.height, 0),
+        };
+        let columns = empty || kind == Kind::Rows || (!join && kind != Kind::Columns);
+        let area = self.place(src, top, left, columns);
+        if !empty && (beside.is_some() || kind == Kind::Columns) {
+            self.take_widths(src, top, left);
+        }
+        if !empty && beside.is_none() {
+            for (r, row) in &src.rows {
+                let target = self.rows.entry(top + r).or_default();
+                if target.fmt.is_none() {
+                    target.fmt = row.fmt.clone();
+                }
+            }
+        }
+        let right = left + src.width();
+        if right > self.width() {
+            if self.default_columns().is_none() {
+                self.columns.insert(0, ColumnSet::default());
+            }
+            if let Some(set) = self.columns.first_mut() {
+                set.size = right;
+            }
+        }
+        match kind {
+            Kind::Rows => {
+                self.cursor = None;
+                Area::rows(area.top, area.bottom)
+            }
+            Kind::Columns => {
+                self.cursor = None;
+                Area::columns(area.left, area.right)
+            }
+            _ => {
+                self.cursor = Some((top, area.right.saturating_add(1)));
+                area
+            }
+        }
+    }
+
+    fn take_widths(&mut self, src: &Sheet, top: u32, left: u32) {
+        let Some(own) = src.default_columns().cloned() else {
+            return;
+        };
+        let id = self.rows.get(&top).and_then(|r| r.columns_id.clone());
+        if id.is_none() && self.default_columns().is_none() {
+            self.columns.insert(0, ColumnSet::default());
+        }
+        let Some(set) = self.columns.iter_mut().find(|c| c.id == id) else {
+            return;
+        };
+        for c in 0..src.width() {
+            match own.items.get(&c).or(own.default.as_ref()) {
+                Some(f) => set.items.insert(left + c, f.clone()),
+                None => set.items.remove(&(left + c)),
+            };
+        }
+        set.size = set.size.max(left + src.width());
+    }
+
     pub fn place(&mut self, src: &Sheet, top: u32, left: u32, columns: bool) -> Area {
         let mut ids: Vec<(Option<String>, Option<String>)> = Vec::new();
+        let empty = self.rows.values().all(|r| r.cells.is_empty()) && self.height == 0;
         if columns {
             for set in &src.columns {
+                if set.id.is_none() && !empty {
+                    ids.push((None, None));
+                    continue;
+                }
                 let id = self.adopt_columns(set);
                 ids.push((set.id.clone(), id));
             }
@@ -1040,6 +1185,9 @@ impl Sheet {
         let src_default = src.default_columns().is_some();
         if self.default_format.is_none() {
             self.default_format = src.default_format.clone();
+        }
+        if self.rows.values().all(|r| r.cells.is_empty()) {
+            self.settings.bands = src.settings.bands.clone();
         }
         for (r, row) in &src.rows {
             let target = self.rows.entry(top + r).or_default();
@@ -1079,13 +1227,17 @@ impl Sheet {
             let mut d = d.clone();
             if let Some(name) = &d.name {
                 let key = bsl_prim::fold_name(name);
-                self.pictures.retain(|p| {
-                    p.name
+                for p in &mut self.pictures {
+                    if p.name
                         .as_ref()
-                        .is_none_or(|n| bsl_prim::fold_name(n) != key)
-                });
+                        .is_some_and(|n| bsl_prim::fold_name(n) == key)
+                    {
+                        p.name = None;
+                    }
+                }
             }
-            d.id = self.pictures.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+            let last = self.pictures.iter().map(|p| p.id).max().unwrap_or(0);
+            d.id = last.max(self.last_drawing) + 1;
             d.place.begin_row += top;
             d.place.end_row += top;
             d.place.begin_col += left;
@@ -1158,8 +1310,15 @@ impl Sheet {
     }
 
     pub fn clear(&mut self) {
+        self.retain_drawings(|_| false);
+        let settings = crate::settings::Settings {
+            bands: Default::default(),
+            ..std::mem::take(&mut self.settings)
+        };
         *self = Sheet {
             languages: self.languages.take(),
+            settings,
+            last_drawing: self.last_drawing,
             ..Sheet::default()
         };
     }

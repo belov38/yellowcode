@@ -180,7 +180,11 @@ impl AccessPredicate {
         }
     }
 
-    fn visible_stmt(&self, schema: &QuerySchema, refs: &[QValue]) -> Result<StmtS, ExecError> {
+    fn visible_stmt(
+        &self,
+        schema: &QuerySchema,
+        refs: Option<&[QValue]>,
+    ) -> Result<StmtS, ExecError> {
         let built = with_deep_stack(self.max_depth, || -> Result<CompiledStmt, ExecError> {
             let (sources, src, field, ty, condition) = match &self.form {
                 PredicateForm::Short(e) => {
@@ -209,19 +213,21 @@ impl AccessPredicate {
                 ty: QType::boolean(),
                 span,
             };
-            let asked = condition_of(tir::TKind::InList {
-                l: vec![reference.clone()],
-                not: false,
-                hierarchy: false,
-                rhs: (refs.iter())
-                    .map(|r| of_type(tir::TKind::Const(r.clone())))
-                    .collect(),
+            let asked = refs.map(|refs| {
+                condition_of(tir::TKind::InList {
+                    l: vec![reference.clone()],
+                    not: false,
+                    hierarchy: false,
+                    rhs: (refs.iter())
+                        .map(|r| of_type(tir::TKind::Const(r.clone())))
+                        .collect(),
+                })
             });
-            let where_ = match condition {
-                Some(c) => condition_of(tir::TKind::And(vec![asked, c])),
-                None => asked,
+            let where_ = match (asked, condition) {
+                (Some(asked), Some(c)) => Some(condition_of(tir::TKind::And(vec![asked, c]))),
+                (asked, c) => asked.or(c),
             };
-            Ok(self.compiled(reference, sources, Some(where_), (None, true)))
+            Ok(self.compiled(reference, sources, where_, (None, true)))
         })?;
         crate::ir::build_stmt(&built, schema)
             .map_err(|e| ExecError::Fatal(format!("access predicate: {e:?}")))
@@ -230,7 +236,7 @@ impl AccessPredicate {
     pub fn bind_visible(
         &self,
         ctx: &crate::BindCtx<'_>,
-        refs: &[QValue],
+        refs: Option<&[QValue]>,
         accounting_memory: Option<&memory_budget::RequestMemory>,
     ) -> Result<crate::StmtL, ExecError> {
         let phase = crate::bind::PhaseContext::with_admission(None, accounting_memory);

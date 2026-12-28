@@ -1,12 +1,13 @@
 mod filter;
 mod record;
 pub(crate) use record::indexed_member;
+pub(crate) mod sequence;
 pub(crate) mod store;
 pub(crate) use store::{listed_names, number_or_place};
 
 use crate::exchange_params::ExchangeParams;
 use crate::meta::{MdKey, MdPath, arg_value, member_name, no_field, value_of};
-use crate::model::{FieldDef, FieldRole, ObjDef, ObjId, StdAttr, TypeAtom, TypeSet};
+use crate::model::{FieldDef, FieldRole, ObjDef, ObjId, ObjKind, StdAttr, TypeAtom, TypeSet};
 use crate::session::internal;
 use crate::types::Category;
 use crate::values::refs::as_ref;
@@ -88,7 +89,7 @@ fn separators<'a>(
     app: &'a Application,
     def: &ObjDef,
 ) -> Result<Vec<(usize, &'a MdObject)>, HostError> {
-    let full = format!("{}.{}", MdKind::InformationRegister.as_str(), def.name);
+    let full = format!("{}.{}", def.kind.name(Lang::En), def.name);
     let mut out = Vec::new();
     let all = app.model().config.objects.iter().enumerate();
     for (i, ca) in all.filter(|(_, o)| o.kind == MdKind::CommonAttribute) {
@@ -107,6 +108,10 @@ fn separators<'a>(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn refused_common(app: &Application, def: &ObjDef) -> bool {
+    separators(app, def).is_err()
 }
 
 fn separator_types(app: &Application, def: &ObjDef, ca: &MdObject) -> Result<TypeSet, HostError> {
@@ -140,7 +145,11 @@ fn columns(app: &Application, obj: ObjId) -> Result<Vec<Column>, HostError> {
         sep: None,
     };
     let mut out = Vec::with_capacity(def.fields.len().saturating_add(1));
-    for (std, key) in STANDARD {
+    let mut standard = STANDARD;
+    if def.kind == ObjKind::Sequence {
+        standard.swap(0, 1);
+    }
+    for (std, key) in standard {
         let found = def
             .fields
             .iter()
@@ -360,7 +369,9 @@ pub(crate) fn manager_get(
         modified: Cell::new(false),
         by_manager: Cell::new(false),
         movements: Cell::new(false),
+        posting: RefCell::default(),
         write_flag: Cell::new(false),
+        filter: RefCell::default(),
     };
     let cols = core.cols()?;
     let dims: Vec<usize> = cols
@@ -627,7 +638,9 @@ pub(crate) struct SetCore {
     pub(crate) modified: Cell<bool>,
     pub(crate) by_manager: Cell<bool>,
     pub(crate) movements: Cell<bool>,
+    posting: RefCell<Option<Rc<Cell<bool>>>>,
     pub(crate) write_flag: Cell<bool>,
+    filter: RefCell<Weak<Filter>>,
 }
 
 impl SetCore {
@@ -644,6 +657,16 @@ impl SetCore {
 
     pub(crate) fn refusal(&self, member: &str) -> HostError {
         refusal(self.def(), "НаборЗаписей", member)
+    }
+
+    pub(crate) fn filter_recorder(&self) -> Option<Value> {
+        let filter = self.filter.borrow().upgrade()?;
+        let cols = self.cols().ok()?;
+        filter.items.iter().find_map(|it| {
+            (cols.get(it.col)?.std == Some(StdAttr::Recorder))
+                .then(|| it.used_value())
+                .flatten()
+        })
     }
 
     pub(crate) fn field<'c>(&'c self, col: &'c Column) -> Option<&'c FieldDef> {
@@ -667,6 +690,7 @@ pub(crate) fn movements_set(
     app: &Arc<Application>,
     obj: ObjId,
     recorder: Value,
+    posting: Option<Rc<Cell<bool>>>,
 ) -> CallResult<Value> {
     let set = create_set(ex, app, obj)?;
     let Some(rs) = set
@@ -676,6 +700,7 @@ pub(crate) fn movements_set(
         return Err(internal("a record set").into());
     };
     rs.core.movements.set(true);
+    *rs.core.posting.borrow_mut() = posting;
     fix_recorder(ex, &set, recorder)?;
     Ok(set)
 }
@@ -772,12 +797,37 @@ pub(crate) fn remove_by_recorder(
     app: &Arc<Application>,
     obj: ObjId,
     recorder: Value,
+    privileged: bool,
 ) -> CallResult<()> {
-    let set = movements_set(ex, app, obj, recorder)?;
-    write_set(ex, &set, true)
+    let set = movements_set(ex, app, obj, recorder, None)?;
+    write_movements(ex, &set, privileged, false)
 }
 
-pub(crate) fn write_set(ex: &mut Execution, set: &Value, replace: bool) -> CallResult<()> {
+pub(crate) fn write_set(
+    ex: &mut Execution,
+    set: &Value,
+    replace: bool,
+    log: bool,
+) -> CallResult<()> {
+    write_as(ex, set, replace, false, log)
+}
+
+pub(crate) fn write_movements(
+    ex: &mut Execution,
+    set: &Value,
+    privileged: bool,
+    log: bool,
+) -> CallResult<()> {
+    write_as(ex, set, true, privileged, log)
+}
+
+fn write_as(
+    ex: &mut Execution,
+    set: &Value,
+    replace: bool,
+    privileged: bool,
+    log: bool,
+) -> CallResult<()> {
     let Value::Object(o) = set else {
         return Err(internal("not a record set").into());
     };
@@ -786,7 +836,8 @@ pub(crate) fn write_set(ex: &mut Execution, set: &Value, replace: bool) -> CallR
         .downcast_ref::<RecordSet>()
         .ok_or_else(|| internal("not a record set"))?
         .rc()?;
-    store::write(ex, &rs, &[Arg::Val(Value::Bool(replace))]).map(drop)
+    let args = [Arg::Val(Value::Bool(replace))];
+    store::write(ex, &rs, &args, privileged, log).map(drop)
 }
 
 pub(crate) fn create_set(
@@ -806,7 +857,9 @@ pub(crate) fn create_set(
         modified: Cell::new(false),
         by_manager: Cell::new(false),
         movements: Cell::new(false),
+        posting: RefCell::default(),
         write_flag: Cell::new(false),
+        filter: RefCell::default(),
     });
     let set = Rc::new_cyclic(|me| RecordSet {
         core,
@@ -886,6 +939,7 @@ impl RecordSet {
             return Ok(f);
         }
         let f = Filter::new(ex, &self.core)?;
+        *self.core.filter.borrow_mut() = Rc::downgrade(&f);
         self.state.borrow_mut().filter = Some(f.clone());
         Ok(f)
     }
@@ -946,6 +1000,10 @@ impl RecordSet {
         self.core.movements.get()
             || self.core.def().behavior.write_mode
                 == Some(crate::model::InfoRegWriteMode::RecorderSubordinate)
+    }
+
+    fn of_sequence(&self) -> bool {
+        self.core.def().kind == ObjKind::Sequence
     }
 
     fn place(&self, ex: &mut Execution, args: &[Arg], len: usize) -> CallResult<usize> {
@@ -1167,8 +1225,9 @@ impl HostObject for RecordSet {
                 let me: ObjRef = self.rc()?;
                 Ok(Value::Object(me))
             }
-            Some((false, "Записывать", _)) if self.by_recorder() => {
-                Ok(Value::Bool(self.core.write_flag.get()))
+            Some((false, "Записывать", _)) => Ok(Value::Bool(self.core.write_flag.get())),
+            Some((false, "Регистратор", _)) if self.of_sequence() => {
+                sequence::recorder(self)
             }
             _ => Err(self.refusal(&member_ru(ex, self.ty, m)).into()),
         }
@@ -1176,10 +1235,8 @@ impl HostObject for RecordSet {
 
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         match (member(ex, self.ty, m), v) {
-            (Some((false, "Записывать", _)), v) if self.by_recorder() => {
-                let on = crate::regread::as_flag(self.core.write_flag.get(), &v)
-                    .ok_or_else(|| self.refusal("Записывать: значение не Булево"))?;
-                self.core.write_flag.set(on);
+            (Some((false, "Записывать", _)), v) => {
+                crate::regread::assign_flag(&self.core.write_flag, &v);
                 Ok(())
             }
             (Some((false, "ЗаписьИсторииДанных", _)), _) => {
@@ -1253,10 +1310,15 @@ impl HostObject for RecordSet {
             Some((true, "Модифицированность", _)) => {
                 Ok(Value::Bool(self.core.modified.get()))
             }
+            Some((true, "Прочитать", _)) if self.of_sequence() => sequence::read(ex, self),
+            Some((true, "Записать", _)) if self.of_sequence() => {
+                sequence::write(ex, &self.rc()?, args)
+            }
             Some((true, "Прочитать", _)) => store::read(ex, self),
             Some((true, "Записать", _)) => {
                 self.refuse_changed_history_params()?;
-                store::write(ex, &self.rc()?, args)
+                let posting = self.core.posting.borrow().as_ref().is_some_and(|p| p.get());
+                store::write(ex, &self.rc()?, args, false, !posting)
             }
             Some((true, "Загрузить", _)) => store::load(ex, self, args),
             Some((_, ru, _)) => Err(self.refusal(ru).into()),

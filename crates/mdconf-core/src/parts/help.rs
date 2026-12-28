@@ -49,10 +49,25 @@ pub(crate) fn parse_help(t: &Node) -> R<Help> {
     Ok(h)
 }
 
+fn may_be_help(head: &[u8]) -> bool {
+    let Some(list) = head.strip_prefix(b"\xef\xbb\xbf{") else {
+        return false;
+    };
+    list.iter()
+        .find(|b| !b.is_ascii_whitespace() && **b != 0x0b)
+        .is_none_or(|b| *b == b'5')
+}
+
 fn find_named(e: &Entries, id: Guid, forget_others: bool) -> Option<(String, Option<Node>)> {
     for suf in 0..20 {
         let name = format!("{id}.{suf}");
         if !e.contains(&name) {
+            continue;
+        }
+        if let Some((inflated, stored)) = e.peek::<64>(&name)
+            && !may_be_help(&inflated)
+            && !may_be_help(&stored)
+        {
             continue;
         }
         let Ok(Some(d)) = e.get(&name) else { continue };

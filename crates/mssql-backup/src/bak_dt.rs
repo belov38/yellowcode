@@ -1,5 +1,5 @@
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     cmp::Ordering,
     fs::File,
     io::{BufWriter, Read, Seek, SeekFrom, Write},
@@ -17,11 +17,11 @@ use crate::{
     bak_catalog::{Catalog, CatalogIndex, DBO_SCHEMA_ID, TableName},
     bak_compressed::DamageProbe,
     bak_config_source::{self, Names, compare_names},
-    bak_direct::{self, Error},
+    bak_direct::{self, Error, Scope},
     bak_idle,
     bak_lob::{LobUnits, read_lob},
     bak_read::{self, PageReader},
-    bak_replay::Replayed,
+    bak_replay::{Limits as ReplayLimits, Replayed},
     bak_table::{Row, RowOptions, TableDef},
     bak_values::{SqlType, Value},
     config_cf::CfOptions,
@@ -61,10 +61,16 @@ pub fn convert_dt_direct(
     memory: &SqlMemory,
 ) -> Result<DirectDtReport, Error> {
     let probe = OnceCell::new();
-    let result = convert_dt(source, output, options, memory, &probe);
-    match probe.get() {
+    let replayed = Cell::new(false);
+    let result = convert_dt(source, output, options, memory, &probe, &replayed);
+    let result = match probe.get() {
         Some(probe) => bak_direct::with_damage(result, probe),
         None => result,
+    };
+    if replayed.get() {
+        result.map_err(Error::under_load)
+    } else {
+        result
     }
 }
 
@@ -74,6 +80,7 @@ fn convert_dt(
     options: DtOptions,
     memory: &SqlMemory,
     probe: &OnceCell<DamageProbe>,
+    busy: &Cell<bool>,
 ) -> Result<DirectDtReport, Error> {
     bak_direct::check_output(output)?;
     let staging_dir = bak_direct::parent(output);
@@ -88,8 +95,10 @@ fn convert_dt(
     })?;
     let damage = bak_direct::damage_probe(&file, source)?;
     let damage = probe.get_or_init(|| damage);
-    let direct = bak_idle::idle_options(CfOptions::default());
+    let mut direct = bak_idle::idle_options(CfOptions::default());
+    direct.replay = Some(ReplayLimits::within_memory(memory.budget));
     let mut opened = bak_direct::open_streams(file, container, file_bytes, &direct)?;
+    busy.set(opened.replay.is_some());
     let _laid = match &opened.replay {
         Some(replayed) => {
             let bytes = replayed
@@ -103,9 +112,12 @@ fn convert_dt(
                     .map_err(|_| {
                         Error::Scope(bak_direct::Scope::LogWindowLimit {
                             what: format!(
-                                "the {} pages the replay of the log laid ({} MiB) do not fit the memory budget; raise --memory-limit",
+                                "the {} pages the replay of the log laid ({} MiB) do not fit the memory budget; raise --memory-limit to about {}",
                                 replayed.report.laid_pages,
-                                bytes.div_ceil(1 << 20)
+                                bytes.div_ceil(1 << 20),
+                                crate::bak_need::as_limit(
+                                    bytes.saturating_mul(4).max(memory.budget.saturating_mul(2))
+                                )
                             ),
                         })
                     })?,
@@ -141,13 +153,13 @@ fn convert_dt(
     let refused = RefCell::new(None);
     let gated = match opened.gate(
         &direct,
-        bak_direct::gate_unless_damaged(damage, bak_idle::idle_gate(&refused)),
+        bak_direct::gate_unless_damaged(damage, true, bak_idle::idle_gate(&refused)),
     ) {
         Ok(gated) => gated,
         Err(Error::Gate(refusal)) => {
             return Err(match refused.into_inner() {
                 Some(scope) => Error::Scope(scope),
-                None => Error::Gate(refusal),
+                None => bak_direct::unfit_sums(damage, Error::Gate(refusal)),
             });
         }
         Err(other) => return Err(other),
@@ -201,6 +213,13 @@ pub fn sql_column(column: &crate::bak_values::ColumnDef) -> sql_catalog::SqlColu
         scale,
         nullable: column.nullable,
     }
+}
+
+fn not_replayed(what: String) -> Error {
+    Error::Scope(Scope::LogReplay {
+        code: "log_redo_mismatch",
+        what,
+    })
 }
 
 fn project(table: &TableDef, keep: &[usize]) -> Result<TableDef, Error> {
@@ -350,7 +369,7 @@ fn text_too_large(column: &str, len: Option<u64>) -> Error {
 fn scan_rows<S: bak_read::PageSource>(
     reader: &mut PageReader<S>,
     table: &TableDef,
-    slack: u64,
+    slack: Option<u64>,
     mut visit: impl FnMut(&mut PageReader<S>, &mut Lobs<'_>, Row) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let mut scan = table.scan_with(reader, RowOptions::default())?;
@@ -365,19 +384,20 @@ fn scan_rows<S: bak_read::PageSource>(
         visit(reader, &mut lobs, row)?;
     }
     if let Some(catalog) = table.catalog_row_count()
-        && catalog.abs_diff(read) > slack
+        && catalog.abs_diff(read) > slack.unwrap_or(0)
     {
-        return Err(inconsistent(&if slack == 0 {
-            format!(
-                "the table {} has {read} rows on its pages and {catalog} in the catalog",
-                table.name
-            )
-        } else {
-            format!(
-                "the table {} has {read} rows on its pages and {catalog} in the catalog, more than the {slack} rows the replayed log window changes",
-                table.name
-            )
-        }));
+        let name = &table.name;
+        return Err(match slack {
+            None => inconsistent(&format!(
+                "the table {name} has {read} rows on its pages and {catalog} in the catalog"
+            )),
+            Some(0) => not_replayed(format!(
+                "the table {name} has {read} rows on its pages after the replay, and {catalog} by the catalog and the log"
+            )),
+            Some(slack) => not_replayed(format!(
+                "the table {name} has {read} rows on its pages after the replay and {catalog} in the catalog, more than the {slack} rows the replayed log window changes"
+            )),
+        });
     }
     Ok(read)
 }
@@ -466,11 +486,25 @@ struct Tables<'a> {
 }
 
 impl Tables<'_> {
-    fn slack(&self, table: &TableDef) -> u64 {
-        self.replay.map_or(0, |replayed| replayed.row_slack(table))
+    fn slack(&self, table: &TableDef) -> Option<u64> {
+        self.replay.map(|replayed| replayed.row_slack(table))
     }
 
     fn table(&self, name: &str) -> Result<TableDef, Error> {
+        let table = self.found(name)?;
+        let over = self.replay.map_or(0, |replayed| replayed.rows_over(&table));
+        let Some(rows) = table.catalog_row_count().filter(|_| over != 0) else {
+            return Ok(table);
+        };
+        let rows = rows.checked_add_signed(over).ok_or_else(|| {
+            not_replayed(format!(
+                "the log takes more rows off the table {name} than the catalog says it has"
+            ))
+        })?;
+        Ok(table.with_catalog_row_count(Some(rows)))
+    }
+
+    fn found(&self, name: &str) -> Result<TableDef, Error> {
         match self.index.table(name) {
             Ok(table) => Ok(table),
             Err(bak_read::Error::NotFound { .. } | bak_read::Error::Unsupported(_))
@@ -957,7 +991,7 @@ impl<S: bak_read::PageSource + Send> DtSource for BackupSource<'_, S> {
         self.step(|source| {
             let table = source.table("BINARYDATA")?;
             match table.catalog_row_count() {
-                Some(rows) if rows > 0 && source.tables.slack(&table) == 0 => Ok(rows),
+                Some(rows) if rows > 0 && source.tables.slack(&table).unwrap_or(0) == 0 => Ok(rows),
                 _ => source.count_rows("BINARYDATA"),
             }
         })

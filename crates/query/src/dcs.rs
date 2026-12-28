@@ -105,3 +105,53 @@ fn columns_off(
     out.resize(n, false);
     out
 }
+
+pub fn closed_columns(
+    ex: &mut Execution,
+    query: &Value,
+    text: &str,
+) -> Option<CallResult<Vec<(String, bool)>>> {
+    let q = query.as_object()?.as_any().downcast_ref::<Query>()?;
+    let provider = q.provider();
+    Some(crate::manager::with_host(ex, &*provider, |ex, host| {
+        closed(ex, host, text)
+    }))
+}
+
+fn closed(ex: &mut Execution, host: &dyn QueryHost, text: &str) -> CallResult<Vec<(String, bool)>> {
+    use query_ir::sema::TempOut;
+    use query_ir::tir::StmtKind;
+    let schema = host.schema();
+    let compile = |ex: &Execution, e| errors::batch_error(ex, text, BatchError::Compile(e));
+    let batch =
+        query_ir::compile_batch(text, ParseMode::Dcs, schema).map_err(|e| compile(ex, e))?;
+    let stmts = query_ir::analyze_batch_static(&batch, text, schema, &NoTempTables)
+        .map_err(|e| compile(ex, e))?;
+    let answer = query_exec::batch::answering(&batch.stmts);
+    let mut lineage = Lineage::of_steps();
+    let mut out = Vec::new();
+    for (i, st) in stmts.iter().enumerate() {
+        let StmtKind::Query(q) = &st.typed.kind else {
+            continue;
+        };
+        match &st.temp_out {
+            Some(TempOut::Put(t)) => lineage.put(&t.name, q),
+            Some(TempOut::Add(name)) => lineage.add(name, q),
+            None => {}
+        }
+        if i != answer || st.temp_out.is_some() {
+            continue;
+        }
+        let sources = lineage.last_part(q);
+        for (k, c) in st.columns.iter().enumerate() {
+            let fields = sources.get(k).map(Vec::as_slice).unwrap_or_default();
+            let closed = c.nested.is_some()
+                || host
+                    .source_fields_closed(ex, fields)
+                    .into_iter()
+                    .any(|closed| closed);
+            out.push((c.name.clone(), closed));
+        }
+    }
+    Ok(out)
+}

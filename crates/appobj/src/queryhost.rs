@@ -1,4 +1,5 @@
 mod call;
+mod closed_fields;
 mod fo_fields;
 mod presentation;
 pub use call::CallQueryProvider;

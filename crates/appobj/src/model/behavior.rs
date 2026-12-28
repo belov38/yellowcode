@@ -97,6 +97,10 @@ pub struct Behavior {
     pub post_in_privileged_mode: bool,
     pub unpost_in_privileged_mode: bool,
     pub sequences: Vec<Uuid16>,
+    pub sequence_auto_fill: bool,
+    pub bounded_sequences: Vec<Uuid16>,
+    pub moves_back: bool,
+    pub move_boundary: bool,
     pub write_mode: Option<InfoRegWriteMode>,
     pub periodicity: Option<Periodicity>,
     pub slice_totals: [bool; 2],
@@ -141,6 +145,10 @@ impl Default for Behavior {
             post_in_privileged_mode: true,
             unpost_in_privileged_mode: true,
             sequences: Vec::new(),
+            sequence_auto_fill: true,
+            bounded_sequences: Vec::new(),
+            moves_back: false,
+            move_boundary: true,
             write_mode: None,
             periodicity: None,
             slice_totals: [false; 2],
@@ -388,6 +396,24 @@ pub(crate) fn parse<'a>(
     b.post_in_privileged_mode = flag(o, "PostInPrivilegedMode").unwrap_or(true);
     b.unpost_in_privileged_mode = flag(o, "UnpostInPrivilegedMode").unwrap_or(true);
     match kind {
+        ObjKind::Document => {
+            b.sequence_auto_fill = choice(
+                o,
+                "SequenceFilling",
+                &[("AutoFill", true), ("AutoFillOff", false)],
+                true,
+                unknown,
+            );
+        }
+        ObjKind::Sequence => {
+            b.move_boundary = choice(
+                o,
+                "MoveBoundaryOnPosting",
+                &[("Move", true), ("DontMove", false)],
+                true,
+                unknown,
+            );
+        }
         ObjKind::InformationRegister => {
             b.write_mode = Some(choice(
                 o,

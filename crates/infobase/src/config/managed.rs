@@ -1,4 +1,4 @@
-use super::v8time_of;
+use super::{updates, v8time_of};
 use crate::raw::managed::{append, column, folder_data_len, partno};
 use crate::{Error, Result};
 use mdconf::EntryMeta;
@@ -57,6 +57,37 @@ struct Index {
     by_name: Vec<usize>,
 }
 
+impl Index {
+    fn placed(
+        self,
+        files: Vec<config_rows::dynamic_update::Placed>,
+    ) -> std::result::Result<Self, &'static str> {
+        const LOST: &str = "a file of a dynamic update";
+        let mut old: Vec<Option<StoredEntry>> = self.stored.into_iter().map(Some).collect();
+        let mut metadata = Vec::with_capacity(files.len());
+        let mut stored = Vec::with_capacity(files.len());
+        for file in files {
+            let mut meta = self.metadata.get(file.meta).ok_or(LOST)?.clone();
+            meta.mtime = self.metadata.get(file.data).ok_or(LOST)?.mtime;
+            if let Some(name) = file.name {
+                meta.name = name;
+            }
+            metadata.push(meta);
+            stored.push(old.get_mut(file.data).and_then(Option::take).ok_or(LOST)?);
+        }
+        let mut by_name: Vec<usize> = (0..metadata.len()).collect();
+        by_name.sort_unstable_by(|&first, &second| {
+            let name = |at: usize| metadata.get(at).map(|m: &EntryMeta| m.name.as_str());
+            name(first).cmp(&name(second))
+        });
+        Ok(Self {
+            metadata,
+            stored,
+            by_name,
+        })
+    }
+}
+
 pub struct ManagedConfigTxnSource<'a> {
     table: TableRead<'a>,
     index: Charged<Index>,
@@ -79,6 +110,34 @@ impl<'a> ManagedConfigTxnSource<'a> {
         budget: &'a MemoryBudget,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
+        let source = Self::index_checked(txn, name, budget, check)?;
+        if updates::is_config(name) {
+            source.updated(check)
+        } else {
+            Ok(source)
+        }
+    }
+
+    pub(crate) fn read_or_stored(
+        txn: &'a ReadTxn,
+        name: &str,
+        budget: &'a MemoryBudget,
+    ) -> Result<(Self, Option<String>)> {
+        match Self::read_in(txn, name, budget) {
+            Err(Error::DynamicUpdate(why)) => Ok((
+                Self::index_checked(txn, name, budget, &|| Ok(()))?,
+                Some(why),
+            )),
+            other => other.map(|source| (source, None)),
+        }
+    }
+
+    fn index_checked(
+        txn: &'a ReadTxn,
+        name: &str,
+        budget: &'a MemoryBudget,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
         check()?;
         if !txn
             .memory_budget()
@@ -94,6 +153,60 @@ impl<'a> ManagedConfigTxnSource<'a> {
         let data_column = column(&table, "BINARYDATA")?;
         let rows = collect_rows(&table, budget, check)?;
         let index = build_index(rows, budget, check)?;
+        Ok(Self {
+            table,
+            index,
+            budget,
+            data_column,
+        })
+    }
+
+    fn updated(self, check: &dyn Fn() -> Result<()>) -> Result<Self> {
+        if self.entry(updates::MARKER_NAME)?.is_none() {
+            return Ok(self);
+        }
+        let entries = self.index.metadata.len();
+        let names: usize = self.index.metadata.iter().map(|m| m.name.len()).sum();
+        let plan_bytes = names
+            .checked_mul(6)
+            .and_then(|n| entries.checked_mul(1024)?.checked_add(n))
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or(BudgetError::Overflow)?;
+        let _plan = self
+            .budget
+            .try_reserve(Category::Metadata, plan_bytes)
+            .map_err(BudgetError::from)?;
+        let files = {
+            let mut described = Vec::with_capacity(entries);
+            for (meta, stored) in self.index.metadata.iter().zip(&self.index.stored) {
+                described.push(updates::Entry {
+                    name: &meta.name,
+                    parts: stored.parts.len(),
+                    stored_size: u64::try_from(stored.total()?).unwrap_or(u64::MAX),
+                });
+            }
+            updates::updated(&described, &mut |at| {
+                let name = described
+                    .get(at)
+                    .map(|entry| entry.name)
+                    .ok_or_else(|| bad("invalid CONFIG entry index"))?;
+                self.read_data_checked(name, None, check)?
+                    .map(|bytes| bytes.to_vec())
+                    .ok_or_else(|| bad("a file of a dynamic update vanished"))
+            })?
+        };
+        let Some(files) = files else {
+            return Ok(self);
+        };
+        let Self {
+            table,
+            index,
+            budget,
+            data_column,
+        } = self;
+        let index = index
+            .try_map(|index| index.placed(files))
+            .map_err(|error| bad(*error))?;
         Ok(Self {
             table,
             index,
@@ -415,6 +528,7 @@ fn recoverable_content_error(error: &Error) -> bool {
         | Error::SchemaPin(_)
         | Error::Sealed(_)
         | Error::Store(_)
+        | Error::DynamicUpdate(_)
         | Error::Unsupported(_)
         | Error::UnsupportedStatic(_)
         | Error::WriterBusy => false,

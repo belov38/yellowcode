@@ -149,6 +149,15 @@ impl VtKey {
         let print = u64::try_from(self.print.len()).unwrap_or(u64::MAX);
         print.saturating_mul(2).saturating_add(KEY_MIN_BYTES)
     }
+
+    pub(crate) fn is_kept(&self, cx: &Cx<'_>) -> bool {
+        if cx.observation.is_some() {
+            return false;
+        }
+        (cx.src.vt_cache())
+            .and_then(|view| view.cache?.get(self, view.epoch))
+            .is_some()
+    }
 }
 
 #[derive(PartialEq)]
@@ -196,6 +205,7 @@ enum VtPlan {
     RegisterRows {
         chart: Option<Box<VtPlan>>,
         step: Box<RegisterRowsL>,
+        totals: bool,
     },
 }
 
@@ -243,6 +253,13 @@ pub(crate) fn key(p: &Plan) -> Option<VtKey> {
             input: Box::new(plan),
             exprs: owned_all(exprs)?,
         },
+    })
+}
+
+pub(crate) fn key_below(p: &Plan) -> Option<VtKey> {
+    key(p).or_else(|| match p {
+        Plan::Filter { input, .. } | Plan::Project { input, .. } => key_below(input),
+        _ => None,
     })
 }
 
@@ -328,6 +345,7 @@ fn owned_rows(p: &Plan) -> Option<VtPlan> {
         Plan::RegisterRows {
             chart,
             step,
+            totals,
             observation: None,
         } => {
             let step = owned_step(step)?;
@@ -337,6 +355,7 @@ fn owned_rows(p: &Plan) -> Option<VtPlan> {
                     None => None,
                 },
                 step: Box::new(step),
+                totals: *totals,
             }
         }
         _ => return None,
@@ -658,7 +677,9 @@ impl<'a> Op<'a> for CachedVt<'a> {
                     None => {
                         if let Some(r) = record.take() {
                             cx.mem.shrink(r.bytes);
-                            if let Some(key) = self.key.take() {
+                            if !cx.totals_refused
+                                && let Some(key) = self.key.take()
+                            {
                                 r.cache.put(key, r.epoch, r.rows, r.bytes);
                             }
                         }

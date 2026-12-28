@@ -25,7 +25,12 @@ pub fn condition_sexpr(c: &AccessCondition) -> String {
     with_deep_stack(c.max_depth, || {
         let mut w = W::default();
         match &c.form {
-            AccessForm::Short { cond, .. } => w.list("where", |w| w.expr(cond)),
+            AccessForm::Short { alias, cond, .. } => w.list("where", |w| {
+                if let Some(alias) = alias {
+                    w.atom(&alias.text);
+                }
+                w.expr(cond);
+            }),
             AccessForm::Full {
                 alias,
                 from,
@@ -57,7 +62,10 @@ pub fn condition_text(c: &AccessCondition) -> String {
     with_deep_stack(c.max_depth, || {
         let mut t = T::default();
         match &c.form {
-            AccessForm::Short { cond, .. } => {
+            AccessForm::Short { alias, cond, .. } => {
+                if let Some(alias) = alias {
+                    t.tok(&alias.text);
+                }
                 t.kw(Kw::Where);
                 t.expr(cond);
             }

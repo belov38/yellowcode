@@ -40,6 +40,7 @@ pub struct FormSpec {
     compat: u32,
     cfg: std::sync::Arc<md_model::Configuration>,
     command_actions: Vec<(String, String)>,
+    command_ids: Vec<(String, usize)>,
     command_pictures: Vec<(String, String)>,
     pub(crate) described_appearance: Option<String>,
     no_auto_time: bool,
@@ -75,6 +76,7 @@ pub struct FormSpec {
     field_types: Vec<(String, FieldType)>,
     wide_types: Vec<(String, Rc<WideType>)>,
     fill_attrs: Vec<FormFillAttr>,
+    pub(crate) read_only: bool,
     auto_fill_check: bool,
     command_bar_location: Option<String>,
 }
@@ -430,6 +432,25 @@ fn command_actions(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn command_ids(text: &str) -> Vec<(String, usize)> {
+    let Ok(doc) = xml_tree::parse(text) else {
+        return Vec::new();
+    };
+    doc.descendants()
+        .filter(|n| {
+            n.tag_name().name() == "Command"
+                && n.parent()
+                    .is_some_and(|p| p.tag_name().name() == "Commands")
+        })
+        .filter_map(|c| {
+            Some((
+                c.attribute("name")?.to_string(),
+                c.attribute("id")?.parse().ok()?,
+            ))
+        })
+        .collect()
+}
+
 fn command_pictures(text: &str) -> Vec<(String, String)> {
     let Ok(doc) = xml_tree::parse(text) else {
         return Vec::new();
@@ -516,9 +537,32 @@ fn list_queries(text: &str) -> Vec<ListSpec> {
                 order: part_id("order"),
                 appearance: part_id("conditionalAppearance"),
                 items: items_id,
+                given: list.map(given_parts).unwrap_or_default(),
             },
         });
     }
+    out
+}
+
+fn given_parts(settings: roxmltree::Node) -> String {
+    let parts: Vec<_> = (settings.children())
+        .filter(|c| matches!(c.tag_name().name(), "filter" | "order"))
+        .collect();
+    let Some(first) = parts.first() else {
+        return String::new();
+    };
+    let mut out =
+        String::from("<Settings xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\"");
+    for ns in first.namespaces() {
+        if let Some(p) = ns.name().filter(|p| *p != "xml") {
+            out.push_str(&format!(" xmlns:{p}=\"{}\"", ns.uri()));
+        }
+    }
+    out.push('>');
+    for p in parts {
+        out.push_str(&p.document().input_text()[p.range()]);
+    }
+    out.push_str("</Settings>");
     out
 }
 
@@ -564,6 +608,22 @@ pub struct OpenParams {
     pub key: Option<Value>,
     pub params: Vec<(String, Value)>,
     pub uuid: Option<String>,
+    pub read_only: bool,
+    pub posted_read_only: bool,
+}
+
+fn close_posted(form: &ServerFormObject, params: &OpenParams, main: Option<&str>) {
+    let posted = || {
+        let data = form.attribute(main?)?;
+        let data = data
+            .as_object()?
+            .as_any()
+            .downcast_ref::<data::FormStruct>()?;
+        data.field("Проведен").or_else(|| data.field("Posted"))
+    };
+    if params.posted_read_only && matches!(posted(), Some(Value::Bool(true))) {
+        form.set_read_only(true);
+    }
 }
 
 pub enum OpenOutcome {
@@ -571,15 +631,65 @@ pub enum OpenOutcome {
     Cancelled,
 }
 
+struct FormHooks {
+    module_name: String,
+    safe: Vec<bool>,
+    over: Result<Vec<(u32, bsl_vm::intercept::Interceptor)>, String>,
+}
+
+impl FormHooks {
+    fn of(spec: &FormSpec) -> Self {
+        FormHooks {
+            module_name: spec.module_name.clone(),
+            safe: spec.ext_safe.clone(),
+            over: spec.ext_hooks.clone(),
+        }
+    }
+
+    fn attach(
+        &self,
+        ex: &mut Execution,
+        inst: Option<&ModuleInstanceRef>,
+        ext: &[ModuleInstanceRef],
+    ) -> Result<(), Exception> {
+        let Some(inst) = inst else {
+            return Ok(());
+        };
+        let refuse = |why: &str| {
+            bsl_vm::HostError::not_implemented(
+                "Перехват расширения",
+                &format!("{}: {why}", self.module_name),
+            )
+        };
+        let hooks = match &self.over {
+            Ok(hooks) if hooks.is_empty() => return Ok(()),
+            Ok(hooks) => hooks,
+            Err(why) => return Err(ex.error(refuse(why))),
+        };
+        let layers = ext
+            .iter()
+            .zip(&self.safe)
+            .map(|(inst, &safe)| bsl_vm::intercept::Layer {
+                inst: inst.clone(),
+                safe,
+            })
+            .collect();
+        inst.attach_layers(layers, hooks)
+            .map_err(|e| ex.error(refuse(&e.to_string())))
+    }
+}
+
 pub struct ServerForm {
     pub form: Rc<ServerFormObject>,
-    instance: Option<ModuleInstanceRef>,
-    ext_instances: Vec<ModuleInstanceRef>,
+    instance: std::cell::RefCell<Option<ModuleInstanceRef>>,
+    ext_instances: std::cell::RefCell<Vec<ModuleInstanceRef>>,
+    hooks: Box<FormHooks>,
     fill_attrs: Vec<FormFillAttr>,
     auto_fill_check: bool,
     pub(crate) compat: u32,
     pub(crate) cfg: std::sync::Arc<md_model::Configuration>,
     pub(crate) list_columns: std::cell::RefCell<Vec<ListColumn>>,
+    nodes: std::cell::RefCell<std::collections::HashMap<String, String>>,
 }
 
 pub(crate) struct ListColumn {
@@ -956,10 +1066,14 @@ impl FormSpec {
             compat: crate::proto::session::compat_code(&app.model().config),
             cfg: list_cfg,
             command_actions: command_actions(text),
+            command_ids: command_ids(text),
             command_pictures: command_pictures(text),
             section_titles,
             column_titles: column_titles(text),
             described_appearance: crate::proto::appearance::described_settings(text),
+            read_only: crate::proto::elements::form_top_props(text)
+                .iter()
+                .any(|(k, v)| k == "ReadOnly" && v == "true"),
             no_auto_time: crate::proto::elements::form_top_props(text)
                 .iter()
                 .any(|(k, v)| k == "AutoTime" && v == "DontUse"),
@@ -1266,15 +1380,18 @@ fn report_extension(
             variant_presentation,
             variant_attr: spec.variant_appearance.clone(),
             main: main.to_string(),
+            object: object.clone(),
             user_settings_key: saved_user,
             user_settings_presentation: String::new(),
             variant_modified: false,
             user_settings_modified: false,
+            user_settings_unread: false,
             form_type: next(),
             view_mode: next(),
             auto_show: next(),
             view_application: next(),
             quick_items: None,
+            broken: false,
         },
         mirrored,
     ))
@@ -1608,7 +1725,7 @@ fn report_after_create(
         };
         let (settings, presentation, _) =
             crate::proto::report_form::variant_settings(ex, &variants, &attr, &full, &key)
-                .map_err(|e| refuse(ex, &format!("{e:?}")))?;
+                .map_err(|e| refuse(ex, &e.told()))?;
         if let Some(r) = form.report_state().as_mut() {
             r.variant_key = Value::from(key.as_str());
         }
@@ -1815,20 +1932,40 @@ fn report_after_create(
             )?;
             return Ok(());
         }
+        let vkey = form.report_state().as_ref().map(|r| r.variant_key.clone());
+        let vkey = val_str(ex, &vkey.unwrap_or(Value::Undefined));
+        let last = last_user_settings(ex, &full, &vkey, &form.purpose())?;
+        if let LastSettings::Unread(why) = &last {
+            unread_settings(ex, &full, &vkey, why)?;
+            if let Some(r) = form.report_state().as_mut() {
+                r.user_settings_unread = true;
+            }
+        }
         for _ in 0..if reset { 2 } else { 1 } {
-            let user = ex.get_member(&comp, "ПользовательскиеНастройки")?;
+            let (user, standard) = match &last {
+                LastSettings::Read(v) => (v.clone(), false),
+                _ => (ex.get_member(&comp, "ПользовательскиеНастройки")?, true),
+            };
             fire(
                 ex,
                 "BeforeLoadUserSettingsAtServer",
-                vec![user.clone(), Value::Bool(true)],
+                vec![user.clone(), Value::Bool(standard)],
             )?;
+            if !standard {
+                ex.call_method(
+                    &comp,
+                    "ЗагрузитьПользовательскиеНастройки",
+                    &mut [Arg::Val(user.clone())],
+                    false,
+                )?;
+            }
             if let Some(r) = form.report_state().as_mut() {
                 r.user_settings_modified = false;
             }
             fire(
                 ex,
                 "OnLoadUserSettingsAtServer",
-                vec![user, Value::Bool(true)],
+                vec![user, Value::Bool(standard)],
             )?;
             fire(
                 ex,
@@ -1838,6 +1975,59 @@ fn report_after_create(
         }
     }
     Ok(())
+}
+
+pub(crate) enum LastSettings {
+    None,
+    Read(Value),
+    Unread(String),
+}
+
+pub(crate) fn unread_settings(
+    ex: &mut Execution,
+    report: &str,
+    variant: &str,
+    why: &str,
+) -> Result<(), Exception> {
+    eprintln!(
+        "yellowcode: warning: {report}/{variant}: the last settings of the user are not read and stay as they are: {why}"
+    );
+    let text = "Сохраненные настройки отчета не прочитаны, показаны стандартные. Прежние настройки не изменены.";
+    ex.call_global("Сообщить", &mut [Arg::Val(Value::from(text))])?;
+    Ok(())
+}
+
+pub(crate) fn last_settings_key(report: &str, variant: &str, purpose: &str) -> String {
+    let purpose = match purpose {
+        "" => String::new(),
+        p => format!("/{p}"),
+    };
+    format!("{report}/{variant}{purpose}/ТекущиеПользовательскиеНастройки")
+}
+
+pub(crate) fn last_user_settings(
+    ex: &mut Execution,
+    report: &str,
+    variant: &str,
+    purpose: &str,
+) -> Result<LastSettings, Exception> {
+    let storage = ex.global_property("ХранилищеСистемныхНастроек")?;
+    let key = last_settings_key(report, variant, purpose);
+    let loaded = ex.call_method(
+        &storage,
+        "Загрузить",
+        &mut [
+            Arg::Val(Value::from(key.as_str())),
+            Arg::Val(Value::from("")),
+        ],
+        true,
+    );
+    Ok(match loaded {
+        Ok(v) if dcs_objects::is_user_settings(&v) => LastSettings::Read(v),
+        Ok(Value::Undefined) => LastSettings::None,
+        Ok(_) => LastSettings::Unread("a value of another type".into()),
+        Err(e) => LastSettings::Unread(crate::proto::exc_text(&e)),
+    })
 }
 
 fn manager(ex: &mut Execution, kind: ObjKind, name: &str) -> Result<Value, Exception> {
@@ -1944,12 +2134,7 @@ pub(crate) struct FieldType {
     nonnegative: bool,
 }
 
-fn field_types(
-    cfg: &md_model::Configuration,
-    text: &str,
-    desc: &form_model::FormDesc,
-    additional: &[(String, String, TypeDesc)],
-) -> Vec<(String, FieldType)> {
+pub(crate) fn field_qualifiers(text: &str) -> std::collections::HashMap<String, (bool, bool)> {
     let mut described: std::collections::HashMap<String, (bool, bool)> = Default::default();
     if let Ok(doc) = xml_tree::parse(text) {
         for q in doc.descendants() {
@@ -1975,6 +2160,16 @@ fn field_types(
             }
         }
     }
+    described
+}
+
+fn field_types(
+    cfg: &md_model::Configuration,
+    text: &str,
+    desc: &form_model::FormDesc,
+    additional: &[(String, String, TypeDesc)],
+) -> Vec<(String, FieldType)> {
+    let described = field_qualifiers(text);
     let columns = desc.attributes.iter().flat_map(|a| {
         (a.columns.iter()).map(move |c| (format!("{}.{}", a.name, c.name), c.ty.clone()))
     });
@@ -2696,7 +2891,14 @@ pub(crate) fn call_handler(
         return Ok(values);
     };
     let n = method.params.len();
-    let places: Vec<Place> = values.into_iter().take(n).map(Place::temp).collect();
+    let given = values.len().min(n);
+    let missing = (method.params.iter().skip(given))
+        .take_while(|p| p.default.is_none())
+        .count();
+    let places: Vec<Place> = (values.into_iter().take(n))
+        .chain(std::iter::repeat_n(Value::Undefined, missing))
+        .map(Place::temp)
+        .collect();
     let mut args: Vec<Arg> = places.iter().cloned().map(Arg::Place).collect();
     ex.call(inst, handler, &mut args)?;
     Ok(places
@@ -3167,6 +3369,7 @@ pub fn open_on_server(
     let commands = Value::Object(crate::commands::form_commands(
         ex,
         &described,
+        &spec.command_ids,
         &spec.command_pictures,
     )?);
     let title = spec.desc.title.as_ref().and_then(|t| t.any()).unwrap_or("");
@@ -3343,8 +3546,34 @@ pub fn open_on_server(
             })
             .collect(),
     );
+    if spec.read_only {
+        form.set_read_only_known(true);
+    }
+    if let Some((_, v)) = params
+        .params
+        .iter()
+        .filter(|(_, v)| !matches!(v, Value::Undefined))
+        .find(|(n, _)| crate::names::same(n, "ТолькоПросмотр") || crate::names::same(n, "ReadOnly"))
+    {
+        let on = crate::items::boolean_value(ex, v).map_err(|e| match e {
+            bsl_vm::CallError::Exc(e) => e,
+            bsl_vm::CallError::Host(h) => ex.error(h),
+        })?;
+        form.set_read_only(on);
+    }
+    if params.read_only {
+        form.set_read_only(true);
+    }
+    let has_key = params
+        .key
+        .as_ref()
+        .is_some_and(|k| !matches!(k, Value::Undefined));
     if spec.module.is_none() && spec.ext_modules.is_empty() {
+        close_posted(&form, params, main.map(|m| m.name.as_str()));
         load_data_settings(ex, spec, &form, None)?;
+        if !has_key && let Some(m) = main {
+            date_new_document(ex, spec, &form, m)?;
+        }
         if let Some(m) = main
             && let Some(report) =
                 m.ty.types
@@ -3358,9 +3587,11 @@ pub fn open_on_server(
             compat: spec.compat,
             cfg: spec.cfg.clone(),
             list_columns: std::cell::RefCell::new(Vec::new()),
+            nodes: Default::default(),
             form,
-            instance: None,
-            ext_instances: Vec::new(),
+            instance: Default::default(),
+            ext_instances: Default::default(),
+            hooks: Box::new(FormHooks::of(spec)),
             fill_attrs: spec.fill_attrs.clone(),
             auto_fill_check: spec.auto_fill_check,
         }));
@@ -3373,41 +3604,14 @@ pub fn open_on_server(
     for em in &spec.ext_modules {
         ext_instances.push(ex.instantiate(em, ModuleContext::Form(form.clone()))?);
     }
-    if let Some(inst) = &inst {
-        let refuse = |why: &str| {
-            bsl_vm::HostError::not_implemented(
-                "Перехват расширения",
-                &format!("{}: {why}", spec.module_name),
-            )
-        };
-        match &spec.ext_hooks {
-            Ok(hooks) if hooks.is_empty() => {}
-            Ok(hooks) => {
-                let over = ext_instances
-                    .iter()
-                    .zip(&spec.ext_safe)
-                    .map(|(inst, &safe)| bsl_vm::intercept::Layer {
-                        inst: inst.clone(),
-                        safe,
-                    })
-                    .collect();
-                if let Err(e) = inst.attach_layers(over, hooks) {
-                    return Err(ex.error(refuse(&e.to_string())));
-                }
-            }
-            Err(why) => return Err(ex.error(refuse(why))),
-        }
-    }
+    let hooks = Box::new(FormHooks::of(spec));
+    hooks.attach(ex, inst.as_ref(), &ext_instances)?;
     let _running = RunningGuard::enter(&form, inst.clone(), ext_instances.clone());
     let is_record_set_main = main.is_some_and(|m| {
         matches!(m.ty.kind(), form_model::TypeKind::Other(t) if matches!(applied(&t), Some((_, "RecordSet", _))))
     });
     seed_empty_states(&form, &spec.desc.items);
-    let existing = is_record_set_main
-        || params
-            .key
-            .as_ref()
-            .is_some_and(|k| !matches!(k, Value::Undefined));
+    let existing = is_record_set_main || has_key;
     if existing
         && (form.handler("OnReadAtServer").is_some()
             || spec
@@ -3430,6 +3634,7 @@ pub fn open_on_server(
             false,
         )?;
     }
+    close_posted(&form, params, main.map(|m| m.name.as_str()));
     form.count_operations_from_here();
     let create_out = run_event_onion(
         ex,
@@ -3464,9 +3669,11 @@ pub fn open_on_server(
         compat: spec.compat,
         cfg: spec.cfg.clone(),
         list_columns: std::cell::RefCell::new(Vec::new()),
+        nodes: Default::default(),
         form,
-        instance: inst,
-        ext_instances,
+        instance: std::cell::RefCell::new(inst),
+        ext_instances: std::cell::RefCell::new(ext_instances),
+        hooks,
         fill_attrs: spec.fill_attrs.clone(),
         auto_fill_check: spec.auto_fill_check,
     }))
@@ -3664,6 +3871,7 @@ pub enum WriteOutcome {
 pub struct WriteEvents<'a> {
     pub events: &'a [(String, String)],
     pub command: bool,
+    pub posting: PostingAsked,
 }
 
 impl WriteEvents<'_> {
@@ -3713,37 +3921,135 @@ pub(crate) fn mode_of_write<'a>(
     Ok(if again { "Posting" } else { mode })
 }
 
-fn timed_now(
+fn auto_time(
+    auto: crate::form::AutoTime,
+    day: bsl_prim::BslDate,
+    now: bsl_prim::BslDate,
+    documents: Option<(bsl_prim::BslDate, bsl_prim::BslDate)>,
+) -> Option<bsl_prim::BslDate> {
+    use crate::form::AutoTime;
+    let at = |date: bsl_prim::BslDate, n: i64| date.add_seconds(&bsl_prim::Number::from_i64(n));
+    let today = now >= day && now < at(day, 86_400);
+    let before = match auto {
+        AutoTime::DontUse => return None,
+        AutoTime::CurrentOrFirst | AutoTime::CurrentOrLast if today => return Some(now),
+        AutoTime::First | AutoTime::CurrentOrFirst => true,
+        AutoTime::Last | AutoTime::CurrentOrLast => false,
+    };
+    match documents {
+        None if today => None,
+        None => Some(at(day, 43_200)),
+        Some((first, _)) if before && today && first > now => Some(now),
+        Some((first, _)) if before => Some(at(first, -1).max(day)),
+        Some((_, last)) => {
+            let next = at(last, 1).min(at(day, 86_399));
+            Some(if today { next.max(now) } else { next })
+        }
+    }
+}
+
+fn documents_of_day(
+    ex: &mut Execution,
+    object: &Value,
+    kind: &str,
+    day: bsl_prim::BslDate,
+) -> Result<Option<(bsl_prim::BslDate, bsl_prim::BslDate)>, Exception> {
+    let journals = appobj::journal::journals_of(object);
+    let sources: Vec<String> = if journals.is_empty() {
+        vec![format!("Документ.{kind}")]
+    } else {
+        (journals.iter().map(|j| format!("ЖурналДокументов.{j}"))).collect()
+    };
+    let mut found: Option<(bsl_prim::BslDate, bsl_prim::BslDate)> = None;
+    for source in sources {
+        if let Some((first, last)) = ex.privileged(|ex| dates_of_day(ex, &source, day))? {
+            found = Some(found.map_or((first, last), |(a, b)| (a.min(first), b.max(last))));
+        }
+    }
+    Ok(found)
+}
+
+fn dates_of_day(
+    ex: &mut Execution,
+    source: &str,
+    day: bsl_prim::BslDate,
+) -> Result<Option<(bsl_prim::BslDate, bsl_prim::BslDate)>, Exception> {
+    let text = format!(
+        "ВЫБРАТЬ МИНИМУМ(Т.Дата) КАК Первая, МАКСИМУМ(Т.Дата) КАК Последняя ИЗ {source} КАК Т \
+ГДЕ Т.Дата МЕЖДУ &Начало И &Конец"
+    );
+    let query = ex.construct_by_name("Запрос", &mut [Arg::Val(Value::from(text.as_str()))])?;
+    let end = day.add_seconds(&bsl_prim::Number::from_i64(86_399));
+    for (name, date) in [("Начало", day), ("Конец", end)] {
+        let mut args = [Arg::Val(Value::from(name)), Arg::Val(Value::Date(date))];
+        ex.call_method(&query, "УстановитьПараметр", &mut args, false)?;
+    }
+    let result = ex.call_method(&query, "Выполнить", &mut [], true)?;
+    let rows = ex.call_method(&result, "Выбрать", &mut [], true)?;
+    if !matches!(
+        ex.call_method(&rows, "Следующий", &mut [], true)?,
+        Value::Bool(true)
+    ) {
+        return Ok(None);
+    }
+    Ok(
+        match (
+            ex.get_member(&rows, "Первая")?,
+            ex.get_member(&rows, "Последняя")?,
+        ) {
+            (Value::Date(first), Value::Date(last)) => Some((first, last)),
+            _ => None,
+        },
+    )
+}
+
+fn timed_by_form(
     ex: &mut Execution,
     form: &crate::form::ServerFormObject,
     object: &Value,
 ) -> Result<(), Exception> {
-    if !form.document_form().times_today {
-        return Ok(());
-    }
-    if !matches!(
-        ex.call_method(object, "ЭтоНовый", &mut [], true)?,
-        Value::Bool(true)
-    ) {
-        return Ok(());
-    }
-    let now = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
-    let day = ex.call_global("НачалоДня", &mut [Arg::Val(now.clone())])?;
-    if let (Value::Date(date), Value::Date(day)) = (ex.get_member(object, "Дата")?, day)
-        && date == day
+    use crate::form::AutoTime;
+    let auto = form.document_form().auto_time;
+    if auto == AutoTime::DontUse
+        || !matches!(
+            ex.call_method(object, "ЭтоНовый", &mut [], true)?,
+            Value::Bool(true)
+        )
     {
-        if form.document_form().before_first {
-            return Err(ex.error(bsl_vm::HostError::not_implemented(
-                crate::form::FORM,
-                "Записать (АвтоВремя Первым, документ начала сегодняшнего дня)",
-            )));
+        return Ok(());
+    }
+    let Value::Date(date) = ex.get_member(object, "Дата")? else {
+        return Ok(());
+    };
+    let now = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
+    let day = ex.call_global("НачалоДня", &mut [Arg::Val(Value::Date(date))])?;
+    let today = ex.call_global("НачалоДня", &mut [Arg::Val(now.clone())])?;
+    let (Value::Date(now), Value::Date(day), Value::Date(today)) = (now, day, today) else {
+        return Ok(());
+    };
+    if date == bsl_prim::BslDate::EMPTY || date != day {
+        return Ok(());
+    }
+    let current = matches!(auto, AutoTime::CurrentOrFirst | AutoTime::CurrentOrLast);
+    let documents = if current && day == today {
+        None
+    } else {
+        let name = data::applied_name(ex, object);
+        match name.as_deref().and_then(|n| n.split_once('.')) {
+            Some((_, kind)) => documents_of_day(ex, object, kind, day)?,
+            None => return Ok(()),
         }
-        ex.set_member(object, "Дата", now)?;
+    };
+    if let Some(date) = auto_time(auto, day, now, documents) {
+        ex.set_member(object, "Дата", Value::Date(date))?;
     }
     Ok(())
 }
 
-fn allows_real_time(ex: &mut Execution, object: &Value) -> Result<Option<bool>, Exception> {
+pub(crate) fn allows_real_time(
+    ex: &mut Execution,
+    object: &Value,
+) -> Result<Option<bool>, Exception> {
     let md = ex.call_method(object, "Метаданные", &mut [], true)?;
     let Ok(allowed) = ex.get_member(&md, "ОперативноеПроведение") else {
         return Ok(None);
@@ -3752,30 +4058,58 @@ fn allows_real_time(ex: &mut Execution, object: &Value) -> Result<Option<bool>, 
     Ok(Some(text == "Разрешить" || text == "Allow"))
 }
 
-pub(crate) fn real_time_day(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostingAsked {
+    Form,
+    Auto,
+    RealTime,
+    Regular,
+}
+
+pub(crate) enum PostingMode {
+    RealTime,
+    Regular,
+    Refused(bsl_vm::HostError),
+}
+
+pub(crate) fn posting_mode(
     ex: &mut Execution,
+    form: &crate::form::ServerFormObject,
     object: &Value,
-    command: bool,
-) -> Result<Option<bsl_vm::HostError>, Exception> {
+    asked: PostingAsked,
+) -> Result<PostingMode, Exception> {
+    let own = form.document_form();
+    let strict = match asked {
+        PostingAsked::Regular => return Ok(PostingMode::Regular),
+        PostingAsked::Form if own.regular => return Ok(PostingMode::Regular),
+        PostingAsked::RealTime => true,
+        PostingAsked::Form => own.real_time,
+        PostingAsked::Auto => false,
+    };
     if allows_real_time(ex, object)? != Some(true) {
-        return Ok(Some(bsl_vm::HostError::not_implemented(
-            crate::form::FORM,
-            "Записать (ИспользоватьРежимПроведения Оперативный: вид без оперативного проведения)",
-        )));
+        return Ok(if asked == PostingAsked::RealTime {
+            PostingMode::Refused(bsl_vm::HostError::not_implemented(
+                crate::form::FORM,
+                "Записать (РежимПроведения Оперативный: вид без оперативного проведения)",
+            ))
+        } else {
+            PostingMode::Regular
+        });
     }
     let date = ex.get_member(object, "Дата")?;
     let day = ex.call_global("НачалоДня", &mut [Arg::Val(date)])?;
     let now = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
     let today = ex.call_global("НачалоДня", &mut [Arg::Val(now)])?;
     let (Value::Date(day), Value::Date(today)) = (&day, &today) else {
-        return Ok(None);
+        return Ok(PostingMode::Regular);
     };
     let (ru, en) = match day.cmp(today) {
-        std::cmp::Ordering::Less if !command => ("меньше", "less"),
+        std::cmp::Ordering::Equal => return Ok(PostingMode::RealTime),
+        std::cmp::Ordering::Less if !strict => return Ok(PostingMode::Regular),
+        std::cmp::Ordering::Less => ("меньше", "less"),
         std::cmp::Ordering::Greater => ("больше", "greater"),
-        _ => return Ok(None),
     };
-    Ok(Some(bsl_vm::HostError::text(
+    Ok(PostingMode::Refused(bsl_vm::HostError::text(
         &format!(
             "Дата оперативно проводимого документа {ru} текущей.\nДокумент не может быть проведен оперативно!"
         ),
@@ -3786,6 +4120,48 @@ pub(crate) fn real_time_day(
 }
 
 impl ServerForm {
+    pub(crate) fn note_layout(&self, hippo: &str) {
+        let mut nodes = self.nodes.borrow_mut();
+        for item in hippo.split("<hlfl:item name=\"").skip(1) {
+            let Some((name, rest)) = item.split_once('"') else {
+                continue;
+            };
+            let head = rest.split('>').next().unwrap_or_default();
+            let parent = rest
+                .split_once("><hlfl:parent>")
+                .filter(|(h, _)| *h == head)
+                .and_then(|(_, p)| p.split_once('<'))
+                .map(|(p, _)| p);
+            let known = parent.and_then(|_| nodes.get_mut(name));
+            if head.contains(" create=\"true\"") {
+                nodes.insert(name.to_string(), parent.unwrap_or_default().to_string());
+            } else if let Some(moved) = known {
+                *moved = parent.unwrap_or_default().to_string();
+            } else if head.contains(" remove=\"true\"") {
+                let mut gone = vec![name.to_string()];
+                while let Some(n) = gone.pop() {
+                    nodes.remove(&n);
+                    nodes.remove(&format!("{n}КонтекстноеМеню"));
+                    gone.extend(
+                        nodes
+                            .iter()
+                            .filter(|(_, p)| **p == n)
+                            .map(|(c, _)| c.clone()),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn note_whole_layout(&self, hippo: &str) {
+        self.nodes.borrow_mut().clear();
+        self.note_layout(hippo);
+    }
+
+    pub(crate) fn given_nodes(&self) -> std::collections::HashSet<String> {
+        self.nodes.borrow().keys().cloned().collect()
+    }
+
     pub fn write(
         &self,
         ex: &mut Execution,
@@ -3793,16 +4169,12 @@ impl ServerForm {
         mode: Option<&str>,
         ev: &WriteEvents,
     ) -> Result<WriteOutcome, Exception> {
-        let _running = RunningGuard::enter(
-            &self.form,
-            self.instance.clone(),
-            self.ext_instances.clone(),
-        );
+        let _running = RunningGuard::enter(&self.form, self.instance(), self.ext_instances());
         let before = self.form.set_written_by_client(true);
         let done = write_form_with(
             ex,
             &self.form,
-            self.instance.clone(),
+            self.instance(),
             main,
             mode,
             ev,
@@ -3819,11 +4191,7 @@ impl ServerForm {
         report: &Value,
     ) -> Result<bool, Exception> {
         let passed = if self.auto_fill_check {
-            let _running = RunningGuard::enter(
-                &self.form,
-                self.instance.clone(),
-                self.ext_instances.clone(),
-            );
+            let _running = RunningGuard::enter(&self.form, self.instance(), self.ext_instances());
             self.form.check_filling(ex).map_err(|e| ex.call_error(e))?
         } else {
             ex.call_method(report, "ПроверитьЗаполнение", &mut [], true)?
@@ -3832,7 +4200,27 @@ impl ServerForm {
     }
 
     pub(crate) fn instance(&self) -> Option<ModuleInstanceRef> {
-        self.instance.clone()
+        self.instance.borrow().clone()
+    }
+
+    fn ext_instances(&self) -> Vec<ModuleInstanceRef> {
+        self.ext_instances.borrow().clone()
+    }
+
+    pub(crate) fn renew(&self, ex: &mut Execution) -> Result<(), Exception> {
+        let context = || ModuleContext::Form(self.form.clone());
+        let base = match self.instance() {
+            Some(old) => Some(ex.instantiate(old.module(), context())?),
+            None => None,
+        };
+        let mut ext = Vec::new();
+        for old in self.ext_instances() {
+            ext.push(ex.instantiate(old.module(), context())?);
+        }
+        self.hooks.attach(ex, base.as_ref(), &ext)?;
+        *self.instance.borrow_mut() = base;
+        *self.ext_instances.borrow_mut() = ext;
+        Ok(())
     }
 
     pub(crate) fn by_val(&self, method: &str) -> Option<Vec<bool>> {
@@ -3841,11 +4229,11 @@ impl ServerForm {
                 .method(method)
                 .map(|(_, m)| m.params.iter().map(|p| p.by_val).collect())
         };
-        self.ext_instances
+        self.ext_instances()
             .iter()
             .rev()
             .find_map(of)
-            .or_else(|| self.instance.as_ref().and_then(of))
+            .or_else(|| self.instance().as_ref().and_then(of))
     }
 
     pub(crate) fn default_argument(&self, method: &str, k: usize) -> Value {
@@ -3863,21 +4251,39 @@ impl ServerForm {
                 Some(Const::String(units)) => Value::String(bsl_vm::Str::from_vec(units.to_vec())),
             })
         };
-        self.ext_instances
+        self.ext_instances()
             .iter()
             .rev()
             .find_map(of)
-            .or_else(|| self.instance.as_ref().and_then(of))
+            .or_else(|| self.instance().as_ref().and_then(of))
             .unwrap_or_default()
     }
 
     pub(crate) fn present_handler(&self, event: &str) -> Option<String> {
         self.form.handler(event).filter(|h| {
-            self.ext_instances
+            self.ext_instances()
                 .iter()
-                .chain(&self.instance)
+                .chain(&self.instance())
                 .any(|i| i.module().method(h).is_some())
         })
+    }
+
+    pub(crate) fn fire(
+        &self,
+        ex: &mut Execution,
+        event: &str,
+        values: Vec<Value>,
+    ) -> Result<Vec<Value>, Exception> {
+        let Some(handler) = self.form.handler(event) else {
+            return Ok(values);
+        };
+        let (base, ext) = (self.instance(), self.ext_instances());
+        let mut instances = ext.iter().rev().chain(&base);
+        let Some(inst) = instances.find(|i| i.module().method(&handler).is_some()) else {
+            return Ok(values);
+        };
+        let _guard = RunningGuard::enter(&self.form, base.clone(), ext.clone());
+        call_handler(ex, inst, &handler, values)
     }
 
     pub fn call(
@@ -3886,21 +4292,17 @@ impl ServerForm {
         method: &str,
         args: &mut [Arg],
     ) -> Result<Value, Exception> {
-        for ext_inst in self.ext_instances.iter().rev() {
+        for ext_inst in self.ext_instances().iter().rev() {
             if ext_inst.module().method(method).is_some() {
-                let _guard = RunningGuard::enter(
-                    &self.form,
-                    self.instance.clone(),
-                    self.ext_instances.clone(),
-                );
+                let _guard = RunningGuard::enter(&self.form, self.instance(), self.ext_instances());
                 return ex.call(ext_inst, method, args);
             }
         }
-        match &self.instance {
+        match self.instance() {
             Some(inst) => {
                 let _guard =
-                    RunningGuard::enter(&self.form, Some(inst.clone()), self.ext_instances.clone());
-                ex.call(inst, method, args)
+                    RunningGuard::enter(&self.form, Some(inst.clone()), self.ext_instances());
+                ex.call(&inst, method, args)
             }
             None => ex.call_global(method, args),
         }
@@ -4141,27 +4543,6 @@ fn posting_denied(ex: &mut Execution, object: &Value) -> Result<bool, Exception>
     Ok(text == "Запретить" || text == "Deny")
 }
 
-pub(crate) fn real_time_posting(
-    ex: &mut Execution,
-    form: &crate::form::ServerFormObject,
-    object: &Value,
-) -> Result<bool, Exception> {
-    if form.document_form().regular {
-        return Ok(false);
-    }
-    if allows_real_time(ex, object)? != Some(true) {
-        return Ok(false);
-    }
-    let date = ex.get_member(object, "Дата")?;
-    if !matches!(&date, Value::Date(d) if *d != bsl_prim::BslDate::EMPTY) {
-        return Ok(false);
-    }
-    let now = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
-    let day = ex.call_global("НачалоДня", &mut [Arg::Val(date)])?;
-    let today = ex.call_global("НачалоДня", &mut [Arg::Val(now)])?;
-    Ok(matches!((&day, &today), (Value::Date(a), Value::Date(b)) if a == b))
-}
-
 pub(crate) fn apply_record_set_filter(
     ex: &mut Execution,
     rs: &Value,
@@ -4253,6 +4634,7 @@ pub(crate) fn fill_check_form(
     let ev = WriteEvents {
         events,
         command: false,
+        posting: PostingAsked::Form,
     };
     check_form_filling(
         ex,
@@ -4570,6 +4952,20 @@ fn record_set_filled(
     Ok(Some(ok))
 }
 
+fn refuse_extension_handlers(
+    ex: &mut Execution,
+    form: &ServerFormObject,
+    events: &[&str],
+) -> Result<(), Exception> {
+    let Some((event, handler)) = form.extension_handler(events) else {
+        return Ok(());
+    };
+    Err(ex.error(bsl_vm::HostError::not_implemented(
+        crate::form::FORM,
+        &format!("Записать: обработчик расширения {handler} события {event}"),
+    )))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_form_with(
     ex: &mut Execution,
@@ -4581,6 +4977,15 @@ fn write_form_with(
     fill_attrs: &[FormFillAttr],
     auto_fill_check: bool,
 ) -> Result<WriteOutcome, Exception> {
+    refuse_extension_handlers(
+        ex,
+        form,
+        &[
+            "BeforeWriteAtServer",
+            "OnWriteAtServer",
+            "AfterWriteAtServer",
+        ],
+    )?;
     let data = form.attribute(main).unwrap_or_default();
     let is_record_set = data::applied_name(ex, &data).is_some_and(|n| n.contains("НаборЗаписей."));
     let new_record = data::is_new_record(&data);
@@ -4625,18 +5030,23 @@ fn write_form_with(
             obj
         }
     };
+    let kind = (new_object, is_record_set, is_record);
+    if let Some(refused) =
+        crate::interactive_rights::of_form_write(ex, form, &object, kind, mode, ev.posting)?
+    {
+        return Err(ex.error(refused.error()));
+    }
     if mode == Some("Posting") {
         appobj::objects::fresh_movements(&object);
     }
-    if mode == Some("Posting") && form.document_form().real_time {
-        if ev.command
-            && let Some(e) = real_time_day(ex, &object, true)?
-        {
-            return Err(ex.error(e));
-        }
-    }
-    if mode.is_some() && !(mode == Some("Posting") && real_time_posting(ex, form, &object)?) {
-        timed_now(ex, form, &object)?;
+    let real_time = mode == Some("Posting")
+        && match posting_mode(ex, form, &object, ev.posting)? {
+            PostingMode::RealTime => true,
+            PostingMode::Regular => false,
+            PostingMode::Refused(e) => return Err(ex.error(e)),
+        };
+    if mode.is_some() && !real_time {
+        timed_by_form(ex, form, &object)?;
     }
     let mut checked = auto_fill_check
         && (mode.is_none_or(|m| m == "Posting")
@@ -4655,6 +5065,9 @@ fn write_form_with(
             )));
         }
         checked = false;
+    }
+    if checked {
+        refuse_extension_handlers(ex, form, &["FillCheckProcessingAtServer"])?;
     }
     if checked
         && !check_form_filling(
@@ -4694,7 +5107,6 @@ fn write_form_with(
                 false,
             )?;
             let posting = if m == "Posting" {
-                let real_time = real_time_posting(ex, form, &object)?;
                 let name = if real_time {
                     "Оперативный"
                 } else {
@@ -4735,6 +5147,7 @@ fn write_form_with(
             return Ok(WriteOutcome::Cancelled);
         }
     }
+    let constants = crate::consts::Closed::of(ex, &object)?;
     let in_tx = ex.call_global("НачатьТранзакцию", &mut []).is_ok();
     let tx_outcome = (|| -> Result<bool, Exception> {
         match doc_mode {
@@ -4748,7 +5161,10 @@ fn write_form_with(
                 &mut [Arg::Val(Value::Bool(false))],
                 false,
             )?,
-            None => ex.call_method(&object, "Записать", &mut [], false)?,
+            None => match &constants {
+                Some(closed) => closed.write(ex, &object)?,
+                None => ex.call_method(&object, "Записать", &mut [], false)?,
+            },
         };
         if let (Some(inst), Some(h)) = (&inst, ev.handler("OnWriteAtServer")) {
             let out = call_handler(
@@ -4782,8 +5198,11 @@ fn write_form_with(
             return Err(e);
         }
     }
-    if !is_record_set {
+    if !is_record_set && constants.as_ref().is_none_or(|c| c.any_written()) {
         data::fill_form(ex, &object, &data)?;
+        if let Some(closed) = &constants {
+            closed.show(ex, &object, &data)?;
+        }
         let written = ex
             .get_member(&object, "Ссылка")
             .or_else(|_| ex.get_member(&data, "ИсходныйКлючЗаписи"));

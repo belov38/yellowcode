@@ -5,6 +5,7 @@ mod collections;
 mod composer;
 mod dialogs;
 mod event;
+mod field_type;
 mod files;
 mod form;
 mod gsearch;
@@ -238,7 +239,6 @@ const SHOWN_TYPES: &[(&str, &str, &str)] = &[
 #[derive(Clone, Copy)]
 pub(crate) struct Types {
     form: TypeId,
-    main: TypeId,
     server: TypeId,
     module: TypeId,
     picture: TypeId,
@@ -705,7 +705,6 @@ fn registry(ref_names: &[(String, String)]) -> (Registry, Types, Vec<(String, Ty
     let form = app("ФормаКлиентскогоПриложения", "ClientApplicationForm");
     let types = Types {
         form,
-        main: app("ДанныеФормыКлиента", "ClientFormData"),
         server: app(values::SERVER_VALUE_RU, values::SERVER_VALUE_EN),
         module: platform_catalog::catalog()
             .find_type("ОбщийМодуль")
@@ -730,10 +729,7 @@ fn registry(ref_names: &[(String, String)]) -> (Registry, Types, Vec<(String, Ty
             list: app("СписокВыбораКлиента", "ClientChoiceList"),
             rows: app("ВыделенныеСтрокиКлиента", "ClientSelectedRows"),
         },
-        coll: collections::CollTypes {
-            collection: app("КоллекцияДанныхФормыКлиента", "ClientFormDataCollection"),
-            row: app("СтрокаДанныхФормыКлиента", "ClientFormDataRow"),
-        },
+        coll: collections::CollTypes::of_platform(),
     };
     reg.register_type_alias("УправляемаяФорма", types.form);
     reg.register_type_alias("ManagedForm", types.form);
@@ -4356,7 +4352,7 @@ pub(crate) fn start_choice_live(
             .iter()
             .find(|i| i.name == item)
             .ok_or_else(|| format!("no item {item}"))?;
-        if !it.visible || !it.enabled || it.read_only {
+        if !it.visible || !it.enabled || it.read_only || closed_by_form(run, item) {
             return Err(format!("the item {item} is not available"));
         }
         if handler_of(run, "ВыборЗначения").is_some() {
@@ -4696,7 +4692,7 @@ pub(crate) fn create_value_live(
             .find(|i| i.name == item)
             .cloned()
             .ok_or_else(|| format!("no item {item}"))?;
-        if !it.visible || !it.enabled || it.read_only {
+        if !it.visible || !it.enabled || it.read_only || closed_by_form(run, item) {
             return Err(format!("the item {item} is not available"));
         }
         for event in [
@@ -5190,7 +5186,15 @@ pub(crate) fn command_live(
         failed,
         modified,
     } = live;
-    let plan = match run.plan(&onec_client::FormAction::Command(name.to_string()), true) {
+    let plan = if run.view().read_only && run.modifies_data(name) {
+        Err(format!(
+            "the command {name} is not available: the form is read only"
+        ))
+    } else {
+        run.plan(&onec_client::FormAction::Command(name.to_string()), true)
+            .map_err(|e| e.to_string())
+    };
+    let plan = match plan {
         Ok(p) => p,
         Err(e) => {
             let live = Live {
@@ -5200,7 +5204,7 @@ pub(crate) fn command_live(
                 failed,
                 modified,
             };
-            return (session, live, Err(e.to_string()));
+            return (session, live, Err(e));
         }
     };
     if run.modifies_data(name) {
@@ -6670,6 +6674,32 @@ pub(crate) fn row_live(
         failed,
         mut modified,
     } = live;
+    if matches!(
+        action,
+        RowAction::Add
+            | RowAction::Copy
+            | RowAction::Delete
+            | RowAction::MoveUp
+            | RowAction::MoveDown
+            | RowAction::StartEdit
+            | RowAction::Sort { .. }
+    ) && closed_by_form(&run, table)
+    {
+        let live = Live {
+            run,
+            pending,
+            shown,
+            failed,
+            modified,
+        };
+        return (
+            session,
+            live,
+            Err(format!(
+                "the table {table} is not available: the form is read only"
+            )),
+        );
+    }
     let mut fail_after: Option<String> = None;
     let mut auto_edit = false;
     let before = run.current().item;
@@ -7553,7 +7583,8 @@ pub(crate) fn sort_available(run: &FormRun, table: &str) -> bool {
             .snapshot()
             .item_states
             .iter()
-            .any(|i| i.name == table && i.read_only);
+            .any(|i| i.name == table && i.read_only)
+        || closed_by_form(run, table);
     if read_only || !tbl.change_row_order {
         return false;
     }
@@ -7614,7 +7645,8 @@ fn sort_rows(
             .snapshot()
             .item_states
             .iter()
-            .any(|i| i.name == table && i.read_only);
+            .any(|i| i.name == table && i.read_only)
+        || closed_by_form(run, table);
     if read_only || !tbl.change_row_order {
         return Ok(None);
     }
@@ -7670,7 +7702,7 @@ fn sort_rows(
         return Ok(None);
     };
     session
-        .sort_collection(run, c, &field_id, asc, pending)
+        .sort_collection(run, c, &[(field_id, asc)], pending)
         .map_err(|e| e.to_string())?;
     pending.clear();
     if run
@@ -8638,6 +8670,14 @@ fn saved_in_settings(run: &FormRun, path: &str) -> bool {
     run.saves_in_settings(path)
 }
 
+pub(crate) fn closed_by_form(run: &FormRun, name: &str) -> bool {
+    run.view().read_only
+        && run
+            .find_item(name)
+            .and_then(|i| i.data_path.as_deref())
+            .is_some_and(|path| marks_modified(run, path))
+}
+
 fn marks_modified(run: &FormRun, path: &str) -> bool {
     let head = fold_name(path.split('.').next().unwrap_or(path));
     let named = |f: &onec_client::FormField, n: &str| {
@@ -8695,7 +8735,7 @@ fn auto_edit_on_navigation(run: &mut FormRun, table: &str, v85: bool) -> bool {
     let Some(t) = run.find_item(table).filter(|i| i.tag == "table") else {
         return false;
     };
-    let (tid, read_only) = (t.id, t.read_only);
+    let (tid, read_only) = (t.id, t.read_only || closed_by_form(run, table));
     if read_only || run.view().editing.iter().any(|(x, _, _)| x == table) {
         return false;
     }
@@ -8915,7 +8955,7 @@ fn field_target(
         .iter()
         .find(|i| i.name == item)
         .ok_or_else(|| format!("no item {item}"))?;
-    if !it.visible || !it.enabled || it.read_only {
+    if !it.visible || !it.enabled || it.read_only || closed_by_form(run, item) {
         return Err(format!("the item {item} is not available"));
     }
     let data = it

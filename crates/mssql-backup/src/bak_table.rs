@@ -6,8 +6,8 @@ use crate::{
     bak_cd::{self, CdCell, PageCompression},
     bak_checksum::PAGE_SIZE,
     bak_read::{
-        Error, PageBytes, PageReader, PageSource, TYPE_BCM, TYPE_DATA, TYPE_DCM, TYPE_GAM,
-        TYPE_IAM, TYPE_INDEX, TYPE_PFS, TYPE_SGAM,
+        Error, PageBytes, PageReader, PageSource, TYPE_BCM, TYPE_BULK, TYPE_DATA, TYPE_DCM,
+        TYPE_GAM, TYPE_IAM, TYPE_INDEX, TYPE_PFS, TYPE_SGAM,
     },
     bak_record::{
         Cell, HEADER_SIZE, PageHeader, PagePtr, PhysSlot, RecordKind, RecordSpan,
@@ -31,7 +31,7 @@ const IAM_SINGLES: usize = 8;
 const IAM_BITMAP_RECORD: usize = 7_992;
 const IAM_BITMAP_HEAD: usize = 4;
 const EXTENT_TYPES: &[u8] = &[
-    TYPE_DATA, TYPE_INDEX, TYPE_IAM, TYPE_GAM, TYPE_SGAM, TYPE_PFS, TYPE_DCM, TYPE_BCM,
+    TYPE_DATA, TYPE_INDEX, TYPE_IAM, TYPE_GAM, TYPE_SGAM, TYPE_PFS, TYPE_DCM, TYPE_BCM, TYPE_BULK,
 ];
 const FLAG_COMPRESSED_PAGE: u8 = 0x80;
 
@@ -280,6 +280,9 @@ impl UnitMap {
                     })
                 }
             }
+            TYPE_BULK => Err(Error::Unsupported(
+                "a page a bulk load took (type 20) that is allocated to a table and was not made a page of rows",
+            )),
             TYPE_DATA | TYPE_INDEX => Err(Error::Malformed {
                 page,
                 what: "a page of another allocation unit among the pages of this one (the unit in its header is not this one)",

@@ -55,7 +55,7 @@ fn command_method(
                     continue;
                 }
                 if let Arg::Place(p) = a {
-                    p.clone().set(ex, to_vm(ex, v, ty))?;
+                    p.set(ex, to_vm(ex, v, ty))?;
                 }
             }
             if let Some(raw) = &values.raw_ret {
@@ -209,6 +209,50 @@ fn params_of(ex: &mut Execution, args: &[Arg], what: &str) -> Result<Vec<Value>,
     Ok(out)
 }
 
+fn write_back(
+    ex: &mut Execution,
+    place: &bsl_vm::Place,
+    v: VmValue,
+    sent: Option<&VmValue>,
+) -> Result<(), Exception> {
+    let same = |a: &VmValue, b: &VmValue| a.type_id() == b.type_id() && bsl_vm::ops::equal(a, b);
+    let stopped =
+        |ex: &mut Execution| super::host_data(ex).is_some_and(|d| d.bridge.borrow().stop.is_some());
+    let before = stopped(ex);
+    let now = match place.get(ex) {
+        Ok(now) => now,
+        Err(e) if !before && sent.is_some_and(|s| same(s, &v)) => {
+            drop(e);
+            if let Some(d) = super::host_data(ex) {
+                d.bridge.borrow_mut().stop = None;
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let list = matches!(&v, VmValue::Object(o) if super::value_list::list_of(o.as_ref()).is_some());
+    if !list && same(&now, &v) {
+        return Ok(());
+    }
+    place.set(ex, v)
+}
+
+fn answered(ex: &mut Execution, bridge: &Shared, k: usize, c: &Cell, ty: TypeId) -> VmValue {
+    let raw = match c {
+        Cell::Value(v) => return to_vm(ex, v, ty),
+        Cell::Raw(raw) => raw,
+    };
+    let read = bridge.borrow().run_at(k).and_then(|r| r.raw_value(raw));
+    match read {
+        Some(
+            r @ (onec_client::RawValue::Structure { .. }
+            | onec_client::RawValue::Array { .. }
+            | onec_client::RawValue::Map { .. }),
+        ) => raw_to_vm(ex, &r, ty),
+        _ => super::values::server_value(ty, None, "значение"),
+    }
+}
+
 impl AppHost for ClientHost {
     fn names(&self) -> &dyn AppNames {
         &self.names
@@ -345,6 +389,9 @@ impl AppHost for ClientHost {
             MethodPlace::Server => super::planner::changes(ex, &bridge, k)?,
             MethodPlace::ServerWithoutContext => Vec::new(),
         };
+        if method.place == MethodPlace::Server {
+            super::collections::keep_rows(&bridge);
+        }
         let called = {
             let mut b = bridge.borrow_mut();
             let b = &mut *b;
@@ -406,27 +453,15 @@ impl AppHost for ClientHost {
                 ))
             }
             Ok((CallOutcome::Done { ret, .. }, returned)) => {
-                for ((a, v), sent) in args.iter().zip(&returned).zip(&params) {
+                for (i, (a, v)) in args.iter().zip(&returned).enumerate() {
                     if let (Arg::Place(p), Some(v)) = (a, v) {
-                        let after = to_vm(ex, v, ty);
-                        if !bsl_vm::ops::equal(&after, &to_vm(ex, sent, ty)) {
-                            p.clone().set(ex, after)?;
-                        }
+                        let v = answered(ex, &bridge, k, v, ty);
+                        let sent = params.get(i).map(|s| to_vm(ex, s, ty));
+                        write_back(ex, p, v, sent.as_ref())?;
                     }
                 }
                 Ok(match ret {
-                    Some(Cell::Value(v)) => to_vm(ex, &v, ty),
-                    Some(Cell::Raw(raw)) => {
-                        let read = bridge.borrow().run_at(k).and_then(|r| r.raw_value(&raw));
-                        match read {
-                            Some(
-                                r @ (onec_client::RawValue::Structure { .. }
-                                | onec_client::RawValue::Array { .. }
-                                | onec_client::RawValue::Map { .. }),
-                            ) => raw_to_vm(ex, &r, ty),
-                            _ => super::values::server_value(ty, None, "значение"),
-                        }
-                    }
+                    Some(c) => answered(ex, &bridge, k, &c, ty),
                     None => VmValue::Undefined,
                 })
             }
@@ -663,7 +698,9 @@ impl HostObject for ServerModuleValue {
                         continue;
                     }
                     if let Arg::Place(p) = a {
-                        p.clone().set(ex, to_vm(ex, v, ty))?;
+                        let v = to_vm(ex, v, ty);
+                        let sent = params.get(i).map(|s| to_vm(ex, s, ty));
+                        write_back(ex, p, v, sent.as_ref())?;
                     }
                 }
                 if let Some(raw) = &values.raw_ret {

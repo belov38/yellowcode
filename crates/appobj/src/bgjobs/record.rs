@@ -32,6 +32,7 @@ pub(crate) struct SentError {
     pub line: u32,
     pub source_line: String,
     pub code: String,
+    pub additional: String,
     pub categories: u32,
     pub key: Option<&'static str>,
     pub stack: Vec<(String, u32, String)>,
@@ -46,6 +47,10 @@ impl SentError {
             line: info.line,
             source_line: info.source_line.to_string_lossy(),
             code: info.code.to_string_lossy(),
+            additional: match &info.additional {
+                Value::String(s) => s.to_string_lossy(),
+                _ => String::new(),
+            },
             categories: info.categories.0,
             key: info.key,
             stack: info
@@ -70,6 +75,7 @@ impl SentError {
             line: 0,
             source_line: String::new(),
             code: String::new(),
+            additional: String::new(),
             categories: 0,
             key: None,
             stack: Vec::new(),
@@ -86,6 +92,7 @@ impl SentError {
         info.line = self.line;
         info.source_line = self.source_line.as_str().into();
         info.code = self.code.as_str().into();
+        info.additional = Value::from(self.additional.as_str());
         info.key = self.key;
         info.stack = self
             .stack

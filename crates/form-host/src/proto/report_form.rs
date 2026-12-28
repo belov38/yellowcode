@@ -315,9 +315,14 @@ pub(crate) fn opening_elchs(
     };
     main_prop(&mut out, 22, &string(&o.id.to_string()));
     main_prop(&mut out, 8, &string(&format!("urn:form:md:14:{}", cfg.id)));
-    for (id, md) in [(9, 13), (10, 16), (11, 15)] {
-        let instance = format!("urn:form:md:{md}:{}", cfg.id);
-        if described_str(id).is_some_and(|d| d != instance) {
+    let own = super::sysform_storage::variants_storage(cfg, o);
+    for (id, md, of_own) in [(9, 13, None), (10, 16, Some(11)), (11, 15, Some(10))] {
+        let default = format!("urn:form:md:{md}:{}", cfg.id);
+        let instance = match (own, of_own) {
+            (Some(s), Some(k)) => format!("urn:form:md:{k}:{}", s.id),
+            _ => default.clone(),
+        };
+        if described_str(id).unwrap_or(default) != instance {
             main_prop(&mut out, id, &string(&instance));
         }
     }
@@ -712,15 +717,7 @@ pub(crate) fn save_user_settings(
     let user_settings = ex
         .get_member(&composer, "ПользовательскиеНастройки")
         .map_err(failed)?;
-    if let Some(Value::String(name)) = o.form.form.property("ИмяФормы") {
-        let spec = crate::open::FormSpec::of(app, &name.to_string_lossy())
-            .map_err(|e| QueryError::Request(format!("saveSetting: {e}")))?;
-        if let Some(h) = spec.handler("OnSaveUserSettingsAtServer") {
-            o.form
-                .call(ex, h, &mut [Arg::Val(user_settings.clone())])
-                .map_err(|e| QueryError::Raised(super::exc_text(&e)))?;
-        }
-    }
+    let user_settings = on_save_user_settings(ex, o, &user_settings)?;
     let purpose = o.form.form.purpose();
     let suffix = if purpose.is_empty() {
         String::new()
@@ -760,7 +757,7 @@ pub(crate) fn save_user_settings(
         false,
     )
     .map_err(|e| QueryError::Raised(super::exc_text(&e)))?;
-    if may_save {
+    if may_save && !last_unread(ex, o, &object, &variant)? {
         let key = format!("{object}/{variant}{suffix}/ТекущиеПользовательскиеНастройки");
         let session_user = ex.call_global("ИмяПользователя", &mut []).map_err(failed)?;
         ex.call_method(
@@ -776,6 +773,257 @@ pub(crate) fn save_user_settings(
         .map_err(failed)?;
     }
     Ok(was)
+}
+
+pub(crate) struct KeptSettings {
+    pub key: Value,
+    pub presentation: String,
+    pub unread: bool,
+}
+
+fn kept_settings(
+    ex: &mut Execution,
+    report: &str,
+    full: &str,
+    variant: &str,
+    purpose: &str,
+) -> Result<(Option<Value>, KeptSettings), bsl_vm::Exception> {
+    let last = crate::open::last_settings_key(full, variant, purpose);
+    let current = last.replace(
+        "/ТекущиеПользовательскиеНастройки",
+        "/КлючТекущихПользовательскихНастроек",
+    );
+    let system = ex.global_property("ХранилищеСистемныхНастроек")?;
+    let args = |a: &str, b: Value| [Arg::Val(Value::from(a)), Arg::Val(b)];
+    let key = ex.call_method(
+        &system,
+        "Загрузить",
+        &mut args(&current, Value::from("")),
+        true,
+    )?;
+    let mut kept = KeptSettings {
+        key: key.clone(),
+        presentation: String::new(),
+        unread: false,
+    };
+    if matches!(key, Value::Undefined) {
+        return Ok(
+            match crate::open::last_user_settings(ex, full, variant, purpose)? {
+                crate::open::LastSettings::Read(v) => (Some(v), kept),
+                crate::open::LastSettings::None => (None, kept),
+                crate::open::LastSettings::Unread(why) => {
+                    crate::open::unread_settings(ex, full, variant, &why)?;
+                    kept.unread = true;
+                    (None, kept)
+                }
+            },
+        );
+    }
+    let storage = user_settings_storage(ex, report)?;
+    let object = format!("{full}/{variant}");
+    let saved = ex.call_method(&storage, "Загрузить", &mut args(&object, key.clone()), true)?;
+    if !dcs_objects::is_user_settings(&saved) {
+        if !matches!(saved, Value::Undefined) {
+            crate::open::unread_settings(
+                ex,
+                full,
+                variant,
+                "a value of another type under the current key",
+            )?;
+            kept.unread = true;
+        }
+        return Ok((None, kept));
+    }
+    let desc = ex.call_method(&storage, "ПолучитьОписание", &mut args(&object, key), true)?;
+    if !matches!(desc, Value::Undefined) {
+        let p = ex.get_member(&desc, "Представление")?;
+        kept.presentation = key_text(ex, &p);
+    }
+    Ok((Some(saved), kept))
+}
+
+fn current_variant(ex: &mut Execution, o: &super::query::Opened) -> Option<(String, String)> {
+    let (object, variant) = {
+        let state = o.form.form.report_state();
+        let r = state.as_ref()?;
+        (r.object.clone(), r.variant_key.clone())
+    };
+    match variant {
+        Value::Undefined => None,
+        variant => Some((object, key_text(ex, &variant))),
+    }
+}
+
+pub(crate) fn save_last_settings(
+    app: &appobj::Application,
+    ex: &mut Execution,
+    o: &super::query::Opened,
+) -> Result<(), QueryError> {
+    let failed = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let Some((object, variant)) = current_variant(ex, o) else {
+        return Ok(());
+    };
+    let broken = (o.form.form.report_state().as_ref()).is_none_or(|r| r.broken);
+    if !broken && last_unread(ex, o, &object, &variant)? {
+        return Ok(());
+    }
+    let main = {
+        let mut state = o.form.form.report_state();
+        let Some(r) = state.as_mut() else {
+            return Ok(());
+        };
+        if r.broken {
+            return Ok(());
+        }
+        r.user_settings_modified = false;
+        r.main.clone()
+    };
+    let Some(data) = o.form.form.attribute(&main) else {
+        return Ok(());
+    };
+    let Ok(composer) = ex.get_member(&data, "КомпоновщикНастроек") else {
+        return Ok(());
+    };
+    let user = ex
+        .get_member(&composer, "ПользовательскиеНастройки")
+        .map_err(failed)?;
+    let user = on_save_user_settings(ex, o, &user)?;
+    if !appobj::can_save_user_data(app, ex) {
+        return Ok(());
+    }
+    let purpose = o.form.form.purpose();
+    let last = crate::open::last_settings_key(&object, &variant, &purpose);
+    let key = last.replace(
+        "/ТекущиеПользовательскиеНастройки",
+        "/КлючТекущихПользовательскихНастроек",
+    );
+    let system = ex
+        .global_property("ХранилищеСистемныхНастроек")
+        .map_err(failed)?;
+    for (k, v) in [(key, Value::Undefined), (last, user)] {
+        ex.call_method(
+            &system,
+            "Сохранить",
+            &mut [
+                Arg::Val(Value::from(k.as_str())),
+                Arg::Val(Value::from("")),
+                Arg::Val(v),
+            ],
+            false,
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn delete_last_settings(
+    app: &appobj::Application,
+    ex: &mut Execution,
+    o: &super::query::Opened,
+) -> Result<(), QueryError> {
+    let failed = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let Some((object, variant)) = current_variant(ex, o) else {
+        return Ok(());
+    };
+    if !appobj::can_save_user_data(app, ex) || last_unread(ex, o, &object, &variant)? {
+        return Ok(());
+    }
+    let last = crate::open::last_settings_key(&object, &variant, &o.form.form.purpose());
+    let key = last.replace(
+        "/ТекущиеПользовательскиеНастройки",
+        "/КлючТекущихПользовательскихНастроек",
+    );
+    let system = ex
+        .global_property("ХранилищеСистемныхНастроек")
+        .map_err(failed)?;
+    let user = ex.call_global("ИмяПользователя", &mut []).map_err(failed)?;
+    for k in [key, last] {
+        ex.call_method(
+            &system,
+            "Удалить",
+            &mut [
+                Arg::Val(Value::from(k.as_str())),
+                Arg::Val(Value::Undefined),
+                Arg::Val(user.clone()),
+            ],
+            false,
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn keep_variant(
+    app: &appobj::Application,
+    ex: &mut Execution,
+    o: &super::query::Opened,
+    object: &str,
+    key: &Value,
+) -> Result<(), QueryError> {
+    let failed = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    if let Some(r) = o.form.form.report_state().as_mut() {
+        r.variant_key = key.clone();
+    }
+    if !appobj::can_save_user_data(app, ex) {
+        return Ok(());
+    }
+    let purpose = match o.form.form.purpose() {
+        p if p.is_empty() => p,
+        p => format!("/{p}"),
+    };
+    let system = ex
+        .global_property("ХранилищеСистемныхНастроек")
+        .map_err(failed)?;
+    let record = format!("{object}{purpose}/КлючТекущегоВарианта");
+    ex.call_method(
+        &system,
+        "Сохранить",
+        &mut [
+            Arg::Val(Value::from(record.as_str())),
+            Arg::Val(Value::from("")),
+            Arg::Val(key.clone()),
+        ],
+        false,
+    )
+    .map_err(failed)?;
+    Ok(())
+}
+
+fn on_save_user_settings(
+    ex: &mut Execution,
+    o: &super::query::Opened,
+    user: &Value,
+) -> Result<Value, QueryError> {
+    let copy = dcs_objects::copy_of_settings(user).unwrap_or_else(|| user.clone());
+    o.form
+        .fire(ex, "OnSaveUserSettingsAtServer", vec![copy.clone()])
+        .map_err(|e| QueryError::Raised(super::exc_text(&e)))?;
+    Ok(copy)
+}
+
+fn last_unread(
+    ex: &mut Execution,
+    o: &super::query::Opened,
+    object: &str,
+    variant: &str,
+) -> Result<bool, QueryError> {
+    let failed = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    if (o.form.form.report_state().as_ref()).is_some_and(|r| r.user_settings_unread) {
+        eprintln!(
+            "yellowcode: warning: {object}/{variant}: the last settings of the user stay as they are: they are not read"
+        );
+        return Ok(true);
+    }
+    let purpose = o.form.form.purpose();
+    let last = crate::open::last_user_settings(ex, object, variant, &purpose).map_err(failed)?;
+    let crate::open::LastSettings::Unread(why) = last else {
+        return Ok(false);
+    };
+    crate::open::unread_settings(ex, object, variant, &why).map_err(failed)?;
+    if let Some(r) = o.form.form.report_state().as_mut() {
+        r.user_settings_unread = true;
+    }
+    Ok(true)
 }
 
 fn report_of(object: &str) -> &str {
@@ -932,8 +1180,8 @@ pub(crate) fn compact_view_mode(
         )));
     }
     let cfg: &Configuration = &app.model().config;
-    let (id, _, _) =
-        super::elements::locate(cfg, &o.form_id).map_err(|_| refuse("the form is not found"))?;
+    let (id, _, _) = super::elements::locate(cfg, &o.described(cfg))
+        .map_err(|_| refuse("the form is not found"))?;
     let form_text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
     let result_path = form_prop(&form_text, "ReportResult").filter(|s| !s.is_empty());
     if result_path.is_none() {
@@ -1136,10 +1384,71 @@ fn report_title(
     }
 }
 
+fn begin_variant(opened: &super::query::Opened, key: &str) {
+    if let Some(r) = opened.form.form.report_state().as_mut() {
+        r.broken = true;
+        r.variant_key = Value::from(key);
+    }
+}
+
+fn fire(
+    ex: &mut Execution,
+    opened: &super::query::Opened,
+    event: &str,
+    values: Vec<Value>,
+) -> Result<Vec<Value>, QueryError> {
+    let fired = opened.form.fire(ex, event, values);
+    fired.map_err(|e| QueryError::Raised(super::exc_text(&e)))
+}
+
+fn save_variant(
+    ex: &mut Execution,
+    opened: &super::query::Opened,
+    storage: &Value,
+    full: &str,
+    key: &str,
+    presentation: Option<&str>,
+    settings: Value,
+) -> Result<(), QueryError> {
+    if let Some(r) = opened.form.form.report_state().as_mut() {
+        r.variant_key = Value::from(key);
+    }
+    if let Some(p) = presentation {
+        opened
+            .form
+            .form
+            .set_variant_presentation(ex, p.to_string())
+            .map_err(|e| QueryError::Code(super::exc_text(&ex.call_error(e))))?;
+    }
+    if let Some(r) = opened.form.form.report_state().as_mut() {
+        r.variant_modified = false;
+    }
+    fire(ex, opened, "OnSaveVariantAtServer", vec![settings.clone()])?;
+    ex.call_method(
+        storage,
+        "Сохранить",
+        &mut [
+            Arg::Val(Value::from(full)),
+            Arg::Val(Value::from(key)),
+            Arg::Val(settings),
+        ],
+        false,
+    )
+    .map_err(|e| {
+        refuse(format!(
+            "saving the variant: {}",
+            crate::proto::exc_text(&e)
+        ))
+    })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn save_variant_elchs(
     ex: &mut Execution,
     app: &appobj::Application,
     cfg: &Configuration,
+    opened: &super::query::Opened,
     attr_data: &Value,
     report: &str,
     full: &str,
@@ -1166,22 +1475,40 @@ pub(crate) fn save_variant_elchs(
     let settings = ex
         .get_member(&composer, "Настройки")
         .map_err(|e| refuse(format!("the settings: {}", crate::proto::exc_text(&e))))?;
-    ex.call_method(
+    let state = opened.form.form.report_state();
+    let was = state.as_ref().map(|r| {
+        (
+            r.variant_key.clone(),
+            r.variant_presentation.clone(),
+            r.variant_modified,
+        )
+    });
+    drop(state);
+    let saved = save_variant(
+        ex,
+        opened,
         &storage,
-        "Сохранить",
-        &mut [
-            Arg::Val(Value::from(full)),
-            Arg::Val(Value::from(key)),
-            Arg::Val(settings),
-        ],
-        false,
-    )
-    .map_err(|e| {
-        refuse(format!(
-            "saving the variant: {}",
-            crate::proto::exc_text(&e)
-        ))
-    })?;
+        full,
+        key,
+        desc_pres.as_deref(),
+        settings,
+    );
+    if let Err(e) = saved {
+        if let Some((variant, presentation, modified)) = was {
+            if desc_pres.is_some() {
+                opened
+                    .form
+                    .form
+                    .set_variant_presentation(ex, presentation)
+                    .map_err(|e| QueryError::Code(super::exc_text(&ex.call_error(e))))?;
+            }
+            if let Some(r) = opened.form.form.report_state().as_mut() {
+                r.variant_modified = modified;
+                r.variant_key = variant;
+            }
+        }
+        return Err(e);
+    }
     let mut out = String::new();
     let title = match &desc_pres {
         Some(pres) => {
@@ -1191,11 +1518,11 @@ pub(crate) fn save_variant_elchs(
         None => super::query::extended_object_presentation(o),
     };
     Ok(LoadedVariant {
-        presentation: desc_pres,
         elchs: out,
         title,
         items: None,
         new_quick: None,
+        kept: None,
     })
 }
 
@@ -1278,6 +1605,8 @@ pub(crate) fn load_variant_elchs(
     last: Option<i32>,
     prev_quick: Option<&crate::form::QuickItemsState>,
     key: &str,
+    purpose: &str,
+    opened: &super::query::Opened,
 ) -> Result<LoadedVariant, QueryError> {
     let o = cfg
         .objects
@@ -1298,6 +1627,20 @@ pub(crate) fn load_variant_elchs(
     let composer = ex
         .get_member(attr.2, "КомпоновщикНастроек")
         .map_err(|e| refuse(format!("the composer: {}", crate::proto::exc_text(&e))))?;
+    if let Err(e) = dcs_objects::restore_variant_settings(ex, &composer, &settings) {
+        let e = ex.call_error(e);
+        return Err(refuse(format!(
+            "the variant: {}",
+            crate::proto::exc_text(&e)
+        )));
+    }
+    begin_variant(opened, key);
+    fire(
+        ex,
+        opened,
+        "BeforeLoadVariantAtServer",
+        vec![settings.clone()],
+    )?;
     let settings = match dcs_objects::restore_variant_settings(ex, &composer, &settings) {
         Ok(s) => s,
         Err(e) => {
@@ -1311,23 +1654,101 @@ pub(crate) fn load_variant_elchs(
     ex.call_method(
         &composer,
         "ЗагрузитьНастройки",
-        &mut [bsl_vm::Arg::Val(settings)],
+        &mut [bsl_vm::Arg::Val(settings.clone())],
         false,
     )
     .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
+    opened
+        .form
+        .form
+        .set_variant_presentation(ex, presentation.clone())
+        .map_err(|e| QueryError::Code(super::exc_text(&ex.call_error(e))))?;
+    if let Some(r) = opened.form.form.report_state().as_mut() {
+        r.variant_modified = false;
+    }
+    fire(ex, opened, "OnLoadVariantAtServer", vec![settings])?;
+    let left = (opened.form.form.report_state().as_ref())
+        .map(|r| {
+            (
+                r.user_settings_key.clone(),
+                r.user_settings_presentation.clone(),
+            )
+        })
+        .unwrap_or_default();
+    let (own, kept) = kept_settings(ex, report, full, key, purpose)
+        .map_err(|e| refuse(format!("the user settings: {}", crate::proto::exc_text(&e))))?;
+    let standard = Value::Bool(own.is_none());
+    let user = match &own {
+        Some(own) => own.clone(),
+        None => ex
+            .get_member(&composer, "ПользовательскиеНастройки")
+            .map_err(|e| refuse(format!("the user settings: {}", crate::proto::exc_text(&e))))?,
+    };
+    fire(
+        ex,
+        opened,
+        "BeforeLoadUserSettingsAtServer",
+        vec![user.clone(), standard.clone()],
+    )?;
+    if own.is_some() {
+        ex.call_method(
+            &composer,
+            "ЗагрузитьПользовательскиеНастройки",
+            &mut [bsl_vm::Arg::Val(user.clone())],
+            false,
+        )
+        .map_err(|e| refuse(format!("the user settings: {}", crate::proto::exc_text(&e))))?;
+    }
+    if let Some(r) = opened.form.form.report_state().as_mut() {
+        r.user_settings_presentation = kept.presentation.clone();
+        r.user_settings_unread = kept.unread;
+        r.user_settings_modified = false;
+    }
+    fire(
+        ex,
+        opened,
+        "OnLoadUserSettingsAtServer",
+        vec![user, standard],
+    )?;
+    let processing = fire(
+        ex,
+        opened,
+        "OnUpdateUserSettingSetAtServer",
+        vec![Value::Bool(true)],
+    )?;
     let mut out = String::new();
     if !is_first {
         main_prop(&mut out, 18, &string(&presentation));
+    }
+    if !bsl_vm::ops::equal(&left.0, &kept.key) {
+        match &kept.key {
+            Value::Undefined => main_prop(&mut out, 15, "<lf:val xsi:nil=\"true\"/>"),
+            k => {
+                let k = key_text(ex, k);
+                main_prop(&mut out, 15, &string(&k));
+            }
+        }
+    }
+    if left.1 != kept.presentation {
+        main_prop(&mut out, 19, &string(&kept.presentation));
+    }
+    let title = report_title(o, &variants, key, &presentation);
+    if matches!(processing.first(), Some(Value::Bool(false))) {
+        return Ok(LoadedVariant {
+            elchs: out,
+            title,
+            items: None,
+            new_quick: old,
+            kept: Some(kept),
+        });
     }
     let next = old.as_ref().map(|i| i.next).or_else(|| last.map(|l| l + 1));
     let new = user_setting_items(ex, app, cfg, items, text, attr, report, || {
         next.ok_or_else(|| refuse("the items of the form are not given"))
     })?;
     replace_quick_items_elchs(&mut out, old.as_ref(), new.as_ref());
-    let title = report_title(o, &variants, key, &presentation);
     let new_quick = new.as_ref().map(UserSettingItems::to_state);
     Ok(LoadedVariant {
-        presentation: Some(presentation),
         elchs: out,
         title,
         items: old
@@ -1335,6 +1756,7 @@ pub(crate) fn load_variant_elchs(
             .zip(new_quick.as_ref())
             .map(|(o, n)| (o.as_created.clone(), n.as_created.clone())),
         new_quick,
+        kept: Some(kept),
     })
 }
 
@@ -1354,7 +1776,7 @@ pub(crate) fn update_user_settings_elchs(
         return Ok(None);
     }
     let cfg: &Configuration = &app.model().config;
-    let Ok((id, _, _)) = super::elements::locate(cfg, &o.form_id) else {
+    let Ok((id, _, _)) = super::elements::locate(cfg, &o.described(cfg)) else {
         return Ok(None);
     };
     let form_text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
@@ -1424,7 +1846,7 @@ pub(crate) fn update_user_settings_elchs(
         .and_then(|r| r.quick_items.clone());
     let next = old.as_ref().map(|i| i.next).or_else(|| {
         o.created_base
-            .or_else(|| super::elements::last_id(cfg, ex, &o.form_id))
+            .or_else(|| super::elements::last_id(cfg, ex, &o.described(cfg)))
             .map(|l| l + 1)
     });
     let new = user_setting_items(
@@ -1515,10 +1937,14 @@ pub(crate) fn variant_settings(
                 true,
             )
             .map_err(|e| {
-                refuse(format!(
-                    "loading the variant: {}",
-                    crate::proto::exc_text(&e)
-                ))
+                match super::form_choice::storage_handler_raised(&e, "ОбработкаЗагрузки")
+                {
+                    Some(answer) => QueryError::Raised(answer),
+                    None => refuse(format!(
+                        "loading the variant: {}",
+                        crate::proto::exc_text(&e)
+                    )),
+                }
             })?;
         if matches!(settings, Value::Undefined) {
             return Err(refuse(format!("no variant {key}")));
@@ -1530,9 +1956,9 @@ pub(crate) fn variant_settings(
 }
 
 pub(crate) struct LoadedVariant {
-    pub presentation: Option<String>,
     pub elchs: String,
     pub title: String,
     pub items: Option<(String, String)>,
     pub new_quick: Option<crate::form::QuickItemsState>,
+    pub kept: Option<KeptSettings>,
 }

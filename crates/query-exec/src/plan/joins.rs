@@ -37,11 +37,17 @@ impl Planner<'_> {
             pending.extend(rest);
             return Ok(wrap(p, pending));
         }
+        let mut conds = Vec::new();
+        if kind == JoinKind::Inner && !rep {
+            super::conjuncts(on, &mut conds);
+            conds.extend(left.iter().chain(&rest).cloned());
+        }
         let lp = self.rel(l, rep, left)?;
-        Ok(wrap(
-            self.joined(kind, lp, lw, r, on, eq, by_id, rep)?,
-            rest,
-        ))
+        let plain = wrap(self.joined(kind, lp, lw, r, on, eq, by_id, rep)?, rest);
+        match conds.is_empty() {
+            true => Ok(plain),
+            false => self.balance_of_row(l, r, &conds, plain),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

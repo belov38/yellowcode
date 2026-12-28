@@ -278,18 +278,19 @@ impl<'scope> Level<'scope> {
         })
     }
     pub(crate) fn of_table(memory: Option<&CompileArena>, id: QTableId) -> R<Level<'scope>> {
-        Self::of_table_scope(memory, id, FieldScope::All)
+        Self::of_table_scope(memory, id, "", FieldScope::All)
     }
     pub(crate) fn of_table_scope(
         memory: Option<&CompileArena>,
         id: QTableId,
+        alias: &str,
         scope: FieldScope,
     ) -> R<Level<'scope>> {
         let mut level = Self::new(memory)?;
         level.sources.push(
             memory,
             ScopeSource {
-                alias: mem::NameKey::raw(memory, "")?,
+                alias: mem::NameKey::raw(memory, alias)?,
                 cols: SourceCols::Table {
                     id,
                     periodicity: Periodicity::Absent,
@@ -304,6 +305,11 @@ impl<'scope> Level<'scope> {
                 all_fields: false,
             },
         )?;
+        if !alias.is_empty() {
+            let raw = mem::NameKey::raw(memory, alias)?;
+            let key = mem::NameKey::folded(memory, &raw)?;
+            level.by_alias.insert(memory, key, 0)?;
+        }
         Ok(level)
     }
     pub(crate) fn of_columns(memory: Option<&CompileArena>, cols: Columns) -> R<Level<'scope>> {

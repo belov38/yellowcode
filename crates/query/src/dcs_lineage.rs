@@ -13,12 +13,51 @@ pub struct SourceField {
 #[derive(Default)]
 pub struct Lineage {
     temps: HashMap<String, Vec<Vec<SourceField>>>,
+    of_steps: bool,
 }
 
 impl Lineage {
+    pub fn of_steps() -> Lineage {
+        Lineage {
+            of_steps: true,
+            ..Lineage::default()
+        }
+    }
+
+    fn stepped(
+        &self,
+        inner: Vec<SourceField>,
+        steps: &[Vec<(QTableId, QFieldId)>],
+    ) -> Vec<SourceField> {
+        if inner.is_empty()
+            && self.of_steps
+            && let Some((first, rest)) = steps.split_first()
+        {
+            return (first.iter())
+                .map(|(table, field)| SourceField {
+                    table: *table,
+                    field: *field,
+                    derefs: rest.to_vec(),
+                })
+                .collect();
+        }
+        inner.iter().map(|s| with_steps(s, steps)).collect()
+    }
+
     pub fn put(&mut self, name: &str, q: &Query) {
         let cols = self.query(q);
         self.temps.insert(fold_name(name), cols);
+    }
+
+    pub fn add(&mut self, name: &str, q: &Query) {
+        let more = self.query(q);
+        let cols = self.temps.entry(fold_name(name)).or_default();
+        for (k, fields) in more.into_iter().enumerate() {
+            match cols.get_mut(k) {
+                Some(c) => c.extend(fields),
+                None => cols.push(fields),
+            }
+        }
     }
 
     pub fn query(&self, q: &Query) -> Vec<Vec<SourceField>> {
@@ -40,6 +79,19 @@ impl Lineage {
             }
         }
         out
+    }
+
+    pub fn last_part(&self, q: &Query) -> Vec<Vec<SourceField>> {
+        let Some(part) = q.parts.last() else {
+            return Vec::new();
+        };
+        (part.items.iter())
+            .map(|it| {
+                let mut v = Vec::new();
+                self.item(part, it, &mut v);
+                v
+            })
+            .collect()
     }
 
     fn item(&self, sel: &Select, it: &Item, out: &mut Vec<SourceField>) {
@@ -98,26 +150,41 @@ impl Lineage {
                         },
                         out,
                     ),
-                    (From::Table { .. }, Col::Column(_)) => {}
+                    (From::Table { id, breakdown, .. }, Col::Column(i)) => {
+                        if let Some(f) = breakdown.get(*i as usize) {
+                            push(
+                                SourceField {
+                                    table: *id,
+                                    field: *f,
+                                    derefs: steps,
+                                },
+                                out,
+                            );
+                        }
+                    }
                     (From::Temp(t), Col::Column(i)) => {
                         if let Some(c) = self
                             .temps
                             .get(&fold_name(&t.name))
                             .and_then(|c| c.get(*i as usize))
                         {
-                            for s in c {
-                                push(with_steps(s, &steps), out);
+                            for s in self.stepped(c.clone(), &steps) {
+                                push(s, out);
                             }
                         }
                     }
                     (From::Subquery(q), Col::Column(i)) => {
                         if let Some(c) = self.query(q).get(*i as usize) {
-                            for s in c {
-                                push(with_steps(s, &steps), out);
+                            for s in self.stepped(c.clone(), &steps) {
+                                push(s, out);
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        for s in self.stepped(Vec::new(), &steps) {
+                            push(s, out);
+                        }
+                    }
                 }
             }
             TKind::Neg(x) | TKind::Not(x) => self.expr(sel, x, out),
@@ -147,8 +214,8 @@ impl Lineage {
                 let mut inner = Vec::new();
                 self.expr(sel, e, &mut inner);
                 let steps = steps(derefs);
-                for s in inner {
-                    push(with_steps(&s, &steps), out);
+                for s in self.stepped(inner, &steps) {
+                    push(s, out);
                 }
             }
             TKind::Func { args, .. } => args.iter().for_each(|x| self.expr(sel, x, out)),

@@ -56,6 +56,7 @@ pub(crate) fn vc_plan(ex: &mut Execution, schema: &Value, settings: &Value) -> C
         data_params: Vec::new(),
         vc: true,
         set_name,
+        parts: Vec::new(),
         records: None,
         table: None,
         detail: None,
@@ -299,6 +300,9 @@ fn conditions(
         }
         let kind = get(ex, f, "ВидСравнения")?;
         let kind = enum_name(&kind).unwrap_or_default();
+        if crate::compose::of_blank(kind) {
+            return Err(no(&format!("вид сравнения отбора настроек {kind}")));
+        }
         let (_, escape): (String, Option<Escape>) = condition_of(kind, PLACE, "П")?;
         let right = plain_value(ex, right)?;
         let right = match escape {
@@ -631,6 +635,31 @@ fn paren(e: Expr) -> Expr {
     }
 }
 
+fn chained(op: BinOp, first: Expr, rest: impl Iterator<Item = Expr>) -> Expr {
+    Expr {
+        kind: ExprKind::Chain {
+            first: Box::new(first),
+            rest: rest
+                .map(|expr| ast::ChainOp {
+                    op,
+                    op_span: UNSPLIT,
+                    expr,
+                })
+                .collect(),
+        },
+        span: SP,
+    }
+}
+
+pub(crate) fn one_condition(list: Vec<Expr>) -> Option<Expr> {
+    let mut list = list.into_iter();
+    let first = list.next()?;
+    if list.len() == 0 {
+        return Some(first);
+    }
+    Some(chained(BinOp::And, first, list))
+}
+
 fn condition(
     c: &Cond,
     columns: &[Column],
@@ -662,23 +691,7 @@ fn condition(
             };
             let mut list = list.into_iter();
             let first = list.next().ok_or_else(|| no("пустая группа отбора"))?;
-            let joined = if one {
-                first
-            } else {
-                Expr {
-                    kind: ExprKind::Chain {
-                        first: Box::new(first),
-                        rest: list
-                            .map(|expr| ast::ChainOp {
-                                op,
-                                op_span: UNSPLIT,
-                                expr,
-                            })
-                            .collect(),
-                    },
-                    span: SP,
-                }
-            };
+            let joined = if one { first } else { chained(op, first, list) };
             if *logic != Logic::Not {
                 return Ok(joined);
             }

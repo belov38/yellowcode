@@ -8,6 +8,7 @@ use crate::{
 };
 
 const PFS_INTERVAL: u32 = 8_088;
+const PAGES_PER_EXTENT: u64 = 8;
 const PFS_ALLOCATED: u8 = 0x40;
 const PFS_RECORD: usize = 4 + PFS_INTERVAL as usize;
 const HEADER_SIZE: usize = 96;
@@ -22,6 +23,7 @@ struct Laid {
 pub struct PageOverlay<S> {
     source: S,
     pages: BTreeMap<u32, Laid>,
+    reached: u64,
 }
 
 impl<S: PageSource> PageOverlay<S> {
@@ -29,11 +31,16 @@ impl<S: PageSource> PageOverlay<S> {
         PageOverlay {
             source,
             pages: BTreeMap::new(),
+            reached: 0,
         }
     }
 
     pub fn insert(&mut self, page: u32, bytes: Box<PageBytes>, origin: Option<PageOrigin>) {
         self.pages.insert(page, Laid { bytes, origin });
+    }
+
+    pub fn reach(&mut self, pages: u64) {
+        self.reached = self.reached.max(pages);
     }
 
     pub fn page(&self, page: u32) -> Option<&PageBytes> {
@@ -99,17 +106,24 @@ impl<S: PageSource> PageSource for PageOverlay<S> {
         let pfs = if base == 0 { 1 } else { base };
         match self.pages.get(&pfs) {
             Some(laid) => Ok(pfs_byte(&laid.bytes, page)? & PFS_ALLOCATED != 0),
-            None => self.source.is_allocated(page),
+            None if u64::from(page) < self.source.file_pages() => self.source.is_allocated(page),
+            None => {
+                let mut bytes = Box::new([0_u8; PAGE_SIZE]);
+                match self.source.read_page(pfs, &mut bytes)? {
+                    Some(_) => Ok(pfs_byte(&bytes, page)? & PFS_ALLOCATED != 0),
+                    None => Err(bak_pagemap::Error::Inconsistent(
+                        "a page past the end of the file has no PFS page in the backup or the replay",
+                    )),
+                }
+            }
         }
     }
 
     fn file_pages(&self) -> u64 {
-        let laid_end = self
-            .pages
-            .keys()
-            .next_back()
-            .map_or(0, |page| u64::from(*page) + 1);
-        self.source.file_pages().max(laid_end)
+        let laid_end = self.pages.keys().next_back().map_or(0, |page| {
+            (u64::from(*page) + 1).next_multiple_of(PAGES_PER_EXTENT)
+        });
+        self.source.file_pages().max(laid_end).max(self.reached)
     }
 
     fn read_page_in(

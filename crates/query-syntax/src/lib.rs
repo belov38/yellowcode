@@ -456,6 +456,7 @@ impl Drop for ast::AccessCondition {
             let form = std::mem::replace(
                 &mut self.form,
                 ast::AccessForm::Short {
+                    alias: None,
                     where_kw: Span::new(0, 0),
                     cond: null,
                 },

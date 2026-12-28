@@ -17,12 +17,14 @@ use crate::{
     bak_logscan::Limits,
     bak_pagemap::OpenOptions,
     bak_read::ReadSet,
-    bak_replay::Replayed,
+    bak_replay::{Limits as ReplayLimits, Replayed},
     config_cf::CfOptions,
     media::MediaInfo,
 };
 
-pub const SERVER_MAJORS: &[u8] = &[16, 17];
+pub const SERVER_MAJORS: &[u8] = &[12, 15, 16, 17];
+
+pub const ADR_MAJORS: &[u8] = &[15, 16];
 
 pub fn idle_options(cf: CfOptions) -> DirectOptions {
     DirectOptions {
@@ -30,7 +32,7 @@ pub fn idle_options(cf: CfOptions) -> DirectOptions {
         server_majors: Some(SERVER_MAJORS),
         refuse_adr: true,
         idle_window_first: true,
-        replay: None,
+        replay: Some(ReplayLimits::DEFAULT),
         ..DirectOptions::default()
     }
 }
@@ -243,8 +245,21 @@ pub(crate) fn idle_gate<'s>(
 }
 
 pub fn convert_cf_idle(source: &Path, output: &Path, cf: CfOptions) -> Result<DirectReport, Error> {
+    convert_cf_within(source, output, cf, ReplayLimits::DEFAULT)
+}
+
+fn convert_cf_within(
+    source: &Path,
+    output: &Path,
+    cf: CfOptions,
+    replay: ReplayLimits,
+) -> Result<DirectReport, Error> {
     let refused = RefCell::new(None);
-    match convert_cf_direct(source, output, &idle_options(cf), idle_gate(&refused)) {
+    let options = DirectOptions {
+        replay: Some(replay),
+        ..idle_options(cf)
+    };
+    match convert_cf_direct(source, output, &options, idle_gate(&refused)) {
         Err(Error::Gate(refusal)) => Err(match refused.into_inner() {
             Some(scope) => Error::Scope(scope),
             None => Error::Gate(refusal),
@@ -362,7 +377,8 @@ pub fn convert_cf(
     cf: CfOptions,
     mode: Mode,
 ) -> Result<Outcome, Error> {
-    convert_cf_detailed(source, output, cf, mode).map_err(|refused| refused.error)
+    convert_cf_detailed(source, output, cf, mode, ReplayLimits::DEFAULT)
+        .map_err(|refused| refused.error)
 }
 
 #[derive(Debug)]
@@ -372,11 +388,42 @@ pub struct Refused {
     pub log_not_applied: bool,
 }
 
+fn of_the_files(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::OutputExists(_) | Error::OutputPath(_) | Error::Source { .. } | Error::Io { .. }
+    )
+}
+
+fn name_the_refusal(warnings: &mut Vec<Scope>, strict: Error) {
+    let refusal = match strict {
+        Error::Scope(scope) => scope,
+        other => Scope::LogNotProven {
+            what: other.finding(),
+        },
+    };
+    let of_the_log = matches!(
+        refusal,
+        Scope::LogReplay { .. } | Scope::LogNotProven { .. } | Scope::LogWindowLimit { .. }
+    );
+    let busy = warnings
+        .iter()
+        .position(|scope| matches!(scope, Scope::LogWindowNotIdle { .. }));
+    if let Some(scope) = busy.and_then(|index| warnings.get_mut(index)) {
+        if of_the_log {
+            *scope = refusal;
+        }
+    } else if warnings.is_empty() || matches!(refusal, Scope::LogReplay { .. }) {
+        warnings.push(refusal);
+    }
+}
+
 pub fn convert_cf_detailed(
     source: &Path,
     output: &Path,
     cf: CfOptions,
     mode: Mode,
+    replay: ReplayLimits,
 ) -> Result<Outcome, Refused> {
     let strict_refusal = |error| Refused {
         error,
@@ -386,7 +433,7 @@ pub fn convert_cf_detailed(
         error,
         log_not_applied: true,
     };
-    let strict = match convert_cf_idle(source, output, cf) {
+    let strict = match convert_cf_within(source, output, cf, replay) {
         Ok(report) => {
             let log_records = report.gate.as_ref().map(|proof| proof.window.scan.records);
             let replay = report.replay.clone();
@@ -398,7 +445,7 @@ pub fn convert_cf_detailed(
                 replay,
             });
         }
-        Err(error) if mode == Mode::Strict || !error.suggests_server() => {
+        Err(error) if mode == Mode::Strict || of_the_files(&error) => {
             return Err(strict_refusal(error));
         }
         Err(error) => error,
@@ -412,19 +459,17 @@ pub fn convert_cf_detailed(
         *seen.borrow_mut() = Some(verdict);
         Ok(())
     };
-    let report =
-        convert_cf_direct(source, output, &warn_options(cf), gate).map_err(warn_refusal)?;
+    let report = match convert_cf_direct(source, output, &warn_options(cf), gate) {
+        Ok(report) => report,
+        Err(_) if !strict.suggests_server() => return Err(strict_refusal(strict)),
+        Err(error @ Error::Damaged { .. }) if unapplied_log_records(source).is_some() => {
+            return Err(warn_refusal(error.under_load()));
+        }
+        Err(error) => return Err(warn_refusal(error)),
+    };
     let verdict = seen.into_inner();
     let mut warnings = warnings_of(&report, verdict.as_ref());
-    if let Error::Scope(replay @ Scope::LogReplay { .. }) = strict {
-        match warnings
-            .iter_mut()
-            .find(|scope| matches!(scope, Scope::LogWindowNotIdle { .. }))
-        {
-            Some(scope) => *scope = replay,
-            None => warnings.push(replay),
-        }
-    }
+    name_the_refusal(&mut warnings, strict);
     let log_records = verdict.as_ref().and_then(window_records);
     Ok(Outcome {
         proven: warnings.is_empty(),

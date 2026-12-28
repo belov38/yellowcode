@@ -53,7 +53,6 @@ struct Layout {
     correspondence: bool,
     max_ext: usize,
     kinds: Option<ObjId>,
-    dimensions: bool,
 }
 
 fn refuse_set(member: &str) -> HostError {
@@ -194,10 +193,6 @@ fn layout(app: &Application, obj: ObjId) -> Result<Layout, HostError> {
         correspondence,
         max_ext: coa.map_or(0, |c| max_ext(app, c)),
         kinds: coa.and_then(|c| kinds_chart(app, c)),
-        dimensions: def
-            .fields
-            .iter()
-            .any(|f| f.std.is_none() && f.role == FieldRole::Dimension),
     })
 }
 
@@ -211,14 +206,14 @@ pub(crate) struct AccState {
 
 pub(crate) struct AccSet {
     app: Arc<Application>,
-    obj: ObjId,
+    pub(super) obj: ObjId,
     ty: TypeId,
     filter: Rc<AccumFilter>,
     layout: Rc<Layout>,
     records: RefCell<Vec<Rc<AccRecord>>>,
     movements: bool,
     posting: Rc<Cell<bool>>,
-    posted: Cell<Option<RefValue>>,
+    document: Cell<Option<RefValue>>,
     state: Rc<AccState>,
     module: RefCell<Option<bsl_vm::ModuleInstanceRef>>,
     extra: RefCell<Option<Value>>,
@@ -259,6 +254,7 @@ impl AccSet {
             used: Cell::new(true),
             value: RefCell::new(recorder.unwrap_or(Value::Undefined)),
         });
+        let document = as_ref(&item.value.borrow()).filter(|r| !r.is_empty());
         let ty = type_of(app, obj, Category::RecordSet)?;
         let set = Rc::new_cyclic(|me| AccSet {
             app: app.clone(),
@@ -267,12 +263,7 @@ impl AccSet {
             layout: Rc::new(layout),
             records: RefCell::new(Vec::new()),
             movements,
-            posted: Cell::new(
-                posting
-                    .get()
-                    .then(|| as_ref(&item.value.borrow()))
-                    .flatten(),
-            ),
+            document: Cell::new(document),
             posting,
             state: Rc::default(),
             module: RefCell::new(None),
@@ -351,29 +342,33 @@ impl AccSet {
         Ok(Value::Object(r))
     }
 
-    fn columns(&self, ex: &mut Execution, member: &str) -> CallResult<Value> {
-        if !self.layout.correspondence {
-            return Err(refuse_set(&format!("{member}: регистр без корреспонденции")).into());
-        }
-        if self.layout.dimensions && self.layout.max_ext > 0 {
-            return Err(refuse_set(&format!("{member}: регистр с измерениями и субконто")).into());
-        }
+    fn columns(&self, ex: &mut Execution, asked: Option<&[String]>) -> CallResult<Value> {
+        let left_out = |name: &str| asked.is_some_and(|l| !l.iter().any(|x| x == name));
         let table = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
         let list = ex.get_member(&table, "Колонки")?;
         for c in &self.layout.cols {
+            if left_out(&c.name) {
+                continue;
+            }
             let def = self.app.model().obj(self.obj);
-            let field = def
+            let account = matches!(
+                def.fields.get(c.field).and_then(|f| f.std),
+                Some(StdAttr::Account | StdAttr::AccountDr | StdAttr::AccountCr)
+            );
+            let ty = if account {
+                let chart = chart(&self.app, def)
+                    .ok_or_else(|| refuse_set("Выгрузить: регистр без плана счетов"))?;
+                crate::values::typedesc::ref_to(&self.app, ex, chart)?
+            } else {
+                crate::recordset::field_column_type(&self.app, ex, self.obj, c.field)?
+            };
+            let field = self
+                .app
+                .model()
+                .obj(self.obj)
                 .fields
                 .get(c.field)
                 .ok_or_else(|| internal("a column without a field"))?;
-            let account = matches!(
-                field.std,
-                Some(StdAttr::Account | StdAttr::AccountDr | StdAttr::AccountCr)
-            );
-            let ty = match chart(&self.app, def).filter(|_| account) {
-                Some(coa) => crate::values::typedesc::ref_to(&self.app, ex, coa)?,
-                None => crate::recordset::field_column_type(&self.app, ex, self.obj, c.field)?,
-            };
             let title = match (c.side, field.std) {
                 (_, Some(StdAttr::AccountDr)) => "Счет Дт".to_string(),
                 (_, Some(StdAttr::AccountCr)) => "Счет Кт".to_string(),
@@ -392,46 +387,197 @@ impl AccSet {
             ];
             ex.call_method(&list, "Добавить", &mut a, true)?;
         }
-        let mut a = [Arg::Val(Value::from("МоментВремени"))];
-        let moment = ex.construct_by_name("ОписаниеТипов", &mut a)?;
-        let mut a = [
-            Arg::Val(Value::from("МоментВремени")),
-            Arg::Val(moment),
-            Arg::Val(Value::from("Момент времени")),
-            Arg::Val(Value::from(COLUMN_WIDTH)),
-        ];
-        ex.call_method(&list, "Добавить", &mut a, true)?;
-        for (name, title) in self.ext_columns() {
-            let any = ex.construct_by_name("ОписаниеТипов", &mut [])?;
+        if !left_out("МоментВремени") {
+            let mut a = [Arg::Val(Value::from("МоментВремени"))];
+            let moment = ex.construct_by_name("ОписаниеТипов", &mut a)?;
             let mut a = [
-                Arg::Val(Value::from(name.as_str())),
-                Arg::Val(any),
-                Arg::Val(Value::from(title.as_str())),
+                Arg::Val(Value::from("МоментВремени")),
+                Arg::Val(moment),
+                Arg::Val(Value::from("Момент времени")),
                 Arg::Val(Value::from(COLUMN_WIDTH)),
             ];
             ex.call_method(&list, "Добавить", &mut a, true)?;
         }
+        for (_, suffix) in self.ext_sides() {
+            for i in 1..=self.layout.max_ext {
+                for (word, title) in [("ВидСубконто", "Вид субконто"), ("Субконто", "Субконто")]
+                {
+                    let name = format!("{word}{suffix}{i}");
+                    if left_out(&name) {
+                        continue;
+                    }
+                    let chart = self
+                        .layout
+                        .kinds
+                        .ok_or_else(|| refuse_set("Выгрузить: план счетов без видов субконто"))?;
+                    let ty = if word == "ВидСубконто" {
+                        crate::values::typedesc::ref_to(&self.app, ex, chart)?
+                    } else {
+                        let set = crate::objects::chart_type_set(&self.app, chart)
+                            .ok_or_else(|| internal("the types of the ext dimensions"))?;
+                        crate::values::typedesc::from_standard(&self.app, ex, &set)?
+                    };
+                    let title = format!("{title}{i} {suffix}");
+                    let mut a = [
+                        Arg::Val(Value::from(name.as_str())),
+                        Arg::Val(ty),
+                        Arg::Val(Value::from(title.trim_end())),
+                        Arg::Val(Value::from(COLUMN_WIDTH)),
+                    ];
+                    ex.call_method(&list, "Добавить", &mut a, true)?;
+                }
+            }
+        }
         Ok(table)
     }
 
-    fn ext_columns(&self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for side in [Side::Dt, Side::Ct] {
-            let s = side.suffix();
-            for i in 1..=self.layout.max_ext {
-                out.push((format!("ВидСубконто{s}{i}"), format!("Вид субконто{i} {s}")));
-                out.push((format!("Субконто{s}{i}"), format!("Субконто{i} {s}")));
-            }
+    fn ext_sides(&self) -> &'static [(Side, &'static str)] {
+        if self.layout.correspondence {
+            &[(Side::Dt, "Дт"), (Side::Ct, "Кт")]
+        } else {
+            &[(Side::Dt, "")]
         }
-        out
     }
 
-    fn unload(&self, ex: &mut Execution) -> CallResult<Value> {
-        let table = self.columns(ex, "Выгрузить")?;
+    fn is_active(&self, col: usize) -> bool {
+        let field = self.layout.cols.get(col).map(|c| c.field);
+        (field.and_then(|f| self.app.model().obj(self.obj).fields.get(f)))
+            .is_some_and(|f| f.std == Some(StdAttr::Active))
+    }
+
+    fn load(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let table = crate::meta::arg_value(ex, args, 0)?;
+        let is_table = platform_catalog::catalog()
+            .find_type("ТаблицаЗначений")
+            .is_some_and(|t| table.type_id() == TypeId::of_catalog(t));
+        if !is_table {
+            return Err(crate::meta::type_mismatch(1).into());
+        }
+        let count = |ex: &mut Execution, v: &Value| -> CallResult<i64> {
+            match ex.call_method(v, "Количество", &mut [], true)? {
+                Value::Number(n) => Ok(n.trunc_to_i64_saturating()),
+                _ => Err(internal("a count that is not a number").into()),
+            }
+        };
+        let at = |ex: &mut Execution, v: &Value, i: i64| {
+            ex.call_method(v, "Получить", &mut [Arg::Val(Value::from(i))], true)
+        };
+        let list = ex.get_member(&table, "Колонки")?;
+        let mut names = Vec::new();
+        for i in 0..count(ex, &list)? {
+            let column = at(ex, &list, i)?;
+            if let Value::String(name) = ex.get_member(&column, "Имя")? {
+                names.push(fold_name(&name.to_string_lossy()));
+            }
+        }
+        let has = |name: &str| names.contains(&fold_name(name));
+        let number = |c: &Col| {
+            let f = self.app.model().obj(self.obj).fields.get(c.field);
+            f.is_some_and(|f| f.std == Some(StdAttr::LineNumber))
+        };
+        let mut cells = Vec::new();
+        for (i, c) in self.layout.cols.iter().enumerate() {
+            if has(&c.name) && !number(c) {
+                cells.push((i, c.name.as_str()));
+            }
+        }
+        let mut pairs = Vec::new();
+        for &(side, suffix) in self.ext_sides() {
+            for i in 1..=self.layout.max_ext {
+                let (kind, value) = (
+                    format!("ВидСубконто{suffix}{i}"),
+                    format!("Субконто{suffix}{i}"),
+                );
+                match (has(&kind), has(&value)) {
+                    (true, _) => pairs.push((side, kind, has(&value).then_some(value))),
+                    (false, true) => {
+                        let suffix = if suffix.is_empty() { "Дт" } else { suffix };
+                        return Err(HostError::text(
+                            &format!("Требуется колонка вида субконто! (ВидСубконто{suffix}{i})"),
+                            &format!(
+                                "Extra dimension type column is required! (ВидСубконто{suffix}{i})"
+                            ),
+                        )
+                        .into());
+                    }
+                    (false, false) => {}
+                }
+            }
+        }
+        let mut records = Vec::new();
+        for i in 0..count(ex, &table)? {
+            ex.charge(1)?;
+            let row = at(ex, &table, i)?;
+            let record = AccRecord::new(ex, self)?;
+            for (col, name) in &cells {
+                let v = ex.get_member(&row, name)?;
+                let v = match self.is_active(*col) {
+                    true => super::loaded_activity(&v),
+                    false => v,
+                };
+                if !matches!(v, Value::Undefined | Value::Null) {
+                    record.assign(ex, *col, v)?;
+                }
+            }
+            for (side, kind, value) in &pairs {
+                let key = ex.get_member(&row, kind)?;
+                if matches!(key, Value::Undefined | Value::Null) {
+                    continue;
+                }
+                let Some(r) = as_ref(&key).filter(|r| Some(r.obj) == self.layout.kinds) else {
+                    return Err(HostError::text(
+                        &format!(
+                            "В колонке вид субконто содержится значение неверного типа! ({kind})"
+                        ),
+                        &format!(
+                            "Extra dimension type column contains a value of a wrong type! ({kind})"
+                        ),
+                    )
+                    .into());
+                };
+                if r.id.0 == [0; 16] {
+                    continue;
+                }
+                if let Some(value) = value {
+                    let v = ex.get_member(&row, value)?;
+                    record.ext(*side).index_set(ex, &key, v)?;
+                }
+            }
+            records.push(record);
+        }
+        *self.records.borrow_mut() = records;
+        self.state.modified.set(true);
+        Ok(Value::Undefined)
+    }
+
+    fn unload(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let own: Vec<Rc<AccRecord>> = self.records.borrow().clone();
+        let records: Vec<(usize, Rc<AccRecord>)> = match crate::meta::arg_value(ex, args, 0)? {
+            Value::Undefined => own.into_iter().enumerate().collect(),
+            v => {
+                let items =
+                    bsl_stdlib::array_items(&v).ok_or_else(|| crate::meta::type_mismatch(1))?;
+                let mut picked = Vec::with_capacity(items.len());
+                for item in &items {
+                    let place = item
+                        .as_object()
+                        .and_then(|o| o.as_any().downcast_ref::<AccRecord>())
+                        .and_then(|x| own.iter().position(|r| std::ptr::eq(&**r, x)))
+                        .ok_or_else(|| refuse_set("Выгрузить: строка не запись набора"))?;
+                    if let Some(record) = own.get(place) {
+                        picked.push((place, record.clone()));
+                    }
+                }
+                picked
+            }
+        };
+        let asked = crate::recordset::listed_names(ex, args, 1)?;
+        let asked = asked.as_deref();
+        let table = self.columns(ex, asked)?;
+        let wanted = |name: &str| asked.is_none_or(|l| l.iter().any(|x| x == name));
         let empty_kind = match self.layout.kinds {
             Some(k) => crate::values::refs::empty_ref(&self.app, k)?,
-            None if self.layout.max_ext == 0 => Value::Undefined,
-            None => return Err(refuse_set("Выгрузить: план счетов без видов субконто").into()),
+            None => Value::Undefined,
         };
         let number = self
             .app
@@ -440,31 +586,38 @@ impl AccSet {
             .fields
             .iter()
             .position(|f| f.std == Some(StdAttr::LineNumber));
-        let records: Vec<Rc<AccRecord>> = self.records.borrow().clone();
-        for (place, record) in records.into_iter().enumerate() {
+        for (place, record) in records {
+            ex.charge(1)?;
             let row = ex.call_method(&table, "Добавить", &mut [], true)?;
             let values = record.cells.borrow().clone();
             for (c, mut v) in self.layout.cols.iter().zip(values) {
+                if !wanted(&c.name) {
+                    continue;
+                }
                 if number == Some(c.field) {
                     v = crate::recordset::number_or_place(v, place);
                 }
                 ex.set_member(&row, &c.name, v)?;
             }
-            let empty = bsl_stdlib::api::new_point_in_time(ex, BslDate::EMPTY, &Value::Undefined)?;
-            ex.set_member(&row, "МоментВремени", empty)?;
-            for side in [Side::Dt, Side::Ct] {
+            if wanted("МоментВремени") {
+                let empty =
+                    bsl_stdlib::api::new_point_in_time(ex, BslDate::EMPTY, &Value::Undefined)?;
+                ex.set_member(&row, "МоментВремени", empty)?;
+            }
+            for &(side, suffix) in self.ext_sides() {
                 let entries = record.ext(side).entries.borrow().clone();
                 for i in 0..self.layout.max_ext {
                     let (kind, value) = entries
                         .get(i)
                         .cloned()
                         .unwrap_or_else(|| (empty_kind.clone(), Value::Undefined));
-                    ex.set_member(
-                        &row,
-                        &format!("ВидСубконто{}{}", side.suffix(), i + 1),
-                        kind,
-                    )?;
-                    ex.set_member(&row, &format!("Субконто{}{}", side.suffix(), i + 1), value)?;
+                    for (word, v) in [("ВидСубконто", kind), ("Субконто", value)]
+                    {
+                        let name = format!("{word}{suffix}{}", i + 1);
+                        if wanted(&name) {
+                            ex.set_member(&row, &name, v)?;
+                        }
+                    }
                 }
             }
         }
@@ -512,9 +665,7 @@ impl HostObject for AccSet {
         let name =
             template_member(ex, self.ty, m).map_or_else(|| m.0.to_string(), |n| n.1.to_string());
         if name == "Записывать" && !self.state.done.get() {
-            let on = super::as_flag(self.state.selected.get(), &v)
-                .ok_or_else(|| refuse_set("Записывать: значение не Булево"))?;
-            self.state.selected.set(on);
+            super::assign_flag(&self.state.selected, &v);
             return Ok(());
         }
         Err(refuse_set(&format!("{name} (запись)")).into())
@@ -562,17 +713,6 @@ impl HostObject for AccSet {
             Some((true, "Модифицированность")) if args.is_empty() => {
                 Ok(Value::Bool(self.state.modified.get()))
             }
-            Some((true, "Метаданные")) if args.is_empty() => {
-                let cx = self
-                    .app
-                    .md_ctx()
-                    .ok_or_else(|| internal("no Метаданные context"))?;
-                Ok(crate::meta::value_of(
-                    &cx,
-                    ex,
-                    crate::meta::MdKey::Path(crate::meta::MdPath::Object(self.obj)),
-                ))
-            }
             Some((true, "Добавить")) if args.is_empty() => self.add(ex),
             Some((true, "ДобавитьДебет" | "ДобавитьКредит"))
                 if args.is_empty() && self.layout.correspondence =>
@@ -587,9 +727,11 @@ impl HostObject for AccSet {
                 self.state.modified.set(true);
                 Ok(Value::Undefined)
             }
-            Some((true, "Выгрузить")) if args.is_empty() => self.unload(ex),
-            Some((true, "ВыгрузитьКолонки")) if args.is_empty() => {
-                self.columns(ex, "ВыгрузитьКолонки")
+            Some((true, "Выгрузить")) => self.unload(ex, args),
+            Some((true, "Загрузить")) => self.load(ex, args),
+            Some((true, "ВыгрузитьКолонки")) => {
+                let asked = crate::recordset::listed_names(ex, args, 0)?;
+                self.columns(ex, asked.as_deref())
             }
             _ => Err(refuse_set(&name).into()),
         }
@@ -830,6 +972,19 @@ impl AccRecord {
                     Some(e) if Some(e.type_idx()) == kind => v,
                     _ => bsl_stdlib::api::system_enum_value("ВидДвиженияБухгалтерии", "Дебет")
                         .ok_or_else(|| internal("no kind of a movement"))?,
+                }
+            }
+            Some(StdAttr::Account | StdAttr::AccountDr | StdAttr::AccountCr) => {
+                match chart(&self.app, self.app.model().obj(self.obj)) {
+                    Some(coa) => {
+                        let mut of_chart = f.clone();
+                        of_chart.types = crate::model::TypeSet {
+                            atoms: [crate::model::TypeAtom::Ref(coa)].into_iter().collect(),
+                            ..Default::default()
+                        };
+                        crate::values::typedesc::cast_to_field(&self.app, ex, &of_chart, v)?
+                    }
+                    None => crate::values::typedesc::cast_to_field(&self.app, ex, f, v)?,
                 }
             }
             _ => crate::values::typedesc::cast_to_field(&self.app, ex, f, v)?,
@@ -2997,7 +3152,9 @@ fn write_manager(ex: &mut Execution, set: &AccSet, args: &[Arg]) -> CallResult<(
         .ok_or_else(|| internal("the write of a record set outside a call"))?;
     txn.check().map_err(|e| e.host())?;
     txn.begin();
-    let ended = match store(ex, &app, &txn, set, r, false) {
+    let ended = match store(ex, &app, &txn, set, r, false)
+        .and_then(|()| crate::event_log::records_written(ex, &app, set.obj, Some(r)))
+    {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
             let _ = txn.rollback(&*app);
@@ -3018,8 +3175,8 @@ fn write_own(ex: &mut Execution, set: &AccSet, args: &[Arg]) -> CallResult<()> {
     if !replacing {
         return Err(refuse_write("параметр Замещать").into());
     }
-    let Some(r) = set.posted.get().filter(|_| set.posting.get()) else {
-        return Err(refuse_write("набор движений вне обработки проведения").into());
+    let Some(r) = set.document.get() else {
+        return Err(refuse_write("набор нового документа").into());
     };
     if !set.filter.item.used.get() || set.recorder() != Some(r) {
         return Err(refuse_write("отбор изменён").into());
@@ -3029,13 +3186,17 @@ fn write_own(ex: &mut Execution, set: &AccSet, args: &[Arg]) -> CallResult<()> {
         .ok_or_else(|| internal("the write of a record set outside a call"))?;
     txn.check().map_err(|e| e.host())?;
     txn.begin();
-    let ended = match store(ex, &app, &txn, set, r, true) {
+    let modified = set.state.modified.get();
+    let ended = match store(ex, &app, &txn, set, r, set.posting.get()) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
             let _ = txn.rollback(&*app);
             Err(e)
         }
     };
+    if ended.is_err() && !set.posting.get() {
+        set.state.modified.set(modified);
+    }
     ended?;
     set.state.modified.set(false);
     Ok(())
@@ -3240,7 +3401,7 @@ impl AccSet {
             return Err(refuse_write("набор после записи не наблюдён").into());
         }
         *self.filter.item.value.borrow_mut() = crate::values::refs::ref_value(&self.app, r)?;
-        self.posted.set(Some(r));
+        self.document.set(Some(r));
         Ok(())
     }
 

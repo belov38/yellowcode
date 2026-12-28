@@ -59,6 +59,7 @@ pub struct Props {
     pub read_only: Option<bool>,
     pub data_path: Option<String>,
     pub command_name: Option<String>,
+    pub command_parameter: Option<CommandParameter>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub auto_max_width: Option<bool>,
@@ -177,6 +178,30 @@ const SPACING: &[(&str, Spacing)] = &[
     ("Double", Spacing::Double),
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum CommandParameter {
+    Object(String),
+    Types(Vec<(String, bool)>),
+}
+
+impl CommandParameter {
+    fn read(n: &XNode) -> Option<Self> {
+        let text = n.text.trim();
+        if n.children.is_empty() {
+            return (!text.is_empty()).then(|| Self::Object(text.to_string()));
+        }
+        n.children
+            .iter()
+            .map(|c| match c.name.as_str() {
+                "Type" => Some((c.text.trim().to_string(), false)),
+                "TypeSet" => Some((c.text.trim().to_string(), true)),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .map(Self::Types)
+    }
+}
+
 impl Props {
     pub(crate) fn set(
         &mut self,
@@ -235,6 +260,10 @@ impl Props {
             "ReadOnly" => boolean!(read_only),
             "DataPath" => string!(data_path),
             "CommandName" => string!(command_name),
+            "Parameter" => match CommandParameter::read(n) {
+                Some(p) => self.command_parameter = Some(p),
+                None => bad_value = true,
+            },
             "Width" => number!(width),
             "Height" => number!(height),
             "AutoMaxWidth" => boolean!(auto_max_width),

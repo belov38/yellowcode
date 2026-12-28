@@ -4,6 +4,7 @@ use crate::events::{self, Event};
 use crate::model::{AccumRegType, FieldDef, FieldRole, ObjId, ObjKind, StdAttr};
 use crate::objects::ObjectInstance;
 use crate::read_budget as budget;
+use crate::row_check::{self, RowRights};
 use crate::session::{call_ctx, internal};
 use crate::totals::TotalsPlan;
 use crate::txn::{CallTxn, Commit};
@@ -347,8 +348,7 @@ fn layout<'a>(
     ex: &mut Execution,
     app: &'a Arc<Application>,
     obj: ObjId,
-    posting: bool,
-    recorder: RefValue,
+    privileged: bool,
 ) -> CallResult<Layout<'a>> {
     Reg::new(app, obj, "Записать").check_shape_with(true, false)?;
     let def = app.model().obj(obj);
@@ -369,15 +369,8 @@ fn layout<'a>(
     if app.options().read_only_scope.is_some() {
         return Err(refuse_write("приложение только для чтения (read_scope)").into());
     }
-    let privileged_posting = posting
-        && !ex.effective_flags().safe_mode
-        && app
-            .model()
-            .obj(recorder.obj)
-            .behavior
-            .post_in_privileged_mode;
-    if !(privileged_posting && call_ctx(ex).is_some()) {
-        match crate::write::data_write(ex, app, def.md, &["Update"])? {
+    if !past_rights(ex, privileged) {
+        match crate::write::data_write_by_rows(ex, app, def.md, &["Update"])? {
             crate::write::DataWrite::NoUsers
             | crate::write::DataWrite::Privileged
             | crate::write::DataWrite::Allowed => {}
@@ -385,6 +378,9 @@ fn layout<'a>(
                 return Err(crate::rights::access_violation().into());
             }
         }
+    }
+    if !past_rights(ex, privileged) && !ex.effective_flags().privileged {
+        crate::write::plans_read(ex, app, obj, true)?;
     }
     let st = app
         .model()
@@ -419,6 +415,53 @@ fn layout<'a>(
         area,
         dim_hash: ti.field_by_std(ibschema::names::StdField::DimHash),
     })
+}
+
+fn past_rights(ex: &mut Execution, privileged: bool) -> bool {
+    privileged && !ex.effective_flags().safe_mode && call_ctx(ex).is_some()
+}
+
+fn posts_privileged(app: &Application, posting: bool, r: RefValue) -> bool {
+    posting && app.model().obj(r.obj).behavior.post_in_privileged_mode
+}
+
+struct SetRights {
+    update: Option<RowRights>,
+    read: Option<RowRights>,
+}
+
+impl SetRights {
+    fn of(
+        ex: &mut Execution,
+        app: &Application,
+        obj: ObjId,
+        privileged: bool,
+    ) -> Result<SetRights, HostError> {
+        let past = past_rights(ex, privileged);
+        let md = app.model().obj(obj).md;
+        let mut asked = |right| {
+            if past {
+                return Ok(None);
+            }
+            RowRights::of(ex, app, md, &[right])
+        };
+        Ok(SetRights {
+            update: asked("Update")?,
+            read: asked("Read")?,
+        })
+    }
+
+    fn before(
+        &self,
+        w: &dyn ibschema::store::ReadTxn,
+        table: TableId,
+        change: &Rewrite,
+        stay: &[Row],
+    ) -> Result<(), HostError> {
+        row_check::admit(self.update.as_ref(), w, table, &change.removed)?;
+        row_check::admit(self.read.as_ref(), w, table, &change.removed)?;
+        row_check::admit(self.read.as_ref(), w, table, stay)
+    }
 }
 
 fn rows_of(
@@ -540,7 +583,8 @@ fn store(
     r: RefValue,
     posting: bool,
 ) -> CallResult<()> {
-    store_as(ex, app, txn, set, r, posting, Kept::Same)
+    let privileged = posts_privileged(app, posting, r);
+    store_as(ex, app, txn, set, r, privileged, Kept::Same)
 }
 
 fn store_as(
@@ -549,7 +593,7 @@ fn store_as(
     txn: &Rc<CallTxn>,
     set: &AccumSet,
     r: RefValue,
-    posting: bool,
+    privileged: bool,
     kept: Kept,
 ) -> CallResult<()> {
     if set.lock_for_change.get() && !crate::data_lock::managed_locks(app, txn) {
@@ -562,9 +606,10 @@ fn store_as(
     if has_events {
         set.events(ex, Event::BeforeWrite, &replacing)?;
     }
-    let lay = layout(ex, app, set.obj, posting, r)?;
+    let lay = layout(ex, app, set.obj, privileged)?;
+    let rights = SetRights::of(ex, app, set.obj, privileged)?;
     let rows = rows_of(ex, &lay, set, r)?;
-    let before = replace(ex, app, txn, &lay, rows, r, kept)?;
+    let before = replace(ex, app, txn, &lay, &rights, rows, r, kept)?;
     let def = app.model().obj(set.obj);
     let recorder = crate::values::refs::ref_value(app, r)?;
     for (n, record) in set.records.borrow().iter().enumerate() {
@@ -584,10 +629,11 @@ fn empty(
     txn: &Rc<CallTxn>,
     set: &AccumSet,
     r: RefValue,
+    privileged: bool,
 ) -> CallResult<()> {
     set.records.borrow_mut().clear();
     set.state.changed();
-    store_as(ex, app, txn, set, r, true, Kept::Same)?;
+    store_as(ex, app, txn, set, r, privileged, Kept::Same)?;
     set.state.modified.set(false);
     Ok(())
 }
@@ -613,10 +659,11 @@ pub(crate) fn remove_records(
     txn: &Rc<CallTxn>,
     reg: ObjId,
     r: RefValue,
+    privileged: bool,
 ) -> CallResult<()> {
     if app.model().obj(reg).kind == ObjKind::InformationRegister {
         let recorder = crate::values::refs::ref_value(app, r)?;
-        return crate::recordset::remove_by_recorder(ex, app, reg, recorder);
+        return crate::recordset::remove_by_recorder(ex, app, reg, recorder, privileged);
     }
     if app.model().obj(reg).kind == ObjKind::AccountingRegister {
         return super::acc::remove_records(ex, app, txn, reg, r);
@@ -624,10 +671,11 @@ pub(crate) fn remove_records(
     if set_has_handlers(app, reg) {
         let v = AccumSet::create(ex, app, reg, super::Recorder::Of(r), Rc::default())?;
         let set = set_of(&v).ok_or_else(|| internal("an accumulation set"))?;
-        return empty(ex, app, txn, set, r);
+        return empty(ex, app, txn, set, r, privileged);
     }
-    let lay = layout(ex, app, reg, true, r)?;
-    replace(ex, app, txn, &lay, Vec::new(), r, Kept::Nothing)?;
+    let lay = layout(ex, app, reg, privileged)?;
+    let rights = SetRights::of(ex, app, reg, privileged)?;
+    replace(ex, app, txn, &lay, &rights, Vec::new(), r, Kept::Nothing)?;
     Ok(())
 }
 
@@ -642,6 +690,7 @@ pub(crate) fn remove_own_records(
     txn: &Rc<CallTxn>,
     reg: ObjId,
     r: RefValue,
+    privileged: bool,
 ) -> CallResult<()> {
     let app = inst.app.clone();
     let kind = app.model().obj(reg).kind;
@@ -650,7 +699,7 @@ pub(crate) fn remove_own_records(
         ObjKind::AccumulationRegister | ObjKind::AccountingRegister
     ) || !set_has_handlers(&app, reg)
     {
-        return remove_records(ex, &app, txn, reg, r);
+        return remove_records(ex, &app, txn, reg, r, privileged);
     }
     let movements = inst.movements_of(ex)?;
     let m = movements_of(&movements)?;
@@ -666,7 +715,7 @@ pub(crate) fn remove_own_records(
     }
     let set = set_of(&v).ok_or_else(|| internal("an accumulation set"))?;
     set.recorder.set(Some(r));
-    empty(ex, &app, txn, set, r)
+    empty(ex, &app, txn, set, r, privileged)
 }
 
 pub(crate) fn undoing_begin(
@@ -750,11 +799,13 @@ fn other_activity(app: &Application, def: &crate::model::ObjDef, line: usize) ->
     HostError::text(&text, &text)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replace(
     ex: &mut Execution,
     app: &Arc<Application>,
     txn: &Rc<CallTxn>,
     lay: &Layout<'_>,
+    rights: &SetRights,
     mut rows: Vec<Row>,
     r: RefValue,
     kept: Kept,
@@ -798,6 +849,16 @@ fn replace(
                 )?
                 .collect::<StoreResult<Vec<(RowHandle, Row)>>>()?;
             let mut before = 0;
+            let asked = rights.read.is_some();
+            let stay: Vec<Row> = match kept {
+                _ if !asked => Vec::new(),
+                Kept::Nothing => Vec::new(),
+                Kept::All => found.iter().map(|(_, row)| row.clone()).collect(),
+                Kept::Same => (found.iter().zip(&rows))
+                    .filter(|((_, old), new)| same_row(old, new))
+                    .map(|((_, old), _)| old.clone())
+                    .collect(),
+            };
             let change = match kept {
                 Kept::Nothing => Rewrite::of(found, &[]),
                 Kept::All => {
@@ -818,7 +879,14 @@ fn replace(
                 Ok(p) => p,
                 Err(e) => return Ok(Err(e)),
             };
+            if let Err(e) = rights.before(&*w, lay.table, &change, &stay) {
+                return Ok(Err(e));
+            }
             change.write(w, lay.table)?;
+            if let Err(e) = row_check::admit(rights.update.as_ref(), &*w, lay.table, &change.added)
+            {
+                return Ok(Err(e));
+            }
             if let Some(g) = &registration {
                 let nodes = g.nodes(&*w)?;
                 g.apply(w, &nodes, &change_key)?;
@@ -951,7 +1019,14 @@ pub(super) fn write_set(ex: &mut Execution, set: &AccumSet, args: &[Arg]) -> Cal
     let modified = set.state.modified.get();
     txn.begin();
     let posting = set.doc.is_some() && set.posting.get();
-    let written = store_as(ex, &app, &txn, set, r, posting, kept);
+    let privileged = posts_privileged(&app, posting, r);
+    let written = store_as(ex, &app, &txn, set, r, privileged, kept).and_then(|()| {
+        if posting {
+            Ok(())
+        } else {
+            crate::event_log::records_written(ex, &app, set.obj, Some(r))
+        }
+    });
     let ended = match written {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
@@ -1061,7 +1136,7 @@ pub(crate) fn write_movements(
     };
     let m = movements_of(&movements)?;
     bind(ex, &inst.app, m, r)?;
-    write_by_rule(ex, m, false)?;
+    write_by_rule(ex, m, false, false)?;
     Ok(std::mem::take(&mut *m.written.borrow_mut()))
 }
 
@@ -1223,7 +1298,7 @@ pub(crate) fn posting_end(movements: &Value) {
     }
 }
 
-fn write_by_rule(ex: &mut Execution, m: &Movements, posting: bool) -> CallResult<()> {
+fn write_by_rule(ex: &mut Execution, m: &Movements, posting: bool, log: bool) -> CallResult<()> {
     let Some(r) = m.r.get() else {
         return Err(internal("the posting of a document without its reference").into());
     };
@@ -1239,13 +1314,20 @@ fn write_by_rule(ex: &mut Execution, m: &Movements, posting: bool) -> CallResult
         txn.check().map_err(|e| e.host())?;
         if let Some(set) = super::acc::of(v) {
             super::acc::store(ex, &m.app, &txn, set, r, true)?;
+            if log {
+                crate::event_log::records_written(ex, &m.app, set.obj, Some(r))?;
+            }
             set.wrote();
         } else if let Some(set) = set_of(v) {
             store(ex, &m.app, &txn, set, r, posting)?;
+            if log {
+                crate::event_log::records_written(ex, &m.app, set.obj, Some(r))?;
+            }
             set.state.modified.set(false);
         } else {
             crate::recordset::fix_recorder(ex, v, crate::values::refs::ref_value(&m.app, r)?)?;
-            crate::recordset::write_set(ex, v, true)?;
+            let privileged = posts_privileged(&m.app, posting, r);
+            crate::recordset::write_movements(ex, v, privileged, log)?;
             crate::recordset::movements_modified_off(v);
         }
         let known = m.written.borrow().iter().any(|w| match (w, v) {
@@ -1276,7 +1358,7 @@ pub(crate) fn write_collection(ex: &mut Execution, m: &Movements) -> CallResult<
     txn.check().map_err(|e| e.host())?;
     let wrote = m.written.borrow().len();
     txn.begin();
-    let ended = match write_by_rule(ex, m, posting) {
+    let ended = match write_by_rule(ex, m, posting, !posting) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
             m.written.borrow_mut().truncate(wrote);
@@ -1292,6 +1374,6 @@ pub(crate) fn write_collection(ex: &mut Execution, m: &Movements) -> CallResult<
 
 pub(crate) fn posting_finish(ex: &mut Execution, movements: &Value) -> CallResult<Vec<Value>> {
     let m = movements_of(movements)?;
-    write_by_rule(ex, m, true)?;
+    write_by_rule(ex, m, true, false)?;
     Ok(std::mem::take(&mut *m.written.borrow_mut()))
 }

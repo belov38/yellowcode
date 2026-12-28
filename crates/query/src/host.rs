@@ -58,6 +58,10 @@ pub trait QueryHost: BindHost {
     fn source_fields_off(&self, _: &mut Execution, fields: &[crate::SourceField]) -> Vec<bool> {
         vec![false; fields.len()]
     }
+    fn source_fields_closed(&self, _: &mut Execution, fields: &[crate::SourceField]) -> Vec<bool> {
+        vec![false; fields.len()]
+    }
+    fn ask_view(&self) {}
 }
 
 pub struct PresentationException;

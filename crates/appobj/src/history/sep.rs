@@ -1,7 +1,7 @@
 use crate::Application;
-use crate::model::{ObjId, ObjKind};
+use crate::model::ObjId;
 use crate::recordset::text;
-use crate::separation_mode::session_param_of;
+use crate::separation_mode::{condition_is_off, session_param_of};
 use crate::session::{call_ctx, read_session_param};
 use crate::values::refs::as_ref;
 use bsl_prim::fold_name;
@@ -47,7 +47,7 @@ impl SepCtx {
         {
             let separate_extensions =
                 text(ca, "ConfigurationExtensionsSeparation") == Some("Separate");
-            let cond_off = is_conditionally_off(app, ex, ca)?;
+            let cond_off = condition_is_off(app, ex, ca)?;
             let area_val = area.and_then(|scope| area_value_for(map, scope, ca.id));
 
             let (strictly_used, session_val) = if cond_off {
@@ -228,41 +228,6 @@ impl SepCtx {
             _ => Ok(None),
         }
     }
-}
-
-pub(crate) fn is_conditionally_off(
-    app: &Application,
-    ex: &mut Execution,
-    ca: &MdObject,
-) -> CallResult<bool> {
-    let cond = match ca.prop("ConditionalSeparation") {
-        Some(md_model::Value::Text(t)) => t.as_str(),
-        Some(md_model::Value::Ref(r)) => r.name.as_str(),
-        _ => return Ok(false),
-    };
-    let Some(name) = cond.strip_prefix("Constant.") else {
-        return Ok(false);
-    };
-    let folded = fold_name(name);
-    let Some(obj) = app
-        .model()
-        .objects
-        .iter()
-        .position(|o| o.kind == ObjKind::Constant && fold_name(&o.name) == folded)
-        .and_then(|i| u32::try_from(i).ok())
-        .map(ObjId)
-    else {
-        return Ok(false);
-    };
-    Ok(matches!(
-        crate::managers::constants::read_value(
-            ex,
-            app,
-            obj,
-            crate::managers::constants::Reader::Service
-        )?,
-        Value::Bool(false)
-    ))
 }
 
 fn area_value_for(

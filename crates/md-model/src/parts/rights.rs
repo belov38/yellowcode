@@ -85,12 +85,75 @@ pub enum RightTarget {
     StandardAttribute { owner: Guid, id: i32 },
 }
 
+const PARTS: i32 = -1_000_000;
+const PARTS_STEP: i32 = 1_000_000;
+
+const ATTRIBUTE: &str = "03f171e8-326f-41c6-9fa5-932a0b12cddf";
+const SECTION: &str = "28db313d-dbc2-4b83-8c4a-d2aeee708062";
+
+const NUMBERED: [(&str, &str); 2] = [
+    ("ExtDimension", "91162600-3161-4326-89a0-4a7cecd5092a"),
+    ("ExtDimensionType", "b3b48b29-d652-47ab-9d21-7e06768c31b5"),
+];
+
+const EXT_DIMENSION_TYPES: i32 = -12;
+const OF_EXT_DIMENSION_TYPES: [(i32, &str); 4] = [
+    (-12, "LineNumber"),
+    (-13, "ExtDimensionType"),
+    (-14, "Predefined"),
+    (-15, "TurnoversOnly"),
+];
+
+pub fn part_attribute(first: (i32, &str), second: (i32, &str)) -> Option<(i32, String)> {
+    if first == (EXT_DIMENSION_TYPES, SECTION) && second.1 == ATTRIBUTE {
+        let (id, name) = OF_EXT_DIMENSION_TYPES
+            .iter()
+            .find(|(id, _)| *id == second.0)?;
+        return Some((
+            PARTS - 2 * PARTS_STEP + id,
+            format!("StandardTabularSection.ExtDimensionTypes.StandardAttribute.{name}"),
+        ));
+    }
+    let k = NUMBERED.iter().position(|(_, class)| *class == second.1)?;
+    let (name, _) = NUMBERED.get(k)?;
+    if first != (second.0, ATTRIBUTE) || !(0..1000).contains(&second.0) {
+        return None;
+    }
+    Some((
+        PARTS - i32::try_from(k).ok()? * PARTS_STEP - second.0,
+        format!("StandardAttribute.{name}{}", second.0 + 1),
+    ))
+}
+
+pub const UNKNOWN_PART: &str = "StandardAttribute.?";
+
 impl RightTarget {
+    pub fn unknown_part(owner: Guid) -> RightTarget {
+        RightTarget::StandardAttribute {
+            owner,
+            id: i32::MIN,
+        }
+    }
+
+    pub fn owner_of_unknown_part(&self) -> Option<Guid> {
+        match *self {
+            RightTarget::StandardAttribute { owner, id } if id == i32::MIN => Some(owner),
+            _ => None,
+        }
+    }
+
     pub fn is_field(&self) -> bool {
         matches!(
             self,
             RightTarget::Child { field: true, .. } | RightTarget::StandardAttribute { .. }
         )
+    }
+
+    pub fn owner_of_part(&self) -> Option<Guid> {
+        match *self {
+            RightTarget::StandardAttribute { owner, id } if id <= PARTS => Some(owner),
+            _ => None,
+        }
     }
 
     #[doc(hidden)]

@@ -5,17 +5,16 @@ use crate::{
     bak_catalog::{KeyColumn, UnitOwner},
     bak_checksum::PAGE_SIZE,
     bak_footprint::{self, Class, Treatment, Units},
+    bak_guard::{Regions, column_regions, has_key, key_values, same_key},
     bak_logrec::{self, LogRecord},
     bak_logscan::{Context, Operation, Record, TransactionId},
     bak_overlay::PageOverlay,
     bak_pagemap::{self, PageOrigin},
     bak_read::{self, PageBytes, PageReader, PageSource},
-    bak_record::Storage,
-    bak_redo::{self, Fail, Kept, PageRecord},
+    bak_redo::{self, Fail, Kept, PageRecord, Versions},
     bak_table::{AllocUnit, UnitKind, UnitMap},
     bak_txn::Window,
     media::Lsn,
-    records::FixedVarRecord,
 };
 
 const TYPE_BITS: u8 = 0x0E;
@@ -26,8 +25,8 @@ const TYPE_GHOST_DATA: u8 = 6;
 const TYPE_BLOB_FRAGMENT: u8 = 4;
 const DELETED_FRAGMENT: u8 = VERSIONING_TAG | (7 << 1);
 const DELETED_FRAGMENT_LEN: usize = 1 + VERSIONING_TAG_LEN;
-const HAS_NULL_BITMAP: u8 = 0x10;
-const HAS_VARIABLE_COLUMNS: u8 = 0x20;
+const ALLOCATION_PAGES_UNIT: u64 = 99 << 16;
+const PFS_ALLOCATED: u8 = 0x40;
 const RECORD_HEADER: usize = 4;
 const TYPE_DATA: u8 = 1;
 const LEVEL_AT: usize = 3;
@@ -37,12 +36,14 @@ const OBJECT_ID_AT: usize = 24;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub max_kept_bytes: usize,
+    pub max_pages: usize,
     pub max_searched_pages: usize,
 }
 
 impl Limits {
     pub const DEFAULT: Limits = Limits {
         max_kept_bytes: 256 << 20,
+        max_pages: bak_redo::Limits::DEFAULT.max_pages,
         max_searched_pages: 1 << 20,
     };
 }
@@ -124,9 +125,44 @@ impl Error {
 
 #[derive(Debug, Clone)]
 enum Entry {
-    Kept(Kept),
+    Kept(Box<Kept>),
     Passed(Class),
     Refused,
+}
+
+impl Entry {
+    fn cost(&self) -> usize {
+        ENTRY_COST
+            + match self {
+                Entry::Kept(kept) => kept.cost(),
+                Entry::Passed(_) | Entry::Refused => 0,
+            }
+    }
+}
+
+const ENTRY_COST: usize = 2 * size_of::<(Lsn, Entry)>();
+
+pub(crate) fn entry_cost(record: &LogRecord<'_>, units: &Units) -> usize {
+    match bak_footprint::treatment(record, units) {
+        Treatment::Redo(class) if undone_by_record(class, record.operation) => {
+            ENTRY_COST + Kept::cost_of(record.length)
+        }
+        _ => ENTRY_COST,
+    }
+}
+
+pub(crate) const LIMIT_BYTES: &str = "bytes of the records of open transactions";
+pub(crate) const LIMIT_PAGES: &str = "pages laid over the backup";
+
+pub(crate) fn room_for<S: PageSource>(
+    overlay: &PageOverlay<S>,
+    page: u32,
+    max_pages: usize,
+) -> Result<(), Error> {
+    if overlay.len() >= max_pages && overlay.page(page).is_none() {
+        return Err(Error::Limit(LIMIT_PAGES));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -135,6 +171,7 @@ pub struct Collector<'a> {
     limits: Limits,
     live: HashMap<TransactionId, Vec<(Lsn, Entry)>>,
     bytes: usize,
+    engine_fields: HashMap<u64, BTreeSet<(usize, usize)>>,
 }
 
 impl<'a> Collector<'a> {
@@ -144,10 +181,17 @@ impl<'a> Collector<'a> {
             limits,
             live: HashMap::new(),
             bytes: 0,
+            engine_fields: HashMap::new(),
         }
     }
 
     pub fn record(&mut self, record: &Record<'_>) -> Result<(), Error> {
+        if matches!(
+            record.operation,
+            Operation::CountDelta | Operation::RootChange
+        ) {
+            self.engine_field(record)?;
+        }
         let id = record.transaction;
         if id.is_none() {
             return Ok(());
@@ -157,13 +201,7 @@ impl<'a> Collector<'a> {
             Operation::CommitXact | Operation::AbortXact
         ) {
             if let Some(entries) = self.live.remove(&id) {
-                let freed: usize = entries
-                    .iter()
-                    .map(|(_, entry)| match entry {
-                        Entry::Kept(kept) => kept.byte_len(),
-                        _ => 0,
-                    })
-                    .sum();
+                let freed: usize = entries.iter().map(|(_, entry)| entry.cost()).sum();
                 self.bytes = self.bytes.saturating_sub(freed);
             }
             return Ok(());
@@ -176,32 +214,73 @@ impl<'a> Collector<'a> {
             source,
         })?;
         let entry = match bak_footprint::treatment(&parsed, self.units) {
-            Treatment::Redo(Class::TableRows | Class::LargeValues | Class::Catalog) => {
+            Treatment::Redo(class) if undone_by_record(class, record.operation) => {
                 let kept = Kept::from_record(record, parsed.length)
                     .ok_or(Error::Limit("a record longer than its bytes"))?;
-                self.bytes = self.bytes.saturating_add(kept.byte_len());
-                if self.bytes > self.limits.max_kept_bytes {
-                    return Err(Error::Limit("bytes of the records of open transactions"));
-                }
-                Entry::Kept(kept)
+                Entry::Kept(Box::new(kept))
             }
             Treatment::Redo(class) | Treatment::Outside(class) => Entry::Passed(class),
             Treatment::Refuse(_) => Entry::Refused,
         };
+        self.bytes = self.bytes.saturating_add(entry.cost());
+        if self.bytes > self.limits.max_kept_bytes {
+            return Err(Error::Limit(LIMIT_BYTES));
+        }
         self.live.entry(id).or_default().push((record.lsn, entry));
         Ok(())
     }
 
+    fn engine_field(&mut self, record: &Record<'_>) -> Result<(), Error> {
+        let parsed = bak_logrec::parse(record).map_err(|source| Error::Record {
+            lsn: record.lsn,
+            source,
+        })?;
+        let Some(target) = parsed.page else {
+            return Ok(());
+        };
+        let fields = self
+            .engine_fields
+            .entry(target.allocation_unit & !0xFFFF)
+            .or_default();
+        match &parsed.payload {
+            bak_logrec::Payload::CountDelta(count) => {
+                fields.extend(count.fields().iter().map(|field| {
+                    let at = usize::from(field.offset);
+                    (at, at + usize::from(field.size))
+                }));
+            }
+            bak_logrec::Payload::RootChange(root) => {
+                let at = bak_redo::root_field(root.kind);
+                fields.insert((at, at + bak_redo::page_id(root.new_page).len()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn kept(&self, transaction: TransactionId, lsn: Lsn) -> Option<&Kept> {
+        let entries = self.live.get(&transaction)?;
+        let index = entries.binary_search_by_key(&lsn, |(at, _)| *at).ok()?;
+        match entries.get(index) {
+            Some((_, Entry::Kept(kept))) => Some(kept),
+            _ => None,
+        }
+    }
+
     pub fn finish(self) -> Collected {
+        let mut entries: Vec<(Lsn, Entry)> = self.live.into_values().flatten().collect();
+        entries.sort_unstable_by_key(|(lsn, _)| *lsn);
         Collected {
-            entries: self.live.into_values().flatten().collect(),
+            engine_fields: self.engine_fields,
+            entries,
         }
     }
 }
 
 #[derive(Debug, Default)]
 pub struct Collected {
-    entries: HashMap<Lsn, Entry>,
+    entries: Vec<(Lsn, Entry)>,
+    engine_fields: HashMap<u64, BTreeSet<(usize, usize)>>,
 }
 
 impl Collected {
@@ -212,6 +291,14 @@ impl Collected {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    fn entry(&self, lsn: Lsn) -> Option<&Entry> {
+        let index = self
+            .entries
+            .binary_search_by_key(&lsn, |(at, _)| *at)
+            .ok()?;
+        self.entries.get(index).map(|(_, entry)| entry)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -221,6 +308,21 @@ pub struct Report {
     pub moved: u64,
     pub pages: BTreeSet<u32>,
     pub units: BTreeSet<u64>,
+}
+
+fn undone_by_record(class: Class, operation: Operation) -> bool {
+    match class {
+        Class::TableRows | Class::LargeValues | Class::Catalog => true,
+        Class::Pfs => operation == Operation::ModifyRow,
+        Class::Iam => matches!(operation, Operation::SetBits | Operation::ModifyRow),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Catalog,
+    Rows,
 }
 
 struct Target<'k> {
@@ -235,11 +337,14 @@ pub struct Schema<'a> {
     pub owners: &'a [UnitOwner],
     pub units: &'a Units,
     pub keys: &'a HashMap<i64, Vec<KeyColumn>>,
+    pub left: &'a BTreeSet<u32>,
+    pub versioned: bool,
 }
 
 pub fn undo<S: PageSource>(
     window: &Window,
     collected: &Collected,
+    part: Part,
     schema: Schema<'_>,
     overlay: &mut PageOverlay<S>,
     limits: Limits,
@@ -283,9 +388,39 @@ pub fn undo<S: PageSource>(
             )
         })
         .collect();
+    if part == Part::Rows {
+        for (_, entry) in &collected.entries {
+            let Entry::Kept(kept) = entry else { continue };
+            if kept.operation() != Operation::FormatPage {
+                continue;
+            }
+            let record = bak_logrec::parse(&kept.record()).map_err(|source| Error::Record {
+                lsn: kept.lsn(),
+                source,
+            })?;
+            if !record.elements.is_empty()
+                && record.page.is_some_and(|page| {
+                    schema.units.class(page.allocation_unit) != Some(Class::Catalog)
+                })
+            {
+                return Err(Error::Unsupported {
+                    at: At {
+                        lsn: record.lsn,
+                        operation: record.operation,
+                        context: record.context,
+                        page: record.page.map_or(0, |page| page.page.page),
+                    },
+                    what: "a page a transaction open at the end of the window wrote whole",
+                });
+            }
+        }
+    }
     let mut undo = Undo {
         overlay,
         targets,
+        engine_fields: &collected.engine_fields,
+        left: schema.left,
+        versioned: schema.versioned,
         limits,
         searched: 0,
         report: Report::default(),
@@ -295,19 +430,112 @@ pub fn undo<S: PageSource>(
             *undo.report.passed.entry(Class::Bookkeeping).or_insert(0) += 1;
             continue;
         }
-        match collected.entries.get(&lsn) {
+        match collected.entry(lsn) {
             None => return Err(Error::Incomplete { transaction }),
             Some(Entry::Passed(class)) => *undo.report.passed.entry(*class).or_insert(0) += 1,
             Some(Entry::Refused) => return Err(Error::Refused { lsn }),
-            Some(Entry::Kept(kept)) => undo.step(kept)?,
+            Some(Entry::Kept(kept)) => undo.step(kept, part)?,
         }
     }
     Ok(undo.report)
 }
 
+pub fn deallocations<S: PageSource>(
+    window: &Window,
+    collected: &Collected,
+    units: &Units,
+    overlay: &mut PageOverlay<S>,
+    limits: Limits,
+) -> Result<BTreeSet<u32>, Error> {
+    let mut steps: Vec<&Kept> = window
+        .open
+        .iter()
+        .flat_map(|open| &open.undo)
+        .filter_map(|step| match collected.entry(step.lsn) {
+            Some(Entry::Kept(kept)) if kept.context() == Context::Pfs => Some(&**kept),
+            _ => None,
+        })
+        .collect();
+    steps.sort_unstable_by_key(|kept| std::cmp::Reverse(kept.lsn()));
+    let mut pages = BTreeSet::new();
+    for kept in steps {
+        let record = bak_logrec::parse(&kept.record()).map_err(|source| Error::Record {
+            lsn: kept.lsn(),
+            source,
+        })?;
+        let target = record.page.ok_or(Error::Limit(
+            "a kept record of an open transaction without a page",
+        ))?;
+        if target.allocation_unit != ALLOCATION_PAGES_UNIT
+            && !units
+                .class(target.allocation_unit)
+                .is_some_and(Class::is_read)
+        {
+            continue;
+        }
+        let at = At {
+            lsn: record.lsn,
+            operation: record.operation,
+            context: record.context,
+            page: target.page.page,
+        };
+        let (before, after) = (
+            record.element(0).unwrap_or_default(),
+            record.element(1).unwrap_or_default(),
+        );
+        let bak_logrec::Payload::Row(change) = record.payload else {
+            return Err(Error::Unsupported {
+                at,
+                what: "a change of a PFS page of another form",
+            });
+        };
+        if before.is_empty() || before.len() != after.len() {
+            return Err(Error::Unsupported {
+                at,
+                what: "a change of a PFS page without its images",
+            });
+        }
+        let allocated = |byte: &u8| byte & PFS_ALLOCATED != 0;
+        let gained = before
+            .iter()
+            .zip(after)
+            .any(|(before, after)| !allocated(before) && allocated(after));
+        let lost = before
+            .iter()
+            .zip(after)
+            .any(|(before, after)| allocated(before) && !allocated(after));
+        match (lost, gained) {
+            (false, _) => continue,
+            (true, false) => {}
+            (true, true) => {
+                return Err(Error::Unsupported {
+                    at,
+                    what: "a change of a PFS page that allocates and deallocates",
+                });
+            }
+        }
+        let mut bytes = Box::new([0_u8; PAGE_SIZE]);
+        let origin = overlay.read_page(target.page.page, &mut bytes)?;
+        let slot = usize::try_from(target.slot).map_err(|_| Error::Mismatch {
+            at,
+            what: "a change of a PFS page without a slot",
+        })?;
+        bak_redo::undo_bytes(&mut bytes, slot, usize::from(change.offset), before, after)
+            .map_err(|error| fail(at, error))?;
+        bak_redo::seal(&mut bytes);
+        room_for(overlay, target.page.page, limits.max_pages)?;
+        overlay.insert(target.page.page, bytes, origin);
+        pages.insert(target.page.page);
+    }
+    Ok(pages)
+}
+
 struct Undo<'o, 'k, S> {
     overlay: &'o mut PageOverlay<S>,
     targets: HashMap<u64, Target<'k>>,
+    left: &'k BTreeSet<u32>,
+    versioned: bool,
+    engine_fields: &'k HashMap<u64, BTreeSet<(usize, usize)>>,
     limits: Limits,
     searched: usize,
     report: Report,
@@ -330,7 +558,7 @@ fn fail(at: At, fail: Fail) -> Error {
     }
 }
 
-fn data_page_unit(page: &PageBytes) -> Option<u64> {
+pub(crate) fn data_page_unit(page: &PageBytes) -> Option<u64> {
     if u8_at(page, 1) != Some(TYPE_DATA) || u8_at(page, LEVEL_AT) != Some(0) {
         return None;
     }
@@ -358,153 +586,56 @@ fn body(row: &[u8]) -> Option<(u8, &[u8])> {
     ))
 }
 
-fn key_values<'a>(
-    columns: &[KeyColumn],
-    key: &'a [u8],
-) -> Result<Vec<Option<&'a [u8]>>, &'static str> {
-    let form = "a key element of another form than the key columns";
-    let status = *key.first().ok_or(form)?;
-    if status & 1 != 0 {
-        return Err(form);
-    }
-    let count = columns.len();
-    let mut values: Vec<Option<&[u8]>> = vec![Some(&[]); count];
-    let mut at = 1_usize;
-    let mut variable = Vec::new();
-    for (index, column) in columns.iter().enumerate() {
-        match column.storage {
-            Some(Storage::Fixed { width, .. }) => {
-                let width = usize::from(width);
-                let value = key.get(at..at + width).ok_or(form)?;
-                if let Some(slot) = values.get_mut(index) {
-                    *slot = Some(value);
-                }
-                at += width;
-            }
-            Some(Storage::Variable { .. }) => variable.push(index),
-            Some(Storage::Bit { .. }) => {
-                return Err("a bit column in the key of a clustered index");
-            }
-            None => return Err("a key column of a type the reader does not cut"),
-        }
-    }
-    if usize::from(u16_at(key, at).ok_or(form)?) != count {
-        return Err(form);
-    }
-    at += 2;
-    let mut nulls: &[u8] = &[];
-    if status & HAS_NULL_BITMAP != 0 {
-        nulls = key.get(at..at + count.div_ceil(8)).ok_or(form)?;
-        at += count.div_ceil(8);
-    }
-    if status & HAS_VARIABLE_COLUMNS != 0 {
-        let stored = usize::from(u16_at(key, at).ok_or(form)?);
-        if stored > variable.len() {
-            return Err(form);
-        }
-        let ends = at + 2;
-        let mut previous = ends + 2 * stored;
-        for (number, index) in variable.iter().take(stored).enumerate() {
-            let end = usize::from(u16_at(key, ends + 2 * number).ok_or(form)? & 0x7FFF);
-            let value = key.get(previous..end).ok_or(form)?;
-            if let Some(slot) = values.get_mut(*index) {
-                *slot = Some(value);
-            }
-            previous = end;
-        }
-        at = previous;
-    }
-    if at != key.len() {
-        return Err(form);
-    }
-    for (index, value) in values.iter_mut().enumerate() {
-        if nulls
-            .get(index / 8)
-            .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
-        {
-            *value = None;
-        }
-    }
-    Ok(values)
+fn same_bytes(
+    held: &[u8],
+    wanted: &[u8],
+    offset: usize,
+    fields: Option<&BTreeSet<(usize, usize)>>,
+) -> bool {
+    held.len() == wanted.len()
+        && (held == wanted
+            || fields.is_some_and(|fields| {
+                held.iter().zip(wanted).enumerate().all(|(index, (a, b))| {
+                    a == b
+                        || fields
+                            .iter()
+                            .any(|&(from, end)| (from..end).contains(&(offset + index)))
+                })
+            }))
 }
 
-fn has_key(columns: &[KeyColumn], values: &[Option<&[u8]>], row: &[u8]) -> bool {
-    let Ok(record) = FixedVarRecord::parse(row) else {
-        return false;
-    };
-    columns.iter().zip(values).all(|(column, wanted)| {
-        let bit = usize::from(column.null_bit);
-        let null = bit == 0 || bit > record.column_count || record.is_null(bit - 1) == Some(true);
-        match column.storage {
-            Some(Storage::Fixed { offset, width }) => {
-                let Some(wanted) = wanted else {
-                    return null;
-                };
-                let start = usize::from(offset).saturating_sub(RECORD_HEADER);
-                !null && record.fixed.get(start..start + usize::from(width)) == Some(*wanted)
-            }
-            Some(Storage::Variable { ordinal }) => {
-                let found = if null {
-                    &[][..]
-                } else {
-                    usize::from(ordinal)
-                        .checked_sub(1)
-                        .and_then(|index| record.variables.get(index))
-                        .map_or(&[][..], |variable| variable.data)
-                };
-                let wanted = wanted.unwrap_or_default();
-                if column.uniquifier {
-                    let zero = |value: &[u8]| value.is_empty() || value == [0; 4];
-                    found == wanted || (zero(found) && zero(wanted))
-                } else {
-                    found == wanted
-                }
-            }
-            _ => false,
+fn same_row(
+    held: Option<(u8, &[u8])>,
+    wanted: Option<(u8, &[u8])>,
+    fields: Option<&BTreeSet<(usize, usize)>>,
+) -> bool {
+    match (held, wanted) {
+        (Some((status, held)), Some((other, wanted))) => {
+            status == other && same_bytes(held, wanted, 1, fields)
         }
-    })
+        _ => false,
+    }
 }
 
-type Regions<'a> = Vec<(usize, usize, &'a [u8], &'a [u8])>;
+fn leaves_nothing(record: &LogRecord<'_>) -> bool {
+    matches!(record.payload, bak_logrec::Payload::Row(change) if change.modify_size == 0)
+}
 
-fn column_regions<'a>(record: &LogRecord<'a>) -> Result<Regions<'a>, &'static str> {
-    let form = "a change of columns of another form";
-    let words = |element: Option<&[u8]>| -> Option<Vec<usize>> {
-        let element = element?;
-        if !element.len().is_multiple_of(2) {
-            return None;
-        }
-        Some(
-            element
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| usize::from(u16::from_le_bytes(*pair)))
-                .collect(),
-        )
+fn row_before(row: &[u8], record: &LogRecord<'_>) -> Option<Vec<u8>> {
+    let bak_logrec::Payload::Row(change) = record.payload else {
+        return None;
     };
-    let offsets = words(record.elements.first().copied()).ok_or(form)?;
-    let lengths = words(record.elements.get(1).copied()).ok_or(form)?;
-    let count = lengths.len();
-    if count == 0 || offsets.len() != 2 * count || record.elements.len() != 4 + 2 * count {
-        return Err(form);
+    let (before, after) = (record.element(0)?, record.element(1)?);
+    let offset = usize::from(change.offset);
+    if before.len() != usize::from(change.modify_size)
+        || row.get(offset..offset + after.len()) != Some(after)
+    {
+        return None;
     }
-    let mut regions = Vec::with_capacity(count);
-    for (index, length) in lengths.iter().enumerate() {
-        let (Some(&before_at), Some(&after_at), Some(before), Some(after)) = (
-            offsets.get(2 * index),
-            offsets.get(2 * index + 1),
-            record.elements.get(4 + 2 * index).copied(),
-            record.elements.get(5 + 2 * index).copied(),
-        ) else {
-            return Err(form);
-        };
-        if before.len() != *length {
-            return Err("a change of columns without its before images");
-        }
-        regions.push((before_at, after_at, before, after));
-    }
-    Ok(regions)
+    let mut out = row.to_vec();
+    out.splice(offset..offset + after.len(), before.iter().copied())
+        .for_each(drop);
+    Some(out)
 }
 
 fn columns_before(row: &[u8], regions: &Regions<'_>) -> Option<Vec<u8>> {
@@ -535,11 +666,13 @@ impl<S: PageSource> Undo<'_, '_, S> {
         mut bytes: Box<PageBytes>,
         origin: Option<PageOrigin>,
         unit: u64,
-    ) {
+    ) -> Result<(), Error> {
+        room_for(self.overlay, page, self.limits.max_pages)?;
         bak_redo::seal(&mut bytes);
         self.overlay.insert(page, bytes, origin);
         self.report.pages.insert(page);
         self.report.units.insert(unit);
+        Ok(())
     }
 
     fn locate(
@@ -567,8 +700,10 @@ impl<S: PageSource> Undo<'_, '_, S> {
             }
         };
         let mut hits = Vec::new();
-        let (page, _) = self.read(at.page)?;
-        pick(&page, at.page, &mut hits);
+        if !self.left.contains(&at.page) {
+            let (page, _) = self.read(at.page)?;
+            pick(&page, at.page, &mut hits);
+        }
         match hits.len() {
             1 => return hits.pop().ok_or(Error::Limit("a hit was lost")),
             0 => {}
@@ -600,6 +735,12 @@ impl<S: PageSource> Undo<'_, '_, S> {
             if candidate.page == at.page || !self.overlay.is_allocated(candidate.page)? {
                 continue;
             }
+            if self.left.contains(&candidate.page) {
+                return Err(Error::Unsupported {
+                    at,
+                    what: "a page of the unit that the redo left as the backup holds it",
+                });
+            }
             self.searched += 1;
             if self.searched > self.limits.max_searched_pages {
                 return Err(Error::Limit("pages read to find the rows to undo"));
@@ -626,7 +767,7 @@ impl<S: PageSource> Undo<'_, '_, S> {
         }
     }
 
-    fn step(&mut self, kept: &Kept) -> Result<(), Error> {
+    fn step(&mut self, kept: &Kept, part: Part) -> Result<(), Error> {
         let record = bak_logrec::parse(&kept.record()).map_err(|source| Error::Record {
             lsn: kept.lsn(),
             source,
@@ -641,10 +782,27 @@ impl<S: PageSource> Undo<'_, '_, S> {
             page: target.page.page,
         };
         let unsupported = |what| Error::Unsupported { at, what };
+        let identity = target.allocation_unit & !0xFFFF;
+        let of_part = match (part, record.context) {
+            (_, Context::Pfs) => false,
+            (Part::Catalog, _) => self.class(identity) == Some(Class::Catalog),
+            (Part::Rows, _) => self.class(identity) != Some(Class::Catalog),
+        };
+        if !of_part {
+            let class = if record.context == Context::Pfs {
+                Class::Pfs
+            } else {
+                self.class(identity).unwrap_or(Class::Later)
+            };
+            *self.report.passed.entry(class).or_insert(0) += 1;
+            return Ok(());
+        }
         if record.is_compensation() {
             return Err(unsupported("a compensation among the records to undo"));
         }
-        let identity = target.allocation_unit & !0xFFFF;
+        if record.context == Context::Iam {
+            return self.extent_step(at, &record, identity);
+        }
         let Some(unit) = self.targets.get(&identity) else {
             return Err(Error::Mismatch {
                 at,
@@ -654,14 +812,92 @@ impl<S: PageSource> Undo<'_, '_, S> {
         let (class, clustered, key) = (unit.class, unit.clustered, unit.key);
         let unit = unit.unit.clone();
         match class {
-            Class::TableRows if !clustered => Err(unsupported("a row of a heap")),
+            Class::TableRows if !clustered => self.heap_step(at, &record, identity, target.slot),
             Class::TableRows => self.row_step(at, &record, &unit, key),
             Class::LargeValues => self.fragment_step(at, &record, identity, target.slot),
-            Class::Catalog => Err(unsupported(
-                "a change of the catalog by a transaction open at the end of the window",
-            )),
+            Class::Catalog => match record.payload {
+                bak_logrec::Payload::RootChange(root) => self.root_step(at, root, &unit),
+                _ => self.row_step(at, &record, &unit, key),
+            },
             _ => Err(unsupported("a record of another class among the kept ones")),
         }
+    }
+
+    fn class(&self, identity: u64) -> Option<Class> {
+        self.targets.get(&identity).map(|target| target.class)
+    }
+
+    fn extent_step(&mut self, at: At, record: &LogRecord<'_>, identity: u64) -> Result<(), Error> {
+        let slot = record
+            .page
+            .and_then(|page| usize::try_from(page.slot).ok())
+            .ok_or(Error::Mismatch {
+                at,
+                what: "a change of an IAM page without a slot",
+            })?;
+        let (taken, single) = match (&record.payload, record.operation) {
+            (bak_logrec::Payload::SetBits(bits), Operation::SetBits) => (bits.value != 0, None),
+            (bak_logrec::Payload::Row(change), Operation::ModifyRow) => {
+                let (before, after) = bak_redo::single_page_change(slot, *change, record)
+                    .map_err(|error| fail(at, error))?;
+                (after.iter().any(|&byte| byte != 0), Some((*change, before)))
+            }
+            _ => {
+                return Err(Error::Unsupported {
+                    at,
+                    what: "a change of an IAM page of another form",
+                });
+            }
+        };
+        if taken {
+            *self.report.passed.entry(Class::Iam).or_insert(0) += 1;
+            return Ok(());
+        }
+        if self.left.contains(&at.page) {
+            return Err(Error::Unsupported {
+                at,
+                what: "an IAM page that the redo left as the backup holds it",
+            });
+        }
+        let (mut bytes, origin) = self.read(at.page)?;
+        match (single, &record.payload) {
+            (Some((change, before)), _) => bak_redo::undo_single_page(&mut bytes, change, before),
+            (None, bak_logrec::Payload::SetBits(bits)) => {
+                bak_redo::undo_cleared_bit(&mut bytes, slot, *bits)
+            }
+            (None, _) => Ok(()),
+        }
+        .map_err(|error| fail(at, error))?;
+        self.write(at.page, bytes, origin, identity)?;
+        self.count("extent");
+        Ok(())
+    }
+
+    fn root_step(
+        &mut self,
+        at: At,
+        root: bak_logrec::RootChange,
+        unit: &AllocUnit,
+    ) -> Result<(), Error> {
+        let identity = u64::from_le_bytes(unit.identity().to_le_bytes());
+        let wanted = root.allocation_unit.to_le_bytes();
+        let (page, found) = self.locate(at, unit, Wanted::Live, &|row| {
+            row.get(RECORD_HEADER..RECORD_HEADER + wanted.len()) == Some(&wanted[..])
+        })?;
+        let (mut bytes, origin) = self.read(page)?;
+        let mut row = found.bytes(&bytes).to_vec();
+        let old = bak_redo::page_id(root.old_page);
+        let field = bak_redo::root_field(root.kind);
+        row.get_mut(field..field + old.len())
+            .ok_or(Error::Mismatch {
+                at,
+                what: "the row of the allocation unit is cut off",
+            })?
+            .copy_from_slice(&old);
+        bak_redo::replace_record(&mut bytes, found.slot, &row).map_err(|error| fail(at, error))?;
+        self.write(page, bytes, origin, identity)?;
+        self.count("root_change");
+        Ok(())
     }
 
     fn row_step(
@@ -674,6 +910,13 @@ impl<S: PageSource> Undo<'_, '_, S> {
         let identity = u64::from_le_bytes(unit.identity().to_le_bytes());
         let unsupported = |what| Error::Unsupported { at, what };
         let mismatch = |what| Error::Mismatch { at, what };
+        let catalog = self.class(identity) == Some(Class::Catalog);
+        let versions = if catalog || !self.versioned {
+            Versions::Never
+        } else {
+            Versions::Kept
+        };
+        let fields = self.engine_fields.get(&identity).filter(|_| catalog);
         match (record.operation, record.context) {
             (Operation::InsertRows, Context::Clustered) => {
                 if record.elements.len() != 3 {
@@ -682,23 +925,30 @@ impl<S: PageSource> Undo<'_, '_, S> {
                 let image = record.element(0).unwrap_or_default();
                 let wanted =
                     body(image).ok_or(mismatch("an insert without the row it inserted"))?;
-                let (page, found) =
-                    self.locate(at, unit, Wanted::Live, &|row| body(row) == Some(wanted))?;
+                let (page, found) = self.locate(at, unit, Wanted::Live, &|row| {
+                    same_row(body(row), Some(wanted), fields)
+                })?;
                 let (mut bytes, origin) = self.read(page)?;
-                bak_redo::undo_insert(&mut bytes, found.slot).map_err(|error| fail(at, error))?;
-                self.write(page, bytes, origin, identity);
+                bak_redo::undo_insert(&mut bytes, found.slot, versions)
+                    .map_err(|error| fail(at, error))?;
+                self.write(page, bytes, origin, identity)?;
                 self.count("insert");
                 Ok(())
             }
             (Operation::DeleteRows, Context::MarkAsGhost) => {
                 let image = record.element(0).unwrap_or_default();
                 let wanted = body(image).ok_or(mismatch("a delete without the row it deleted"))?;
-                let (page, found) =
-                    self.locate(at, unit, Wanted::Ghost, &|row| body(row) == Some(wanted))?;
+                let by_key = key.filter(|columns| {
+                    !columns.is_empty() && columns.iter().all(|column| !column.uniquifier)
+                });
+                let (page, found) = self.locate(at, unit, Wanted::Ghost, &|row| match by_key {
+                    Some(columns) => same_key(columns, row, image),
+                    None => same_row(body(row), Some(wanted), fields),
+                })?;
                 let (mut bytes, origin) = self.read(page)?;
                 bak_redo::undo_delete(&mut bytes, found.slot, image)
                     .map_err(|error| fail(at, error))?;
-                self.write(page, bytes, origin, identity);
+                self.write(page, bytes, origin, identity)?;
                 self.count("delete");
                 Ok(())
             }
@@ -718,24 +968,21 @@ impl<S: PageSource> Undo<'_, '_, S> {
                 if before.len() != size {
                     return Err(unsupported("a change of a row without its before image"));
                 }
-                if after.len() != size {
-                    return Err(unsupported("a change of the length of a row"));
-                }
                 let values = key_values(columns, record.element(2).unwrap_or_default())
                     .map_err(unsupported)?;
                 let offset = usize::from(change.offset);
                 let (page, found) = self.locate(at, unit, Wanted::Live, &|row| {
-                    row.get(offset..offset + after.len()) == Some(after)
+                    row.get(offset..offset + after.len())
+                        .is_some_and(|held| same_bytes(held, after, offset, fields))
                         && has_key(columns, &values, row)
                 })?;
                 let (mut bytes, origin) = self.read(page)?;
                 let mut row = found.bytes(&bytes).to_vec();
-                row.get_mut(offset..offset + before.len())
-                    .ok_or(mismatch("a change past the end of the row"))?
-                    .copy_from_slice(before);
+                row.splice(offset..offset + after.len(), before.iter().copied())
+                    .for_each(drop);
                 bak_redo::replace_record(&mut bytes, found.slot, &row)
                     .map_err(|error| fail(at, error))?;
-                self.write(page, bytes, origin, identity);
+                self.write(page, bytes, origin, identity)?;
                 self.count("modify_row");
                 Ok(())
             }
@@ -757,12 +1004,114 @@ impl<S: PageSource> Undo<'_, '_, S> {
                 ))?;
                 bak_redo::replace_record(&mut bytes, found.slot, &row)
                     .map_err(|error| fail(at, error))?;
-                self.write(page, bytes, origin, identity);
+                self.write(page, bytes, origin, identity)?;
                 self.count("modify_columns");
                 Ok(())
             }
             _ => Err(unsupported("the operation has no undo in this context")),
         }
+    }
+
+    fn heap_step(
+        &mut self,
+        at: At,
+        record: &LogRecord<'_>,
+        identity: u64,
+        slot: i16,
+    ) -> Result<(), Error> {
+        let unsupported = |what| Error::Unsupported { at, what };
+        let mismatch = |what| Error::Mismatch { at, what };
+        let slot =
+            usize::try_from(slot).map_err(|_| mismatch("a record of a row without a slot"))?;
+        if record.context != Context::Heap {
+            return Err(unsupported("a change of a heap in another context"));
+        }
+        if self.left.contains(&at.page) {
+            return Err(unsupported(
+                "a page of a heap that the redo left as the backup holds it",
+            ));
+        }
+        let (mut bytes, origin) = self.read(at.page)?;
+        if data_page_unit(&bytes) != Some(identity) {
+            return Err(mismatch("the page of the row belongs to another unit"));
+        }
+        if record.operation == Operation::DeleteRows && leaves_nothing(record) {
+            let image = record.element(0).unwrap_or_default();
+            if image.first().map(|status| record_type(*status)) != Some(TYPE_PRIMARY) {
+                return Err(unsupported("a deleted record of a heap that is no row"));
+            }
+            bak_redo::insert_at_slot(&mut bytes, slot, image, true)
+                .map_err(|error| fail(at, error))?;
+            self.count("heap_delete");
+            self.write(at.page, bytes, origin, identity)?;
+            return Ok(());
+        }
+        let current = bak_redo::page_records(&bytes)
+            .into_iter()
+            .find(|record| record.slot == slot)
+            .map(|found| found.bytes(&bytes).to_vec())
+            .ok_or(mismatch("no record at the slot of the row"))?;
+        let live = current.first().map(|status| record_type(*status)) == Some(TYPE_PRIMARY);
+        match record.operation {
+            Operation::InsertRows => {
+                let image = record.element(0).unwrap_or_default();
+                if record.elements.len() != 3 {
+                    return Err(unsupported("an insert of more than one row"));
+                }
+                if !live || !same_row(body(&current), body(image), None) {
+                    return Err(mismatch(
+                        "the row at the slot is not the one the transaction wrote",
+                    ));
+                }
+                bak_redo::undo_heap_insert(&mut bytes, slot).map_err(|error| fail(at, error))?;
+                self.count("heap_insert");
+            }
+            Operation::DeleteRows => {
+                let image = record.element(0).unwrap_or_default();
+                if image.first().map(|status| record_type(*status)) != Some(TYPE_PRIMARY) {
+                    return Err(unsupported("a deleted record of a heap that is no row"));
+                }
+                if current.len() != DELETED_FRAGMENT_LEN
+                    || current.first() != Some(&DELETED_FRAGMENT)
+                {
+                    return Err(mismatch(
+                        "the record at the slot is not the deleted version record of a row",
+                    ));
+                }
+                bak_redo::undo_fragment_delete(&mut bytes, slot, image)
+                    .map_err(|error| fail(at, error))?;
+                bak_redo::release_reserved(
+                    &mut bytes,
+                    image.len().saturating_sub(DELETED_FRAGMENT_LEN),
+                )
+                .map_err(|error| fail(at, error))?;
+                self.count("heap_delete");
+            }
+            Operation::ModifyRow | Operation::ModifyColumns => {
+                if !live {
+                    return Err(mismatch("the record at the slot is no row"));
+                }
+                let row = if record.operation == Operation::ModifyRow {
+                    row_before(&current, record)
+                } else {
+                    let regions = column_regions(record).map_err(unsupported)?;
+                    regions
+                        .iter()
+                        .all(|&(_, after_at, _, after)| {
+                            current.get(after_at..after_at + after.len()) == Some(after)
+                        })
+                        .then(|| columns_before(&current, &regions))
+                        .flatten()
+                }
+                .ok_or(mismatch("the row does not hold what the record wrote"))?;
+                bak_redo::replace_record(&mut bytes, slot, &row)
+                    .map_err(|error| fail(at, error))?;
+                self.count("heap_modify");
+            }
+            _ => return Err(unsupported("the operation has no undo in this context")),
+        }
+        self.write(at.page, bytes, origin, identity)?;
+        Ok(())
     }
 
     fn fragment_step(
@@ -780,9 +1129,25 @@ impl<S: PageSource> Undo<'_, '_, S> {
         let mixed = record.context == Context::TextMix;
         let slot =
             usize::try_from(slot).map_err(|_| mismatch("a record of a fragment without a slot"))?;
+        if self.left.contains(&at.page) {
+            return Err(unsupported(
+                "a page of large values that the redo left as the backup holds it",
+            ));
+        }
         let (mut bytes, origin) = self.read(at.page)?;
         if page_unit(&bytes) != Some(identity) {
             return Err(mismatch("the page of the fragment belongs to another unit"));
+        }
+        if record.operation == Operation::DeleteRows && leaves_nothing(record) {
+            let image = record.element(0).unwrap_or_default();
+            if image.first().map(|status| record_type(*status)) != Some(TYPE_BLOB_FRAGMENT) {
+                return Err(unsupported("a deleted fragment of another form"));
+            }
+            bak_redo::insert_at_slot(&mut bytes, slot, image, true)
+                .map_err(|error| fail(at, error))?;
+            self.count("fragment_delete");
+            self.write(at.page, bytes, origin, identity)?;
+            return Ok(());
         }
         let found = bak_redo::page_records(&bytes)
             .into_iter()
@@ -908,7 +1273,7 @@ impl<S: PageSource> Undo<'_, '_, S> {
             }
             _ => return Err(unsupported("the operation has no undo in this context")),
         }
-        self.write(at.page, bytes, origin, identity);
+        self.write(at.page, bytes, origin, identity)?;
         Ok(())
     }
 

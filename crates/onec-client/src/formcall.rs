@@ -230,7 +230,7 @@ pub struct Called {
     pub command: Option<String>,
     pub client: bool,
     pub params: Vec<Value>,
-    pub returned: Vec<Option<Value>>,
+    pub returned: Vec<Option<Cell>>,
     pub set: Vec<SetValue>,
     pub outcome: CallOutcome,
     pub messages: Vec<UserMessage>,
@@ -634,7 +634,7 @@ struct Opened {
     title: Option<String>,
     title_by_code: bool,
     form_title: Option<(String, bool)>,
-    read_only: bool,
+    read_only: Option<bool>,
     properties: Vec<(String, bool)>,
     stored: Vec<String>,
     saving: Vec<(String, Vec<String>)>,
@@ -654,14 +654,7 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
     let set_title = code_title(root);
     let title_by_code = set_title.is_some();
     let title = set_title.or_else(|| dd_title(root));
-    let read_only = ws_children(root, "elchs").any(|e| {
-        e.descendants().any(|n| {
-            n.is_element()
-                && n.tag_name().namespace() == Some(NS_LF)
-                && n.tag_name().name() == "main"
-                && n.attribute("readOnly") == Some("true")
-        })
-    });
+    let read_only = form_read_only(root);
     let properties: Vec<(String, bool)> = ws_children(root, "property")
         .map(|p| {
             let id = attr(p, "id").ok_or_else(|| shape(QUERY, "a property without its id"))?;
@@ -907,6 +900,26 @@ fn own_value(n: Node, a: &FormAttribute, types: &[MdType]) -> AttrValue {
         Some(c) => AttrValue::Cell(c),
         None => AttrValue::Other(raw_of(n)),
     }
+}
+
+fn used_fields(a: &FormAttr) -> Option<(String, Vec<String>)> {
+    let AttrValue::Other(raw) = &a.value else {
+        return None;
+    };
+    let used: Vec<String> = raw
+        .split("UsedField ")
+        .skip(1)
+        .filter_map(|x| {
+            x.split('>')
+                .next()?
+                .split("Name=\"")
+                .nth(1)?
+                .split('"')
+                .next()
+        })
+        .map(str::to_string)
+        .collect();
+    (!used.is_empty()).then(|| (a.attribute.field.display_name().to_string(), used))
 }
 
 fn main_value(n: Node, data: &FormData, types: &[MdType]) -> AttrValue {
@@ -1661,6 +1674,25 @@ fn code_title(root: Node) -> Option<String> {
         .last()
 }
 
+fn form_read_only(root: Node) -> Option<bool> {
+    ws_children(root, "elchs")
+        .flat_map(|e| e.descendants())
+        .filter(|n| {
+            n.is_element()
+                && n.tag_name().namespace() == Some(NS_LF)
+                && n.tag_name().name() == "main"
+        })
+        .filter_map(|n| n.attribute("readOnly").and_then(boolean))
+        .last()
+}
+
+fn synch_read_only(body: &[u8]) -> Option<bool> {
+    let text = xml::value_text(body);
+    let doc = xml_tree::parse(&text).ok()?;
+    let els = ws_children(doc.root_element(), "els").next()?;
+    Some(els.attribute("readOnly").and_then(boolean) == Some(true))
+}
+
 pub(crate) fn shown_title(form: Option<&(String, bool)>, data: Option<String>) -> Option<String> {
     let Some((title, auto)) = form else {
         return data;
@@ -1782,15 +1814,20 @@ fn read_answer(status: u16, body: &[u8]) -> Result<Answer, FormError> {
         ));
     }
     let ret = ret_of(root).or_else(|| ws_children(root, "prm").next().and_then(ret_of));
-    let ret = ret.map(|n| match xml::typed_value(n, None) {
+    Ok(Answer::Done {
+        ret: ret.map(answer_cell),
+    })
+}
+
+fn answer_cell(n: Node) -> Cell {
+    match xml::typed_value(n, None) {
         Ok(v) => Cell::Value(v),
         Err(_) if n.children().any(|c| c.is_element()) => Cell::Raw(raw_of(n)),
         Err(_) => Cell::Raw(n.text().unwrap_or("").to_string()),
-    });
-    Ok(Answer::Done { ret })
+    }
 }
 
-fn returned_params(body: &[u8]) -> Vec<Option<Value>> {
+fn returned_params(body: &[u8]) -> Vec<Option<Cell>> {
     let text = xml::value_text(body);
     let Ok(doc) = xml_tree::parse(&text) else {
         return Vec::new();
@@ -1813,7 +1850,7 @@ fn returned_params(body: &[u8]) -> Vec<Option<Value>> {
                     if n.attributes().len() == 0 && !n.has_children() {
                         None
                     } else {
-                        xml::typed_value(n, None).ok()
+                        Some(answer_cell(n))
                     }
                 })
                 .collect()
@@ -2550,6 +2587,7 @@ pub struct FormRun {
     opening_layout: Option<String>,
     conf: String,
     lists: Vec<crate::dlist::FormListRows>,
+    list_used: Vec<(String, Vec<String>)>,
     list_versions: Vec<(u32, u64)>,
     list_pending_settings: Vec<(u32, String)>,
     close_change: Option<ObjectChange>,
@@ -2601,7 +2639,7 @@ impl FormRun {
                 title: None,
                 title_by_code: false,
                 form_title: None,
-                read_only: false,
+                read_only: None,
                 properties: Vec::new(),
                 stored: Vec::new(),
                 saving: Vec::new(),
@@ -2627,6 +2665,7 @@ impl FormRun {
             opening_layout: None,
             conf: conf.to_string(),
             lists: Vec::new(),
+            list_used: Vec::new(),
             list_versions: Vec::new(),
             list_pending_settings: Vec::new(),
             close_change: None,
@@ -3133,6 +3172,23 @@ impl FormRun {
         };
         let t = crate::object::implied_type(&field.ty, &self.types)?;
         (t.ns() == crate::value::NS_CONFIG && t.local().starts_with("EnumRef.")).then_some(t)
+    }
+
+    pub fn reference_types(&self, ids: &[&str]) -> Option<Vec<crate::value::TypeName>> {
+        ids.iter()
+            .map(|id| {
+                let t = self
+                    .types
+                    .iter()
+                    .find(|t| t.type_id.eq_ignore_ascii_case(id))?;
+                let (en, _) = t.kind.value_type()?;
+                let name = crate::value::TypeName::new(
+                    crate::value::NS_CONFIG,
+                    &format!("{en}.{}", t.name),
+                );
+                crate::value::config_ref_class(&name).map(|_| name)
+            })
+            .collect()
     }
 
     pub fn catalog_names(&self) -> Vec<String> {
@@ -4141,7 +4197,7 @@ impl<R: RandomSource> Session<R> {
             title: opened.title.clone(),
             title_by_code: opened.title_by_code,
             url_given: opened.url_given,
-            read_only: opened.read_only,
+            read_only: opened.read_only.unwrap_or(false),
             attributes: st.attrs.clone(),
             methods,
             commands,
@@ -4174,6 +4230,7 @@ impl<R: RandomSource> Session<R> {
             .as_ref()
             .and_then(items::Dd::locked)
             .unwrap_or_default();
+        let list_used = st.attrs.iter().filter_map(used_fields).collect();
         Ok(FormRun {
             form,
             opened,
@@ -4196,6 +4253,7 @@ impl<R: RandomSource> Session<R> {
             opening_layout,
             conf: conf.to_string(),
             lists,
+            list_used,
             list_versions,
             list_pending_settings: Vec::new(),
             close_change: None,
@@ -4555,7 +4613,7 @@ impl<R: RandomSource> Session<R> {
         method: &ServerMethod,
         body: Vec<u8>,
         warnings: &mut Vec<String>,
-        returned: &mut Vec<Option<Value>>,
+        returned: &mut Vec<Option<Cell>>,
     ) -> CallOutcome {
         let (step, path) = match method.place {
             MethodPlace::Server => ("logForm/call", "/e1cib/logForm?cmd=call"),
@@ -4628,6 +4686,13 @@ impl<R: RandomSource> Session<R> {
                             items::form_add_prop_values(doc.root_element(), items::MAIN_PROPS_READ);
                         run.apply_server_main_add_props(props);
                     }
+                    if let Some(on) = xml_tree::parse(&text)
+                        .ok()
+                        .and_then(|d| form_read_only(d.root_element()))
+                    {
+                        run.view.read_only = on;
+                        run.opened.read_only = Some(on);
+                    }
                     if let Some(t) = xml_tree::parse(&text)
                         .ok()
                         .and_then(|d| code_title(d.root_element()))
@@ -4656,7 +4721,11 @@ impl<R: RandomSource> Session<R> {
                 let exc_info = xml::parse_exception_info(&decoded);
                 let changed = if method.place == MethodPlace::Server {
                     match self.synch(&run.form.remote_key, run.st.desc, d, types) {
-                        Ok(mut after) => {
+                        Ok((mut after, closed)) => {
+                            if let Some(on) = closed {
+                                run.view.read_only = on;
+                                run.opened.read_only = Some(on);
+                            }
                             let changed = diff(&run.st.attrs, &after.attrs);
                             if let Some(locked) = after.dd.as_ref().and_then(items::Dd::locked) {
                                 run.locked = locked;
@@ -4695,7 +4764,7 @@ impl<R: RandomSource> Session<R> {
         desc: u64,
         d: &Described,
         types: &[MdType],
-    ) -> Result<FormState, SessionError> {
+    ) -> Result<(FormState, Option<bool>), SessionError> {
         let req = body::zstd_compress(&synch_request(key));
         let h = self.headers("application/xml", true, true);
         let resp = self.step(
@@ -4711,15 +4780,14 @@ impl<R: RandomSource> Session<R> {
         st.apply(&xml::value_text(&answer), d, types, &mut Vec::new())?;
         (st.sin, st.seq) = synch_counters(&answer)?;
         st.desc = st.desc.max(desc);
-        Ok(st)
+        Ok((st, synch_read_only(&answer)))
     }
 
     pub fn sort_collection(
         &mut self,
         run: &mut FormRun,
         c: Coll,
-        field_id: &str,
-        asc: bool,
+        by: &[(String, bool)],
         pending: &[(String, Value)],
     ) -> Result<(), SessionError> {
         let path = run.coll_uobject_path(c).map_err(refused)?;
@@ -4749,11 +4817,15 @@ impl<R: RandomSource> Session<R> {
 <request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
 xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
-<key>{}</key><path>{}</path><sortParam><id>{}</id><asc>{}</asc></sortParam><comparator/>{}</request>",
+<key>{}</key><path>{}</path>{}<comparator/>{}</request>",
             crate::xml::escape_text(&key),
             crate::xml::escape_text(&path),
-            crate::xml::escape_text(field_id),
-            if asc { "true" } else { "false" },
+            by.iter()
+                .map(|(id, asc)| format!(
+                    "<sortParam><id>{}</id><asc>{asc}</asc></sortParam>",
+                    crate::xml::escape_text(id)
+                ))
+                .collect::<String>(),
             pchs_wire,
         );
         let req_body = body::zstd_compress(req.as_bytes());

@@ -48,6 +48,7 @@ fn is_plain_text_sheet(sheet: &Sheet) -> bool {
         || !sheet.other.is_empty()
         || !sheet.pictures.is_empty()
         || !sheet.row_groups.is_empty()
+        || !sheet.settings.is_new()
         || sheet.rows.is_empty()
     {
         return false;

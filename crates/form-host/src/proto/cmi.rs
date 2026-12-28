@@ -94,15 +94,9 @@ impl<'a> Found<'a> {
             _ => None,
         }
     }
-    fn parameter_types(&self) -> Vec<String> {
-        match self.prop("CommandParameterType") {
-            Some(Value::Type(t)) => t
-                .types
-                .iter()
-                .filter_map(|r| r.name.legacy_qname())
-                .collect(),
-            _ => Vec::new(),
-        }
+    fn parameter_types(&self, cfg: &Configuration) -> Vec<String> {
+        described_types(self.prop("CommandParameterType"))
+            .map_or_else(Vec::new, |t| client_types(cfg, &t))
     }
     fn module(&self) -> Option<&'a md_model::Module> {
         match self {
@@ -227,9 +221,116 @@ xmlns:xsi=\"{NS_XSI}\" id=\"{}\" nameInt=\"",
     out.push_str(&format!("\"><text xmlns=\"{NS_CMI}\">"));
     escape(&f.synonym(), &mut out);
     out.push_str("</text>");
-    param(&f.parameter_types(), &mut out);
+    param(&f.parameter_types(cfg), &mut out);
     out.push_str("</response>");
     Some(out)
+}
+
+pub(super) fn client_types(cfg: &Configuration, t: &md_model::TypeDescription) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in cfg.expand_type(t).types {
+        let Some(name) = r.name.legacy_qname() else {
+            continue;
+        };
+        match type_set(&name) {
+            TypeSet::None => out.push(name),
+            TypeSet::References(kind) => {
+                let mut refs: Vec<(String, String)> = cfg
+                    .objects
+                    .iter()
+                    .filter_map(|o| {
+                        let word = ref_word(o.kind)?;
+                        let id = o.type_id("Ref")?;
+                        kind.is_none_or(|k| k == word)
+                            .then(|| (id.to_string(), format!("cfg:{word}.{}", o.name)))
+                    })
+                    .collect();
+                refs.sort();
+                out.extend(refs.into_iter().map(|(_, t)| t));
+            }
+            TypeSet::Unknown => {
+                eprintln!("yellowcode: the parameter of a command: {name} stands for no types");
+            }
+        }
+    }
+    out
+}
+
+fn ref_word(kind: MdKind) -> Option<&'static str> {
+    Some(match kind {
+        MdKind::Catalog => "CatalogRef",
+        MdKind::Document => "DocumentRef",
+        MdKind::Enum => "EnumRef",
+        MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
+        MdKind::ChartOfAccounts => "ChartOfAccountsRef",
+        MdKind::ChartOfCalculationTypes => "ChartOfCalculationTypesRef",
+        MdKind::ExchangePlan => "ExchangePlanRef",
+        MdKind::BusinessProcess => "BusinessProcessRef",
+        MdKind::Task => "TaskRef",
+        _ => return None,
+    })
+}
+
+enum TypeSet<'a> {
+    None,
+    References(Option<&'a str>),
+    Unknown,
+}
+
+fn type_set(name: &str) -> TypeSet<'_> {
+    match name.strip_prefix("cfg:") {
+        Some("AnyRef" | "AnyIBRef") => TypeSet::References(None),
+        Some(kind) if !kind.contains('.') && kind.ends_with("Ref") => {
+            TypeSet::References(Some(kind))
+        }
+        Some(t) if !t.contains('.') => TypeSet::Unknown,
+        Some(t) if t.starts_with("DefinedType.") || t.starts_with("Characteristic.") => {
+            TypeSet::Unknown
+        }
+        _ => TypeSet::None,
+    }
+}
+
+pub(super) fn parameter_is_told(cfg: &Configuration, o: &MdObject) -> bool {
+    described_types(o.prop("CommandParameterType")).is_none_or(|t| types_are_told(cfg, &t))
+}
+
+pub(super) fn types_are_told(cfg: &Configuration, t: &md_model::TypeDescription) -> bool {
+    !cfg.expand_type(t).types.iter().any(|r| {
+        r.name
+            .legacy_qname()
+            .is_some_and(|name| matches!(type_set(&name), TypeSet::Unknown))
+    })
+}
+
+fn described_types(v: Option<&Value>) -> Option<md_model::TypeDescription> {
+    match v? {
+        Value::Type(t) => Some(t.clone()),
+        Value::Xml(x) => Some(md_model::TypeDescription {
+            types: x
+                .children
+                .iter()
+                .filter_map(|c| {
+                    let set = match c.name.rsplit(':').next()? {
+                        "TypeSet" => true,
+                        "Type" => false,
+                        _ => return None,
+                    };
+                    let text = c.text.as_deref()?.trim();
+                    let local = text.split_once(':').map_or(text, |(_, l)| l);
+                    let name = md_model::XmlTypeName::from_qname(text)
+                        .or_else(|| md_model::XmlTypeName::from_qname(&format!("cfg:{local}")))?;
+                    Some(md_model::TypeRef {
+                        name,
+                        set,
+                        type_id: None,
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        }),
+        _ => None,
+    }
 }
 
 fn param(types: &[String], out: &mut String) {
@@ -241,6 +342,11 @@ fn param(types: &[String], out: &mut String) {
         out.push_str("<v8:Type>");
         escape(t, out);
         out.push_str("</v8:Type>");
+        if t == "xs:string" {
+            out.push_str(
+                "<v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers>",
+            );
+        }
     }
     out.push_str("</param>");
 }
@@ -256,7 +362,7 @@ pub fn command_body(cfg: &Configuration, id: &str) -> Result<String, String> {
     let tooltip = presentation(object, "Explanation").unwrap_or_else(|_| text.clone());
     let types = match kind {
         Navigation::Owned => owners(object)?,
-        Navigation::Register => master_dimensions(object)?,
+        Navigation::Register => master_dimensions(cfg, object)?,
         Navigation::ByRecorder => recorder_types(cfg, object)?,
         Navigation::Criterion => criterion_types(object)?,
     };
@@ -534,7 +640,7 @@ fn recorder_types(cfg: &Configuration, o: &MdObject) -> Result<Vec<String>, Stri
     Ok(docs.into_iter().map(|(_, t)| t).collect())
 }
 
-fn master_dimensions(o: &MdObject) -> Result<Vec<String>, String> {
+fn master_dimensions(cfg: &Configuration, o: &MdObject) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for d in o.children.iter().filter(|c| {
         c.tag == ChildTag::Dimension && matches!(c.prop("Master"), Some(Value::Bool(true)))
@@ -542,7 +648,7 @@ fn master_dimensions(o: &MdObject) -> Result<Vec<String>, String> {
         let t = d
             .type_desc()
             .ok_or_else(|| format!("the dimension {} of {} has no type", d.name, o.name))?;
-        out.extend(t.types.iter().filter_map(|r| r.name.legacy_qname()));
+        out.extend(client_types(cfg, t));
     }
     if out.is_empty() {
         return Err(format!("the register {} has no master dimension", o.name));

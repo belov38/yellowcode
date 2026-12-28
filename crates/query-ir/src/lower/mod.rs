@@ -47,6 +47,7 @@ mod calculation_security;
 mod dec;
 mod depth;
 mod deref;
+pub(crate) use deref::moment_roles;
 mod expr;
 mod layout;
 mod print;
@@ -134,7 +135,7 @@ fn restrict_present_targets(
             .ok_or_else(|| ExecError::Fatal("a restricted presentation without a target".into()))?;
         target.restrictions.push(restriction.clone());
         for predicate in &restriction.predicates {
-            let bound = restriction.bind(predicate, &[], ctx, None)?;
+            let bound = restriction.bind(predicate, Some(&[]), ctx, None)?;
             for t in &bound.touched {
                 if !l.touched.contains(t) {
                     l.touched.push(*t);
@@ -145,6 +146,48 @@ fn restrict_present_targets(
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct HierPolicies {
+    policies: Vec<HierPolicy>,
+    touched: Vec<TableId>,
+    week_start: Option<u32>,
+}
+
+fn hier_policies(b: &Bound<'_>, ctx: &BindCtx<'_>) -> Result<HierPolicies, ExecError> {
+    let mut out = HierPolicies::default();
+    for (table, restriction) in &b.security.hierarchies {
+        let table = (ctx.storage.table(*table))
+            .ok_or_else(|| ExecError::Fatal("a restricted hierarchy without storage".into()))?;
+        let mut visible = Vec::with_capacity(restriction.predicates.len());
+        for predicate in &restriction.predicates {
+            let mut bound = restriction.bind(predicate, None, ctx, None)?;
+            if out.policies.iter().any(|p| p.table == table)
+                || bound.requires_calculation_admission
+                || bound.has_inline_present
+                || !bound.nested.is_empty()
+            {
+                return Err(ExecError::Later {
+                    what: "Q7b-DeferredSecurityRead",
+                    stage: "Q7c",
+                });
+            }
+            for t in &bound.touched {
+                if !out.touched.contains(t) {
+                    out.touched.push(*t);
+                }
+            }
+            out.week_start = out.week_start.or(bound.week_start);
+            visible.push(std::mem::replace(&mut bound.root, RelL::Empty));
+        }
+        out.policies.push(HierPolicy {
+            table,
+            allowed: restriction.allowed,
+            visible,
+        });
+    }
+    Ok(out)
+}
+
 impl PresentRestriction {
     pub fn denied_error(&self) -> Option<ExecError> {
         (self.denied.as_deref()).map(crate::bind::security::denied_table)
@@ -153,7 +196,7 @@ impl PresentRestriction {
     pub fn bind(
         &self,
         predicate: &crate::AccessPredicate,
-        refs: &[QValue],
+        refs: Option<&[QValue]>,
         ctx: &BindCtx<'_>,
         accounting_memory: Option<&memory_budget::RequestMemory>,
     ) -> Result<StmtL, ExecError> {
@@ -268,6 +311,7 @@ pub enum RelL {
     HierarchyClosure {
         tables: Vec<HierTable>,
         seeds: HierSeeds,
+        policies: Vec<HierPolicy>,
     },
     RegisterRows(Box<RegisterRowsL>),
     Slice {
@@ -293,6 +337,13 @@ pub struct HierTable {
     pub table: TableId,
     pub id: FieldId,
     pub parent: FieldId,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HierPolicy {
+    pub table: TableId,
+    pub allowed: bool,
+    pub visible: Vec<RelL>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -427,9 +478,11 @@ pub(crate) fn lower(
 ) -> Result<StmtL, ExecError> {
     let (schema, storage, map) = (ctx.schema, ctx.storage, ctx.map);
     let mut names = std::collections::HashMap::new();
+    let hierarchies = hier_policies(b, ctx)?;
     loop {
         let (out, wanted) = with_deep_stack(b.stmt.max_depth, || {
             let mut l = rel::Lower::new(schema, storage, map, b, names.clone(), phase);
+            l.hier_policies.clone_from(&hierarchies.policies);
             let root = l.run().and_then(|root| {
                 let requires_calculation_admission = l.requires_calculation_admission;
                 let nested = l.run_nested()?;
@@ -500,6 +553,12 @@ pub(crate) fn lower(
                 l.present_targets = present_targets(b.stmt, schema, storage, map);
                 restrict_present_targets(&mut l, b, ctx)?;
             }
+            for t in &hierarchies.touched {
+                if !l.touched.contains(t) {
+                    l.touched.push(*t);
+                }
+            }
+            l.week_start = hierarchies.week_start;
             if crate::ir::uses_week(b.stmt, schema) {
                 l.week_start = Some(ctx.host.week_start().map_err(ExecError::Host)?);
             }

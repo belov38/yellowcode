@@ -25,6 +25,7 @@ pub(crate) struct Security {
     pub balance_areas: HashMap<SrcId, crate::lower::BalanceAreasL>,
     pub turnovers_areas: HashMap<QTableId, crate::lower::TurnoversAreasL>,
     pub presentations: Vec<(QTableId, crate::lower::PresentRestriction)>,
+    pub hierarchies: Vec<(QTableId, crate::lower::PresentRestriction)>,
     max_depth: u32,
 }
 impl Drop for Security {
@@ -208,16 +209,16 @@ pub(in crate::bind) fn prepare_with_admission(
     query_syntax::with_deep_stack(stmt.max_depth, || {
         super::accounting::membership_guard(stmt, &decisions, &aliases, schema)
     })?;
-    let deferred_present = crate::lower::has_inline_present(stmt)
-        || (decisions.iter()).any(|(_, source, _)| {
-            crate::lower::is_accounting_balance(schema, source.table)
-                || crate::lower::is_accounting_turnovers(schema, source.table)
-                || crate::lower::is_accounting_balance_and_turnovers(schema, source.table)
-        });
+    let beside_accounting = (decisions.iter()).any(|(_, source, _)| {
+        crate::lower::is_accounting_balance(schema, source.table)
+            || crate::lower::is_accounting_turnovers(schema, source.table)
+            || crate::lower::is_accounting_balance_and_turnovers(schema, source.table)
+    });
+    let deferred_present = crate::lower::has_inline_present(stmt) || beside_accounting;
     if decisions.iter().any(|(key, _, access)| {
         let deferred = match key {
             Occurrence::Presentation(..) => deferred_present,
-            Occurrence::HierarchyTarget(..) => true,
+            Occurrence::HierarchyTarget(..) => beside_accounting,
             Occurrence::Target(path, _) => matches!(path.root, Root::Opaque(_)),
             _ => false,
         };
@@ -251,6 +252,7 @@ pub(in crate::bind) fn prepare_with_admission(
                 balance_areas: balance_areas(&decisions, ctx)?,
                 turnovers_areas: turnovers_areas(stmt, &decisions, ctx)?,
                 presentations: Vec::new(),
+                hierarchies: Vec::new(),
                 max_depth: 0,
             },
         ));
@@ -264,7 +266,7 @@ pub(in crate::bind) fn prepare_with_admission(
         if let Access::Restricted(predicates) = access {
             for p in predicates {
                 max_depth = max_depth.max(p.max_depth.saturating_add(16));
-                let s = crate::sema::stats::predicate_stats(&p.form);
+                let s = crate::sema::stats::predicate_stats(&p.form, ctx.schema);
                 let expansion = s
                     .nodes
                     .saturating_add(s.fanout_sum)
@@ -279,6 +281,11 @@ pub(in crate::bind) fn prepare_with_admission(
                 t.subqueries += s.subqueries + 1;
                 t.sources += s.sources + 1;
                 t.type_refs += s.type_refs;
+                t.criterion_members += s.criterion_members;
+                t.key_nodes += s.key_nodes;
+                t.key_type_refs += s.key_type_refs;
+                t.key_targets += s.key_targets;
+                t.key_queries += s.key_queries;
             }
         }
     }
@@ -346,12 +353,17 @@ pub(in crate::bind) fn prepare_with_admission(
             let Access::Restricted(predicates) = decision else {
                 continue;
             };
-            if matches!(key, Occurrence::Presentation(..)) {
-                let allowed = secured.allowed;
-                present_restriction(
-                    &mut security,
+            if matches!(
+                key,
+                Occurrence::Presentation(..) | Occurrence::HierarchyTarget(..)
+            ) {
+                object_restriction(
+                    match key {
+                        Occurrence::Presentation(..) => &mut security.presentations,
+                        _ => &mut security.hierarchies,
+                    },
                     &source,
-                    (predicates, allowed),
+                    (predicates, secured.allowed),
                     &session,
                     (storage, map),
                 )?;
@@ -584,8 +596,8 @@ pub(in crate::bind) fn prepare_with_admission(
     })
 }
 
-fn present_restriction(
-    security: &mut Security,
+fn object_restriction(
+    restrictions: &mut Vec<(QTableId, crate::lower::PresentRestriction)>,
     source: &SourceTable,
     (predicates, allowed): (Vec<std::sync::Arc<crate::AccessPredicate>>, bool),
     session: &HashMap<String, crate::QValue>,
@@ -593,7 +605,7 @@ fn present_restriction(
 ) -> Result<(), ExecError> {
     let table = source.table;
     let denied = predicates.is_empty().then(|| source.full_name.clone());
-    if (security.presentations.iter()).any(|(t, r)| *t == table && r.predicates == predicates) {
+    if (restrictions.iter()).any(|(t, r)| *t == table && r.predicates == predicates) {
         return Ok(());
     }
     let mut params = HashMap::new();
@@ -606,7 +618,7 @@ fn present_restriction(
             params.insert(folded, value);
         }
     }
-    (security.presentations).push((
+    restrictions.push((
         table,
         crate::lower::PresentRestriction {
             allowed,

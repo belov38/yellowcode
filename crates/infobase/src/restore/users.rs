@@ -235,6 +235,32 @@ fn projected(row: &UserRow, descr: &TableDescr) -> Result<Row> {
     )
 }
 
+fn stored_email(
+    row: &[ColumnValue],
+    head: &TableHead,
+    opts: &RestoreOptions<'_>,
+) -> Result<Option<String>> {
+    let data = head
+        .columns
+        .iter()
+        .position(|c| c.name == "DATA")
+        .and_then(|i| row.get(i));
+    let Some(ColumnValue::Bytes(data)) = data else {
+        return Ok(None);
+    };
+    if data.len() > v8users::MAX_DATA_BYTES {
+        return Ok(None);
+    }
+    let _scratch = reserve(
+        opts.memory_budget.as_ref(),
+        scaled(data.len() as u64, 128, MIB)?,
+    )?;
+    Ok(v8users::card::Card::from_blob(data)
+        .ok()
+        .map(|card| card.email)
+        .filter(|email| !email.is_empty() && email.encode_utf16().count() <= 128))
+}
+
 fn short(text: &str) -> Result<String> {
     let mut units = 0;
     let mut end = text.len();
@@ -354,8 +380,15 @@ impl Prepared {
             let row = &frame.row;
             if let Some(plan) = &plan {
                 let estimate = plan.estimate(row);
+                let email = stored_email(row, head, opts)?;
                 let Frame { row, _lease } = frame;
-                let row = plan.row(row)?;
+                let mut row = plan.row(row)?;
+                if let Some(email) = email {
+                    *descr
+                        .field("EMAIL")
+                        .and_then(|(at, _)| row.get_mut(at))
+                        .ok_or_else(|| bad("user EMAIL column"))? = Value::VarChar(email);
+                }
                 batches
                     .unit(estimate, "a user")?
                     .table("V8USERS")?

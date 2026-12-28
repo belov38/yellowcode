@@ -1,7 +1,7 @@
 use crate::compose::fold;
 use query_builder::{Join, Operator, Schema, Source, Stmt, Table};
 use query_syntax::ast::{self, Expr, ExprKind, FuncArgs, InRhs, ItemKind, Lit};
-use query_syntax::{ScriptVariant, Span};
+use query_syntax::{Func, ScriptVariant, Span};
 
 pub fn for_columns(
     text: &str,
@@ -105,7 +105,7 @@ fn clear_conditions(s: &mut Source, unset: &[String], changed: &mut bool) {
     }
 }
 
-fn printed(schema: &Schema) -> String {
+pub(crate) fn printed(schema: &Schema) -> String {
     query_builder::pretty(
         &query_builder::to_ast(schema, query_builder::Conventions::AsWritten),
         ScriptVariant::Russian,
@@ -257,10 +257,17 @@ fn walk(e: &Expr, f: &mut dyn FnMut(&Expr)) -> Option<()> {
                 walk(&w.then, f)?;
             }
         }
-        ExprKind::Func { args, .. } => {
+        ExprKind::Func { func, args, .. } => {
+            let unit = match func {
+                Func::BeginOfPeriod | Func::EndOfPeriod | Func::DateAdd => Some(1),
+                Func::DateDiff => Some(2),
+                _ => None,
+            };
             if let FuncArgs::List(v) = args {
-                for x in v {
-                    walk(x, f)?;
+                for (i, x) in v.iter().enumerate() {
+                    if unit != Some(i) {
+                        walk(x, f)?;
+                    }
                 }
             }
         }

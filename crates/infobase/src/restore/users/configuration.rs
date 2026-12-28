@@ -232,7 +232,7 @@ pub(in crate::restore) fn facts(path: &Path, supplied: Option<&MemoryBudget>) ->
         Arc::clone(&db) as Arc<dyn Evictor + Send>,
     ));
     let txn = db.read();
-    let managed = ManagedConfigTxnSource::read_in(&txn, "CONFIG", &budget)?;
+    let (managed, _) = ManagedConfigTxnSource::read_or_stored(&txn, "CONFIG", &budget)?;
     if managed.is_empty() {
         return Ok(Facts::without_configuration());
     }

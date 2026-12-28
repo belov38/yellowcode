@@ -13,11 +13,12 @@ impl Analyzer<'_> {
     pub(crate) fn access_form(&mut self, form: &AccessForm, table: QTableId) -> R<PredicateForm> {
         self.rls = true;
         match form {
-            AccessForm::Short { cond, .. } => {
+            AccessForm::Short { alias, cond, .. } => {
                 self.restricted_kind(table, None)?;
+                let alias = alias.as_ref().map_or("", |a| a.text.as_ref());
                 self.levels.push(
                     self.memory,
-                    Level::of_table_scope(self.memory, table, self.table_scope(table))?,
+                    Level::of_table_scope(self.memory, table, alias, self.table_scope(table))?,
                 )?;
                 let r = self.condition(cond, Clause::Where, Kw::Where);
                 self.levels.pop();
@@ -28,9 +29,19 @@ impl Analyzer<'_> {
                 from,
                 where_,
             } => {
+                let named = self.own_name_resolved(alias, from, table);
+                let from = named.as_ref().unwrap_or(from);
+                if let Some(own) = self.alone(alias, from, table)? {
+                    return self.over_the_row(own, where_.as_ref(), table);
+                }
                 let mut level = self.declare_sources(Some(from))?;
                 let (idx, at) = self.restricted_source(&level, alias, from, table)?;
                 self.restricted_kind(table, at)?;
+                let reference = crate::schema::FieldRole::Std(crate::schema::StdRole::Ref);
+                if !(self.schema.table(table).fields.iter()).any(|f| f.role == reference) {
+                    let what = "a condition with a join over a table without a reference";
+                    return Err(self.unsupported(what, at.unwrap_or(alias.span.start)));
+                }
                 let scope = self.table_scope(table);
                 if let Some(SourceCols::Table { scope: s, .. }) =
                     level.sources.get_mut(idx).map(|x| &mut x.cols)
@@ -60,6 +71,90 @@ impl Analyzer<'_> {
                 })
             }
         }
+    }
+
+    fn own_name_resolved(
+        &self,
+        alias: &ast::Ident,
+        from: &ast::FromClause,
+        table: QTableId,
+    ) -> Option<ast::FromClause> {
+        let key = fold_name(&alias.text);
+        let own = |s: &ast::Source| match &s.table {
+            ast::TableRef::Named { path, args: None } => {
+                matches!(path.parts.as_slice(), [one] if fold_name(&one.text) == key)
+                    && (s.alias.as_ref()).is_none_or(|a| fold_name(&a.name.text) == key)
+            }
+            _ => false,
+        };
+        fn any(s: &ast::Source, own: &dyn Fn(&ast::Source) -> bool) -> bool {
+            own(s) || s.joins.iter().any(|j| any(&j.right, own))
+        }
+        if !from.sources.iter().any(|s| any(s, &own)) {
+            return None;
+        }
+        let mut out = from.clone();
+        let mut stack: Vec<&mut ast::Source> = out.sources.iter_mut().collect();
+        while let Some(s) = stack.pop() {
+            if own(s)
+                && let ast::TableRef::Named { path, .. } = &mut s.table
+                && let [name] = path.parts.as_slice()
+            {
+                let name = name.clone();
+                path.parts = (self.schema.table(table).name_ru.split('.'))
+                    .map(|part| ast::Ident {
+                        text: part.into(),
+                        ..name.clone()
+                    })
+                    .collect();
+                s.alias.get_or_insert(ast::Alias { as_kw: None, name });
+            }
+            stack.extend(s.joins.iter_mut().map(|j| &mut j.right));
+        }
+        Some(out)
+    }
+
+    fn alone<'f>(
+        &mut self,
+        alias: &'f ast::Ident,
+        from: &ast::FromClause,
+        table: QTableId,
+    ) -> R<Option<&'f ast::Ident>> {
+        let [source] = from.sources.as_slice() else {
+            return Ok(None);
+        };
+        let plain = matches!(&source.table, ast::TableRef::Named { args: None, .. });
+        if !source.joins.is_empty() || !plain {
+            return Ok(None);
+        }
+        let level = self.declare_sources(Some(from))?;
+        let (_, at) = self.restricted_source(&level, alias, from, table)?;
+        self.restricted_kind(table, at)?;
+        Ok(Some(alias))
+    }
+
+    fn over_the_row(
+        &mut self,
+        alias: &ast::Ident,
+        where_: Option<&ast::Clause>,
+        table: QTableId,
+    ) -> R<PredicateForm> {
+        let Some(clause) = where_ else {
+            return Ok(PredicateForm::Short(tir::TExpr {
+                kind: tir::TKind::Const(crate::QValue::Bool(true)),
+                ty: crate::QType::boolean(),
+                span: alias.span,
+            }));
+        };
+        let scope = match self.schema.table(table).kind {
+            TableKind::Object(MdKind::AccumulationRegister) => FieldScope::Condition,
+            _ => self.table_scope(table),
+        };
+        let level = Level::of_table_scope(self.memory, table, &alias.text, scope)?;
+        self.levels.push(self.memory, level)?;
+        let r = self.condition(&clause.expr, Clause::Where, Kw::Where);
+        self.levels.pop();
+        Ok(PredicateForm::Short(r?))
     }
 
     fn full_clauses(

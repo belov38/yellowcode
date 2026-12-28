@@ -1126,6 +1126,7 @@ fn filter_descr() -> Descr {
             item: "root.Fields.item".into(),
             line_no: None,
         }],
+        modes: Default::default(),
     }
 }
 
@@ -1143,6 +1144,7 @@ fn users_descr() -> Descr {
         }],
         collections: Vec::new(),
         trees: Vec::new(),
+        modes: Default::default(),
     }
 }
 

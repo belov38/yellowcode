@@ -6,7 +6,7 @@ use std::{
 
 pub const MARKER_NAME: &str = "DynamicallyUpdated";
 
-pub const PROVEN_GENERATIONS: usize = 12;
+pub const MAX_GENERATIONS: usize = 1000;
 
 const COPY_INFIX: &str = "_dynupdate_";
 const VERSIONS: &str = "versions";
@@ -16,6 +16,7 @@ const GUID_LEN: usize = 36;
 const MAX_MARKER_BYTES: u64 = 64 * 1024;
 pub(crate) const MAX_DELETED_LIST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DELETED_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LISTS_TEXT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Entry<'a> {
@@ -56,12 +57,11 @@ pub enum Refusal {
     Interplay,
     DeletedMissing,
     CopyName,
-    MultiPartCopy,
     VersionsMissing,
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 11] = [
+    pub const ALL: [Refusal; 10] = [
         Refusal::Marker,
         Refusal::EmptyGeneration,
         Refusal::UnlistedGeneration,
@@ -71,7 +71,6 @@ impl Refusal {
         Refusal::Interplay,
         Refusal::DeletedMissing,
         Refusal::CopyName,
-        Refusal::MultiPartCopy,
         Refusal::VersionsMissing,
     ];
 
@@ -86,7 +85,6 @@ impl Refusal {
             Refusal::Interplay => "interplay",
             Refusal::DeletedMissing => "deleted_missing",
             Refusal::CopyName => "copy_name",
-            Refusal::MultiPartCopy => "multipart_copy",
             Refusal::VersionsMissing => "versions_missing",
         }
     }
@@ -145,11 +143,11 @@ fn read_marker(
         ));
     }
     let guids = parse_marker(&read(index)?).map_err(|detail| refuse(Refusal::Marker, detail))?;
-    if guids.len() > PROVEN_GENERATIONS {
+    if guids.len() > MAX_GENERATIONS {
         return Err(refuse(
             Refusal::TooManyGenerations,
             format!(
-                "the marker lists {} generations; the rule was verified on up to {PROVEN_GENERATIONS}",
+                "the marker lists {} generations, at most {MAX_GENERATIONS} are applied",
                 guids.len()
             ),
         ));
@@ -302,6 +300,11 @@ fn classify<'a>(
         })
         .collect();
     let listed = generations.len();
+    let slots: HashMap<String, usize> = generations
+        .iter()
+        .enumerate()
+        .map(|(slot, generation)| (generation.guid.clone(), slot))
+        .collect();
     let mut ordinary = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if index == marker_at {
@@ -322,10 +325,9 @@ fn classify<'a>(
             }
             Parsed::Copy { generation, target } => (generation, target),
         };
-        let Some((slot, generation)) = generations
-            .iter_mut()
-            .enumerate()
-            .find(|(_, candidate)| candidate.guid == generation)
+        let Some(generation) = slots
+            .get(generation)
+            .and_then(|&slot| generations.get_mut(slot))
         else {
             return Err(refuse(
                 Refusal::UnlistedGeneration,
@@ -334,16 +336,6 @@ fn classify<'a>(
                 ),
             ));
         };
-        if entry.parts > 1 {
-            return Err(refuse(
-                Refusal::MultiPartCopy,
-                format!(
-                    "generation {} of {listed}: a copy was assembled from {} SQL parts",
-                    slot + 1,
-                    entry.parts
-                ),
-            ));
-        }
         match target {
             Target::Object(target) => generation.objects.push(ObjectCopy { index, target }),
             Target::Versions => generation.versions.push(index),
@@ -401,7 +393,15 @@ fn read_deleted_lists(
     read: &mut dyn FnMut(usize) -> io::Result<Vec<u8>>,
 ) -> Result<Vec<Vec<Mention>>, Error> {
     let mut lists = Vec::with_capacity(generations.len());
+    let mut earlier: HashSet<&str> = HashSet::with_capacity(generations.len());
+    let mut text_left = MAX_LISTS_TEXT_BYTES;
     for (slot, generation) in generations.iter().enumerate() {
+        if let Some(before) = slot
+            .checked_sub(1)
+            .and_then(|before| generations.get(before))
+        {
+            earlier.insert(&before.guid);
+        }
         let Some(listed) = generation.deleted.first() else {
             lists.push(Vec::new());
             continue;
@@ -416,32 +416,80 @@ fn read_deleted_lists(
                 ),
             ));
         }
-        let earlier: Vec<&str> = generations
-            .iter()
-            .take(slot)
-            .map(|g| g.guid.as_str())
-            .collect();
-        let names = parse_list(&read(listed.index)?, &earlier).map_err(|detail| {
-            refuse(
-                Refusal::DeletedList,
-                format!("generation {number}: {detail}"),
-            )
-        })?;
+        if text_left == 0 {
+            return Err(lists_too_large(number));
+        }
+        let (names, text) =
+            parse_list(&read(listed.index)?, &earlier, text_left).map_err(|error| match error {
+                ListError::Limit if text_left < MAX_DELETED_TEXT_BYTES => lists_too_large(number),
+                ListError::Limit => refuse(
+                    Refusal::DeletedList,
+                    format!(
+                        "generation {number}: the text of the list is more than {} MiB",
+                        MAX_DELETED_TEXT_BYTES >> 20
+                    ),
+                ),
+                ListError::Shape(detail) => refuse(
+                    Refusal::DeletedList,
+                    format!("generation {number}: {detail}"),
+                ),
+            })?;
+        text_left = text_left.saturating_sub(text);
         lists.push(names);
     }
     Ok(lists)
 }
 
-pub(crate) fn parse_deleted(packed: &[u8]) -> Result<Vec<Mention>, String> {
-    parse_list(packed, &[])
+fn lists_too_large(number: usize) -> Error {
+    refuse(
+        Refusal::DeletedList,
+        format!(
+            "the lists of deleted names of the first {number} generations are more than {} MiB of text together",
+            MAX_LISTS_TEXT_BYTES >> 20
+        ),
+    )
 }
 
-fn parse_list(packed: &[u8], earlier: &[&str]) -> Result<Vec<Mention>, String> {
+enum ListError {
+    Limit,
+    Shape(String),
+}
+
+impl From<String> for ListError {
+    fn from(detail: String) -> Self {
+        ListError::Shape(detail)
+    }
+}
+
+pub(crate) fn parse_deleted(packed: &[u8]) -> Result<Vec<Mention>, String> {
+    let (names, _) = parse_list(packed, &HashSet::new(), MAX_DELETED_TEXT_BYTES).map_err(
+        |error| match error {
+            ListError::Limit => "the text of the list is too long".to_owned(),
+            ListError::Shape(detail) => detail,
+        },
+    )?;
+    if names.is_empty() {
+        return Err("the list holds no name".to_owned());
+    }
+    Ok(names)
+}
+
+fn parse_list(
+    packed: &[u8],
+    earlier: &HashSet<&str>,
+    limit: u64,
+) -> Result<(Vec<Mention>, u64), ListError> {
     const PAIRS: &str =
         "the list is not a count followed by \"name\",flag pairs with the flag 0 or 1";
-    let text = zraw::inflate(packed, MAX_DELETED_TEXT_BYTES)
-        .map_err(|error| format!("the list does not inflate as one raw deflate stream: {error}"))?;
-    let text = text
+    let inflated =
+        zraw::inflate(packed, MAX_DELETED_TEXT_BYTES.min(limit)).map_err(|error| match error {
+            zraw::Error::TooLarge(_) => ListError::Limit,
+            error => ListError::Shape(format!(
+                "the list does not inflate as one raw deflate stream: {error}"
+            )),
+        })?;
+    let length = u64::try_from(inflated.len()).unwrap_or(u64::MAX);
+    let text = inflated
         .strip_prefix(&BOM)
         .and_then(|rest| std::str::from_utf8(rest).ok())
         .ok_or_else(|| "the inflated list is not UTF-8 after a byte order mark".to_owned())?;
@@ -458,51 +506,56 @@ fn parse_list(packed: &[u8], earlier: &[&str]) -> Result<Vec<Mention>, String> {
         let (again, tail) = match (tail.strip_prefix(",1"), tail.strip_prefix(",0")) {
             (Some(tail), _) => (false, tail),
             (None, Some(tail)) => (true, tail),
-            (None, None) => return Err(PAIRS.to_owned()),
+            (None, None) => return Err(PAIRS.to_owned().into()),
         };
         names.push((name, again));
         rest = match tail.strip_prefix(',') {
             Some(next) => Some(next),
             None if tail.is_empty() => None,
-            None => return Err(PAIRS.to_owned()),
+            None => return Err(PAIRS.to_owned().into()),
         };
     }
     if names.len() != count {
-        return Err(format!(
+        return Err(ListError::Shape(format!(
             "the list says {count} names and holds {}",
             names.len()
-        ));
-    }
-    if names.is_empty() {
-        return Err("the list holds no name".to_owned());
+        )));
     }
     let leftover = |name: &str| {
         (name == MARKER_NAME && !earlier.is_empty())
-            || matches!(parse_copy(name), Parsed::Copy { generation, .. } if earlier.contains(&generation))
+            || matches!(parse_copy(name), Parsed::Copy { generation, .. } if earlier.contains(generation))
     };
     if let Some(at) = names
         .iter()
         .position(|(name, _)| !is_object_name(name) && !leftover(name))
     {
-        return Err(format!(
+        return Err(ListError::Shape(format!(
             "name {} of the list is not an object file name (a GUID or GUID.k)",
             at + 1
-        ));
+        )));
     }
-    Ok(names
+    let mentions = names
         .into_iter()
         .filter(|(name, _)| !leftover(name))
         .map(|(name, again)| Mention {
             name: name.to_owned(),
             again,
         })
-        .collect())
+        .collect();
+    Ok((mentions, length))
 }
 
 struct Slot {
     meta: usize,
     data: usize,
     added: bool,
+}
+
+fn lower_case_names(ordinary: &[(usize, &str)]) -> HashSet<String> {
+    ordinary
+        .iter()
+        .map(|(_, name)| name.to_ascii_lowercase())
+        .collect()
 }
 
 fn simulate<'a>(classified: &Classified<'a>, deleted: &[Vec<Mention>]) -> Result<Applied, Error> {
@@ -564,13 +617,8 @@ fn simulate<'a>(classified: &Classified<'a>, deleted: &[Vec<Mention>]) -> Result
                     ));
                 }
                 None => {
-                    let known = lowercase.get_or_insert_with(|| {
-                        classified
-                            .ordinary
-                            .iter()
-                            .map(|(_, name)| name.to_ascii_lowercase())
-                            .collect()
-                    });
+                    let known =
+                        lowercase.get_or_insert_with(|| lower_case_names(&classified.ordinary));
                     if !known.insert(target.to_ascii_lowercase()) {
                         return Err(refuse(
                             Refusal::CopyName,
@@ -591,6 +639,7 @@ fn simulate<'a>(classified: &Classified<'a>, deleted: &[Vec<Mention>]) -> Result
                 }
             }
         }
+        let mut listed: HashSet<&str> = HashSet::new();
         for (position, mention) in deleted.get(slot).into_iter().flatten().enumerate() {
             let name = mention.name.as_str();
             let position = position + 1;
@@ -598,6 +647,14 @@ fn simulate<'a>(classified: &Classified<'a>, deleted: &[Vec<Mention>]) -> Result
                 return Err(refuse(
                     Refusal::Interplay,
                     format!("generation {number} copies and deletes the same entry"),
+                ));
+            }
+            if !listed.insert(name) {
+                return Err(refuse(
+                    Refusal::DeletedMissing,
+                    format!(
+                        "generation {number}: name {position} of the deleted list stands in it twice"
+                    ),
                 ));
             }
             if let Some(existing) = current.get(name) {
@@ -610,22 +667,19 @@ fn simulate<'a>(classified: &Classified<'a>, deleted: &[Vec<Mention>]) -> Result
                     ));
                 }
                 current.remove(name);
-            } else if deleted_by.get(name).is_some_and(|&by| by < number) {
-                if !mention.again {
+            } else if !deleted_by.contains_key(name) {
+                if lowercase
+                    .get_or_insert_with(|| lower_case_names(&classified.ordinary))
+                    .contains(&name.to_ascii_lowercase())
+                {
                     return Err(refuse(
-                        Refusal::DeletedList,
+                        Refusal::DeletedMissing,
                         format!(
-                            "generation {number}: name {position} of the deleted list has the flag 1 (a deletion of its own) but an earlier generation already deleted it"
+                            "generation {number}: name {position} of the deleted list differs from the name of an entry in case only"
                         ),
                     ));
                 }
-            } else {
-                return Err(refuse(
-                    Refusal::DeletedMissing,
-                    format!(
-                        "generation {number}: name {position} of the deleted list is not an entry at that point and no earlier generation deleted it"
-                    ),
-                ));
+                continue;
             }
             deleted_by.insert(name, number);
             summary.deleted += 1;

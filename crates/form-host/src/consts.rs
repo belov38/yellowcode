@@ -1,3 +1,5 @@
+use bsl_vm::{Arg, Exception, Execution, Value};
+
 pub(crate) fn used(items: &[form_model::Item], attr: &str) -> Vec<String> {
     fn walk(items: &[form_model::Item], attr: &str, out: &mut Vec<String>) {
         for it in items {
@@ -55,4 +57,73 @@ pub(crate) fn used_in(items: &[form_model::Item], attr: &str, text: &str) -> Vec
         }
     }
     out
+}
+
+pub(crate) struct Closed {
+    closed: Vec<String>,
+    open: Vec<String>,
+}
+
+impl Closed {
+    pub(crate) fn of(ex: &mut Execution, object: &Value) -> Result<Option<Closed>, Exception> {
+        let Value::Object(set) = object else {
+            return Ok(None);
+        };
+        if object.type_id() != crate::names::type_id("КонстантыНабор") {
+            return Ok(None);
+        }
+        let metadata = ex.global_property("Метаданные")?;
+        let described = ex.get_member(&metadata, "Константы")?;
+        let (mut open, mut closed) = (Vec::new(), Vec::new());
+        for name in crate::data::property_names(ex, set)? {
+            let constant = ex.get_member(&described, &name)?;
+            if crate::interactive_rights::given(ex, &constant, "Редактирование")? {
+                open.push(name);
+            } else {
+                closed.push(name);
+            }
+        }
+        Ok((!closed.is_empty()).then_some(Closed { closed, open }))
+    }
+
+    pub(crate) fn any_written(&self) -> bool {
+        !self.open.is_empty()
+    }
+
+    pub(crate) fn write(&self, ex: &mut Execution, object: &Value) -> Result<Value, Exception> {
+        if self.open.is_empty() {
+            return Ok(Value::Undefined);
+        }
+        let manager = ex.global_property("Константы")?;
+        let set_of = |ex: &mut Execution, names: &[String]| {
+            let list = Value::from(names.join(",").as_str());
+            ex.call_method(&manager, "СоздатьНабор", &mut [Arg::Val(list)], true)
+        };
+        let written = set_of(ex, &self.open)?;
+        for name in &self.open {
+            let value = ex.get_member(object, name)?;
+            ex.set_member(&written, name, value)?;
+        }
+        ex.call_method(&written, "Записать", &mut [], false)?;
+        let stored = set_of(ex, &self.closed)?;
+        ex.call_method(&stored, "Прочитать", &mut [], false)?;
+        for name in &self.closed {
+            let value = ex.get_member(&stored, name)?;
+            ex.set_member(object, name, value)?;
+        }
+        Ok(Value::Undefined)
+    }
+
+    pub(crate) fn show(
+        &self,
+        ex: &mut Execution,
+        object: &Value,
+        data: &Value,
+    ) -> Result<(), Exception> {
+        for name in &self.closed {
+            let value = ex.get_member(object, name)?;
+            ex.set_member(data, name, value)?;
+        }
+        Ok(())
+    }
 }

@@ -1003,11 +1003,11 @@ impl<'a, 'p> Collector<'a, 'p> {
             {
                 used.fields.standard.push(role);
             }
-            if self.schema.table(table).kind == TableKind::Object(mdschema::MdKind::Document)
-                && role == FieldRole::Virtual
+            if role == FieldRole::Virtual
                 && f.name_ru == "МоментВремени"
+                && let Some(roles) = crate::lower::moment_roles(self.schema.table(table))
             {
-                for dep_role in [StdRole::Date, StdRole::Ref] {
+                for dep_role in roles {
                     if used.standard.insert(dep_role) {
                         used.fields.standard.push(dep_role);
                     }

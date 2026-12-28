@@ -158,18 +158,21 @@ fn note_ignored_extra_tables(
     }
 }
 
+pub(super) fn dynamic_update_counts(
+    summary: &mssql_backup::dynamic_update::Summary,
+) -> serde_json::Value {
+    serde_json::json!({
+        "generations": summary.generations,
+        "replaced": summary.replaced,
+        "added": summary.added,
+        "deleted": summary.deleted,
+    })
+}
+
 fn cf_status(output: &Path, report: &mssql_backup::sqlcmd::Report) -> serde_json::Value {
     let mut status = serde_json::json!({"schemaVersion": 1, "output": output, "format": "cf", "rows": report.rows, "complete": true});
     if let (Some(summary), Some(fields)) = (&report.dynamic_update, status.as_object_mut()) {
-        fields.insert(
-            "dynamicUpdate".into(),
-            serde_json::json!({
-                "generations": summary.generations,
-                "replaced": summary.replaced,
-                "added": summary.added,
-                "deleted": summary.deleted,
-            }),
-        );
+        fields.insert("dynamicUpdate".into(), dynamic_update_counts(summary));
     }
     status
 }
@@ -206,12 +209,17 @@ pub fn convert_direct(
     let _watch = watch_interrupts_direct(err);
     let mut log_not_applied = false;
     let converted = staging::publish_staged(output, |staged| {
-        mssql_backup::bak_idle::convert_cf_detailed(source, staged, *options, mode).map_err(
-            |refused| {
-                log_not_applied = refused.log_not_applied;
-                refused.error.into()
-            },
+        mssql_backup::bak_idle::convert_cf_detailed(
+            source,
+            staged,
+            *options,
+            mode,
+            cf_replay_limits(),
         )
+        .map_err(|refused| {
+            log_not_applied = refused.log_not_applied;
+            refused.error.into()
+        })
     });
     let outcome = match converted {
         Ok(outcome) => outcome,
@@ -221,11 +229,20 @@ pub fn convert_direct(
             {
                 let _ = writeln!(err, "yellowcode: {}", unapplied_log_line(records));
             }
+            advise_another_copy(Some(&refused), err);
             return Err(refused);
         }
     };
     if let Some(replay) = &outcome.replay {
         let _ = writeln!(err, "yellowcode: {}", replay_line(replay));
+    }
+    let damage = if outcome.proven {
+        None
+    } else {
+        Damage::of_warnings(&outcome.warnings).or_else(|| Damage::of_frames(source))
+    };
+    if let Some(damage) = &damage {
+        let _ = writeln!(err, "yellowcode: {}", damage.line());
     }
     if !outcome.warnings.is_empty() {
         let _ = writeln!(err, "yellowcode: {}", direct_warning_line(&outcome));
@@ -237,7 +254,7 @@ pub fn convert_direct(
     publish(
         output,
         &report,
-        Some(direct_status_fields(&outcome)),
+        Some(direct_status_fields(&outcome, damage.as_ref())),
         out,
         err,
     )
@@ -251,6 +268,70 @@ fn plural(count: usize, one: &'static str, few: &'static str, many: &'static str
         1 => one,
         2..=4 => few,
         _ => many,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Damage {
+    place: String,
+    detail: String,
+}
+
+impl Damage {
+    const CODE: &'static str = "backup_damaged";
+
+    fn of_warnings(warnings: &[mssql_backup::bak_direct::Scope]) -> Option<Damage> {
+        use mssql_backup::bak_direct::Scope;
+        warnings.iter().find_map(|scope| match scope {
+            Scope::LogReplay { what, .. } | Scope::LogNotProven { what } => Damage::of_words(what),
+            Scope::CompressedDamaged { what } => Some(Damage::of_a_frame(what.clone())),
+            _ => None,
+        })
+    }
+
+    fn of_words(what: &str) -> Option<Damage> {
+        let at = ["fails its checksum", "fails its integrity check"]
+            .iter()
+            .filter_map(|words| what.find(*words))
+            .min()?;
+        let subject = what.get(..at)?;
+        let page: String = subject
+            .rsplit_once("page ")
+            .map_or_else(String::new, |(_, rest)| {
+                rest.chars().take_while(char::is_ascii_digit).collect()
+            });
+        let place = if !page.is_empty() {
+            format!("страницы {page}")
+        } else if subject.contains("log ") {
+            "журнала транзакций".to_owned()
+        } else {
+            "части файла".to_owned()
+        };
+        Some(Damage {
+            place,
+            detail: what.to_owned(),
+        })
+    }
+
+    fn of_frames(source: &Path) -> Option<Damage> {
+        let backup = mssql_backup::bak_compressed::Backup::open(source).ok()?;
+        let found = backup.damage_probe().ok()?.find()?;
+        Some(Damage::of_a_frame(found))
+    }
+
+    fn of_a_frame(detail: String) -> Damage {
+        Damage {
+            place: "сжатого кадра".to_owned(),
+            detail,
+        }
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "файл копии повреждён: не сходится контрольная сумма {} [{}]; CF записан без повреждённого места, но другие данные копии могут быть потеряны — проверьте носитель и возьмите целую копию",
+            self.place,
+            Damage::CODE
+        )
     }
 }
 
@@ -270,6 +351,21 @@ fn replay_line(replay: &mssql_backup::bak_replay::Report) -> String {
         replay.undone_records,
         records(replay.undone_records)
     )
+}
+
+const ANOTHER_COPY: &str = "эту копию нельзя прочитать без SQL Server: снимите копию ещё раз, когда в базе не работают, или укажите --server; если её не восстановит и SQL Server, поможет только новая копия";
+
+fn advise_another_copy(refusal: Option<&crate::Error>, err: &mut dyn Write) {
+    use mssql_backup::bak_direct::{Error, Scope};
+    let of_the_log = match refusal.and_then(|refusal| refusal.downcast_ref::<Error>()) {
+        Some(Error::Scope(Scope::LogReplay { what, .. } | Scope::LogNotProven { what }))
+        | Some(Error::NotProven { what }) => Damage::of_words(what).is_none(),
+        Some(Error::Scope(Scope::LogWindowNotIdle { .. })) => true,
+        _ => false,
+    };
+    if of_the_log {
+        let _ = writeln!(err, "yellowcode: {ANOTHER_COPY}");
+    }
 }
 
 fn unapplied_log_line(records: u64) -> String {
@@ -351,11 +447,11 @@ fn warning_reason(
             found: Some((major, _)),
             ..
         } => format!(
-            "копию сделал {}, прямое чтение проверено только на SQL Server 2022 и 2025",
+            "копию сделал {}, прямое чтение проверено только на SQL Server 2014, 2019, 2022 и 2025",
             sql_server_name(*major)
         ),
         Scope::ServerVersion { found: None, .. } => {
-            "копия не называет версию SQL Server, прямое чтение проверено только на SQL Server 2022 и 2025"
+            "копия не называет версию SQL Server, прямое чтение проверено только на SQL Server 2014, 2019, 2022 и 2025"
                 .to_owned()
         }
         Scope::ServerVersionsDiffer { configured, logged } => format!(
@@ -364,7 +460,7 @@ fn warning_reason(
             sql_server_name(*logged)
         ),
         Scope::FrameSums { mismatched, read } => format!(
-            "у {mismatched} из {read} прочитанных кадров сжатой копии не сходится сумма: её правило проверено только на копиях SQL Server 2022 и 2025, поэтому копия повреждена либо её сервер считает сумму иначе"
+            "у {mismatched} из {read} прочитанных кадров сжатой копии не сходится сумма: её правило проверено только на копиях SQL Server 2019, 2022 и 2025, поэтому копия повреждена либо её сервер считает сумму иначе"
         ),
         other => other.to_string(),
     }
@@ -404,12 +500,16 @@ fn warning_detail(scope: &mssql_backup::bak_direct::Scope) -> String {
 
 fn direct_status_fields(
     outcome: &mssql_backup::bak_idle::Outcome,
+    damage: Option<&Damage>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let warnings: Vec<serde_json::Value> = outcome
+    let mut warnings: Vec<serde_json::Value> = outcome
         .warnings
         .iter()
         .map(|scope| serde_json::json!({"code": scope.code(), "detail": warning_detail(scope)}))
         .collect();
+    warnings.extend(
+        damage.map(|damage| serde_json::json!({"code": Damage::CODE, "detail": damage.detail})),
+    );
     let mut fields = serde_json::Map::new();
     fields.insert("reader".into(), "direct".into());
     fields.insert("logRecords".into(), outcome.log_records.into());
@@ -499,6 +599,18 @@ fn sql_memory(memory_limit: Option<String>) -> Result<mssql_backup::sqlcmd::SqlM
     })
 }
 
+fn cf_replay_limits() -> mssql_backup::bak_replay::Limits {
+    use mssql_backup::bak_replay::Limits;
+    sql_memory(None).map_or(Limits::DEFAULT, |memory| {
+        let mut limits = Limits::within_memory(memory.budget);
+        if memory.fallback {
+            limits = limits.at_least(&Limits::DEFAULT);
+        }
+        limits.budget = None;
+        limits
+    })
+}
+
 pub fn convert_dt_with_memory(
     request: SqlConvertRequest,
     memory_limit: Option<String>,
@@ -523,7 +635,9 @@ fn finish_dt_status(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
-    note_users_email(report.users_with_email, &mut status, err);
+    if status.get("format").is_none_or(|format| format != "1cd") {
+        note_users_email(report.users_with_email, &mut status, err);
+    }
     note_extension_tables(report.extension_tables, &mut status);
     note_ignored_extra_tables(&report.ignored_extra_tables, &mut status, err);
     if let (Some(extra), Some(fields)) = (extra, status.as_object_mut()) {
@@ -588,7 +702,9 @@ pub fn convert_dt_direct(
         Ok(mssql_backup::bak_dt::convert_dt_direct(
             source, staged, options, &memory,
         )?)
-    })?;
+    });
+    advise_another_copy(report.as_ref().err(), err);
+    let report = report?;
     if let Some(replay) = &report.replay {
         let _ = writeln!(err, "yellowcode: {}", replay_line(replay));
     }
@@ -675,7 +791,7 @@ pub fn convert_onecd_direct(
     let memory = sql_memory(memory_limit.clone())?;
     say_direct(err);
     let _watch = watch_interrupts_direct(err);
-    let (mut status, report, extra) = staging::publish_staged(output, |target| {
+    let loaded = staging::publish_staged(output, |target| {
         convert_onecd_staged(
             target,
             memory_limit,
@@ -692,7 +808,9 @@ pub fn convert_onecd_direct(
             },
             &mut *err,
         )
-    })?;
+    });
+    advise_another_copy(loaded.as_ref().err(), err);
+    let (mut status, report, extra) = loaded?;
     if let Some(fields) = status.as_object_mut() {
         fields.insert("output".into(), serde_json::json!(output));
     }

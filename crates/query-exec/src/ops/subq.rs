@@ -7,6 +7,7 @@ use query_ir::{ExecError, QValue, RelL};
 
 use super::Cx;
 use super::join::{KeySet, run_correlated};
+use super::recall::{CellAt, Memo, Reads, cell_of};
 use crate::key::Key;
 use crate::plan::{Plan, PlanOptions, SubqueryId, build, plan_rel};
 
@@ -15,10 +16,12 @@ type SectionRows = HashMap<(u32, [u8; 16]), QValue>;
 #[derive(Default)]
 pub struct SubCache {
     opts: PlanOptions,
+    held: RefCell<HashMap<usize, Arc<RelL>>>,
     plans: RefCell<HashMap<usize, Rc<Plan>>>,
     sets: RefCell<HashMap<usize, Rc<KeySet>>>,
     joins: RefCell<HashMap<SubqueryId, Rc<KeySet>>>,
     sections: RefCell<HashMap<usize, Rc<SectionRows>>>,
+    memos: RefCell<HashMap<(usize, usize), Memo>>,
 }
 
 impl SubCache {
@@ -35,7 +38,16 @@ impl SubCache {
         self.sets.borrow_mut().clear();
         self.joins.borrow_mut().clear();
         self.sections.borrow_mut().clear();
+        self.memos.borrow_mut().clear();
+        self.held.borrow_mut().clear();
     }
+
+    fn id(&self, q: &Arc<RelL>) -> usize {
+        let id = Arc::as_ptr(q) as usize;
+        (self.held.borrow_mut().entry(id)).or_insert_with(|| q.clone());
+        id
+    }
+
     pub(crate) fn new(opts: PlanOptions) -> SubCache {
         SubCache {
             opts,
@@ -64,7 +76,7 @@ pub(crate) fn in_query<'a>(
     row: &[QValue],
     cx: &Cx<'a>,
 ) -> Result<Option<bool>, ExecError> {
-    let id = Arc::as_ptr(q) as usize;
+    let id = cx.subs.id(q);
     let width = lv.len();
     if !correlated {
         let cached = cx.subs.sets.borrow().get(&id).cloned();
@@ -85,6 +97,14 @@ pub(crate) fn in_query<'a>(
         };
         return Ok(set.probe(lv));
     }
+    let level = cx.outer.len();
+    let at = |cell: CellAt| cell_of(cell, &cx.outer, row);
+    let around = cx.outer_reads.as_deref();
+    let known =
+        (cx.subs.memos.borrow_mut().entry((id, level)).or_default()).recall(lv, at, level, around);
+    if let Some(found) = known {
+        return Ok(found);
+    }
     let plan = plan_of(id, q, cx)?;
     let copies = crate::model::vec_block(cx.outer.len() + 1, std::mem::size_of::<Vec<QValue>>())
         + cx.outer
@@ -97,11 +117,17 @@ pub(crate) fn in_query<'a>(
     outer.extend(cx.outer.iter().cloned());
     outer.push(row.to_vec());
     let mut sub = cx.child(outer);
+    let reads = Rc::new(Reads::default());
+    sub.outer_reads = Some(reads.clone());
     let mut op = build(&plan);
     let r = run_correlated(&mut op, lv, width, &mut sub);
     op.close(&mut sub);
     cx.absorb(&sub);
-    r
+    let answer = r?;
+    let mut memos = cx.subs.memos.borrow_mut();
+    let memo = memos.entry((id, level)).or_default();
+    memo.keep(lv, at, &reads, answer, (level, around), &cx.mem);
+    Ok(answer)
 }
 
 pub(crate) fn section_value<'a>(
@@ -113,7 +139,7 @@ pub(crate) fn section_value<'a>(
     let QValue::Ref { table, id } = owner else {
         return Ok(empty.clone());
     };
-    let key = Arc::as_ptr(rel) as usize;
+    let key = cx.subs.id(rel);
     let cached = cx.subs.sections.borrow().get(&key).cloned();
     let map = match cached {
         Some(m) => m,

@@ -68,6 +68,7 @@ pub fn inspect_staged_separation_facts(
 struct StagedSource<'a> {
     spool: RefCell<&'a mut crate::sql_config_spool::Spool>,
     entries: BudgetedVec<EntryMeta>,
+    data: BudgetedVec<usize>,
     _names: Reservation,
     budget: MemoryBudget,
 }
@@ -77,30 +78,63 @@ impl<'a> StagedSource<'a> {
         spool: &'a mut crate::sql_config_spool::Spool,
         budget_bytes: u64,
     ) -> Result<Self, Error> {
-        let budget = MemoryBudget::new(Limits::new(budget_bytes));
+        let applied = spool
+            .plan_applied_view()
+            .map_err(|e| Error::new(e.to_string()))?;
+        Self::with_view(spool, applied, budget_bytes)
+    }
+
+    fn with_view(
+        spool: &'a mut crate::sql_config_spool::Spool,
+        applied: Option<config_rows::dynamic_update::Applied>,
+        budget_bytes: u64,
+    ) -> Result<Self, Error> {
         let rows = spool.rows();
-        let names_bytes = rows.iter().try_fold(0_u64, |sum, row| {
-            let len =
-                u64::try_from(row.name.len()).map_err(|_| Error::new("name size overflow"))?;
+        let mut files: Vec<(&str, usize)> = Vec::new();
+        files
+            .try_reserve_exact(applied.as_ref().map_or(rows.len(), |a| a.entries.len()))
+            .map_err(|_| Error::new("name allocation failed"))?;
+        match &applied {
+            None => files.extend(rows.iter().enumerate().map(|(i, r)| (r.name.as_str(), i))),
+            Some(applied) => {
+                for file in &applied.entries {
+                    let name = match &file.name {
+                        Some(name) => name.as_str(),
+                        None => rows
+                            .get(file.meta)
+                            .ok_or_else(|| Error::new("missing staged entry"))?
+                            .name
+                            .as_str(),
+                    };
+                    files.push((name, file.data));
+                }
+            }
+        }
+        let budget = MemoryBudget::new(Limits::new(budget_bytes));
+        let names_bytes = files.iter().try_fold(0_u64, |sum, (name, _)| {
+            let len = u64::try_from(name.len()).map_err(|_| Error::new("name size overflow"))?;
             sum.checked_add(len)
                 .ok_or_else(|| Error::new("name size overflow"))
         })?;
         let names = budget
             .try_reserve(Category::Metadata, names_bytes)
             .map_err(Error::budget)?;
-        let mut entries = BudgetedVec::try_with_capacity(&budget, Category::Metadata, rows.len())
+        let mut entries = BudgetedVec::try_with_capacity(&budget, Category::Metadata, files.len())
             .map_err(Error::budget)?;
-        for row in rows {
+        let mut data = BudgetedVec::try_with_capacity(&budget, Category::Metadata, files.len())
+            .map_err(Error::budget)?;
+        for (stored, row) in files {
             let mut name = String::new();
-            name.try_reserve_exact(row.name.len())
+            name.try_reserve_exact(stored.len())
                 .map_err(|_| Error::new("name allocation failed"))?;
-            let extra = name.capacity().saturating_sub(row.name.len());
+            let extra = name.capacity().saturating_sub(stored.len());
             if extra != 0 {
                 names
                     .try_grow(u64::try_from(extra).map_err(|_| Error::new("name size overflow"))?)
                     .map_err(Error::budget)?;
             }
-            name.push_str(&row.name);
+            name.push_str(stored);
+            data.try_push(row).map_err(Error::budget)?;
             entries
                 .try_push(EntryMeta {
                     name,
@@ -113,6 +147,7 @@ impl<'a> StagedSource<'a> {
         Ok(Self {
             spool: RefCell::new(spool),
             entries,
+            data,
             _names: names,
             budget,
         })
@@ -135,13 +170,15 @@ impl ManagedEntrySource for StagedSource<'_> {
             .spool
             .try_borrow_mut()
             .map_err(|_| Error::new("staged entry already borrowed"))?;
-        let index = match spool
-            .rows()
-            .binary_search_by(|row| row.name.as_str().cmp(name))
-        {
-            Ok(index) => index,
-            Err(_) => return Ok(None),
+        let entries = self.entries.as_slice();
+        let Ok(at) = entries.binary_search_by(|entry| entry.name.as_str().cmp(name)) else {
+            return Ok(None);
         };
+        let index = *self
+            .data
+            .as_slice()
+            .get(at)
+            .ok_or_else(|| Error::new("missing staged entry"))?;
         let size = spool
             .rows()
             .get(index)
@@ -568,8 +605,21 @@ impl std::fmt::Display for ProfileRefusal {
 pub enum ProfileError {
     #[error("{0}")]
     Refused(ProfileRefusal),
+    #[error("{}", dynamic_update_text(.0))]
+    DynamicUpdate(config_rows::dynamic_update::Error),
     #[error("{0}")]
     Read(#[from] Error),
+}
+
+fn dynamic_update_text(error: &config_rows::dynamic_update::Error) -> String {
+    use config_rows::dynamic_update::Error as E;
+    match error {
+        E::Refused { refusal, detail } => format!(
+            "dynamic-update leftovers of the CONFIG cannot be applied [{}]: {detail}",
+            refusal.code()
+        ),
+        E::Io(_) | E::Duplicate => error.to_string(),
+    }
 }
 
 pub const PROFILE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
@@ -579,7 +629,11 @@ pub fn dt_profile_staged(
     budget_bytes: u64,
 ) -> Result<DtProfile, ProfileError> {
     let refuse_memory = |error: Error| profile_error(error, budget_bytes);
-    let source = StagedSource::new(spool, budget_bytes).map_err(refuse_memory)?;
+    let applied = spool.plan_applied_view().map_err(|e| match e {
+        crate::sql_config_spool::Error::DynamicUpdate(e) => ProfileError::DynamicUpdate(e),
+        e => ProfileError::Read(Error::new(e.to_string())),
+    })?;
+    let source = StagedSource::with_view(spool, applied, budget_bytes).map_err(refuse_memory)?;
     let budget = source.budget.clone();
     let read = (|| {
         let reservation = budget

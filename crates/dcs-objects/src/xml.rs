@@ -423,19 +423,12 @@ pub fn schema_from_xml(ex: &mut Execution, xml: &[u8]) -> CallResult<Value> {
         return Err(fail("корень XML не DataCompositionSchema"));
     }
     let node = Node::new_rc("DataCompositionSchema").ok_or_else(|| fail("тип"))?;
-    read_into(ex, X(root), &node)?;
-    default_of_first_variant(&node);
-    Ok(node.into_value())
-}
-
-fn default_of_first_variant(schema: &Rc<Node>) {
-    let first = schema
-        .child("SettingVariants")
-        .and_then(|v| v.items_rc().into_iter().next())
-        .and_then(|v| v.child("Settings"));
-    if let Some(settings) = first {
-        schema.assign("DefaultSettings", settings.into_value());
+    if let Some(variants) = node.child("SettingVariants") {
+        variants.drop_items();
     }
+    read_into(ex, X(root), &node)?;
+    node.own_variant();
+    Ok(node.into_value())
 }
 
 pub fn settings_from_xml(ex: &mut Execution, xml: &[u8]) -> CallResult<Value> {
@@ -1005,6 +998,17 @@ fn design_time_value(ex: &mut Execution, text: &str) -> Value {
             return v;
         }
     }
+    if let [kind, name] = parts.as_slice()
+        && MANAGERS.iter().any(|(k, _)| k == kind)
+        && let Ok(v @ Value::Type(_)) = ex.call_global(
+            "Тип",
+            &mut [Arg::Val(Value::from(
+                format!("{kind}Ссылка.{name}").as_str(),
+            ))],
+        )
+    {
+        return v;
+    }
     Value::from(text)
 }
 
@@ -1274,7 +1278,11 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             }
             continue;
         }
-        if key == "DataCompositionSelectedField" && name == "lwsTitle" {
+        if matches!(
+            key,
+            "DataCompositionSelectedField" | "DataCompositionSelectedFieldGroup"
+        ) && name == "lwsTitle"
+        {
             node.assign("Title", Value::from(local_string(c).as_str()));
             continue;
         }

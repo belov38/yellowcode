@@ -219,6 +219,23 @@ fn on_case<'a>(base: &'a Expr, steps: &'a [tir::Deref]) -> Option<OnCase<'a>> {
     })
 }
 
+pub(crate) fn moment_roles(t: &crate::schema::QTable) -> Option<[StdRole; 2]> {
+    use mdschema::MdKind;
+    match t.kind {
+        TableKind::Object(MdKind::Document) => Some([StdRole::Date, StdRole::Ref]),
+        TableKind::Object(
+            MdKind::AccumulationRegister
+            | MdKind::AccountingRegister
+            | MdKind::InformationRegister
+            | MdKind::Sequence,
+        )
+        | TableKind::Virtual(crate::schema::VtKind::SequenceBoundaries) => {
+            Some([StdRole::Period, StdRole::Recorder])
+        }
+        _ => None,
+    }
+}
+
 impl Lower<'_> {
     pub(super) fn plan(&mut self, qt: QTableId, f: QFieldId) -> R<Rc<Plan>> {
         if let Some(p) = self.plans.get(&(qt, f)) {
@@ -266,35 +283,30 @@ impl Lower<'_> {
                 }
             }
             if fld.role == FieldRole::Virtual {
-                if t.kind == TableKind::Object(mdschema::MdKind::Document)
-                    && fld.name_ru == "МоментВремени"
+                if fld.name_ru == "МоментВремени"
+                    && let Some([date, reference]) = moment_roles(t)
                 {
-                    let date = t
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, x)| matches!(x.role, FieldRole::Std(StdRole::Date)))
-                        .find_map(|(i, _)| {
-                            self.storage.field(qt, QFieldId(u16::try_from(i).ok()?))
-                        });
-                    let reference = t
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, x)| matches!(x.role, FieldRole::Std(StdRole::Ref)))
-                        .find_map(|(i, _)| {
-                            self.storage.field(qt, QFieldId(u16::try_from(i).ok()?))
-                        });
-                    if let (Some(df), Some(rf)) = (date, reference) {
+                    let stored = |role: StdRole| {
+                        t.fields
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, x)| x.role == FieldRole::Std(role))
+                            .find_map(|(i, _)| {
+                                self.storage.field(qt, QFieldId(u16::try_from(i).ok()?))
+                            })
+                    };
+                    if let (Some(df), Some(rf)) = (stored(date), stored(reference)) {
                         return Ok(Plan::PointInTime {
                             date: (tid, df),
                             reference: (tid, rf),
                         });
                     }
-                    return fatal(format!(
-                        "поле {}.{} не имеет хранения",
-                        t.name_ru, fld.name_ru
-                    ));
+                    if date == StdRole::Date {
+                        return fatal(format!(
+                            "поле {}.{} не имеет хранения",
+                            t.name_ru, fld.name_ru
+                        ));
+                    }
                 }
                 return later(
                     "вычисляемое поле",

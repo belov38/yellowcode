@@ -235,6 +235,7 @@ pub enum IrArg {
     Omitted,
     Value(IrExpr),
     ByRef(Place),
+    Choice(IrExpr),
 }
 
 const HOLE: IrExprKind = IrExprKind::Const(Const::Undefined);
@@ -305,7 +306,7 @@ impl IrArg {
     fn is_shallow(&self) -> bool {
         match self {
             IrArg::Omitted => true,
-            IrArg::Value(e) => e.kind.is_leaf(),
+            IrArg::Value(e) | IrArg::Choice(e) => e.kind.is_leaf(),
             IrArg::ByRef(p) => p.is_shallow(),
         }
     }
@@ -350,7 +351,7 @@ impl IrExprKind {
             for a in list {
                 match a {
                     IrArg::Omitted => {}
-                    IrArg::Value(e) => f(e),
+                    IrArg::Value(e) | IrArg::Choice(e) => f(e),
                     IrArg::ByRef(p) => p.take_children(&mut f),
                 }
             }

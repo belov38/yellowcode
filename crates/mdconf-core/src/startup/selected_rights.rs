@@ -68,7 +68,12 @@ impl<S: ManagedEntrySource> ManagedViewerContext<S> {
             }
         }
         match decoded {
-            Ok(rights) => result.rights = Some(rights),
+            Ok(rights) => {
+                for owner in crate::parts::rights::unknown_parts(&rights) {
+                    (result.diagnostics).miss(&["role_field:unknown_form:", owner])?;
+                }
+                result.rights = Some(rights);
+            }
             Err(remaining_rights::Error::Memory(error)) => return Err(error.into()),
             Err(remaining_rights::Error::Semantic(why, detail)) => {
                 result

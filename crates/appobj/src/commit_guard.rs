@@ -60,6 +60,7 @@ pub(crate) fn options(app: &Application, obj: ObjId) -> Options {
 
 pub(crate) fn guard(app: &Application, txn: &CallTxn, obj: ObjId) {
     let def = app.model().obj(obj);
+    crate::sequences::register_written(app, obj);
     if crate::history::kept(app, obj)
         && !matches!(
             def.kind,

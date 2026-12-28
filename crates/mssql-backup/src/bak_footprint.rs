@@ -24,6 +24,8 @@ pub enum Class {
     OtherFileHeader,
     AllocationMap,
     ChangeMap,
+    Gone,
+    Later,
     Bookkeeping,
 }
 
@@ -42,6 +44,8 @@ impl Class {
             | Class::OtherFileHeader
             | Class::AllocationMap
             | Class::ChangeMap
+            | Class::Gone
+            | Class::Later
             | Class::Bookkeeping => false,
         }
     }
@@ -60,6 +64,8 @@ impl Class {
             Class::OtherFileHeader => "header of another file",
             Class::AllocationMap => "GAM/SGAM",
             Class::ChangeMap => "differential/minimally logged map",
+            Class::Gone => "unit not in the database at the end",
+            Class::Later => "unit left to the second reading",
             Class::Bookkeeping => "bookkeeping",
         }
     }
@@ -112,6 +118,17 @@ pub enum Treatment {
 #[derive(Debug, Clone, Default)]
 pub struct Units {
     classes: HashMap<u64, Class>,
+    others: Option<Class>,
+}
+
+fn system_unit(object: i32) -> u64 {
+    const FIRST_WITH_INDEX: u64 = 9;
+    let object = u64::from(object.unsigned_abs());
+    if object < FIRST_WITH_INDEX {
+        object << 16
+    } else {
+        (1 << 48) | (object << 16)
+    }
 }
 
 impl Units {
@@ -123,11 +140,66 @@ impl Units {
                 (identity, unit_class(owner))
             })
             .collect();
-        Units { classes }
+        Units {
+            classes,
+            others: None,
+        }
+    }
+
+    pub fn catalog_only() -> Units {
+        Units {
+            classes: TABLES_READ
+                .iter()
+                .map(|object| (system_unit(*object), Class::Catalog))
+                .collect(),
+            others: Some(Class::Later),
+        }
+    }
+
+    pub(crate) fn guessed(owners: &[UnitOwner]) -> Units {
+        let mut units = Units::from_catalog(owners);
+        units.classes.extend(Units::catalog_only().classes);
+        units.others = Some(Class::TableRows);
+        units
+    }
+
+    pub fn agrees_on_the_catalog(owners: &[UnitOwner]) -> bool {
+        let mut found: Vec<u64> = owners
+            .iter()
+            .filter(|owner| unit_class(owner) == Class::Catalog)
+            .map(|owner| u64::from_le_bytes(owner.unit.identity().to_le_bytes()))
+            .collect();
+        let mut expected: Vec<u64> = TABLES_READ.iter().map(|id| system_unit(*id)).collect();
+        found.sort_unstable();
+        expected.sort_unstable();
+        found == expected
+    }
+
+    pub fn keys_of_the_catalog() -> crate::bak_redo::UnitKeys {
+        crate::bak_catalog::keys_of_the_catalog()
+            .into_iter()
+            .map(|(object, columns)| (system_unit(object), columns.into()))
+            .collect()
+    }
+
+    pub fn at_the_end(owners: &[UnitOwner], gone: impl IntoIterator<Item = u64>) -> Units {
+        let mut units = Units::from_catalog(owners);
+        for unit in gone {
+            units.classes.entry(unit & !0xFFFF).or_insert(Class::Gone);
+        }
+        units
+    }
+
+    pub fn is_allocation_units(&self, unit: u64) -> bool {
+        unit & !0xFFFF == system_unit(crate::bak_catalog::SYSALLOCUNITS)
+    }
+
+    pub(crate) fn is_rowsets(unit: u64) -> bool {
+        unit & !0xFFFF == system_unit(crate::bak_catalog::SYSROWSETS)
     }
 
     pub fn class(&self, unit: u64) -> Option<Class> {
-        self.classes.get(&(unit & !0xFFFF)).copied()
+        self.classes.get(&(unit & !0xFFFF)).copied().or(self.others)
     }
 
     pub fn len(&self) -> usize {
@@ -157,11 +229,11 @@ fn unit_class(owner: &UnitOwner) -> Class {
 pub fn treatment(record: &LogRecord<'_>, units: &Units) -> Treatment {
     if matches!(record.payload, Payload::NotDecoded) {
         return Treatment::Refuse(match record.operation {
-            Operation::HobtDdl | Operation::InvalidateCache => Refusal::Ddl,
+            Operation::HobtDdl => Refusal::Ddl,
             _ => Refusal::NotDecoded,
         });
     }
-    if matches!(record.context, Context::ObjectId | Context::SchemaVersion) {
+    if record.context == Context::SchemaVersion {
         return Treatment::Refuse(Refusal::Ddl);
     }
     let Some(page) = record.page else {
@@ -179,11 +251,11 @@ pub fn treatment(record: &LogRecord<'_>, units: &Units) -> Treatment {
         Context::Pfs => Class::Pfs,
         Context::Gam | Context::Sgam => Class::AllocationMap,
         Context::DiffMap | Context::MlMap => Class::ChangeMap,
-        Context::BootPage | Context::BootPageCkpt => Class::BootPage,
+        Context::BootPage | Context::BootPageCkpt | Context::ObjectId => Class::BootPage,
         Context::FileHeader => Class::FileHeader,
         Context::Iam => match units.class(page.allocation_unit) {
-            Some(Class::NonclusteredIndex) => Class::NonclusteredIndex,
-            Some(_) => Class::Iam,
+            Some(class) if class.is_read() => Class::Iam,
+            Some(class) => class,
             None => {
                 return Treatment::Refuse(Refusal::UnknownUnit {
                     unit: page.allocation_unit,
@@ -191,12 +263,15 @@ pub fn treatment(record: &LogRecord<'_>, units: &Units) -> Treatment {
             }
         },
         Context::Null
+        | Context::BulkOperationPage
         | Context::Heap
         | Context::Clustered
         | Context::IndexLeaf
         | Context::IndexInterior
         | Context::TextMix
         | Context::TextTree
+        | Context::UnlinkedReorgPage
+        | Context::RemoveVersionInfo
         | Context::MarkAsGhost => match units.class(page.allocation_unit) {
             Some(class) => class,
             None => {
@@ -205,19 +280,10 @@ pub fn treatment(record: &LogRecord<'_>, units: &Units) -> Treatment {
                 });
             }
         },
-        Context::ObjectId
-        | Context::SchemaVersion
-        | Context::UnlinkedReorgPage
-        | Context::BulkOperationPage => return Treatment::Refuse(Refusal::UnknownContext),
+        Context::SchemaVersion | Context::CtrAborted => {
+            return Treatment::Refuse(Refusal::UnknownContext);
+        }
     };
-    if class == Class::Catalog
-        && matches!(
-            record.operation,
-            Operation::InsertRows | Operation::DeleteRows
-        )
-    {
-        return Treatment::Refuse(Refusal::Ddl);
-    }
     if class.is_read() {
         Treatment::Redo(class)
     } else {

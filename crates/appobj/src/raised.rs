@@ -24,12 +24,6 @@ const REASONS: [(&str, u32); 10] = [
 ];
 const RAISED: u32 = 36;
 
-const BITS: [(Category, u32); 4] = [
-    (Category::ScriptRuntimeError, 5),
-    (Category::ScriptUseError, 6),
-    (Category::ExceptionRaisedFromScript, 7),
-    (Category::ConfigurationError, 21),
-];
 const WIDTH: u32 = 26;
 
 pub struct Place<'a> {
@@ -315,8 +309,8 @@ fn runtime(
         ));
     }
     let reason = reason(info, place.lang)?;
-    let own = own_categories(info, reason)?;
-    let bits = bits(own)?;
+    let own = info.categories;
+    let bits = bits(own);
     let text = info.description.to_string_lossy();
     let line = info.line;
     let mut e = Element::exception(name, Class::Runtime, RUNTIME);
@@ -392,8 +386,9 @@ fn inner(
     let helper = EXCEPTION_HELPER;
     let own = CategorySet(cause.categories.0 & !outer.0);
     let use_only = CategorySet::of(&[Category::ScriptUseError]);
-    if cause.cause.is_some()
-        || CategorySet(own.0 & !CategorySet::of(&[Category::AllErrors]).0) != use_only
+    if strict
+        && (cause.cause.is_some()
+            || CategorySet(own.0 & !CategorySet::of(&[Category::AllErrors]).0) != use_only)
     {
         return Err(format!(
             "исключение серверного вызова с причиной без модуля и строки ({})",
@@ -401,7 +396,7 @@ fn inner(
         ));
     }
     let text = cause.description.to_string_lossy();
-    let bits = bits(own)?;
+    let bits = bits(own);
     let data = data(EXCEPTION, &text, &bits, helper);
     let mut e = Element::exception("inner", Class::Base, EXCEPTION);
     for (name, t) in [
@@ -412,6 +407,11 @@ fn inner(
         ("creationStack", String::new()),
     ] {
         e.children.push(Element::text(Ns::Core, name, t));
+        if name == "descr"
+            && let Some(deeper) = cause.cause.as_deref()
+        {
+            e.children.push(inner(deeper, own, place, strict)?);
+        }
     }
     Ok(e)
 }
@@ -427,34 +427,6 @@ fn module_id(module: &str, place: &Place<'_>, strict: bool) -> Result<Option<Ele
             "исключение серверного вызова в модуле {module}: его id не снят"
         )),
     }
-}
-
-fn own_categories(info: &ErrorInfo, reason: u32) -> Result<CategorySet, String> {
-    if reason != RAISED {
-        return Ok(info.categories);
-    }
-    let mut of_causes = CategorySet::default();
-    let mut cur = info.cause.as_deref();
-    while let Some(c) = cur {
-        of_causes = of_causes.union(c.categories);
-        cur = c.cause.as_deref();
-    }
-    let fixed = CategorySet::of(&[
-        Category::AllErrors,
-        Category::ExceptionRaisedFromScript,
-        Category::ScriptRuntimeError,
-    ]);
-    let shared = info.categories.0 & of_causes.0 & !fixed.0;
-    if let Some(c) = CategorySet(shared)
-        .iter()
-        .find(|c| !matches!(c, Category::ScriptUseError))
-    {
-        return Err(format!(
-            "исключение серверного вызова с категорией {} у него и у причины",
-            c.name_ru()
-        ));
-    }
-    Ok(CategorySet(info.categories.0 & !of_causes.0).union(fixed))
 }
 
 fn reason(info: &ErrorInfo, lang: Lang) -> Result<u32, String> {
@@ -536,31 +508,60 @@ fn fits(text: &str, template: &str) -> bool {
     rest.is_empty() || (rest.starts_with(" (") && rest.ends_with(')'))
 }
 
-fn bits(categories: CategorySet) -> Result<String, String> {
-    let mut set = 0u32;
-    for c in categories.iter() {
-        if c == Category::AllErrors {
-            continue;
-        }
-        let Some((_, bit)) = BITS.iter().find(|(k, _)| *k == c) else {
-            return Err(format!(
-                "исключение серверного вызова с категорией {}",
-                c.name_ru()
-            ));
-        };
-        set |= 1 << bit;
-    }
-    Ok((0..WIDTH)
+fn bits(categories: CategorySet) -> String {
+    let set = categories
+        .iter()
+        .filter_map(Category::bit)
+        .fold(0u32, |set, bit| set | 1 << bit);
+    (0..WIDTH)
         .rev()
         .map(|b| if set & (1 << b) != 0 { '1' } else { '0' })
-        .collect())
+        .collect()
+}
+
+pub fn categories_of(bits: &str) -> Option<CategorySet> {
+    let mut set: Vec<Category> = Vec::new();
+    for (n, d) in bits.trim().bytes().rev().enumerate() {
+        match d {
+            b'0' => {}
+            b'1' => set.push(Category::of_bit(n)?),
+            _ => return None,
+        }
+    }
+    let own = if set.is_empty() {
+        CategorySet::of(&[Category::OtherError])
+    } else {
+        CategorySet::of(&set)
+    };
+    Some(own.with(Category::AllErrors))
+}
+
+pub fn message_of(reason: &str) -> Option<&'static str> {
+    let n: u32 = reason.parse().ok()?;
+    REASONS.iter().find(|(_, r)| *r == n).map(|(k, _)| *k)
 }
 
 fn data(clsid: &str, descr: &str, bits: &str, helper: &str) -> String {
-    let text = format!(
-        "\u{feff}{{{clsid},\"{}\",\r\n{{{NIL}}},\"\",\"{bits}\",{helper}}}",
+    encoded(&internal(clsid, descr, bits, helper))
+}
+
+fn internal(clsid: &str, descr: &str, bits: &str, helper: &str) -> String {
+    format!(
+        "{{{clsid},\"{}\",\r\n{{{NIL}}},\"\",\"{bits}\",{helper}}}",
         descr.replace('"', "\"\"")
-    );
+    )
+}
+
+pub fn exception_data(clsid: &str, descr: &str, kind: Option<u8>) -> String {
+    let own = internal(clsid, descr, &"0".repeat(26), NIL);
+    encoded(&match kind {
+        Some(k) => format!("{{\r\n{own},{k}}}"),
+        None => own,
+    })
+}
+
+fn encoded(text: &str) -> String {
+    let text = format!("\u{feff}{text}");
     let encoded = base64(text.as_bytes());
     let lines: Vec<&str> = encoded
         .as_bytes()

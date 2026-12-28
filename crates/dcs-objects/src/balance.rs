@@ -862,9 +862,10 @@ impl<'a> Tree<'a> {
                     self.accs(),
                     r.rec.detail_sort.clone(),
                     r.rec.rank,
+                    r.rec.looks.clone(),
                 ));
             }
-            if let Some((_, accs, _, _)) = node.rows.last_mut() {
+            if let Some((_, accs, _, _, _)) = node.rows.last_mut() {
                 for (j, acc) in accs.iter_mut().enumerate() {
                     let v = match merged {
                         true => self.value(r, j),
@@ -874,7 +875,7 @@ impl<'a> Tree<'a> {
                 }
             }
         }
-        if merged && let Some((_, accs, _, _)) = node.rows.last_mut() {
+        if merged && let Some((_, accs, _, _, _)) = node.rows.last_mut() {
             self.split(ex, accs, rows, group.map(|(d, _)| d))?;
         }
         Ok(())

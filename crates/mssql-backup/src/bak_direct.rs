@@ -178,7 +178,7 @@ impl fmt::Display for Scope {
             ),
             Scope::FrameSums { mismatched, read } => write!(
                 f,
-                "the sum in the header does not fit the bytes of {mismatched} of the {read} frames read of the compressed backup; the sum was verified on backups of SQL Server 2022 and 2025 only, so the backup is damaged or its server computes the sum otherwise"
+                "the sum in the header does not fit the bytes of {mismatched} of the {read} frames read of the compressed backup; the sum was verified on backups of SQL Server 2019, 2022 and 2025 only, so the backup is damaged or its server computes the sum otherwise"
             ),
             Scope::ServerTooOld {
                 found: Some((major, build)),
@@ -247,7 +247,7 @@ pub enum Error {
     )]
     Unsupported { reason: String },
     #[error(
-        "this backup cannot be converted, by the direct reader or by SQL Server (it must be a full backup of one database in one file, with one data file): {reason}; make such a backup and convert that"
+        "this backup cannot be converted, by the direct reader or by SQL Server (it must be a full backup of one database in one file): {reason}; make such a backup and convert that"
     )]
     NotConvertible { reason: String },
     #[error(
@@ -259,7 +259,7 @@ pub enum Error {
     )]
     Corrupt { page: u32, what: String },
     #[error(
-        "the direct reader cannot prove that this backup holds what RESTORE would produce (it does not replay the transaction log): {what}; use --server to let SQL Server restore it"
+        "the direct reader cannot prove that this backup holds what RESTORE would produce [log_not_proven]: {what}; use --server to let SQL Server restore it"
     )]
     NotProven { what: String },
     #[error("the backup is not the database of a 1C infobase: it has no table dbo.{table}")]
@@ -338,6 +338,30 @@ impl Error {
             | Error::Export { .. }
             | Error::Gate(_)
             | Error::Scope(_) => self,
+        }
+    }
+
+    pub(crate) fn under_load(self) -> Error {
+        match self {
+            Error::Damaged { what } => Error::Scope(Scope::LogNotProven {
+                what: format!(
+                    "{what} (the database was written to while the backup ran, and its pages and its maps are of several moments: this alone is no sign of damage)"
+                ),
+            }),
+            other => other,
+        }
+    }
+
+    pub(crate) fn finding(&self) -> String {
+        match self {
+            Error::Unsupported { reason } | Error::NotConvertible { reason } => reason.clone(),
+            Error::Damaged { what } | Error::NotProven { what } | Error::Limit { what } => {
+                what.clone()
+            }
+            Error::Corrupt { page, what } => {
+                format!("page {page} fails its integrity check: {what}")
+            }
+            other => other.to_string(),
         }
     }
 
@@ -428,7 +452,7 @@ impl From<bak_read::Error> for Error {
             Read::PageMap(error) => Error::from(error),
             Read::Corrupt { page } => Error::Corrupt {
                 page,
-                what: "its checksum or torn-page bits do not match its bytes (that check was verified on pages of SQL Server 2014, 2022 and 2025 only, so a good page of another version may fail it)".to_owned(),
+                what: "its checksum or torn-page bits do not match its bytes (that check was verified on pages of SQL Server 2014, 2019, 2022 and 2025 only, so a good page of another version may fail it)".to_owned(),
             },
             Read::WrongId {
                 page,
@@ -778,6 +802,7 @@ pub(crate) fn damage_probe(backup: &Backup, path: &Path) -> Result<DamageProbe, 
 
 pub(crate) fn gate_unless_damaged<'p, G>(
     probe: &'p DamageProbe,
+    strict: bool,
     gate: G,
 ) -> impl FnOnce(&GateFacts<'_>) -> Result<(), GateRefusal> + 'p
 where
@@ -785,7 +810,20 @@ where
 {
     move |facts| match probe.get() {
         Some(reason) => Err(GateRefusal { reason }),
+        None if strict && probe.sums().is_some() => Err(GateRefusal {
+            reason: "the sums of the compressed frames do not fit".to_owned(),
+        }),
         None => gate(facts),
+    }
+}
+
+pub(crate) fn unfit_sums(probe: &DamageProbe, error: Error) -> Error {
+    match (error, probe.sums()) {
+        (Error::Gate(_), Some(sums)) => Error::Scope(Scope::FrameSums {
+            mismatched: sums.mismatched,
+            read: sums.read,
+        }),
+        (error, _) => error,
     }
 }
 
@@ -993,7 +1031,7 @@ fn not_a_database_backup(data_streams: usize, walk: Option<&ContainerWalk>) -> O
     })
 }
 
-const FIRST_TWO_PASS_MAJOR: u8 = 16;
+const FIRST_TWO_PASS_MAJOR: u8 = 15;
 
 fn open_error(
     error: bak_pagemap::Error,
@@ -1181,7 +1219,7 @@ where
             file_bytes,
             (output, staging_dir),
             options,
-            gate_unless_damaged(&probe, gate),
+            gate_unless_damaged(&probe, options.server_majors.is_some(), gate),
             || staging_file(staging_dir),
         ),
         &probe,
@@ -1189,6 +1227,13 @@ where
     .map(|mut report| {
         report.backup.frame_sums = probe.sums();
         report
+    })
+    .map_err(|error| {
+        if options.server_majors.is_some() {
+            unfit_sums(&probe, error)
+        } else {
+            error
+        }
     })
 }
 
@@ -1206,7 +1251,28 @@ where
     G: FnOnce(&GateFacts<'_>) -> Result<(), GateRefusal>,
     S: Staging,
 {
-    let mut opened = open_streams(pages, container, file_bytes, options)?;
+    let opened = open_streams(pages, container, file_bytes, options)?;
+    let busy = opened.replay.is_some();
+    let outcome = convert_opened(opened, (output, staging_dir), options, gate, create_staging);
+    if busy {
+        outcome.map_err(Error::under_load)
+    } else {
+        outcome
+    }
+}
+
+fn convert_opened<R, G, S>(
+    mut opened: Opened<R>,
+    (output, staging_dir): (&Path, &Path),
+    options: &DirectOptions,
+    gate: G,
+    create_staging: impl FnOnce() -> io::Result<S>,
+) -> Result<DirectReport, Error>
+where
+    R: Read + Seek,
+    G: FnOnce(&GateFacts<'_>) -> Result<(), GateRefusal>,
+    S: Staging,
+{
     let catalog = Catalog::open(&mut opened.reader)?;
     let tables = bak_config_source::locate_tables_in(&mut opened.reader, &catalog, opened.names)?;
     let mut staged =
@@ -1249,10 +1315,31 @@ pub(crate) struct Gated {
 
 pub(crate) fn open_streams<R: Read + Seek>(
     pages: R,
-    mut container: R,
+    container: R,
     file_bytes: u64,
     options: &DirectOptions,
 ) -> Result<Opened<R>, Error> {
+    let mut busy = false;
+    let opened = open_checked(pages, container, file_bytes, options, &mut busy);
+    if busy {
+        opened.map_err(Error::under_load)
+    } else {
+        opened
+    }
+}
+
+fn open_checked<R: Read + Seek>(
+    pages: R,
+    mut container: R,
+    file_bytes: u64,
+    options: &DirectOptions,
+    busy: &mut bool,
+) -> Result<Opened<R>, Error> {
+    if file_bytes == 0 {
+        return Err(Error::Damaged {
+            what: "the file is empty".to_owned(),
+        });
+    }
     if bytes_at::<8>(&mut container, 0, file_bytes).as_ref() == Some(bak_compressed::MAGIC) {
         return Err(Error::Scope(Scope::CompressedDamaged {
             what: "the file was handed to the reader without being unpacked".to_owned(),
@@ -1271,6 +1358,12 @@ pub(crate) fn open_streams<R: Read + Seek>(
     if let Some(expected) = options.server_majors {
         let found = walk.and_then(|walk| walk.server_version);
         if !found.is_some_and(|(major, _)| expected.contains(&major)) {
+            if found.is_none()
+                && let Err(error) = media::inspect(&mut container)
+                && error.is_truncation()
+            {
+                return Err(Error::from(error));
+            }
             return Err(Error::Scope(Scope::ServerVersion { found, expected }));
         }
     }
@@ -1280,7 +1373,6 @@ pub(crate) fn open_streams<R: Read + Seek>(
             return Err(Error::Scope(Scope::ServerTooOld { found, oldest }));
         }
     }
-    let mut busy = false;
     if options.idle_window_first
         && let Ok(early) = media::inspect_checked(&mut container)
     {
@@ -1299,11 +1391,11 @@ pub(crate) fn open_streams<R: Read + Seek>(
                 logged: header.software.major,
             }));
         }
-        busy = crate::bak_idle::window_first(&mut container, &early, options.replay.is_some())
+        *busy = crate::bak_idle::window_first(&mut container, &early, options.replay.is_some())
             .map_err(Error::Scope)?
             == crate::bak_idle::Window::Busy;
     }
-    let open = if busy {
+    let open = if *busy {
         options
             .open
             .accepting_unmarked_frames()
@@ -1330,7 +1422,7 @@ pub(crate) fn open_streams<R: Read + Seek>(
         bak_config_source::Names::from_collation_id(id)
     });
     let (source, replay) = match options.replay {
-        Some(limits) if busy => {
+        Some(limits) if *busy => {
             if options.refuse_adr
                 && crate::bak_catalog::accelerated_recovery(&mut PageReader::new(&mut map))?
             {
@@ -1344,7 +1436,12 @@ pub(crate) fn open_streams<R: Read + Seek>(
     };
     let mut reader = PageReader::new(source);
     let accelerated_recovery = crate::bak_catalog::accelerated_recovery(&mut reader)?;
-    if options.refuse_adr && accelerated_recovery {
+    let names_the_rolled_back = media
+        .header
+        .as_ref()
+        .is_some_and(|header| crate::bak_idle::ADR_MAJORS.contains(&header.software.major));
+    let idle = options.idle_window_first && !*busy && names_the_rolled_back;
+    if options.refuse_adr && accelerated_recovery && !idle {
         return Err(Error::Scope(Scope::Adr));
     }
     Ok(Opened {

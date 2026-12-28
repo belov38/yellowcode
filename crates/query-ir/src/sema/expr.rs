@@ -99,6 +99,22 @@ fn type_compare_mismatch(mode: AnalyzeMode, a: &QType, b: &QType) -> bool {
     clash(a, b) || clash(b, a)
 }
 
+enum MomentList {
+    Unknown,
+    Moments(usize),
+    Mixed,
+}
+
+fn moment_compare_mismatch(mode: AnalyzeMode, a: &QType, b: &QType) -> bool {
+    let moment = |t: &QType| t.others.contains(&Other::PointInTime);
+    let fits = |t: &QType| match t.atom_count() {
+        0 => t.null || mode != AnalyzeMode::Execute,
+        1 => moment(t),
+        _ => false,
+    };
+    (moment(a) || moment(b)) && !(fits(a) && fits(b))
+}
+
 fn uuid_compare_mismatch(mode: AnalyzeMode, a: &QType, b: &QType) -> bool {
     let only = |t: &QType, o: Other| t.atom_count() == 1 && t.others.as_slice() == [o];
     let runtime_undef = |t: &QType| mode == AnalyzeMode::Execute && t.is_undefined();
@@ -352,6 +368,7 @@ impl<'scope> Analyzer<'scope> {
                     || !self.comparable(&r)
                     || sys_enum_mismatch(self.opts.mode, &l.ty, &r.ty)
                     || type_compare_mismatch(self.opts.mode, &l.ty, &r.ty)
+                    || moment_compare_mismatch(self.opts.mode, &l.ty, &r.ty)
                     || uuid_compare_mismatch(self.opts.mode, &l.ty, &r.ty)
                     || uuid_ref_param_mismatch(self.opts.mode, (l_ast, &l.ty), (r_ast, &r.ty))
                 {
@@ -416,7 +433,10 @@ impl<'scope> Analyzer<'scope> {
                     let hi = self.operand_value(hi, ctx, Hint::Cmp(&lt.ty, kw.start, true))?;
                     (lt, lo, hi)
                 };
-                if ![&lt, &lo, &hi].iter().all(|x| self.comparable(x)) {
+                if ![&lt, &lo, &hi].iter().all(|x| self.comparable(x))
+                    || moment_compare_mismatch(self.opts.mode, &lt.ty, &lo.ty)
+                    || moment_compare_mismatch(self.opts.mode, &lt.ty, &hi.ty)
+                {
                     return Err(self.wrong_compare(kw.start));
                 }
                 let ty = self.scalar_type(boolean_of(&[&lt, &lo, &hi]));
@@ -1102,6 +1122,9 @@ impl<'scope> Analyzer<'scope> {
         match rhs {
             InRhs::List(xs) => {
                 out_list = mem::ExprList::new(self.memory, xs.len())?;
+                let moment_left = !hierarchy
+                    && matches!(l_exprs.as_slice(), [l] if l.ty.others.contains(&Other::PointInTime));
+                let (mut empty, mut filled) = (false, false);
                 for ax in xs {
                     let hint = if hierarchy {
                         Hint::Hierarchy(left_ty)
@@ -1109,7 +1132,34 @@ impl<'scope> Analyzer<'scope> {
                         Hint::In(left_ty)
                     };
                     let x = self.operand_value(ax, ctx, hint)?;
-                    if !self.comparable(&x) {
+                    let moments = moment_left
+                        && match as_param(ax) {
+                            None => true,
+                            Some(p) => {
+                                let name = mem::OwnedString::new(self.memory, &p.name.text)?;
+                                match self.moment_list(&name)? {
+                                    MomentList::Moments(0) => {
+                                        empty = true;
+                                        false
+                                    }
+                                    MomentList::Moments(_) => {
+                                        filled = true;
+                                        false
+                                    }
+                                    MomentList::Mixed => true,
+                                    MomentList::Unknown => {
+                                        filled = true;
+                                        x.ty.null
+                                            || moment_compare_mismatch(
+                                                self.opts.mode,
+                                                left_ty,
+                                                &x.ty,
+                                            )
+                                    }
+                                }
+                            }
+                        };
+                    if !self.comparable(&x) || moments {
                         return Err(self.wrong_compare(kw));
                     }
                     let uuid_left = !hierarchy
@@ -1144,6 +1194,14 @@ impl<'scope> Analyzer<'scope> {
                     }
                     out_list.push(x)?;
                 }
+                if empty && !filled {
+                    return Err(self.wrong_compare(kw));
+                }
+            }
+            InRhs::Query(_)
+                if (l_exprs.iter()).any(|l| l.ty.others.contains(&Other::PointInTime)) =>
+            {
+                return Err(self.wrong_compare(kw));
             }
             InRhs::Query(q) => {
                 let closed = self.closed;
@@ -1173,6 +1231,9 @@ impl<'scope> Analyzer<'scope> {
                         at,
                         [of],
                     ));
+                }
+                if (types.iter()).any(|t| t.others.contains(&Other::PointInTime)) {
+                    return Err(self.wrong_compare(kw));
                 }
                 nullable |= types.iter().any(|t| t.null);
                 if let [one] = &*types {
@@ -1569,6 +1630,23 @@ impl<'scope> Analyzer<'scope> {
         Ok(all_undefined)
     }
 
+    fn moment_list(&mut self, name: &str) -> R<MomentList> {
+        if self.opts.mode != AnalyzeMode::Execute {
+            return Ok(MomentList::Unknown);
+        }
+        let constant = self.params.constant(name)?;
+        let list = match constant.as_deref() {
+            Some(ParamConst::List(v)) if v.iter().all(|x| matches!(x, QValue::PointInTime(_))) => {
+                MomentList::Moments(v.len())
+            }
+            Some(ParamConst::List(_)) => MomentList::Mixed,
+            _ => MomentList::Unknown,
+        };
+        drop(constant);
+        self.note_value_dep(name)?;
+        Ok(list)
+    }
+
     fn param_int(&mut self, f: Func, i: usize, x: &TExpr) -> R<Option<i64>> {
         if self.opts.mode != AnalyzeMode::Execute
             || !matches!((f, i), (Func::Substring, 2) | (Func::Round, 1))
@@ -1703,6 +1781,13 @@ impl<'scope> Analyzer<'scope> {
         };
         let checked = arg.as_ref().map(|a| self.comparable_view(a)).transpose()?;
         let reject_undefined = self.opts.mode == AnalyzeMode::Execute;
+        if checked
+            .as_deref()
+            .is_some_and(|t| t.others.contains(&Other::PointInTime))
+        {
+            let at = ast_arg.map_or(name.start, root_at);
+            return Err(self.wrong_param(mem::Argument::Func(f), at));
+        }
         let recipe = rules::aggregate_recipe_checked(f, checked.as_deref(), reject_undefined)
             .map_err(|_| {
                 let at = ast_arg.map_or(name.start, root_at);

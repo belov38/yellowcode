@@ -2590,8 +2590,8 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
             self.open_form_with(&report::query_request_values(opts.form, &params)?)?;
         if let Some(name) = opts.dcs.and_then(|d| d.variant) {
             let wanted = dcs::read_variants(&body).and_then(|(current, list)| {
-                let v = dcs::find_variant(&list, name)?;
-                Ok((current.is_some_and(|c| c.key == v.key), v.key.clone()))
+                let key = dcs::variant_key(&list, name)?;
+                Ok((current.is_some_and(|c| c.key == key), key))
             });
             let key = match wanted {
                 Ok((true, _)) => None,

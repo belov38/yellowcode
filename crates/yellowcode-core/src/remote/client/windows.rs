@@ -945,6 +945,7 @@ fn save_on_close(ex: &mut Execution, k: usize) -> CallResult<bool> {
         .into());
     }
     let b = bridge(ex)?;
+    super::collections::keep_rows(&b);
     let written = {
         let mut bb = b.borrow_mut();
         let bb = &mut *bb;
@@ -1455,6 +1456,7 @@ fn write(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<VmValue> 
         .into());
     }
     let b = bridge(ex)?;
+    super::collections::keep_rows(&b);
     let outcome = {
         let mut bb = b.borrow_mut();
         let bb = &mut *bb;
@@ -1526,8 +1528,8 @@ pub(super) fn fo_params(set: &[(String, Value)]) -> Vec<Value> {
 fn set_fo_params(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<()> {
     let method = "УстановитьПараметрыФункциональныхОпцийФормы";
     let reset = match args.get(1) {
-        Some(Arg::Val(v)) => v.clone(),
-        _ => VmValue::Undefined,
+        Some(_) => arg(ex, args, 1)?,
+        None => VmValue::Undefined,
     };
     if !matches!(&reset, VmValue::Undefined)
         && !matches!(&reset, VmValue::String(s) if s.is_empty())
@@ -1553,6 +1555,7 @@ fn set_fo_params(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<(
         export: false,
     };
     let b = bridge(ex)?;
+    super::collections::keep_rows(&b);
     let outcome = {
         let mut bb = b.borrow_mut();
         let bb = &mut *bb;
@@ -1606,6 +1609,7 @@ fn fill_check(ex: &mut Execution, k: usize) -> CallResult<VmValue> {
         export: false,
     };
     let b = bridge(ex)?;
+    super::collections::keep_rows(&b);
     let outcome = {
         let mut bb = b.borrow_mut();
         let bb = &mut *bb;
@@ -1785,6 +1789,9 @@ fn run_command(ex: &mut Execution, b: &Shared, k: usize, c: &str) -> CallResult<
                 onec_client::MethodPlace::Server => super::listvalue::param_changes(ex, b, k)?,
                 onec_client::MethodPlace::ServerWithoutContext => Vec::new(),
             };
+            if method.place == onec_client::MethodPlace::Server {
+                super::collections::keep_rows(b);
+            }
             let at = {
                 let mut bb = b.borrow_mut();
                 let bb = &mut *bb;

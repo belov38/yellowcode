@@ -311,6 +311,230 @@ impl Slices {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceDifference {
+    pub register: String,
+    pub first: bool,
+    pub keys: u64,
+}
+
+impl Slices {
+    fn differences(
+        &self,
+        txn: &dyn ReadTxn,
+        t: &Totals,
+        width: usize,
+        mut on: impl FnMut(Row),
+    ) -> StoreResult<()> {
+        let mut used: HashMap<String, bool> = HashMap::new();
+        let mut is_used = |row: &Row| -> StoreResult<bool> {
+            let area = format!("{:?}", cells(row, &self.area));
+            if let Some(used) = used.get(&area) {
+                return Ok(*used);
+            }
+            let now = self.used(txn, row)?;
+            used.insert(area, now);
+            Ok(now)
+        };
+        let any = Bound::Unbounded;
+        let kept: Vec<usize> = (self.key.iter().chain(&t.key).chain(&self.area).copied()).collect();
+        let slim = |row: Row| -> Row {
+            (row.into_iter().enumerate())
+                .map(|(i, v)| {
+                    if kept.contains(&i) {
+                        v
+                    } else {
+                        FieldValue::Null
+                    }
+                })
+                .collect()
+        };
+        let mut before: Option<Vec<Vec<u8>>> = None;
+        for item in txn.range(self.main, self.index, any, any, Direction::Forward)? {
+            let (_, row) = item?;
+            let key = (cells(&row, &self.key).iter())
+                .map(|v| crate::recordset::store::key_part(&self.collation, v))
+                .collect();
+            if before.as_ref() == Some(&key) {
+                continue;
+            }
+            before = Some(key);
+            if is_used(&row)? && self.differs(txn, &row, t)? {
+                on(slim(row));
+            }
+        }
+        for item in txn.scan(t.table)? {
+            let (_, own) = item?;
+            let mut row: Row = vec![FieldValue::Null; width];
+            for (value, at) in own.into_iter().zip(&t.from) {
+                if let Some(slot) = row.get_mut(*at) {
+                    *slot = value;
+                }
+            }
+            if is_used(&row)? && self.last(txn, &row, t)?.is_empty() {
+                on(slim(row));
+            }
+        }
+        Ok(())
+    }
+
+    fn differs(&self, txn: &dyn ReadTxn, row: &Row, t: &Totals) -> StoreResult<bool> {
+        let plain = |mut row: Row| {
+            for d in &t.dims {
+                if let Some(v) = row.get_mut(*d) {
+                    *v = FieldValue::Null;
+                }
+            }
+            row
+        };
+        let mut left: Vec<Row> = self.last(txn, row, t)?.into_iter().map(plain).collect();
+        if left.is_empty() {
+            return Ok(false);
+        }
+        let own = cells(row, &t.key);
+        let at = bound(&own);
+        let mut stored = 0;
+        for item in txn.range(t.table, t.index, at, at, Direction::Forward)? {
+            let old = plain(item?.1);
+            let Some(i) = left.iter().position(|x| *x == old) else {
+                return Ok(true);
+            };
+            left.remove(i);
+            stored += 1;
+        }
+        Ok(stored == 0)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SliceReport {
+    pub found: Vec<SliceDifference>,
+    pub refused: Vec<(String, String)>,
+    pub written: Vec<String>,
+}
+
+pub fn slice_differences(app: &Application) -> SliceReport {
+    of_every(app, |report, name, slices, width| {
+        let txn = app
+            .store()
+            .read()
+            .map_err(|e| crate::read::store_error(&e))?;
+        for t in &slices.totals {
+            let mut keys = 0;
+            slices
+                .differences(&*txn, t, width, |_| keys += 1)
+                .map_err(|e| crate::read::store_error(&e))?;
+            if keys > 0 {
+                report.found.push(difference(name, t, keys));
+            }
+        }
+        Ok(())
+    })
+}
+
+pub fn repair_slices(app: &Application) -> SliceReport {
+    of_every(app, |report, name, slices, width| {
+        for t in &slices.totals {
+            let mut rows = Vec::new();
+            {
+                let txn = app
+                    .store()
+                    .read()
+                    .map_err(|e| crate::read::store_error(&e))?;
+                slices
+                    .differences(&*txn, t, width, |row| rows.push(row))
+                    .map_err(|e| crate::read::store_error(&e))?;
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let table = app.store().storage().table(t.table).phys.clone();
+            report.written.push(table);
+            for part in rows.chunks(REPAIRED_AT_ONCE) {
+                slices
+                    .rebuild(app, t, part)
+                    .map_err(|e| crate::read::store_error(&e))?;
+            }
+            let keys = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+            report.found.push(difference(name, t, keys));
+        }
+        Ok(())
+    })
+}
+
+fn told(e: &HostError) -> String {
+    let mut text = match &e.msg {
+        bsl_vm::error::MsgRef::Text { ru, .. } => ru.clone(),
+        bsl_vm::error::MsgRef::Key(k) => format!("{} {}{}", k.key, k.args.join(", "), k.suffix),
+    };
+    if let Some(arg) = &e.arg {
+        text.push_str(&format!(" ({arg})"));
+    }
+    if let Some(bsl_vm::error::Cause::Host(cause)) = &e.cause {
+        text.push_str(&format!(": {}", told(cause)));
+    }
+    text
+}
+
+const REPAIRED_AT_ONCE: usize = 10_000;
+
+impl Slices {
+    fn rebuild(&self, app: &Application, t: &Totals, keys: &[Row]) -> StoreResult<()> {
+        let mut w = app.store().write(std::time::Duration::ZERO)?;
+        for row in keys {
+            let mut last = self.last(&*w, row, t)?;
+            if t.alone {
+                last.truncate(1);
+            }
+            let own = cells(row, &t.key);
+            let at = bound(&own);
+            let stored = w
+                .range(t.table, t.index, at, at, Direction::Forward)?
+                .map(|x| x.map(|(h, _)| h))
+                .collect::<StoreResult<Vec<RowHandle>>>()?;
+            for h in stored {
+                w.delete(t.table, h)?;
+            }
+            for fresh in &last {
+                w.insert(t.table, fresh)?;
+            }
+        }
+        w.commit()
+    }
+}
+
+fn of_every(
+    app: &Application,
+    mut on: impl FnMut(&mut SliceReport, &str, &Slices, usize) -> Result<(), HostError>,
+) -> SliceReport {
+    let mut report = SliceReport::default();
+    for def in app
+        .model()
+        .of_kind(crate::model::ObjKind::InformationRegister)
+    {
+        let done = match Slices::of(app, def.id) {
+            Ok(None) => continue,
+            Ok(Some(slices)) => {
+                let width = app.store().storage().table(slices.main).fields.len();
+                on(&mut report, &def.name, &slices, width)
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            report.refused.push((def.name.clone(), told(&e)));
+        }
+    }
+    report
+}
+
+fn difference(name: &str, t: &Totals, keys: u64) -> SliceDifference {
+    SliceDifference {
+        register: name.to_string(),
+        first: t.direction == Direction::Forward,
+        keys,
+    }
+}
+
 fn cells(row: &Row, fields: &[usize]) -> Vec<FieldValue> {
     (fields.iter())
         .map(|i| row.get(*i).cloned().unwrap_or(FieldValue::Null))

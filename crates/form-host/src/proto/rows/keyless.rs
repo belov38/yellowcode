@@ -114,56 +114,90 @@ struct Portion {
     not_found: bool,
 }
 
-fn portion(
-    n: usize,
+#[derive(Clone, Copy, PartialEq)]
+enum Position {
+    None,
+    At(usize),
+    Missing,
+}
+
+#[derive(Clone, Copy)]
+struct Reading {
     size: usize,
-    current: Option<usize>,
     forward: bool,
     backward: bool,
     with: bool,
-) -> Portion {
+    auto: bool,
+}
+
+fn portion(n: usize, at: Position, r: Reading) -> Portion {
+    let size = r.size;
     let from_end = || Portion {
         forward: (0..n).rev().take(size).collect(),
         forward_ends: (n < size, true),
         ..Portion::default()
     };
-    let Some(at) = current else {
-        if !forward {
-            return from_end();
-        }
-        return Portion {
-            forward: (0..n).take(size).collect(),
-            forward_ends: (true, n < size),
-            not_found: true,
-            ..Portion::default()
-        };
+    let from_start = || Portion {
+        forward: (0..n).take(size).collect(),
+        forward_ends: (true, n < size),
+        not_found: true,
+        ..Portion::default()
     };
-    if at == 0 || at > n {
-        return from_end();
-    }
-    let after: Vec<usize> = (if with { at - 1 } else { at }..n).take(size).collect();
-    let before: Vec<usize> = (0..at - 1).rev().take(size).collect();
-    let (last, first) = (after.len() < size, before.len() < size);
-    if forward {
+    let at = match at {
+        Position::At(at) if at < n => at,
+        Position::None if r.forward => return from_start(),
+        Position::None => return from_end(),
+        _ if r.auto => return from_start(),
+        _ => return from_end(),
+    };
+    let after = |from: usize| (from..n).take(size).collect::<Vec<_>>();
+    let before = |to: usize| (0..to).rev().take(size).collect::<Vec<_>>();
+    let next = if r.with { at } else { at + 1 };
+    if r.forward {
+        let (forward, backward) = (after(next), before(at));
         Portion {
-            forward: after,
-            forward_ends: (false, last),
-            backward: backward.then_some(before),
-            backward_ends: (first, false),
+            forward_ends: (r.with && r.backward && at == 0, forward.len() < size),
+            backward_ends: (backward.len() < size, false),
+            forward,
+            backward: r.backward.then_some(backward),
             not_found: true,
         }
     } else {
+        let (forward, backward) = (before(if r.with { at + 1 } else { at }), after(at + 1));
         Portion {
-            forward: before,
-            forward_ends: (first, false),
-            backward: Some(after),
-            backward_ends: (false, last),
+            forward_ends: (forward.len() < size, false),
+            backward_ends: (false, backward.len() < size),
+            forward,
+            backward: Some(backward),
             not_found: false,
         }
     }
 }
 
 impl Rows {
+    fn place(&self, v: &str) -> Option<Position> {
+        let Some(name) = self.key_fields.first().and_then(|f| f.column.as_deref()) else {
+            let at = v.parse::<usize>().ok()?.checked_sub(1);
+            return Some(match at.filter(|at| *at < self.rows.len()) {
+                Some(at) => Position::At(at),
+                None => Position::Missing,
+            });
+        };
+        let id = brace::Guid::parse(v)?.to_string();
+        for (at, row) in self.rows.iter().enumerate() {
+            match col(row, name) {
+                None | Some(Value::Undefined | Value::Null) => {}
+                Some(value) => {
+                    let r = as_ref(value)?;
+                    if r.id.to_uuid().to_string().eq_ignore_ascii_case(&id) {
+                        return Some(Position::At(at));
+                    }
+                }
+            }
+        }
+        Some(Position::Missing)
+    }
+
     fn key_cell(
         &self,
         ex: &mut Execution,
@@ -329,7 +363,17 @@ pub(crate) fn write_dsfd(
         ],
         false,
     );
-    let p = portion(rows.rows.len(), OPENING, None, true, false, false);
+    let p = portion(
+        rows.rows.len(),
+        Position::None,
+        Reading {
+            size: OPENING,
+            forward: true,
+            backward: false,
+            with: false,
+            auto: false,
+        },
+    );
     rows.write(out, ex, &app.model().config, &p)?;
     leaf(out, "normalizeKeys", &[], "false");
     out.push_str("</answer></dsfd>");
@@ -353,23 +397,21 @@ pub(super) fn answer(
     }
     if ask.level != -1
         || ask.parent.is_some()
-        || ask.current.is_some()
         || ask.check_cp
         || !ask.sort_tuples.is_empty()
         || !(ask.forward || ask.backward)
-        || (ask.forward && ask.backward && ask.after.is_none())
     {
         return Err(refuse("the rows of a tree or of a group"));
     }
-    if (ask.after.is_some() || !ask.checks.is_empty()) && !l.key_fields.is_empty() {
+    let current = ask
+        .after
+        .as_deref()
+        .or(ask.current.as_ref().map(|(_, v)| v.as_str()));
+    if l.several && (current.is_some() || !ask.checks.is_empty()) {
         return Err(refuse("a position by its key"));
     }
-    let number = |v: &str| {
-        v.parse::<usize>()
-            .map_err(|_| refuse(&format!("the row of the number {v}")))
-    };
-    let current = ask.after.as_deref().map(number).transpose()?;
     if ask.user_settings.iter().any(|p| p.items != 0)
+        || ask.settings_filter.as_ref().is_some_and(|f| !f.is_empty())
         || ask.fixed_filter.as_ref().is_some_and(|f| !f.is_empty())
         || !ask.user_data_params.is_empty()
         || ask
@@ -383,14 +425,27 @@ pub(super) fn answer(
         patch_list_data_params_slot(ex, value, super::super::dlist::DataParamSlot::Fixed, fixed)?;
     }
     let rows = read(app, ex, l, value)?;
-    let n = rows.rows.len();
+    let by_number = l.key_fields.is_empty();
+    let place = |v: &str| rows.place(v).ok_or_else(|| refuse("a position by its key"));
+    let mut at = current.map(place).transpose()?.unwrap_or(Position::None);
+    let mut backward = ask.backward;
+    if current.is_none() && !by_number && !ask.checks.is_empty() {
+        let Some((_, _, v)) = ask.checks.iter().find(|(tag, ..)| tag == "checkC") else {
+            return Err(refuse("rows to check without the current one"));
+        };
+        at = place(v)?;
+        backward = true;
+    }
     let p = portion(
-        n,
-        ask.page,
-        current,
-        ask.forward,
-        ask.backward,
-        ask.include_current,
+        rows.rows.len(),
+        at,
+        Reading {
+            size: ask.page,
+            forward: ask.forward,
+            backward,
+            with: ask.include_current || current.is_none(),
+            auto: ask.autopos || current.is_none(),
+        },
     );
     let mut out = String::from(super::super::xml::PROLOG);
     let shape = Shape {
@@ -401,17 +456,17 @@ pub(super) fn answer(
     rows.write(&mut out, ex, &app.model().config, &p)?;
     let mut checked = false;
     for (tag, ty, v) in &ask.checks {
-        if (1..=n).contains(&number(v)?) {
+        if matches!(place(v)?, Position::At(_)) {
             leaf(&mut out, tag, &[("xsi:type", ty)], v);
             checked |= tag == "checkC";
         }
     }
-    if let Some(at) = current.filter(|at| !checked && (1..=n).contains(at)) {
+    if let (Position::At(at), true, false) = (at, by_number, checked) {
         leaf(
             &mut out,
             "checkC",
             &[("xsi:type", "xs:decimal")],
-            &at.to_string(),
+            &(at + 1).to_string(),
         );
     }
     leaf(&mut out, "normalizeKeys", &[], "false");
@@ -436,10 +491,12 @@ impl ListRef {
             main: String::new(),
             used: Default::default(),
             hidden: Default::default(),
+            closed: Default::default(),
             picture: false,
             manual: Some(ManualRef {
                 form,
                 attr: attr.to_string(),
+                order: String::new(),
             }),
             appearance: Vec::new(),
             open_filter: Vec::new(),
@@ -451,7 +508,11 @@ impl ListRef {
             restricted,
             user_order: Default::default(),
             user_parts: Default::default(),
+            form_order: Default::default(),
             user_filter: Default::default(),
+            settings_filter: Default::default(),
+            user_given: Default::default(),
+            composer_user: std::cell::RefCell::new(Ok(None)),
             user_settings_xml: Default::default(),
             variant_xml: Default::default(),
             sent_settings: Default::default(),
@@ -460,6 +521,9 @@ impl ListRef {
             from_pool: false,
             chars: Vec::new(),
             code_query: Default::default(),
+            compared: Default::default(),
+            compared_unknown: Default::default(),
+            described: Vec::new(),
             opened_flat: false,
             opened_tree: false,
         }

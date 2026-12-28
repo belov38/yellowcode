@@ -680,3 +680,6 @@ feb51db7-bc1f-4b9f-a6e6-db24d5f812ab	menu/explicit	Text	submenu	unimportant	mngb
 ff533ae0-46a9-4e1d-aa3a-6dffa27e076b	menu/explicit	-	submenu	unimportant	mngcore:IDS_CMD_GLOBALSEARCHCURRENTSEL	mngcore:IDS_CMD_GLOBALSEARCHCURRENTSEL_DESCR	Alt+L	-	-
 ff5c34f8-b172-4ef2-91d3-48283a66a725	menu/explicit	Text	submenu	unimportant	mngbase:IDS_FIELDCMD_MOXELCOLLAPLSEBLOCKALL	mngbase:IDS_FIELDCMD_MOXELCOLLAPSEBLOCKALLSDESCR	Ctrl+Shift+NumSubtract	v8res://core/_arrowFold.zip	-
 ffc5e8d5-40a7-4893-a590-49bd588f9466	menu/explicit	Text	submenu	unimportant	mngbase:IDS_GRIDCMD_REPRESENTATION_MODE_HLIST	mngbase:IDS_GRIDCMD_REPRESENTATION_MODE_HLIST_DESCR	-	v8res://core/_formatListHierarchical.zip	-
+5a331cec-bf93-4af5-8f51-80fd7118db47	menu/explicit	-	submenu	unimportant	mngbase:IDS_FIELDCMD_FORMATTEDDOCSAVEAS	mngbase:IDS_FIELDCMD_FORMATTEDDOCSAVEASDESCR	-	-	-
+a8483976-8b13-416a-9680-133b306dc6b0	menu/explicit	-	both	-	mngbase:IDS_FIELDCMD_FORMATTEDDOCPRINT	mngbase:IDS_FIELDCMD_FORMATTEDDOCPRINTDESCR	Ctrl+P	v8res://core/_print1.zip	-
+4ca32834-6f9f-4dfb-89ce-6db36931c89b	menu/explicit	-	both	-	mngbase:IDS_FIELDCMD_FORMATTEDDOCPRINTPREVIEW	mngbase:IDS_FIELDCMD_FORMATTEDDOCPRINTPREVIEWDESCR	-	v8res://core/_documentSearch.zip	-

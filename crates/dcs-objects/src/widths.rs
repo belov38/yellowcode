@@ -76,3 +76,76 @@ pub(crate) fn title_width(face: Face, text: &str) -> u32 {
         .max()
         .unwrap_or(0)
 }
+
+const WIDEST: u32 = 512;
+
+pub(crate) fn count_characters(sheet: &mut sheet_doc::model::Sheet) {
+    use sheet_doc::model::{Format, FormatItem};
+    let raw = |f: &Format, name: &str| {
+        f.items.iter().find_map(|(n, i)| match i {
+            FormatItem::Raw(x) if n == name => x
+                .split_once('>')
+                .and_then(|(_, r)| r.split_once('<'))
+                .map(|(v, _)| v.to_string()),
+            _ => None,
+        })
+    };
+    let indent = |f: &Format| raw(f, "indent").and_then(|v| v.parse::<u32>().ok());
+    let mut areas: Vec<(Option<String>, Vec<Format>)> = Vec::new();
+    let mut wide: Vec<(Option<String>, u32, u32)> = Vec::new();
+    for (r, row) in &sheet.rows {
+        let kind: Vec<Format> = row
+            .cells
+            .iter()
+            .filter_map(|(c, x)| x.fmt.as_ref().map(|f| (*c, f)))
+            .filter(|(c, f)| *c == 0 || indent(f).is_some())
+            .map(|(_, f)| (**f).clone())
+            .collect();
+        let big = kind.iter().any(|f| {
+            f.items
+                .iter()
+                .any(|(_, i)| matches!(i, FormatItem::Font(x) if !x.contains("height=\"8\"")))
+        });
+        if big || kind.is_empty() {
+            continue;
+        }
+        let area = (row.columns_id.clone(), kind);
+        if !areas.contains(&area) {
+            areas.push(area);
+            continue;
+        }
+        for (c, x) in &row.cells {
+            let n = x.text.first().map_or(0, |(_, t)| t.chars().count());
+            let merged = sheet
+                .merges
+                .iter()
+                .any(|m| m.row == Some(*r) && m.col == Some(*c) && m.width > 0);
+            if n == 0 || merged {
+                continue;
+            }
+            let by = x.fmt.as_ref().and_then(|f| indent(f)).unwrap_or(0);
+            let w = 8 * u32::try_from(n).unwrap_or(WIDEST) + 16 + 8 * by;
+            match wide
+                .iter_mut()
+                .find(|(id, col, _)| *id == row.columns_id && col == c)
+            {
+                Some((_, _, old)) => *old = w.max(*old),
+                None => wide.push((row.columns_id.clone(), *c, w)),
+            }
+        }
+    }
+    for (id, col, w) in wide {
+        for set in sheet.columns.iter_mut().filter(|s| s.id == id) {
+            let now = set
+                .items
+                .get(&col)
+                .and_then(|f| raw(f, "width"))
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let w = w.min(WIDEST);
+            if w > now {
+                set.items.insert(col, crate::table::width_format(w));
+            }
+        }
+    }
+}

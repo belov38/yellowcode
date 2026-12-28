@@ -63,7 +63,7 @@ pub use ui::picture::{PictureParts, picture_bytes, picture_of_parts, picture_par
 pub use ui::shortcut;
 pub mod formatted_html {
     pub use crate::ui::fdoc::{
-        ITEMS_HTML, Paragraph, Run, SharedParagraphs, UnseenHtml, get_html_args,
+        ITEMS_HTML, Paragraph, Run, SharedParagraphs, UnseenHtml, add_args, get_html_args,
         html_of_paragraphs, new_epoch, paragraph_items, paragraphs_bytes, paragraphs_of_html,
         set_html_args, text_of_paragraphs,
     };

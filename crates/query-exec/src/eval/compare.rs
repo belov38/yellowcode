@@ -183,7 +183,10 @@ fn compare_with<C: Keys>(
     if matches!(a, QValue::Null) || matches!(b, QValue::Null) {
         return Ok(None);
     }
-    let o = compare_cmp_with(a, b, c)?;
+    let o = match (a, b) {
+        (QValue::PointInTime(x), QValue::PointInTime(y)) => x.compare(y),
+        _ => compare_cmp_with(a, b, c)?,
+    };
     Ok(Some(match op {
         CmpOp::Eq => o == Ordering::Equal,
         CmpOp::Ne => o != Ordering::Equal,

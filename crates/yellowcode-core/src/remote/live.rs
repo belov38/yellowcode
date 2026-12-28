@@ -784,6 +784,16 @@ impl LiveForms {
         if !LOCKING_STANDARD_COMMANDS.contains(&command) {
             return Ok(());
         }
+        let closed = self
+            .forms
+            .get(k)
+            .and_then(Option::as_ref)
+            .is_some_and(|l| l.run.view().read_only);
+        if closed && command != "Copy" {
+            return Err(format!(
+                "the command {command} is not available: the form is read only"
+            ));
+        }
         self.with_live(k, |mut s, mut l| {
             let r = if l.run.main_reference().is_none_or(|r| r.is_empty())
                 || super::client::form_locked(&l.run)

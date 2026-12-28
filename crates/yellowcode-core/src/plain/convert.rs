@@ -77,6 +77,11 @@ pub struct Request {
     pub without_users: bool,
 }
 
+const CARRIED_AS_STORED: &str = "Строки конфигурации перенесены как хранятся; режим совместимости, блокировки данных и \
+                                 разделение пользователей взяты из конфигурации до обновления";
+
+const RAW_ONLY_CF: &str = "--raw applies only to DT to CF and 1CD to CF";
+
 fn refuse(code: &'static str, message: impl Into<crate::Error>) -> crate::Error {
     reason::note(Reason::new(code));
     message.into()
@@ -163,14 +168,53 @@ impl v8cont::DataSource for RawData<'_> {
     }
 }
 
-fn raw_cf(
+struct ConfigRows<'a, 'b>(&'a mut RawData<'b>);
+impl config_rows::RowSource for ConfigRows<'_, '_> {
+    fn write_row(
+        &mut self,
+        table: config_rows::Table,
+        index: usize,
+        out: &mut dyn Write,
+    ) -> v8cont::Result<()> {
+        match table {
+            config_rows::Table::Config => v8cont::DataSource::write_data(self.0, index, out),
+            config_rows::Table::ConfigSave => Err(v8cont::Error::LayoutMismatch(
+                "CONFIGSAVE is not read by a conversion".into(),
+            )),
+        }
+    }
+}
+
+fn leftovers_bytes(rows: &[config_rows::Row]) -> u64 {
+    let copied: std::collections::HashSet<String> = rows
+        .iter()
+        .filter_map(|row| {
+            let (base, generation) = row.name.split_once("_dynupdate_")?;
+            let suffix = generation.split_once('.').map(|(_, k)| k);
+            Some(suffix.map_or_else(|| base.to_owned(), |k| format!("{base}.{k}")))
+        })
+        .collect();
+    let (mut held, mut largest, mut names) = (0u64, 0u64, 0u64);
+    for row in rows {
+        let name = u64::try_from(row.name.len()).unwrap_or(u64::MAX);
+        names = names.saturating_add(name.saturating_mul(8).saturating_add(512));
+        if copied.contains(&row.name) {
+            held = held.saturating_add(row.size);
+            largest = largest.max(row.size);
+        }
+    }
+    held.saturating_add(largest).saturating_add(names)
+}
+
+fn write_config(
     source: &Path,
     kind: SourceKind,
     memory: Option<&source::OpenMemory>,
+    raw: bool,
     out: &mut dyn Write,
-) -> Result<()> {
+) -> Result<Option<config_rows::dynamic_update::Summary>> {
     let ranged = kind == SourceKind::Dt;
-    let consume = |entries: &dyn EntrySource| {
+    let mut consume = |entries: &dyn EntrySource| {
         let list = entries.list_owned()?;
         let mut specs = Vec::new();
         let mut lens = Vec::new();
@@ -207,17 +251,72 @@ fn raw_cf(
             lens,
             ranged,
         };
-        v8cont::write_container(
+        let updated = !raw
+            && specs
+                .iter()
+                .any(|s| s.name == config_rows::dynamic_update::MARKER_NAME);
+        if !updated {
+            v8cont::write_container(
+                out,
+                &specs,
+                &mut data,
+                &v8cont::WriteOptions::top_level(v8cont::Format::F16),
+            )?;
+            return Ok(None);
+        }
+        let rows: Vec<config_rows::Row> = specs
+            .into_iter()
+            .map(|spec| config_rows::Row {
+                name: spec.name,
+                creation: spec.ctime,
+                modified: spec.mtime,
+                size: spec.data_len.unwrap_or_default(),
+                parts: usize::try_from(
+                    spec.data_len
+                        .unwrap_or_default()
+                        .div_ceil(infobase::folder::PART_SIZE as u64)
+                        .max(1),
+                )
+                .unwrap_or(usize::MAX),
+            })
+            .collect();
+        let _held = memory
+            .map(|memory| {
+                memory
+                    .ledger()
+                    .try_reserve(memory_budget::Category::Metadata, leftovers_bytes(&rows))
+            })
+            .transpose()?;
+        let storage = if kind == SourceKind::Infobase {
+            config_rows::Storage::File
+        } else {
+            config_rows::Storage::Dbms
+        };
+        let written = config_rows::write_cf(
+            config_rows::Tables {
+                config: &rows,
+                config_save: &[],
+            },
+            config_rows::View::Database,
+            storage,
+            &mut ConfigRows(&mut data),
             out,
-            &specs,
-            &mut data,
-            &v8cont::WriteOptions::top_level(v8cont::Format::F16),
-        )?;
-        Ok(())
+        )
+        .map_err(|error| refuse("convert.write", error))?;
+        Ok(written.dynamic_update)
     };
-    match memory {
-        Some(memory) => source::with_config_entries_with_memory(source, memory, consume),
-        None => source::with_config_entries(source, consume),
+    match (kind, memory) {
+        (SourceKind::Infobase, _) => {
+            let mut options = onecd::OpenOptions::read_only();
+            options.locking = onecd::Locking::None;
+            let base = RawIb::open_with(source, options)?;
+            consume(&infobase::config::ConfigSource::read_stored(
+                &base, "CONFIG",
+            )?)
+        }
+        (SourceKind::Dt, Some(memory)) => source::with_stored_dt_entries(source, memory, consume),
+        (_, Some(memory)) => source::with_config_entries_with_memory(source, memory, consume),
+        (_, None) => source::with_config_entries(source, consume),
     }
 }
 
@@ -558,6 +657,28 @@ pub fn run_observed(
     err: &mut dyn Write,
     observe: &mut dyn FnMut(&Step<'_>),
 ) -> Result<i32> {
+    run_with(args, false, out, err, observe)
+}
+
+pub fn run_stored(
+    args: Request,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    observe: &mut dyn FnMut(&Step<'_>),
+) -> Result<i32> {
+    if !matches!(args.to, Format::Cf) {
+        return Err(refuse("user.args", RAW_ONLY_CF));
+    }
+    run_with(args, true, out, err, observe)
+}
+
+fn run_with(
+    args: Request,
+    raw: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    observe: &mut dyn FnMut(&Step<'_>),
+) -> Result<i32> {
     if is_edt_project(&args.source) {
         observe(&Step::Source("edt"));
         return run_edt(&args, out, observe);
@@ -659,6 +780,8 @@ pub fn run_observed(
         )?;
     }
     let mut report = None;
+    let mut dynamic_update = None;
+    let mut not_applied = None;
     match args.to {
         Format::Cf => {
             let opening = memory
@@ -666,7 +789,9 @@ pub fn run_observed(
                 .map(|(context, _)| source::OpenMemory::from_context(context));
             observe(&Step::Begin("write_cf"));
             file(&args.output, |out| {
-                raw_cf(&source, kind, opening.as_ref(), out).map_err(source::Reasoned::note)
+                dynamic_update = write_config(&source, kind, opening.as_ref(), raw, out)
+                    .map_err(source::Reasoned::note)?;
+                Ok(())
             })?;
             observe(&Step::End("write_cf"));
         }
@@ -684,7 +809,7 @@ pub fn run_observed(
             let raw = RawIb::open_with(&source, opts)?;
             let txn = raw.db().read();
             file(&args.output, |out| {
-                write_dt(&txn, layout, out)?;
+                not_applied = write_dt(&txn, layout, out)?.updates_refused;
                 Ok(())
             })?;
             observe(&Step::End("write_dt"));
@@ -722,6 +847,35 @@ pub fn run_observed(
     let code = 0;
     let mut status =
         serde_json::json!({"schemaVersion": 1, "output": args.output, "complete": true});
+    if let Some(why) = &not_applied {
+        let _ = writeln!(err, "предупреждение: {why}. {CARRIED_AS_STORED}");
+        if let Some(map) = status.as_object_mut() {
+            map.insert(
+                "warnings".into(),
+                serde_json::json!([{"kind": "DynamicUpdateNotApplied", "items": 1}]),
+            );
+        }
+    }
+    if let Some((r, _)) = &report
+        && r.warnings
+            .iter()
+            .any(|w| w.kind == "DynamicUpdateNotApplied")
+    {
+        let _ = writeln!(
+            err,
+            "предупреждение: база хранит динамические обновления конфигурации, которые не удалось применить. \
+             {CARRIED_AS_STORED}"
+        );
+    }
+    if let Some(summary) = &dynamic_update {
+        let _ = writeln!(err, "{}", super::bak::dynamic_update_notice(summary));
+        if let Some(map) = status.as_object_mut() {
+            map.insert(
+                "dynamicUpdate".into(),
+                super::bak::dynamic_update_counts(summary),
+            );
+        }
+    }
     if let Some((r, _)) = &report {
         for reduced in &r.reduced_indexes {
             let _ = writeln!(err, "{}", reduced_warning(reduced, true));

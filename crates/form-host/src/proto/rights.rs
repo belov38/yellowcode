@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use appobj::{Application, Right, RightTarget};
+use appobj::{Application, OBJECT_STANDARD_ATTRS, Right, RightTarget};
 use brace::Guid;
 use bsl_prim::fold_name;
 use md_model::parts::Right as MdRight;
@@ -93,10 +93,85 @@ pub(crate) struct FormRights {
     pub cleared_aux_paths: HashSet<(String, String)>,
     pub choice_off: BTreeSet<String>,
     pub added_columns: Vec<String>,
-    pub field_imode: HashMap<(String, String), FieldIMode>,
+    pub field_imode: std::sync::Arc<HashMap<(String, String), FieldIMode>>,
+    pub closed_in_lists: HashMap<String, ClosedFields>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClosedFields(std::sync::Arc<BTreeSet<String>>);
+
+fn names_field(word: &str, field: &str) -> bool {
+    const AFTER: [&str; 15] = [
+        "остаток",
+        "развернутыйостаток",
+        "оборот",
+        "приход",
+        "расход",
+        "начальный",
+        "конечный",
+        "короборот",
+        "balance",
+        "splittedbalance",
+        "turnover",
+        "receipt",
+        "expense",
+        "opening",
+        "closing",
+    ];
+    word.strip_prefix(field).is_some_and(|rest| {
+        matches!(rest, "" | "дт" | "кт" | "dr" | "cr")
+            || rest.starts_with("corturnover")
+            || AFTER.iter().any(|w| rest.starts_with(w))
+    })
+}
+
+impl ClosedFields {
+    pub(crate) fn of(names: BTreeSet<String>) -> ClosedFields {
+        ClosedFields(names.into())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn among(&self, names: &BTreeSet<String>) -> String {
+        let among: Vec<&str> = (self.0.iter())
+            .filter(|n| names.iter().any(|w| names_field(w, n)))
+            .map(String::as_str)
+            .collect();
+        among.join(", ")
+    }
+
+    pub(crate) fn any_of(&self, names: &BTreeSet<String>) -> bool {
+        (self.0.iter()).any(|n| names.iter().any(|w| names_field(w, n)))
+    }
+
+    pub(crate) fn has(&self, en: Option<&str>, ru: &str) -> bool {
+        !self.0.is_empty()
+            && (self.0.contains(&fold_name(ru))
+                || en.is_some_and(|n| self.0.contains(&fold_name(n))))
+    }
+}
+
+impl std::hash::Hash for FormRights {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.restricted.hash(state);
+        self.user_hidden_items.hash(state);
+        self.user_shown_items.hash(state);
+        self.unviewable_items.len().hash(state);
+        self.readonly_items.len().hash(state);
+        self.cmd_denied.len().hash(state);
+        self.denied_cmd_buttons.len().hash(state);
+    }
 }
 
 impl FormRights {
+    pub(crate) fn closed_in(&self, attr: &str) -> ClosedFields {
+        (self.closed_in_lists.get(&fold_name(attr)))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn is_cmd_denied(&self, id: Guid) -> bool {
         self.cmd_denied.contains(&id)
     }
@@ -154,6 +229,13 @@ impl FormRights {
     }
 }
 
+fn asked_name(app: &Application, o: &MdObject, name: &str) -> Option<String> {
+    match app.standard_name(o, name) {
+        Some(asked) => asked,
+        None => standard_attr_en(name).map(str::to_string),
+    }
+}
+
 pub(crate) fn standard_attr_en(name: &str) -> Option<&'static str> {
     match fold_name(name).as_str() {
         "ref" | "ссылка" => Some("Ref"),
@@ -174,6 +256,7 @@ pub(crate) fn standard_attr_en(name: &str) -> Option<&'static str> {
         "period" | "период" => Some("Period"),
         "recorder" | "регистратор" => Some("Recorder"),
         "linenumber" | "номерстроки" => Some("LineNumber"),
+        "recordtype" | "виддвижения" => Some("RecordType"),
         "order" | "порядок" => Some("Order"),
         "valuetype" | "типзначения" => Some("ValueType"),
         "type" | "тип" => Some("Type"),
@@ -197,38 +280,6 @@ pub(crate) fn standard_attr_en(name: &str) -> Option<&'static str> {
     }
 }
 
-const OBJECT_STANDARD_ATTRS: &[&str] = &[
-    "Ref",
-    "DeletionMark",
-    "Code",
-    "Description",
-    "Parent",
-    "Owner",
-    "IsFolder",
-    "Predefined",
-    "PredefinedDataName",
-    "Date",
-    "Number",
-    "Posted",
-    "Active",
-    "Period",
-    "Recorder",
-    "LineNumber",
-    "Order",
-    "ValueType",
-    "Started",
-    "Completed",
-    "HeadTask",
-    "Executed",
-    "BusinessProcess",
-    "RoutePoint",
-    "ThisNode",
-    "SentNo",
-    "ReceivedNo",
-    "OffBalance",
-    "Kind",
-];
-
 #[derive(Clone, Copy, Debug)]
 enum AttrSource {
     Object(usize),
@@ -237,8 +288,130 @@ enum AttrSource {
     ConstantsSet,
 }
 
+pub(crate) fn closed_fields(
+    app: &Application,
+    ex: &mut bsl_vm::Execution,
+    o: &MdObject,
+) -> ClosedFields {
+    ClosedFields::of(app.session_closed_fields(ex, o))
+}
+
+pub(crate) fn close_by_ids(
+    app: &Application,
+    ex: &mut bsl_vm::Execution,
+    d: &super::descr::Descr,
+    rights: &mut FormRights,
+) {
+    let named = |n| MdRight::from_name(n);
+    let (Some(view), Some(edit), true) = (named("View"), named("Edit"), rights.restricted) else {
+        return;
+    };
+    let mut owners = HashMap::new();
+    for o in &app.model().config.objects {
+        owners.insert(o.id, o);
+        for c in &o.children {
+            owners.insert(c.id, o);
+            owners.extend(c.children.iter().map(|c| (c.id, o)));
+        }
+    }
+    let mode = |ex: &mut bsl_vm::Execution, o: &MdObject, target: RightTarget<'_>| {
+        let has = |ex: &mut bsl_vm::Execution, right: MdRight| {
+            !right.is_applicable(o.kind)
+                || (app.session_md_right(ex, RightTarget::Object(o.id), Right(right))
+                    && app.session_md_right(ex, target, Right(right)))
+        };
+        if !has(ex, view) {
+            Some(FieldIMode::None)
+        } else if !has(ex, edit) {
+            Some(FieldIMode::ReadOnly)
+        } else {
+            None
+        }
+    };
+    let mut add = Vec::new();
+    for s in &d.structures {
+        let register = (s.fields.iter())
+            .filter_map(|f| brace::Guid::parse(f.id.strip_prefix("0:")?))
+            .find_map(|id| owners.get(&id).filter(|o| o.id != id))
+            .filter(|o| {
+                matches!(
+                    o.kind,
+                    MdKind::InformationRegister
+                        | MdKind::AccumulationRegister
+                        | MdKind::AccountingRegister
+                        | MdKind::CalculationRegister
+                )
+            });
+        for f in &s.fields {
+            let Some(name) = f.name.as_deref().or(f.name_ru.as_deref()) else {
+                continue;
+            };
+            if rights
+                .field_imode_of(&s.name, Some(name), f.name_ru.as_deref())
+                .is_some()
+            {
+                continue;
+            }
+            let id = f.id.strip_prefix("0:").and_then(brace::Guid::parse);
+            let closed = match (id.and_then(|id| Some((id, owners.get(&id)?))), register) {
+                (Some((id, o)), _) => mode(ex, o, RightTarget::Object(id)),
+                (None, Some(o)) if !f.id.starts_with("0:") => {
+                    asked_name(app, o, name).and_then(|name| {
+                        let name = name.as_str();
+                        mode(ex, o, RightTarget::StandardAttribute { owner: o.id, name })
+                    })
+                }
+                _ => None,
+            };
+            if let Some(closed) = closed {
+                add.push(((s.name.clone(), fold_name(name)), closed));
+            }
+        }
+    }
+    if !add.is_empty() {
+        std::sync::Arc::make_mut(&mut rights.field_imode).extend(add);
+    }
+}
+
+fn column_modes(
+    cfg: &Configuration,
+    roles: &[Guid],
+    columns: roxmltree::Node,
+    of: &str,
+    modes: &mut HashMap<(String, String), FieldIMode>,
+) {
+    let named = |n: &roxmltree::Node, tag: &str| n.is_element() && n.tag_name().name() == tag;
+    for c in columns.children().filter(|n| named(n, "Column")) {
+        let Some(name) = c.attribute("name") else {
+            continue;
+        };
+        let given = |tag: &str| {
+            c.children()
+                .find(|n| named(n, tag))
+                .is_none_or(|n| UseForRoles::parse(n).is_use(cfg, roles))
+        };
+        let mode = if !given("View") {
+            FieldIMode::None
+        } else if !given("Edit") {
+            FieldIMode::ReadOnly
+        } else {
+            continue;
+        };
+        modes.insert((format!("root.{of}.item"), fold_name(name)), mode);
+    }
+}
+
+fn column_mode(modes: &HashMap<(String, String), FieldIMode>, path: &str) -> Option<FieldIMode> {
+    let (table, column) = path.rsplit_once('.')?;
+    modes
+        .get(&(format!("root.{table}.item"), fold_name(column)))
+        .copied()
+}
+
 pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &str) -> FormRights {
     let cfg = &app.model().config;
+    let common = super::query::common_of_role(cfg, form_id);
+    let form_id = common.as_deref().unwrap_or(form_id);
     let restricted = app.session_has_role_restrictions(ex);
     let form_roles = app.form_roles(ex);
     let cmi_roles = app.cmi_roles(ex);
@@ -248,6 +421,7 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
         restricted,
         ..FormRights::default()
     };
+    let mut field_imode = HashMap::new();
 
     let view_r = MdRight::from_name("View");
     let insert_r = MdRight::from_name("InteractiveInsert");
@@ -359,6 +533,7 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
     }
 
     let mut attrs: HashMap<String, (String, bool, bool, Option<AttrSource>)> = HashMap::new();
+    let mut ref_columns = HashMap::new();
     if let Some(attr_list) = root
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "Attributes")
@@ -403,11 +578,25 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
                 }
             }
             if !view {
-                out.field_imode
-                    .insert(("root".to_string(), fold_name(name)), FieldIMode::None);
+                field_imode.insert(("root".to_string(), fold_name(name)), FieldIMode::None);
             } else if !edit {
-                out.field_imode
-                    .insert(("root".to_string(), fold_name(name)), FieldIMode::ReadOnly);
+                field_imode.insert(("root".to_string(), fold_name(name)), FieldIMode::ReadOnly);
+            }
+            for columns in a.descendants().filter(|n| n.is_element()) {
+                let of = match columns.tag_name().name() {
+                    "Columns" => name,
+                    "AdditionalColumns" => columns.attribute("table").unwrap_or(name),
+                    _ => continue,
+                };
+                column_modes(cfg, &form_roles, columns, of, &mut field_imode);
+                for c in columns.children().filter(|n| n.is_element()) {
+                    if let (Some(column), Some(source @ AttrSource::Ref(_))) =
+                        (c.attribute("name"), attr_source(cfg, c))
+                    {
+                        let key = column_key(&format!("{of}.{column}"));
+                        ref_columns.insert(key, (column.to_string(), true, true, Some(source)));
+                    }
+                }
             }
             attrs.insert(fold_name(name), (name.to_string(), view, edit, source));
         }
@@ -442,14 +631,22 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
                 let cv = *attr_view && md_view(ex, c.kind, RightTarget::Object(c.id));
                 let ce = cv && *attr_edit && md_edit(ex, c.kind, RightTarget::Object(c.id));
                 if !cv {
-                    out.field_imode
-                        .insert((struct_name.clone(), fold_name(&c.name)), FieldIMode::None);
+                    field_imode.insert((struct_name.clone(), fold_name(&c.name)), FieldIMode::None);
                 } else if !ce {
-                    out.field_imode.insert(
+                    field_imode.insert(
                         (struct_name.clone(), fold_name(&c.name)),
                         FieldIMode::ReadOnly,
                     );
                 }
+            }
+        }
+        for (attr_name, _, _, source) in attrs.values() {
+            let Some(AttrSource::DynamicList(i)) = source else {
+                continue;
+            };
+            let closed = closed_fields(app, ex, &cfg.objects[*i]);
+            if !closed.is_empty() {
+                out.closed_in_lists.insert(fold_name(attr_name), closed);
             }
         }
         for (attr_name, attr_view, attr_edit, source) in attrs.values() {
@@ -485,18 +682,18 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
                         app.session_md_right(ex, RightTarget::Object(child.id), Right(er))
                     });
                 if !cv {
-                    out.field_imode.insert(
+                    field_imode.insert(
                         (struct_name.clone(), fold_name(&child.name)),
                         FieldIMode::None,
                     );
                 } else if !ce {
-                    out.field_imode.insert(
+                    field_imode.insert(
                         (struct_name.clone(), fold_name(&child.name)),
                         FieldIMode::ReadOnly,
                     );
                 }
                 if child.tag == ChildTag::TabularSection {
-                    let ts_struct = format!("{struct_name}.{}", child.name);
+                    let ts_struct = format!("{struct_name}.{}.item", child.name);
                     for tc in &child.children {
                         if tc.tag != ChildTag::Attribute {
                             continue;
@@ -511,10 +708,10 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
                                 app.session_md_right(ex, RightTarget::Object(tc.id), Right(er))
                             });
                         if !tv {
-                            out.field_imode
+                            field_imode
                                 .insert((ts_struct.clone(), fold_name(&tc.name)), FieldIMode::None);
                         } else if !te {
-                            out.field_imode.insert(
+                            field_imode.insert(
                                 (ts_struct.clone(), fold_name(&tc.name)),
                                 FieldIMode::ReadOnly,
                             );
@@ -523,7 +720,9 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
                 }
             }
 
-            for &std_name in OBJECT_STANDARD_ATTRS {
+            let known = OBJECT_STANDARD_ATTRS.iter().map(|name| name.to_string());
+            for std_name in known.chain(app.standard_names(obj)) {
+                let std_name = std_name.as_str();
                 let sv = obj_view
                     && view_r.is_none_or(|vr| {
                         app.session_md_right(
@@ -548,20 +747,87 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
                         )
                     });
                 if !sv {
-                    out.field_imode
+                    field_imode
                         .insert((struct_name.clone(), fold_name(std_name)), FieldIMode::None);
                 } else if !se {
-                    out.field_imode.insert(
+                    field_imode.insert(
                         (struct_name.clone(), fold_name(std_name)),
                         FieldIMode::ReadOnly,
                     );
                 }
             }
+
+            let of_sections = app.fields_of_sections(obj).unwrap_or_else(|| {
+                eprintln!(
+                    "yellowcode: the standard tabular sections of {} are not known, they are taken as closed",
+                    obj.name
+                );
+                for section in [
+                    "ExtDimensionTypes",
+                    "BaseCalculationTypes",
+                    "LeadingCalculationTypes",
+                    "DisplacingCalculationTypes",
+                ] {
+                    field_imode.insert(
+                        (struct_name.clone(), fold_name(section)),
+                        FieldIMode::None,
+                    );
+                }
+                Vec::new()
+            });
+            for (section, name, asked) in of_sections {
+                let whole = RightTarget::StandardAttribute {
+                    owner: obj.id,
+                    name: &section,
+                };
+                let field = match &asked {
+                    Ok(id) => RightTarget::Object(*id),
+                    Err(name) => RightTarget::StandardAttribute {
+                        owner: obj.id,
+                        name,
+                    },
+                };
+                let has = |ex: &mut bsl_vm::Execution, right: Option<MdRight>| {
+                    right.is_none_or(|r| {
+                        app.session_md_right(ex, whole, Right(r))
+                            && app.session_md_right(ex, field, Right(r))
+                    })
+                };
+                let mode = if !(obj_view && has(ex, view_r)) {
+                    FieldIMode::None
+                } else if !(obj_edit && has(ex, edit_r)) {
+                    FieldIMode::ReadOnly
+                } else {
+                    continue;
+                };
+                let rows = format!("{struct_name}.{section}.item");
+                field_imode.insert((rows, fold_name(&name)), mode);
+            }
         }
     }
 
+    user_visibility(cfg, root, &form_roles, true, &mut out);
+
+    let columns = field_imode.clone();
+    let tables = table_paths(root);
     let eval_path = |ex: &mut bsl_vm::Execution, path: &str| -> (bool, bool, bool) {
-        eval_data_path(app, cfg, ex, &attrs, path, view_r, edit_r)
+        if let Some(column) = current_row_path(&tables, path) {
+            let (view, _, _) = eval_data_path(app, cfg, ex, &attrs, &column, view_r, edit_r);
+            let closed = column_mode(&columns, &column) == Some(FieldIMode::None);
+            let through = through_column(&ref_columns, &column).is_none_or(|own| {
+                eval_data_path(app, cfg, ex, &ref_columns, &own, view_r, edit_r).0
+            });
+            return (view && !closed && through, true, false);
+        }
+        let (mut view, edit, list) = eval_data_path(app, cfg, ex, &attrs, path, view_r, edit_r);
+        if let Some(own) = through_column(&ref_columns, path) {
+            view &= eval_data_path(app, cfg, ex, &ref_columns, &own, view_r, edit_r).0;
+        }
+        match column_mode(&columns, path) {
+            Some(FieldIMode::None) => (false, false, list),
+            Some(FieldIMode::ReadOnly) => (view, false, list),
+            None => (view, edit, list),
+        }
     };
 
     if let Some(items_node) = root
@@ -572,7 +838,6 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
             app,
             cfg,
             ex,
-            &form_roles,
             cmi_roles.as_deref(),
             items_node,
             &eval_path,
@@ -589,6 +854,7 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
         walk_bar_cmd_buttons(app, cfg, cmi_roles.as_deref(), bar_items, &mut out);
     }
 
+    out.field_imode = std::sync::Arc::new(field_imode);
     out
 }
 
@@ -761,6 +1027,37 @@ fn walk_bar_cmd_buttons(
     }
 }
 
+fn table_paths(root: roxmltree::Node<'_, '_>) -> HashMap<String, String> {
+    (root.descendants())
+        .filter(|n| n.is_element() && n.tag_name().name() == "Table")
+        .filter_map(|t| {
+            let path = (t.children())
+                .find(|c| c.is_element() && c.tag_name().name() == "DataPath")
+                .and_then(|c| c.text())?;
+            Some((fold_name(t.attribute("name")?), path.trim().to_string()))
+        })
+        .collect()
+}
+
+fn current_row_path(tables: &HashMap<String, String>, path: &str) -> Option<String> {
+    let mut parts = path.splitn(4, '.');
+    let (items, table, data, column) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    (matches!(items, "Items" | "Элементы") && matches!(data, "CurrentData" | "ТекущиеДанные"))
+        .then_some(())?;
+    Some(format!("{}.{column}", tables.get(&fold_name(table))?))
+}
+
+fn column_key(path: &str) -> String {
+    fold_name(path).replace('.', "/")
+}
+
+fn through_column<T>(columns: &HashMap<String, T>, path: &str) -> Option<String> {
+    path.match_indices('.').find_map(|(at, _)| {
+        let key = column_key(path.get(..at)?);
+        (columns.contains_key(&key)).then(|| format!("{key}{}", path.get(at..).unwrap_or_default()))
+    })
+}
+
 fn eval_data_path(
     app: &Application,
     cfg: &Configuration,
@@ -918,7 +1215,8 @@ fn eval_data_path(
                     }
                 }
             }
-        } else if let Some(std_en) = standard_attr_en(seg) {
+        } else if let Some(std_en) = asked_name(app, obj, seg) {
+            let std_en = std_en.as_str();
             if let Some(vr) = view_r
                 && !app.session_md_right(
                     ex,
@@ -943,6 +1241,24 @@ fn eval_data_path(
                 )
             {
                 can_edit = false;
+            }
+            if let Some(field) =
+                (segs.get(i + 1)).and_then(|name| app.field_of_section(obj, seg, name))
+            {
+                let target = match &field {
+                    Ok(id) => RightTarget::Object(*id),
+                    Err(name) => RightTarget::StandardAttribute {
+                        owner: obj.id,
+                        name,
+                    },
+                };
+                if view_r.is_some_and(|vr| !app.session_md_right(ex, target, Right(vr))) {
+                    return (false, false, is_dl);
+                }
+                if !is_dl && edit_r.is_some_and(|er| !app.session_md_right(ex, target, Right(er))) {
+                    can_edit = false;
+                }
+                break;
             }
             cur_obj = match std_en {
                 "Parent" | "Ref" => Some(obj),
@@ -973,7 +1289,6 @@ fn walk_items<F>(
     app: &Application,
     cfg: &Configuration,
     ex: &mut bsl_vm::Execution,
-    form_roles: &[Guid],
     cmi_roles: Option<&[Guid]>,
     container: roxmltree::Node<'_, '_>,
     eval_path: &F,
@@ -1028,28 +1343,47 @@ fn walk_items<F>(
                         .insert((name.to_string(), aux.to_string()));
                 }
             }
-
-            if let Some(uv_node) = node
-                .children()
-                .find(|c| c.is_element() && c.tag_name().name() == "UserVisible")
-            {
-                let uv = UseForRoles::parse(uv_node);
-                if !uv.roles.is_empty() {
-                    let eff = uv.is_use(cfg, form_roles);
-                    if !eff {
-                        out.user_hidden_items.insert(name.to_string());
-                    } else if !uv.common {
-                        out.user_shown_items.insert(name.to_string());
-                    }
-                }
-            }
         }
 
         if let Some(ch) = node
             .children()
             .find(|c| c.is_element() && c.tag_name().name() == "ChildItems")
         {
-            walk_items(app, cfg, ex, form_roles, cmi_roles, ch, eval_path, out);
+            walk_items(app, cfg, ex, cmi_roles, ch, eval_path, out);
+        }
+    }
+}
+
+fn user_visibility(
+    cfg: &Configuration,
+    node: roxmltree::Node<'_, '_>,
+    form_roles: &[Guid],
+    part: bool,
+    out: &mut FormRights,
+) {
+    for c in node.children().filter(|c| c.is_element()) {
+        match c.tag_name().name() {
+            "UserVisible" if !part => {
+                let uv = UseForRoles::parse(c);
+                if let Some(name) = node.attribute("name")
+                    && !uv.roles.is_empty()
+                {
+                    if !uv.is_use(cfg, form_roles) {
+                        out.user_hidden_items.insert(name.to_string());
+                    } else if !uv.common {
+                        out.user_shown_items.insert(name.to_string());
+                    }
+                }
+            }
+            "ChildItems" => {
+                for item in c.children().filter(|c| c.is_element()) {
+                    user_visibility(cfg, item, form_roles, false, out);
+                }
+            }
+            "AutoCommandBar" | "ContextMenu" | "ExtendedTooltip" => {
+                user_visibility(cfg, c, form_roles, true, out);
+            }
+            _ => {}
         }
     }
 }

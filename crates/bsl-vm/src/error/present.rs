@@ -160,18 +160,13 @@ impl ErrorInfo {
 }
 
 fn display_categories(info: &ErrorInfo) -> Vec<&'static str> {
-    let runtime = info.categories.contains(Category::ScriptRuntimeError);
-    runtime
-        .then_some(Category::ScriptRuntimeError)
-        .into_iter()
-        .chain(info.categories.iter().filter(|c| {
-            !matches!(
-                c,
-                Category::AllErrors | Category::ScriptRuntimeError | Category::OtherError
-            )
-        }))
-        .map(Category::name_ru)
-        .collect()
+    let mut own: Vec<(u32, Category)> = info
+        .categories
+        .iter()
+        .filter_map(|c| Some((c.bit()?, c)))
+        .collect();
+    own.sort_unstable_by_key(|(bit, _)| *bit);
+    own.into_iter().map(|(_, c)| c.name_ru()).collect()
 }
 
 fn common_suffix(a: &[&StackEntry], b: &[&StackEntry]) -> usize {

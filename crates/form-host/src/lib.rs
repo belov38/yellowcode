@@ -16,6 +16,7 @@ mod dlist_rows;
 mod exports;
 pub(crate) mod extmd_obj;
 mod form;
+mod interactive_rights;
 mod item_defaults;
 mod items;
 mod names;
@@ -29,8 +30,8 @@ mod state_presentation;
 
 pub use form::{AddedAttribute, AttributeChanges, ServerFormObject};
 pub use open::{
-    FormSpec, OpenError, OpenOutcome, OpenParams, ServerForm, WriteEvents, WriteOutcome,
-    form_names, open_on_server,
+    FormSpec, OpenError, OpenOutcome, OpenParams, PostingAsked, ServerForm, WriteEvents,
+    WriteOutcome, form_names, open_on_server,
 };
 
 pub fn register_form_data(reg: &mut bsl_vm::Registry) {

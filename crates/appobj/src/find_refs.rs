@@ -320,7 +320,7 @@ pub(crate) fn references(
         if recorder
             && matches!(
                 def.kind,
-                ObjKind::InformationRegister | ObjKind::AccumulationRegister
+                ObjKind::InformationRegister | ObjKind::AccumulationRegister | ObjKind::Sequence
             )
         {
             for f in def
@@ -337,8 +337,7 @@ pub(crate) fn references(
             ObjKind::InformationRegister
             | ObjKind::AccumulationRegister
             | ObjKind::AccountingRegister
-            | ObjKind::CalculationRegister
-            | ObjKind::Sequence => def.fields.iter().any(|f| holds(&f.types)),
+            | ObjKind::CalculationRegister => def.fields.iter().any(|f| holds(&f.types)),
             _ => false,
         };
         if !what {

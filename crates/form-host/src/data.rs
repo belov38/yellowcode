@@ -1569,6 +1569,11 @@ impl HostObject for FormRow {
         }
         own_index(m).map(|_| FIELD)
     }
+    fn writes_read_only(&self, m: MemberId) -> bool {
+        !self.has_source_line()
+            && crate::names::member_ru(self.t, m) == Some(SOURCE_LINE)
+            && self.fields.value(SOURCE_LINE).is_some()
+    }
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         if m == LINE_NUMBER
             && let Some(n) = self.line_number()
@@ -1583,6 +1588,10 @@ impl HostObject for FormRow {
         fields_get(&self.fields, self.t, m)
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        let m = match crate::names::member_ru(self.t, m) {
+            Some(n) if own_index(m).is_none() => fields_member(&self.fields, n).unwrap_or(m),
+            _ => m,
+        };
         let name = own_index(m).and_then(|i| self.fields.name_at(i));
         let v = match name {
             Some(n) => self.typed(ex, &n, v)?,
@@ -2466,12 +2475,46 @@ fn refill_value_list(ex: &mut Execution, dst: &Value, src: &Value) -> Result<(),
     Ok(())
 }
 
+fn lines_kept(
+    ex: &mut Execution,
+    section: &Value,
+    c: &FormColl,
+) -> Result<Option<usize>, Exception> {
+    let Value::Object(o) = section else {
+        return Ok(None);
+    };
+    let lines = rows_of(ex, o)?;
+    if lines.len() > c.len() {
+        return Ok(None);
+    }
+    for (line, row) in lines.iter().zip(c.rows()) {
+        for (name, now) in row.fields.snapshot() {
+            if matches!(line, Value::Object(l) if l.find_member(&name).is_none()) {
+                continue;
+            }
+            let same = ex
+                .get_member(line, &name)
+                .is_ok_and(|was| was.type_id() == now.type_id() && bsl_vm::ops::equal(&was, &now));
+            if !same {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(lines.len()))
+}
+
 fn refill_section(ex: &mut Execution, section: &Value, c: &ObjRef) -> Result<(), Exception> {
     let Some(c) = c.as_any().downcast_ref::<FormColl>() else {
         return Ok(());
     };
-    ex.call_method(section, "Очистить", &mut [], false)?;
-    for i in 0..c.len() {
+    let kept = match c.changes().full {
+        true => None,
+        false => lines_kept(ex, section, c)?,
+    };
+    if kept.is_none() {
+        ex.call_method(section, "Очистить", &mut [], false)?;
+    }
+    for i in kept.unwrap_or(0)..c.len() {
         let Some(row) = c.row(i) else { continue };
         let r = ex.call_method(section, "Добавить", &mut [], true)?;
         let fields: Vec<(String, Value)> = row.fields.0.borrow().clone();

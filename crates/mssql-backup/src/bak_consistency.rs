@@ -15,7 +15,7 @@ use crate::{
     media::{BackupHeader, LogRegion, Lsn},
 };
 
-pub const KNOWN_MAJOR_VERSIONS: [u8; 3] = [12, 16, 17];
+pub const KNOWN_MAJOR_VERSIONS: [u8; 4] = [12, 15, 16, 17];
 const FIRST_FILE: u16 = 1;
 const EXTENT_PAGES: u32 = 8;
 pub const MAX_FRAME_PAGES: usize = 1 << 20;
@@ -578,7 +578,7 @@ impl fmt::Display for Refusal {
             )?,
             Reason::UnknownSoftwareVersion { major, minor, build } => write!(
                 f,
-                "the backup was made by SQL Server {major}.{minor} (build {build}); the check of the transaction log was verified on SQL Server 2014 (12), 2022 (16) and 2025 (17) only (the log was not read)"
+                "the backup was made by SQL Server {major}.{minor} (build {build}); the check of the transaction log was verified on SQL Server 2014 (12), 2019 (15), 2022 (16) and 2025 (17) only (the log was not read)"
             )?,
             Reason::FlaggedDamaged => f.write_str(
                 "the server flagged the backup as made from a damaged database (the log was not read)",
@@ -733,6 +733,8 @@ struct Rules<'a> {
     frames: BTreeMap<(u16, u32), Frame>,
     before_first_lsn: bool,
     first: Lsn,
+    checkpoint: Lsn,
+    last: Lsn,
     replayed: bool,
     first_is_begin_ckpt: bool,
     before_pages: BTreeMap<(u16, u32), Lsn>,
@@ -770,7 +772,7 @@ impl<'a> Rules<'a> {
         footprint: &'a Footprint,
         frames: BTreeMap<(u16, u32), Frame>,
         before_first_lsn: bool,
-        first: Lsn,
+        (first, checkpoint, last): (Lsn, Lsn, Lsn),
         replayed: bool,
     ) -> Rules<'a> {
         Rules {
@@ -787,6 +789,8 @@ impl<'a> Rules<'a> {
             frames,
             before_first_lsn,
             first,
+            checkpoint,
+            last,
             replayed,
             first_is_begin_ckpt: false,
             before_pages: BTreeMap::new(),
@@ -831,8 +835,8 @@ impl<'a> Rules<'a> {
                 if let Some(detail) = page.detail {
                     frame.identified |= detail.previous_page_lsn == frame.header;
                 }
-                frame.identified |=
-                    record.operation == Operation::FormatPage && record.lsn > frame.header;
+                frame.identified |= record.operation == Operation::FormatPage
+                    && (record.lsn > frame.header || frame.header > self.last);
             }
         }
     }
@@ -900,8 +904,9 @@ impl<'a> Rules<'a> {
             self.first_is_begin_ckpt = operation == BeginCkpt;
         }
         if record.lsn >= self.first
-            && self.facts.checkpoint_min_recovery.is_none()
             && let Some(lsn) = end_checkpoint_min_recovery(record)
+            && (self.facts.checkpoint_min_recovery.is_none()
+                || self.replayed && lsn == self.checkpoint)
         {
             self.facts.checkpoint_min_recovery = Some(lsn);
         }
@@ -910,6 +915,9 @@ impl<'a> Rules<'a> {
             self.name_frame(record);
         }
         *self.facts.operations.entry(operation).or_insert(0) += 1;
+        if record.context == Context::CtrAborted {
+            self.idle_possible = false;
+        }
         if self.idle_possible {
             self.sequence.push(operation);
             if self.sequence.len() > 3 {
@@ -1194,7 +1202,7 @@ pub fn check_pages_with_rules<R: Read + Seek>(
         footprint,
         frames,
         window_rules.before_first_lsn,
-        header.first_lsn,
+        (header.first_lsn, header.checkpoint_lsn, header.last_lsn),
         window_rules.replayed,
     );
     let end = if window_rules.end_at_file_end {

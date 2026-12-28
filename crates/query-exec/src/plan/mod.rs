@@ -1,4 +1,5 @@
 mod access;
+pub(crate) mod balance;
 mod joins;
 mod listed;
 mod temp;
@@ -7,10 +8,11 @@ use std::fmt::Write as _;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use ibschema::names::StdField;
 use ibschema::storage::{FieldId, IndexId, StorageMap, TableId};
 use query_ir::{AggL, ExecError, PExpr, StmtL};
 use query_syntax::Func;
-use query_syntax::ast::JoinKind;
+use query_syntax::ast::{CmpOp, JoinKind};
 
 use crate::ops::{
     BoxOp, DefaultIfEmpty, Distinct, Empty, Filter, HashAggregate, HashJoin, HierarchyClosure,
@@ -42,6 +44,13 @@ pub enum Force {
 pub enum ClosureSeeds {
     Values(Vec<PExpr>),
     Plan(Box<Plan>),
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosurePolicy {
+    pub table: ibschema::storage::TableId,
+    pub allowed: bool,
+    pub visible: Vec<Plan>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +119,7 @@ pub enum Plan {
     RegisterRows {
         chart: Option<Box<Plan>>,
         step: Box<query_ir::lower::RegisterRowsL>,
+        totals: bool,
         #[doc(hidden)]
         observation: Option<crate::observe::RegisterObservation>,
     },
@@ -185,6 +195,17 @@ pub enum Plan {
         parent: u16,
         keys: Vec<(PExpr, bool)>,
     },
+    FromTotals {
+        fast: Box<Plan>,
+        plain: Box<Plan>,
+    },
+    OneGroup {
+        row: Box<Plan>,
+        input: Box<Plan>,
+        values: Vec<PExpr>,
+        on: PExpr,
+        plain: Box<Plan>,
+    },
     Portion {
         fast: Box<Plan>,
         slow: Box<Plan>,
@@ -194,6 +215,7 @@ pub enum Plan {
     HierarchyClosure {
         tables: Vec<query_ir::HierTable>,
         seeds: ClosureSeeds,
+        policies: Vec<ClosurePolicy>,
         index: bool,
     },
     NestedLoopJoin {
@@ -352,6 +374,49 @@ pub(crate) struct Planner<'m> {
 }
 
 impl Planner<'_> {
+    fn own_reference(
+        &self,
+        input: &query_ir::RelL,
+        exprs: &[PExpr],
+        pending: Vec<PExpr>,
+    ) -> (Vec<PExpr>, Vec<PExpr>) {
+        if self.opts.force == Some(Force::Written) {
+            return (Vec::new(), pending);
+        }
+        if !role_signal(exprs) {
+            return (Vec::new(), pending);
+        }
+        let of_input = |e: &PExpr| {
+            let PExpr::Compare(CmpOp::Eq, l, r) = e else {
+                return None;
+            };
+            let (col, value) = match (&**l, &**r) {
+                (PExpr::Col(c), v) | (v, PExpr::Col(c)) if access::eq_const(v) => (*c, v),
+                _ => return None,
+            };
+            let PExpr::Col(at) = exprs.get(usize::from(col))? else {
+                return None;
+            };
+            let (table, field) = scanned(input, *at)?;
+            let id = self.map.try_table(table)?.field_by_std(StdField::Id)?;
+            (field == id).then(|| {
+                PExpr::Compare(
+                    CmpOp::Eq,
+                    Box::new(PExpr::Col(*at)),
+                    Box::new(value.clone()),
+                )
+            })
+        };
+        let (mut below, mut above) = (Vec::new(), Vec::new());
+        for e in pending {
+            match of_input(&e) {
+                Some(moved) => below.push(moved),
+                None => above.push(e),
+            }
+        }
+        (below, above)
+    }
+
     fn rel(&self, r: &query_ir::RelL, rep: bool, pending: Vec<PExpr>) -> Result<Plan, ExecError> {
         use query_ir::RelL as R;
         Ok(match r {
@@ -391,6 +456,7 @@ impl Planner<'_> {
                     step: Box::new(crate::accounting_inputs::clone_register_step_without_chart(
                         step,
                     )),
+                    totals: false,
                     observation: None,
                 },
                 pending,
@@ -412,7 +478,10 @@ impl Planner<'_> {
             R::Filter { input, pred } => {
                 let mut p = pending;
                 conjuncts(pred, &mut p);
-                self.rel(input, rep, p)?
+                match self.one_balance(input, &p)? {
+                    Some(plan) => plan,
+                    None => self.rel(input, rep, p)?,
+                }
             }
             R::Join {
                 kind,
@@ -422,13 +491,16 @@ impl Planner<'_> {
                 eq,
                 by_id,
             } => self.join(*kind, l, r, on, eq, *by_id, rep, pending)?,
-            R::Project { input, exprs } => wrap(
-                Plan::Project {
-                    input: Box::new(self.rel(input, rep, Vec::new())?),
-                    exprs: exprs.clone(),
-                },
-                pending,
-            ),
+            R::Project { input, exprs } => {
+                let (below, above) = self.own_reference(input, exprs, pending);
+                wrap(
+                    Plan::Project {
+                        input: Box::new(self.rel(input, rep, below)?),
+                        exprs: exprs.clone(),
+                    },
+                    above,
+                )
+            }
             R::Aggregate {
                 input,
                 keys,
@@ -514,17 +586,33 @@ impl Planner<'_> {
                 correlated: *correlated,
                 id: SubqueryId::next(),
             },
-            R::HierarchyClosure { tables, seeds } => {
+            R::HierarchyClosure {
+                tables,
+                seeds,
+                policies,
+            } => {
                 let seeds = match seeds {
                     query_ir::HierSeeds::Values(v) => ClosureSeeds::Values(v.clone()),
                     query_ir::HierSeeds::Rel(r) => {
                         ClosureSeeds::Plan(Box::new(self.rel(r, false, Vec::new())?))
                     }
                 };
+                let mut closed = Vec::with_capacity(policies.len());
+                for p in policies {
+                    let visible = (p.visible.iter())
+                        .map(|r| self.rel(r, false, Vec::new()))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    closed.push(ClosurePolicy {
+                        table: p.table,
+                        allowed: p.allowed,
+                        visible,
+                    });
+                }
                 wrap(
                     Plan::HierarchyClosure {
                         tables: tables.clone(),
                         seeds,
+                        policies: closed,
                         index: self.use_index(),
                     },
                     pending,
@@ -557,6 +645,37 @@ impl Planner<'_> {
             Some(i) => i.logical.clone(),
             None => format!("table#{}", t.0),
         }
+    }
+}
+
+fn role_signal(exprs: &[PExpr]) -> bool {
+    let is = |e: &PExpr, v: bool| matches!(e, PExpr::Lit(query_ir::QValue::Bool(b)) if *b == v);
+    let Some((
+        PExpr::Case {
+            operand: None,
+            whens,
+            else_: Some(no),
+        },
+        row,
+    )) = exprs.split_last()
+    else {
+        return false;
+    };
+    matches!(whens.as_slice(), [(_, yes)] if is(yes, true))
+        && is(no, false)
+        && (row.iter().zip(0u16..)).all(|(e, at)| matches!(e, PExpr::Col(c) if *c == at))
+}
+
+fn scanned(r: &query_ir::RelL, col: u16) -> Option<(TableId, FieldId)> {
+    use query_ir::RelL as R;
+    match r {
+        R::Scan { table, fields } => Some((*table, *fields.get(usize::from(col))?)),
+        R::Filter { input, .. } => scanned(input, col),
+        R::Project { input, exprs } => match exprs.get(usize::from(col))? {
+            PExpr::Col(c) => scanned(input, *c),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -969,7 +1088,6 @@ fn sorted_table_spec(p: &Plan) -> Option<crate::ops::sorted_table::SortedSpec> {
     use query_ir::ir::raw_layout as raw;
     use query_ir::lower::RegisterRowsKindL;
     use query_ir::schema::VtKind;
-    use query_syntax::ast::CmpOp;
 
     fn conjuncts<'p>(e: &'p PExpr, out: &mut Vec<&'p PExpr>) {
         match e {
@@ -1570,6 +1688,7 @@ fn build_with_balance_hash<'a>(
         )),
         Plan::RegisterRows {
             step,
+            totals,
             observation,
             chart,
         } => Box::new(
@@ -1578,7 +1697,8 @@ fn build_with_balance_hash<'a>(
                 observation.clone(),
             )
             .with_chart(chart.as_ref().map(|p| build(p)))
-            .with_order(balance_hash.cloned()),
+            .with_order(balance_hash.cloned())
+            .with_totals(*totals),
         ),
         Plan::TempIndexRange {
             table,
@@ -1706,6 +1826,24 @@ fn build_with_balance_hash<'a>(
             build(input),
             tree_sort_keys(input, keys).unwrap_or_else(|| keys.clone()),
         )),
+        Plan::FromTotals { fast, plain } => Box::new(crate::ops::from_totals::FromTotals::new(
+            build(fast),
+            build(plain),
+            crate::vt_cache::key_below(plain),
+        )),
+        Plan::OneGroup {
+            row,
+            input,
+            values,
+            on,
+            plain,
+        } => Box::new(crate::ops::one_group::OneGroup::new(
+            build(row),
+            build(input),
+            values.clone(),
+            on.clone(),
+            build(plain),
+        )),
         Plan::Portion {
             fast,
             slow,
@@ -1760,15 +1898,21 @@ fn build_with_balance_hash<'a>(
         Plan::HierarchyClosure {
             tables,
             seeds,
+            policies,
             index,
-        } => Box::new(HierarchyClosure::new(
-            tables.clone(),
-            *index,
-            match seeds {
+        } => {
+            let seeds = match seeds {
                 ClosureSeeds::Values(v) => crate::ops::hier::Seeds::Values(v.clone()),
                 ClosureSeeds::Plan(p) => crate::ops::hier::Seeds::Rel(Some(build(p))),
-            },
-        )),
+            };
+            let policies = (policies.iter())
+                .map(|p| {
+                    let visible = p.visible.iter().map(build).collect();
+                    crate::ops::hier::Policy::new(p.table, p.allowed, visible)
+                })
+                .collect();
+            Box::new(HierarchyClosure::new(tables.clone(), *index, seeds).restricted(policies))
+        }
         Plan::Hierarchy {
             input,
             id,
@@ -1951,9 +2095,15 @@ impl Plan {
                 kids = vec![input];
                 "running-balance".to_string()
             }
-            Plan::RegisterRows { step, chart, .. } => {
+            Plan::RegisterRows {
+                step,
+                chart,
+                totals,
+                ..
+            } => {
                 kids = chart.iter().map(|r| &**r).collect();
-                format!("register-rows {:?}", step.kind)
+                let source = if *totals { " from totals" } else { "" };
+                format!("register-rows {:?}{source}", step.kind)
             }
             Plan::TempIndexRange {
                 name, index_name, ..
@@ -2033,6 +2183,14 @@ impl Plan {
                 kids = vec![input];
                 "sort".to_string()
             }
+            Plan::FromTotals { fast, .. } => {
+                kids = vec![fast];
+                "balance in any order".to_string()
+            }
+            Plan::OneGroup { row, input, .. } => {
+                kids = vec![row, input];
+                "one-group by the row".to_string()
+            }
             Plan::Portion { fast, n, .. } => {
                 kids = vec![fast];
                 format!("portion {n}")
@@ -2067,12 +2225,24 @@ impl Plan {
                 kids = vec![input];
                 "hierarchy-order".to_string()
             }
-            Plan::HierarchyClosure { tables, seeds, .. } => {
-                kids = match seeds {
+            Plan::HierarchyClosure {
+                tables,
+                seeds,
+                policies,
+                ..
+            } => {
+                let mut inputs: Vec<&Plan> = match seeds {
                     ClosureSeeds::Values(_) => Vec::new(),
                     ClosureSeeds::Plan(p) => vec![p],
                 };
-                format!("hierarchy-closure {} table(s)", tables.len())
+                inputs.extend(policies.iter().flat_map(|p| &p.visible));
+                kids = inputs;
+                let restricted = if policies.is_empty() {
+                    ""
+                } else {
+                    " restricted"
+                };
+                format!("hierarchy-closure {} table(s){restricted}", tables.len())
             }
             Plan::NestedLoopJoin { kind, l, r, .. } => {
                 kids = vec![l, r];

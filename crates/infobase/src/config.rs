@@ -13,13 +13,80 @@ use v8cont::V8Time;
 
 mod managed;
 pub mod metered;
+pub mod updates;
 pub use managed::ManagedConfigTxnSource;
 pub use metered::{MeteredConfigSource, OpenLease};
 
 pub struct ConfigSource {
     index: FolderIndex,
+    entries: Entries,
+}
+
+struct Entries {
     metas: Vec<EntryMeta>,
+    files: Vec<usize>,
     by_name: HashMap<String, usize>,
+}
+
+impl Entries {
+    fn stored(files: &[FolderEntry], table: &str) -> Result<Self> {
+        let (metas, by_name) = entry_metas(files, table)?;
+        Ok(Self {
+            files: (0..metas.len()).collect(),
+            metas,
+            by_name,
+        })
+    }
+
+    fn read(
+        files: &[FolderEntry],
+        table: &str,
+        data: impl Fn(usize) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let stored = Self::stored(files, table)?;
+        if !updates::is_config(table) || !stored.by_name.contains_key(updates::MARKER_NAME) {
+            return Ok(stored);
+        }
+        let described: Vec<updates::Entry<'_>> = files
+            .iter()
+            .map(|file| {
+                let size = file.data_size.to_string().parse().unwrap_or(u64::MAX);
+                updates::Entry {
+                    name: &file.name,
+                    parts: updates::parts_of(size),
+                    stored_size: size,
+                }
+            })
+            .collect();
+        let Some(updated) = updates::updated(&described, &mut |at| data(at))? else {
+            return Ok(stored);
+        };
+        let mut out = Self {
+            metas: Vec::with_capacity(updated.len()),
+            files: Vec::with_capacity(updated.len()),
+            by_name: HashMap::with_capacity(updated.len()),
+        };
+        for file in updated {
+            let (Some(meta), Some(copy)) =
+                (stored.metas.get(file.meta), stored.metas.get(file.data))
+            else {
+                return Err(Error::InconsistentStatic("a file of a dynamic update"));
+            };
+            let mut meta = meta.clone();
+            meta.mtime = copy.mtime;
+            if let Some(name) = file.name {
+                meta.name = name;
+            }
+            out.by_name.insert(meta.name.clone(), out.metas.len());
+            out.metas.push(meta);
+            out.files.push(file.data);
+        }
+        Ok(out)
+    }
+
+    fn file(&self, name: &str) -> Option<usize> {
+        self.files.get(*self.by_name.get(name)?).copied()
+    }
 }
 
 pub fn v8time_of(d: &DateTime) -> V8Time {
@@ -67,19 +134,25 @@ fn entry_metas(
 
 pub struct ConfigTxnSource<'a> {
     index: FolderTxnIndex<'a>,
-    metas: Vec<EntryMeta>,
-    by_name: HashMap<String, usize>,
+    entries: Entries,
 }
 
 impl<'a> ConfigTxnSource<'a> {
     pub fn read(txn: &'a ReadTxn, table: &str) -> Result<Self> {
         let index = FolderTxnIndex::read(txn, table)?;
-        let (metas, by_name) = entry_metas(&index.entries, table)?;
-        Ok(Self {
-            index,
-            metas,
-            by_name,
-        })
+        let entries = Entries::read(&index.entries, table, |at| index.data(at))?;
+        Ok(Self { index, entries })
+    }
+
+    pub(crate) fn read_or_stored(txn: &'a ReadTxn, table: &str) -> Result<(Self, Option<String>)> {
+        match Self::read(txn, table) {
+            Err(Error::DynamicUpdate(why)) => {
+                let index = FolderTxnIndex::read(txn, table)?;
+                let entries = Entries::stored(&index.entries, table)?;
+                Ok((Self { index, entries }, Some(why)))
+            }
+            other => other.map(|source| (source, None)),
+        }
     }
 
     pub fn read_bounded(
@@ -89,26 +162,22 @@ impl<'a> ConfigTxnSource<'a> {
         max_name: usize,
     ) -> Result<Self> {
         let index = FolderTxnIndex::read_bounded(txn, table, max_rows, max_name)?;
-        let (metas, by_name) = entry_metas(&index.entries, table)?;
-        Ok(Self {
-            index,
-            metas,
-            by_name,
-        })
+        let entries = Entries::read(&index.entries, table, |at| index.data(at))?;
+        Ok(Self { index, entries })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.metas.is_empty()
+        self.entries.metas.is_empty()
     }
 }
 
 impl EntrySource for ConfigTxnSource<'_> {
     fn list(&self) -> mdconf::Result<Vec<EntryMeta>> {
-        Ok(self.metas.clone())
+        Ok(self.entries.metas.clone())
     }
 
     fn stored(&self, name: &str) -> mdconf::Result<Option<Vec<u8>>> {
-        let Some(&i) = self.by_name.get(name) else {
+        let Some(i) = self.entries.file(name) else {
             return Ok(None);
         };
         self.index
@@ -118,7 +187,7 @@ impl EntrySource for ConfigTxnSource<'_> {
     }
 
     fn stored_len(&self, name: &str) -> mdconf::Result<Option<u64>> {
-        let Some(&i) = self.by_name.get(name) else {
+        let Some(i) = self.entries.file(name) else {
             return Ok(None);
         };
         self.index.data_len(i).map(Some).map_err(|_| {
@@ -127,7 +196,7 @@ impl EntrySource for ConfigTxnSource<'_> {
     }
 
     fn stored_bounded(&self, name: &str, limit: usize) -> mdconf::Result<Option<Vec<u8>>> {
-        let Some(&i) = self.by_name.get(name) else {
+        let Some(i) = self.entries.file(name) else {
             return Ok(None);
         };
         self.index
@@ -145,25 +214,27 @@ pub fn load_configuration_in(txn: &ReadTxn, table: &str) -> Result<Option<Config
 impl ConfigSource {
     pub fn read(ib: &RawIb, table: &str) -> Result<ConfigSource> {
         let index = ib.folder_index(table)?;
-        let (metas, by_name) = entry_metas(&index.entries, table)?;
-        Ok(ConfigSource {
-            index,
-            metas,
-            by_name,
-        })
+        let entries = Entries::read(&index.entries, table, |at| index.data(at))?;
+        Ok(ConfigSource { index, entries })
+    }
+
+    pub fn read_stored(ib: &RawIb, table: &str) -> Result<ConfigSource> {
+        let index = ib.folder_index(table)?;
+        let entries = Entries::stored(&index.entries, table)?;
+        Ok(ConfigSource { index, entries })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.metas.is_empty()
+        self.entries.metas.is_empty()
     }
 }
 
 impl EntrySource for ConfigSource {
     fn list(&self) -> mdconf::Result<Vec<EntryMeta>> {
-        Ok(self.metas.clone())
+        Ok(self.entries.metas.clone())
     }
     fn stored(&self, name: &str) -> mdconf::Result<Option<Vec<u8>>> {
-        let Some(&i) = self.by_name.get(name) else {
+        let Some(i) = self.entries.file(name) else {
             return Ok(None);
         };
         self.index
@@ -172,7 +243,7 @@ impl EntrySource for ConfigSource {
             .map_err(|e| mdconf::Error::Io(std::io::Error::other(format!("{name}: {e}"))))
     }
     fn stored_bounded(&self, name: &str, limit: usize) -> mdconf::Result<Option<Vec<u8>>> {
-        let Some(&i) = self.by_name.get(name) else {
+        let Some(i) = self.entries.file(name) else {
             return Ok(None);
         };
         self.index
@@ -200,7 +271,7 @@ pub fn load_configuration_restoring(
     profile: LoadProfile,
     restore: Option<std::sync::Arc<dyn mdconf::ModuleRestorer>>,
 ) -> Result<Option<Configuration>> {
-    load_configuration_with(ib, table, profile, false, restore)
+    load_configuration_with(ib, table, profile, false, restore, &mut 0)
 }
 
 pub(crate) fn load_configuration_with(
@@ -209,8 +280,30 @@ pub(crate) fn load_configuration_with(
     profile: LoadProfile,
     lazy_templates: bool,
     restore: Option<std::sync::Arc<dyn mdconf::ModuleRestorer>>,
+    unlisted: &mut usize,
 ) -> Result<Option<Configuration>> {
     let src = ConfigSource::read(ib, table)?;
+    *unlisted = updates::unlisted(
+        src.entries.metas.iter().map(|meta| meta.name.as_str()),
+        &mut |name| src.stored(name).map_err(Error::Config),
+    )?;
+    load_source_with(
+        &src,
+        src.is_empty(),
+        table,
+        profile,
+        lazy_templates,
+        restore,
+    )
+}
+
+pub(crate) fn load_configuration_stored(
+    ib: &RawIb,
+    table: &str,
+    profile: LoadProfile,
+) -> Result<Option<Configuration>> {
+    let (lazy_templates, restore) = (false, None);
+    let src = ConfigSource::read_stored(ib, table)?;
     load_source_with(
         &src,
         src.is_empty(),
@@ -246,6 +339,8 @@ fn load_source_with(
         profile,
         extra_stages,
         restore_modules: restore,
+        check_form_translation: !lazy_templates,
+        peek_helps: lazy_templates,
         ..LoadOptions::default()
     };
     let cfg = Configuration::load(src, &opts).map_err(|source| Error::ConfigTable {

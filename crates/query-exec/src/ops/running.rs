@@ -20,7 +20,7 @@ fn boundary(v: &QValue) -> Option<Boundary> {
         }),
         QValue::PointInTime(m) if m.date != BslDate::EMPTY => Some(Boundary {
             date: m.date,
-            recorder: m.reference,
+            recorder: m.recorder(),
         }),
         QValue::Boundary(b) => boundary(&b.point),
         _ => None,

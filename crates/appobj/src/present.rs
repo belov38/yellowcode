@@ -68,7 +68,18 @@ pub fn ref_presentation(ex: &mut Execution, app: &Application, r: RefValue) -> C
             None => broken(app, r),
         });
     }
-    let row = read_object_row(ex, app, r)?;
+    if crate::rights::reads_under_rights(ex)
+        && let Ok((crate::rights::DataRead::Denied, _)) =
+            crate::rights::data_read_conditions(ex, app, def.md)
+    {
+        return Ok(broken(app, r));
+    }
+    let row = match read_object_row(ex, app, r) {
+        Err(CallError::Host(e)) if crate::select::is_record_denied(&e) => {
+            return Ok(broken(app, r));
+        }
+        row => row?,
+    };
     if !row.found {
         return Ok(broken(app, r));
     }
@@ -115,6 +126,31 @@ fn broken(app: &Application, r: RefValue) -> Str {
         .and_then(|s| s.ref_number)
         .unwrap_or(0);
     Str::from(broken_ref_text(no, &r.id).as_str())
+}
+
+pub fn hidden_in_a_list(ex: &mut Execution, v: &Value) -> Option<Str> {
+    use crate::rights::{DataRead, data_read_conditions};
+    if !crate::rights::reads_under_rights(ex) {
+        return None;
+    }
+    let r = crate::values::refs::as_ref(v).filter(|r| !r.is_empty())?;
+    let app = crate::values::refs::app_of(v)?;
+    let def = app.model().obj(r.obj);
+    if def.kind == ObjKind::Enum {
+        return None;
+    }
+    let hidden = match data_read_conditions(ex, &app, def.md) {
+        Ok((DataRead::Denied, _)) => true,
+        Ok((DataRead::Allowed, conditions)) => {
+            !conditions.is_empty()
+                && matches!(
+                    read_object_row(ex, &app, r),
+                    Err(CallError::Host(e)) if crate::select::is_record_denied(&e)
+                )
+        }
+        Err(_) => false,
+    };
+    hidden.then(|| broken(&app, r))
 }
 
 pub fn stops(e: &bsl_vm::Exception) -> bool {

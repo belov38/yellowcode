@@ -715,6 +715,9 @@ fn write_item(
     if fc.strict_source() {
         order = super::code_order::with_tooltip_color(ctx, super::code_order::reorder(ctx, order));
     }
+    if it.opt.iter().any(|(name, _)| *name == "UserVisible") {
+        order = super::code_order::with_user_visible(ctx, order);
+    }
     for el in order {
         if fc.raised() {
             return;

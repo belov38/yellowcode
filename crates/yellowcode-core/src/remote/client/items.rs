@@ -2573,13 +2573,32 @@ impl ListRow {
             .and_then(|b| b.borrow().frm(self.form).list_row(self.table, &self.key))
             .unwrap_or_default()
     }
+
+    fn is_hidden(&self, name: &str) -> bool {
+        self.bridge.upgrade().is_some_and(|b| {
+            b.borrow()
+                .frm(self.form)
+                .list_field_is_hidden(self.table, name)
+        })
+    }
+
+    fn not_read(&self, ex: &mut Execution, name: &str) -> Exception {
+        stop(
+            ex,
+            &format!(
+                "Элементы.{}.ТекущиеДанные.{name}: the row of the dynamic list is not in the portion the form opened with (not read on this client)",
+                self.name
+            ),
+            false,
+        )
+    }
 }
 
 const LIST_KEY: MemberId = MemberId(u32::MAX - 1);
 
 impl HostObject for ListRow {
     fn type_id(&self) -> TypeId {
-        self.types.coll.row
+        TypeId::of_catalog(self.types.coll.structure)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -2595,24 +2614,16 @@ impl HostObject for ListRow {
             .iter()
             .position(|(ru, en, _)| fold_name(ru) == n || fold_name(en) == n)
         {
-            return Ok(Some(MemberId(u32::try_from(i).unwrap_or(u32::MAX))));
+            let hidden = !matches!(&*n, "ссылка" | "ref") && self.is_hidden(name);
+            return Ok((!hidden).then(|| collections::own(i)));
         }
         if matches!(&*n, "ссылка" | "ref") {
             return Ok(Some(LIST_KEY));
         }
-        Err(stop(
-            ex,
-            &format!(
-                "Элементы.{}.ТекущиеДанные.{name}: {}",
-                self.name,
-                if fields.is_empty() {
-                    "the row of the dynamic list is not in the portion the form opened with (not read on this client)"
-                } else {
-                    "no such field of the rows of the dynamic list"
-                }
-            ),
-            false,
-        ))
+        if fields.is_empty() {
+            return Err(self.not_read(ex, name));
+        }
+        Ok(None)
     }
     fn member_kind(&self, _m: MemberId) -> Option<MemberKind> {
         Some(MemberKind::Property {
@@ -2630,8 +2641,13 @@ impl HostObject for ListRow {
                 self.types,
             ));
         }
-        match self.fields().get(m.0 as usize) {
-            Some((_, _, Some(v))) => Ok(row_value(ex, v, self.types)),
+        let fields = self.fields();
+        let at = collections::own_index(m).or_else(|| {
+            let name = fold_name(collections::platform_member(self.types.coll.structure, m)?);
+            fields.iter().position(|(ru, _, _)| fold_name(ru) == name)
+        });
+        match at.and_then(|i| fields.into_iter().nth(i)) {
+            Some((_, _, Some(v))) => Ok(row_value(ex, &v, self.types)),
             Some((ru, _, None)) => Err(CallError::Exc(stop(
                 ex,
                 &format!(
@@ -2640,7 +2656,7 @@ impl HostObject for ListRow {
                 ),
                 false,
             ))),
-            None => Err(HostError::text("Нет поля", "No field").into()),
+            None => Err(collections::no_field(ex, self.types.coll.structure, m)),
         }
     }
     fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
@@ -2650,8 +2666,28 @@ impl HostObject for ListRow {
         )
         .into())
     }
-    fn call(&self, ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
-        Err(refuse(ex, "a method of a row of a dynamic list"))
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        if !collections::is_member(self.types.coll.structure, m, "свойство") {
+            return Err(refuse(ex, "a method of a row of a dynamic list"));
+        }
+        let key = collections::property_key(ex, args)?;
+        let fields = self.fields();
+        if fields.is_empty() {
+            return Err(CallError::Exc(self.not_read(ex, "Свойство")));
+        }
+        let at = key.map(|k| fold_name(&k).to_string()).and_then(|k| {
+            let reference = k == "ссылка";
+            fields
+                .iter()
+                .position(|(ru, _, _)| *fold_name(ru) == *k && (reference || !self.is_hidden(ru)))
+                .map(collections::own)
+                .or(reference.then_some(LIST_KEY))
+        });
+        let found = match at {
+            Some(at) => Some(self.get(ex, at)?),
+            None => None,
+        };
+        collections::property_answer(ex, args, found)
     }
 }
 
