@@ -1433,6 +1433,8 @@ fn show(v: &Value, inner: bool, pres: Option<&Shown>) -> String {
         Value::Picture(name) => format!("picture:{name}"),
         Value::ErrorInfo(x) => format!("error_info:{x:?}"),
         Value::ValueStorage(text) => format!("storage:{text}"),
+        Value::Type(t) => format!("type:{t}"),
+        Value::TypeDescription { description, sets } => format!("types:{description:?}{sets:?}"),
         Value::SysEnum(t, name) => format!("sysenum:{t}.{name}"),
         Value::Ui { local, attrs, text } => format!("ui:{local}{attrs:?}{text:?}"),
         Value::Array(a) => format!(

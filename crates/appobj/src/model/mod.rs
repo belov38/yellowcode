@@ -67,6 +67,7 @@ pub struct TabDef {
     pub md: Uuid16,
     pub name: String,
     pub synonym: LocalString,
+    pub usage: Usage,
     pub fields: Vec<FieldDef>,
 }
 
@@ -118,6 +119,7 @@ pub struct AppModel {
     pub diagnostics: Vec<String>,
     pub unknown_words: Vec<String>,
     by_uuid: HashMap<Uuid16, ObjId>,
+    tops: HashMap<Uuid16, usize>,
     by_name: HashMap<(ObjKind, String), ObjId>,
     common_by_name: HashMap<String, usize>,
     param_by_name: HashMap<String, usize>,
@@ -272,6 +274,15 @@ fn numerator_of<'a>(cfg: &'a Configuration, r: &MdRef) -> Option<&'a MdObject> {
         })
 }
 
+fn with_nested(top: &MdObject) -> impl Iterator<Item = &MdObject> {
+    let mut stack = vec![top];
+    std::iter::from_fn(move || {
+        let o = stack.pop()?;
+        stack.extend(o.subsystems.iter().rev());
+        Some(o)
+    })
+}
+
 impl AppModel {
     pub fn build(config: Arc<Configuration>) -> crate::error::Result<AppModel> {
         let cfg: &Configuration = &config;
@@ -301,6 +312,12 @@ impl AppModel {
                     .map(|o| (k, o)),
             );
             kind_ranges.push(start..src.len());
+        }
+        let mut tops = HashMap::new();
+        for (at, top) in config.objects.iter().enumerate() {
+            for o in with_nested(top) {
+                tops.entry(o.id).or_insert(at);
+            }
         }
         let mut by_uuid = HashMap::new();
         let mut by_name = HashMap::new();
@@ -435,6 +452,8 @@ impl AppModel {
                             md: c.id,
                             name: c.name.clone(),
                             synonym: c.synonym.clone(),
+                            usage: text(&c.props, "Use")
+                                .map_or(Usage::ForItem, |t| parse_usage(&t)),
                             fields: tf,
                         });
                     }
@@ -659,6 +678,7 @@ impl AppModel {
             diagnostics,
             unknown_words,
             by_uuid,
+            tops,
             by_name,
             common_by_name,
             param_by_name,
@@ -674,6 +694,11 @@ impl AppModel {
 
     pub fn by_uuid(&self, md: Uuid16) -> Option<ObjId> {
         self.by_uuid.get(&md).copied()
+    }
+
+    pub fn object_of(&self, md: Uuid16) -> Option<&MdObject> {
+        let top = self.config.objects.get(*self.tops.get(&md)?)?;
+        with_nested(top).find(|o| o.id == md)
     }
 
     pub fn find(&self, kind: ObjKind, name: &str) -> Option<ObjId> {

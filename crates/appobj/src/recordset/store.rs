@@ -4,6 +4,7 @@ use super::{Column, RecordSet, SetCore, Source, column_type};
 use crate::Application;
 use crate::errors::{self, keys};
 use crate::events::{self, Event, Owner, Param};
+use crate::fo_version::Area;
 use crate::meta::{arg_value, type_mismatch};
 use crate::model::{FieldDef, FieldRole, InfoRegWriteMode, Periodicity, StdAttr};
 use crate::read_budget as budget;
@@ -28,7 +29,7 @@ struct Plan<'a> {
     table: TableId,
     ti: &'a TableInfo,
     fields: Vec<FieldId>,
-    index: IndexId,
+    index: Option<IndexId>,
     dims: Vec<usize>,
     area_prefix: bool,
     periodic: bool,
@@ -123,15 +124,31 @@ impl<'a> Plan<'a> {
                 .and_then(|c| core.field(c))
                 .is_some_and(|f| f.std == Some(StdAttr::Period))
         });
+        if dims.is_empty() {
+            return Ok(Plan {
+                core,
+                app,
+                cols,
+                table: st.main,
+                ti,
+                fields,
+                index: None,
+                key: separated_cols,
+                dims,
+                area_prefix: false,
+                periodic,
+                by_second,
+                by_recorder: None,
+            });
+        }
         let dim_fields: Vec<FieldId> = dims
             .iter()
             .filter_map(|i| fields.get(*i).copied())
             .collect();
-        let found = ti.indexes.iter().enumerate().find(|(_, ix)| {
-            ix.unique
-                && !dim_fields.is_empty()
-                && ix.fields.get(ix.prefix..) == Some(dim_fields.as_slice())
-        });
+        let found =
+            ti.indexes.iter().enumerate().find(|(_, ix)| {
+                ix.unique && ix.fields.get(ix.prefix..) == Some(dim_fields.as_slice())
+            });
         let Some((pos, ix)) = found else {
             return Err(refuse("нет уникального индекса измерений"));
         };
@@ -153,7 +170,9 @@ impl<'a> Plan<'a> {
             table: st.main,
             ti,
             fields,
-            index: IndexId::Named(u16::try_from(pos).map_err(|_| internal("index number"))?),
+            index: Some(IndexId::Named(
+                u16::try_from(pos).map_err(|_| internal("index number"))?,
+            )),
             key,
             dims,
             area_prefix,
@@ -220,7 +239,9 @@ impl<'a> Plan<'a> {
             table,
             ti,
             fields,
-            index: IndexId::Named(u16::try_from(pos).map_err(|_| internal("index number"))?),
+            index: Some(IndexId::Named(
+                u16::try_from(pos).map_err(|_| internal("index number"))?,
+            )),
             dims,
             area_prefix: ix.prefix != 0,
             periodic,
@@ -311,12 +332,32 @@ impl<'a> Plan<'a> {
         txn: &'t dyn ibschema::store::ReadTxn,
         key: &[FieldValue],
     ) -> StoreResult<ibschema::store::RowIter<'t>> {
+        let Some(index) = self.index else {
+            let shown: Vec<(usize, FieldValue)> = (self.key.iter().zip(key))
+                .filter_map(|(&col, v)| Some((usize::from(self.fields.get(col)?.0), v.clone())))
+                .collect();
+            return Ok(Box::new(txn.scan(self.table)?.filter(move |item| {
+                match item {
+                    Ok((_, row)) => shown
+                        .iter()
+                        .all(|(at, v)| row.get(*at).is_some_and(|cell| same(cell, v))),
+                    Err(_) => true,
+                }
+            })));
+        };
         let bound = if key.is_empty() {
             Bound::Unbounded
         } else {
             Bound::Included(key)
         };
-        txn.range(self.table, self.index, bound, bound, Direction::Forward)
+        txn.range(self.table, index, bound, bound, Direction::Forward)
+    }
+
+    fn unique_in(&self, txn: &dyn ibschema::store::ReadTxn) -> StoreResult<bool> {
+        match self.index {
+            Some(index) => txn.enforces_unique(self.table, index),
+            None => Ok(false),
+        }
     }
 }
 
@@ -879,6 +920,7 @@ pub(super) fn write(
     }) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
+            txn.note_failure(ex, &e);
             let _ = txn.rollback(&*app);
             Err(e)
         }
@@ -944,6 +986,21 @@ fn steps(
         matches!(mode, Mode::Replace | Mode::Append),
         exchange.loading(),
     )?;
+    if let Some(area) = app.options().area() {
+        let area = area.area(plan.ti).map_err(|e| internal(&e.to_string()))?;
+        let shown = |field: FieldId| {
+            (plan.cols.iter().zip(&plan.fields))
+                .any(|(c, f)| matches!(c.source, Source::Separator(_)) && *f == field)
+        };
+        let mut cells = (plan.ti.separators.iter().zip(&area)).filter(|(s, _)| shown(s.field));
+        if cells.any(|(s, want)| {
+            rows.iter()
+                .filter_map(|r| r.get(usize::from(s.field.0)))
+                .any(|have| !same(have, want))
+        }) {
+            return Err(core.refusal("Записать: разделитель другой области").into());
+        }
+    }
     let scope = plan.filter_scope(&filter, "Записать")?;
     let keys = rows
         .iter()
@@ -991,7 +1048,7 @@ fn steps(
             !exchange.loading() && (mode == Mode::Append || scope.rest.iter().any(strict));
         if matches!(mode, Mode::Replace | Mode::Append)
             && plan.by_recorder.is_none()
-            && !w.enforces_unique(plan.table, plan.index)?
+            && !plan.unique_in(&*w)?
             && let Some(taken) = duplicate_key(plan, &*w, &rows, &keys, &found, in_base)?
         {
             return Ok(taken);
@@ -1122,6 +1179,7 @@ fn steps(
             let rec = records
                 .get(record)
                 .ok_or_else(|| internal("no such record"))?;
+            let line = line.filter(|_| !plan.dims.is_empty());
             return Err(duplicate(ex, plan, rec, line)?.into());
         }
         Ok(Stored::Refused(e)) => return Err(e.into()),
@@ -1140,7 +1198,9 @@ fn steps(
         done.map_err(|e| e.call_error(ex))?;
         reg.done(&nodes);
     }
-    crate::commit_guard::guard(app, txn, core.obj);
+    crate::commit_guard::guard_area(app, txn, core.obj, |separators| {
+        option_area(plan, &records, mode, separators)
+    })?;
     core.modified.set(false);
     if plan.by_recorder.is_some() && mode == Mode::Append {
         set.replace_records(Vec::new());
@@ -1499,6 +1559,26 @@ fn full_filter(plan: &Plan<'_>, filter: &Filter) -> bool {
     plan.by_recorder.is_none()
         && !filter.items.is_empty()
         && filter.items.iter().all(|it| it.used_value().is_some())
+}
+
+fn option_area(
+    plan: &Plan<'_>,
+    records: &[Rc<Record>],
+    mode: Mode,
+    separators: &[ibschema::values::Uuid16],
+) -> CallResult<Area> {
+    let Some(rec) = records.first().filter(|_| mode != Mode::Delete) else {
+        return Ok(Area::of_no_records(separators.len()));
+    };
+    let objects = &plan.app.model().config.objects;
+    let mut values = Vec::with_capacity(separators.len());
+    for id in separators {
+        let col = plan.cols.iter().position(|c| {
+            matches!(c.source, Source::Separator(i) if objects.get(i).is_some_and(|o| o.id == *id))
+        });
+        values.push(col.map(|c| rec.value(c)).transpose()?);
+    }
+    Ok(Area::Given(values))
 }
 
 fn rows_of(

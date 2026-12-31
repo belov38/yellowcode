@@ -118,6 +118,7 @@ pub struct SessionState {
     started_at: bsl_prim::BslDate,
     pub(crate) params: Vec<Option<SharedValue>>,
     pub(crate) records: Option<std::sync::Arc<crate::records::View>>,
+    pub(crate) record_options: crate::records::Options,
     pub(crate) reuse: ReuseStore,
     pub(crate) presentations: crate::present::PresentationCache,
     pub(crate) safe_mode_disabled: bool,
@@ -150,6 +151,7 @@ impl SessionState {
             started_at: s.started_at,
             params: vec![None; params],
             records: None,
+            record_options: Default::default(),
             reuse: ReuseStore::default(),
             presentations: crate::present::PresentationCache::default(),
             safe_mode_disabled: false,
@@ -232,6 +234,7 @@ pub(crate) struct CallContext {
     pub md_cache: HashMap<crate::meta::MdKey, bsl_vm::ObjRef>,
     pub mgr_cache: HashMap<crate::managers::MgrKey, bsl_vm::ObjRef>,
     pub read_cache: HashMap<crate::values::refs::RefValue, crate::read::CachedRow>,
+    pub(crate) presenting: bool,
     pub selections: Vec<std::rc::Weak<crate::select::SelectionObject>>,
     #[allow(dead_code)]
     pub opts: CallOptions,

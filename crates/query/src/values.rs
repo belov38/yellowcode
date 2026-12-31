@@ -9,6 +9,7 @@ use query_ir::{
 use std::sync::Arc;
 
 pub struct ConvertedParam {
+    pub nested: bool,
     pub value: Option<ParamValue>,
     pub shape: ParamShape,
 }
@@ -113,6 +114,130 @@ fn limit_string(ty: &mut QType, v: &Value) {
         });
     }
 }
+const LIST_DEPTH: usize = 64;
+#[derive(Clone, Copy, PartialEq)]
+enum RowGives {
+    First,
+    All,
+}
+struct ListValues {
+    values: Vec<QValue>,
+    ty: QType,
+    nested: bool,
+    wide: bool,
+}
+impl ListValues {
+    fn take(
+        &mut self,
+        ex: &mut Execution,
+        host: &dyn QueryHost,
+        items: Vec<Value>,
+        row: RowGives,
+        depth: usize,
+    ) -> CallResult<bool> {
+        if depth > LIST_DEPTH {
+            return Err(unsupported("вложенность списка параметров"));
+        }
+        for v in items {
+            ex.charge(1)?;
+            if let Some(q) = scalar(ex, host, &v)? {
+                if matches!(q, QValue::Storage(_)) {
+                    return Ok(false);
+                }
+                let mut item = value_type(host, &q)?;
+                limit_string(&mut item, &v);
+                self.ty = self.ty.merge(&item);
+                self.values.push(q);
+                continue;
+            }
+            let (inner, of) = if let Some(items) = bsl_stdlib::array_items(&v) {
+                (items, RowGives::First)
+            } else if let Some(items) = bsl_stdlib::value_list_items(&v) {
+                let items = items.into_iter().map(|(v, _, _)| v).collect();
+                (items, RowGives::All)
+            } else if let Some(cells) = bsl_stdlib::value_table_row_cells(ex, &v)? {
+                self.wide |= cells.len() > 1;
+                (row_values(ex, cells, row)?, RowGives::First)
+            } else if type_name(ex, v.type_id()) == "ValueTable" {
+                let columns = ex.get_member(&v, "Columns")?;
+                let columns = columns.as_object().and_then(|c| c.iter_len(ex));
+                self.wide |= columns.is_some_and(|n| n > 1);
+                (table_rows(ex, &v)?, RowGives::First)
+            } else {
+                return self.unknown(ex, &v);
+            };
+            self.nested |= depth > 0;
+            ex.reserve((inner.len() as u64).saturating_mul(128))?;
+            if !self.take(ex, host, inner, of, depth + 1)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn unknown(&self, ex: &mut Execution, v: &Value) -> CallResult<bool> {
+        let name = type_name(ex, v.type_id());
+        let read = [
+            "Selection",
+            "TabularSection",
+            "RecordSet",
+            "ValueTree",
+            "ValueTableIndex",
+            "FormData",
+            ROUTE_POINT,
+        ];
+        let refused = [
+            "ValueTree",
+            "Structure",
+            "FixedStructure",
+            "Map",
+            "FixedMap",
+            "KeyAndValue",
+            "ValueListItem",
+            "ValueTableColumnCollection",
+            "QueryResult",
+            "MetadataObjectCollection",
+        ];
+        let listed = |names: &[&str]| names.iter().any(|n| name.contains(n));
+        if refused.contains(&name.as_str()) {
+            return Ok(false);
+        }
+        if listed(&read) || v.as_object().is_some_and(|o| o.iter_len(ex).is_some()) {
+            return Err(unsupported(&format!("элемент списка параметров: {name}")));
+        }
+        Ok(false)
+    }
+}
+fn row_values(ex: &Execution, cells: Vec<Value>, row: RowGives) -> CallResult<Vec<Value>> {
+    let nested = |v: &Value| {
+        bsl_stdlib::array_items(v).is_some()
+            || bsl_stdlib::value_list_items(v).is_some()
+            || type_name(ex, v.type_id()).starts_with("ValueTable")
+    };
+    let is_row = |v: &Value| type_name(ex, v.type_id()) == "ValueTableRow";
+    match row {
+        RowGives::First => {
+            let first: Vec<Value> = cells.into_iter().take(1).collect();
+            match first.iter().any(nested) {
+                true => Err(unsupported("список в первой ячейке строки таблицы")),
+                false => Ok(first),
+            }
+        }
+        RowGives::All if cells.iter().any(is_row) => {
+            Err(unsupported("строка таблицы в ячейке строки таблицы"))
+        }
+        RowGives::All => Ok(cells),
+    }
+}
+fn table_rows(ex: &mut Execution, v: &Value) -> CallResult<Vec<Value>> {
+    let table = v
+        .as_object()
+        .ok_or_else(|| errors::internal("value table object"))?;
+    let n = table
+        .iter_len(ex)
+        .ok_or_else(|| errors::internal("value table iterator"))?;
+    ex.reserve((n as u64).saturating_mul(std::mem::size_of::<Value>() as u64))?;
+    (0..n).map(|i| table.iter_get(ex, i)).collect()
+}
 pub fn from_value(
     ex: &mut Execution,
     host: &dyn QueryHost,
@@ -123,38 +248,36 @@ pub fn from_value(
         let mut ty = value_type(host, &q)?;
         limit_string(&mut ty, v);
         return Ok(ConvertedParam {
+            nested: false,
             shape: ParamShape::Value(ty),
             value: Some(ParamValue::Value(q)),
         });
     }
-    let list = bsl_stdlib::array_items(v).or_else(|| {
-        bsl_stdlib::value_list_items(v).map(|l| l.into_iter().map(|(v, _, _)| v).collect())
-    });
-    if let Some(list) = list {
-        ex.reserve((list.len() as u64).saturating_mul(128))?;
-        let mut values = Vec::with_capacity(list.len());
-        let mut ty = QType::undefined();
-        let mut kinds: Vec<QType> = Vec::new();
-        let mut enumeration = false;
-        for v in list {
-            ex.charge(1)?;
-            let q =
-                scalar(ex, host, &v)?.ok_or_else(|| unsupported("элемент списка параметров"))?;
-            let mut item = value_type(host, &q)?;
-            enumeration |= matches!(q, QValue::SysEnum(..));
-            if !matches!(q, QValue::Null) && kinds.len() < 2 && !kinds.contains(&item) {
-                kinds.push(item.clone());
-            }
-            limit_string(&mut item, &v);
-            ty = ty.merge(&item);
-            values.push(q);
+    let row = bsl_stdlib::value_table_row_cells(ex, v)?.is_some();
+    if row || bsl_stdlib::array_items(v).is_some() || bsl_stdlib::value_list_items(v).is_some() {
+        let mut list = ListValues {
+            values: Vec::new(),
+            ty: QType::undefined(),
+            nested: row,
+            wide: false,
+        };
+        if !list.take(ex, host, vec![v.clone()], RowGives::All, 0)? {
+            return Ok(ConvertedParam {
+                nested: true,
+                shape: ParamShape::Unsupported,
+                value: None,
+            });
         }
-        if enumeration && kinds.len() > 1 {
-            return Err(unsupported("элемент списка параметров"));
+        let nulls = !list.values.is_empty() && list.values.iter().all(|v| *v == QValue::Null);
+        if list.wide && nulls {
+            return Err(unsupported(
+                "список из одних NULL таблицы с несколькими колонками",
+            ));
         }
         return Ok(ConvertedParam {
-            shape: ParamShape::List(ty),
-            value: Some(ParamValue::List(values)),
+            nested: list.nested,
+            shape: ParamShape::List(list.ty),
+            value: Some(ParamValue::List(list.values)),
         });
     }
     match type_name(ex, v.type_id()).as_str() {
@@ -172,6 +295,7 @@ pub fn from_value(
         return table_param(ex, host, &table, &table);
     }
     Ok(ConvertedParam {
+        nested: false,
         value: None,
         shape: if bsl_stdlib::structure_fields(v).is_some() {
             ParamShape::Structure
@@ -226,7 +350,7 @@ fn table_param(
             ty,
             unknown: false,
             stored: None,
-            balance: Default::default(),
+            role: None,
         });
     }
     let o = lines
@@ -269,6 +393,7 @@ fn table_param(
         rows.push(cells);
     }
     Ok(ConvertedParam {
+        nested: false,
         shape: ParamShape::Table(Arc::new(TempSchema {
             name: String::new(),
             columns: columns.clone(),

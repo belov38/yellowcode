@@ -239,6 +239,9 @@ impl InternalWriter {
     }
 
     fn object(&mut self, ex: &mut Execution, o: &ObjRef) -> Result<Node, Exception> {
+        if let Some(refused) = o.type_check() {
+            return Err(ex.error(refused));
+        }
         let t = HostObject::type_id(&**o);
         let Some(guid) = type_guid(ex, t) else {
             self.reject();

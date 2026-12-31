@@ -123,7 +123,11 @@ impl SessionEdges for Walk {
     }
 }
 
-pub(crate) fn acyclic(root: &dyn crate::HostObject, limit: Option<u64>) -> Option<u64> {
+pub(crate) fn acyclic(
+    root: &dyn crate::HostObject,
+    limit: Option<u64>,
+    carry: bool,
+) -> Option<u64> {
     let mut walk = Walk {
         nodes: Vec::new(),
         ids: HashMap::new(),
@@ -153,7 +157,8 @@ pub(crate) fn acyclic(root: &dyn crate::HostObject, limit: Option<u64>) -> Optio
     while cursor < walk.nodes.len() {
         walk.current = Some(cursor);
         let owner = walk.nodes[cursor].owner.take()?;
-        let supported = owner.edges(&mut walk);
+        let leaf = matches!(&owner, Owner::Object(o) if carry && !o.session_transfer_supported());
+        let supported = leaf || owner.edges(&mut walk);
         walk.nodes[cursor].owner = Some(owner);
         if !supported || walk.failed {
             return None;

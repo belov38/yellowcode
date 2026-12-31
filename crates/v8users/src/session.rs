@@ -15,7 +15,6 @@ impl UserData {
         };
         let plain = [
             (4, nil),
-            (6, nil),
             (9, ""),
             (10, "0"),
             (17, "0"),
@@ -27,7 +26,9 @@ impl UserData {
             (26, "0"),
             (27, "0"),
         ];
+        let language = r.get(6).and_then(Node::text);
         if r.len() < 38
+            || !language.is_some_and(|l| brace::Guid::parse(l).is_some())
             || !plain
                 .iter()
                 .all(|(i, v)| r.get(*i).and_then(Node::text) == Some(*v))
@@ -52,7 +53,19 @@ impl UserData {
             return String::new();
         }
         let h = self.hashes();
-        format!("{},{}", h.plain, h.upper)
+        if h.plain.is_empty() && h.upper.is_empty() {
+            return String::new();
+        }
+        let fields = self.tree.as_list().unwrap_or_default();
+        let layout = Layout::read(fields).ok();
+        let field = |i| layout.as_ref().and_then(|l| l.at(fields, i));
+        match field(32).and_then(Node::as_u32) {
+            None | Some(0) => format!("{},{}", h.plain, h.upper),
+            Some(algorithm) => {
+                let salt = field(33).and_then(Node::as_str).unwrap_or_default();
+                format!("{},{},{algorithm},{salt}", h.plain, h.upper)
+            }
+        }
     }
 
     pub fn second_factor(&self) -> bool {

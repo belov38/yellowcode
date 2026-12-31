@@ -362,10 +362,25 @@ fn total_column(d: &Descr, path: &str) -> Option<String> {
     path_is_collection(d, head).then(|| format!("{head}.{column}"))
 }
 
+const COLLECTION_ITEM: &str = "e67e2953-cebe-4d97-bb93-12b17e6384f8";
+
+pub(crate) fn step_and_item(step: &str) -> (&str, Option<&str>) {
+    step.strip_suffix(']')
+        .and_then(|s| s.split_once('['))
+        .filter(|(_, k)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+        .map_or((step, None), |(name, k)| (name, Some(k)))
+}
+
+pub(crate) fn path_without_items(path: &str) -> String {
+    let steps = path.split('.').map(|s| step_and_item(s).0);
+    steps.collect::<Vec<_>>().join(".")
+}
+
 pub(crate) fn steps_fields<'d>(d: &'d Descr, path: &str) -> Option<Vec<&'d Field>> {
     let mut fields = Vec::new();
     let mut structure = "root".to_string();
     for step in path.split('.') {
+        let (step, item) = step_and_item(step);
         let named = |st: &'d super::descr::Structure| {
             st.fields
                 .iter()
@@ -374,6 +389,12 @@ pub(crate) fn steps_fields<'d>(d: &'d Descr, path: &str) -> Option<Vec<&'d Field
         let f = named(d.structure(&structure)?)
             .or_else(|| d.structure(&format!("{structure}.item")).and_then(named))?;
         structure = match &f.ty {
+            FieldKind::Object(next) if item.is_some() => {
+                let item = format!("{next}.item");
+                d.structure(&item)?;
+                item
+            }
+            FieldKind::Value(_) if item.is_some() => return None,
             FieldKind::Object(next) if d.structure(next).is_some() => next.clone(),
             FieldKind::Object(next) => format!("{next}.item"),
             FieldKind::Value(_) => String::new(),
@@ -384,7 +405,13 @@ pub(crate) fn steps_fields<'d>(d: &'d Descr, path: &str) -> Option<Vec<&'d Field
 }
 
 fn path_ids(d: &Descr, path: &str) -> Option<Vec<String>> {
-    let mut ids: Vec<String> = path_fields(d, path)?.iter().map(|f| f.id.clone()).collect();
+    let mut ids: Vec<String> = Vec::new();
+    for (f, step) in path_fields(d, path)?.iter().zip(path.split('.')) {
+        ids.push(f.id.clone());
+        if let (_, Some(k)) = step_and_item(step) {
+            ids.push(format!("{k}:{COLLECTION_ITEM}"));
+        }
+    }
     if steps_fields(d, path).is_none() {
         let column = ids.pop()?;
         ids.push(format!("101000000:{}", column.strip_prefix("0:")?));
@@ -397,7 +424,11 @@ fn path_names(d: &Descr, path: &str) -> Option<String> {
     let mut names: Vec<String> = fields
         .iter()
         .zip(path.split('.'))
-        .map(|(f, step)| f.name.as_deref().unwrap_or(step).to_string())
+        .map(|(f, step)| {
+            let (name, item) = step_and_item(step);
+            let name = f.name.as_deref().unwrap_or(name);
+            item.map_or_else(|| name.to_string(), |k| format!("{name}[{k}]"))
+        })
         .collect();
     if steps_fields(d, path).is_none() {
         let last = names.pop()?;
@@ -773,7 +804,108 @@ xsi:type=\"dcsset:{ty}\">{v}</lf:val></lf:prop>"
     format!("<lf:addProps>{props}</lf:addProps>")
 }
 
+fn excluded_of_user_settings(
+    cfg: &Configuration,
+    form: brace::Guid,
+    text: &str,
+    t: &super::sysform_dcs_dialogs::UserSettingsTable,
+) -> Vec<String> {
+    let stored = super::descr::stored_form(cfg, form).and_then(|s| {
+        s.table_commands
+            .iter()
+            .find(|(id, _)| *id == i64::from(t.id))
+            .map(|(_, set)| set.to_vec())
+    });
+    stored.unwrap_or_else(|| {
+        table_xml_props(text)
+            .into_iter()
+            .filter(|x| x.name == t.name)
+            .flat_map(|x| x.excluded)
+            .filter_map(|n| {
+                let known = FILTER_TABLE_COMMANDS.iter().find(|(c, _)| *c == n);
+                if known.is_none() {
+                    eprintln!(
+                        "yellowcode: form {form}: table {}: the excluded command {n} is not known, its button is given",
+                        t.name
+                    );
+                }
+                known
+            })
+            .map(|(_, u)| (*u).to_string())
+            .collect()
+    })
+}
+
+pub(crate) fn filled_user_settings(
+    cfg: &Configuration,
+    form_id: &str,
+) -> std::sync::Arc<Vec<String>> {
+    static CACHE: super::descr::ConfigCache<String, std::sync::Arc<Vec<String>>> =
+        super::descr::ConfigCache::new();
+    CACHE.get_or_insert_with(cfg, form_id.to_string(), || {
+        std::sync::Arc::new(read_filled_user_settings(cfg, form_id).unwrap_or_default())
+    })
+}
+
+fn read_filled_user_settings(cfg: &Configuration, form_id: &str) -> Option<Vec<String>> {
+    if super::pform::is_platform(form_id)
+        || super::generated::of_urn(cfg, form_id).is_some()
+        || super::session::window_interface(cfg) == "Версия8_5"
+    {
+        return None;
+    }
+    let (id, _, _) = locate(cfg, form_id).ok()?;
+    let desc = form_desc(cfg, id)?;
+    let text = super::descr::form_xml_arc(cfg, id)?;
+    if !text.contains("UserSettings") && !text.contains("ПользовательскиеНастройки")
+    {
+        return None;
+    }
+    let props = item_props(&text);
+    let descr = descr_of(cfg, form_id).ok()?;
+    let mut tables = Vec::new();
+    user_settings_tables(&descr, &desc.items, &props, &mut tables);
+    Some(tables.into_iter().map(|t| t.name).collect())
+}
+
+fn user_settings_tables(
+    descr: &Descr,
+    items: &[Item],
+    props: &std::collections::HashMap<String, Vec<(String, String)>>,
+    out: &mut Vec<super::sysform_dcs_dialogs::UserSettingsTable>,
+) {
+    for it in items {
+        let filled = props
+            .get(&it.name)
+            .is_some_and(|p| p.iter().any(|(t, v)| t == "Autofill" && v == "true"));
+        if matches!(it.kind, ItemKind::Table)
+            && filled
+            && it.children.is_empty()
+            && !it.parts.iter().any(|p| {
+                matches!(p.kind, ItemKind::ContextMenu | ItemKind::AutoCommandBar)
+                    && p.props.autofill == Some(false)
+            })
+            && let Some(c) = it
+                .props
+                .data_path
+                .as_deref()
+                .and_then(|p| composer_path(descr, p, 0))
+                .filter(|c| c.user_settings)
+        {
+            out.push(super::sysform_dcs_dialogs::UserSettingsTable {
+                name: it.name.clone(),
+                id: it.id,
+                ids: c.ids,
+                path: c.names.to_uppercase(),
+            });
+        }
+        user_settings_tables(descr, &it.children, props, out);
+    }
+}
+
 const SPREADSHEET: &str = "e603103e-a318-4edc-a014-b1c6cf94d49f";
+
+const TEXT_DOCUMENT: &str = "ebf766b1-f32c-11d3-9851-008048da1252";
 
 fn write_tdp(out: &mut String, cfg: &Configuration, t: &super::descr::FieldType, depth: usize) {
     use super::descr::{BOOLEAN, DATE, NUMBER, STRING};
@@ -856,6 +988,16 @@ fn write_tdp(out: &mut String, cfg: &Configuration, t: &super::descr::FieldType,
                     "v8:Type",
                     &[("xmlns:mxl", "http://v8.1c.ru/8.2/data/spreadsheet")],
                     "mxl:SpreadsheetDocument",
+                );
+                continue;
+            }
+            TEXT_DOCUMENT => {
+                let n = depth + 2;
+                leaf(
+                    &mut types,
+                    "v8:Type",
+                    &[(&format!("xmlns:d{n}p1"), super::query::TEXT_DOCUMENT_NS)],
+                    &format!("d{n}p1:TextDocument"),
                 );
                 continue;
             }
@@ -1035,6 +1177,14 @@ fn md_tdp(cfg: &Configuration, t: &md_model::TypeDescription) -> String {
     out
 }
 
+fn stored_number(map: &[(String, u32)], other: Option<&str>, name: &str) -> Option<u32> {
+    let same = crate::names::same;
+    (map.iter())
+        .find(|(n, _)| same(n, name))
+        .or_else(|| (map.iter()).find(|(n, _)| other.is_some_and(|o| same(n, o))))
+        .map(|(_, id)| *id)
+}
+
 fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
     let (list, field) = path.split_once('.')?;
     let root = cx.descr.structure("root")?;
@@ -1074,6 +1224,7 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
                 && (m.starts_with("DocumentJournal.")
                     || m.starts_with("Document.")
                     || m.starts_with("InformationRegister.")
+                    || m.starts_with("AccumulationRegister.")
                     || m.starts_with("BusinessProcess.")
                     || m.starts_with("Task."))
         });
@@ -1131,7 +1282,25 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
                     || field
                         .strip_suffix("Cr")
                         .is_some_and(|b| f.ru.strip_suffix("Кт") == Some(b))))
-    })?;
+    });
+    let mapped = || -> Option<u32> {
+        let map = super::descr::stored_field_map(cx.cfg, cx.form, list).ok()??;
+        stored_number(&map, super::dlist::standard_pair(&t, field), field)
+    };
+    let of_map;
+    let f = match f {
+        Some(f) => f,
+        None => {
+            let (en, ru) = (t.standard.iter()).find(|(en, ru)| *en == field || *ru == field)?;
+            of_map = super::dlist::ListField {
+                id: mapped()?,
+                en: Some(en),
+                ru: ru.to_string(),
+                always: false,
+            };
+            &of_map
+        }
+    };
     let o = t.object;
     let len = |prop: &str| match o.prop(prop) {
         Some(md_model::Value::Text(v)) => v.trim().parse::<u32>().ok(),
@@ -1264,6 +1433,14 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
         {
             string(256)
         }
+        Some("IsFolder")
+            if matches!(
+                o.kind,
+                MdKind::Catalog | MdKind::ChartOfCharacteristicTypes
+            ) =>
+        {
+            "<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>".to_string()
+        }
         Some("Parent") if o.kind == MdKind::Catalog => {
             format!("<lf:tdp><v8:Type>cfg:CatalogRef.{}</v8:Type></lf:tdp>", o.name)
         }
@@ -1319,14 +1496,12 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
         Some("Recorder")
             if matches!(
                 o.kind,
-                MdKind::AccumulationRegister | MdKind::AccountingRegister
+                MdKind::AccumulationRegister
+                    | MdKind::AccountingRegister
+                    | MdKind::InformationRegister
             ) =>
         {
-            let prefix = if o.kind == MdKind::AccountingRegister {
-                "AccountingRegister"
-            } else {
-                "AccumulationRegister"
-            };
+            let prefix = o.kind.as_str();
             let mut recs: Vec<(String, &str)> = cx
                 .cfg
                 .objects
@@ -1353,7 +1528,9 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
         Some("LineNumber")
             if matches!(
                 o.kind,
-                MdKind::AccumulationRegister | MdKind::AccountingRegister
+                MdKind::AccumulationRegister
+                    | MdKind::AccountingRegister
+                    | MdKind::InformationRegister
             ) =>
         {
             "<lf:tdp><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>9</v8:Digits>\
@@ -1394,6 +1571,9 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
         }
         Some("RecordType") if o.kind == MdKind::AccountingRegister => {
             "<lf:tdp><v8:Type xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise\">d5p1:AccountingRecordType</v8:Type></lf:tdp>".to_string()
+        }
+        Some("RecordType") if o.kind == MdKind::AccumulationRegister => {
+            "<lf:tdp><v8:Type xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise\">d5p1:AccumulationRecordType</v8:Type></lf:tdp>".to_string()
         }
         Some("ValueType") if o.kind == MdKind::ChartOfCharacteristicTypes => {
             "<lf:tdp><v8:Type>v8:TypeDescription</v8:Type></lf:tdp>".to_string()
@@ -1518,7 +1698,18 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
         .iter()
         .find(|(n, _)| n == list)
         .and_then(|(_, fs)| fs.iter().find(|x| x.en == f.en && x.ru == f.ru))
-        .map_or(f.id, |x| x.id);
+        .map(|x| x.id);
+    let id = match id {
+        Some(id) => id,
+        None if matches!(
+            super::descr::stored_field_map(cx.cfg, cx.form, list),
+            Ok(Some(_))
+        ) =>
+        {
+            mapped()?
+        }
+        None => f.id,
+    };
     Some((vec![list_id, id.to_string()], tdp, name))
 }
 
@@ -1549,6 +1740,46 @@ fn list_row_ref_of(cx: &Ctx<'_>, table: &str) -> Option<(u32, Vec<String>)> {
         }
     }
     journal_ref_of(cx, table)
+}
+
+fn main_table_reference(main: &str) -> Option<String> {
+    let (kind, object) = main.split_once('.')?;
+    let kind = match kind {
+        "Документ" => "Document",
+        "Справочник" => "Catalog",
+        k @ ("Document"
+        | "Catalog"
+        | "ChartOfCharacteristicTypes"
+        | "ExchangePlan"
+        | "ChartOfAccounts"
+        | "BusinessProcess"
+        | "Task"
+        | "ChartOfCalculationTypes") => k,
+        _ => return None,
+    };
+    (!object.contains('.')).then(|| format!("cfg:{kind}Ref.{object}"))
+}
+
+fn write_row_reference(
+    out: &mut String,
+    (table_id, table): (&str, &str),
+    (field, n): (&str, u32),
+    ty: &str,
+) {
+    out.push_str("<lf:prop>");
+    leaf(
+        out,
+        "lf:id",
+        &[],
+        &format!("{table_id}:{}", super::autoitems::CURRENT_DATA),
+    );
+    leaf(out, "lf:id", &[], &n.to_string());
+    out.push_str("</lf:prop>");
+    let name = format!("ITEMS.{table}.CURRENTDATA.{field}").to_uppercase();
+    leaf(out, "lf:propName", &[], &name);
+    out.push_str("<lf:tdp>");
+    leaf(out, "v8:Type", &[], ty);
+    out.push_str("</lf:tdp>");
 }
 
 fn data_path_ref_objects(cx: &Ctx<'_>, path: &str) -> Option<Vec<String>> {
@@ -1645,7 +1876,7 @@ fn through_ref(cx: &Ctx<'_>, path: &str) -> Option<(Vec<String>, String, String)
     let (own, tdp) = attribute_steps(cx, object_of(cx, &fields.last()?.ty)?, &steps)?;
     let head = path.strip_suffix(&format!(".{}", steps.join(".")))?;
     let name = format!("{}.{}", path_names(cx.descr, head)?, own.join("."));
-    let ids = fields.iter().map(|f| f.id.clone()).chain(own).collect();
+    let ids = path_ids(cx.descr, head)?.into_iter().chain(own).collect();
     Some((ids, tdp, name))
 }
 
@@ -1790,6 +2021,70 @@ fn own_picture(cx: &Ctx, it: &Item, prop: &str, tag: &str, out: &mut String) {
     leaf(out, tag, &a, "");
 }
 
+fn footer_data(cx: &Ctx, it: &Item, out: &mut String) {
+    let Some(path) = cx.prop(&it.name, "FooterDataPath") else {
+        return;
+    };
+    if cx
+        .rights
+        .cleared_aux_paths
+        .contains(&(it.name.clone(), "FooterDataPath".to_string()))
+    {
+        return;
+    }
+    let Some((ids, name, tdp)) = footer_path(cx, path) else {
+        eprintln!(
+            "yellowcode: the footer of the column {} is left empty: its path {path} is not known",
+            it.name
+        );
+        return;
+    };
+    out.push_str("<lf:ftProp>");
+    for id in &ids {
+        leaf(out, "lf:id", &[], id);
+    }
+    out.push_str("</lf:ftProp>");
+    leaf(out, "lf:ftPropName", &[], &name);
+    if !tdp.is_empty() {
+        out.push_str(&tdp.replace("lf:tdp>", "lf:ftTdp>"));
+    }
+}
+
+const ROWS_COUNT_TYPE: &str = "<lf:tdp><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>10</v8:Digits>\
+<v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Nonnegative</v8:AllowedSign></v8:NumberQualifiers></lf:tdp>";
+
+fn footer_path(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
+    let typed = |path: &str| {
+        let mut tdp = String::new();
+        if let Some(t) = path_type(cx.descr, path) {
+            write_tdp(&mut tdp, cx.cfg, t, cx.depth.get());
+        }
+        tdp
+    };
+    let parts: Vec<&str> = path.split('.').collect();
+    if let Some(table) = path.strip_suffix(".RowsCount") {
+        let mut ids = path_ids(cx.descr, table).filter(|_| path_is_collection(cx.descr, table))?;
+        ids.push("100000000".to_string());
+        let name = format!("{}.ROWSCOUNT", path_names(cx.descr, table)?.to_uppercase());
+        return Some((ids, name, ROWS_COUNT_TYPE.to_string()));
+    }
+    let ["Items", table, "CurrentData", column] = parts.as_slice() else {
+        let name = path_names(cx.descr, path)?.to_uppercase();
+        return Some((path_ids(cx.descr, path)?, name, typed(path)));
+    };
+    let id = cx.item_ids.get(*table)?;
+    let data = format!("{}.{column}", cx.prop(table, "DataPath")?);
+    let (column, tdp) = match path_ids(cx.descr, &data) {
+        Some(mut ids) => (ids.pop()?, typed(&data)),
+        None => {
+            let (mut ids, tdp, _) = list_column(cx, &data)?;
+            (ids.pop()?, tdp)
+        }
+    };
+    let ids = vec![format!("{id}:{}", super::autoitems::CURRENT_DATA), column];
+    Some((ids, path.to_uppercase(), tdp))
+}
+
 fn field_picture(cx: &Ctx, it: &Item, prop: &str, tag: &str, depth: usize, out: &mut String) {
     let Some(pic) = cx.prop(&it.name, &format!("{prop}#pic")) else {
         return;
@@ -1816,6 +2111,7 @@ struct Ctx<'a> {
     platform: bool,
     descr: &'a Descr,
     commands: &'a [(String, i32)],
+    user_settings: &'a [super::sysform_dcs_dialogs::UserSettingsTable],
     next_id: std::cell::Cell<i32>,
     row_actions: bool,
     tables: &'a [(String, super::autoitems::TableItems)],
@@ -1996,7 +2292,11 @@ fn item_props(text: &str) -> std::collections::HashMap<String, Vec<(String, Stri
                         .text()?
                 } else if matches!(
                     c.tag_name().name(),
-                    "Format" | "EditFormat" | "InputHint" | "CollapsedRepresentationTitle"
+                    "Format"
+                        | "EditFormat"
+                        | "InputHint"
+                        | "CollapsedRepresentationTitle"
+                        | "FooterText"
                 ) && c
                     .children()
                     .any(|i| i.is_element() && i.tag_name().name() == "item")
@@ -2246,8 +2546,9 @@ fn table_attrs<'i>(cx: &'i Ctx, it: &'i Item, attrs: &mut Vec<(&'i str, &'i str)
         (cx.platform
             && (table_auto_fill(it)
                 || super::sysform_dcs_dialogs::is_autofill_table(cx.form, &it.name))
-            && !value_table)
-            .then_some("true"),
+            && !value_table
+            || cx.user_settings.iter().any(|t| t.name == it.name))
+        .then_some("true"),
     );
     put(
         "visible",
@@ -2431,6 +2732,7 @@ fn field_attrs<'i>(cx: &'i Ctx, it: &'i Item, attrs: &mut Vec<(&'i str, &'i str)
         "readOnly",
         (it.props.read_only == Some(true)).then_some("true"),
     );
+    put("footerText", p("FooterText").filter(|v| !v.is_empty()));
     put("showInHeader", p("ShowInHeader").filter(|v| *v == "false"));
     put("showInFooter", p("ShowInFooter").filter(|v| *v == "false"));
     put("titleRowsCount", p("TitleHeight"));
@@ -2794,7 +3096,7 @@ fn write_navigator(
     out: &mut String,
     cx: &Ctx,
     goto: Vec<super::autoitems::AutoItem>,
-    cfg_groups: Vec<super::autoitems::AutoItem>,
+    groups: NavigatorGroups,
 ) {
     const GROUPS: [(&str, &str, &str, &str, &str); 3] = [
         (
@@ -2828,13 +3130,14 @@ fn write_navigator(
     out.push_str("<lf:navigator id=\"0\" name=\"Navigator\" kind=\"Navigator\"><lf:predefined><lf:extTooltipRef id=\"0\" name=\"");
     escape(nav_tip, out);
     out.push_str("\"/></lf:predefined>");
-    let mut goto = Some(goto);
-    for (name, title, tooltip, picture, groups) in GROUPS {
-        let children = if name == "ПерейтиNavigator" {
-            goto.take().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+    let NavigatorGroups {
+        important,
+        see_also,
+        configured,
+    } = groups;
+    for ((name, title, tooltip, picture, groups), children) in
+        GROUPS.into_iter().zip([important, goto, see_also])
+    {
         let mut g = super::autoitems::AutoItem::group(name.to_string(), "Popup", title, children);
         g.tooltip = Some(tooltip);
         g.picture = Some(picture);
@@ -2842,7 +3145,7 @@ fn write_navigator(
         g.cmd_groups = Some(groups.into());
         write_auto(out, cx, &g);
         if name == "ПерейтиNavigator" {
-            for c in &cfg_groups {
+            for c in &configured {
                 write_auto(out, cx, c);
             }
         }
@@ -2850,29 +3153,41 @@ fn write_navigator(
     out.push_str("</lf:navigator>");
 }
 
+struct NavigatorGroups {
+    important: Vec<super::autoitems::AutoItem>,
+    see_also: Vec<super::autoitems::AutoItem>,
+    configured: Vec<super::autoitems::AutoItem>,
+}
+
 fn navigator_groups(
     cfg: &Configuration,
     main: Option<&form_model::Attribute>,
     text: &str,
+    folder: bool,
     rights: &super::rights::FormRights,
-) -> Vec<super::autoitems::AutoItem> {
+) -> NavigatorGroups {
     let ref_obj = main.and_then(|m| navigator_ref_object(cfg, m));
     let hidden = navigator_hidden(text);
     let list = main.filter(|m| m.ty.types.iter().any(|t| t == "cfg:DynamicList"));
     let object_path = main
         .filter(|_| list.is_none())
         .map(|m| format!("{}.Ссылка", m.name));
-    super::autoitems::navigator_cfg_groups(
-        cfg,
-        ref_obj.filter(|_| list.is_none()),
-        &rights.cmd_denied,
-        &|b, cmd_ref| {
-            if let Some(p) = &object_path {
-                b.data_path = Some(p.clone());
-            }
-            b.user_hidden = hidden.iter().any(|h| h == cmd_ref);
-        },
-    )
+    let decorate = |b: &mut super::autoitems::AutoItem, cmd_ref: &str| {
+        if let Some(p) = &object_path {
+            b.data_path = Some(p.clone());
+        }
+        b.user_hidden = hidden.iter().any(|h| h == cmd_ref);
+    };
+    let taken = ref_obj.filter(|_| list.is_none() && !folder);
+    let denied = &rights.cmd_denied;
+    let entries = interface_entries(text, "NavigationPanel");
+    let of =
+        |key| super::autoitems::navigator_buttons(cfg, taken, key, denied, &entries, &decorate);
+    NavigatorGroups {
+        important: of("FormNavigationPanelImportant"),
+        see_also: of("FormNavigationPanelSeeAlso"),
+        configured: super::autoitems::navigator_cfg_groups(cfg, taken, denied, &entries, &decorate),
+    }
 }
 
 fn navigator_ref_object<'c>(
@@ -3003,10 +3318,11 @@ fn navigator_goto(
         .collect();
     criteria.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let mut all: Vec<(Vec<u16>, String, super::autoitems::AutoItem)> =
+    let entries = interface_entries(text, "NavigationPanel");
+    let mut all: Vec<(Vec<u16>, String, (String, super::autoitems::AutoItem))> =
         Vec::with_capacity(criteria.len() + catalogs.len() + registers.len());
-    let mut put = |title: String, comp_id: String, b: super::autoitems::AutoItem| {
-        all.push((super::autoitems::title_key(&title), comp_id, b));
+    let mut put = |cmd_ref: String, title: String, comp_id: String, b| {
+        all.push((super::autoitems::title_key(&title), comp_id, (cmd_ref, b)));
     };
     for o in criteria {
         let cmd_ref = format!("FilterCriterion.{}.StandardCommand.OpenByValue", o.name);
@@ -3019,6 +3335,7 @@ fn navigator_goto(
         b.data_path = Some(data_path.clone());
         b.user_hidden = hidden.iter().any(|h| h == &cmd_ref);
         put(
+            cmd_ref,
             super::autoitems::list_command_title(o),
             format!("0:{}", o.id),
             b,
@@ -3035,6 +3352,7 @@ fn navigator_goto(
         b.data_path = Some(data_path.clone());
         b.user_hidden = hidden.iter().any(|h| h == &cmd_ref);
         put(
+            cmd_ref,
             super::autoitems::list_command_title(o),
             format!("4:{}", o.id),
             b,
@@ -3057,6 +3375,7 @@ fn navigator_goto(
         b.data_path = Some(data_path.clone());
         b.user_hidden = hidden.iter().any(|h| h == &cmd_ref);
         put(
+            cmd_ref,
             super::autoitems::list_command_title(o),
             format!("3:{}", o.id),
             b,
@@ -3067,18 +3386,21 @@ fn navigator_goto(
         .iter()
         .find(|o| o.kind.as_str() == owner_kind && o.name == cat)
     {
-        for (title, comp_id, mut b) in
-            super::autoitems::navigation_goto_commands(cfg, me, &rights.cmd_denied)
+        for (cmd_ref, title, comp_id, mut b) in
+            super::autoitems::navigation_goto_commands(cfg, me, &rights.cmd_denied, &entries)
         {
             b.command = Some(comp_id.clone());
             b.title = String::new();
             b.auto_cmds = true;
             b.data_path = Some(data_path.clone());
-            put(title, comp_id, b);
+            put(cmd_ref, title, comp_id, b);
         }
     }
     all.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    Ok(all.into_iter().map(|(_, _, b)| b).collect())
+    Ok(super::autoitems::goto_by_entries(
+        all.into_iter().map(|(_, _, b)| b).collect(),
+        &entries,
+    ))
 }
 
 fn navigator_goto_document(
@@ -3753,6 +4075,10 @@ fn field_data(out: &mut String, cx: &Ctx, it: &Item) {
                 ("DimensionItemHyperlink", "dimensionItemHyperlink"),
             ],
         ),
+        "TextDocumentField" => (
+            "lf:textDocData",
+            &[("Width", "width"), ("Height", "height")],
+        ),
         "ChartField" => ("lf:chartData", &[]),
         "PeriodField" => ("lf:periodData", &[]),
         "HTMLDocumentField" if cx.platform => ("lf:htmlData", &[]),
@@ -3764,7 +4090,7 @@ fn field_data(out: &mut String, cx: &Ctx, it: &Item) {
         .collect();
     if matches!(
         tag,
-        "lf:calendarData" | "lf:chartData" | "lf:periodData" | "lf:htmlData"
+        "lf:calendarData" | "lf:chartData" | "lf:periodData" | "lf:htmlData" | "lf:textDocData"
     ) {
         attrs.push(("clearEvents", "true"));
     }
@@ -4978,13 +5304,7 @@ xsi:type=\"dcsset:AvailableFieldUseRestrictions\"/></lf:prop></lf:addProps>",
                 let map = super::descr::stored_field_map(cx.cfg, cx.form, list).ok()??;
                 let n = map.iter().find(|(n, _)| n == "Ref" || n == "Ссылка")?.1;
                 let (_, main) = cx.lists.iter().find(|(l, _)| l == list)?;
-                let (kind, object) = main.split_once('.')?;
-                let ty = match kind {
-                    "Document" | "Документ" => format!("cfg:DocumentRef.{object}"),
-                    "Catalog" | "Справочник" => format!("cfg:CatalogRef.{object}"),
-                    _ => return None,
-                };
-                Some((n, ty))
+                Some((n, main_table_reference(main)?))
             })
             .flatten();
         let field = if list_ref.is_some() {
@@ -4994,11 +5314,15 @@ xsi:type=\"dcsset:AvailableFieldUseRestrictions\"/></lf:prop></lf:addProps>",
                 path_fields(cx.descr, &format!("{list}.{f}")).and_then(|v| v.last().cloned())
             })
         };
-        if rest.is_empty() || field.is_some() || list_ref.is_some() {
-            if object_command.is_none() {
-                leaf(out, "lf:command", &[], &format!("0:{id}"));
-                write_command_param(out, cx.cfg, it);
-            }
+        if (rest.is_empty() || field.is_some() || list_ref.is_some()) && object_command.is_none() {
+            leaf(out, "lf:command", &[], &format!("0:{id}"));
+            write_command_param(out, cx.cfg, it);
+        }
+        if let Some((n, ty)) = &list_ref
+            && let Some(f) = rest.first()
+        {
+            write_row_reference(out, (&table_id.to_string(), table), (f, *n), ty);
+        } else if rest.is_empty() || field.is_some() {
             out.push_str("<lf:prop>");
             leaf(
                 out,
@@ -5009,9 +5333,6 @@ xsi:type=\"dcsset:AvailableFieldUseRestrictions\"/></lf:prop></lf:addProps>",
             if let Some(f) = &field {
                 leaf(out, "lf:id", &[], &f.id);
             }
-            if let Some((n, _)) = &list_ref {
-                leaf(out, "lf:id", &[], &n.to_string());
-            }
             out.push_str("</lf:prop>");
             let mut name = format!("ITEMS.{}.CURRENTDATA", table.to_uppercase());
             if let Some(f) = rest.first() {
@@ -5019,11 +5340,7 @@ xsi:type=\"dcsset:AvailableFieldUseRestrictions\"/></lf:prop></lf:addProps>",
                 name.push_str(&f.to_uppercase());
             }
             leaf(out, "lf:propName", &[], &name);
-            if let Some((_, ty)) = &list_ref {
-                out.push_str("<lf:tdp>");
-                leaf(out, "v8:Type", &[], ty);
-                out.push_str("</lf:tdp>");
-            } else if let Some(f) = rest.first()
+            if let Some(f) = rest.first()
                 && let Some(t) = path_type(cx.descr, &format!("{list}.{f}"))
             {
                 write_tdp(out, cx.cfg, t, cx.depth.get());
@@ -5200,6 +5517,9 @@ xsi:type=\"dcsset:AvailableFieldUseRestrictions\"/></lf:prop></lf:addProps>",
         out.push_str(&format!(
             "<lf:txtClr xmlns:d{n}p1=\"http://v8.1c.ru/8.1/data/ui/style\">d{n}p1:{style}</lf:txtClr>"
         ));
+    }
+    if tag == "lf:field" {
+        footer_data(cx, it, out);
     }
     if tag == "lf:field" {
         let n = cx.depth.get() + 1;
@@ -5606,10 +5926,7 @@ xsi:type=\"dcsset:AvailableFieldUseRestrictions\"/></lf:prop></lf:addProps>",
                     &[],
                     &format!("{name}.RowsCount").to_uppercase(),
                 );
-                out.push_str(
-                    "<lf:tdp><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>10</v8:Digits>\
-<v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Nonnegative</v8:AllowedSign></v8:NumberQualifiers></lf:tdp>",
-                );
+                out.push_str(ROWS_COUNT_TYPE);
                 out.push_str("</lf:pageData>");
             }
             None => match picture {
@@ -7683,6 +8000,14 @@ fn write_section_table(out: &mut String, cx: &Ctx, it: &Item, t: &super::autoite
             super::sysform_dcs_dialogs::ColNames::of(cx.cfg),
         );
     }
+    if let Some(t) = cx.user_settings.iter().find(|t| t.name == it.name) {
+        t.write_columns(
+            out,
+            &cx.next_id,
+            cx.depth.get(),
+            super::sysform_dcs_dialogs::ColNames::of(cx.cfg),
+        );
+    }
     for c in &it.children {
         write_item(out, cx, c);
     }
@@ -7699,6 +8024,7 @@ fn write_section_table(out: &mut String, cx: &Ctx, it: &Item, t: &super::autoite
                 } else {
                     ("lf:autoCommandBar", "AutoCommandBar", &t.bar)
                 };
+                let start = out.len();
                 open(out, tag, &[attrs[0], attrs[1], ("kind", kind)], false);
                 let opened = out.len();
                 if t.no_std_bar && matches!(p.kind, ItemKind::AutoCommandBar) {
@@ -7725,7 +8051,10 @@ fn write_section_table(out: &mut String, cx: &Ctx, it: &Item, t: &super::autoite
                 for c in &p.children {
                     write_item(out, cx, c);
                 }
-                if out.len() == opened {
+                if out.len() == opened && cx.user_settings.iter().any(|t| t.name == it.name) {
+                    out.truncate(start);
+                    leaf(out, &format!("{tag}Ref"), &attrs, "");
+                } else if out.len() == opened {
                     out.pop();
                     out.push_str("/>");
                 } else {
@@ -8292,6 +8621,11 @@ fn elements_of_description(
             .collect();
         hide_excluded(items, &excluded);
     }
+    if platform.is_none()
+        && let Some(items) = auto.as_mut()
+    {
+        hide_excluded(items, &list_excluded(text, &command_kind(&desc)));
+    }
     let group = form_group_items(cfg, &desc, text, rights)?;
     let (source_bars, source_placed_default, mut taken_names) =
         source_bar_items(cfg, id, &desc, text, rights)?;
@@ -8311,11 +8645,9 @@ fn elements_of_description(
             .iter()
             .any(|a| a.main && a.ty.types.iter().any(|t| t == "cfg:DynamicList"))
         && platform.is_none()
+        && table_groups.iter().any(|g| !g.global)
     {
-        hide_excluded(items, &list_excluded(text, &command_kind(&desc)));
-        if table_groups.iter().any(|g| !g.global) {
-            second_names(items);
-        }
+        second_names(items);
     }
     let report_settings = super::generated::of_urn(cfg, form_id).is_some_and(|g| {
         matches!(
@@ -8327,6 +8659,33 @@ fn elements_of_description(
     let as_platform = platform.is_some()
         || storage && super::session::client_interface_variant(cfg) != "Version8_2";
     let mut tables = table_items(cfg, &desc, text, as_platform, autoform, rights);
+    let mut user_settings = Vec::new();
+    if platform.is_none() && super::session::window_interface(cfg) != "Версия8_5" {
+        user_settings_tables(&descr, &desc.items, &props, &mut user_settings);
+        let mut taken = std::collections::BTreeSet::new();
+        for t in &user_settings {
+            let excluded = excluded_of_user_settings(cfg, id, text, t);
+            let mut items = t.items(&mut taken);
+            let ids: Vec<String> = excluded.iter().map(|u| format!("{}:{u}", t.id)).collect();
+            for list in [
+                &mut items.context_menu,
+                &mut items.bar,
+                &mut items.search_control,
+            ] {
+                hide_excluded(list, &ids);
+            }
+            items.excluded = FILTER_TABLE_COMMANDS
+                .iter()
+                .map(|(_, u)| *u)
+                .filter(|u| excluded.iter().any(|e| e == u))
+                .collect();
+            if items.excluded.len() != excluded.len() {
+                items.excluded.clear();
+            }
+            tables.retain(|(n, _)| *n != t.name);
+            tables.push((t.name.clone(), items));
+        }
+    }
     if platform.is_some() {
         tables.extend(super::sysform_dcs_dialogs::autofill_tables(
             id,
@@ -8351,6 +8710,7 @@ fn elements_of_description(
             form_id,
             bar: auto.as_deref(),
             tables: &tables,
+            user_settings: &user_settings,
             reserved: platform.map_or_else(
                 || super::generated::of_urn(cfg, form_id).map_or(0, |g| g.reserved(cfg)),
                 |f| f.last_id,
@@ -8480,6 +8840,9 @@ pub(crate) fn field_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, S
         {
             titles.extend(super::composer_items::variant::titles());
         }
+        for table in filled_user_settings(cfg, form_id).iter() {
+            titles.extend(super::sysform_dcs_dialogs::user_settings_titles(table));
+        }
         for (name, title) in super::sysform_dcs_dialogs::dcs_dialog_titles(form_id) {
             match titles.iter_mut().find(|(n, _)| *n == name) {
                 Some(own) if own.1.is_empty() => own.1 = title,
@@ -8499,7 +8862,23 @@ fn column_title(text: &str, attr: &str, field: &str) -> Option<String> {
     };
     let a = doc.descendants().find(|n| named(n, "Attribute", attr))?;
     let c = a.descendants().find(|n| named(n, "Column", field))?;
-    let title = c
+    own_title(c)
+}
+
+fn added_column_title(text: &str, table: &str, column: &str) -> Option<String> {
+    let doc = xml_tree::parse(text).ok()?;
+    let c = doc
+        .descendants()
+        .filter(|n| {
+            n.tag_name().name() == "AdditionalColumns" && n.attribute("table") == Some(table)
+        })
+        .flat_map(|n| n.children())
+        .find(|n| n.tag_name().name() == "Column" && n.attribute("name") == Some(column))?;
+    own_title(c).or_else(|| Some(column.to_string()))
+}
+
+fn own_title(node: roxmltree::Node) -> Option<String> {
+    let title = node
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "Title")?;
     title
@@ -8605,6 +8984,25 @@ fn field_titles_uncached(cfg: &Configuration, form_id: &str, own: bool) -> Vec<(
             return Some(t.to_string());
         }
         let path = it.props.data_path.as_deref()?;
+        if path.split('.').any(|s| step_and_item(s).1.is_some()) {
+            let path = path_without_items(path);
+            let steps: Vec<&str> = path.split('.').collect();
+            return match steps.as_slice() {
+                [attr, column] => {
+                    column_title(text, attr, column).or_else(|| Some((*column).to_string()))
+                }
+                [attr, table, column] => {
+                    let stored = object_of(attr)?.children.iter().find(|c| {
+                        c.tag == md_model::ChildTag::TabularSection && c.name == *table
+                    })?;
+                    match stored.children.iter().find(|c| c.name == *column) {
+                        Some(c) => ru(&c.synonym).or_else(|| Some(c.name.clone())),
+                        None => added_column_title(text, &format!("{attr}.{table}"), column),
+                    }
+                }
+                _ => None,
+            };
+        }
         match path.split_once('.') {
             Some((attr, field)) => {
                 let list = super::dlist::list_attr(text, attr);
@@ -8628,6 +9026,11 @@ fn field_titles_uncached(cfg: &Configuration, form_id: &str, own: bool) -> Vec<(
                             super::dlist::same_named_attribute(q, &o.name, column)?,
                         ))
                     }) else {
+                        if let Some(t) =
+                            object_of(attr).and_then(|o| standard_field_title(o, field, &ru))
+                        {
+                            return Some(t);
+                        }
                         return Some(super::dlist::title_of(field));
                     };
                     if let Some(std_en) = standard {
@@ -8795,6 +9198,36 @@ fn field_titles_uncached(cfg: &Configuration, form_id: &str, own: bool) -> Vec<(
     };
     walk(&desc.items, &mut out, &title);
     out
+}
+
+fn standard_field_title(
+    o: &md_model::MdObject,
+    field: &str,
+    ru: &dyn Fn(&md_model::LocalString) -> Option<String>,
+) -> Option<String> {
+    let register = matches!(
+        o.kind,
+        MdKind::InformationRegister | MdKind::AccumulationRegister | MdKind::AccountingRegister
+    );
+    let document = o.kind == MdKind::Document;
+    let characteristic = o.kind == MdKind::ChartOfCharacteristicTypes;
+    let default_ru = match field {
+        "Posted" if document => "Проведен",
+        "Date" if document => "Дата",
+        "Number" if document => "Номер",
+        "DeletionMark" if !register => "Пометка удаления",
+        "Ref" if !register => "Ссылка",
+        "Predefined" if !register && !document => "Предопределенный",
+        "PredefinedDataName" if !register && !document => "Имя предопределенных данных",
+        "IsFolder" if o.kind == MdKind::Catalog || characteristic => "Это группа",
+        "ValueType" if characteristic => "Тип значения",
+        "Period" if register => "Период",
+        "Recorder" if register => "Регистратор",
+        "LineNumber" if register => "Номер строки",
+        "Active" if register => "Активность",
+        _ => return None,
+    };
+    Some(standard_synonym(o, field, ru).unwrap_or_else(|| default_ru.to_string()))
 }
 
 fn list_ref_title(
@@ -9030,6 +9463,7 @@ struct Added<'a> {
     form_id: &'a str,
     bar: Option<&'a [super::autoitems::AutoItem]>,
     tables: &'a [(String, super::autoitems::TableItems)],
+    user_settings: &'a [super::sysform_dcs_dialogs::UserSettingsTable],
     reserved: i32,
     xml: &'a std::collections::HashMap<String, Vec<(String, String)>>,
     generated: bool,
@@ -9818,6 +10252,13 @@ fn auto_items(
                         &mut a,
                         form_prop(text, "SaveDataInSettings").as_deref() == Some("UseList"),
                     );
+                    let explicit = explicit_global_commands(
+                        cfg,
+                        bar,
+                        &item_props(text),
+                        form_model::stdcmd::main_table(desc).map_or("", |t| t.name.as_str()),
+                    );
+                    super::autoitems::without_explicit_globals(&mut a, &explicit);
                     a
                 })
                 .or_else(|| processor_bar(cfg, desc, bar, text, &added, rights, false))
@@ -10812,6 +11253,16 @@ fn explicit_global_commands(
                     .or_else(|| prop("CommandName"))
                 && matches_table_current_data(prop("DataPath").unwrap_or(""), table)
             {
+                if let [kind, object, "StandardCommand", "CreateBasedOn"] =
+                    cmd.split('.').collect::<Vec<_>>().as_slice()
+                    && let Some(o) = cfg_object(cfg, kind, object)
+                {
+                    out.push(format!(
+                        "{}:{}",
+                        super::autoitems::based_on_cmd_index(o.kind),
+                        o.id
+                    ));
+                }
                 let id = if let Some(name) = cmd.strip_prefix("CommonCommand.") {
                     cfg.objects
                         .iter()
@@ -11472,6 +11923,10 @@ fn saves_values_in_list(text: &str) -> bool {
 }
 
 pub(crate) fn added_commands(text: &str) -> Vec<super::autoitems::AddedCommand> {
+    interface_entries(text, "CommandBar")
+}
+
+fn interface_entries(text: &str, part: &str) -> Vec<super::autoitems::AddedCommand> {
     let Ok(doc) = xml_tree::parse(text) else {
         return Vec::new();
     };
@@ -11497,7 +11952,7 @@ pub(crate) fn added_commands(text: &str) -> Vec<super::autoitems::AddedCommand> 
     let Some(bar) = doc
         .descendants()
         .find(|n| n.tag_name().name() == "CommandInterface")
-        .and_then(|ci| ci.children().find(|c| c.tag_name().name() == "CommandBar"))
+        .and_then(|ci| ci.children().find(|c| c.tag_name().name() == part))
     else {
         return Vec::new();
     };
@@ -11563,6 +12018,7 @@ fn elements_body(
     let Added {
         bar: auto,
         tables,
+        user_settings,
         reserved,
         xml,
         generated,
@@ -11823,6 +12279,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
         next_id: std::cell::Cell::new(top + 1),
         row_actions,
         tables,
+        user_settings,
         xml,
         generated,
         main_kind: desc
@@ -11965,7 +12422,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
         &mut out,
         &cx,
         navigator_goto(cfg, main, text, folder, rights)?,
-        navigator_groups(cfg, main, text, rights),
+        navigator_groups(cfg, main, text, folder, rights),
     );
     if !bar_first {
         write_bar(&mut bar_text);
@@ -12206,7 +12663,7 @@ fn manual_columns_with(
             };
             let mut columns = Vec::new();
             for (c, ty) in t.own_types.iter().chain(t.computed.iter()) {
-                let known = numbers.iter().find(|(n, _)| n == c).map(|(_, n)| *n);
+                let known = stored_number(&numbers, super::dlist::standard_pair(&t, c), c);
                 let shown = |p: &String| {
                     p.split_once('.').is_some_and(|(l, f)| {
                         crate::names::same(l, &a.name) && crate::names::same(f, c)

@@ -8,6 +8,42 @@ const TABLE: &str = "FILES";
 const NAME: &str = "fo_version";
 const UNIVERSAL: &str = "fo_versionu";
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Written {
+    pub(crate) separators: Vec<ibschema::values::Uuid16>,
+    pub(crate) area: Area,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Area {
+    #[default]
+    Session,
+    Given(Vec<Option<Value>>),
+}
+
+impl Area {
+    pub(crate) fn of_no_records(n: usize) -> Area {
+        Area::Given(vec![Some(Value::Undefined); n])
+    }
+}
+
+impl PartialEq for Written {
+    fn eq(&self, other: &Written) -> bool {
+        let bytes = |v: &Option<Value>| {
+            v.as_ref()
+                .map(|v| crate::ib_timezone::generic_values(std::slice::from_ref(v)))
+        };
+        self.separators == other.separators
+            && match (&self.area, &other.area) {
+                (Area::Session, Area::Session) => true,
+                (Area::Given(a), Area::Given(b)) => {
+                    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| bytes(a) == bytes(b))
+                }
+                _ => false,
+            }
+    }
+}
+
 fn new_version() -> [u8; 16] {
     crate::history::random_v4().to_bytes_le()
 }
@@ -48,9 +84,6 @@ fn rewrite(ex: &mut Execution, app: &Application, txn: &CallTxn) -> CallResult<(
             for name in &names {
                 match w.rewrite_system_file(TABLE, name, &version, modified) {
                     Ok(()) => {}
-                    Err(StoreError::NotFound(_)) => {
-                        return Ok(Some(format!("нет файла {TABLE}/{name}")));
-                    }
                     Err(StoreError::Unsupported(why)) => return Ok(Some(why)),
                     Err(e) => return Err(e),
                 }
@@ -80,17 +113,23 @@ pub(crate) fn separators_of_configuration(
 fn file_names(
     ex: &mut Execution,
     app: &Application,
-    keys: &[Vec<ibschema::values::Uuid16>],
+    keys: &[Written],
 ) -> CallResult<Result<Vec<String>, String>> {
     let all = separators_of_configuration(app);
-    let mut names = Vec::new();
-    for key in keys {
-        if key.is_empty() {
+    let mut names: Vec<String> = Vec::new();
+    for Written { separators, area } in keys {
+        if separators.is_empty() {
             names.push(NAME.to_owned());
             continue;
         }
         let mut values = Vec::new();
-        for id in key {
+        for (i, id) in separators.iter().enumerate() {
+            if let Area::Given(given) = area
+                && let Some(Some(v)) = given.get(i)
+            {
+                values.push(v.clone());
+                continue;
+            }
             let Some((_, ca)) = all.iter().find(|(i, _)| i == id) else {
                 return Ok(Err(format!("разделитель {id} не в конфигурации")));
             };
@@ -100,11 +139,13 @@ fn file_names(
                 Err(why) => return Ok(Err(why)),
             }
         }
-        names.push(versions_name(key, &values));
+        names.push(versions_name(separators, &values));
     }
     if !all.is_empty() {
         names.push(UNIVERSAL.to_owned());
     }
+    names.sort_unstable();
+    names.dedup();
     Ok(Ok(names))
 }
 
@@ -120,7 +161,23 @@ pub(crate) fn session_area(ex: &mut Execution, app: &Application) -> CallResult<
     Ok(Some(crate::ib_timezone::generic_values(&values)))
 }
 
-fn separator_value(
+pub(crate) fn separator_used(
+    ex: &mut Execution,
+    app: &std::sync::Arc<Application>,
+    ca: &md_model::MdObject,
+) -> CallResult<bool> {
+    Ok(
+        match crate::separation_mode::session_param_of(ca, "DataSeparationUse") {
+            Some(param) => matches!(
+                crate::session::read_session_param(app, ex, &param)?,
+                Some(Value::Bool(true))
+            ),
+            None => false,
+        },
+    )
+}
+
+pub(crate) fn separator_value(
     ex: &mut Execution,
     app: &Application,
     ca: &md_model::MdObject,
@@ -148,14 +205,7 @@ fn separator_value(
     let Some(app) = app.arc() else {
         return Ok(Err("приложение недоступно".into()));
     };
-    let used = match session_param_of(ca, "DataSeparationUse") {
-        Some(param) => matches!(
-            crate::session::read_session_param(&app, ex, &param)?,
-            Some(Value::Bool(true))
-        ),
-        None => false,
-    };
-    if !used {
+    if !separator_used(ex, &app, ca)? {
         return Ok(empty());
     }
     let Some(param) = session_param_of(ca, "DataSeparationValue") else {

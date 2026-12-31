@@ -938,11 +938,11 @@ pub(crate) fn dcs_dialog_table_add_props(form_id: &str, table_name: &str) -> Opt
     None
 }
 
-struct AutofillTable {
-    name: &'static str,
+struct AutofillTable<'a> {
+    name: &'a str,
     id: i32,
-    ids: &'static [&'static str],
-    path: &'static str,
+    ids: &'a [&'a str],
+    path: &'a str,
     kind: TableKind,
     change_row_set: bool,
     change_row_order: bool,
@@ -971,7 +971,7 @@ const EXCLUDED_WITH_PROPERTIES: &[&str] = &[
     CMD_USER_SETTING_PROPERTIES,
 ];
 
-const T_APPEARANCE: AutofillTable = AutofillTable {
+const T_APPEARANCE: AutofillTable<'static> = AutofillTable {
     name: "Appearance",
     id: 10,
     ids: &["1", "2"],
@@ -983,7 +983,7 @@ const T_APPEARANCE: AutofillTable = AutofillTable {
     auto_fill: true,
     commands: true,
 };
-const T_FILTER_AVAILABLE: AutofillTable = AutofillTable {
+const T_FILTER_AVAILABLE: AutofillTable<'static> = AutofillTable {
     name: "FilterAvailableFields",
     id: 17,
     ids: &["1", "1", "0"],
@@ -995,7 +995,7 @@ const T_FILTER_AVAILABLE: AutofillTable = AutofillTable {
     auto_fill: true,
     commands: true,
 };
-const T_FILTER: AutofillTable = AutofillTable {
+const T_FILTER: AutofillTable<'static> = AutofillTable {
     name: "Filter",
     id: 9,
     ids: &["1", "1"],
@@ -1007,7 +1007,7 @@ const T_FILTER: AutofillTable = AutofillTable {
     auto_fill: true,
     commands: true,
 };
-const T_FIELDS_AVAILABLE: AutofillTable = AutofillTable {
+const T_FIELDS_AVAILABLE: AutofillTable<'static> = AutofillTable {
     name: "AppearanceFieldsAvailableFields",
     id: 24,
     ids: &["1", "0", "0"],
@@ -1019,7 +1019,7 @@ const T_FIELDS_AVAILABLE: AutofillTable = AutofillTable {
     auto_fill: true,
     commands: true,
 };
-const T_FIELDS: AutofillTable = AutofillTable {
+const T_FIELDS: AutofillTable<'static> = AutofillTable {
     name: "Fields",
     id: 8,
     ids: &["1", "0"],
@@ -1036,7 +1036,7 @@ const EXCLUDED_VIEWS: &[&str] = &[
     "05468165-f954-45a5-84f2-6641c51f9f23",
     "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc",
 ];
-const T_ALL_SETTINGS: AutofillTable = AutofillTable {
+const T_ALL_SETTINGS: AutofillTable<'static> = AutofillTable {
     name: "AllSettings",
     id: 1,
     ids: &["1", "1"],
@@ -1048,7 +1048,7 @@ const T_ALL_SETTINGS: AutofillTable = AutofillTable {
     auto_fill: false,
     commands: true,
 };
-const T_QUICK_SETTINGS: AutofillTable = AutofillTable {
+const T_QUICK_SETTINGS: AutofillTable<'static> = AutofillTable {
     name: "QuickSettings",
     id: 4,
     ids: &["1", "1"],
@@ -1061,7 +1061,7 @@ const T_QUICK_SETTINGS: AutofillTable = AutofillTable {
     commands: true,
 };
 
-const T_SOURCE: AutofillTable = AutofillTable {
+const T_SOURCE: AutofillTable<'static> = AutofillTable {
     name: "Source",
     id: 1,
     ids: &["1"],
@@ -1074,7 +1074,7 @@ const T_SOURCE: AutofillTable = AutofillTable {
     commands: false,
 };
 
-fn autofill_of(form: brace::Guid) -> &'static [AutofillTable] {
+fn autofill_of(form: brace::Guid) -> &'static [AutofillTable<'static>] {
     let id = form.to_string();
     if id.eq_ignore_ascii_case(COND_APPEARANCE_UUID) {
         &[
@@ -1556,6 +1556,75 @@ pub(crate) fn autofill_tables(
             )
         })
         .collect()
+}
+
+pub(crate) fn user_settings_titles(table: &str) -> impl Iterator<Item = (String, String)> {
+    [
+        ("Использование", "Use", "Использование"),
+        ("КартинкаНастройки", "SettingPicture", "Картинка настройки"),
+        ("Настройка", "Setting", "Настройка"),
+        ("ВидСравнения", "ComparisonType", "Вид сравнения"),
+        ("КартинкаЗначения", "ValuePicture", "Картинка значения"),
+        ("Значение", "Value", "Значение"),
+        (
+            "РедактированиеВФормеОтчета",
+            "EditInReportForm",
+            "Редактирование в форме отчета",
+        ),
+    ]
+    .into_iter()
+    .flat_map(move |(ru, en, title)| {
+        [
+            (format!("{table}{ru}"), title.to_string()),
+            (format!("{table}{en}"), title.to_string()),
+        ]
+    })
+}
+
+pub(crate) struct UserSettingsTable {
+    pub(crate) name: String,
+    pub(crate) id: i32,
+    pub(crate) ids: Vec<String>,
+    pub(crate) path: String,
+}
+
+impl UserSettingsTable {
+    fn with<R>(&self, f: impl FnOnce(&AutofillTable) -> R) -> R {
+        let ids: Vec<&str> = self.ids.iter().map(String::as_str).collect();
+        f(&AutofillTable {
+            name: &self.name,
+            id: self.id,
+            ids: &ids,
+            path: &self.path,
+            excluded: &[],
+            ..T_QUICK_SETTINGS
+        })
+    }
+
+    pub(crate) fn items(
+        &self,
+        taken: &mut std::collections::BTreeSet<String>,
+    ) -> super::autoitems::TableItems {
+        self.with(|t| {
+            let menu = format!("{}КонтекстноеМеню", t.name);
+            super::autoitems::TableItems {
+                context_menu: auto_items(t, &menu, taxi_commands(t, Part::Menu), taken),
+                bar: auto_items(t, t.name, taxi_commands(t, Part::Bar), taken),
+                search_control: auto_items(t, t.name, taxi_commands(t, Part::Search), taken),
+                ..Default::default()
+            }
+        })
+    }
+
+    pub(crate) fn write_columns(
+        &self,
+        out: &mut String,
+        next_id: &std::cell::Cell<i32>,
+        depth: usize,
+        names: ColNames,
+    ) {
+        self.with(|t| write_columns(out, t, next_id, depth, false, names));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2170,6 +2239,17 @@ pub(crate) fn write_autofill_columns(
     else {
         return;
     };
+    write_columns(out, t, next_id, depth, v85, names);
+}
+
+fn write_columns(
+    out: &mut String,
+    t: &AutofillTable,
+    next_id: &std::cell::Cell<i32>,
+    depth: usize,
+    v85: bool,
+    names: ColNames,
+) {
     let cols = columns_of(t.kind, names);
     let mut ids = Vec::with_capacity(cols.len());
     let mut next = next_id.get();

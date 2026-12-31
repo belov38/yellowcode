@@ -10,6 +10,12 @@ pub(crate) fn to_field_type(
         return Ok(v);
     }
     let has = |t: TypeId| td.types().contains(&t);
+    if let Value::Object(o) = &v
+        && !has(v.type_id())
+        && let Some(refused) = o.cast_check()
+    {
+        return Err(ex.error(refused));
+    }
     let converted = match &v {
         Value::Undefined => None,
         Value::Null => has(TypeId::NULL).then_some(v.clone()),

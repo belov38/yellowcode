@@ -1,10 +1,10 @@
 use roxmltree::Node;
 
-use super::calls::{Commons, calls_in, calls_of, defined_names};
+use super::calls::{Commons, calls_in, calls_of};
 use super::code::Code;
 use super::event_names::EVENTS;
 use super::items::{FormItem, ITEM_TAGS};
-use super::{FormError, NS_LF, ServerMethod, body_of, find_method, shape, words};
+use super::{FormError, NS_LF, ServerMethod, find_method, shape, words};
 use crate::write::same_name;
 use crate::xml;
 
@@ -277,7 +277,7 @@ fn place_of(
         return (HandlerPlace::Server, Vec::new());
     }
     for ext_code in ext_codes.iter().rev() {
-        if let Some(body) = body_of(&ext_code.text, handler) {
+        if let Some(body) = ext_code.body(handler) {
             let calls = calls_of(ext_code, body, cx.methods, cx.commons.as_deref_mut());
             return (HandlerPlace::Client, calls);
         }
@@ -288,15 +288,11 @@ fn place_of(
             Vec::new(),
         );
     };
-    if let Some(body) = body_of(&code.text, handler) {
+    if let Some(body) = code.body(handler) {
         let calls = calls_of(code, body, cx.methods, cx.commons.as_deref_mut());
         return (HandlerPlace::Client, calls);
     }
-    let key = handler.to_lowercase();
-    let defined = defined_names(&code.text)
-        .iter()
-        .filter(|n| **n == key)
-        .count();
+    let defined = code.index().defined(&handler.to_lowercase());
     let mut reason = if defined > 1 {
         "defined more than once in the code the thin client compiles".to_string()
     } else if cx.whole {
@@ -349,7 +345,7 @@ fn report_hints(
     handler: &str,
     cx: &mut HandlerContext,
 ) -> Vec<ReportHint> {
-    let Some(body) = body_of(&code.text, handler) else {
+    let Some(body) = code.body(handler) else {
         return Vec::new();
     };
     let from = (body.as_ptr() as usize).saturating_sub(code.text.as_ptr() as usize);

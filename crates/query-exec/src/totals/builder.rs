@@ -90,6 +90,9 @@ impl<'m, 'a, T> BuilderVec<'m, 'a, T> {
     pub(super) fn pop(&mut self) -> Option<T> {
         self.values.pop()
     }
+    pub(super) fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.values.retain(keep);
+    }
     pub(super) fn clear(&mut self) {
         self.values.clear();
     }

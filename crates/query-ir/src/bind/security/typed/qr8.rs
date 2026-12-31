@@ -48,6 +48,7 @@ impl Typed<'_> {
                 };
                 for (member, field) in &meta.members {
                     let member_binding = self.binding(Some(*member), false)?;
+                    self.collector.denied.members.insert(member_binding.src);
                     let key = Occurrence::Direct(member_binding.src);
                     self.collector.field(key.clone(), *member, *field)?;
                     self.collector.role(key, *member, StdRole::Ref)?;

@@ -12,7 +12,9 @@ use crate::result::QueryResult;
 use crate::source::Row;
 use crate::totals::{
     KeySource, OrderKey, PointSpec, RecordType, RowRef, TotalsError, TotalsSpec, TotalsTree,
-    aggregate, build_sub, compare_keys, record_keys, total_values, with,
+    aggregate,
+    balances::{carried_totals, flat_groups},
+    build_sub, compare_keys, record_keys, total_values, with,
 };
 
 const MAX_FILL: usize = 1_000_000;
@@ -612,6 +614,7 @@ fn items_for(
         }
     };
     let jump = |t: usize| -> Result<(Vec<Item>, FillTarget), WalkError> {
+        balances_jump(&tree.spec, &scope_ctx())?;
         if names.len() > 1 {
             let items = flat_jump(
                 result,
@@ -701,10 +704,62 @@ fn items_for(
     let mut items = items;
     if fill_all && let Some((fill_tree, t)) = filled {
         let ft: &TotalsTree = fill_tree.as_deref().unwrap_or(main);
-        let added = fill_periods(result, ft, &fill_tree, t, &items, &scope_ctx(), level, coll)?;
-        items.extend(added);
+        let below = scope_rows();
+        let added = fill_periods(
+            result,
+            ft,
+            &fill_tree,
+            t,
+            &items,
+            &below,
+            &scope_ctx(),
+            level,
+            coll,
+        )?;
+        let carried = |t: &TotalsTree, col: usize| {
+            (t.spec.balances.as_ref())
+                .is_some_and(|b| b.periods.contains(&col) && !b.aggs.is_empty())
+        };
+        let column = (ft.spec.points.get(t)).and_then(|p| p.column);
+        match column.filter(|c| *c < ft.spec.width && carried(ft, *c)) {
+            Some(column) if !added.is_empty() => {
+                in_time(result, &mut items, added, column)?;
+            }
+            _ => items.extend(added),
+        }
     }
     Ok(items)
+}
+
+fn in_time(
+    result: &QueryResult,
+    items: &mut Vec<Item>,
+    added: Vec<Item>,
+    column: usize,
+) -> Result<(), WalkError> {
+    let at = |item: &Item| match row_of(result, item).and_then(|r| r.get(column)) {
+        Some(QValue::Date(d)) => Some(d.ticks()),
+        _ => None,
+    };
+    if !items.is_sorted_by_key(at) {
+        return Err(WalkError::Later(
+            "ПЕРИОДАМИ: дополнение периодов с остатками не по возрастанию",
+        ));
+    }
+    items.extend(added);
+    items.sort_by_key(at);
+    Ok(())
+}
+
+fn balances_jump(spec: &TotalsSpec, ctx: &[(usize, QValue)]) -> Result<(), WalkError> {
+    let Some(balances) = &spec.balances else {
+        return Ok(());
+    };
+    let below = ctx.iter().any(|(c, _)| balances.periods.contains(c));
+    if !balances.aggs.is_empty() && below {
+        return Err(WalkError::Later("ИТОГИ по остаткам: переход к группировке"));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -775,12 +830,31 @@ fn flat_jump(
     }
     let div = std::cell::Cell::new(false);
     let cell = |r: u32, c: usize| result.rows.get(r as usize).and_then(|x| x.get(c));
-    let make = |kind: RecordType,
-                rows: Vec<u32>,
-                ctx: Vec<(usize, QValue)>|
+    let mut ready = match tree.spec.balances {
+        Some(_) => {
+            let limbs = tree.max_number_limbs;
+            Some(flat_groups(&tree.spec, &result.rows, details, ctx, t, coll, limbs)?.into_iter())
+        }
+        None => None,
+    };
+    let mut make = |kind: RecordType,
+                    rows: Vec<u32>,
+                    ctx: Vec<(usize, QValue)>|
      -> Result<(Item, Vec<QValue>), WalkError> {
-        let aggs = aggregate(&tree.spec.aggs, &rows, cell, coll, tree.max_number_limbs)?;
-        let row = total_values(&tree.spec, &aggs, &ctx, coll, tree.max_number_limbs, &div)?;
+        let row = match &mut ready {
+            Some(rows) => match rows.next() {
+                Some(row) => row,
+                None => {
+                    return Err(WalkError::Later(
+                        "ИТОГИ по остаткам: переход к группировкам",
+                    ));
+                }
+            },
+            None => {
+                let aggs = aggregate(&tree.spec.aggs, &rows, cell, coll, tree.max_number_limbs)?;
+                total_values(&tree.spec, &aggs, &ctx, coll, tree.max_number_limbs, &div)?
+            }
+        };
         let first = rows.first().and_then(|r| result.rows.get(*r as usize));
         let keys = record_keys(&tree.spec, t, &row, first);
         Ok((
@@ -816,6 +890,9 @@ fn flat_jump(
                 groups.push((v, vec![r]));
             }
         }
+    }
+    if point.skip_null {
+        groups.retain(|(v, _)| *v != QValue::Null);
     }
     let whole = if point.dependent.iter().any(|d| d.by_value) {
         Some(tree.first_rows.of(&result.rows, col, coll)?)
@@ -886,6 +963,7 @@ fn fill_periods(
     tree_ref: &Option<Arc<TotalsTree>>,
     t: usize,
     items: &[Item],
+    rows: &[u32],
     ctx: &[(usize, QValue)],
     level: u32,
     coll: ExecCollation<'_>,
@@ -921,40 +999,65 @@ fn fill_periods(
     let (Some(begin), Some(end)) = (per.begin.or(least), per.end.or(greatest)) else {
         return Ok(Vec::new());
     };
-    let nulls = vec![QValue::Null; tree.spec.aggs.len()];
-    let div = std::cell::Cell::new(false);
-    let mut out = Vec::new();
+    let mut missing = Vec::new();
     let mut p = period_start(begin, per.unit, per.week_start);
     while p <= end {
         if !present.contains(&p.ticks()) {
-            if out.len() >= MAX_FILL {
+            if missing.len() >= MAX_FILL {
                 return Err(WalkError::Later("ПЕРИОДАМИ: слишком много периодов"));
             }
-            let inner = with(ctx, col, &QValue::Date(p));
-            let row = total_values(
-                &tree.spec,
-                &nulls,
-                &inner,
-                coll,
-                tree.max_number_limbs,
-                &div,
-            )?;
-            out.push(Item::Virtual(Arc::new(Virtual {
-                kind: RecordType::GroupTotal,
-                tree: tree_ref.clone(),
-                grouping,
-                level,
-                row,
-                details: Vec::new(),
-                ctx: inner,
-            })));
+            missing.push(QValue::Date(p));
         }
         match next_period(p, per.unit, per.week_start) {
             Some(n) => p = n,
             None => break,
         }
     }
-    Ok(out)
+    let carried = (tree.spec.balances.as_ref())
+        .is_some_and(|b| b.periods.contains(&col) && !b.aggs.is_empty());
+    let totals = if carried && !missing.is_empty() {
+        balances_jump(&tree.spec, ctx)?;
+        let limbs = tree.max_number_limbs;
+        carried_totals(
+            &tree.spec,
+            &result.rows,
+            rows,
+            ctx,
+            t,
+            &missing,
+            coll,
+            limbs,
+        )?
+    } else {
+        let nulls = vec![QValue::Null; tree.spec.aggs.len()];
+        let div = std::cell::Cell::new(false);
+        let mut totals = Vec::with_capacity(missing.len());
+        for p in &missing {
+            let inner = with(ctx, col, p);
+            totals.push(total_values(
+                &tree.spec,
+                &nulls,
+                &inner,
+                coll,
+                tree.max_number_limbs,
+                &div,
+            )?);
+        }
+        totals
+    };
+    Ok((missing.iter().zip(totals))
+        .map(|(p, row)| {
+            Item::Virtual(Arc::new(Virtual {
+                kind: RecordType::GroupTotal,
+                tree: tree_ref.clone(),
+                grouping,
+                level,
+                row,
+                details: Vec::new(),
+                ctx: with(ctx, col, p),
+            }))
+        })
+        .collect())
 }
 
 fn unload_tree(tree: &TotalsTree, walk: Walk) -> Vec<TreeRow> {

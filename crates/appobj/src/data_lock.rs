@@ -382,23 +382,60 @@ fn check_source(ex: &mut Execution, item: &Item) -> CallResult<()> {
     Ok(())
 }
 
-fn check_fields(app: &Application, item: &Item) -> CallResult<()> {
-    let Some((fields, open)) = space_fields(app, item) else {
+fn check_fields(ex: &mut Execution, app: &Arc<Application>, item: &Item) -> CallResult<()> {
+    let known = space_fields(app, item);
+    let separators = Separators::of(app, item);
+    if known.is_none() && separators.all.is_empty() {
         return Ok(());
-    };
+    }
+    let others = known.is_none();
+    let (fields, open) = known.unwrap_or_default();
     let entries = item.entries.borrow().clone();
     let space = item.space.key.as_str();
     let refuse = |what: &str| -> bsl_vm::CallError {
         HostError::not_implemented(ITEM, &format!("Заблокировать: {what}")).into()
     };
-    let mut unknown = None;
+    let mut refused = None;
+    let mut areas: Vec<(&Separator, String, Value)> = Vec::new();
     let mut wrong: Vec<(bool, String, String)> = Vec::new();
     for e in &entries {
-        let (Value::String(given), Some(value)) = (&e.field, &e.value) else {
+        let Value::String(given) = &e.field else {
             continue;
         };
         let given = given.to_string_lossy();
         let folded = fold_name(&given);
+        let of_object = fields
+            .iter()
+            .any(|f| fold_name(f.name) == folded || f.en.is_some_and(|en| fold_name(en) == folded));
+        let separator = separators.all.iter().find(|s| s.folded == folded);
+        if let Some(sep) = separator.filter(|_| !of_object) {
+            let not_set = match sep.set {
+                Set::Value => None,
+                Set::Closed => Some(keys::LOCK_FIELD_DISABLED),
+                Set::Absent => Some(keys::LOCK_FIELD_NOT_FOUND),
+            };
+            if let Some(key) = not_set {
+                refused.get_or_insert_with(|| use_error(key, &[space, &given]));
+                continue;
+            }
+            match (&e.value, &e.column) {
+                (Some(Value::Undefined | Value::Null), _) => wrong.push((false, folded, given)),
+                (Some(value), _) => areas.push((sep, given, value.clone())),
+                (None, Some(column)) => {
+                    for value in source_values(ex, item, column)? {
+                        source_type(sep, space, &value)?;
+                    }
+                }
+                (None, None) => {}
+            }
+            continue;
+        }
+        let Some(value) = &e.value else {
+            continue;
+        };
+        if others {
+            continue;
+        }
         let Some((field, shown)) = fields.iter().find_map(|f| {
             if fold_name(f.name) == folded {
                 Some((f, given.clone()))
@@ -411,9 +448,7 @@ fn check_fields(app: &Application, item: &Item) -> CallResult<()> {
             if open {
                 return Err(refuse(&format!("поле {given} пространства задачи")));
             }
-            if unknown.is_none() {
-                unknown = Some(given);
-            }
+            refused.get_or_insert_with(|| use_error(keys::LOCK_FIELD_NOT_FOUND, &[space, &given]));
             continue;
         };
         if !field.observed {
@@ -425,13 +460,155 @@ fn check_fields(app: &Application, item: &Item) -> CallResult<()> {
             None => return Err(refuse("значение поля блокировки")),
         }
     }
-    if let Some(name) = unknown {
-        return Err(use_error(keys::LOCK_FIELD_NOT_FOUND, &[space, &name]).into());
+    if let Some(e) = refused {
+        return Err(e.into());
     }
-    match wrong.iter().min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1))) {
-        Some((_, _, name)) => Err(use_error(keys::LOCK_WRONG_VALUE_TYPE, &[space, name]).into()),
-        None => Ok(()),
+    if let Some((_, _, name)) = wrong.iter().min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1))) {
+        return Err(use_error(keys::LOCK_WRONG_VALUE_TYPE, &[space, name]).into());
     }
+    for (sep, name, value) in &areas {
+        let off = crate::separation_mode::condition_is_off(app, ex, sep.attribute)?;
+        if !off && !crate::fo_version::separator_used(ex, app, sep.attribute)? {
+            continue;
+        }
+        let own = crate::fo_version::separator_value(ex, app, sep.attribute, off)?
+            .map_err(|why| refuse(&why))?;
+        if bsl_vm::ops::equal(&own, value) {
+            continue;
+        }
+        let (Some(given), Some(own)) = (written(value), written(&own)) else {
+            return Err(refuse(&format!("значение разделителя {name}")));
+        };
+        return Err(wrong_area(space, &given, &own).into());
+    }
+    Ok(())
+}
+
+enum Set {
+    Value,
+    Closed,
+    Absent,
+}
+
+struct Separator<'a> {
+    attribute: &'a md_model::MdObject,
+    folded: String,
+    set: Set,
+}
+
+struct Separators<'a> {
+    all: Vec<Separator<'a>>,
+}
+
+impl<'a> Separators<'a> {
+    fn of(app: &'a Application, item: &Item) -> Separators<'a> {
+        let model = app.model();
+        let table = model
+            .storage_of(item.space.obj)
+            .and_then(|st| app.store().storage().try_table(st.main));
+        let all = (model.config.objects.iter())
+            .filter(|o| o.kind == md_model::MdKind::CommonAttribute)
+            .filter(|o| crate::recordset::text(o, "DataSeparation") == Some("Separate"))
+            .map(|attribute| {
+                let of_space = table.is_some_and(|t| {
+                    t.separators
+                        .iter()
+                        .any(|s| s.common_attribute == attribute.id)
+                });
+                let simultaneous = crate::recordset::text(attribute, "SeparatedDataUse")
+                    == Some("IndependentlyAndSimultaneously");
+                Separator {
+                    attribute,
+                    folded: fold_name(&attribute.name),
+                    set: match (of_space, simultaneous && !item.space.records) {
+                        (false, _) => Set::Absent,
+                        (true, true) => Set::Value,
+                        (true, false) => Set::Closed,
+                    },
+                }
+            })
+            .collect();
+        Separators { all }
+    }
+}
+
+fn source_values(ex: &mut Execution, item: &Item, column: &str) -> CallResult<Vec<Value>> {
+    let source = item.source.borrow().clone();
+    let table =
+        ex.get_member(&source, "Колонки").is_ok() && ex.get_member(&source, "Индексы").is_ok();
+    if !table {
+        return Err(HostError::not_implemented(
+            ITEM,
+            &format!(
+                "Заблокировать: разделитель {column} из источника, который не таблица значений"
+            ),
+        )
+        .into());
+    }
+    let mut out = Vec::new();
+    let n = match ex.call_method(&source, "Количество", &mut [], true)? {
+        Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+        _ => 0,
+    };
+    for i in 0..n {
+        let at = Value::from(i as i64);
+        let row = ex.call_method(&source, "Получить", &mut [Arg::Val(at)], true)?;
+        out.push(ex.get_member(&row, column)?);
+    }
+    Ok(out)
+}
+
+fn source_type(sep: &Separator, space: &str, value: &Value) -> CallResult<()> {
+    let of_string = (sep.attribute.prop("Type")).is_some_and(|t| match t {
+        md_model::Value::Type(t) => t.string.is_some(),
+        _ => false,
+    });
+    match value {
+        Value::String(_) if !of_string => {
+            let text = |lang: Lang| {
+                let head = errors::render(keys::LOCK_WRONG_TABLE_VALUES, &[], lang);
+                let ty = match lang {
+                    Lang::Ru => "Строка",
+                    Lang::En => "String",
+                };
+                format!("{head}{space}.{} - {ty}", sep.attribute.name)
+            };
+            Err(HostError::text(&text(Lang::Ru), &text(Lang::En)).into())
+        }
+        Value::String(_) | Value::Number(_) => Ok(()),
+        _ => Err(HostError::not_implemented(
+            ITEM,
+            &format!(
+                "Заблокировать: значение разделителя {} из источника",
+                sep.attribute.name
+            ),
+        )
+        .into()),
+    }
+}
+
+fn written(v: &Value) -> Option<String> {
+    Some(match v {
+        Value::Number(n) => format!("{{\"N\",{n}}}"),
+        Value::String(s) => format!("{{\"S\",\"{}\"}}", s.to_string_lossy().replace('"', "\"\"")),
+        Value::Bool(b) => format!("{{\"B\",{}}}", i32::from(*b)),
+        _ => return None,
+    })
+}
+
+fn wrong_area(space: &str, given: &str, own: &str) -> HostError {
+    let text = |lang: Lang| {
+        let object = match lang {
+            Lang::Ru => "объект",
+            Lang::En => "object",
+        };
+        format!(
+            "{}\n{object}: '{space}' = {given}{}{own}",
+            errors::render(keys::WRONG_SEPARATORS, &[], lang),
+            errors::render(keys::WRONG_SEPARATORS_VALUES, &[], lang)
+        )
+    };
+    HostError::text(&text(Lang::Ru), &text(Lang::En))
 }
 
 fn use_error(key: &'static str, args: &[&str]) -> HostError {
@@ -792,7 +969,7 @@ impl DataLock {
         let items: Vec<Rc<Item>> = self.items.borrow().clone();
         for item in &items {
             check_source(ex, item)?;
-            check_fields(&self.app, item)?;
+            check_fields(ex, &self.app, item)?;
         }
         let wait = self.app.options().lock_timeout;
         for item in items {
@@ -820,8 +997,10 @@ impl DataLock {
                 .lock(self.app.locks(), &item.space.key, item.mode.get(), wait)
                 .is_err()
             {
+                let e = conflict().into();
+                txn.note_failure(ex, &e);
                 txn.poison();
-                return Err(conflict().into());
+                return Err(e);
             }
         }
         Ok(Value::Undefined)

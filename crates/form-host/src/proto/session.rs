@@ -930,9 +930,104 @@ fn source_lines(text: &str) -> Vec<(String, String)> {
     out
 }
 
+#[derive(Default)]
+struct ModuleLayout {
+    methods_end: usize,
+    body: Option<(usize, usize)>,
+    comments: std::collections::HashMap<usize, usize>,
+}
+
+fn module_layout(text: &str) -> ModuleLayout {
+    use bsl_syntax::{Kw, SourceText, TokenKind};
+    let src = SourceText::from_module_str("", text);
+    let lexed = bsl_syntax::tokenize(&src);
+    let tokens = &lexed.tokens;
+    let mut out = ModuleLayout::default();
+    if tokens.iter().any(|t| matches!(t.kind, TokenKind::Bad(_))) {
+        return out;
+    }
+    let line = |at: u32| src.pos(at).line.saturating_sub(1) as usize;
+    let mut i = 0;
+    let mut end: Option<u32> = None;
+    while let Some(t) = tokens.get(i) {
+        let next = |mut i: usize, stop: &[TokenKind]| {
+            while tokens
+                .get(i)
+                .is_some_and(|t| t.kind != TokenKind::Eof && !stop.contains(&t.kind))
+            {
+                i += 1;
+            }
+            i
+        };
+        match t.kind {
+            TokenKind::Eof => break,
+            TokenKind::Directive | TokenKind::Unknown => i += 1,
+            TokenKind::Amp => {
+                i += 2;
+                if tokens.get(i).is_some_and(|t| t.kind == TokenKind::LParen) {
+                    i = next(i, &[TokenKind::RParen]) + 1;
+                }
+            }
+            TokenKind::Kw(Kw::Var) => i = next(i, &[TokenKind::Semicolon]) + 1,
+            TokenKind::Kw(Kw::Procedure | Kw::Function) => {
+                i = next(
+                    i,
+                    &[
+                        TokenKind::Kw(Kw::EndProcedure),
+                        TokenKind::Kw(Kw::EndFunction),
+                    ],
+                );
+                if let Some(last) = tokens.get(i).filter(|t| t.kind != TokenKind::Eof) {
+                    out.methods_end = line(last.span.start) + 1;
+                    end = Some(last.span.end);
+                }
+                i += 1;
+            }
+            _ if tokens
+                .get(i + 1)
+                .is_some_and(|n| matches!(n.kind, TokenKind::Kw(Kw::Procedure | Kw::Function))) =>
+            {
+                i += 1;
+            }
+            _ => {
+                let first = line(t.span.start);
+                let after = end.filter(|e| line(*e) == first).unwrap_or(t.span.start);
+                out.body = Some((first, src.pos(after).col.saturating_sub(1) as usize));
+                break;
+            }
+        }
+    }
+    let units = src.units();
+    let mut from = 0usize;
+    for t in tokens {
+        let to = t.span.start as usize;
+        let mut k = from;
+        while k + 1 < to {
+            if units[k] == u16::from(b'/') && units[k + 1] == u16::from(b'/') {
+                let pos = src.pos(u32::try_from(k).unwrap_or(u32::MAX));
+                let l = pos.line.saturating_sub(1) as usize;
+                out.comments
+                    .entry(l)
+                    .or_insert(pos.col.saturating_sub(1) as usize);
+                while k < to && !matches!(units[k], 0x0A | 0x0D) {
+                    k += 1;
+                }
+            } else {
+                k += 1;
+            }
+        }
+        from = t.span.end as usize;
+    }
+    out
+}
+
 pub fn form_module_part(text: &str, ext: &str) -> String {
+    let whole = module_layout(text);
+    let after_methods = whole.body.is_some().then_some(whole.methods_end);
     let (text, blanked) = thin_client_text(text);
     let text = text.as_str();
+    let layout = module_layout(text);
+    let client = ext == "3";
     let want: &[&str] = match ext {
         "3" => &["&наклиенте", "&atclient"],
         _ => &[
@@ -946,6 +1041,29 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let lines = source_lines(text);
     for (i, (line, end)) in lines.iter().enumerate() {
+        if after_methods.is_some_and(|m| i >= m) {
+            (keep, in_method) = (false, false);
+        }
+        let of_body = layout.body.is_some_and(|(b, _)| i >= b);
+        let shared = layout
+            .body
+            .filter(|(b, _)| i == *b && i < whole.methods_end);
+        if shared.is_none() && client && of_body {
+            if blanked.get(i).copied().unwrap_or(false) {
+                out.push_str(line);
+            } else if !line.trim_start().starts_with('#') {
+                out.push_str(split_at(line, layout.comments.get(&i)).0);
+            }
+            out.push_str(end);
+            continue;
+        }
+        if shared.is_none()
+            && !client
+            && (of_body || whole.methods_end > 0 && after_methods.is_some_and(|m| i >= m))
+        {
+            out.push_str(end);
+            continue;
+        }
         if blanked.get(i).copied().unwrap_or(false) {
             if keep || !in_method {
                 out.push_str(line);
@@ -1000,7 +1118,15 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
         let variables = !keep && (t.starts_with("перем ") || t.starts_with("var "));
         let variables_kept = variables && pending.take() == Some(true);
         let directive_kept = t.starts_with('&') && pending == Some(true);
-        if keep || directive_kept || variables_kept {
+        if let Some((_, col)) = shared {
+            let code = split_at(line, layout.comments.get(&i)).0;
+            out.push_str(match (client, keep) {
+                (true, true) => code,
+                (true, false) => split_at(code, Some(&col)).1,
+                (false, true) => split_at(code, Some(&col)).0,
+                (false, false) => "",
+            });
+        } else if keep || directive_kept || variables_kept {
             let indent = line.len() - line.trim_start().len();
             if line[indent..].starts_with("//") {
                 out.push_str(&line[..indent]);
@@ -1019,6 +1145,18 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
         }
     }
     out
+}
+
+fn split_at<'l>(line: &'l str, at: Option<&usize>) -> (&'l str, &'l str) {
+    let mut units = 0;
+    let byte = at.and_then(|at| {
+        line.char_indices().find_map(|(byte, c)| {
+            let here = units >= *at;
+            units += c.len_utf16();
+            here.then_some(byte)
+        })
+    });
+    line.split_at(byte.unwrap_or(line.len()))
 }
 
 pub fn modules(cfg: &Configuration) -> Vec<ModuleDef> {

@@ -267,6 +267,15 @@ pub(crate) struct WindowInfo {
     pub(crate) current: bool,
 }
 
+type ServerErrors = std::collections::VecDeque<(std::rc::Rc<bsl_vm::ErrorInfo>, String)>;
+
+const SERVER_ERRORS_KEPT: usize = 256;
+
+pub(crate) struct WriteParams {
+    pub(crate) given: onec_client::Structure,
+    pub(crate) posting: Option<bool>,
+}
+
 pub(crate) struct HostData {
     bridge: Shared,
     home_forms: Option<Vec<HomeForm>>,
@@ -288,6 +297,8 @@ pub(crate) struct HostData {
     pub(crate) short_title: String,
     pub(crate) interface_refreshed: bool,
     attr_values: Vec<((usize, usize), String, bsl_vm::Value)>,
+    server_errors: std::cell::RefCell<ServerErrors>,
+    write_params: Option<WriteParams>,
     item_values: Vec<((usize, i64), &'static str, bsl_vm::Value)>,
     planners: Vec<((String, usize), String)>,
     form_unique_keys: std::collections::HashMap<String, bsl_vm::Value>,
@@ -889,6 +900,8 @@ pub(crate) struct ClientState {
     pub(crate) app_title: Option<String>,
     pub(crate) short_title: String,
     pub(crate) interface_refreshed: bool,
+    server_errors: ServerErrors,
+    write_params: Option<WriteParams>,
     planners: Vec<((String, usize), String)>,
     pub(crate) notification_handlers: Vec<NotificationHandler>,
     pub(crate) late_notifications: queue::LateNotifications,
@@ -1412,6 +1425,14 @@ impl bsl_vm::SessionEnv for ClientEnv {
 }
 
 impl ClientState {
+    pub(crate) fn give_write_params(&mut self, params: Option<WriteParams>) {
+        self.write_params = params;
+    }
+
+    pub(crate) fn write_params(&mut self) -> Option<WriteParams> {
+        self.write_params.take()
+    }
+
     pub(crate) fn set_clock(&mut self, clock: Arc<dyn bsl_vm::SessionEnv>) {
         self.clock = Some(clock);
     }
@@ -2486,6 +2507,8 @@ fn exec_handler(
             app: state.app.clone(),
             server_reuse: std::mem::take(&mut state.server_reuse),
             attr_values: Vec::new(),
+            server_errors: std::cell::RefCell::new(std::mem::take(&mut state.server_errors)),
+            write_params: state.write_params.take(),
             item_values: Vec::new(),
             planners: std::mem::take(&mut state.planners),
             form_unique_keys: std::mem::take(&mut state.form_unique_keys),
@@ -3060,6 +3083,8 @@ fn exec_handler(
             state.short_title = d.short_title;
             state.interface_refreshed |= d.interface_refreshed;
             state.planners = d.planners;
+            state.server_errors = d.server_errors.into_inner();
+            state.write_params = d.write_params;
             state.form_unique_keys = d.form_unique_keys;
             state.lists_changed = d.lists_changed;
             state.form_add_props_override = d.form_add_props_override;
@@ -9197,11 +9222,36 @@ pub(crate) fn write_refused(o: &CallOutcome) -> bool {
     )
 }
 
+fn mode_of_document(run: &FormRun, asked: Option<&'static str>) -> &'static str {
+    let flag = |name: &str| matches!(run.value_of(name), Some(Value::Bool(true)));
+    asked
+        .or_else(|| windows::document_mode(run))
+        .unwrap_or_else(|| {
+            onec_client::write::default_document_mode(
+                flag("Объект.Проведен"),
+                flag("Объект.ПометкаУдаления"),
+            )
+        })
+}
+
+pub(crate) fn write_params_of(
+    live: &Live,
+    document: bool,
+    mode: Option<&'static str>,
+) -> WriteParams {
+    let mode = document.then(|| mode_of_document(&live.run, mode));
+    WriteParams {
+        given: windows::standard_parameters(mode),
+        posting: mode.map(|m| m == "Posting"),
+    }
+}
+
 pub(crate) fn write_live(
     mut session: Session,
     live: Live,
     document: bool,
     mode: Option<&'static str>,
+    params: Option<WriteParams>,
 ) -> (Session, Live, Result<(), String>) {
     let Live {
         mut run,
@@ -9210,23 +9260,13 @@ pub(crate) fn write_live(
         failed,
         mut modified,
     } = live;
-    let standard = document && mode.is_none();
-    let flag = |name: &str| matches!(run.value_of(name), Some(Value::Bool(true)));
-    let mode = document.then(|| {
-        mode.unwrap_or_else(|| {
-            onec_client::write::default_document_mode(
-                flag("Объект.Проведен"),
-                flag("Объект.ПометкаУдаления"),
-            )
-        })
-    });
+    let standard = document;
+    let mode = document.then(|| mode_of_document(&run, mode));
     let change = with_pending(&run, &pending, &ObjectChange::default());
-    let result = match checks_unsent(&pending).and_then(|()| {
-        if standard {
-            session.form_write_close_call(&mut run, &change, mode)
-        } else {
-            session.form_write_call(&mut run, &change, mode)
-        }
+    let result = match checks_unsent(&pending).and_then(|()| match &params {
+        Some(p) => session.form_write_params_call(&mut run, &change, &p.given, p.posting, standard),
+        None if standard => session.form_write_close_call(&mut run, &change, mode),
+        None => session.form_write_call(&mut run, &change, mode),
     }) {
         Ok(at) => {
             pending.clear();

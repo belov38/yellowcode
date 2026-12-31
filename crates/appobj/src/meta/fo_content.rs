@@ -120,6 +120,10 @@ impl FoContent {
     }
 }
 
+pub(super) fn has(v: &dyn std::any::Any) -> bool {
+    v.is::<FoContent>() || v.is::<FoItem>()
+}
+
 impl HostObject for FoContent {
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.bytes(self.items.len() as u64 * std::mem::size_of::<Option<MdPath>>() as u64)?;

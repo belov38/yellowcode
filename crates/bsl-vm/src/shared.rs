@@ -24,8 +24,17 @@ pub trait SharedObject: Send + Sync {
 impl SharedValue {
     pub fn from_object(object: &dyn crate::HostObject) -> Option<Self> {
         Some(Self::Object(Arc::new(CollectionCopy(
-            crate::session_graph::Graph::snapshot_object(object)?,
+            crate::session_graph::Graph::snapshot_object(object, false)?,
         ))))
+    }
+
+    pub fn kept(value: &Value) -> Option<Self> {
+        match value {
+            Value::Object(o) if o.session_transfer_supported() => Some(Self::Object(Arc::new(
+                CollectionCopy(crate::session_graph::Graph::snapshot_object(&**o, true)?),
+            ))),
+            _ => Self::from_value(value),
+        }
     }
 
     pub fn from_value_in(ex: &mut Execution, value: &Value) -> Result<Option<Self>, Exception> {
@@ -38,7 +47,8 @@ impl SharedValue {
         let retained = ex.measure_retained_lenient(0, |visit| visit.value(value))?;
         if let Value::Object(object) = value {
             let limit = crate::reuse::memory_limit(ex).map(|limit| limit.saturating_sub(retained));
-            let Some(work) = crate::session_graph::retire::acyclic(object.as_ref(), limit) else {
+            let Some(work) = crate::session_graph::retire::acyclic(object.as_ref(), limit, false)
+            else {
                 return Ok(None);
             };
             ex.charge(work)?;

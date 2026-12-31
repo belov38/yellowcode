@@ -249,7 +249,7 @@ struct Request {
     params: Vec<(String, Param)>,
 }
 
-enum Param {
+pub(super) enum Param {
     Text {
         ty: String,
         text: String,
@@ -260,6 +260,10 @@ enum Param {
     Picture(String),
     DcsSettings(String),
     DcsUserSettings(String),
+    Xml {
+        ty: String,
+        xml: String,
+    },
     RecordKey {
         register: String,
         fields: Vec<(String, Param)>,
@@ -267,6 +271,17 @@ enum Param {
         xsi: String,
         raw: String,
     },
+}
+
+impl Param {
+    fn xml_type(&self) -> Option<&str> {
+        match self {
+            Param::Xml { ty, .. } => Some(ty),
+            Param::Array(list) => list.iter().find_map(Param::xml_type),
+            Param::Structure(props) => props.iter().find_map(|(_, p)| p.xml_type()),
+            _ => None,
+        }
+    }
 }
 
 fn storage_params(params: &[(String, Param)]) -> Vec<super::sysform_storage::Param<'_>> {
@@ -310,6 +325,36 @@ fn xml_with_ns(v: roxmltree::Node) -> String {
     format!("{}{decls}{}", &fragment[..name_end], &fragment[name_end..])
 }
 
+fn read_by_text(ty: &str) -> bool {
+    match ty.split_once(':') {
+        None | Some(("xs" | "cfg", _)) => true,
+        Some(("v8", local)) => {
+            matches!(local, "Null" | "UUID" | "DataChangeType" | "ValueStorage")
+        }
+        Some(("ent", local)) => local == "FoldersAndItemsUse",
+        Some(_) => false,
+    }
+}
+
+fn refuse_unread_filter(params: &[(String, Param)], of: &str) -> Result<(), QueryError> {
+    let refuse = |name: &str, ty: &str| {
+        Err(QueryError::Unobserved(format!(
+            "the parameter {name} of the type {ty} of a form with {of}"
+        )))
+    };
+    match params.iter().find(|(n, _)| n == "Отбор" || n == "Filter") {
+        Some((n, Param::Xml { ty, .. })) => refuse(n, ty),
+        Some((n, Param::Structure(props))) => match props
+            .iter()
+            .find_map(|(k, p)| p.xml_type().map(|ty| (k, ty)))
+        {
+            Some((k, ty)) => refuse(&format!("{n}.{k}"), ty),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
 fn read_param(v: roxmltree::Node, depth: usize) -> Result<Param, QueryError> {
     let ty = v
         .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
@@ -325,7 +370,7 @@ fn read_param(v: roxmltree::Node, depth: usize) -> Result<Param, QueryError> {
             _ => {}
         }
     }
-    if ty == "v8:ValueListType" {
+    if matches!(ty.as_str(), "v8:ValueListType" | "v8:Map") {
         return Ok(Param::List(
             v.document().input_text()[v.range()].to_string(),
         ));
@@ -338,13 +383,13 @@ fn read_param(v: roxmltree::Node, depth: usize) -> Result<Param, QueryError> {
             .and_then(|r| r.strip_prefix("{http://v8.1c.ru/8.1/data/ui}"))
             .filter(|_| v.attribute("t") == Some("false") && v.attributes().count() == 3)
             .filter(|n| !n.is_empty());
-        return match name {
-            Some(n) => Ok(Param::Picture(n.to_string())),
-            None => Err(QueryError::Unobserved(format!(
-                "a parameter of the type Picture: {}",
-                &v.document().input_text()[v.range()]
-            ))),
-        };
+        return Ok(match name {
+            Some(n) => Param::Picture(n.to_string()),
+            None => Param::Xml {
+                xml: xml_with_ns(v),
+                ty,
+            },
+        });
     }
     let record_key = ty
         .strip_prefix("cfg:InformationRegisterRecordKey.")
@@ -397,6 +442,12 @@ fn read_param(v: roxmltree::Node, depth: usize) -> Result<Param, QueryError> {
         return Ok(Param::Array(items));
     }
     if ty != "v8:Structure" {
+        if !read_by_text(&ty) {
+            return Ok(Param::Xml {
+                xml: xml_with_ns(v),
+                ty,
+            });
+        }
         return Ok(Param::Text {
             ty,
             text: v.text().unwrap_or("").to_string(),
@@ -465,6 +516,101 @@ fn read_request(cfg: &Configuration, body: &[u8]) -> Result<Request, QueryError>
         }
     }
     Ok(Request { key, params })
+}
+
+pub(crate) struct GroupLink {
+    pub(crate) body: Vec<u8>,
+    pub(crate) not_made: Option<String>,
+}
+
+pub(crate) fn link_of_group(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    body: &[u8],
+) -> Option<GroupLink> {
+    let text = std::str::from_utf8(body).ok()?;
+    let text = text.trim_start_matches('\u{feff}');
+    if !text.contains("e1cib/data/") {
+        return None;
+    }
+    let doc = xml_tree::parse(text).ok()?;
+    let root = doc.root_element();
+    let child = |name: &str| root.children().find(|n| n.tag_name().name() == name);
+    if child("key")
+        .or_else(|| child("id"))
+        .is_some_and(|n| n.text().is_some())
+    {
+        return None;
+    }
+    let link = child("url")?;
+    let (key, param) = url_form(cfg, link.text()?).ok()?;
+    let (_, Param::Text { ty, text: uuid }) = param? else {
+        return None;
+    };
+    let mut parts = key.split('.');
+    let kind = ObjKind::from_word(parts.next()?)?;
+    let name = parts.next()?;
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == kind.md_kind() && o.name == name)?;
+    if !super::hierarchy::has_groups(o) {
+        return None;
+    }
+    let group = ex.privileged(|ex| {
+        let r = param_value(ex, &ty, &uuid).ok()?;
+        ex.get_member(&r, "ЭтоГруппа").ok()
+    });
+    if !matches!(group, Some(Value::Bool(true))) {
+        return None;
+    }
+    let own = ["DefaultFolderForm", "AuxiliaryFolderForm"]
+        .iter()
+        .any(|p| !matches!(form_ref(cfg, o, o.prop(p)), FormRef::Empty));
+    let not_made = if own {
+        None
+    } else {
+        super::generated::refusal(cfg, o, super::generated::GenKind::Folder)
+    };
+    let id = format!("<id>urn:form:md:{FOLDER_KIND}:{}</id>", o.id);
+    let mut key = String::from(
+        "<prm><name>Ключ</name><val xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"",
+    );
+    escape(&ty, &mut key);
+    key.push_str(&format!("\">{uuid}</val></prm>"));
+    let prms = child("prms");
+    for p in prms
+        .iter()
+        .flat_map(|p| p.children())
+        .filter(|p| p.is_element())
+    {
+        let name = p
+            .children()
+            .find(|n| n.tag_name().name() == "name")
+            .and_then(|n| n.text());
+        if !matches!(name, Some("Ключ" | "Key")) {
+            key.push_str(&text[p.range()]);
+        }
+    }
+    let key = format!("<prms>{key}</prms>");
+    let mut places = match prms {
+        Some(prms) => vec![(link.range(), id), (prms.range(), key)],
+        None => vec![(link.range(), id + &key)],
+    };
+    places.sort_by_key(|(at, _)| at.start);
+    let mut out = String::with_capacity(text.len() + 512);
+    let mut from = 0;
+    for (at, new) in places {
+        out.push_str(&text[from..at.start]);
+        out.push_str(&new);
+        from = at.end;
+    }
+    out.push_str(&text[from..]);
+    Some(GroupLink {
+        body: out.into_bytes(),
+        not_made,
+    })
 }
 
 pub(crate) struct Asked {
@@ -1221,7 +1367,10 @@ pub(crate) fn native_scope(cfg: &Configuration, body: &[u8]) -> Result<(), Query
                 && matches!(
                     default_prop(w),
                     Some((
-                        "DefaultChoiceForm" | "DefaultListForm" | "DefaultObjectForm",
+                        "DefaultChoiceForm"
+                            | "DefaultListForm"
+                            | "DefaultObjectForm"
+                            | "DefaultFolderForm",
                         _,
                         _
                     ))
@@ -4062,6 +4211,55 @@ pub(crate) fn write_attribute_changes(
     Ok(types)
 }
 
+fn write_record_key(
+    out: &mut String,
+    ex: &mut Execution,
+    v: &Value,
+    typed: bool,
+) -> Result<bool, QueryError> {
+    let Some(fields) = crate::data::record_key_fields(ex, v) else {
+        return Ok(false);
+    };
+    let refused = |e: Exception| {
+        QueryError::Unobserved(format!(
+            "a record key of the form data: {}",
+            crate::proto::exc_text(&e)
+        ))
+    };
+    let fields = fields.map_err(refused)?;
+    if typed {
+        let name = (ex.runtime().types().app_type(v.type_id()))
+            .map(|i| i.name_en.clone())
+            .ok_or_else(|| QueryError::Unobserved("the type of a record key".into()))?;
+        if appobj::is_empty_record_key(v) {
+            out.push_str(&format!("<uo:v xsi:type=\"cfg:{name}\"/>"));
+            return Ok(true);
+        }
+        out.push_str(&format!("<uo:v xsi:type=\"cfg:{name}\">"));
+    } else {
+        out.push_str("<uo:v>");
+    }
+    for (en, _, value, xsi) in fields {
+        if matches!(value, Value::Undefined) {
+            out.push_str(&format!("<cfg:{en} xsi:nil=\"true\"/>"));
+            continue;
+        }
+        let text = value_text(ex, &value)?.unwrap_or_default();
+        let ty = xsi
+            .map(|t| format!(" xsi:type=\"{t}\""))
+            .unwrap_or_default();
+        if text.is_empty() {
+            out.push_str(&format!("<cfg:{en}{ty}/>"));
+        } else {
+            out.push_str(&format!("<cfg:{en}{ty}>"));
+            escape(&text, out);
+            out.push_str(&format!("</cfg:{en}>"));
+        }
+    }
+    out.push_str("</uo:v>");
+    Ok(true)
+}
+
 pub(crate) fn write_value(
     out: &mut String,
     ex: &mut Execution,
@@ -4167,28 +4365,7 @@ pub(crate) fn write_value(
         out.push_str("</uo:v>");
         return Ok(());
     }
-    if let Some(fields) = crate::data::record_key_fields(ex, v) {
-        let fields = fields.map_err(|e| {
-            QueryError::Unobserved(format!(
-                "a record key of the form data: {}",
-                crate::proto::exc_text(&e)
-            ))
-        })?;
-        out.push_str("<uo:v>");
-        for (en, _, value, xsi) in fields {
-            let text = value_text(ex, &value)?.unwrap_or_default();
-            let ty = xsi
-                .map(|t| format!(" xsi:type=\"{t}\""))
-                .unwrap_or_default();
-            if text.is_empty() {
-                out.push_str(&format!("<cfg:{en}{ty}/>"));
-            } else {
-                out.push_str(&format!("<cfg:{en}{ty}>"));
-                escape(&text, out);
-                out.push_str(&format!("</cfg:{en}>"));
-            }
-        }
-        out.push_str("</uo:v>");
+    if write_record_key(out, ex, v, false)? {
         return Ok(());
     }
     if crate::chart::is_chart(v) {
@@ -4236,6 +4413,12 @@ pub(crate) fn write_value(
         out.push_str(empty);
         return Ok(());
     }
+    if let Some(text) = text_document(ex, v) {
+        out.push_str(&format!("<uo:v><content xmlns=\"{TEXT_DOCUMENT_NS}\">"));
+        escape(&text, out);
+        out.push_str("</content></uo:v>");
+        return Ok(());
+    }
     if is_of(v, "ОписаниеТипов")
         || matches!(v, Value::Object(_)) && super::descr::settings_part(v.type_id()).is_some()
     {
@@ -4253,6 +4436,18 @@ pub(crate) fn write_value(
     Ok(())
 }
 
+pub(crate) const TEXT_DOCUMENT_NS: &str = "http://v8.1c.ru/8.1/data/txtedt";
+
+pub(crate) fn text_document(ex: &mut Execution, v: &Value) -> Option<String> {
+    if !is_of(v, "TextDocument") {
+        return None;
+    }
+    match ex.call_method(v, "ПолучитьТекст", &mut [], true).ok()? {
+        Value::String(s) => Some(s.to_string_lossy()),
+        _ => None,
+    }
+}
+
 fn empty_part(ex: &mut Execution, v: &Value) -> Option<&'static str> {
     const EMPTY: [(&str, &str, &str); 3] = [
         ("Picture", "Картинка", "<uo:v t=\"false\"/>"),
@@ -4261,8 +4456,7 @@ fn empty_part(ex: &mut Execution, v: &Value) -> Option<&'static str> {
     ];
     let (_, name, xml) = EMPTY.into_iter().find(|(en, ..)| is_of(v, en))?;
     if name == "ТекстовыйДокумент" {
-        let text = ex.call_method(v, "ПолучитьТекст", &mut [], true).ok()?;
-        return matches!(text, Value::String(s) if s.to_string_lossy().is_empty()).then_some(xml);
+        return text_document(ex, v)?.is_empty().then_some(xml);
     }
     let mut args = [Arg::Val(Value::from(""))];
     let args = if name == "ОписаниеТипов" {
@@ -4986,6 +5180,9 @@ fn write_field_value_with_cfg(
         out.push_str(&typed_ref(ex, v, false)?);
         return Ok(());
     }
+    if ty.ids.len() != 1 && write_record_key(out, ex, v, true)? {
+        return Ok(());
+    }
     if ty.ids.len() != 1 && write_period(out, ex, v, true)? {
         return Ok(());
     }
@@ -5115,10 +5312,6 @@ pub(crate) fn write_record_set(
         )))
     };
     let (id, bounds) = match (filter, answer) {
-        (SetFilter::Platform(0), SetAnswer::Query) => (0, false),
-        (SetFilter::Platform(_), SetAnswer::Query) => {
-            return unobserved("the filter after a write in the data of an opening");
-        }
         (SetFilter::Platform(k), _) => (k, false),
         (SetFilter::Code, SetAnswer::Write) => {
             return unobserved(
@@ -6497,6 +6690,19 @@ pub(crate) fn settings_x(
     v: &Value,
     member: &str,
 ) -> Result<yellowcode_core::remote::planner::X, QueryError> {
+    let text = settings_file(ex, v, member)?;
+    let doc = xml_tree::parse(&text)
+        .map_err(|e| QueryError::Unobserved(format!("the settings of a composer: {e}")))?;
+    let mut x = x_from_dcs_node(doc.root_element());
+    without_indent(&mut x);
+    Ok(x)
+}
+
+pub(crate) fn settings_file(
+    ex: &mut Execution,
+    v: &Value,
+    member: &str,
+) -> Result<String, QueryError> {
     let failed = |e: Exception| {
         QueryError::Unobserved(format!(
             "the settings of a composer: {}",
@@ -6515,18 +6721,13 @@ pub(crate) fn settings_x(
         false,
     )
     .map_err(failed)?;
-    let text = match ex
+    match ex
         .call_method(&w, "Закрыть", &mut [], true)
         .map_err(failed)?
     {
-        Value::String(s) => s.to_string_lossy(),
-        _ => String::new(),
-    };
-    let doc = xml_tree::parse(&text)
-        .map_err(|e| QueryError::Unobserved(format!("the settings of a composer: {e}")))?;
-    let mut x = x_from_dcs_node(doc.root_element());
-    without_indent(&mut x);
-    Ok(x)
+        Value::String(s) => Ok(s.to_string_lossy()),
+        _ => Ok(String::new()),
+    }
 }
 
 pub(crate) fn write_call_composer(
@@ -7126,9 +7327,10 @@ pub(crate) fn typed_value(
     param(ex, &p)
 }
 
-fn param(ex: &mut Execution, p: &Param) -> Result<Value, QueryError> {
+pub(super) fn param(ex: &mut Execution, p: &Param) -> Result<Value, QueryError> {
     match p {
         Param::Text { ty, text } => param_value(ex, ty, text),
+        Param::Xml { xml, .. } => super::call::param_of_xml(ex, xml),
         Param::List(xml) => list_param(ex, xml),
         Param::Picture(name) => {
             let failed = |e: Exception| {
@@ -7231,7 +7433,7 @@ fn param(ex: &mut Execution, p: &Param) -> Result<Value, QueryError> {
 fn list_param(ex: &mut Execution, xml: &str) -> Result<Value, QueryError> {
     let failed = |e: Exception| {
         QueryError::Unobserved(format!(
-            "a parameter of the type v8:ValueListType: {}",
+            "a parameter of a value list or a map: {}",
             crate::proto::exc_text(&e)
         ))
     };
@@ -7570,7 +7772,11 @@ fn saving_paths(
                 paths.push(vec![step.to_string()]);
                 continue;
             }
-            let steps = super::elements::steps_fields(descr, field);
+            let steps = super::elements::steps_fields(descr, field).filter(|_| {
+                !field
+                    .split('.')
+                    .any(|s| super::elements::step_and_item(s).1.is_some())
+            });
             let Some(steps) = steps else {
                 return refuse(name, field, "a step not described");
             };
@@ -7722,6 +7928,11 @@ fn trim_title(s: &str) -> &str {
 }
 
 pub(crate) fn presentation_or_error(ex: &mut Execution, v: &Value) -> Result<String, QueryError> {
+    appobj::present::forget_value(ex, v);
+    kept_presentation(ex, v)
+}
+
+fn kept_presentation(ex: &mut Execution, v: &Value) -> Result<String, QueryError> {
     match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
         Ok(Value::String(s)) => Ok(s.to_string_lossy()),
         Err(e) if appobj::present::stops(&e) => Err(QueryError::Code(super::exc_text(&e))),
@@ -7732,11 +7943,12 @@ pub(crate) fn presentation_or_error(ex: &mut Execution, v: &Value) -> Result<Str
 pub(crate) fn row_presentation(ex: &mut Execution, v: &Value) -> Result<String, QueryError> {
     match appobj::present::hidden_in_a_list(ex, v) {
         Some(text) => Ok(text.to_string_lossy()),
-        None => presentation_or_error(ex, v),
+        None => kept_presentation(ex, v),
     }
 }
 
 pub(crate) fn presentation(ex: &mut Execution, v: &Value) -> String {
+    appobj::present::forget_value(ex, v);
     match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
         Ok(Value::String(s)) => s.to_string_lossy(),
         _ => String::new(),
@@ -7811,7 +8023,7 @@ pub(crate) fn is_folder(ex: &mut Execution, data: &Value) -> bool {
     matches!(ex.get_member(data, "ЭтоГруппа"), Ok(Value::Bool(true)))
 }
 
-fn extended_list_presentation(o: &MdObject) -> String {
+pub(super) fn extended_list_presentation(o: &MdObject) -> String {
     ru_prop(o, "ExtendedListPresentation").unwrap_or_else(|| list_presentation(o))
 }
 
@@ -8372,15 +8584,41 @@ pub(crate) fn query(
     {
         params.key = None;
     }
+    if objform
+        && let Some(r) = params.key.as_ref().and_then(appobj::values::refs::as_ref)
+        && let of = app.model().obj(r.obj)
+        && (Some(of.kind) != t.kind || of.name != t.object.name)
+    {
+        if !matches!(
+            t.kind,
+            Some(ObjKind::Catalog | ObjKind::Document | ObjKind::ChartOfCharacteristicTypes)
+        ) {
+            return Err(QueryError::Unobserved(format!(
+                "the key of a form of {}",
+                req.key
+            )));
+        }
+        params.key = None;
+    }
     let record_form = spec.desc.attributes.iter().any(|a| {
         a.main
             && matches!(a.ty.kind(), form_model::TypeKind::Other(t) if t.starts_with("cfg:InformationRegisterRecordManager."))
     });
-    if !objform && !record_form && params.key.is_some() {
-        return Err(QueryError::Unobserved(format!(
-            "the key of a form of {}",
-            req.key
-        )));
+    if !objform
+        && !record_form
+        && let Some(v) = params.key.take()
+    {
+        let of_processor = |a: &&form_model::Attribute| matches!(a.ty.types.as_slice(), [t] if t.starts_with("cfg:DataProcessorObject."));
+        if !(spec.desc.attributes.iter())
+            .filter(|a| a.main)
+            .all(|a| of_processor(&a))
+        {
+            return Err(QueryError::Unobserved(format!(
+                "the key of a form of {}",
+                req.key
+            )));
+        }
+        params.params.push(("Ключ".to_string(), v));
     }
     let key = params.key.clone();
     let fid = uuid_of(format!("fid:{form_id}:{seq}").as_bytes());
@@ -8443,6 +8681,9 @@ pub(crate) fn query(
         if let Some(table) = super::hippo::composer_table_without_columns(&elements) {
             return Err(refused(format!("the columns of the table {table}")));
         }
+        if let Some(table) = super::elements::filled_user_settings(cfg, &described_id).first() {
+            return Err(refused(format!("the actions of the table {table}")));
+        }
     }
     if let Ok(elements) = super::elements::elements_with(cfg, &described_id, &Vec::new(), &rights) {
         super::auto_graft::graft(&mut spec.desc, &elements);
@@ -8455,6 +8696,17 @@ pub(crate) fn query(
         Ok(OpenOutcome::Cancelled) => return Err(QueryError::Cancelled),
         Err(e) => return Err(super::call::raised_in(&form_id, t.source, &e)),
     };
+    if let Some(form_xml) = form_xml_text(cfg, t.form_id) {
+        super::list_told::opened(
+            app,
+            ex,
+            cfg,
+            &spec.desc.items,
+            &form,
+            (&spec.name, &form_id, t.form_id),
+            (&form_xml, t.generated.is_some()),
+        )?;
+    }
     let key_of = |name: &str| -> Result<String, QueryError> {
         match form.form.property(name) {
             Some(Value::String(s)) => Ok(s.to_string_lossy()),
@@ -8558,7 +8810,20 @@ pub(crate) fn query(
     if let Some(word) = t.default.filter(|_| t.generated.is_none()) {
         let (_, en_w, _) = default_prop(word).unwrap_or(("", "Form", "Форма"));
         let times = if repeat_alt_names { 2 } else { 1 };
-        for _ in 0..times {
+        let of_items = word == "ФормаГруппы"
+            && t.object
+                .forms
+                .iter()
+                .find(|f| f.id == t.form_id)
+                .is_some_and(|f| {
+                    own_default(cfg, ru, &t.object.name, "DefaultObjectForm", &f.name)
+                });
+        for k in 0..times {
+            let (en_w, word) = if of_items && k == 0 {
+                ("ObjectForm", "ФормаОбъекта")
+            } else {
+                (en_w, word)
+            };
             el(&mut out, "name", &format!("{en}.{}.{en_w}", t.object.name));
             el(&mut out, "name", &format!("{ru}.{}.{word}", t.object.name));
         }
@@ -8735,6 +9000,20 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
             }
         }
     }
+    let main_list = (spec.desc.attributes.iter())
+        .find(|a| a.main)
+        .map(|a| a.name.clone())
+        .and_then(|n| Some((form.form.attribute(&n)?, n)))
+        .filter(|(v, _)| crate::items::is_list(v));
+    let mut of_criterion = false;
+    if let Some((v, n)) = main_list {
+        let text = form_xml_text(cfg, t.form_id).unwrap_or_default();
+        of_criterion = (super::dlist::list_attr(&text, &n).main_table)
+            .is_some_and(|m| m.starts_with("FilterCriterion."));
+        if !of_criterion {
+            super::open_filter::apply(ex, &v, &req.params)?;
+        }
+    }
     if let Some(given) = req.params.iter().find_map(|(n, p)| match p {
         Param::Text { text, .. } if n == "РазрешитьВыборКорня" || n == "AllowRootChoice" => {
             Some(text.as_str())
@@ -8752,9 +9031,8 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
             ));
         }
     }
-    let (list_changes, radio_pre) =
-        super::call::opening_choice_lists(ex, cfg, &form, &spec.desc.items)?;
-    elchs.push_str(&list_changes);
+    let changed_lists = super::call::opening_choice_lists(ex, cfg, &form, &spec.desc.items)?;
+    elchs.push_str(&changed_lists.elchs);
     let all_items: Vec<form_model::Item> = spec
         .desc
         .auto_command_bar
@@ -8858,6 +9136,7 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
                 user_generated = report_user_items(cfg, app, report, &form_id, o)?;
             }
         }
+        refuse_unread_filter(&req.params, "a report")?;
         if let Some((_, Param::Structure(props))) = req
             .params
             .iter()
@@ -8929,7 +9208,6 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
         }
     }
     let mut quick_items = Vec::new();
-    let mut variant_quick = false;
     if t.generated.is_none()
         && let Some(form_xml) = form_xml_text(cfg, t.form_id)
     {
@@ -8939,7 +9217,6 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
             });
         elchs.push_str(&xml);
         quick_items = made;
-        let before = elchs.len();
         elchs.push_str(&opening_variant_quick_items(
             app,
             ex,
@@ -8951,7 +9228,6 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
             &form_xml,
             &quick_items,
         )?);
-        variant_quick = elchs.len() > before;
     }
     let mut choice_pre = String::new();
     let choice_off = if user_generated.is_none() {
@@ -9127,7 +9403,7 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
     let open_filter: Vec<(String, String, String)> = req
         .params
         .iter()
-        .find(|(n, _)| n == "Отбор")
+        .find(|(n, _)| of_criterion && n == "Отбор")
         .and_then(|(_, p)| match p {
             Param::Structure(props) => Some(props),
             Param::Text { .. }
@@ -9136,7 +9412,8 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
             | Param::Array(_)
             | Param::Picture(_)
             | Param::DcsSettings(_)
-            | Param::DcsUserSettings(_) => None,
+            | Param::DcsUserSettings(_)
+            | Param::Xml { .. } => None,
         })
         .map(|props| {
             props
@@ -9180,6 +9457,9 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
             } else {
                 &[]
             };
+            let refused = list
+                .as_ref()
+                .is_some_and(crate::items::list_settings_refused);
             let loaded = super::dlist::loaded_user_settings(
                 app,
                 ex,
@@ -9190,7 +9470,8 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
                 &spec.desc.items,
                 &form_text,
                 &name,
-            );
+            )
+            .filter(|_| !refused);
             let from_pool = *pooled_lists
                 .entry(name.clone())
                 .or_insert_with(|| pooled(t.form_id, &name));
@@ -9371,7 +9652,7 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
     } else {
         None
     };
-    let keyed = key_parameters(ex, &spec, &form)?;
+    let keyed = key_parameters(ex, cfg, t.form_id, &spec, &form)?;
     let record_register = main_attr
         .and_then(|a| a.ty.types.first().filter(|_| a.ty.types.len() == 1))
         .and_then(|q| super::descr::record_manager_of(cfg, q));
@@ -9398,6 +9679,7 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
         report,
         choice,
         keyed: &keyed,
+        declared: spec.parameter_names().len(),
         record_key: record_key.as_deref(),
         purpose: purpose.as_deref(),
         constants: t.generated == Some(super::generated::GenKind::Constants),
@@ -9638,6 +9920,32 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
             &rights.unviewable_items,
             autonumbered && objform,
             v85,
+            &|name| {
+                let bar = spec.desc.auto_command_bar.as_ref()?;
+                let it = set?.by_name(name)?;
+                let is = |p: &str| !matches!(it.property(p), Some(Value::Bool(false)));
+                let mut up = it.parent_name();
+                while let Some(p) = up.clone().filter(|p| !crate::names::same(p, &bar.name)) {
+                    let group = set?.by_name(&p)?;
+                    if !matches!(group.current_kind(), form_model::ItemKind::ButtonGroup) {
+                        return None;
+                    }
+                    up = group.parent_name();
+                }
+                if up.is_none()
+                    || !it.is_type("КнопкаФормы")
+                    || !is("Видимость")
+                    || !is("Доступность")
+                    || !it.ancestors_visible()
+                    || fo_hidden.contains(it.name())
+                    || user_hidden.contains(it.name())
+                    || rights.unviewable_items.contains(it.name())
+                {
+                    return None;
+                }
+                super::created::created_id_of(&form, &all_items, 0, name, created_base)
+                    .or_else(|| super::created::find_described_item(&all_items, name).map(|i| i.id))
+            },
         )
     };
     let mut m_attrs = String::new();
@@ -9862,7 +10170,10 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
                         &rights,
                         &name,
                     ) && !super::dlist::on_hidden_page(&spec.desc.items, form.form.items(), &name);
-                if shown && !super::dlist::keyless::parameter_not_set(ex, &attr, &value)? {
+                if shown
+                    && !super::dlist::keyless::parameter_not_set(ex, &attr, &value)?
+                    && !super::dlist::keyless::nothing_open(ex, &attr)?
+                {
                     let stored = super::descr::stored_field_map(cfg, t.form_id, &name)?;
                     let source = super::dlist::keyless::source(
                         ex,
@@ -9930,7 +10241,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
                 || !l.unset.is_empty()
                 || super::dlist::on_hidden_page(&spec.desc.items, form.form.items(), &name)
             {
-                if connected || list_dirty {
+                if connected || list_dirty || super::dlist::closed_main(ex, l.table.object) {
                     super::dlist::write_dsfd_not_shown(&mut part, table);
                 }
             } else {
@@ -10004,6 +10315,8 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
                 user_settings_xml: std::cell::RefCell::new(None),
                 variant_xml: std::cell::RefCell::new(None),
                 sent_settings: Default::default(),
+                not_applied: Default::default(),
+                refused_at: Default::default(),
                 written: Default::default(),
                 sent_version: std::cell::Cell::new(None),
                 from_pool: false,
@@ -10083,6 +10396,9 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
                 None
             }
         };
+        let refused = value
+            .as_ref()
+            .is_some_and(crate::items::list_settings_refused);
         let loaded = super::dlist::loaded_user_settings(
             app,
             ex,
@@ -10093,7 +10409,8 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             &spec.desc.items,
             &form_text,
             &name,
-        );
+        )
+        .filter(|_| !refused);
         let loaded_some = loaded.is_some();
         let from_pool = *pooled_lists
             .entry(name.clone())
@@ -10171,6 +10488,8 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             user_settings_xml: std::cell::RefCell::new(loaded.wire),
             variant_xml: std::cell::RefCell::new(loaded_some.then_some(loaded.all)),
             sent_settings: Default::default(),
+            not_applied: Default::default(),
+            refused_at: Default::default(),
             written: Default::default(),
             sent_version: std::cell::Cell::new(None),
             from_pool,
@@ -10235,7 +10554,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             .iter()
             .any(|(_, hidden)| !hidden);
         if !connected || !visible || !on_page {
-            if connected || list_dirty {
+            if connected || list_dirty || super::dlist::closed_main(ex, mt.object) {
                 super::dlist::write_dsfd_not_shown(&mut part, table);
                 dsfd.push_str(&part);
             }
@@ -10255,7 +10574,26 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
                         first_row = Some((table, k));
                     }
                 }
-                Err(QueryError::Unobserved(why)) => list_not_supported(&full_ru, &table_name, &why),
+                Err(QueryError::Unobserved(why)) => {
+                    list_not_supported(&full_ru, &table_name, &why);
+                    if loaded_some && !l.user_filter.borrow().is_empty() {
+                        let kept = l.user_filter.take();
+                        part.clear();
+                        let without = super::rows::write_dsfd(&mut part, app, ex, &l, given, flat);
+                        *l.user_filter.borrow_mut() = kept;
+                        part.clear();
+                        match without {
+                            Ok(_) => {
+                                super::dlist::tell_not_read(ex, cfg, (&spec.name, Some(main)))?
+                            }
+                            Err(e) if super::list_told::ends_opening(&e) => return Err(e),
+                            Err(e) => eprintln!(
+                                "yellowcode: {full_ru}: the list {table_name} is not read without the kept filter either: {}",
+                                e.told()
+                            ),
+                        }
+                    }
+                }
                 Err(QueryError::Code(e)) => {
                     let unset = match value.as_ref().filter(|_| attr.table_own) {
                         Some(v) => super::dlist::keyless::parameter_not_set(ex, &attr, v)?,
@@ -10335,7 +10673,8 @@ user or set by the code): {}",
         other => other,
     };
     if title.is_none() && owner.is_none() {
-        out.push_str(&format!("<dd><m{m_attrs}/>{pages}</dd>"));
+        let parts = super::dd_order::in_order(&pages);
+        out.push_str(&format!("<dd><m{m_attrs}/>{parts}</dd>"));
     } else {
         out.push_str(&format!("<dd><m{m_attrs}>"));
         if let Some(title) = &title {
@@ -10351,7 +10690,6 @@ user or set by the code): {}",
             el(&mut out, "jobs", "reportGeneration");
         }
         out.push_str("</m>");
-        out.push_str(&pages);
         let tables = list_tables_part(ex, cfg, &spec, &form_id, &form_text, &full_ru, &current)?;
         for l in &mut lists {
             let open_t = format!("<t id=\"{}\">", l.table);
@@ -10362,7 +10700,7 @@ user or set by the code): {}",
                 l.dlp = tables[d..e].to_string();
             }
         }
-        out.push_str(&tables);
+        out.push_str(&super::dd_order::in_order(&(pages + &tables)));
         out.push_str("</dd>");
     }
     let saved: Vec<&super::host::ElementSetting> = element_settings
@@ -10569,7 +10907,19 @@ xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\" xsi:type=\"dl:
     } else {
         super::hippo::with_titles(&pre, &filter_hippo_items(&title_pre, &static_moved_names))
     };
-    pre.push_str(&radio_pre);
+    pre.push_str(&changed_lists.pre);
+    let radio = radio_nodes(
+        cfg,
+        ex,
+        &form,
+        &spec.desc.items,
+        &described_id,
+        &changed_lists,
+        &Default::default(),
+        pictures,
+        &rights,
+    )?;
+    pre = radio.others(&pre) + &radio.pre;
     pre.push_str(&member_pre);
     pre.push_str(&choice_pre);
     if !picture_pre.is_empty() {
@@ -10615,6 +10965,7 @@ xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\" xsi:type=\"dl:
         None => String::new(),
     };
     post.push_str(&read_only_post);
+    post = radio.others(&post) + &radio.post;
     merge_nodes(&mut post, &fields_post, true);
     post.push_str(&hyper_post);
     if let Some(v) = form.form.retitled_commands()
@@ -10705,11 +11056,12 @@ xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\" xsi:type=\"dl:
             &all_items,
             spec.desc.auto_command_bar.as_ref().map(|b| b.name.as_str()),
             layout,
+            &pre,
             0,
             true,
             pictures,
         )?;
-        pre.push_str(&p);
+        super::created::push_into_bars(&mut pre, &p, &all_items);
         post.push_str(&q);
         bar_picmnf.push_str(&pics);
     }
@@ -10766,14 +11118,10 @@ xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\" xsi:type=\"dl:
         out.push_str("</hippo>");
     } else if !pre.is_empty() || !post.is_empty() {
         out.push_str("<hippo>");
-        if variant_quick || moved_any {
+        if !pre.is_empty() {
             out.push_str("<key>");
             out.push_str(&super::dcs::patch_key(&pre, &post));
             out.push_str("</key><pre>");
-            out.push_str(&pre);
-            out.push_str("</pre>");
-        } else if !pre.is_empty() {
-            out.push_str("<key/><pre>");
             out.push_str(&pre);
             out.push_str("</pre>");
         }
@@ -10870,7 +11218,8 @@ xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\" xsi:type=\"dl:
 struct KeyParameter {
     name: String,
     value: Value,
-    ty: String,
+    described: String,
+    ty: super::descr::FieldType,
     place: usize,
 }
 
@@ -10947,6 +11296,26 @@ fn opening_layout_with(
     let layout = super::hippo::layouter_with_rights(&elements, &form, rights)
         .map_err(QueryError::Unobserved)?;
     Ok((elements, layout))
+}
+
+pub(super) fn layout_with_lists(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    o: &Opened,
+    elements: &str,
+    pictures: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let elements = elements.trim_start_matches('\u{feff}');
+    let mut now = elements.to_string();
+    super::call::put_radio_lists(ex, &o.form, &o.spec_items, &mut now).ok()?;
+    if now == elements {
+        return None;
+    }
+    let form_id = o.described(cfg);
+    let hidden = unseen_in(cfg, ex, &form_id, elements, &o.rights);
+    live_layout_with(cfg, &form_id, &now, &[], &hidden, pictures, &o.rights)
+        .map(|(_, layout)| layout)
+        .ok()
 }
 
 pub(super) fn unseen_in(
@@ -11031,6 +11400,9 @@ fn opening_variant_quick_items(
         let Some(table) = super::dlist::table_id(&spec.desc.items, &a.name) else {
             continue;
         };
+        if (form.form.attribute(&a.name)).is_some_and(|l| crate::items::list_settings_refused(&l)) {
+            continue;
+        }
         let Some(loaded) = super::dlist::loaded_user_settings(
             app,
             ex,
@@ -11152,9 +11524,10 @@ fn settings_in_group(settings: &str, body: &str, elements: &str) -> Option<Strin
         .attribute("name")?);
     let at = body.find(&format!("{start}{outer}\" create=\"true\""))?;
     let at = item_end(body, at);
-    let (_, rest) = settings.split_once("</hlfl:parent>")?;
-    let head =
-        format!("{start}{name}#richGroup\" create=\"true\"><hlfl:parent>{outer}</hlfl:parent>");
+    let (_, rest) = settings.split_once("<hlfl:elem ")?;
+    let head = format!(
+        "{start}{name}#richGroup\" create=\"true\"><hlfl:parent>{outer}</hlfl:parent><hlfl:elem "
+    );
     Some(format!("{}{head}{rest}{}", &body[..at], &body[at..]))
 }
 
@@ -11401,6 +11774,62 @@ fn tooltip_after(changes: &[roxmltree::Node], id: &str, text: &str) -> Option<St
     Some(out)
 }
 
+fn with_changed_looks<'e>(
+    elements: &'e str,
+    changes: roxmltree::Node<'_, '_>,
+) -> std::borrow::Cow<'e, str> {
+    let lf = |n: roxmltree::Node<'_, '_>, name: &str| n.tag_name().name() == name;
+    let given: std::collections::BTreeMap<&str, &str> = changes
+        .children()
+        .filter(|c| c.attribute("type") == Some("3"))
+        .filter_map(|c| {
+            let data = c
+                .children()
+                .find(|g| lf(*g, "group"))?
+                .children()
+                .find(|d| lf(*d, "usualData"))?;
+            Some((c.attribute("id")?, data.attribute("repres")?))
+        })
+        .collect();
+    if given.is_empty() {
+        return elements.into();
+    }
+    let text = elements.trim_start_matches('\u{feff}');
+    let Ok(els) = xml_tree::parse(text) else {
+        return elements.into();
+    };
+    let mut places: Vec<(std::ops::Range<usize>, &str, bool)> = els
+        .descendants()
+        .filter(|g| lf(*g, "group"))
+        .filter_map(|g| {
+            let repres = given.get(g.attribute("id")?)?;
+            let data = g.children().find(|d| lf(*d, "usualData"))?;
+            Some((data.range(), *repres, data.attribute("repres").is_some()))
+        })
+        .collect();
+    places.sort_by_key(|(range, ..)| std::cmp::Reverse(range.start));
+    let mut out = text.to_string();
+    for (range, repres, there) in places {
+        let tag = &out[range.clone()];
+        let changed = if there {
+            tag.split_once(" repres=\"").and_then(|(head, rest)| {
+                let (_, tail) = rest.split_once('"')?;
+                Some(format!("{head} repres=\"{repres}\"{tail}"))
+            })
+        } else {
+            Some(tag.replacen(
+                "<lf:usualData",
+                &format!("<lf:usualData repres=\"{repres}\""),
+                1,
+            ))
+        };
+        if let Some(changed) = changed {
+            out.replace_range(range, &changed);
+        }
+    }
+    out.into()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn created_body_layout(
     ex: &mut Execution,
@@ -11426,6 +11855,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
     let Ok(doc) = xml_tree::parse(&wrapped) else {
         return Ok(Default::default());
     };
+    let elements = &with_changed_looks(elements, doc.root_element());
     let Ok(els) = xml_tree::parse(elements.trim_start_matches('\u{feff}')) else {
         return Ok(Default::default());
     };
@@ -11591,7 +12021,37 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
             _ => {}
         }
     }
-    if made.is_empty() && body_buttons.is_empty() && ctx_menu_nodes.is_empty() {
+    let mut marks = body_buttons.clone();
+    for c in changes.iter().filter(|c| c.attribute("type") == Some("0")) {
+        let (Some(id), Some(name)) = (c.attribute("id"), c.attribute("name")) else {
+            continue;
+        };
+        if !super::call::made_button(form, name)
+            .is_some_and(|(in_bar, _, command)| in_bar && command.is_some())
+        {
+            continue;
+        }
+        let bar = std::iter::successors(final_parent.get(id).copied(), |up| {
+            final_parent.get(*up).copied().or_else(|| {
+                described(up)?
+                    .ancestors()
+                    .skip(1)
+                    .find_map(|a| a.attribute("id"))
+            })
+        })
+        .take(32)
+        .find(|up| {
+            described(up).is_some_and(|g| {
+                g.tag_name().name() == "group" && g.attribute("kind") == Some("CommandBar")
+            })
+        });
+        if let Some(bar) = bar
+            && !marks.iter().any(|(_, pid, _)| *pid == bar)
+        {
+            marks.push((id, bar, name));
+        }
+    }
+    if made.is_empty() && marks.is_empty() && ctx_menu_nodes.is_empty() {
         return Ok(Default::default());
     }
     let ordered_children = |pid: &str| -> Vec<usize> {
@@ -11767,26 +12227,20 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         ordered_children(pid)
             .into_iter()
             .filter(|k| fields || !direct(*k))
-            .map(|k| {
-                subtree(
-                    &wrapped,
-                    &made,
-                    &final_children,
-                    &tooltips,
-                    &body_buttons,
-                    k,
-                )
-            })
-            .chain(button_mark(&body_buttons, pid))
+            .map(|k| subtree(&wrapped, &made, &final_children, &tooltips, &marks, k))
+            .chain(button_mark(&marks, pid))
             .collect()
     };
     let mut out = String::new();
     let mut placed: Vec<String> = Vec::new();
     let mut materialized: Vec<String> = Vec::new();
-    let with_parents = made
+    let mut with_parents: Vec<(&&str, &&str)> = made
         .iter()
         .map(|(_, pid, name, _, _)| (pid, name))
-        .chain(body_buttons.iter().map(|(_, pid, name)| (pid, name)));
+        .chain(marks.iter().map(|(_, pid, name)| (pid, name)))
+        .collect();
+    with_parents
+        .sort_by_cached_key(|(pid, _)| described(pid).map_or(0, |parent| parent.range().start));
     for (pid, name) in with_parents {
         if ids.contains(pid) || *pid == "0" {
             continue;
@@ -11856,6 +12310,16 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
                     .count()
             })
             .unwrap_or(0);
+        let mut h = String::new();
+        super::xml::escape(&host, &mut h);
+        let titled = format!("name=\"{h}#title\" create=\"true\"");
+        let index = index
+            + usize::from([layout, pre_so_far, out.as_str()].iter().any(|t| {
+                t.split_once(titled.as_str()).is_some_and(|(_, rest)| {
+                    rest.split_once("<hlfl:parent>")
+                        .is_some_and(|(_, p)| p.starts_with(&format!("{h}</hlfl:parent>")))
+                })
+            }));
         let last = outer.parent().is_none_or(|u| {
             u.children()
                 .skip_while(|c| *c != outer)
@@ -11935,15 +12399,18 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
                 without
             }
         };
-        let head = format!("<hlfl:item name=\"{oname}#richGroup\" create=\"true\">");
+        let top = if matches!(outer.attribute("kind"), Some("Page" | "CommandBar")) {
+            oname.clone()
+        } else {
+            format!("{oname}#richGroup")
+        };
+        let head = format!("<hlfl:item name=\"{top}\" create=\"true\">");
         let laid_out = if last {
             laid_out
         } else {
             laid_out.replacen(
                 &head,
-                &format!(
-                    "<hlfl:item name=\"{oname}#richGroup\" create=\"true\" index=\"{index}\">"
-                ),
+                &format!("<hlfl:item name=\"{top}\" create=\"true\" index=\"{index}\">"),
                 1,
             )
         };
@@ -11956,14 +12423,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         }
         if *pid == "0" {
             let parent = if laid("$scrl") { "$scrl" } else { "" };
-            let tree = subtree(
-                &wrapped,
-                &made,
-                &final_children,
-                &tooltips,
-                &body_buttons,
-                k,
-            );
+            let tree = subtree(&wrapped, &made, &final_children, &tooltips, &marks, k);
             match super::hippo::created_items(&tree, parent, cfg, form_id, &created_titles, hidden)
             {
                 Err(why) if opening && direct(k) => eprintln!(
@@ -11988,14 +12448,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         } else {
             continue;
         };
-        let tree = subtree(
-            &wrapped,
-            &made,
-            &final_children,
-            &tooltips,
-            &body_buttons,
-            k,
-        );
+        let tree = subtree(&wrapped, &made, &final_children, &tooltips, &marks, k);
         let mut laid_out = match super::hippo::created_items(
             &tree,
             &parent,
@@ -12033,6 +12486,12 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
         {
             continue;
         }
+        let content = format!("{parent_name}#content");
+        let parent_name = if laid(&content) || out.contains(&format!("name=\"{content}\"")) {
+            content.as_str()
+        } else {
+            parent_name
+        };
         super::created::emit_body_button(
             ex,
             form,
@@ -12508,13 +12967,7 @@ fn emit_ctx_menu_children(
                     }
                 }
                 Some("PictureAndText") => "",
-                _ => {
-                    if in_popup {
-                        ""
-                    } else {
-                        " repres=\"Text\""
-                    }
-                }
+                _ => "",
             };
             let location = item
                 .property("ПоложениеВКоманднойПанели")
@@ -13015,7 +13468,101 @@ fn live_elements(
     for f in super::call::opening_fields(form, items) {
         changed_field(&mut live, &f, &[]);
     }
+    super::call::put_radio_lists(ex, form, items, &mut live)?;
     Ok((live, hidden))
+}
+
+#[derive(Default)]
+pub(super) struct RadioNodes {
+    pre: String,
+    post: String,
+    layout: String,
+    empty: Vec<String>,
+}
+
+impl RadioNodes {
+    fn others(&self, nodes: &str) -> String {
+        super::hippo::nodes_of(nodes)
+            .into_iter()
+            .filter(|node| {
+                let Some(name) = node
+                    .strip_prefix("<hlfl:item name=\"")
+                    .and_then(|n| n.split('"').next())
+                else {
+                    return true;
+                };
+                let head = node.split('>').next().unwrap_or(node);
+                if head.contains(" create=\"true\"") || head.contains(" remove=\"true\"") {
+                    return true;
+                }
+                let of = name
+                    .strip_suffix("#richGroup")
+                    .or_else(|| name.strip_suffix("#title"))
+                    .unwrap_or(name);
+                !self.empty.iter().any(|e| e == of)
+                    && !self
+                        .pre
+                        .contains(&format!("<hlfl:item name=\"{name}\" create=\"true\""))
+            })
+            .collect()
+    }
+
+    pub(super) fn with(&self, pre: &str, post: &str) -> (String, String) {
+        let mut pre = self.others(pre);
+        if !self.pre.is_empty() {
+            pre = super::hippo::in_layout_order(&(pre + &self.pre), &self.layout);
+        }
+        (pre, self.others(post) + &self.post)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn radio_nodes(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    items: &[form_model::Item],
+    form_id: &str,
+    changed: &super::choice_list::Changes,
+    hidden_before: &std::collections::BTreeSet<String>,
+    pictures: &std::collections::BTreeMap<String, String>,
+    rights: &super::rights::FormRights,
+) -> Result<RadioNodes, QueryError> {
+    let empty = super::call::empty_radio_buttons(form, items)
+        .into_iter()
+        .map(|name| {
+            let mut escaped = String::new();
+            escape(&name, &mut escaped);
+            escaped
+        })
+        .collect();
+    if changed.shown.is_empty() && changed.emptied.is_empty() {
+        return Ok(RadioNodes {
+            empty,
+            ..Default::default()
+        });
+    }
+    let (mut now, mut hidden) = live_elements(cfg, ex, form, items, form_id, rights)?;
+    hidden.extend(hidden_before.iter().cloned());
+    for (name, attr, on) in super::call::opening_shown(form, items) {
+        set_flag(&mut now, &name, attr, on);
+    }
+    let states = super::call::opening_read_only(form, items);
+    let mut was = now.clone();
+    super::choice_list::put_radio_values(&mut was, &changed.shown, false);
+    super::choice_list::put_radio_values(&mut was, &changed.emptied, true);
+    let laid = |elements: &str| {
+        live_layout_with(cfg, form_id, elements, &states, &hidden, pictures, rights)
+            .map(|(_, layout)| layout)
+    };
+    let layout = laid(&now)?;
+    let (pre, post) = super::hippo::nodes_between(&laid(&was)?, &layout);
+    Ok(RadioNodes {
+        pre,
+        post,
+        layout,
+        empty,
+    })
 }
 
 fn live_layout_with(
@@ -13206,7 +13753,7 @@ fn changed_attributes(old: &str, new: &str) -> (String, String) {
             })
             .collect()
     }
-    fn changes(old: &Attributes, new: &Attributes) -> Attributes {
+    fn changes(kind: &str, part: &str, old: &Attributes, new: &Attributes) -> Attributes {
         let value = |of: &Attributes, name: &str| {
             of.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
         };
@@ -13223,10 +13770,21 @@ fn changed_attributes(old: &str, new: &str) -> (String, String) {
         let mut out = Attributes::new();
         for name in order {
             let was = value(old, name);
-            let now = value(new, name).unwrap_or_else(|| {
-                let number = was.as_ref().is_some_and(|w| w.parse::<u32>().is_ok());
-                if number { "0" } else { "false" }.to_string()
+            let now = value(new, name).or_else(|| {
+                let known = super::relayout::default_of(kind, &format!("{part}@{name}"));
+                known.or_else(|| match was.as_deref()? {
+                    "true" | "false" => Some("false"),
+                    w if w.parse::<u32>().is_ok() => Some("0"),
+                    w => {
+                        eprintln!(
+                            "yellowcode: the layout of a changed {kind} has no {part}@{name} any more (was {w}), its default is not known"
+                        );
+                        None
+                    }
+                })
+                .map(str::to_string)
             });
+            let Some(now) = now else { continue };
             if was.as_ref() != Some(&now) {
                 out.push((name.to_string(), now));
             }
@@ -13255,8 +13813,8 @@ fn changed_attributes(old: &str, new: &str) -> (String, String) {
         else {
             continue;
         };
-        let elem = changes(old_elem, &elem);
-        let (own, group): (Attributes, Attributes) = changes(old_e, &e)
+        let elem = changes(&kind, "", old_elem, &elem);
+        let (own, group): (Attributes, Attributes) = changes(&kind, "e", old_e, &e)
             .into_iter()
             .partition(|(n, _)| n == "readOnly");
         let mut head = String::from("<hlfl:item name=\"");
@@ -13716,25 +14274,10 @@ fn minimal_hippo_elem_diff(old: &HippoNode, new: &HippoNode) -> String {
     new.elem_xml.clone()
 }
 
-fn key_parameter_type(name: &str, ty: Option<&form_model::TypeDesc>) -> Result<String, QueryError> {
-    match ty.map(|t| t.types.as_slice()) {
-        Some([t]) if t == "xs:string" => Ok(format!(
-            "<uo:type length=\"{}\">{}</uo:type>",
-            ty.and_then(|t| t.string_len).unwrap_or(0),
-            super::descr::STRING
-        )),
-        Some([t]) if t == "xs:boolean" => {
-            Ok(format!("<uo:type>{}</uo:type>", super::descr::BOOLEAN))
-        }
-        None | Some([]) => Ok("<uo:type/>".to_string()),
-        _ => Err(QueryError::Unobserved(format!(
-            "the key parameter {name} of the form: a type other than a string, a boolean or none"
-        ))),
-    }
-}
-
 fn key_parameters(
     ex: &mut Execution,
+    cfg: &Configuration,
+    form_id: brace::Guid,
     spec: &FormSpec,
     form: &ServerForm,
 ) -> Result<Vec<KeyParameter>, QueryError> {
@@ -13742,6 +14285,7 @@ fn key_parameters(
     if declared.is_empty() {
         return Ok(Vec::new());
     }
+    let text = form_xml_text(cfg, form_id).unwrap_or_default();
     let this = Value::Object(form.form.clone());
     let params = ex
         .get_member(&this, "Параметры")
@@ -13750,11 +14294,35 @@ fn key_parameters(
     for (name, ty) in declared {
         let value = ex
             .get_member(&params, name)
+            .and_then(|v| {
+                let own = crate::opaque::type_name(&v);
+                match FIXED.iter().find(|(t, ..)| own == Some(*t)) {
+                    Some((_, fixed, of)) => {
+                        let empty = ex.construct_by_name(of, &mut [])?;
+                        ex.construct_by_name(fixed, &mut [Arg::Val(empty)])
+                    }
+                    None => spec.parameter_value(ex, name, &v),
+                }
+            })
             .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))?;
+        let taken = match written_type(ex, name, &value)? {
+            Some(q) => super::descr::parameter_accepts(cfg, ty, &q),
+            None => !super::descr::is_single_type(cfg, ty),
+        };
+        if !taken {
+            return Err(QueryError::Unobserved(format!(
+                "the key parameter {name} of the form: a value of another type than declared ({})",
+                type_name_of(ex, &value)
+            )));
+        }
+        let (described, ty) = super::descr::parameter_type(cfg, &text, name, ty).map_err(|e| {
+            QueryError::Unobserved(format!("the key parameter {name} of the form: {e:?}"))
+        })?;
         out.push(KeyParameter {
             name: name.to_string(),
             value,
-            ty: key_parameter_type(name, ty)?,
+            described,
+            ty,
             place: spec
                 .parameter_names()
                 .iter()
@@ -13765,6 +14333,30 @@ fn key_parameters(
     Ok(out)
 }
 
+fn written_type(
+    ex: &mut Execution,
+    name: &str,
+    value: &Value,
+) -> Result<Option<String>, QueryError> {
+    let refused = |ex: &mut Execution, why: &str| {
+        let ty = type_name_of(ex, value);
+        QueryError::Unobserved(format!("the key parameter {name} of the form: {ty}: {why}"))
+    };
+    let mut xml = String::new();
+    if let Err(e) = write_field_value(&mut xml, ex, &super::descr::FieldType::default(), value) {
+        return Err(refused(ex, &e.told()));
+    }
+    let tag = xml.split('>').next().unwrap_or_default();
+    if tag.contains(" xsi:nil=\"true\"") {
+        return Ok(None);
+    }
+    let ty = (tag.split_once(" xsi:type=\"")).and_then(|(_, t)| t.split_once('"'));
+    match ty {
+        Some((ty, _)) => Ok(Some(ty.to_string())),
+        None => Err(refused(ex, "a value written without its type")),
+    }
+}
+
 struct Prms<'a> {
     objform: bool,
     list_form: bool,
@@ -13772,29 +14364,27 @@ struct Prms<'a> {
     report: bool,
     choice: bool,
     keyed: &'a [KeyParameter],
+    declared: usize,
     record_key: Option<&'a str>,
     purpose: Option<&'a str>,
     constants: bool,
 }
 
 fn write_keyed_fields(out: &mut String, keyed: &[KeyParameter]) {
-    write_keyed_fields_at(out, keyed, |i, _| i);
-}
-
-fn write_keyed_fields_at(
-    out: &mut String,
-    keyed: &[KeyParameter],
-    id: impl Fn(usize, &KeyParameter) -> usize,
-) {
-    for (i, k) in keyed.iter().enumerate() {
-        let i = id(i, k);
-        out.push_str(&format!("<uo:field id=\"{i}\" name=\""));
+    for k in keyed {
+        out.push_str(&format!("<uo:field id=\"{}\" name=\"", k.place));
         escape(&k.name, out);
         out.push_str("\">");
-        out.push_str(&k.ty);
+        out.push_str(&k.described);
         out.push_str("</uo:field>");
     }
 }
+
+const FIXED: [(&str, &str, &str); 3] = [
+    ("v8:FixedStructure", "ФиксированнаяСтруктура", "Структура"),
+    ("v8:FixedMap", "ФиксированноеСоответствие", "Соответствие"),
+    ("v8:FixedArray", "ФиксированныйМассив", "Массив"),
+];
 
 fn write_keyed_values(
     out: &mut String,
@@ -13802,18 +14392,17 @@ fn write_keyed_values(
     keyed: &[KeyParameter],
 ) -> Result<(), QueryError> {
     for k in keyed {
-        if k.ty == "<uo:type/>" {
-            write_field_value(out, ex, &super::descr::FieldType::default(), &k.value)?;
-            continue;
-        }
-        match value_text(ex, &k.value)? {
-            None => out.push_str("<uo:v xsi:nil=\"true\"/>"),
-            Some(s) if s.is_empty() => out.push_str("<uo:v/>"),
-            Some(s) => {
-                out.push_str("<uo:v>");
-                escape(&s, out);
-                out.push_str("</uo:v>");
+        match (&k.value, k.ty.fixed_length, k.ty.length) {
+            (Value::String(s), true, Some(length)) => {
+                let mut s = s.to_string_lossy();
+                let missing = (length as usize).saturating_sub(s.chars().count());
+                s.extend(std::iter::repeat_n(' ', missing));
+                write_field_value(out, ex, &k.ty, &Value::from(s.as_str()))?;
             }
+            (v, ..) if k.ty.ids.len() == 1 && FIXED.iter().any(|(_, t, _)| is_of(v, t)) => {
+                write_xdto_value(out, ex, v, false)?;
+            }
+            _ => write_field_value(out, ex, &k.ty, &k.value)?,
         }
     }
     Ok(())
@@ -13890,11 +14479,11 @@ fn write_prms(
         report,
         choice,
         keyed,
+        declared: n,
         record_key,
         purpose: purpose_key,
         constants,
     } = *p;
-    let n = keyed.len();
     const HEAD: &str = "<prms><descriptions remoteKey=\"\" trackChanges=\"false\" sinDe=\"0\" seqDe=\"0\" sinUo=\"0\" seqUo=\"0\">\
 <uo:structure name=\"parameters\">";
     const PURPOSE: &str = "name=\"PurposeUseKey\" nameRu=\"КлючНазначенияИспользования\">\
@@ -13933,19 +14522,18 @@ fn write_prms(
         return Ok(());
     }
     if let Some(key_type) = record_key {
-        if !keyed.is_empty() {
-            return Err(QueryError::Unobserved(
-                "the key parameters of a form of a record manager".into(),
-            ));
-        }
         out.push_str(HEAD);
+        write_keyed_fields(out, keyed);
         out.push_str(&format!(
-            "<uo:field id=\"0\" name=\"Key\" nameRu=\"Ключ\"><uo:type>{key_type}</uo:type></uo:field>\
-<uo:field id=\"3\" name=\"VersionNumberSwitchToDataHistoryVersion\" nameRu=\"НомерВерсииПереходаНаВерсиюИсторииДанных\"><uo:type/></uo:field>\
-<uo:field id=\"4\" "
+            "<uo:field id=\"{n}\" name=\"Key\" nameRu=\"Ключ\"><uo:type>{key_type}</uo:type></uo:field>\
+<uo:field id=\"{}\" name=\"VersionNumberSwitchToDataHistoryVersion\" nameRu=\"НомерВерсииПереходаНаВерсиюИсторииДанных\"><uo:type/></uo:field>\
+<uo:field id=\"{}\" ",
+            n + 3,
+            n + 4
         ));
         out.push_str(PURPOSE);
         out.push_str("</uo:structure></descriptions><type>parameters</type><data>");
+        write_keyed_values(out, ex, keyed)?;
         match key.filter(|k| !matches!(k, Value::Undefined)) {
             Some(k) => write_value(out, ex, k)?,
             None => out.push_str("<uo:v/>"),
@@ -13962,7 +14550,7 @@ seqUo=\"0\"><uo:structure name=\"parameters\"/></descriptions><type>parameters</
             return Ok(());
         }
         out.push_str(HEAD);
-        write_keyed_fields_at(out, keyed, |_, k| k.place);
+        write_keyed_fields(out, keyed);
         out.push_str("</uo:structure></descriptions><type>parameters</type><data>");
         write_keyed_values(out, ex, keyed)?;
         out.push_str("</data></prms>");
@@ -14420,6 +15008,7 @@ fn finalize_current_element(
     unviewable_items: &std::collections::HashSet<String>,
     autonumbered_obj: bool,
     v85: bool,
+    bar_button: &dyn Fn(&str) -> Option<i32>,
 ) -> (Option<i32>, bool) {
     use form_model::ItemKind as K;
 
@@ -14611,13 +15200,7 @@ fn finalize_current_element(
                         }
                         continue;
                     }
-                    K::Table
-                    | K::CommandBar
-                    | K::AutoCommandBar
-                    | K::ButtonGroup
-                    | K::Popup
-                    | K::ContextMenu
-                    | K::ColumnGroup => continue,
+                    K::Table | K::Popup | K::ContextMenu | K::ColumnGroup => continue,
                     _ => {}
                 }
                 if let Some(id) = find_explicit(
@@ -14641,6 +15224,9 @@ fn finalize_current_element(
             &group_open,
             &active_page_name,
         ) {
+            return (Some(id), true);
+        }
+        if let Some(id) = bar_button(&target_name) {
             return (Some(id), true);
         }
     }
@@ -15247,7 +15833,7 @@ pub(crate) fn session_offset(ex: &mut Execution) -> i64 {
 }
 
 fn reference_object(ex: &mut Execution, s: &Value) -> bool {
-    let Ok(Some(obj)) = crate::data::from_form(ex, s) else {
+    let Ok(Some(obj)) = crate::data::object_of(ex, s) else {
         return false;
     };
     let full = ex
@@ -15464,6 +16050,115 @@ pub(crate) fn view_denied(app: &Application, ex: &mut Execution, body: &[u8]) ->
     (!view_right(app, ex, o)).then(no_view_right)
 }
 
+fn read_not_admitted(reason: i32, clsid: &str, descr: &str) -> String {
+    const CORE: &str = "xmlns=\"http://v8.1c.ru/8.1/data/core\"";
+    const ACCESS: &str = "<category>00000000000000000000000001</category>\
+<uiHelperUUID>ab1674df-d2d4-4e38-b24d-fc5ac6cc7c9e</uiHelperUUID>";
+    format!(
+        "{}<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \
+xmlns:lfexc=\"http://v8.1c.ru/8.2/managed-application/logformexception\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"lfexc:LogFormException\" \
+clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"{reason}\"><descr {CORE}/>\
+<inner {CORE} xsi:type=\"Exception\" clsid=\"{clsid}\"><descr>{descr}</descr>{ACCESS}</inner>\
+<lfexc:string0/><lfexc:string1/><lfexc:string2/><lfexc:string3/>\
+<category {CORE}>00000000000000000000000000</category></exception>",
+        super::xml::PROLOG
+    )
+}
+
+pub(crate) fn movements_admitted(
+    app: &Application,
+    ex: &mut Execution,
+    body: &[u8],
+) -> Result<(), QueryError> {
+    if !appobj::reads_under_rights(ex) {
+        return Ok(());
+    }
+    let cfg = &app.model().config;
+    let Ok(req) = read_request(cfg, body) else {
+        return Ok(());
+    };
+    let Some((_, key)) = req.params.iter().find(|(n, _)| n == "Ключ" || n == "Key") else {
+        return Ok(());
+    };
+    let Some(t) = target(cfg, &req.key).ok().filter(|t| t.generated.is_none()) else {
+        return Ok(());
+    };
+    let (Some(text), Some(desc)) = (
+        super::descr::form_xml_arc(cfg, t.form_id),
+        super::descr::form_desc(cfg, t.form_id),
+    ) else {
+        return Ok(());
+    };
+    let Some(main) = desc.attributes.iter().find(|a| {
+        a.main && matches!(a.ty.types.as_slice(), [t] if t.starts_with("cfg:DocumentObject."))
+    }) else {
+        return Ok(());
+    };
+    let key = param(ex, key)?;
+    if appobj::values::refs::as_ref(&key).is_none_or(|r| r.id.is_nil()) {
+        return Ok(());
+    }
+    let all = format!("{}.RegisterRecords", main.name);
+    let out: Vec<String> = super::descr::fields_out_of_data(&text, &main.name);
+    if out.contains(&all) {
+        return Ok(());
+    }
+    let out: Vec<String> = out
+        .iter()
+        .filter_map(|f| f.strip_prefix(&all)?.strip_prefix('.'))
+        .map(bsl_prim::fold_name)
+        .collect();
+    let refused = |e: &Exception| {
+        QueryError::Unobserved(format!(
+            "the rights on the movements: {}",
+            super::exc_text(e)
+        ))
+    };
+    let registers = appobj::movements_read(ex, app, &key, |register| {
+        !out.contains(&bsl_prim::fold_name(register))
+    })
+    .map_err(|e| refused(&ex.error(e)))?;
+    for register in registers {
+        let table = match register {
+            appobj::MovementsRead::NoRight => {
+                return Err(QueryError::Raised(read_not_admitted(
+                    -52,
+                    "0d2200af-1696-4395-91e5-2872675e6d3d",
+                    "Нарушение прав доступа!",
+                )));
+            }
+            appobj::MovementsRead::Conditions(table) => table,
+        };
+        match records_of(ex, &table, &key) {
+            Ok(()) => {}
+            Err(Exception::Catchable(e)) if appobj::hides_records(&e) => {
+                return Err(QueryError::Raised(read_not_admitted(
+                    -51,
+                    "dc31263e-ecbf-41bd-9b3a-7b55897d5fd6",
+                    "У пользователя недостаточно прав на исполнение операции над базой данных.",
+                )));
+            }
+            Err(e) => return Err(refused(&e)),
+        }
+    }
+    Ok(())
+}
+
+fn records_of(ex: &mut Execution, table: &str, doc: &Value) -> Result<(), Exception> {
+    let text = format!("ВЫБРАТЬ Т.Регистратор ИЗ {table} КАК Т ГДЕ Т.Регистратор = &Документ");
+    let query = ex.construct_by_name("Запрос", &mut [Arg::Val(Value::from(text.as_str()))])?;
+    ex.call_method(
+        &query,
+        "УстановитьПараметр",
+        &mut [Arg::Val(Value::from("Документ")), Arg::Val(doc.clone())],
+        false,
+    )?;
+    let result = ex.call_method(&query, "Выполнить", &mut [], true)?;
+    ex.call_method(&result, "Выгрузить", &mut [], true)?;
+    Ok(())
+}
+
 pub(crate) fn commands_after_call(
     cfg: &Configuration,
     form_urn: &str,
@@ -15471,9 +16166,9 @@ pub(crate) fn commands_after_call(
     form: &ServerForm,
 ) -> Result<String, QueryError> {
     let t = target(cfg, form_urn)?;
-    if t.generated.is_some() || t.owner.is_some() {
+    if t.generated.is_some() {
         return Err(QueryError::Unobserved(
-            "the commands added by a call to a form the platform makes or of another object".into(),
+            "the commands added by a call to a form the platform makes".into(),
         ));
     }
     let own_text = form_xml_text(cfg, t.form_id).unwrap_or_default();

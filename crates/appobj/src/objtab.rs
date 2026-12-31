@@ -163,6 +163,22 @@ pub(crate) struct TabState {
     edits: Edits,
 }
 
+pub struct SectionState(TabState);
+
+pub fn section_state(v: &Value) -> Option<SectionState> {
+    let tab = v.as_object()?;
+    let tab = tab.as_any().downcast_ref::<ObjTab>()?;
+    Some(SectionState(tab.state()))
+}
+
+pub fn put_section_state(v: &Value, state: SectionState) {
+    if let Some(o) = v.as_object()
+        && let Some(tab) = o.as_any().downcast_ref::<ObjTab>()
+    {
+        tab.set_state(state.0);
+    }
+}
+
 pub(crate) struct ObjTab {
     app: Arc<Application>,
     obj: ObjId,

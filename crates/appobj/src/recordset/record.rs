@@ -13,6 +13,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[derive(Clone)]
 pub(crate) enum Slot {
     Value(Value),
     Stored(Option<FieldValue>),
@@ -58,6 +59,14 @@ impl Record {
             read: std::cell::Cell::new(false),
             active: RefCell::new(Value::Bool(true)),
         }))
+    }
+
+    pub(crate) fn copy(&self, ex: &mut Execution, core: &Rc<SetCore>) -> CallResult<Rc<Record>> {
+        let cells = self.cells.borrow().clone();
+        let copy = Record::new(ex, core, self.cols.clone(), cells)?;
+        copy.read.set(self.read.get());
+        copy.active.replace(self.active.borrow().clone());
+        Ok(copy)
     }
 
     pub(crate) fn blank(

@@ -49,6 +49,7 @@ pub struct FormSession {
     tokens: Tokens,
     forms: Vec<Opened>,
     messages: Vec<super::call::KeptMessage>,
+    told: std::collections::HashSet<String>,
     element_settings: Vec<ElementSetting>,
     next: Option<u64>,
     native: bool,
@@ -59,6 +60,7 @@ pub struct FormSession {
     layout_options: std::collections::HashMap<String, Vec<(String, String)>>,
     call_fop: std::collections::HashMap<String, Vec<(String, String)>>,
     added_layout: std::collections::HashMap<String, super::relayout::Added>,
+    refused_data: std::collections::HashMap<String, String>,
     properties: std::collections::HashMap<String, super::synch_items::Properties>,
     customizations: Vec<super::customize::Customization>,
     customization_changes: u64,
@@ -172,6 +174,46 @@ clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"-52\"><descr {CORE}/><in
     r
 }
 
+fn closing_refused(lost: &crate::form::Lost, typed: bool) -> String {
+    let field = match lost {
+        crate::form::Lost::Document(field) => field,
+        crate::form::Lost::Part { field, .. } => {
+            return format!(
+                "Форма не закрыта: изменения поля «{field}» приняты не полностью. Выпишите введённое и закройте форму ещё раз; если \
+будет вопрос, ответьте «Нет». Изменения НЕ будут записаны при любом ответе."
+            );
+        }
+    };
+    let typed = if typed {
+        " Набранный текст — в окне сообщений, скопируйте его."
+    } else {
+        ""
+    };
+    format!(
+        "Форма не закрыта: сервер не принял изменения поля «{field}» (документ на форме). Закройте форму ещё раз; если будет \
+вопрос, ответьте «Нет». Изменения НЕ будут записаны при любом ответе.{typed}"
+    )
+}
+
+fn closing_writes(o: &super::query::Opened) -> bool {
+    o.form.form.handler("BeforeClose").is_some_and(|h| {
+        let server: Vec<String> = o.methods.0.iter().chain(&o.methods.1).cloned().collect();
+        super::closing::writes(&o.source, &[h], &server)
+    })
+}
+
+fn of_closing(o: &super::query::Opened, method: &str, events: &[&str]) -> bool {
+    let (closing, others): (Vec<_>, Vec<_>) = o
+        .form
+        .form
+        .events_now()
+        .into_iter()
+        .partition(|(event, _)| events.contains(&event.as_str()));
+    let names = |e: Vec<(String, String)>| e.into_iter().map(|(_, h)| h).collect::<Vec<_>>();
+    let whoever = events.contains(&"BeforeClose");
+    super::closing::of_closing_alone(&o.source, &names(closing), &names(others), method, whoever)
+}
+
 fn list_failed(text: &str) -> Response {
     const CORE: &str = "xmlns=\"http://v8.1c.ru/8.1/data/core\"";
     let mut told = String::new();
@@ -188,6 +230,32 @@ xsi:type=\"lfexc:UniversalListException\" clsid=\"eece8795-ccc9-4865-8779-0482cf
 <category>00000000000000000010100000</category>\
 <uiHelperUUID>0e0832cd-62d9-46f9-8635-3173f9cf7bba</uiHelperUUID><d3p1:code/><d3p1:additionalInfo/></inner></exception>"
     ));
+    xml(400, body)
+}
+
+fn settings_table(cfg: &Configuration, l: &super::rows::ListRef) -> Result<String, QueryError> {
+    if l.manual.is_none() {
+        return Ok(l.main.clone());
+    }
+    super::descr::form_xml_text(cfg, l.form)
+        .and_then(|text| super::dlist::list_attr(&text, &l.attr).main_table)
+        .ok_or_else(|| {
+            QueryError::Unobserved(
+                "the settings of a list with a query of its own without a main table".into(),
+            )
+        })
+}
+
+fn list_silent() -> Response {
+    let body = format!(
+        "{}<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:d1p1=\"http://v8.1c.ru/8.1/data/core\" \
+xsi:type=\"d1p1:Exception\" clsid=\"374efc33-18bc-4ea8-9286-be8158faf95d\"><d1p1:descr></d1p1:descr>\
+<d1p1:data>77u/ezM3NGVmYzMzLTE4YmMtNGVhOC05Mjg2LWJlODE1OGZhZjk1ZCwiIiwKezAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMH0s\
+IiIsIjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDB9</d1p1:data>\
+<d1p1:category>00000000000000000000000000</d1p1:category><d1p1:creationStack/></exception>",
+        super::xml::PROLOG
+    );
     xml(400, body)
 }
 
@@ -528,10 +596,12 @@ const FORM_OF_TYPE: &str = "/e1cib/logForm/id/";
 
 impl FormSession {
     pub fn new(tokens: Tokens) -> FormSession {
+        appobj::temp_storage::on_forms_thread();
         FormSession {
             tokens,
             forms: Vec::new(),
             messages: Vec::new(),
+            told: Default::default(),
             element_settings: Vec::new(),
             next: None,
             native: false,
@@ -542,6 +612,7 @@ impl FormSession {
             layout_options: std::collections::HashMap::new(),
             call_fop: std::collections::HashMap::new(),
             added_layout: std::collections::HashMap::new(),
+            refused_data: std::collections::HashMap::new(),
             properties: std::collections::HashMap::new(),
             customizations: Vec::new(),
             customization_changes: 0,
@@ -673,6 +744,10 @@ impl FormSession {
         }
     }
 
+    pub fn carries_data(body: &[u8]) -> bool {
+        super::call::form_of_props(body).is_some()
+    }
+
     pub fn serves(method: &str, path: &str) -> bool {
         let route = path.split('?').next().unwrap_or("");
         matches!(
@@ -723,6 +798,19 @@ impl FormSession {
         settings: bool,
         choice: Option<&super::form_choice::Choice>,
     ) -> Result<(String, Opened), Result<QueryError, Response>> {
+        if let Some(fid) = super::sysform_report::window_opener(body)
+            && let Some(form) = self.forms.iter().find(|o| o.fid.eq_ignore_ascii_case(&fid))
+            && !super::elements::filled_user_settings(
+                &app.model().config,
+                &form.described(&app.model().config),
+            )
+            .is_empty()
+        {
+            return Err(Ok(QueryError::Unobserved(
+                "a window of the settings or of the variant of a report whose form has the table of the user settings"
+                    .into(),
+            )));
+        }
         let ex = match exs.execution(app) {
             Ok(ex) => ex,
             Err(e) => return Err(Err(text(500, e.into_bytes()))),
@@ -853,19 +941,33 @@ impl FormSession {
     }
 
     pub fn keep(&mut self, ex: &mut Execution) {
-        self.messages
-            .extend(
-                appobj::take_messages(ex)
-                    .into_iter()
-                    .map(|m| super::call::KeptMessage {
-                        record_key: None,
-                        text: m.text,
-                        data_path: None,
-                        form_attribute: None,
-                        form_id: None,
-                        reference: None,
-                    }),
-            );
+        let mut told: Vec<(String, usize)> = Vec::new();
+        for m in appobj::take_messages(ex) {
+            if let Some(form) = super::dlist::told_once(&m.text) {
+                if self.told.contains(&form) {
+                    continue;
+                }
+                if let Some((_, at)) = told.iter().find(|(f, _)| *f == form) {
+                    let text = &mut self.messages[*at].text;
+                    if !text.contains(&m.text) {
+                        text.push(' ');
+                        text.push_str(&m.text);
+                    }
+                    continue;
+                }
+                told.push((form, self.messages.len()));
+            }
+            self.messages.push(super::call::KeptMessage {
+                record_key: None,
+                text: m.text,
+                data_path: None,
+                form_attribute: None,
+                form_id: None,
+                reference: None,
+            });
+        }
+        self.told.extend(told.into_iter().map(|(form, _)| form));
+        super::dlist::forget_told_once();
     }
 
     pub fn answer(
@@ -890,6 +992,27 @@ impl FormSession {
                     .map(|rec| rec.version)
             });
             r.body = versions.into_bytes();
+        }
+        if r.status == 200
+            && path.starts_with("/e1cib/logForm?")
+            && let Ok(text) = std::str::from_utf8(&r.body)
+            && let Some(keyed) = super::dcs::with_layout_keys(text)
+        {
+            r.body = keyed.into_bytes();
+        }
+        debug_assert!(
+            r.status != 200
+                || !path.starts_with("/e1cib/logForm?")
+                || std::str::from_utf8(&r.body).is_ok_and(super::dd_order::is_in_order),
+            "the parts of `dd` out of the order of the schema: {path}"
+        );
+        if method == "POST"
+            && matches!(r.status, 200 | 400)
+            && (path.starts_with("/e1cib/logForm?") || path.starts_with("/e1cib/dlist?"))
+            && !self.messages.is_empty()
+            && !r.headers.iter().any(|(name, _)| name == "vrs-messages")
+        {
+            r.headers.push(("vrs-messages".into(), "1".into()));
         }
         r
     }
@@ -918,6 +1041,18 @@ impl FormSession {
                 Err(e) => failed(e, "logForm/id", "Отказ при открытии формы"),
             };
         }
+        let bare;
+        let body = match self.take_props(app, exs, method, route, query(path, "cmd"), body) {
+            Ok(None) => body,
+            Ok(Some(b)) => {
+                bare = b;
+                &bare
+            }
+            Err(mut r) => {
+                self.attach_messages(app, exs, &mut r);
+                return r;
+            }
+        };
         match (method, route, query(path, "cmd")) {
             ("GET", "/e1cib/formpict", _) => match super::sysform_history::rows_picture(path)
                 .or_else(|| super::sysform_scale::picture(path))
@@ -1002,6 +1137,12 @@ impl FormSession {
             }
             ("POST", "/e1cib/logForm", Some("query")) => {
                 let seq = self.next_seq(0);
+                let of_group = exs
+                    .execution(app)
+                    .ok()
+                    .and_then(|ex| super::query::link_of_group(cfg, ex, body));
+                let link = body;
+                let body = of_group.as_ref().map_or(body, |g| g.body.as_slice());
                 let ext_open = extract_query_key(body).and_then(|key| {
                     self.ext_md
                         .read()
@@ -1045,18 +1186,37 @@ impl FormSession {
                         Err(Err(r)) => r,
                     };
                 }
-                let choice = match self.choose_form(app, exs, body, false) {
+                let mut choice = match self.choose_form(app, exs, body, false) {
                     Ok(c) => c,
                     Err(Ok(e)) => {
                         return failed(e, "logForm?cmd=query", "Отказ при открытии формы");
                     }
                     Err(Err(r)) => return r,
                 };
+                let mut body = body;
+                if let Some(why) = of_group.as_ref().and_then(|g| g.not_made.as_ref())
+                    && choice.role.is_none()
+                {
+                    eprintln!("yellowcode: a group is opened by the form of the items: {why}");
+                    body = link;
+                    choice = match self.choose_form(app, exs, body, false) {
+                        Ok(c) => c,
+                        Err(Ok(e)) => {
+                            return failed(e, "logForm?cmd=query", "Отказ при открытии формы");
+                        }
+                        Err(Err(r)) => return r,
+                    };
+                }
                 let body = choice.body.as_deref().unwrap_or(body);
                 if let Ok(ex) = exs.execution(app)
                     && let Some(denied) = super::query::view_denied(app, ex, body)
                 {
                     return xml(400, denied);
+                }
+                if let Ok(ex) = exs.execution(app)
+                    && let Err(e) = super::query::movements_admitted(app, ex, body)
+                {
+                    return failed(e, "logForm?cmd=query", "Отказ при открытии формы");
                 }
                 if self.native
                     && let Err(e) = super::query::native_scope(cfg, body)
@@ -1104,6 +1264,11 @@ impl FormSession {
                     let b = choice.body.as_deref().unwrap_or(b);
                     if self.native
                         && let Err(e) = super::query::native_scope(cfg, b)
+                    {
+                        return failed(e, what, "Отказ при открытии формы");
+                    }
+                    if let Ok(ex) = exs.execution(app)
+                        && let Err(e) = super::query::movements_admitted(app, ex, b)
                     {
                         return failed(e, what, "Отказ при открытии формы");
                     }
@@ -1229,8 +1394,32 @@ impl FormSession {
                 } else {
                     self.keep_messages(app, exs);
                 }
+                if let (Err(_), Some(o)) = (&r, self.forms.get(k))
+                    && write_ctx.is_some()
+                    && o.form.form.changes_lost().is_some()
+                    && closing_writes(o)
+                {
+                    o.form.form.refuse_closing();
+                }
+                let closing = match (&r, self.forms.get(k)) {
+                    (Err(_), Some(o)) if cmd == "call" => o
+                        .form
+                        .form
+                        .changes_lost()
+                        .filter(|_| {
+                            super::call::asked(body).is_some_and(|a| {
+                                of_closing(o, &a.method, &["BeforeClose", "OnClose"])
+                                    && !of_closing(o, &a.method, &["OnClose"])
+                            })
+                        })
+                        .filter(|_| !o.form.form.refuse_closing()),
+                    _ => None,
+                };
                 let mut answer = match r {
                     Ok(body) => xml(200, body),
+                    Err(_) if closing.is_some() => code_failed(
+                        &closing.map_or_else(String::new, |l| closing_refused(&l, true)),
+                    ),
                     Err(e) => {
                         let r = failed(e, &format!("logForm?cmd={cmd}"), "Отказ");
                         if standard_method(body) {
@@ -1264,7 +1453,7 @@ impl FormSession {
                     return xml(400, unknown_form_body(BASE));
                 };
                 let mut counters = o.counters;
-                let r = super::call::sort(app, ex, o, &mut counters, body);
+                let r = super::call::sort(ex, o, &mut counters, body);
                 o.counters = counters;
                 match r {
                     Ok(body) => xml(200, body),
@@ -1341,7 +1530,10 @@ impl FormSession {
                     built.as_ref().map(|(e, _)| e.as_str()),
                     built.as_ref().map(|(_, l)| l.as_str()),
                 ) {
-                    Ok(body) => xml(200, body),
+                    Ok(body) => {
+                        self.refused_data.remove(&key.to_lowercase());
+                        xml(200, body)
+                    }
                     Err(e) => failed(e, "logForm?cmd=synchException", "Отказ"),
                 }
             }
@@ -1709,6 +1901,7 @@ impl FormSession {
                         ) && let Some(bytes) = bsl_stdlib::values::uuid_bytes(&uuid)
                         {
                             app.release_form_locks(session, bytes);
+                            appobj::temp_storage::release_owner(ex, &bytes);
                         }
                     }
                 }
@@ -1735,6 +1928,8 @@ impl FormSession {
                     .retain(|f| !fids.iter().any(|x| f.fid.eq_ignore_ascii_case(x)));
                 self.settings_forms
                     .retain(|f| !fids.iter().any(|x| f.fid.eq_ignore_ascii_case(x)));
+                self.refused_data
+                    .retain(|f, _| !fids.iter().any(|x| f.eq_ignore_ascii_case(x)));
                 text(200, Vec::new())
             }
             ("POST", "/e1cib/misc", Some("outputUL")) => {
@@ -1783,6 +1978,9 @@ impl FormSession {
                 };
                 match super::rows::dlist_answer(app, ex, l, &ask, &o.form, &o.spec_items) {
                     Ok(body) => xml(200, body),
+                    Err(_) if super::rows::refreshed_by_itself(&app.model().config, l, &ask) => {
+                        list_silent()
+                    }
                     Err(QueryError::Code(t) | QueryError::Rows(t)) => list_failed(&t),
                     Err(e) => failed(e, "dlist?cmd=query", "Отказ"),
                 }
@@ -2073,6 +2271,237 @@ xsi:type=\"xs:{ty}\">{value}</response>"
         if body.contains("<hippo>") {
             super::relayout::note_added(self.added_layout.entry(fid).or_default(), body);
         }
+    }
+
+    fn take_props(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        method: &str,
+        route: &str,
+        cmd: Option<&str>,
+        body: &[u8],
+    ) -> Result<Option<Vec<u8>>, Response> {
+        if method != "POST" {
+            return Ok(None);
+        }
+        for f in &self.forms {
+            f.form.form.take_skipped();
+        }
+        if (route, cmd) == ("/e1cib/logForm", Some("call")) {
+            return self.after_refused_data(app, exs, body);
+        }
+        if matches!(
+            (route, cmd),
+            (
+                "/e1cib/logForm",
+                Some("callWOContext" | "query" | "queryForms")
+            )
+        ) {
+            return Ok(None);
+        }
+        let what = format!(
+            "{}?cmd={}",
+            route.trim_start_matches("/e1cib/"),
+            cmd.unwrap_or_default()
+        );
+        let refused = |e: QueryError| match e {
+            QueryError::Request(t) | QueryError::Unobserved(t)
+                if cmd == Some("queryTRProperties") =>
+            {
+                code_failed(&format!("{what}: {t}"))
+            }
+            e => failed(e, &what, "Отказ"),
+        };
+        let names = match super::call::form_of_props(body) {
+            Some(names) => names,
+            None => return Ok(None),
+        };
+        self.after_refused_data(app, exs, body)?;
+        let opened = || {
+            self.forms
+                .iter()
+                .map(|f| f.fid.as_str())
+                .chain(self.settings_forms.iter().map(|f| f.fid.as_str()))
+        };
+        let mut found: Vec<String> = opened()
+            .filter(|fid| names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(fid)))
+            .map(str::to_lowercase)
+            .collect();
+        let several = found.len() > 1;
+        if names.is_empty() || several {
+            for fid in found.drain(..) {
+                self.refused_data
+                    .insert(fid, "не удалось определить форму".to_string());
+            }
+        }
+        let Some(fid) = found.pop() else {
+            eprintln!("yellowcode: {what}: the data of a form this session has not opened");
+            return Err(if names.is_empty() || several {
+                code_failed(
+                    "Введённые в форму данные не приняты сервером: не удалось определить форму. \
+Закройте форму, откройте её снова и введите значения заново.",
+                )
+            } else {
+                xml(400, unknown_form_body(BASE))
+            });
+        };
+        if self
+            .settings_forms
+            .iter()
+            .any(|f| f.fid.eq_ignore_ascii_case(&fid))
+        {
+            let e = QueryError::Unobserved("the data of the settings form of a list".into());
+            self.refused_data.insert(fid, e.told());
+            return Err(refused(e));
+        }
+        let ext_entry = self.opened_ext.get(&fid.to_lowercase()).cloned();
+        let _ext_guard = super::extmd::ActiveExtGuard::enter(
+            ext_entry.as_ref().map(|(e, _)| std::sync::Arc::clone(e)),
+        );
+        let Some(o) = self
+            .forms
+            .iter_mut()
+            .find(|f| f.fid.eq_ignore_ascii_case(&fid))
+        else {
+            return Err(xml(400, unknown_form_body(BASE)));
+        };
+        let ex = exs.execution(app).map_err(|e| text(500, e.into_bytes()))?;
+        let mut counters = o.counters;
+        let taken = super::call::take_props(app, ex, o, &mut counters, body);
+        o.counters = counters;
+        taken.map(|()| None).map_err(|e| {
+            self.refused_data.insert(fid, e.told());
+            refused(e)
+        })
+    }
+
+    fn after_refused_data(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        body: &[u8],
+    ) -> Result<Option<Vec<u8>>, Response> {
+        if self.refused_data.is_empty()
+            && !self
+                .forms
+                .iter()
+                .any(|f| f.form.form.changes_lost().is_some())
+        {
+            return Ok(None);
+        }
+        let Some(asked) = super::call::asked(body) else {
+            return Ok(None);
+        };
+        let Some(why) = asked
+            .names
+            .iter()
+            .find_map(|n| self.refused_data.get(&n.to_lowercase()))
+            .cloned()
+        else {
+            return self.after_lost_changes(app, exs, body, &asked);
+        };
+        let named = |fid: &str| asked.names.iter().any(|n| n.eq_ignore_ascii_case(fid));
+        for f in self.forms.iter().filter(|f| named(&f.fid)) {
+            self.refused_data
+                .entry(f.fid.to_lowercase())
+                .or_insert_with(|| why.clone());
+        }
+        if let Some(o) = self.forms.iter_mut().find(|f| named(&f.fid)) {
+            o.counters.sin = o.counters.sin.max(asked.sin);
+            o.counters.seq = o.counters.seq.max(asked.seq);
+            if let Ok(ex) = exs.execution(app) {
+                super::call::tell_typed_of(ex, o, body);
+            }
+        }
+        if asked.saves_settings {
+            eprintln!(
+                "yellowcode: logForm?cmd=call: the settings of the form are saved without the data refused before: {why}"
+            );
+            return Ok(Some(super::call::without_changes(body)));
+        }
+        Err(code_failed(&format!(
+            "Введённые ранее данные не приняты сервером: {why}. Действие не выполнено. Проверьте данные формы: введённое \
+после этого тоже нужно ввести заново. Если сообщение появится снова, закройте форму и откройте её заново."
+        )))
+    }
+
+    fn after_lost_changes(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        body: &[u8],
+        asked: &super::call::Asked,
+    ) -> Result<Option<Vec<u8>>, Response> {
+        let named = |fid: &str| asked.names.iter().any(|n| n.eq_ignore_ascii_case(fid));
+        let Some((o, lost)) = self
+            .forms
+            .iter_mut()
+            .filter(|f| named(&f.fid))
+            .find_map(|f| f.form.form.changes_lost().map(|lost| (f, lost)))
+        else {
+            return Ok(None);
+        };
+        let method = asked.method.as_str();
+        let writes = super::call::is_write(method);
+        if !writes && !o.declares(method, true) {
+            return Ok(None);
+        }
+        let closes = if writes {
+            closing_writes(o)
+        } else {
+            of_closing(o, method, &["BeforeClose", "OnClose"])
+        };
+        if closes && !writes && of_closing(o, method, &["OnClose"]) {
+            return Ok(None);
+        }
+        o.counters.sin = o.counters.sin.max(asked.sin);
+        o.counters.seq = o.counters.seq.max(asked.seq);
+        let ex = exs.execution(app).ok();
+        let skipped = closes && o.form.form.refuse_closing();
+        if let Some(ex) = ex {
+            super::call::tell_typed_of(ex, o, body);
+            if skipped {
+                let told = match &lost {
+                    crate::form::Lost::Document(field) => format!(
+                        "Изменения не записаны: сервер не принял изменения поля «{field}» (документ на форме)."
+                    ),
+                    crate::form::Lost::Part { field, .. } => format!(
+                        "Изменения не записаны: изменения поля «{field}» приняты не полностью."
+                    ),
+                };
+                let _ = ex.call_global(
+                    "Сообщить",
+                    &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(told.as_str()))],
+                );
+            }
+        }
+        if skipped {
+            o.form.form.skip_method();
+            return Ok(Some(super::call::without_changes(body)));
+        }
+        if closes && !writes {
+            return Err(code_failed(&closing_refused(&lost, false)));
+        }
+        let r = code_failed(&match &lost {
+            crate::form::Lost::Document(field) => format!(
+                "Действие не выполнено: сервер не принял изменения поля «{field}» (документ на форме). Изменения не записаны, \
+остальные поля формы тоже. Закройте форму без сохранения и откройте заново: другие поля можно изменить снова, а сам документ \
+измените в 1С."
+            ),
+            crate::form::Lost::Part { field, reread } => {
+                let what = if *reread {
+                    "нажмите «Перечитать» или закройте форму без сохранения и откройте заново"
+                } else {
+                    "закройте форму без сохранения и откройте заново"
+                };
+                format!(
+                    "Действие не выполнено, ничего не записано: изменения поля «{field}» приняты не полностью, на экране могут быть не \
+те значения, которые вы ввели. Выпишите введённое, затем {what}."
+                )
+            }
+        });
+        Err(if writes { of_standard_method(r) } else { r })
     }
 
     fn relayout(
@@ -2556,15 +2985,11 @@ xsi:type=\"xs:{ty}\">{value}</response>"
     ) -> Result<String, QueryError> {
         let list_fid = super::dcs::source_form(body)?;
         let l = self.settings_list(&list_fid)?;
-        if l.manual.is_some() {
-            return Err(QueryError::Unobserved(
-                "the settings of a list with a query of its own".into(),
-            ));
-        }
         if l.restricted {
             return Err(QueryError::Unobserved(RESTRICTED.into()));
         }
-        let t = super::dlist::main_table(cfg, &l.main)?;
+        let main = settings_table(cfg, l)?;
+        let t = super::dlist::main_table(cfg, &main)?;
         let (answer, opened) = super::dcs::open_settings(cfg, &t, body, seq, &self.tokens)?;
         self.settings_forms.push(opened);
         Ok(answer)
@@ -2665,16 +3090,17 @@ xsi:type=\"xs:{ty}\">{value}</response>"
             let query_text = self.list_query_text(cfg, app, exs, opened, l);
             return super::dcs::initial_info_for_list(cfg, app, exs, query_text.as_deref(), body);
         }
-        if l.manual.is_some() {
-            return Err(QueryError::Unobserved(
-                "the settings of a list with a query of its own".into(),
-            ));
-        }
         if l.restricted {
             return Err(QueryError::Unobserved(RESTRICTED.into()));
         }
-        let t = super::dlist::main_table(cfg, &l.main)?;
-        super::dcs::child_fields(cfg, body, &t)
+        let main = settings_table(cfg, l)?;
+        let mut t = super::dlist::main_table(cfg, &main)?;
+        let fields = super::dcs::child_fields(cfg, body, &t)?;
+        let ex = exs
+            .execution(app)
+            .map_err(|e| QueryError::Unobserved(format!("dcs?cmd={cmd}: {e}")))?;
+        t.closed = super::closed_columns::of_object(ex, t.object);
+        super::dcs::with_access(ex, body, &t, fields)
     }
 
     fn tableless_list_query(
@@ -2761,6 +3187,7 @@ xsi:type=\"xs:{ty}\">{value}</response>"
         self.layout_options.clear();
         self.call_fop.clear();
         self.added_layout.clear();
+        self.refused_data.clear();
         self.properties.clear();
     }
 }

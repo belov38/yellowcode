@@ -160,17 +160,29 @@ impl<'t> Parser<'t> {
             crate::resource::push(self.memory, &mut parts, self.hash_name()?)?;
         }
         if self.at_punct(Punct::Dot)
-            && matches!(self.nth(1).kind, TokKind::Word { .. } | TokKind::Eof)
+            && matches!(
+                self.nth(1).kind,
+                TokKind::Word { .. }
+                    | TokKind::Eof
+                    | TokKind::Punct(Punct::Comma | Punct::Semi | Punct::LParen | Punct::RParen)
+            )
         {
-            let dot = self.bump()?;
-            let empty = crate::ast::Ident {
-                text: crate::resource::text(self.memory, "")?,
-                span: crate::source::Span {
-                    start: dot.span.end,
-                    end: dot.span.end,
-                },
-            };
-            crate::resource::push(self.memory, &mut parts, empty)?;
+            let whole = parts.len() > 1;
+            if let Some(last) = parts.last_mut().filter(|_| whole)
+                && last.span.end == self.tok().span.start
+            {
+                last.span.end = self.bump()?.span.end;
+            } else if matches!(self.nth(1).kind, TokKind::Word { .. } | TokKind::Eof) {
+                let dot = self.bump()?;
+                let empty = crate::ast::Ident {
+                    text: crate::resource::text(self.memory, "")?,
+                    span: crate::source::Span {
+                        start: dot.span.end,
+                        end: dot.span.end,
+                    },
+                };
+                crate::resource::push(self.memory, &mut parts, empty)?;
+            }
             return Ok(crate::ast::Path { parts });
         }
         if self.at_punct(Punct::Dot)

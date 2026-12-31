@@ -736,7 +736,7 @@ impl Typed<'_> {
                     let ty = f.ty.clone();
                     self.collector.field(key, table, field)?;
                     path.root = Root::Column(b.src, ColSel::Field(field));
-                    return self.collector.present(path, &ty, false, self.storage);
+                    return (self.collector.present(path, &ty, false, self.storage)).map(drop);
                 }
                 self.collector.field(key, table, f)?;
             } else if let Some(role) = b.account {
@@ -1071,6 +1071,10 @@ pub(in crate::bind) fn preflight_with_admission(
         let mut collector = Collector::with_phase(schema, phase);
         proof.enable_temp_origins(temps.is_some());
         collector.temp_origins = temps;
+        collector.denied.presents = true;
+        if let tir::StmtKind::Query(q) = &stmt.typed.kind {
+            collector.denied.allowed = q.parts.iter().any(|part| part.allowed);
+        }
         collector.proof = Some(&mut proof.proof);
         let mut t = Typed {
             collector,

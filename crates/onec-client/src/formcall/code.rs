@@ -1,8 +1,21 @@
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+use std::sync::OnceLock;
+
+use super::index::Index;
+
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Code {
     pub(crate) text: String,
     strings: Vec<(usize, String)>,
+    index: OnceLock<Index>,
 }
+
+impl PartialEq for Code {
+    fn eq(&self, other: &Code) -> bool {
+        self.text == other.text && self.strings == other.strings
+    }
+}
+
+impl Eq for Code {}
 
 impl Code {
     pub(crate) fn of(src: &str) -> Code {
@@ -12,7 +25,21 @@ impl Code {
             .into_iter()
             .filter(|(at, _)| text.as_bytes().get(*at) == Some(&b'"'))
             .collect();
-        Code { text, strings }
+        Code {
+            text,
+            strings,
+            index: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn index(&self) -> &Index {
+        self.index.get_or_init(|| Index::of(&self.text))
+    }
+
+    pub(super) fn body(&self, name: &str) -> Option<&str> {
+        let index = self.index();
+        let (from, to) = index.body(index.proc(&name.to_lowercase())?)?;
+        self.text.get(from..to)
     }
 
     pub(crate) fn string_at(&self, at: usize) -> Option<&str> {

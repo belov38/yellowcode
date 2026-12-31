@@ -89,11 +89,23 @@ impl Analyzer<'_> {
             return memory.quoted_parts_error(
                 msg,
                 self.map.at(self.text, offset),
-                path.parts.iter().map(|part| &*part.text),
+                self.written_parts(path),
                 ".",
             );
         }
-        self.quoted_text_error(msg, &path.dotted(), offset)
+        self.quoted_text_error(msg, &self.written(path), offset)
+    }
+
+    fn written_parts<'p>(&self, path: &'p Path) -> impl Iterator<Item = &'p str> {
+        let dot = path.parts.last().is_some_and(|p| !p.text.is_empty())
+            && (self.text.get(..path.span().end as usize)).is_some_and(|t| t.ends_with('.'));
+        (path.parts.iter())
+            .map(|part| &*part.text)
+            .chain(dot.then_some(""))
+    }
+
+    fn written(&self, path: &Path) -> String {
+        self.written_parts(path).collect::<Vec<_>>().join(".")
     }
 
     pub(crate) fn field_not_found(&self, quoted: &str, offset: u32) -> CompileError {
@@ -113,12 +125,12 @@ impl Analyzer<'_> {
             return memory.quoted_parts_error(
                 MsgId::SELECT_ERROR_TABLENOTFOUND,
                 self.map.at(self.text, path.span().start),
-                path.parts.iter().map(|part| &*part.text),
+                self.written_parts(path),
                 ".",
             );
         }
         self.err(MsgId::SELECT_ERROR_TABLENOTFOUND, path.span().start)
-            .with_quoted(MsgArg::text(&path.dotted()))
+            .with_quoted(MsgArg::text(&self.written(path)))
     }
 
     pub(crate) fn ambiguous_field(&self, name: &Ident) -> CompileError {

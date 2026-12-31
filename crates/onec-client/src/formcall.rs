@@ -31,6 +31,7 @@ mod coll;
 mod event;
 mod event_names;
 mod handlers;
+mod index;
 mod items;
 mod layout;
 mod list_settings;
@@ -457,64 +458,11 @@ fn words(code: &str) -> Vec<(usize, &str)> {
     out
 }
 
-fn body_of<'c>(code: &'c str, name: &str) -> Option<&'c str> {
-    let w = words(code);
-    let starts = ["процедура", "procedure", "функция", "function"];
-    let ends = [
-        "конецпроцедуры",
-        "endprocedure",
-        "конецфункции",
-        "endfunction",
-    ];
-    let mut found = None;
-    for (i, (_, word)) in w.iter().enumerate() {
-        if !starts.contains(&word.to_lowercase().as_str()) {
-            continue;
-        }
-        let Some((at, n)) = w.get(i + 1) else {
-            continue;
-        };
-        if !same_name(n, name) {
-            continue;
-        }
-        let after = &code[at + n.len()..];
-        let Some(open) = after.find('(') else {
-            continue;
-        };
-        if !after[..open].trim().is_empty() {
-            continue;
-        }
-        let Some(close) = after[open..].find(')').map(|c| open + c) else {
-            continue;
-        };
-        let mut from = at + n.len() + close + 1;
-        let rest = &code[from..];
-        let trimmed = rest.trim_start();
-        let lead = rest.len() - trimmed.len();
-        let first: String = trimmed.chars().take_while(|c| is_ident_char(*c)).collect();
-        if ["экспорт", "export"].contains(&first.to_lowercase().as_str()) {
-            from += lead + first.len();
-        }
-        let Some(end) = w
-            .iter()
-            .skip(i + 2)
-            .find(|(p, x)| *p >= from && ends.contains(&x.to_lowercase().as_str()))
-        else {
-            continue;
-        };
-        if found.is_some() {
-            return None;
-        }
-        found = Some(&code[from..end.0]);
-    }
-    found
-}
-
 fn command_run_with(
     handlers: &[String],
     methods: &[ServerMethod],
-    client: Option<&str>,
-    ext_clients: &[String],
+    client: Option<&code::Code>,
+    ext_clients: &[code::Code],
     commons: Option<&mut calls::Commons>,
 ) -> CommandRun {
     let [handler] = handlers else {
@@ -543,22 +491,21 @@ fn command_run_with(
     let found_code = ext_clients
         .iter()
         .rev()
-        .map(|s| code::Code::of(s))
-        .find(|c| body_of(&c.text, handler).is_some())
-        .or_else(|| client.map(code::Code::of));
+        .find(|c| c.body(handler).is_some())
+        .or(client);
     let Some(code) = found_code else {
         return client_only(
             Vec::new(),
             "the handler runs on the client and the client module was not read",
         );
     };
-    let Some(body) = body_of(&code.text, handler) else {
+    let Some(body) = code.body(handler) else {
         return client_only(
             Vec::new(),
             "the handler runs on the client (it is not in the client part of the module)",
         );
     };
-    let calls = calls::calls_of(&code, body, methods, commons);
+    let calls = calls::calls_of(code, body, methods, commons);
     let statements: Vec<&str> = body
         .split(';')
         .map(str::trim)
@@ -602,14 +549,16 @@ fn commands_with(
     ext_clients: &[String],
     mut commons: Option<&mut calls::Commons>,
 ) -> Result<Vec<FormCommand>, FormError> {
+    let client = client.map(code::Code::of);
+    let ext_clients: Vec<code::Code> = ext_clients.iter().map(|s| code::Code::of(s)).collect();
     Ok(read_commands_with_ids(query)?
         .into_iter()
         .map(|(id, name, handlers)| {
             let run = command_run_with(
                 &handlers,
                 methods,
-                client,
-                ext_clients,
+                client.as_ref(),
+                &ext_clients,
                 commons.as_deref_mut(),
             );
             FormCommand {
@@ -1827,6 +1776,29 @@ fn answer_cell(n: Node) -> Cell {
     }
 }
 
+fn write_params(
+    given: &crate::value::Structure,
+    posting: Option<bool>,
+    standard: bool,
+) -> Vec<Value> {
+    let mut out = vec![Value::Structure(given.clone())];
+    out.extend(posting.map(Value::Bool));
+    out.push(Value::Bool(standard));
+    out.push(Value::String(String::new()));
+    out
+}
+
+fn write_method(params: u32) -> ServerMethod {
+    ServerMethod {
+        name: "controller::write".into(),
+        function: true,
+        params,
+        required: params,
+        place: MethodPlace::Server,
+        export: false,
+    }
+}
+
 fn returned_params(body: &[u8]) -> Vec<Option<Cell>> {
     let text = xml::value_text(body);
     let Ok(doc) = xml_tree::parse(&text) else {
@@ -2462,7 +2434,7 @@ pub enum FormEvent {
 }
 
 impl FormEvent {
-    const IDS: [(&'static str, FormEvent); 8] = [
+    const IDS: [(&'static str, FormEvent); 10] = [
         ("3ccc650e-f631-4cae-8e33-3eaac610b5f9", FormEvent::OnOpen),
         (
             "52dbb775-1631-4fd5-8c55-1615b5881dac",
@@ -2479,6 +2451,14 @@ impl FormEvent {
         ),
         (
             "9cc34712-da5f-4faa-a653-343d2085fbe8",
+            FormEvent::BeforeWrite,
+        ),
+        (
+            "8a5894c9-d2ff-4c1d-b433-89cc352bbfbc",
+            FormEvent::BeforeWrite,
+        ),
+        (
+            "b7646583-04d3-4905-8f04-8985914bd1b7",
             FormEvent::BeforeWrite,
         ),
         (
@@ -4351,6 +4331,19 @@ impl<R: RandomSource> Session<R> {
         self.write_call(run, change, document_mode, true)
     }
 
+    pub fn form_write_params_call(
+        &mut self,
+        run: &mut FormRun,
+        change: &ObjectChange,
+        given: &crate::value::Structure,
+        posting: Option<bool>,
+        standard: bool,
+    ) -> Result<usize, SessionError> {
+        let shown = write_params(given, posting, standard);
+        let method = write_method(if posting.is_some() { 4 } else { 3 });
+        self.call_with(run, change, &method, &shown, None, None, false)
+    }
+
     fn write_call(
         &mut self,
         run: &mut FormRun,
@@ -4363,15 +4356,7 @@ impl<R: RandomSource> Session<R> {
         {
             return Err(refused(format!("{m}: not a mode of the write of a document")).into());
         }
-        let count = if document_mode.is_some() { 4 } else { 3 };
-        let method = ServerMethod {
-            name: "controller::write".into(),
-            function: true,
-            params: count,
-            required: count,
-            place: MethodPlace::Server,
-            export: false,
-        };
+        let method = write_method(if document_mode.is_some() { 4 } else { 3 });
         let mut mode = crate::value::Structure::new();
         let mut shown = Vec::new();
         if let Some(m) = document_mode {

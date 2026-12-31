@@ -486,6 +486,10 @@ impl<R: RandomSource> Session<R> {
         }
     }
 
+    pub fn compatibility_live(&self) -> Option<u32> {
+        self.info.as_ref()?.compatibility_live
+    }
+
     pub fn last_exception(&self) -> Option<&xml::ExceptionInfo> {
         self.last_exception.as_ref()
     }
@@ -861,7 +865,7 @@ impl<R: RandomSource> Session<R> {
                 causes: xml::exception_causes(&decoded),
             });
         }
-        let messages = resp.header("vrs-messages") == Some("1");
+        let messages = resp.header("vrs-messages").is_some();
         Ok((decoded, messages))
     }
 

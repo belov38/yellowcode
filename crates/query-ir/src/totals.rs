@@ -23,6 +23,7 @@ pub struct TotalsSpec {
     pub items: Vec<(TotalsExpr, usize)>,
     pub order: Vec<OrderKey>,
     pub types: Option<std::sync::Arc<crate::value::type_order::TypeNumbers>>,
+    pub balances: Option<std::sync::Arc<Balances>>,
 }
 
 impl TotalsSpec {
@@ -53,8 +54,48 @@ impl TotalsSpec {
             items,
             order,
             types: self.types.clone(),
+            balances: self.balances.clone(),
         })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Balances {
+    pub keys: Vec<usize>,
+    pub periods: Vec<usize>,
+    pub aggs: Vec<BalanceAgg>,
+    pub nets: Vec<Net>,
+    pub stored_kind: Option<StoredKind>,
+    pub arranged: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredKind {
+    Field(QTableId, QFieldId),
+    Bound(TableId, FieldId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BalanceAgg {
+    pub agg: usize,
+    pub column: usize,
+    pub opening: bool,
+    pub pair: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Net {
+    pub debit: usize,
+    pub credit: usize,
+    pub kind: NetKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetKind {
+    Both,
+    First(usize),
+    Condition,
+    Account { kind: usize, account: usize },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +106,7 @@ pub struct PointSpec {
     pub periods: Option<PeriodsSpec>,
     pub hier: Vec<HierTableSpec>,
     pub dependent: Vec<DependentSpec>,
+    pub skip_null: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -367,6 +409,31 @@ impl TotalsExpr {
     }
 }
 
+impl TotalsExpr {
+    pub(crate) fn for_each_agg(&mut self, f: &mut impl FnMut(&mut usize)) {
+        let mut pending = vec![self];
+        while let Some(e) = pending.pop() {
+            match e {
+                Self::Agg(i) => f(i),
+                Self::Param(_) | Self::Column(_) | Self::Const(_) => {}
+                Self::Neg(x) | Self::Not(x) => pending.push(x),
+                Self::Bin(_, a, b) | Self::Cmp(_, a, b) | Self::IsNull(a, b) => {
+                    pending.push(b);
+                    pending.push(a);
+                }
+                Self::And(v) | Self::Or(v) => pending.extend(v),
+                Self::Case { whens, otherwise } => {
+                    pending.extend(otherwise.as_deref_mut());
+                    for (a, b) in whens {
+                        pending.push(b);
+                        pending.push(a);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Clone for TotalsExpr {
     fn clone(&self) -> Self {
         match self.try_clone_with(&mut || Ok::<(), std::convert::Infallible>(())) {
@@ -480,6 +547,7 @@ pub struct TotalsS {
     pub items: Vec<(TotalsExpr, usize)>,
     pub order: Vec<OrderKey>,
     pub type_keys: bool,
+    pub balances: Option<std::sync::Arc<Balances>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -490,6 +558,7 @@ pub struct PointS {
     pub periods: Option<PeriodsS>,
     pub hier: Vec<HierS>,
     pub dependent: Vec<DependentS>,
+    pub skip_null: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -496,7 +496,8 @@ pub(crate) fn temp_schema(
     open: bool,
     schema: &crate::QuerySchema,
 ) -> TempSchema {
-    let balances = crate::ir::temp_balances(q, schema);
+    let roles = crate::ir::balances::query_roles(None, q, schema)
+        .map_or_else(|_| Vec::new(), crate::managed::NativeOwned::into_native);
     let columns = q
         .parts
         .first()
@@ -538,7 +539,7 @@ pub(crate) fn temp_schema(
                             scale,
                             nonneg: false,
                         }),
-                        balance: balances.get(idx).copied().unwrap_or_default(),
+                        role: roles.get(idx).copied().flatten(),
                     }
                 })
                 .collect()

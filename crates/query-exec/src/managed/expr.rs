@@ -185,6 +185,16 @@ fn eval_context(
             let values = args(&[left, right])?;
             boolean(compare_at(*op, &values, 0, 1, coll)?)
         }
+        PExpr::CompareKept(op, kinds, left, right) => {
+            let values = args(&[left, right])?;
+            let get = |index| values.values().get(index).ok_or(ExprError::Column(0));
+            boolean(compare::compare_kept(
+                *op,
+                *kinds,
+                get(0)?.view(),
+                get(1)?.view(),
+            ))
+        }
         PExpr::Between { l, not, lo, hi } => {
             let values = args(&[l, lo, hi])?;
             let found = crate::eval::and3([

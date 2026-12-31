@@ -17,6 +17,7 @@ pub(crate) struct CalculationPolicySources {
 #[derive(Default, Debug)]
 pub(crate) struct Security {
     pub conditions: HashMap<SrcId, Expr>,
+    pub hidden: std::collections::HashSet<SrcId>,
     pub targets: HashMap<(Path, QTableId), SrcId>,
     pub aliases: HashMap<SrcId, SrcId>,
     pub accounting_sources: HashMap<SrcId, AccountingPolicySources>,
@@ -214,7 +215,7 @@ pub(in crate::bind) fn prepare_with_admission(
             || crate::lower::is_accounting_turnovers(schema, source.table)
             || crate::lower::is_accounting_balance_and_turnovers(schema, source.table)
     });
-    let deferred_present = crate::lower::has_inline_present(stmt) || beside_accounting;
+    let deferred_present = beside_accounting || crate::lower::inline_present_makes_rows(stmt);
     if decisions.iter().any(|(key, _, access)| {
         let deferred = match key {
             Occurrence::Presentation(..) => deferred_present,
@@ -244,6 +245,7 @@ pub(in crate::bind) fn prepare_with_admission(
             None,
             Security {
                 conditions: HashMap::new(),
+                hidden: Default::default(),
                 targets: HashMap::new(),
                 aliases: HashMap::new(),
                 accounting_sources: HashMap::new(),
@@ -439,6 +441,17 @@ pub(in crate::bind) fn prepare_with_admission(
                     });
                 }
             };
+            if predicates.is_empty() && stmt.criterion_members.contains(&src) {
+                security.hidden.insert(src);
+                security.conditions.insert(
+                    src,
+                    Expr {
+                        kind: E::Lit(crate::QValue::Bool(false)),
+                        ty: crate::QType::boolean(),
+                    },
+                );
+                continue;
+            }
             let mut conditions = Vec::with_capacity(predicates.len());
             for predicate in predicates {
                 full_form_area(&predicate, storage, map)?;

@@ -30,6 +30,7 @@ pub trait ExecHost: BindHost {
     fn txn_rolled_back(&self, t: TxnId) -> bool;
     fn check_txn(&self) -> Result<(), HostError>;
     fn runtime_failed(&self);
+    fn failed_with(&self, _: &query_ir::ExecError) {}
     fn presentation(&self, p: &PresentationInput) -> Result<QStr, HostError>;
     fn presentation_of_missing(
         &self,

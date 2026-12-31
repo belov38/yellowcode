@@ -154,6 +154,9 @@ fn mismatch(n: u32) -> HostError {
 
 fn type_of(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
     let v = first_arg(ex, args)?;
+    if let Some(refused) = v.as_object().and_then(|o| o.type_check()) {
+        return Err(refused.into());
+    }
     Ok(Value::Type(v.type_id()))
 }
 

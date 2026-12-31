@@ -78,6 +78,19 @@ impl<'a> Cx<'a> {
     }
 
     fn adjbool(&self, w: &mut XmlWriter, tag: &str, v: &Node) -> R<()> {
+        self.visibility(w, tag, v, |ru| self.name(ru))
+    }
+
+    fn visibility<'n>(
+        &self,
+        w: &mut XmlWriter,
+        tag: &str,
+        v: &'n Node,
+        role: impl Fn(&'n str) -> Option<&'n str>,
+    ) -> R<()>
+    where
+        'a: 'n,
+    {
         let inner = at(v, 1)?;
         let common = txt(at(at(inner, 1)?, 1)?)? == "1";
         let n = count(at(inner, 2)?)?;
@@ -85,7 +98,7 @@ impl<'a> Cx<'a> {
         for i in 0..n {
             let ru = txt(at(inner, 3 + 2 * i)?)?;
             let rv = at(inner, 4 + 2 * i)?;
-            let rn = self.name(ru).ok_or("role")?;
+            let rn = role(ru).ok_or("role")?;
             vals.push((rn, bool_text(txt(at(rv, 1)?)? == "1")));
         }
         w.open(tag, &[]);
@@ -257,7 +270,9 @@ pub fn convert_homepage(cfg: &Configuration, t: &Node) -> R<String> {
             w.open("Item", &[]);
             w.leaf("Form", Some(fname), &[]);
             w.leaf("Height", Some(txt(at(it, 2)?)?), &[]);
-            cx.adjbool(&mut w, "Visibility", at(it, 3)?)?;
+            cx.visibility(&mut w, "Visibility", at(it, 3)?, |ru| {
+                cx.name(ru).or_else(|| Guid::parse(ru).map(|_| ru))
+            })?;
             w.close("Item");
         }
         w.close(cn);

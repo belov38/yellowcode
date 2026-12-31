@@ -1930,7 +1930,8 @@ impl<'a> Side<'a> {
                 v.clients
                     .last()
                     .is_some_and(|c| matches!(c.outcome, onec_client::ClientOutcome::Failed { .. }))
-            });
+            })
+            && !(self.platform_close_asked(k, before) && !self.code_closed(k, before));
         if raised {
             self.close_window(at);
             return Ok(true);
@@ -1971,6 +1972,17 @@ impl<'a> Side<'a> {
             .is_some_and(|v| {
                 v.clients.iter().skip(before).flat_map(|c| c.events.iter()).any(|e| {
                     matches!(e, onec_client::ClientEvent::Dialog { text, .. } if text == PLATFORM_CLOSE_QUESTION)
+                })
+            })
+    }
+
+    fn code_closed(&self, k: usize, before: usize) -> bool {
+        self.forms
+            .as_ref()
+            .and_then(|f| f.view(k))
+            .is_some_and(|v| {
+                v.clients.iter().skip(before).flat_map(|c| c.events.iter()).any(|e| {
+                    matches!(e, onec_client::ClientEvent::Form { what, form: 0, .. } if what == "closed")
                 })
             })
     }

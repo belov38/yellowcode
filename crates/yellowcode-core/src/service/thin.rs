@@ -21,7 +21,7 @@ pub use onec_client::value::{
 };
 pub use onec_client::xml::{
     CallParam, CallPart, XmlError, build_call_response, build_call_response_parts, call_enum,
-    parse_call_request, parse_call_request_parts,
+    parse_call_request, parse_call_request_parts, parse_value_document, value_document,
 };
 pub use onec_client::xml_tree;
 pub use sha1::Sha1;

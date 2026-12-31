@@ -26,6 +26,7 @@ use crate::{
 };
 use bsl_prim::Str;
 use bsl_vm::{Arg, CallResult, Execution, HostError, HostObject, MemberId, TypeId, Value};
+pub use row::value_table_row_cells;
 use row::{Cells, RowRecord, TableRow};
 use std::{any::Any, cell::Cell, rc::Rc};
 

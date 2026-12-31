@@ -9,7 +9,7 @@ use super::query::QueryError;
 use super::rights::ClosedFields;
 use super::rows::{FilterNode, FilterValue};
 
-fn closes_something(ex: &mut Execution) -> bool {
+pub(crate) fn closes_something(ex: &mut Execution) -> bool {
     let Some(app) = appobj::application(ex) else {
         return false;
     };
@@ -101,29 +101,72 @@ pub(crate) fn closes(ex: &mut Execution, t: &MainTable, path: &str) -> Result<bo
     Ok(closed(ex, &text)?.has(None, "П"))
 }
 
+pub(crate) fn closed_of(ex: &mut Execution, t: &MainTable, paths: &[&str]) -> Vec<bool> {
+    let mut out: Vec<bool> = paths.iter().map(|p| t.closes_path(p)).collect();
+    if !closes_something(ex) {
+        return out;
+    }
+    let deep: Vec<usize> = (0..paths.len())
+        .filter(|&k| !out[k] && paths[k].contains('.'))
+        .collect();
+    if deep.is_empty() {
+        return out;
+    }
+    let prelude = t.own.as_ref().map_or("", |o| o.prelude.as_str());
+    let from = super::rows::source_of(t);
+    let columns: Vec<String> = (deep.iter())
+        .map(|k| format!("Вл.{} КАК П{k}", paths[*k]))
+        .collect();
+    let text = format!("{prelude}ВЫБРАТЬ {} ИЗ {from} КАК Вл", columns.join(", "));
+    let all = closed(ex, &text);
+    for k in deep {
+        out[k] = match &all {
+            Ok(names) => names.has(None, &format!("П{k}")),
+            Err(_) => closes(ex, t, paths[k]).unwrap_or(true),
+        };
+    }
+    out
+}
+
+fn hides(
+    ex: &mut Execution,
+    t: &MainTable,
+    path: &str,
+    field_of: &dyn Fn(&str) -> Option<String>,
+) -> Result<bool, QueryError> {
+    match field_of(path) {
+        Some(field) => Ok(t.closes_path(path) || closes(ex, t, &field)?),
+        None => closes(ex, t, path),
+    }
+}
+
 pub(crate) fn open_filter(
     ex: &mut Execution,
     t: &MainTable,
     nodes: &[FilterNode],
+    field_of: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<FilterNode>, QueryError> {
     let mut out = Vec::new();
     for n in nodes {
         out.push(match n {
             FilterNode::Item { field, right, .. } => {
                 let other = match right {
-                    FilterValue::Field(other) => closes(ex, t, other)?,
-                    FilterValue::None | FilterValue::One(..) | FilterValue::List(_) => false,
+                    FilterValue::Field(other) => hides(ex, t, other, field_of)?,
+                    FilterValue::None
+                    | FilterValue::One(..)
+                    | FilterValue::List(_)
+                    | FilterValue::Nested(..) => false,
                 };
-                if other || closes(ex, t, field)? {
+                if other || hides(ex, t, field, field_of)? {
                     continue;
                 }
                 n.clone()
             }
             FilterNode::Group { kind, items } => FilterNode::Group {
                 kind: kind.clone(),
-                items: open_filter(ex, t, items)?,
+                items: open_filter(ex, t, items, field_of)?,
             },
-            FilterNode::Fixed(items) => FilterNode::Fixed(open_filter(ex, t, items)?),
+            FilterNode::Fixed(items) => FilterNode::Fixed(open_filter(ex, t, items, field_of)?),
         });
     }
     Ok(out)

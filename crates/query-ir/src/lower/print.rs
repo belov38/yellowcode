@@ -1,4 +1,4 @@
-use super::{PExpr, RelL, StmtL};
+use super::{Kinds, PExpr, RelL, StmtL};
 use crate::QuerySchema;
 use crate::ir::print::{bin_op, cmp_op, lit_text, type_text};
 use ibschema::storage::{StorageMap, TableId};
@@ -561,6 +561,18 @@ impl Printer<'_> {
                 self.w(")");
             }
             PExpr::Compare(op, a, b) => self.op(cmp_op(*op), &[a, b]),
+            PExpr::CompareKept(op, kinds, a, b) => {
+                self.w(match kinds {
+                    Kinds::None => "(kept-value ",
+                    Kinds::Stored {
+                        left_null: false,
+                        right_null: false,
+                    } => "(kept ",
+                    Kinds::Stored { .. } => "(kept-null ",
+                });
+                self.op(cmp_op(*op), &[a, b]);
+                self.w(")");
+            }
             PExpr::InList { l, not, rhs } => {
                 self.w(if *not { "(not-in " } else { "(in " });
                 self.lhs(l);

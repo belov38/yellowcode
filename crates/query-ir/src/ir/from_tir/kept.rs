@@ -3,8 +3,7 @@ use query_syntax::ast::BinOp;
 
 use super::totals::{has_field, kids};
 use crate::schema::{FieldRole, Periodicity, QTableId, TableKind, VtKind};
-use crate::temp::KeptBalance;
-use crate::tir::{self, ControlPoint, Query, TExpr, TKind};
+use crate::tir::{self, Query, TExpr, TKind};
 use crate::{QValue, QuerySchema};
 
 const CONSTANT_COMPARISONS: u32 = 80315;
@@ -30,112 +29,38 @@ struct Balance<'s> {
     end: Option<End>,
     side: Option<Side>,
     periodic: bool,
-    pair: Option<u16>,
-}
-
-impl Balance<'_> {
-    fn one_side(&self) -> bool {
-        self.side.is_some() && !self.expanded
-    }
 }
 
 enum Source {
     Table(QTableId, VtKind, bool),
-    Columns(Vec<KeptBalance>),
+    Columns(Vec<bool>),
     Other,
 }
 
 const MAX_NESTING: usize = 64;
 
-#[derive(Clone, Copy)]
-struct Of<'s> {
-    schema: &'s QuerySchema,
-    adjusted: bool,
-}
-
-fn adjusted(schema: &QuerySchema, table: QTableId) -> bool {
-    let owner = schema.table(table).owner;
-    owner.is_some_and(|t| schema.meta(t).is_some_and(|m| m.adjustment))
-}
-
-fn outside(select: &tir::Select) -> Vec<&TExpr> {
-    let mut out: Vec<&TExpr> = select.where_.iter().chain(&select.having).collect();
-    out.extend(select.group.iter().flatten().flatten());
-    let mut joins: Vec<_> = select.sources.iter().flat_map(|s| &s.joins).collect();
-    while let Some(join) = joins.pop() {
-        out.push(&join.on);
-        joins.extend(&join.right.joins);
-    }
-    out
-}
-
-fn reads_period(
-    select: &tir::Select,
-    others: &[&TExpr],
-    source: usize,
-    table: QTableId,
-    schema: &QuerySchema,
-) -> bool {
-    let mut stack = outside(select);
-    stack.extend(others);
-    stack.extend(select.items.iter().map(|item| &item.expr));
-    while let Some(x) = stack.pop() {
-        match &x.kind {
-            TKind::InQuery { .. } => return true,
-            TKind::Field {
-                level: 0,
-                source: of,
-                col: tir::Col::Field(field),
-                ..
-            } if usize::from(*of) == source
-                && (schema.field(table, *field)).is_some_and(|f| f.period().is_some()) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-        stack.extend(kids(x));
-    }
-    false
-}
-
-fn sources(select: &tir::Select, others: &[&TExpr], of: Of<'_>, depth: usize) -> Vec<Source> {
-    let schema = of.schema;
+fn sources(select: &tir::Select, schema: &QuerySchema, depth: usize) -> Vec<Source> {
     let mut sources = Vec::new();
     let mut pending: Vec<_> = select.sources.iter().rev().collect();
     while let Some(source) = pending.pop() {
         sources.push(match &source.from {
-            tir::From::Table { id, .. } if of.adjusted && !adjusted(schema, *id) => Source::Other,
             tir::From::Table {
                 id, periodicity, ..
             } => match schema.table(*id).kind {
                 TableKind::Virtual(VtKind::Balance) => Source::Table(*id, VtKind::Balance, false),
                 TableKind::Virtual(VtKind::BalanceAndTurnovers) => {
-                    let periodic = match periodicity {
-                        Periodicity::Absent => false,
-                        Periodicity::Auto if of.adjusted => {
-                            reads_period(select, others, sources.len(), *id, schema)
-                        }
-                        _ => true,
-                    };
+                    let periodic = *periodicity != Periodicity::Absent;
                     Source::Table(*id, VtKind::BalanceAndTurnovers, periodic)
                 }
                 _ => Source::Other,
             },
             tir::From::Subquery(query) if depth < MAX_NESTING => {
-                Source::Columns(roles(query, of, depth + 1, false))
+                Source::Columns(roles(query, schema, depth + 1))
             }
             tir::From::Subquery(query) => {
-                let full = KeptBalance {
-                    periods: true,
-                    debit: None,
-                };
-                Source::Columns(vec![full; query.parts.first().map_or(0, |p| p.items.len())])
+                Source::Columns(vec![true; query.parts.first().map_or(0, |p| p.items.len())])
             }
-            tir::From::Temp(table) => {
-                Source::Columns(table.columns.iter().map(|c| c.balance).collect())
-            }
-            tir::From::Param { .. } => Source::Other,
+            tir::From::Temp(_) | tir::From::Param { .. } => Source::Other,
         });
         pending.extend(source.joins.iter().rev().map(|join| &join.right));
     }
@@ -143,7 +68,7 @@ fn sources(select: &tir::Select, others: &[&TExpr], of: Of<'_>, depth: usize) ->
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Condition {
+pub(in crate::ir) enum Condition {
     Computed(Option<bool>),
     Left,
     Unknown,
@@ -151,7 +76,6 @@ enum Condition {
 
 struct Reader<'q, 's> {
     schema: &'s QuerySchema,
-    adjusted: bool,
     sources: &'q [Source],
 }
 
@@ -165,47 +89,6 @@ struct Reading<'s> {
 
 impl<'s> Reader<'_, 's> {
     fn balance(&self, e: &TExpr) -> Option<Balance<'s>> {
-        self.table_balance(e).or_else(|| self.netted(e))
-    }
-
-    fn column(&self, e: &TExpr) -> Option<(u16, u16, KeptBalance)> {
-        let TKind::Field {
-            level: 0,
-            source,
-            col: tir::Col::Column(column),
-            derefs,
-        } = &e.kind
-        else {
-            return None;
-        };
-        match self.sources.get(usize::from(*source)) {
-            Some(Source::Columns(kept)) if derefs.is_empty() => {
-                let kept = kept.get(usize::from(*column))?;
-                Some((*source, *column, *kept))
-            }
-            _ => None,
-        }
-    }
-
-    fn netted(&self, e: &TExpr) -> Option<Balance<'s>> {
-        let (source, column, kept) = self.column(e)?;
-        let debit = kept.debit?;
-        Some(Balance {
-            source,
-            col: tir::Col::Column(column),
-            resource: "",
-            expanded: false,
-            end: None,
-            side: Some(match debit == column {
-                true => Side::Debit,
-                false => Side::Credit,
-            }),
-            periodic: false,
-            pair: Some(debit),
-        })
-    }
-
-    fn table_balance(&self, e: &TExpr) -> Option<Balance<'s>> {
         let TKind::Field {
             level: 0,
             source,
@@ -253,7 +136,6 @@ impl<'s> Reader<'_, 's> {
             end,
             side,
             periodic,
-            pair: None,
         })
     }
 
@@ -283,16 +165,24 @@ impl<'s> Reader<'_, 's> {
     }
 
     fn taken(&self, e: &TExpr) -> bool {
-        self.column(e).is_some_and(|(_, _, kept)| kept.periods)
+        let TKind::Field {
+            level: 0,
+            source,
+            col: tir::Col::Column(column),
+            derefs,
+        } = &e.kind
+        else {
+            return false;
+        };
+        let source = self.sources.get(usize::from(*source));
+        derefs.is_empty()
+            && matches!(source, Some(Source::Columns(kept)) if kept.get(usize::from(*column)) == Some(&true))
     }
 
     fn any_balance(&self, e: &TExpr) -> bool {
         let mut stack = vec![e];
         while let Some(x) = stack.pop() {
-            let special = |b: &Balance<'_>| !self.adjusted || b.periodic || b.one_side();
-            if self.balance(x).as_ref().is_some_and(special)
-                || self.taken(x)
-                || matches!(x.kind, TKind::InQuery { .. })
+            if self.balance(x).is_some() || self.taken(x) || matches!(x.kind, TKind::InQuery { .. })
             {
                 return true;
             }
@@ -342,11 +232,7 @@ impl<'s> Reader<'_, 's> {
         let mut taken: Vec<&TExpr> = Vec::new();
         let mut last = else_;
         for (when, then) in whens {
-            let condition = match operand {
-                Some(operand) => self.comparison(&[operand, when]),
-                None => self.condition(when),
-            };
-            match condition {
+            match condition(self.schema.compatibility_code(), operand, when) {
                 Condition::Computed(Some(false)) => {}
                 Condition::Computed(Some(true)) => {
                     last = Some(then);
@@ -361,72 +247,73 @@ impl<'s> Reader<'_, 's> {
         let balances = taken.iter().filter(|e| self.any_balance(e)).count();
         (taken.len() == 1 || balances <= 1).then_some(taken)
     }
+}
 
-    fn condition(&self, e: &TExpr) -> Condition {
-        use Condition::{Computed, Left, Unknown};
-        match &e.kind {
-            TKind::Const(QValue::Bool(value)) => Computed(Some(*value)),
-            TKind::Param(_) => Computed(None),
-            TKind::Not(x) => match self.condition(x) {
-                Computed(value) => Computed(value.map(|v| !v)),
-                other => other,
-            },
-            TKind::Or(v) => {
-                let v: Vec<_> = v.iter().map(|x| self.condition(x)).collect();
-                if v.contains(&Computed(Some(true))) {
-                    return Computed(Some(true));
-                }
-                Self::together(&v, false)
-            }
-            TKind::And(v) => {
-                let v: Vec<_> = v.iter().map(|x| self.condition(x)).collect();
-                Self::together(&v, true)
-            }
-            TKind::IsNull { l, .. } if matches!(l.kind, TKind::Const(_) | TKind::Param(_)) => {
-                Computed(None)
-            }
-            TKind::Compare(_, l, r) => self.comparison(&[l, r]),
-            TKind::Between { l, lo, hi, .. } => self.comparison(&[l, lo, hi]),
-            TKind::InList {
-                hierarchy: false, ..
-            }
-            | TKind::Like { .. } => Left,
-            _ if has_field(e) => Left,
-            _ => Unknown,
-        }
+pub(in crate::ir) fn condition(
+    compatibility: u32,
+    operand: Option<&TExpr>,
+    when: &TExpr,
+) -> Condition {
+    match operand {
+        Some(operand) => comparison(compatibility, &[operand, when]),
+        None => logical(compatibility, when),
     }
+}
 
-    fn together(v: &[Condition], value: bool) -> Condition {
-        use Condition::{Computed, Left, Unknown};
-        if v.iter().all(|x| matches!(x, Computed(_))) {
-            return match v.iter().all(|x| *x == Computed(Some(value))) {
-                true => Computed(Some(value)),
-                false => Computed(None),
-            };
+fn logical(compatibility: u32, e: &TExpr) -> Condition {
+    use Condition::{Computed, Left, Unknown};
+    let of = |x: &TExpr| logical(compatibility, x);
+    match &e.kind {
+        TKind::Const(QValue::Bool(value)) => Computed(Some(*value)),
+        TKind::Param(_) => Computed(None),
+        TKind::Not(x) => match of(x) {
+            Computed(value) => Computed(value.map(|v| !v)),
+            other => other,
+        },
+        TKind::Or(v) if v.iter().any(|x| of(x) == Computed(Some(true))) => Computed(Some(true)),
+        TKind::Or(v) => together(v.iter().map(of), false),
+        TKind::And(v) => together(v.iter().map(of), true),
+        TKind::IsNull { l, .. } if matches!(l.kind, TKind::Const(_) | TKind::Param(_)) => {
+            Computed(None)
         }
-        match v
-            .iter()
-            .all(|x| matches!(x, Left) || *x == Computed(Some(value)))
-        {
-            true => Left,
-            false => Unknown,
+        TKind::Compare(_, l, r) => comparison(compatibility, &[l, r]),
+        TKind::Between { l, lo, hi, .. } => comparison(compatibility, &[l, lo, hi]),
+        TKind::InList {
+            hierarchy: false, ..
         }
+        | TKind::Like { .. } => Left,
+        _ if has_field(e) => Left,
+        _ => Unknown,
     }
+}
 
-    fn comparison(&self, operands: &[&TExpr]) -> Condition {
-        if operands.iter().any(|x| has_field(x)) {
-            return Condition::Left;
-        }
-        match operands
-            .iter()
-            .all(|x| matches!(x.kind, TKind::Const(_) | TKind::Param(_)))
-        {
-            true if self.schema.compatibility_code() >= CONSTANT_COMPARISONS => {
-                Condition::Computed(None)
-            }
-            true => Condition::Left,
-            false => Condition::Unknown,
-        }
+fn together(of: impl Iterator<Item = Condition>, value: bool) -> Condition {
+    let (mut computed, mut same, mut left) = (true, true, true);
+    for x in of {
+        let whole = x == Condition::Computed(Some(value));
+        computed &= matches!(x, Condition::Computed(_));
+        same &= whole;
+        left &= whole || x == Condition::Left;
+    }
+    match (computed, same, left) {
+        (true, true, _) => Condition::Computed(Some(value)),
+        (true, false, _) => Condition::Computed(None),
+        (false, _, true) => Condition::Left,
+        (false, _, false) => Condition::Unknown,
+    }
+}
+
+fn comparison(compatibility: u32, operands: &[&TExpr]) -> Condition {
+    if operands.iter().any(|x| has_field(x)) {
+        return Condition::Left;
+    }
+    match operands
+        .iter()
+        .all(|x| matches!(x.kind, TKind::Const(_) | TKind::Param(_)))
+    {
+        true if compatibility >= CONSTANT_COMPARISONS => Condition::Computed(None),
+        true => Condition::Left,
+        false => Condition::Unknown,
     }
 }
 
@@ -440,14 +327,6 @@ impl<'s> Reading<'s> {
             (_, 1) => of(End::Closing).next(),
             _ => None,
         }
-    }
-
-    fn totalled(&self) -> Option<&Balance<'s>> {
-        let only = |end| {
-            let mut of = self.balances.iter().filter(move |b| b.end == Some(end));
-            of.next().filter(|_| of.next().is_none())
-        };
-        only(End::Opening).or_else(|| only(End::Closing))
     }
 
     fn side(&self, side: Side) -> Option<&Balance<'s>> {
@@ -501,45 +380,19 @@ fn different(a: &TExpr, b: &TExpr, x: &Balance<'_>, y: &Balance<'_>) -> bool {
 struct Columns<'q, 's> {
     select: &'q tir::Select,
     read: Vec<Reading<'s>>,
-    sides: Vec<(usize, Balance<'s>)>,
 }
 
 impl<'q, 's> Columns<'q, 's> {
-    fn of(select: &'q tir::Select, others: &[&TExpr], of: Of<'s>, depth: usize) -> Self {
-        let sources = sources(select, others, of, depth);
+    fn of(select: &'q tir::Select, schema: &'s QuerySchema, depth: usize) -> Self {
+        let sources = sources(select, schema, depth);
         let reader = Reader {
-            schema: of.schema,
-            adjusted: of.adjusted,
+            schema,
             sources: &sources,
         };
-        let mut sides = Vec::new();
-        if of.adjusted {
-            let items = select.items.iter().map(|x| &x.expr);
-            let all = items.chain(outside(select)).chain(others.iter().copied());
-            for (at, e) in all.enumerate() {
-                let mut stack = vec![e];
-                while let Some(x) = stack.pop() {
-                    let balance = reader.balance(x);
-                    sides.extend(balance.filter(Balance::one_side).map(|b| (at, b)));
-                    stack.extend(kids(x));
-                }
-            }
-        }
         Columns {
             select,
             read: select.items.iter().map(|x| reader.read(&x.expr)).collect(),
-            sides,
         }
-    }
-
-    fn netted(&self, at: Option<usize>, reading: &Reading<'_>) -> bool {
-        let sides = reading.balances.iter().filter(|b| b.one_side());
-        let mut pairs = sides.flat_map(|b| self.sides.iter().map(move |o| (b, o)));
-        pairs.any(|(b, (of, other))| {
-            let same = (b.source, b.resource, b.end, b.pair)
-                == (other.source, other.resource, other.end, other.pair);
-            same && b.side != other.side && at != Some(*of)
-        })
     }
 
     fn ends(&self, i: usize, j: usize) -> bool {
@@ -569,64 +422,35 @@ impl<'q, 's> Columns<'q, 's> {
             return false;
         };
         i != j
-            && (x.source, x.resource, x.expanded, x.pair)
-                == (y.source, y.resource, y.expanded, y.pair)
+            && (x.source, x.resource, x.expanded) == (y.source, y.resource, y.expanded)
             && fit(x, y)
             && !different(&a.expr, &b.expr, x, y)
     }
 }
 
-fn roles(q: &Query, of: Of<'_>, depth: usize, temp: bool) -> Vec<KeptBalance> {
+fn roles(q: &Query, schema: &QuerySchema, depth: usize) -> Vec<bool> {
     let width = q.parts.first().map_or(0, |part| part.items.len());
-    let order: Vec<&TExpr> = q.order.iter().map(|key| &key.expr).collect();
     let parts: Vec<_> = q
         .parts
         .iter()
-        .map(|x| Columns::of(x, &order, of, depth))
+        .map(|x| Columns::of(x, schema, depth))
         .collect();
-    let any = |fits: &dyn Fn(&Columns<'_, '_>, usize) -> bool| {
-        (parts.iter()).any(|part| (0..width).any(|j| fits(part, j)))
-    };
     (0..width)
         .map(|i| {
-            let unknown = |x: &Reading<'_>| x.taken || x.opaque;
-            let single = |x: &Reading<'_>| x.totalled().is_some_and(|b| b.periodic);
-            let read = |part: &Columns<'_, '_>, is: &dyn Fn(&Reading<'_>) -> bool| {
-                part.read.get(i).is_some_and(is)
-            };
-            let ends = parts.iter().any(|part| read(part, &unknown))
-                || any(&|part, j| part.ends(i, j) || part.ends(j, i));
-            if !of.adjusted {
-                let sides = any(&|part, j| part.sides(i, j) || part.sides(j, i));
-                return KeptBalance {
-                    periods: ends || sides,
-                    debit: None,
-                };
-            }
-            let first = parts.first().is_some_and(|part| read(part, &single));
-            let debit = parts.iter().find_map(|part| {
-                (0..width).find_map(|j| {
-                    (part.sides(i, j).then_some(i)).or_else(|| part.sides(j, i).then_some(j))
-                })
-            });
-            KeptBalance {
-                periods: ends || !temp && first,
-                debit: debit.and_then(|at| u16::try_from(at).ok()),
-            }
+            parts.iter().any(|part| {
+                part.read.get(i).is_some_and(|x| x.taken || x.opaque)
+                    || (0..width).any(|j| {
+                        part.ends(i, j) || part.ends(j, i) || part.sides(i, j) || part.sides(j, i)
+                    })
+            })
         })
         .collect()
 }
 
-pub(super) fn special_balances(q: &Query, schema: &QuerySchema) -> bool {
-    let of = Of {
-        schema,
-        adjusted: false,
-    };
-    let parts: Vec<_> = (q.parts.iter())
-        .map(|x| Columns::of(x, &[], of, 0))
-        .collect();
+pub(super) fn special_balances(q: &Query, schema: &QuerySchema) -> Vec<usize> {
+    let parts: Vec<_> = q.parts.iter().map(|x| Columns::of(x, schema, 0)).collect();
     let Some(first) = parts.first() else {
-        return false;
+        return Vec::new();
     };
     let totalled = |i: usize| {
         let item = first.select.items.get(i);
@@ -634,144 +458,19 @@ pub(super) fn special_balances(q: &Query, schema: &QuerySchema) -> bool {
     };
     let owned = |i: usize| first.read.get(i).is_some_and(|x| x.numbers);
     let width = first.select.items.len();
-    if reads_adjusted(q, schema, 0) {
-        let of = Of {
-            schema,
-            adjusted: true,
-        };
-        let others = around(q, &[]);
-        let mut parts = q.parts.iter().map(|x| Columns::of(x, &others, of, 0));
-        if parts.any(|part| {
-            let mut read = part.read.iter().enumerate();
-            read.any(|(i, x)| totalled(i) && part.netted(Some(i), x))
-        }) {
-            return true;
-        }
-    }
-    parts.iter().enumerate().any(|(part, columns)| {
-        let single = columns.read.iter().enumerate().any(|(i, x)| {
-            let kept = part == 0 && x.end().is_some_and(|b| b.periodic);
-            totalled(i) && (x.opaque || x.taken || kept)
-        });
-        let pair = |i: usize, j: usize| {
-            (totalled(i) || totalled(j))
-                && !(part > 0 && owned(i))
-                && (part > 0 && columns.ends(i, j) || columns.sides(i, j))
-        };
-        single || (0..width).any(|i| (0..width).any(|j| pair(i, j)))
-    })
-}
-
-fn reads_adjusted(q: &Query, schema: &QuerySchema, depth: usize) -> bool {
-    fn reads(source: &tir::Source, schema: &QuerySchema, depth: usize) -> bool {
-        let here = match &source.from {
-            tir::From::Table { id, .. } => adjusted(schema, *id),
-            tir::From::Temp(table) => {
-                (table.columns.iter()).any(|c| c.balance != KeptBalance::default())
-            }
-            tir::From::Subquery(q) => depth >= MAX_NESTING || reads_adjusted(q, schema, depth + 1),
-            tir::From::Param { .. } => false,
-        };
-        here || (source.joins.iter()).any(|join| reads(&join.right, schema, depth))
-    }
-    let mut all = q.parts.iter().flat_map(|part| &part.sources);
-    all.any(|x| reads(x, schema, depth))
-}
-
-pub(crate) fn temp_balances(q: &Query, schema: &QuerySchema) -> Vec<KeptBalance> {
-    let of = Of {
-        schema,
-        adjusted: true,
-    };
-    match reads_adjusted(q, schema, 0) {
-        true => roles(q, of, 0, true),
-        false => Vec::new(),
-    }
-}
-
-fn around<'q>(q: &'q Query, totals: &[&'q TExpr]) -> Vec<&'q TExpr> {
-    let mut out: Vec<&TExpr> = q.order.iter().map(|key| &key.expr).collect();
-    let points = q.totals.iter().flat_map(|t| &t.points);
-    out.extend(points.filter_map(|p| match p {
-        ControlPoint::Field(f) => Some(&f.expr),
-        ControlPoint::Overall => None,
-    }));
-    out.extend(totals);
-    out
-}
-
-pub(super) fn adjusted_totals(
-    q: &Query,
-    t: &tir::Totals,
-    schema: &QuerySchema,
-    column: impl Fn(&TExpr) -> Option<usize>,
-) -> bool {
-    let Some(first) = q.parts.first() else {
-        return false;
-    };
-    if t.items.is_empty() || !reads_adjusted(q, schema, 0) {
-        return false;
-    }
-    let of = Of {
-        schema,
-        adjusted: true,
-    };
-    let (mut columns, mut own) = (Vec::new(), Vec::new());
-    let mut stack: Vec<&TExpr> = t.items.iter().map(|(e, _)| e).collect();
-    while let Some(x) = stack.pop() {
-        match column(x) {
-            Some(i) => columns.push(i),
-            None if matches!(x.kind, TKind::Field { .. }) => own.push(x),
-            None => stack.extend(kids(x)),
-        }
-    }
-    columns.extend(t.items.iter().map(|(_, i)| *i));
-    let others = around(q, &own);
-    let sources = sources(first, &others, of, 0);
-    let reader = Reader {
-        schema,
-        adjusted: true,
-        sources: &sources,
-    };
-    let parts: Vec<_> = (q.parts.iter())
-        .map(|x| Columns::of(x, &others, of, 0))
-        .collect();
-    let owned = |i: usize| {
-        parts
-            .first()
-            .and_then(|p| p.read.get(i))
-            .is_some_and(|x| x.numbers)
-    };
-    let later = |i: usize| {
-        parts.iter().skip(1).any(|part| {
-            let read = part.read.get(i).is_some_and(|x| x.taken || x.opaque);
-            read || (0..part.read.len())
-                .any(|j| part.ends(i, j) && !owned(i) || part.ends(j, i) && !owned(j))
+    let special = |i: usize| {
+        parts.iter().enumerate().any(|(part, columns)| {
+            let single = columns.read.get(i).is_some_and(|x| {
+                let kept = part == 0 && x.end().is_some_and(|b| b.periodic);
+                totalled(i) && (x.opaque || x.taken || kept)
+            });
+            let pair = |i: usize, j: usize| {
+                (totalled(i) || totalled(j))
+                    && !(part > 0 && owned(i))
+                    && (part > 0 && columns.ends(i, j) || columns.sides(i, j))
+            };
+            single || (0..width).any(|j| pair(i, j) || pair(j, i))
         })
     };
-    if parts.iter().any(|part| {
-        let mut read = columns
-            .iter()
-            .filter_map(|i| part.read.get(*i).map(|x| (*i, x)));
-        read.any(|(i, x)| part.netted(Some(i), x))
-    }) || parts
-        .first()
-        .is_some_and(|part| own.iter().any(|x| part.netted(None, &reader.read(x))))
-    {
-        return true;
-    }
-    let mut stack: Vec<&TExpr> = t.items.iter().map(|(e, _)| e).collect();
-    while let Some(x) = stack.pop() {
-        let TKind::Agg { arg, .. } = &x.kind else {
-            stack.extend(kids(x));
-            continue;
-        };
-        let Some(arg) = arg.as_deref() else { continue };
-        let read = reader.read(arg);
-        let kept = read.taken || read.opaque || read.totalled().is_some_and(|b| b.periodic);
-        if kept || column(arg).is_some_and(later) {
-            return true;
-        }
-    }
-    false
+    (0..width).filter(|i| special(*i)).collect()
 }

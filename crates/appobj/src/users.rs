@@ -392,6 +392,13 @@ pub(crate) fn user_roles(v: &Value) -> Option<(Vec<crate::model::Uuid16>, Arc<Ap
     Some((user.user.roles.clone(), user.app.clone()?))
 }
 
+pub(crate) fn given_roles(v: &Value) -> bool {
+    let user = (v.as_object()).and_then(|o| o.as_any().downcast_ref::<InfoBaseUser>());
+    user.is_some_and(|u| {
+        (u.kept.roles.borrow().as_ref()).is_some_and(|items| !items.borrow().is_empty())
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WrittenUser {
     uuid: [u8; 16],
@@ -480,6 +487,7 @@ impl Flags {
                 return crate::platform_values::unsafe_protection(p.unsafe_operation_protection)
                     .map(Ok);
             }
+            "Language" if let Some(id) = p.language => return language(ex, &id),
             "OSUser" => {
                 return p.no_os_user.then(|| Ok(Value::from("")));
             }
@@ -502,6 +510,13 @@ impl Flags {
         };
         default.then(|| default_property(ex, ru, en)).flatten()
     }
+}
+
+fn language(ex: &mut Execution, id: &crate::model::Uuid16) -> Option<CallResult<Value>> {
+    let cx = crate::session::application(ex)?.md_ctx()?;
+    let index = *cx.cfg_index.get(id)?;
+    let own = cx.model().config.objects.get(index)?.kind == MdKind::Language;
+    own.then(|| Ok(value_of(&cx, ex, MdKey::Path(MdPath::Other(index)))))
 }
 
 fn default_property(ex: &mut Execution, ru: &str, en: &str) -> Option<CallResult<Value>> {
@@ -1304,7 +1319,10 @@ impl ValueCodec for UserCodec {
             {
                 return Err(ex.error(refused("изменённая защита от опасных действий")));
             }
-            let mut text = (*secrets.text).clone();
+            let Some(text) = &secrets.text else {
+                return Err(ex.error(refused("пользователь таблицы")));
+            };
+            let mut text = (**text).clone();
             if let Some(items) = user.kept.roles.borrow().as_ref() {
                 let Some(cx) = app.md_ctx() else {
                     return Err(ex.error(internal("the metadata context is gone")));

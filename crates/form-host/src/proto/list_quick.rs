@@ -98,6 +98,22 @@ pub(crate) fn note_variant(form: &crate::form::ServerFormObject, table: i32, wir
     set_added(form, table, added, Vec::new());
 }
 
+pub(crate) fn shows(
+    cfg: &Configuration,
+    ex: &mut bsl_vm::Execution,
+    form: &crate::form::ServerFormObject,
+    form_id: &str,
+    l: &ListOf<'_>,
+    wire: &str,
+) -> Option<bool> {
+    note_variant(form, l.table, wire);
+    let built = rebuild(cfg, ex, form, form_id, None, l, false);
+    form.list_user().retain(|u| u.table != l.table);
+    built
+        .ok()
+        .map(|made| made.is_some_and(|m| !m.elchs.is_empty()))
+}
+
 fn note_user(form: &crate::form::ServerFormObject, table: i32, user: roxmltree::Node) {
     let added = super::dcs::additional_items(user).map_err(|e| match e {
         QueryError::Unobserved(w) => w,

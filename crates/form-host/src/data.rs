@@ -79,6 +79,7 @@ pub struct FormStruct {
     metadata: RefCell<Option<Value>>,
     types: RefCell<Vec<(String, Option<bsl_stdlib::TypeDescription>)>>,
     held: RefCell<HeldRecord>,
+    not_taken: RefCell<Vec<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -206,6 +207,7 @@ pub(crate) fn new_struct(fields: Vec<(String, Value)>, origin: Option<Value>) ->
         metadata: RefCell::new(None),
         types: RefCell::new(Vec::new()),
         held: RefCell::new(HeldRecord::Shown),
+        not_taken: Default::default(),
     })
 }
 
@@ -389,6 +391,13 @@ impl FormRow {
     }
 }
 
+fn own_default(default: &Value) -> Value {
+    match bsl_stdlib::value_list_items(default) {
+        Some(items) if items.is_empty() => bsl_stdlib::new_value_list(items),
+        _ => default.clone(),
+    }
+}
+
 impl FormColl {
     pub(crate) fn add_column(&self, name: &str, default: Value) {
         if self.columns.borrow().iter().any(|c| same(c, name)) {
@@ -397,7 +406,7 @@ impl FormColl {
         self.columns.borrow_mut().push(name.to_string());
         self.defaults.borrow_mut().push(default.clone());
         for r in self.rows.borrow().iter() {
-            r.put(name, default.clone());
+            r.put(name, own_default(&default));
             if let Some(c) = &r.children {
                 c.add_column(name, default.clone());
             }
@@ -462,7 +471,7 @@ impl FormColl {
             .map(|(k, c)| {
                 let v = match self.nested_coll(c) {
                     Some(n) => Value::Object(n),
-                    None => self.defaults.borrow().get(k).cloned().unwrap_or_default(),
+                    None => (self.defaults.borrow().get(k)).map_or(Value::Undefined, own_default),
                 };
                 (c.clone(), v)
             })
@@ -2370,6 +2379,29 @@ pub(crate) fn is_form_data(v: &Value) -> bool {
     })
 }
 
+pub(crate) fn object_of(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Exception> {
+    if let Value::Object(o) = v
+        && let Some(s) = o.as_any().downcast_ref::<FormStruct>()
+    {
+        let origin = s.origin.borrow().clone();
+        if let Some(origin) = origin.filter(appobj::objects::is_reference_object) {
+            return Ok(Some(origin));
+        }
+    }
+    from_form(ex, v)
+}
+
+pub(crate) fn taken_whole(ex: &mut Execution, v: &Value) -> Result<(), Exception> {
+    let field = v
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<FormStruct>())
+        .and_then(|s| s.not_taken.borrow().first().cloned());
+    match field {
+        Some(f) => Err(ex.error(appobj::objects::not_taken_error(&f))),
+        None => Ok(()),
+    }
+}
+
 pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Exception> {
     let Value::Object(o) = v else {
         return Ok(None);
@@ -2388,26 +2420,22 @@ pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Excepti
         if let Some(register) = register {
             return record_manager_from(ex, s, &register).map(Some);
         }
-        let fields: Vec<(String, Value)> = s.fields.0.borrow().clone();
-        for (name, fv) in fields {
-            match &fv {
-                Value::Object(f) if f.as_any().downcast_ref::<FormColl>().is_some() => {
-                    let section = ex.get_member(&origin, &name)?;
-                    refill_section(ex, &section, f)?;
-                }
-                _ if fv.type_id() == crate::names::type_id("СписокЗначений") => {
-                    if ex.set_member(&origin, &name, fv.clone()).is_err()
-                        && let Ok(dst) = ex.get_member(&origin, &name)
-                        && dst.type_id() == crate::names::type_id("СписокЗначений")
-                    {
-                        refill_value_list(ex, &dst, &fv)?;
-                    }
-                }
-                _ => {
-                    let _ = ex.set_member(&origin, &name, fv.clone());
-                }
+        let stored = written_to_base(ex, &origin);
+        let before = appobj::objects::not_taken_of(&origin);
+        appobj::objects::note_not_taken(&origin, &[]);
+        let not_taken = match put_fields(ex, s, &origin, stored) {
+            Ok(fields) => fields,
+            Err(e) => {
+                appobj::objects::note_not_taken(&origin, &before);
+                return Err(e);
             }
+        };
+        if !appobj::objects::note_not_taken(&origin, &not_taken)
+            && let Some(field) = not_taken.first()
+        {
+            return Err(ex.error(appobj::objects::not_taken_error(field)));
         }
+        s.not_taken.replace(not_taken);
         return Ok(Some(origin));
     }
     if let Some(c) = crate::record_set::data_of(v) {
@@ -2443,6 +2471,41 @@ pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Excepti
     Ok(None)
 }
 
+fn put_fields(
+    ex: &mut Execution,
+    s: &FormStruct,
+    origin: &Value,
+    stored: bool,
+) -> Result<Vec<String>, Exception> {
+    let fields: Vec<(String, Value)> = s.fields.0.borrow().clone();
+    let mut not_taken = Vec::new();
+    for (name, fv) in fields {
+        match &fv {
+            Value::Object(f) if f.as_any().downcast_ref::<FormColl>().is_some() => {
+                let section = ex.get_member(origin, &name)?;
+                let told = stored.then_some(name.as_str());
+                not_taken.extend(refill_section(ex, &section, told, f)?);
+            }
+            _ if fv.type_id() == crate::names::type_id("СписокЗначений") => {
+                if ex.set_member(origin, &name, fv.clone()).is_err()
+                    && let Ok(dst) = ex.get_member(origin, &name)
+                    && dst.type_id() == crate::names::type_id("СписокЗначений")
+                {
+                    refill_value_list(ex, &dst, &fv)?;
+                }
+            }
+            _ => {
+                if let Err(e) = ex.set_member(origin, &name, fv.clone())
+                    && stored
+                {
+                    not_taken.extend(lost_field(ex, origin, "", &name, &fv, e)?);
+                }
+            }
+        }
+    }
+    Ok(not_taken)
+}
+
 fn refill_value_list(ex: &mut Execution, dst: &Value, src: &Value) -> Result<(), Exception> {
     if let (Value::Object(a), Value::Object(b)) = (dst, src)
         && Rc::ptr_eq(a, b)
@@ -2475,6 +2538,84 @@ fn refill_value_list(ex: &mut Execution, dst: &Value, src: &Value) -> Result<(),
     Ok(())
 }
 
+pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
+    match (
+        bsl_stdlib::value_storage_bytes(a),
+        bsl_stdlib::value_storage_bytes(b),
+    ) {
+        (Some(a), Some(b)) => return a == b,
+        (None, None) => {}
+        _ => return false,
+    }
+    if let (Some(a), Some(b)) = (
+        bsl_stdlib::type_description_of(a),
+        bsl_stdlib::type_description_of(b),
+    ) {
+        return a == b;
+    }
+    a.type_id() == b.type_id() && bsl_vm::ops::equal(a, b)
+}
+
+pub(crate) fn written_to_base(ex: &Execution, v: &Value) -> bool {
+    !applied_name(ex, v)
+        .is_some_and(|n| n.starts_with("ОбработкаОбъект.") || n.starts_with("ОтчетОбъект."))
+}
+
+fn never_set(ex: &mut Execution, name: &str, e: &bsl_vm::ErrorInfo) -> bool {
+    use bsl_stdlib::bind::msg;
+    if crate::names::same(name, "ИмяПредопределенныхДанных") {
+        return true;
+    }
+    let told = e.brief();
+    [msg::PROP_NOT_WRITABLE, msg::PROP_NOT_FOUND]
+        .into_iter()
+        .any(|key| {
+            let known = ex.error(HostError::key(key).with_arg(name).raw());
+            matches!(known, Exception::Catchable(i) if i.brief() == told)
+        })
+}
+
+fn lost_field(
+    ex: &mut Execution,
+    target: &Value,
+    section: &str,
+    name: &str,
+    given: &Value,
+    e: Exception,
+) -> Result<Option<String>, Exception> {
+    let Exception::Catchable(info) = &e else {
+        return Err(e);
+    };
+    if matches!(target, Value::Object(o) if o.find_member(name).is_none())
+        || never_set(ex, name, info)
+    {
+        return Ok(None);
+    }
+    let hidden = section.is_empty() && appobj::objects::without_attribute(target, name);
+    if hidden
+        && (matches!(given, Value::Null)
+            || attribute_empty_value(ex, target, name)
+                .is_some_and(|empty| same_value(&empty, given)))
+    {
+        return Ok(None);
+    }
+    let stays = match ex.get_member(target, name) {
+        Ok(was) => same_value(&was, given),
+        Err(_) => !matches!(
+            ex.call_global("ЗначениеЗаполнено", &mut [Arg::Val(given.clone())]),
+            Ok(Value::Bool(true))
+        ),
+    };
+    if stays {
+        return Ok(None);
+    }
+    Ok(Some(if section.is_empty() {
+        name.to_string()
+    } else {
+        format!("{section}.{name}")
+    }))
+}
+
 fn lines_kept(
     ex: &mut Execution,
     section: &Value,
@@ -2494,7 +2635,7 @@ fn lines_kept(
             }
             let same = ex
                 .get_member(line, &name)
-                .is_ok_and(|was| was.type_id() == now.type_id() && bsl_vm::ops::equal(&was, &now));
+                .is_ok_and(|was| same_value(&was, &now));
             if !same {
                 return Ok(None);
             }
@@ -2503,14 +2644,37 @@ fn lines_kept(
     Ok(Some(lines.len()))
 }
 
-fn refill_section(ex: &mut Execution, section: &Value, c: &ObjRef) -> Result<(), Exception> {
+fn refill_section(
+    ex: &mut Execution,
+    section: &Value,
+    told: Option<&str>,
+    c: &ObjRef,
+) -> Result<Option<String>, Exception> {
     let Some(c) = c.as_any().downcast_ref::<FormColl>() else {
-        return Ok(());
+        return Ok(None);
     };
     let kept = match c.changes().full {
         true => None,
         false => lines_kept(ex, section, c)?,
     };
+    let before = appobj::section_state(section);
+    let mut done = put_lines(ex, section, told, c, kept);
+    if let (Err(_) | Ok(Some(_)), Some(state)) = (&done, before) {
+        appobj::put_section_state(section, state);
+        if kept.is_none() && lines_kept(ex, section, c)? == Some(c.len()) {
+            done = Ok(None);
+        }
+    }
+    done
+}
+
+fn put_lines(
+    ex: &mut Execution,
+    section: &Value,
+    told: Option<&str>,
+    c: &FormColl,
+    kept: Option<usize>,
+) -> Result<Option<String>, Exception> {
     if kept.is_none() {
         ex.call_method(section, "Очистить", &mut [], false)?;
     }
@@ -2519,13 +2683,27 @@ fn refill_section(ex: &mut Execution, section: &Value, c: &ObjRef) -> Result<(),
         let r = ex.call_method(section, "Добавить", &mut [], true)?;
         let fields: Vec<(String, Value)> = row.fields.0.borrow().clone();
         for (name, fv) in fields {
-            let _ = ex.set_member(&r, &name, fv);
+            if let Err(e) = ex.set_member(&r, &name, fv.clone())
+                && let Some(section_name) = told
+                && let Some(field) = lost_field(ex, &r, section_name, &name, &fv, e)?
+            {
+                return Ok(Some(field));
+            }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 pub fn fill_form(ex: &mut Execution, v: &Value, target: &Value) -> Result<bool, Exception> {
+    fill_form_as(ex, v, target, false)
+}
+
+pub(crate) fn fill_form_as(
+    ex: &mut Execution,
+    v: &Value,
+    target: &Value,
+    read: bool,
+) -> Result<bool, Exception> {
     let Value::Object(t) = target else {
         return Ok(false);
     };
@@ -2551,6 +2729,7 @@ pub fn fill_form(ex: &mut Execution, v: &Value, target: &Value) -> Result<bool, 
                 )
             {
                 keep_columns(old, now);
+                keep_ids(old, now, read);
             }
         }
         dst.fields.replace(src.fields.0.borrow().clone());
@@ -2760,6 +2939,30 @@ fn keep_columns(old: &FormColl, now: &FormColl) {
             now.add_column_type(name, ty.clone());
         }
     }
+}
+
+fn keep_ids(old: &FormColl, now: &FormColl, read: bool) {
+    if !old.has_source_line() || !now.has_source_line() {
+        return;
+    }
+    let before = old.rows.borrow();
+    let count = now.rows.borrow().len();
+    let mut ids: Vec<i64> = before
+        .iter()
+        .zip(1i64..)
+        .take_while(|(r, place)| {
+            let line = r.source_line();
+            line == *place || (!read && line == 0)
+        })
+        .map(|(r, _)| r.id.get())
+        .take(count)
+        .collect();
+    let mut next = old.ids.get();
+    while ids.len() < count {
+        ids.push(next);
+        next += 1;
+    }
+    now.reassign(&ids, next);
 }
 
 fn not_form_data() -> CallError {

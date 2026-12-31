@@ -1,3 +1,4 @@
+pub(crate) mod balances;
 mod builder;
 pub(crate) mod payload;
 use builder::{
@@ -20,7 +21,7 @@ use query_syntax::ast::CmpOp;
 use crate::coll::{ExecCollation, Keys};
 use crate::eval::try_compare;
 use crate::key::{Key, try_key_of_totals};
-use crate::model::{LedgerWork, SizingStack, VALUE_SIZE, vec_block};
+use crate::model::{LedgerWork, SizingStack, vec_block};
 use crate::ops::MemBudget;
 use crate::source::{DataSource, ExecEnv, Row};
 
@@ -33,9 +34,9 @@ pub enum RecordType {
 }
 
 pub use query_ir::totals::{
-    AggArg, AggFunc, AggSpec, ArithOp, DependentSpec, HierDepSpec, HierDepStep, HierFieldRead,
-    HierFieldTransform, HierKey, HierTableSpec, HierarchyMode, KeySource, OrderKey, PeriodsSpec,
-    PointSpec, TotalsExpr, TotalsSpec,
+    AggArg, AggFunc, AggSpec, ArithOp, BalanceAgg, Balances, DependentSpec, HierDepSpec,
+    HierDepStep, HierFieldRead, HierFieldTransform, HierKey, HierTableSpec, HierarchyMode,
+    KeySource, Net, NetKind, OrderKey, PeriodsSpec, PointSpec, StoredKind, TotalsExpr, TotalsSpec,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,21 +541,34 @@ pub(crate) fn build_sub(
     limbs: u64,
     first_rows: &FirstRows,
 ) -> Result<TotalsTree, ExecError> {
+    detached(limbs, |env, mem| {
+        let jump = Some(first_rows);
+        run(spec, rows, None, env, coll, mem, subset, ctx, level, jump)
+    })
+}
+
+fn detached<T>(limbs: u64, f: impl FnOnce(&ExecEnv<'_>, &MemBudget<'_>) -> T) -> T {
+    detached_within(limbs, u64::MAX, f)
+}
+
+fn detached_within<T>(
+    limbs: u64,
+    limit: u64,
+    f: impl FnOnce(&ExecEnv<'_>, &MemBudget<'_>) -> T,
+) -> T {
     let cancel = AtomicBool::new(false);
     let env = ExecEnv {
         collation: &crate::coll::NotConsulted,
         native: None,
         cancel: &cancel,
         stop: None,
-        mem_limit: u64::MAX,
+        mem_limit: limit,
         max_number_limbs: limbs,
         memory: None,
         lease: None,
         evictor: None,
     };
-    let mem = MemBudget::new(u64::MAX);
-    let jump = Some(first_rows);
-    run(spec, rows, None, &env, coll, &mem, subset, ctx, level, jump)
+    f(&env, &MemBudget::new(limit))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -592,21 +606,11 @@ fn run(
         (Vec::new(), Vec::new(), Vec::new())
     };
     let mut b = Builder {
-        spec,
-        rows,
-        src,
-        env,
-        mem,
-        coll,
         records,
         links,
         totals,
-        ticks: 0,
-        infos: BuilderHash::new(mem),
-        trees: None,
-        holders: None,
         jump,
-        div_zero: Cell::new(false),
+        ..Builder::empty(spec, rows, subset, src, env, mem, coll)?
     };
     let r = b
         .level(0, subset, ctx, level)
@@ -616,6 +620,8 @@ fn run(
     drop(b.infos);
     drop(b.trees);
     drop(b.holders);
+    drop(b.carried);
+    drop(b.ranks);
     let roots = r?;
     let copy_charge = crate::model::totals_spec_copy_model(spec, mem, Some(env))?;
     mem.grow(copy_charge)?;
@@ -707,6 +713,10 @@ struct Builder<'b, 'e> {
     records: Vec<Record>,
     links: Vec<u32>,
     totals: Vec<Row>,
+    carried: BuilderVec<'b, 'e, balances::Carried<'b, 'e>>,
+    subset: &'b [u32],
+    ranks: Option<balances::Ranks<'b, 'e>>,
+    first_sides: Cell<Option<[bool; 3]>>,
     ticks: u64,
     infos: BuilderHash<'b, 'e, (u32, [u8; 16]), Option<NodeInfo<'b, 'e>>>,
     trees: Option<BuilderVec<'b, 'e, Option<OnlyTree<'b, 'e>>>>,
@@ -728,6 +738,38 @@ fn is_empty_ref(v: &QValue) -> bool {
 }
 
 impl<'b, 'e> Builder<'b, 'e> {
+    fn empty(
+        spec: &'b TotalsSpec,
+        rows: &'b [Row],
+        subset: &'b [u32],
+        src: Option<&'b dyn DataSource>,
+        env: &'b ExecEnv<'e>,
+        mem: &'b MemBudget<'e>,
+        coll: ExecCollation<'b>,
+    ) -> Result<Self, ExecError> {
+        Ok(Self {
+            spec,
+            rows,
+            src,
+            env,
+            mem,
+            coll,
+            records: Vec::new(),
+            links: Vec::new(),
+            totals: Vec::new(),
+            carried: BuilderVec::new(0, mem, env)?,
+            subset,
+            ranks: None,
+            first_sides: Cell::new(None),
+            ticks: 0,
+            infos: BuilderHash::new(mem),
+            trees: None,
+            holders: None,
+            jump: None,
+            div_zero: Cell::new(false),
+        })
+    }
+
     fn tick(&mut self) -> Result<(), ExecError> {
         let t = self.ticks;
         self.ticks = t.wrapping_add(1);
@@ -744,7 +786,7 @@ impl<'b, 'e> Builder<'b, 'e> {
     }
 
     fn record_order_keys(
-        &mut self,
+        &self,
         i: usize,
         row: &Row,
         first: Option<&Row>,
@@ -810,14 +852,14 @@ impl<'b, 'e> Builder<'b, 'e> {
 
     fn cell(&self, row: u32, col: usize) -> Result<PaidValue<'b, 'e>, ExecError> {
         PaidValue::copy(
-            cell_of(self.rows, row, col).unwrap_or(&QValue::Null),
+            self.at(row, col).unwrap_or(&QValue::Null),
             self.mem,
             Some(self.env),
         )
     }
 
-    fn first_row(&self, rows: &[u32]) -> Option<&'b Row> {
-        rows.first().and_then(|r| self.rows.get(*r as usize))
+    fn first_row(&self, rows: &[u32]) -> Option<&Row> {
+        rows.first().and_then(|r| self.row(*r))
     }
 
     fn level(
@@ -832,9 +874,14 @@ impl<'b, 'e> Builder<'b, 'e> {
         }
         let spec = self.spec;
         let Some(point) = spec.points.get(i) else {
+            let arranged = self.arranged_rows(rows)?;
+            let rows = arranged.as_ref().map_or(rows, |r| r.as_slice());
             let mut out = detail_row_ids(rows.len(), self.mem, self.env)?;
             for &r in rows {
                 self.tick()?;
+                if self.is_carried(r) {
+                    continue;
+                }
                 out.push(
                     self.push_record(RecordType::Detail, None, level, RowRef::Detail(r), &[])?,
                     self.env,
@@ -850,14 +897,25 @@ impl<'b, 'e> Builder<'b, 'e> {
                 self.push_record(RecordType::Overall, Some(i), level, row, &children)
             });
         };
-        match point.hierarchy {
+        let hierarchy = match point.hierarchy {
+            HierarchyMode::All if point.hier.is_empty() => HierarchyMode::No,
+            mode => mode,
+        };
+        match hierarchy {
             HierarchyMode::No => {
-                let groups = self.group(rows, |b, r| b.cell(r, col))?;
+                let mut groups = self.group(rows, |b, r| b.cell(r, col))?;
+                let periods = self.balance_period(col);
+                let carried = self.carried.len();
+                if periods {
+                    self.carry(col, &mut groups, ctx)?;
+                }
+                self.drop_carried_groups(&mut groups, periods)?;
+                self.drop_null_group(i, &mut groups);
                 let mut made = group_stage(groups.len(), self.mem, self.env)?;
                 for g in groups {
                     let src_row = self.group_row(i, col, &g)?;
                     let inner = self.point_context(i, col, &g.value, src_row, ctx)?;
-                    let row = self.total_row(&g.rows, &inner)?;
+                    let row = self.record_row(&g.rows, &inner, periods)?;
                     made.push((g, row), self.env)?;
                 }
                 if !spec.order.is_empty() {
@@ -876,6 +934,21 @@ impl<'b, 'e> Builder<'b, 'e> {
                         }
                     })?;
                     made = reorder_groups(made, idx, self.mem, self.env)?;
+                } else if periods && self.arranged() {
+                    let mut values = BuilderVec::new(made.len(), self.mem, self.env)?;
+                    for (group, _) in &made {
+                        let mut key = BuilderOrderKeys::new(1, self.mem, self.env)?;
+                        key.push(&group.value, self.coll, self.env)?;
+                        values.push(key, self.env)?;
+                    }
+                    let mut idx = group_indices(made.len(), self.mem, self.env)?;
+                    stable_sort_paid(&mut idx, self.mem, self.env, |a, b| {
+                        match (values.get(*a), values.get(*b)) {
+                            (Some(x), Some(y)) => compare_keys(x, y, &[]),
+                            _ => Ordering::Equal,
+                        }
+                    })?;
+                    made = reorder_groups(made, idx, self.mem, self.env)?;
                 }
                 let mut out = group_output_ids(made.len(), self.mem, self.env)?;
                 for (g, row) in made {
@@ -884,6 +957,9 @@ impl<'b, 'e> Builder<'b, 'e> {
                         self.group_record(i, col, &g, row, ctx, level, src_row)?,
                         self.env,
                     )?;
+                }
+                while self.carried.len() > carried {
+                    drop(self.carried.pop());
                 }
                 Ok(out)
             }
@@ -923,7 +999,7 @@ impl<'b, 'e> Builder<'b, 'e> {
                     PaidValue::copy(value, self.mem, Some(self.env))?
                 }
                 Some(r) => PaidValue::copy(
-                    cell_of(self.rows, r, dep.column).unwrap_or(&QValue::Null),
+                    self.at(r, dep.column).unwrap_or(&QValue::Null),
                     self.mem,
                     Some(self.env),
                 )?,
@@ -958,7 +1034,7 @@ impl<'b, 'e> Builder<'b, 'e> {
         }
         for &r in g.rows.as_slice() {
             self.tick()?;
-            let cell = cell_of(self.rows, r, col).unwrap_or(&QValue::Null);
+            let cell = self.at(r, col).unwrap_or(&QValue::Null);
             if try_compare_totals(cell, &g.value, self.coll)? == Ordering::Equal {
                 return Ok(Some(r));
             }
@@ -1141,6 +1217,12 @@ impl<'b, 'e> Builder<'b, 'e> {
         let children = self.level(i + 1, &g.rows, &inner, level + 1)?;
         let row = self.push_total(row)?;
         self.push_record(RecordType::GroupTotal, Some(i), level, row, &children)
+    }
+
+    fn drop_null_group(&self, i: usize, groups: &mut BuilderVec<'b, 'e, Group<'b, 'e>>) {
+        if self.spec.points.get(i).is_some_and(|p| p.skip_null) {
+            groups.retain(|g| *g.value != QValue::Null);
+        }
     }
 
     fn group(
@@ -1382,7 +1464,7 @@ impl<'b, 'e> Builder<'b, 'e> {
             _ => None,
         };
         let spec = self.spec;
-        let first = rows.first().and_then(|r| self.rows.get(*r as usize));
+        let first = self.first_row(rows);
         let mut keys = BuilderOrderKeys::new(spec.order.len(), self.mem, self.env)?;
         let mut work = LedgerWork::new(self.env);
         for (index, order) in spec.order.iter().enumerate() {
@@ -1431,14 +1513,26 @@ impl<'b, 'e> Builder<'b, 'e> {
         } else {
             None
         };
-        let groups = self.group(rows, |b, r| {
+        let mut groups = self.group(rows, |b, r| {
             let v = b.cell(r, col)?;
             match &tree {
                 Some(tree) if only => b.only_key(i, v, tree),
                 _ => Ok(v),
             }
         })?;
+        self.drop_null_group(i, &mut groups);
+        let shown = match only {
+            true => {
+                self.drop_carried_groups(&mut groups, false)?;
+                groups.len()
+            }
+            false => self.split_carried_groups(&mut groups)?,
+        };
+        let periods = self.balance_period(col);
         let mut nodes = self.nodes(i, &groups, tree.as_ref(), only)?;
+        for node in nodes.iter_mut() {
+            node.group = node.group.filter(|g| *g < shown);
+        }
         if let Some(tree) = tree {
             self.keep_tree(i, tree)?;
         }
@@ -1455,7 +1549,7 @@ impl<'b, 'e> Builder<'b, 'e> {
             let inner = self.point_context(i, col, &node.value, src_row, ctx)?;
             if node.is_hierarchy() {
                 let rows = hierarchy_total_rows(&under, k, self.mem, self.env)?;
-                let row = self.total_row(&rows, &inner)?;
+                let row = self.record_row(&rows, &inner, periods)?;
                 if let Some(slot) = node_rows.get_mut(k) {
                     *slot = Some(row);
                 }
@@ -1463,7 +1557,7 @@ impl<'b, 'e> Builder<'b, 'e> {
             if let Some(g) = node.group
                 && let Some(group) = groups.get(g)
             {
-                let row = self.total_row(&group.rows, &inner)?;
+                let row = self.record_row(&group.rows, &inner, periods)?;
                 if let Some(slot) = group_rows.get_mut(g) {
                     *slot = Some(row);
                 }
@@ -1509,6 +1603,7 @@ impl<'b, 'e> Builder<'b, 'e> {
             node_keys: &node_keys,
             group_keys: &group_keys,
             spec_order: &self.spec.order,
+            leaves_first: !only && self.arranged(),
         };
         let mut roots = hierarchy_root_kids(&nodes, self.mem, self.env)?;
         hierarchy_arrange(&mut roots, &arranging, self.mem, self.env)?;
@@ -1689,25 +1784,27 @@ impl<'b, 'e> Builder<'b, 'e> {
         rows: &[u32],
         ctx: &[(usize, QValue)],
     ) -> Result<PaidRow<'b, 'e>, ExecError> {
-        let backing = crate::model::size_vec(self.spec.width, VALUE_SIZE)?;
-        self.mem.check_value(backing)?;
-        let values = prepaid_vec(self.spec.width, self.mem, self.env)?;
-        let mut row = PaidRow {
-            row: values,
-            mem: self.mem,
-            backing,
-            payload: 0,
-        };
-        row.resize(self.spec.width, QValue::Null);
+        self.record_row(rows, ctx, false)
+    }
+
+    fn record_row(
+        &mut self,
+        rows: &[u32],
+        ctx: &[(usize, QValue)],
+        periods: bool,
+    ) -> Result<PaidRow<'b, 'e>, ExecError> {
+        let ends = self.ends(rows, ctx, periods)?;
+        let mut row = PaidRow::nulls(self.spec.width, self.mem, self.env)?;
         let mut charges = PaidVec::new(self.spec.width, self.mem, Some(self.env))?;
         for _ in 0..self.spec.width {
             charges.push(0u64)?;
         }
-        let data = self.rows;
+        let balances = self.spec.balances.as_deref();
+        let ends = ends.as_ref().zip(balances);
         let aggs = aggregate_paid(
             &self.spec.aggs,
-            rows,
-            |r, c| cell_of(data, r, c),
+            |agg| (ends.and_then(|(ends, balances)| ends.of(balances, agg))).unwrap_or(rows),
+            |r, c| balances::cell(self.rows, &self.carried, r, c),
             self.coll,
             self.env.max_number_limbs,
             &self.div_zero,
@@ -1721,10 +1818,20 @@ impl<'b, 'e> Builder<'b, 'e> {
                 &mut charges,
             )?;
         }
+        let absent = !rows.is_empty() && rows.iter().all(|r| self.is_carried(*r));
+        let uncounted = |index: usize| {
+            absent
+                && (self.spec.aggs.get(index))
+                    .is_some_and(|a| a.f == AggFunc::Count && matches!(a.arg, AggArg::Column(_)))
+                && balances.is_none_or(|b| b.aggs.iter().all(|a| a.agg != index))
+        };
         for (expression, column) in &self.spec.items {
             let value = eval_paid(
                 expression,
-                |index| aggs.get(index).map(|value| &**value),
+                |index| match uncounted(index) {
+                    true => Some(&QValue::Null),
+                    false => aggs.get(index).map(|value| &**value),
+                },
                 ctx,
                 self.coll,
                 self.env.max_number_limbs,
@@ -1734,6 +1841,7 @@ impl<'b, 'e> Builder<'b, 'e> {
             )?;
             row.set(*column, value, &mut charges)?;
         }
+        self.net(&mut row, rows, ctx, &mut charges)?;
         self.mem.check_value(crate::model::totals_row_model(
             &row,
             self.mem,
@@ -1818,7 +1926,7 @@ pub(crate) fn aggregate<'v>(
 ) -> Result<Vec<QValue>, ExecError> {
     let mem = MemBudget::new(u64::MAX);
     let div_zero = Cell::new(false);
-    let mut paid = aggregate_paid(aggs, rows, cell, coll, limbs, &div_zero, &mem, None)?;
+    let mut paid = aggregate_paid(aggs, |_| rows, cell, coll, limbs, &div_zero, &mem, None)?;
     let mut result = Vec::with_capacity(paid.len());
     for value in paid.drain(..) {
         result.push(value.into_unbudgeted());
@@ -1947,9 +2055,9 @@ impl Drop for TotalsDistinct<'_, '_> {
     clippy::too_many_arguments,
     reason = "Aggregate inputs and payload ownership share the explicit execution context."
 )]
-fn aggregate_paid<'v, 'm, 'a>(
+fn aggregate_paid<'v, 'r, 'm, 'a>(
     aggs: &'v [AggSpec],
-    rows: &[u32],
+    rows_of: impl Fn(usize) -> &'r [u32],
     cell: impl Fn(u32, usize) -> Option<&'v QValue>,
     coll: ExecCollation<'_>,
     limbs: u64,
@@ -1958,8 +2066,9 @@ fn aggregate_paid<'v, 'm, 'a>(
     env: Option<&ExecEnv<'a>>,
 ) -> Result<PaidVec<'m, 'a, PaidValue<'m, 'a>>, ExecError> {
     let mut out = PaidVec::new(aggs.len(), mem, env)?;
-    for agg in aggs {
+    for (index, agg) in aggs.iter().enumerate() {
         payload::checkpoint(env)?;
+        let rows = rows_of(index);
         let get = |r| match &agg.arg {
             AggArg::Column(column) => cell(r, *column).filter(|value| **value != QValue::Null),
             AggArg::Const(value) => Some(value).filter(|value| **value != QValue::Null),
@@ -2441,6 +2550,7 @@ struct HierarchyOrder<'s, 'm, 'a> {
     node_keys: &'s [BuilderOrderKeys<'m, 'a>],
     group_keys: &'s [BuilderOrderKeys<'m, 'a>],
     spec_order: &'s [OrderKey],
+    leaves_first: bool,
 }
 fn hierarchy_arrange(
     kids: &mut [Kid],
@@ -2454,6 +2564,7 @@ fn hierarchy_arrange(
         node_keys,
         group_keys,
         spec_order,
+        leaves_first,
     } = order;
     let kid_first = |kid: &Kid| match kid {
         Kid::Node(n) => nodes.get(*n).map_or(usize::MAX, |node| node.first),
@@ -2467,6 +2578,13 @@ fn hierarchy_arrange(
         (*only && matches!(a, Kid::Own(_)), kid_first(a))
             .cmp(&(*only && matches!(b, Kid::Own(_)), kid_first(b)))
     })?;
+    if *leaves_first {
+        let folder = |kid: &Kid| match kid {
+            Kid::Node(n) => nodes.get(*n).is_some_and(|node| node.is_hierarchy()),
+            Kid::Own(_) => false,
+        };
+        stable_sort_paid(kids, mem, env, |a, b| folder(a).cmp(&folder(b)))?;
+    }
     if !spec_order.is_empty() {
         stable_sort_paid(kids, mem, env, |a, b| match (kid_keys(a), kid_keys(b)) {
             (Some(x), Some(y)) => compare_keys(x, y, spec_order),

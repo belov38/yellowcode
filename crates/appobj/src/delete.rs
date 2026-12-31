@@ -175,6 +175,7 @@ struct Walk<'a> {
     masters: HashMap<ObjId, Rc<Vec<Master>>>,
     top: Option<(Rc<ExchangeParams>, bool)>,
     movements: Option<Rc<ObjectInstance>>,
+    own: Option<RefId>,
 }
 
 fn admit(
@@ -714,6 +715,7 @@ impl Walk<'_> {
         ex: &mut Execution,
         r: RefValue,
         version: Option<&str>,
+        loading: bool,
     ) -> CallResult<Option<Node>> {
         let app = self.app;
         let layout = Layout::of(app, r.obj)?;
@@ -721,7 +723,11 @@ impl Walk<'_> {
             .model()
             .storage_of(r.obj)
             .ok_or_else(|| internal("the object has no storage"))?;
-        let masters = self.masters(r.obj)?;
+        let masters = if loading && layout.def.kind != ObjKind::ExchangePlan {
+            Rc::default()
+        } else {
+            self.masters(r.obj)?
+        };
         if data_lock::lock_for_write(app, &self.txn, layout.def).is_err() {
             return Err(data_lock::conflict().into());
         }
@@ -771,8 +777,15 @@ impl Walk<'_> {
             layout.column(StdField::Marked),
         );
         let number_period = layout.column(StdField::NumberPrefix);
+        let parent = layout.column(StdField::ParentId);
+        let mut numbered = crate::codes::DeletedCode::default();
         let mut taken = 0u64;
         let document = layout.def.kind == ObjKind::Document;
+        let code = layout.column(if document {
+            StdField::Number
+        } else {
+            StdField::Code
+        });
         if document {
             app.numerator().note_deletion();
         }
@@ -860,9 +873,12 @@ impl Walk<'_> {
                     marked: matches!(cell(marked), Some(FieldValue::Bool(true))),
                     owner: cell(owner),
                 };
-                if document {
-                    crate::codes::number_deleted(&layout, cell(number_period));
-                }
+                numbered = crate::codes::DeletedCode {
+                    code: cell(code),
+                    owner: cell(owner),
+                    parent: cell(parent),
+                    period: cell(number_period),
+                };
                 for register in &recorded {
                     let recorder = register.key(&value);
                     let mut rows = w.range(
@@ -929,6 +945,9 @@ impl Walk<'_> {
         ex.charge(taken)?;
         match outcome.map_err(|e| e.call_error(ex))? {
             Removed::Done(node) => {
+                if self.own != Some(r.id) {
+                    crate::codes::code_deleted(ex, &layout, &numbered);
+                }
                 if let Some(reg) = &registration {
                     reg.done(&registered);
                 }
@@ -940,6 +959,9 @@ impl Walk<'_> {
                         .refuse_commit(crate::history::refused_deletion(app, reg));
                 }
                 crate::commit_guard::guard(app, &self.txn, r.obj);
+                for m in masters.iter() {
+                    crate::commit_guard::emptied(app, &self.txn, m.reg);
+                }
                 Ok(Some(node))
             }
             Removed::Denied(e) => Err(e.into()),
@@ -980,7 +1002,7 @@ impl Walk<'_> {
         loading: bool,
     ) -> CallResult<()> {
         events::before_delete(ex, inst)?;
-        let Some(top) = self.remove(ex, r, Some(version))? else {
+        let Some(top) = self.remove(ex, r, Some(version), loading)? else {
             return Err(refuse(self.def, self.op, "записи объекта нет в базе").into());
         };
         if loading {
@@ -1022,7 +1044,7 @@ impl Walk<'_> {
             )?;
             let data = crate::values::refs::ref_value(self.app, next.r)?;
             let shown = crate::present::of_event(ex, &data)?;
-            let Some(node) = self.remove(ex, next.r, None)? else {
+            let Some(node) = self.remove(ex, next.r, None, false)? else {
                 continue;
             };
             child.forget(blank);
@@ -1113,6 +1135,7 @@ fn delete_with(ex: &mut Execution, inst: &ObjectInstance, document: bool) -> Cal
         masters: HashMap::new(),
         top: Some((params, auto_before)),
         movements: (document && !loading).then(|| inst.clone()),
+        own: inst.code_holder.got_code().then_some(r.id),
     };
     let data = crate::values::refs::ref_value(&app, r)?;
     let presented = match crate::row_check::RowRights::of(ex, &app, def.md, &["Read"])? {
@@ -1134,6 +1157,7 @@ fn delete_with(ex: &mut Execution, inst: &ObjectInstance, document: bool) -> Cal
     }) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
+            txn.note_failure(ex, &e);
             let _ = txn.rollback(&*app);
             Err(e)
         }
@@ -1213,6 +1237,7 @@ pub(crate) fn set_mark(
         masters: HashMap::new(),
         top: None,
         movements: None,
+        own: None,
     };
     txn.begin();
     let mut assigned = None;
@@ -1235,6 +1260,7 @@ pub(crate) fn set_mark(
     let ended = match result {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
+            txn.note_failure(ex, &e);
             let _ = txn.rollback(&*app);
             Err(e)
         }
@@ -1408,6 +1434,7 @@ fn delete_objects(
             Ok(Value::Undefined)
         }
         Err(e) => {
+            txn.note_failure(ex, &e);
             let _ = txn.rollback(&**app);
             Err(e)
         }
@@ -1514,6 +1541,7 @@ fn delete_checked(
                 crate::fo_version::commit(ex, app, &txn)?;
             }
             Err(e) => {
+                txn.note_failure(ex, &e);
                 let _ = txn.rollback(&**app);
                 return Err(e);
             }

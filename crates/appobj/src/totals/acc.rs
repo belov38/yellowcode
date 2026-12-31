@@ -671,6 +671,40 @@ fn negated(name: &str, n: &Numeric) -> Result<Numeric, HostError> {
     number_from_q(&number_to_q(n).neg()).ok_or_else(|| refusal(name, "оборот"))
 }
 
+pub(crate) fn has_rows(
+    app: &Application,
+    view: &dyn ReadTxn,
+    def: &ObjDef,
+    k: usize,
+    side: &AccSide,
+) -> Result<bool, HostError> {
+    let name = &def.name;
+    let n = u32::try_from(k).map_err(|_| refusal(name, "число субконто"))?;
+    let table = service(app, def, &role::totals_by_accounts(n))
+        .ok_or_else(|| refusal(name, &format!("нет таблицы итогов AT{k}")))?;
+    let calculated = settings(app, view, def)?;
+    let layout = Layout::new(app, def, table, k)?;
+    let masks = Masks::new(side, k);
+    let month = month_start(side.period);
+    let mut periods = calculated.map_or_else(Vec::new, |c| months(month.max(c.first), c.last));
+    let several = !periods.is_empty();
+    periods.push(CURRENT_TOTALS_PERIOD);
+    for p in periods.into_iter().filter(|p| *p >= month) {
+        for &mask in &masks.rows {
+            let cells = batched(name, side, &masks, mask, p, several)?;
+            let mut sums = cells.iter().flatten().flatten();
+            if sums.all(|n| number_to_q(n).is_zero()) {
+                continue;
+            }
+            let probe = layout.probe(side, p, &Masks::values(side, k, mask));
+            if layout.find(view, name, &probe)?.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub fn plan(
     app: &Application,
     view: &dyn ReadTxn,

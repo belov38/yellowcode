@@ -3,11 +3,15 @@ mod accum;
 pub(crate) mod dim_hash;
 mod off;
 mod slice;
+mod used;
 
-pub(crate) use acc::{AccSide, Movements as AccMovements, check as check_accounting};
+pub(crate) use acc::{
+    AccSide, Movements as AccMovements, check as check_accounting, has_rows as has_accounting_rows,
+};
 pub(crate) use accum::{service, std_value};
 pub(crate) use slice::Slices;
 pub use slice::{SliceDifference, SliceReport, repair_slices, slice_differences};
+pub(crate) use used::{options_table, totals_used};
 
 use crate::Application;
 use crate::model::{FieldRole, ObjId, ObjKind, StdAttr};

@@ -22,6 +22,7 @@ const DIED_UNSEEN: u8 = 2;
 pub(crate) struct HolderMark {
     died: Arc<AtomicU64>,
     wrote: Arc<AtomicBool>,
+    given: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     death: Arc<AtomicU8>,
 }
 
@@ -39,6 +40,7 @@ impl HolderMark {
         Arc::new(HolderMark {
             died: Arc::new(AtomicU64::new(0)),
             wrote: Arc::new(AtomicBool::new(false)),
+            given: Arc::default(),
             death: Arc::new(AtomicU8::new(DIED_AT_END)),
         })
     }
@@ -48,6 +50,7 @@ impl HolderMark {
             live: Arc::downgrade(self),
             died: self.died.clone(),
             wrote: self.wrote.clone(),
+            given: self.given.clone(),
             death: self.death.clone(),
             seen: Arc::new(AtomicBool::new(false)),
             found_at: Arc::new(AtomicU64::new(0)),
@@ -56,6 +59,15 @@ impl HolderMark {
 
     pub(crate) fn note_write(&self) {
         self.wrote.store(true, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn note_landed(&self) -> Option<Arc<AtomicBool>> {
+        let flag = lock(&self.given).clone()?;
+        (!flag.swap(true, AtomicOrdering::Relaxed)).then_some(flag)
+    }
+
+    pub(crate) fn got_code(&self) -> bool {
+        lock(&self.given).is_some()
     }
 }
 
@@ -89,6 +101,7 @@ pub(crate) struct Holder {
     live: Weak<HolderMark>,
     died: Arc<AtomicU64>,
     wrote: Arc<AtomicBool>,
+    given: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     death: Arc<AtomicU8>,
     seen: Arc<AtomicBool>,
     found_at: Arc<AtomicU64>,
@@ -172,19 +185,19 @@ struct Split<'a> {
 }
 
 fn split(code: &str) -> Split<'_> {
-    let code = trimmed(code);
-    let digits = code
+    let code = code.trim_matches(' ');
+    let tail = code
         .bytes()
         .rev()
-        .take_while(u8::is_ascii_digit)
-        .count()
-        .min(code.len());
-    let at = code.len().saturating_sub(digits);
+        .take_while(|b| b.is_ascii_digit() || *b == b' ')
+        .count();
+    let at = code.len().saturating_sub(tail);
     let (head, tail) = (code.get(..at).unwrap_or(""), code.get(at..).unwrap_or(""));
     let number = if tail.is_empty() || tail.len() > MAX_DIGITS {
         None
     } else {
-        tail.parse::<u128>().ok().map(|n| (n, tail.len()))
+        let digits = tail.replace(' ', "0");
+        digits.parse::<u128>().ok().map(|n| (n, tail.len()))
     };
     match number {
         Some(_) => Split { head, number },
@@ -409,6 +422,22 @@ enum Given {
 
 type Kept = (Token, Holder, Option<u64>, u64);
 
+pub(crate) enum Deleted {
+    Text(String),
+    Number(u128),
+}
+
+struct GivenCode {
+    holder: Holder,
+    landed: Arc<AtomicBool>,
+}
+
+impl GivenCode {
+    fn held(&self) -> bool {
+        self.holder.alive() && !self.landed.load(AtomicOrdering::Relaxed)
+    }
+}
+
 const MAX_POOLED: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
@@ -427,7 +456,7 @@ struct Inner {
     freed: std::collections::HashSet<SeriesKey>,
     pool: HashMap<SeriesKey, VecDeque<Pooled>>,
     pooled: usize,
-    numbered: HashMap<SeriesKey, Vec<Holder>>,
+    given: HashMap<SeriesKey, Vec<GivenCode>>,
     closed: std::collections::HashSet<SeriesKey>,
 }
 
@@ -603,6 +632,41 @@ impl Inner {
         join(&mut s.runs, &head_key, width);
         *runs = runs.saturating_sub(before).saturating_add(s.runs.len());
         Ok(true)
+    }
+
+    fn reserve_only(&mut self, key: SeriesKey, tokens: &[Token]) {
+        let before = self.series.remove(&key).map_or(0, |s| s.runs.len());
+        self.runs = self.runs.saturating_sub(before);
+        if tokens.is_empty() {
+            return;
+        }
+        let mut runs: Vec<Run> = tokens
+            .iter()
+            .map(|t| Run {
+                head: t.head.clone(),
+                head_key: t.head_key.clone(),
+                width: t.width,
+                first: t.first,
+                last: t.last,
+            })
+            .collect();
+        for t in tokens {
+            join(&mut runs, &t.head_key, t.width);
+        }
+        self.runs = self.runs.saturating_add(runs.len());
+        self.series.insert(key, Series { runs });
+        let pooled: Vec<(String, usize, u128)> = self
+            .pool
+            .get(&key)
+            .map(|q| {
+                q.iter()
+                    .map(|p| (p.head_key.clone(), p.width, p.n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (head_key, width, n) in pooled {
+            self.remove(&key, &head_key, width, n, n);
+        }
     }
 
     fn remove(&mut self, key: &SeriesKey, head_key: &str, width: usize, first: u128, last: u128) {
@@ -865,28 +929,64 @@ impl Numerator {
         }
     }
 
-    pub(crate) fn note_numbered(&self, key: SeriesKey, holder: Holder) {
+    pub(crate) fn note_given(&self, key: SeriesKey, holder: Holder) {
+        let landed = Arc::new(AtomicBool::new(false));
+        *lock(&holder.given) = Some(landed.clone());
         let mut state = self.state();
-        let all = state.numbered.entry(key).or_default();
+        let all = state.given.entry(key).or_default();
         if all.len() >= 16 && all.len().is_power_of_two() {
-            all.retain(Holder::alive);
+            all.retain(|g| g.holder.alive());
         }
-        all.push(holder);
+        all.push(GivenCode { holder, landed });
     }
 
-    pub(crate) fn number_deleted(&self, key: SeriesKey) {
-        let mut state = self.state();
-        if state
-            .numbered
-            .get(&key)
-            .is_some_and(|all| all.iter().any(Holder::alive))
+    pub(crate) fn code_deleted(
+        &self,
+        key: SeriesKey,
+        code: &Deleted,
+        txn: Option<(usize, u64)>,
+        compare: impl Fn(&str, &str) -> Ordering,
+    ) {
+        let mut taken: Vec<Token> = Vec::new();
+        for (id, ledger) in lock(&self.open).iter() {
+            if Some(*id) != txn
+                && let Some(ledger) = ledger.upgrade()
+            {
+                let tokens = lock(&ledger.tokens);
+                let of_series = tokens.iter().filter(|(t, _)| t.key == key);
+                taken.extend(of_series.map(|(t, _)| t.clone()));
+            }
+        }
         {
+            let kept = lock(&self.kept);
+            taken.extend(kept.iter().filter(|e| e.0.key == key).map(|e| e.0.clone()));
+        }
+        let mut state = self.state();
+        let Some(series) = state.series.get(&key) else {
+            return;
+        };
+        let largest = match code {
+            Deleted::Number(n) => series.runs.iter().map(|r| r.last).max() == Some(*n),
+            Deleted::Text(t) => series
+                .runs
+                .iter()
+                .filter_map(|r| r.best(""))
+                .max_by(|a, b| compare(a, b))
+                .is_some_and(|m| fold(trimmed(&m)) == fold(trimmed(t))),
+        };
+        if !largest {
             return;
         }
-        state.numbered.remove(&key);
-        if let Some(s) = state.series.remove(&key) {
-            state.runs = state.runs.saturating_sub(s.runs.len());
+        if let Some(all) = state.given.get_mut(&key) {
+            all.retain(|g| g.holder.alive());
+            if all.iter().any(GivenCode::held) {
+                return;
+            }
+            if all.is_empty() {
+                state.given.remove(&key);
+            }
         }
+        state.reserve_only(key, &taken);
     }
 
     pub(crate) fn deletions(&self) -> u64 {
@@ -940,8 +1040,8 @@ impl Numerator {
         if !ledger.take(&token.key, &token.head_key, token.width, n, holder) {
             return false;
         }
-        self.state()
-            .give_back(token, std::iter::once(n), call, Given::InCall);
+        let mut state = self.state();
+        state.give_back(token, std::iter::once(n), call, Given::InCall);
         true
     }
 
@@ -1117,8 +1217,9 @@ impl Numerator {
             None => first_code(prefix, len),
         };
         if let Some(max) = max.filter(|m| trimmed(m) == code) {
+            let of_base = base.as_ref() == Some(&max);
             return Ok(Issued {
-                code: max,
+                code: if of_base { max } else { padded(&max, len) },
                 token: None,
                 ended: false,
             });

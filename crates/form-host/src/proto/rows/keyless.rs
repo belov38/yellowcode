@@ -31,6 +31,38 @@ fn field(
     })
 }
 
+fn columns_used(
+    used: &[(String, u32)],
+    columns: &[&str],
+    needed: &[String],
+) -> Result<Vec<(u32, usize)>, String> {
+    let same = |a: &str, b: &str| bsl_prim::fold_name(a) == bsl_prim::fold_name(b);
+    let mut out = Vec::with_capacity(used.len());
+    let mut former: Vec<&str> = Vec::new();
+    for (name, id) in used {
+        match columns.iter().position(|c| same(c, name)) {
+            Some(at) => out.push((*id, at)),
+            None => former.push(name),
+        }
+    }
+    let english = |c: &str| {
+        c.char_indices().any(|(at, _)| {
+            let (path, field) = c.split_at(at);
+            super::super::rights::standard_attr_en(field)
+                .is_some_and(|en| former.iter().any(|n| same(n, &format!("{path}{en}"))))
+        })
+    };
+    let lost = (columns.iter().enumerate()).find(|(at, c)| {
+        !former.is_empty()
+            && !out.iter().any(|(_, of)| of == at)
+            && (needed.iter().any(|n| same(n, c)) || english(c))
+    });
+    match lost {
+        Some((_, c)) => Err(c.to_string()),
+        None => Ok(out),
+    }
+}
+
 fn read(
     app: &Application,
     ex: &mut Execution,
@@ -48,10 +80,16 @@ fn read(
             .find(|(c, _)| same(c, name))
             .ok_or_else(|| unobserved(format!("the field {name} of a list without a main table")))
     };
-    let mut fields = Vec::with_capacity(l.used.len());
-    for (name, id) in &l.used {
-        let (c, td) = typed(name)?;
-        fields.push(field(cfg, *id, c, td)?);
+    let names: Vec<&str> = columns.iter().map(|(c, _)| c.as_str()).collect();
+    let numbered = columns_used(&l.used, &names, &l.needed).map_err(|c| {
+        unobserved(format!(
+            "the number of the field {c} of a list without a main table"
+        ))
+    })?;
+    let mut fields = Vec::with_capacity(numbered.len());
+    for (id, at) in numbered {
+        let (c, td) = &columns[at];
+        fields.push(field(cfg, id, c, td)?);
     }
     fields.sort_by_key(|f| super::super::dlist::collation_key(&f.ru));
     let next = l.used.iter().map(|(_, id)| *id).max().unwrap_or(0) + 1;
@@ -106,40 +144,41 @@ fn read(
 }
 
 #[derive(Default)]
-struct Portion {
-    forward: Vec<usize>,
-    forward_ends: (bool, bool),
-    backward: Option<Vec<usize>>,
-    backward_ends: (bool, bool),
-    not_found: bool,
+pub(super) struct Portion {
+    pub(super) forward: Vec<usize>,
+    pub(super) forward_ends: (bool, bool),
+    pub(super) backward: Option<Vec<usize>>,
+    pub(super) backward_ends: (bool, bool),
+    pub(super) not_found: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Position {
+pub(super) enum Position {
     None,
     At(usize),
     Missing,
 }
 
 #[derive(Clone, Copy)]
-struct Reading {
-    size: usize,
-    forward: bool,
-    backward: bool,
-    with: bool,
-    auto: bool,
+pub(super) struct Reading {
+    pub(super) page: usize,
+    pub(super) size: usize,
+    pub(super) forward: bool,
+    pub(super) backward: bool,
+    pub(super) with: bool,
+    pub(super) auto: bool,
 }
 
-fn portion(n: usize, at: Position, r: Reading) -> Portion {
-    let size = r.size;
+pub(super) fn portion(n: usize, at: Position, r: Reading) -> Portion {
+    let (size, page) = (r.size, r.page);
     let from_end = || Portion {
         forward: (0..n).rev().take(size).collect(),
-        forward_ends: (n < size, true),
+        forward_ends: (n < page, true),
         ..Portion::default()
     };
     let from_start = || Portion {
         forward: (0..n).take(size).collect(),
-        forward_ends: (true, n < size),
+        forward_ends: (true, n < page),
         not_found: true,
         ..Portion::default()
     };
@@ -156,19 +195,20 @@ fn portion(n: usize, at: Position, r: Reading) -> Portion {
     if r.forward {
         let (forward, backward) = (after(next), before(at));
         Portion {
-            forward_ends: (r.with && r.backward && at == 0, forward.len() < size),
-            backward_ends: (backward.len() < size, false),
+            forward_ends: (r.with && r.backward && at == 0, forward.len() < page),
+            backward_ends: (backward.len() < page, false),
             forward,
             backward: r.backward.then_some(backward),
             not_found: true,
         }
     } else {
         let (forward, backward) = (before(if r.with { at + 1 } else { at }), after(at + 1));
+        let last = r.backward && r.with && backward.is_empty();
         Portion {
-            forward_ends: (forward.len() < size, false),
-            backward_ends: (false, backward.len() < size),
+            forward_ends: (forward.len() < page, last),
+            backward_ends: (false, backward.len() < page),
             forward,
-            backward: Some(backward),
+            backward: r.backward.then_some(backward),
             not_found: false,
         }
     }
@@ -347,6 +387,7 @@ pub(crate) fn write_dsfd(
     value: &Value,
     table: i32,
 ) -> Result<(), QueryError> {
+    appobj::present::forget_texts(ex);
     let rows = read(app, ex, l, value)?;
     let id = table.to_string();
     open(out, "dsfd", &[("id", &id)], false);
@@ -367,6 +408,7 @@ pub(crate) fn write_dsfd(
         rows.rows.len(),
         Position::None,
         Reading {
+            page: OPENING,
             size: OPENING,
             forward: true,
             backward: false,
@@ -378,6 +420,19 @@ pub(crate) fn write_dsfd(
     leaf(out, "normalizeKeys", &[], "false");
     out.push_str("</answer></dsfd>");
     Ok(())
+}
+
+pub(super) fn no_table() -> String {
+    const CORE: &str = "xmlns=\"http://v8.1c.ru/8.1/data/core\"";
+    format!(
+        "{}<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \
+xmlns:lfexc=\"http://v8.1c.ru/8.2/managed-application/logformexception\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"lfexc:UniversalListException\" \
+clsid=\"eece8795-ccc9-4865-8779-0482cfe4a31e\" reason=\"14\">\
+<descr {CORE}>Внутренняя ошибка динамического списка. Не найдена информация связанной таблицы</descr>\
+<category {CORE}>00000000000000000000000000</category></exception>",
+        super::super::xml::PROLOG
+    )
 }
 
 pub(super) fn answer(
@@ -440,11 +495,12 @@ pub(super) fn answer(
         rows.rows.len(),
         at,
         Reading {
+            page: ask.page,
             size: ask.page,
             forward: ask.forward,
             backward,
             with: ask.include_current || current.is_none(),
-            auto: ask.autopos || current.is_none(),
+            auto: ask.autopos || (ask.forward && current.is_none()),
         },
     );
     let mut out = String::from(super::super::xml::PROLOG);
@@ -516,6 +572,8 @@ impl ListRef {
             user_settings_xml: Default::default(),
             variant_xml: Default::default(),
             sent_settings: Default::default(),
+            not_applied: Default::default(),
+            refused_at: Default::default(),
             written: Default::default(),
             sent_version: Default::default(),
             from_pool: false,

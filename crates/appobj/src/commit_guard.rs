@@ -1,6 +1,8 @@
 use crate::Application;
+use crate::fo_version::{Area, Written};
 use crate::model::{ObjId, ObjKind};
 use crate::txn::CallTxn;
+use bsl_vm::CallResult;
 use md_model::{MdKind, Value as MdValue};
 use platform_catalog::messages::Lang;
 
@@ -34,6 +36,9 @@ pub(crate) fn options(app: &Application, obj: ObjId) -> Options {
         let seen = match def.kind {
             ObjKind::Constant => true,
             ObjKind::Catalog => matches!(parts.as_slice(), [_, _, "Attribute" | "Реквизит", _]),
+            ObjKind::InformationRegister => {
+                matches!(parts.as_slice(), [_, _, "Resource" | "Ресурс", _])
+            }
             _ => false,
         };
         let separators = model
@@ -59,6 +64,37 @@ pub(crate) fn options(app: &Application, obj: ObjId) -> Options {
 }
 
 pub(crate) fn guard(app: &Application, txn: &CallTxn, obj: ObjId) {
+    if let Some(separators) = guarded(app, txn, obj) {
+        let area = Area::Session;
+        txn.options_changed_in(Written { separators, area });
+    }
+}
+
+pub(crate) fn guard_area(
+    app: &Application,
+    txn: &CallTxn,
+    obj: ObjId,
+    area: impl FnOnce(&[ibschema::values::Uuid16]) -> CallResult<Area>,
+) -> CallResult<()> {
+    if let Some(separators) = guarded(app, txn, obj) {
+        let area = area(&separators)?;
+        txn.options_changed_in(Written { separators, area });
+    }
+    Ok(())
+}
+
+pub(crate) fn emptied(app: &Application, txn: &CallTxn, reg: ObjId) {
+    match options(app, reg) {
+        Options::None => {}
+        Options::Refused(what) => txn.refuse_commit(what),
+        Options::Written(separators) => txn.options_changed_in(Written {
+            area: Area::of_no_records(separators.len()),
+            separators,
+        }),
+    }
+}
+
+fn guarded(app: &Application, txn: &CallTxn, obj: ObjId) -> Option<Vec<ibschema::values::Uuid16>> {
     let def = app.model().obj(obj);
     crate::sequences::register_written(app, obj);
     if crate::history::kept(app, obj)
@@ -74,9 +110,12 @@ pub(crate) fn guard(app: &Application, txn: &CallTxn, obj: ObjId) {
         ));
     }
     match options(app, obj) {
-        Options::None => {}
-        Options::Refused(what) => txn.refuse_commit(what),
-        Options::Written(key) => txn.options_changed_in(key),
+        Options::None => None,
+        Options::Refused(what) => {
+            txn.refuse_commit(what);
+            None
+        }
+        Options::Written(separators) => Some(separators),
     }
 }
 

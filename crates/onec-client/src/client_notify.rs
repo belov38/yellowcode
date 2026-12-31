@@ -11,6 +11,9 @@ const STRUCTURE: &str = "4238019D-7E49-4FC9-91DB-B6B951D5CF8E";
 const MAP: &str = "3D48FEAE-A9C6-4C5A-A099-9EB6477630C6";
 const ARRAY: &str = "51E7A0D2-530B-11D4-B98A-008048DA3034";
 const NULL: &str = "AF40A278-63BC-478E-91A8-19E0D16B10B5";
+const ERROR_INFO: &str = "5516DA10-4560-4225-A10A-F81C0C3226A3";
+
+const MAX_CAUSES: usize = 400;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientNotification {
@@ -102,6 +105,7 @@ fn typed_value(ty: Option<&Json>, v: Option<&Json>) -> Result<Value, String> {
         STRUCTURE => structure(v),
         MAP => map(v),
         ARRAY => array(v),
+        ERROR_INFO => error_info(v),
         other => Err(format!("a value of the type {other}: not observed")),
     }
 }
@@ -177,4 +181,109 @@ fn array(v: &Json) -> Result<Value, String> {
         .map(|(t, v)| typed_value(Some(t), Some(v)))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Value::Array(Array::new(items)))
+}
+
+fn error_info(v: &Json) -> Result<Value, String> {
+    let Json::Object(m) = v else {
+        return Err(format!("an error info of {}", v.kind()));
+    };
+    if m.is_empty() {
+        return Ok(Value::ErrorInfo(None));
+    }
+    let mut out = String::new();
+    exception(m, "exception", "lfexc:exception", 0, &mut out)?;
+    Ok(Value::ErrorInfo(Some(out)))
+}
+
+const ATTRIBUTES: [&str; 5] = ["clsid", "reason", "module", "line", "moduleId"];
+const CORE_ELEMENTS: [&str; 5] = ["descr", "data", "category", "uiHelperUUID", "creationStack"];
+
+fn exception(
+    m: &[(String, Json)],
+    name: &str,
+    tag: &str,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), String> {
+    if depth > MAX_CAUSES {
+        return Err("an error info with too many causes".into());
+    }
+    let class = match member(m, &format!("#{name}")) {
+        Some(Json::String(c)) if c.ends_with("}RuntimeException") => "d3p1:RuntimeException",
+        Some(Json::String(c)) if c.ends_with("}Exception") => "v8:Exception",
+        other => return Err(format!("an exception of the class {other:?}")),
+    };
+    let Some(Json::Object(fields)) = member(m, name) else {
+        return Err("an exception without its fields".into());
+    };
+    out.push('<');
+    out.push_str(tag);
+    if depth == 0 {
+        out.push_str(" xmlns:d3p1=\"http://v8.1c.ru/8.2/bsl\"");
+    }
+    out.push_str(&format!(" xsi:type=\"{class}\""));
+    attributes(fields, out)?;
+    out.push('>');
+    for (k, v) in fields {
+        match (k.as_str(), v) {
+            ("inner", _) => exception(fields, "inner", "v8:inner", depth + 1, out)?,
+            ("stackTraceElement", Json::Array(frames)) => {
+                for f in frames {
+                    let Json::Object(f) = f else {
+                        return Err(format!("a frame of {}", f.kind()));
+                    };
+                    out.push_str("<d3p1:stackTraceElement");
+                    attributes(f, out)?;
+                    out.push('>');
+                    elements(f, out)?;
+                    out.push_str("</d3p1:stackTraceElement>");
+                }
+            }
+            (k, _) if k.starts_with('#') || ATTRIBUTES.contains(&k) => {}
+            _ => element(k, v, out)?,
+        }
+    }
+    out.push_str(&format!("</{tag}>"));
+    Ok(())
+}
+
+fn attributes(fields: &[(String, Json)], out: &mut String) -> Result<(), String> {
+    for (k, v) in fields {
+        if ATTRIBUTES.contains(&k.as_str()) {
+            out.push_str(&format!(" {k}=\"{}\"", crate::xml::escape_attr(scalar(v)?)));
+        }
+    }
+    Ok(())
+}
+
+fn elements(fields: &[(String, Json)], out: &mut String) -> Result<(), String> {
+    for (k, v) in fields {
+        if !ATTRIBUTES.contains(&k.as_str()) {
+            element(k, v, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn element(name: &str, v: &Json, out: &mut String) -> Result<(), String> {
+    let prefix = if CORE_ELEMENTS.contains(&name) {
+        "v8"
+    } else {
+        "d3p1"
+    };
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(format!("an exception with the member {name}"));
+    }
+    out.push_str(&format!(
+        "<{prefix}:{name}>{}</{prefix}:{name}>",
+        crate::xml::escape_text(scalar(v)?)
+    ));
+    Ok(())
+}
+
+fn scalar(v: &Json) -> Result<&str, String> {
+    match v {
+        Json::String(s) | Json::Number(s) => Ok(s),
+        other => Err(format!("a field of an exception of {}", other.kind())),
+    }
 }

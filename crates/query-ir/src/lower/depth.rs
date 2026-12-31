@@ -11,7 +11,9 @@ fn expr(e: &E) -> u32 {
         | E::TypeOrder { x, .. }
         | E::PredefName { x, .. }
         | E::StoredSize { x, .. } => expr(x),
-        E::Compare(_, a, b) | E::Like { l: a, pat: b, .. } => expr(a).max(expr(b)),
+        E::Compare(_, a, b) | E::CompareKept(_, _, a, b) | E::Like { l: a, pat: b, .. } => {
+            expr(a).max(expr(b))
+        }
         E::And(xs) | E::Or(xs) | E::Func { args: xs, .. } => es(xs),
         E::Arith { first, steps, .. } => {
             expr(first).max(steps.iter().map(|(_, e, _)| expr(e)).max().unwrap_or(0))

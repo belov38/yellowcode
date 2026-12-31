@@ -3,11 +3,12 @@ use crate::meta::{arg_value, member_name, no_field};
 use crate::model::{FieldRole, InfoRegWriteMode, StdAttr};
 use crate::read_budget;
 use crate::session::internal;
-use bsl_prim::fold_name;
+use bsl_prim::{BslDate, Str, fold_name};
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, MemberKind, ObjRef,
     RetainedMemory, TypeId, Value,
 };
+use md_model::DateFractions;
 use platform_catalog::{TypeIdx, catalog};
 use std::any::Any;
 use std::cell::RefCell;
@@ -52,6 +53,7 @@ struct ItemState {
     used: bool,
     value_assigned: bool,
     use_given: bool,
+    title: Option<Str>,
 }
 
 pub(crate) struct FilterItem {
@@ -60,6 +62,13 @@ pub(crate) struct FilterItem {
     pub(crate) col: usize,
     name: String,
     state: RefCell<ItemState>,
+}
+
+pub(crate) fn filter_item_text(ex: &mut Execution, title: &Str, shown: &Str) -> CallResult<String> {
+    let (title, shown) = (title.to_string_lossy(), shown.to_string_lossy());
+    let bytes = title.len().saturating_add(shown.len()).saturating_add(16);
+    ex.reserve(bytes as u64)?;
+    Ok(format!("{title} = \"{shown}\""))
 }
 
 impl FilterItem {
@@ -130,6 +139,59 @@ impl FilterItem {
         crate::values::typedesc::cast_to_field(&self.core.app, ex, f, Value::Undefined)
     }
 
+    fn title(&self) -> Str {
+        let st = self.state.borrow();
+        st.title
+            .clone()
+            .unwrap_or_else(|| Str::from(self.name.as_str()))
+    }
+
+    fn shown_name(&self) -> CallResult<Str> {
+        if let Some(title) = &self.state.borrow().title {
+            return Ok(title.clone());
+        }
+        let cols = self.core.cols()?;
+        let Some(f) = cols.get(self.col).and_then(|c| self.core.field(c)) else {
+            return Ok(Str::from(self.name.as_str()));
+        };
+        let code = &self.core.app.model().lang_code;
+        Ok(Str::from(
+            crate::types::synonym(&f.synonym, &self.name, code).as_str(),
+        ))
+    }
+
+    fn text(&self, ex: &mut Execution) -> CallResult<String> {
+        let held = self.state.borrow().value.clone();
+        let value = match held {
+            Some(v) => v,
+            None => self.unset_value(ex)?,
+        };
+        let shown = match value {
+            Value::Date(d) if d == BslDate::EMPTY => String::new(),
+            Value::Date(d) => {
+                let cols = self.core.cols()?;
+                let parts = cols
+                    .get(self.col)
+                    .and_then(|c| self.core.field(c))
+                    .and_then(|f| f.types.date);
+                let shown = match parts {
+                    Some(DateFractions::Date) => ex.call_global(
+                        "Формат",
+                        &mut [Arg::Val(Value::Date(d)), Arg::Val(Value::from("ДЛФ=D"))],
+                    )?,
+                    Some(DateFractions::Time) => ex.call_global(
+                        "Формат",
+                        &mut [Arg::Val(Value::Date(d)), Arg::Val(Value::from("ДЛФ=T"))],
+                    )?,
+                    _ => Value::Date(d),
+                };
+                ex.present(&shown)?.to_string_lossy()
+            }
+            v => ex.present(&v)?.to_string_lossy(),
+        };
+        filter_item_text(ex, &self.title(), &Str::from(shown.as_str()))
+    }
+
     fn cast(&self, ex: &mut Execution, value: Value) -> CallResult<Value> {
         let cols = self.core.cols()?;
         let col = cols
@@ -147,12 +209,20 @@ impl FilterItem {
 }
 
 impl HostObject for FilterItem {
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(Str::from(self.text(ex)?.as_str())))
+    }
+
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.work(1)?;
         visit.mutable();
         visit.bytes(self.name.capacity() as u64)?;
-        if let Some(v) = &self.state.borrow().value {
+        let st = self.state.borrow();
+        if let Some(v) = &st.value {
             visit.value(v)?;
+        }
+        if let Some(title) = &st.title {
+            visit.value(&Value::String(title.clone()))?;
         }
         Ok(true)
     }
@@ -176,6 +246,7 @@ impl HostObject for FilterItem {
                 None => self.unset_value(ex),
             },
             Some((false, "ПутьКДанным", _)) => Ok(Value::from(self.name.as_str())),
+            Some((false, "Представление", _)) => Ok(Value::String(self.shown_name()?)),
             Some((false, "ТипЗначения", _)) => {
                 let cols = self.core.cols()?;
                 let col = cols
@@ -209,6 +280,13 @@ impl HostObject for FilterItem {
                     Ok(())
                 }
                 _ => Err(self.refusal("Использование: значение не Булево").into()),
+            },
+            Some((false, "Представление", _)) => match v {
+                Value::String(s) => {
+                    self.state.borrow_mut().title = (!s.is_empty()).then_some(s);
+                    Ok(())
+                }
+                _ => Err(self.refusal("Представление: значение не Строка").into()),
             },
             Some((_, ru, _)) => Err(self.refusal(ru).into()),
             None => Err(self.refusal(&m.0.to_string()).into()),
@@ -280,6 +358,16 @@ impl Filter {
 }
 
 impl HostObject for Filter {
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        let mut texts = Vec::new();
+        for it in &self.items {
+            if it.state.borrow().used {
+                texts.push(it.text(ex)?);
+            }
+        }
+        Ok(Some(Str::from(texts.join(", ").as_str())))
+    }
+
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.work(1)?;
         visit.bytes(read_budget::slots::<Rc<FilterItem>>(self.items.capacity()))?;

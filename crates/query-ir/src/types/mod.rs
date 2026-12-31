@@ -44,6 +44,12 @@ pub struct TypeSets {
     pub own: QType,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Nulls {
+    pub branch: bool,
+    pub bare: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct QType {
     pub null: bool,
@@ -54,6 +60,7 @@ pub struct QType {
     pub refs: Vec<RefAtom>,
     pub others: Vec<Other>,
     pub mixed: bool,
+    pub nulls: Nulls,
     pub sets: Option<std::sync::Arc<TypeSets>>,
 }
 
@@ -138,6 +145,11 @@ impl QType {
         }
     }
 
+    pub(crate) fn with_bare_null(mut self) -> QType {
+        self.nulls.bare = true;
+        self.with_null()
+    }
+
     pub fn with_null(mut self) -> QType {
         self.null = true;
         self
@@ -183,6 +195,7 @@ impl QType {
             refs,
             others,
             mixed: self.mixed,
+            nulls: self.nulls,
             sets: self.sets.clone(),
         }))
     }
@@ -263,6 +276,10 @@ impl QType {
             refs: Vec::new(),
             others: Vec::new(),
             mixed: self.mixed || o.mixed,
+            nulls: Nulls {
+                branch: self.nulls.branch || o.nulls.branch,
+                bare: self.nulls.bare || o.nulls.bare || self.is_null() || o.is_null(),
+            },
             sets: self.merged_sets(o),
         }
     }
@@ -314,6 +331,23 @@ impl QType {
             + usize::from(self.date.is_some())
             + self.refs.len()
             + self.others.len()
+    }
+
+    pub fn date_or_moment(&self) -> bool {
+        self.date.is_some()
+            && self.atom_count() == 2
+            && self.others.as_slice() == [Other::PointInTime]
+    }
+
+    pub fn kept_moment(&self) -> bool {
+        self.date_or_moment()
+            || ((self.mixed || self.nulls.branch)
+                && self.atom_count() == 1
+                && self.others.as_slice() == [Other::PointInTime])
+    }
+
+    pub fn is_null(&self) -> bool {
+        self.null && self.atom_count() == 0
     }
 
     pub fn is_undefined(&self) -> bool {

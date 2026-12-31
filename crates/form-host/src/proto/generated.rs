@@ -303,7 +303,7 @@ pub(crate) fn refusal(cfg: &Configuration, object: &MdObject, kind: GenKind) -> 
     if object.kind == MdKind::AccountingRegister && kind == GenKind::List {
         return None;
     }
-    object_refusal(object, kind)
+    object_refusal(cfg, object, kind)
 }
 
 pub(crate) fn catalog_common_attrs<'a>(
@@ -368,7 +368,7 @@ fn catalog_list_refusal(cfg: &Configuration, object: &MdObject, kind: GenKind) -
     None
 }
 
-fn object_refusal(object: &MdObject, kind: GenKind) -> Option<String> {
+fn object_refusal(cfg: &Configuration, object: &MdObject, kind: GenKind) -> Option<String> {
     if matches!(
         kind,
         GenKind::Report | GenKind::ReportSettings | GenKind::ReportVariant
@@ -431,26 +431,33 @@ fn object_refusal(object: &MdObject, kind: GenKind) -> Option<String> {
     };
     let code_len = len("CodeLength", 9);
     let descr_len = len("DescriptionLength", 25);
+    let folder = kind == GenKind::Folder;
     let no_description =
         descr_len == 0 && (code_len == 0 || kind != GenKind::List || hierarchical(object));
-    let why =
-        if no_description || (code_len == 0 && (kind != GenKind::List || hierarchical(object))) {
-            "without a code or a description"
-        } else if object.tabular_sections().next().is_some()
-            && (kind != GenKind::List || hierarchical(object))
-        {
-            "with tabular sections"
-        } else if hierarchical(object) && hierarchy_type(object) == Some("HierarchyOfItems") {
-            "with a hierarchy of items"
-        } else if object.attributes().any(|a| !for_items(a)) {
-            "with attributes of folders"
-        } else if has_owners(object)
-            && (!matches!(kind, GenKind::Object | GenKind::List) || hierarchical(object))
-        {
-            "subordinate to an owner"
-        } else {
-            return None;
-        };
+    let no_code = code_len == 0 && !folder && (kind != GenKind::List || hierarchical(object));
+    let why = if no_description || no_code {
+        "without a code or a description"
+    } else if object.tabular_sections().any(|t| !folder || !for_items(t))
+        && (kind != GenKind::List || hierarchical(object))
+    {
+        "with tabular sections"
+    } else if hierarchical(object) && hierarchy_type(object) == Some("HierarchyOfItems") {
+        "with a hierarchy of items"
+    } else if object.attributes().any(|a| !for_items(a)) {
+        "with attributes of folders"
+    } else if folder
+        && [false, true]
+            .iter()
+            .any(|separators| !catalog_common_attrs(cfg, object, *separators).is_empty())
+    {
+        "with common attributes"
+    } else if has_owners(object)
+        && (!matches!(kind, GenKind::Object | GenKind::List) || hierarchical(object))
+    {
+        "subordinate to an owner"
+    } else {
+        return None;
+    };
     Some(format!(
         "the generated form of the catalog {} {why}",
         object.name
@@ -1156,6 +1163,11 @@ fn fields(cfg: &Configuration, o: &MdObject, kind: GenKind) -> Vec<Field> {
         if o.kind == MdKind::InformationRegister {
             if periodic_info_register(o) {
                 out.push(std("Период", "Period"));
+                if matches!(o.prop("WriteMode"), Some(Value::Text(m)) if m == "RecorderSubordinate")
+                {
+                    out.push(std("Регистратор", "Recorder"));
+                    out.push(std("НомерСтроки", "LineNumber"));
+                }
             }
         } else {
             out.push(std("Период", "Period"));
@@ -1229,11 +1241,13 @@ fn fields(cfg: &Configuration, o: &MdObject, kind: GenKind) -> Vec<Field> {
         }
         GenKind::FolderChoice => return vec![std("Наименование", "Description")],
         GenKind::Folder => {
-            return vec![
-                std("Код", "Code"),
-                std("Наименование", "Description"),
-                std("Родитель", "Parent"),
-            ];
+            let mut v = Vec::new();
+            if code_len(o) > 0 {
+                v.push(std("Код", "Code"));
+            }
+            v.push(std("Наименование", "Description"));
+            v.push(std("Родитель", "Parent"));
+            return v;
         }
         GenKind::Report
         | GenKind::ReportSettings

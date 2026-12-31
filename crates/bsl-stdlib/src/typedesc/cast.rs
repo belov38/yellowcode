@@ -9,6 +9,8 @@ pub fn cast_value(ex: &mut Execution, td: &TypeDescription, v: Value) -> Result<
     }
     let value = if td.contains(v.type_id()) {
         v
+    } else if let Some(refused) = v.as_object().and_then(|o| o.cast_check()) {
+        return Err(ex.error(refused));
     } else if is_point_in_time_only(td) && becomes_empty_point(&v) {
         return crate::values::moment::new_point_in_time(ex, BslDate::EMPTY, &Value::Undefined);
     } else if td.types.len() > 1 {

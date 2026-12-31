@@ -29,7 +29,7 @@ use crate::params::{ParamInfo, ParamTypes};
 use crate::schema::QuerySchema;
 use crate::temp::{TempColumn, TempSchema, TempSchemas};
 use crate::tir::{self, TExpr};
-use crate::types::{DateQ, QType};
+use crate::types::{DateQ, Other, QType};
 use expr::Clause;
 use pos::Frame;
 use query_syntax::ast::{self, IntoKind};
@@ -626,6 +626,16 @@ impl<'a> Analyzer<'a> {
             let Some(want) = &col.ty else { continue };
             let ty = ty.clone().without_null();
             if add_type_compatible(want, &ty) {
+                let (kept, new) = (want.nulls, ty.nulls);
+                if self.opts.mode == AnalyzeMode::Execute
+                    && want.others.contains(&Other::PointInTime)
+                    && (new.branch && !kept.branch || kept.branch && new.bare)
+                {
+                    return Err(self.unsupported(
+                        "ДОБАВИТЬ с моментом времени и значением NULL другого происхождения",
+                        item.expr.span.start,
+                    ));
+                }
                 continue;
             }
             return Err(self.quoted_text_error(

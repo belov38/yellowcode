@@ -1,4 +1,5 @@
 use crate::meta::{arg_value, member_name};
+use crate::open_change::{self, OpenChange};
 use crate::session::call_ctx;
 use crate::session_info::outside_call;
 use crate::txn::CallTxn;
@@ -11,7 +12,7 @@ use platform_catalog::{TypeIdx, catalog};
 use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const GLOBAL: &str = "Глобальный контекст";
 const LOCK_MANAGER: &str = "МенеджерБлокировкиАутентификацииПользователейИнформационнойБазы";
@@ -160,20 +161,15 @@ impl Params {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct AuthState(Mutex<Option<Params>>);
+pub(crate) struct AuthState(Arc<OpenChange<Option<Params>>>);
 
 impl AuthState {
     pub(crate) fn of_file(data: Option<&[u8]>) -> AuthState {
-        AuthState(Mutex::new(data.and_then(Params::parse)))
+        AuthState(OpenChange::new(data.and_then(Params::parse)))
     }
 
-    fn get(&self) -> Option<Params> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    fn put(&self, p: Params) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+    fn get(&self, ex: &mut Execution) -> Option<Params> {
+        self.0.seen_by(CallTxn::of_call(ex).as_ref())
     }
 }
 
@@ -201,16 +197,20 @@ fn duration_range() -> HostError {
     )
 }
 
-fn admit(ex: &mut Execution, what: &str) -> CallResult<()> {
-    let ctx = call_ctx(ex).ok_or_else(outside_call)?;
-    if ctx.sess.user().no_users {
+pub(crate) fn administration(ex: &mut Execution, refused: fn() -> HostError) -> CallResult<()> {
+    let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
+    if user.no_users {
         return Ok(());
     }
-    Err(refuse(GLOBAL, &format!("{what}: сеанс с пользователями")).into())
+    let app = crate::session::application(ex).ok_or_else(outside_call)?;
+    if crate::access_right::administers(ex, &app, &user) {
+        return Ok(());
+    }
+    Err(refused().into())
 }
 
-fn params(state: &AuthState, owner: &str, what: &str) -> CallResult<Params> {
-    state.get().ok_or_else(|| {
+fn params(ex: &mut Execution, state: &AuthState, owner: &str, what: &str) -> CallResult<Params> {
+    state.get(ex).ok_or_else(|| {
         refuse(
             owner,
             &format!("{what}: параметры информационной базы не прочитаны"),
@@ -230,7 +230,7 @@ fn set_in_transaction(
     what: &str,
     change: impl FnOnce(&mut Params),
 ) -> CallResult<()> {
-    let Some(old) = state.get() else {
+    let Some(mut new) = state.get(ex) else {
         return Err(refuse(
             owner,
             &format!("{what}: параметры информационной базы не прочитаны"),
@@ -240,15 +240,11 @@ fn set_in_transaction(
     let Some(txn) = CallTxn::of_call(ex) else {
         return Err(outside_call().into());
     };
-    let back = state.clone();
-    let before = old.clone();
-    if !txn.on_rollback(move || back.put(before)) {
+    change(&mut new);
+    if !open_change::change(&state.0, &txn, Some(new)) {
         return Err(refuse(owner, &format!("{what}: запись вне транзакции")).into());
     }
     txn.refuse_commit("параметры аутентификации информационной базы".to_string());
-    let mut new = old;
-    change(&mut new);
-    state.put(new);
     Ok(())
 }
 
@@ -436,8 +432,7 @@ impl HostObject for LockManager {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         match member_name(catalog(), self.ty, m) {
             Some((true, "ПолучитьНастройки", _)) => {
-                admit(ex, "БлокировкаАутентификации.ПолучитьНастройки")?;
-                let p = params(&self.state, LOCK_MANAGER, "ПолучитьНастройки")?;
+                let p = params(ex, &self.state, LOCK_MANAGER, "ПолучитьНастройки")?;
                 let duration = seen(p.lock_duration, LOCK_MANAGER, "ПолучитьНастройки")?;
                 let attempts = seen(p.lock_attempts, LOCK_MANAGER, "ПолучитьНастройки")?;
                 Ok(new_lock_settings(
@@ -446,7 +441,6 @@ impl HostObject for LockManager {
                 ))
             }
             Some((true, "УстановитьНастройки", _)) => {
-                admit(ex, "БлокировкаАутентификации.УстановитьНастройки")?;
                 let v = arg_value(ex, args, 0)?;
                 let data = match &v {
                     Value::Undefined | Value::String(_) => return Ok(Value::Undefined),
@@ -471,6 +465,7 @@ impl HostObject for LockManager {
                     )
                     .into());
                 };
+                administration(ex, crate::ib_timezone::not_admin_error)?;
                 set_in_transaction(
                     ex,
                     &self.state,
@@ -570,8 +565,8 @@ impl HostObject for MoreManager {
             Some((_, ru, _)) => return Err(refuse(MORE_MANAGER, ru).into()),
             None => return Err(refuse(MORE_MANAGER, &m.0.to_string()).into()),
         };
-        admit(ex, &format!("ДополнительныеНастройкиАутентификации.{what}"))?;
-        let p = params(&self.state, MORE_MANAGER, what)?;
+        administration(ex, crate::users::access_denied)?;
+        let p = params(ex, &self.state, MORE_MANAGER, what)?;
         let more = &p.more;
         let (ty, owner, values) = if what
             == "ПолучитьНастройкиАвтоматическогоСохраненияАутентификации"
@@ -627,13 +622,6 @@ type Set = fn(&mut Execution, &[Arg], &str) -> CallResult<Box<dyn FnOnce(&mut Pa
 fn get_count(v: Option<u32>) -> Option<CallResult<Value>> {
     v.map(|v| Ok(num(v)))
 }
-
-const READ_BY_ANY_USER: [&str; 4] = [
-    "ПолучитьМинимальнуюДлинуПаролейПользователей",
-    "ПолучитьПроверкуСложностиПаролейПользователей",
-    "ПолучитьМинимальныйСрокДействияПаролейПользователей",
-    "ПолучитьМаксимальныйСрокДействияПаролейПользователей",
-];
 
 const GETTERS: &[(&str, Get)] = &[
     (
@@ -771,7 +759,58 @@ fn en_name(ru: &str) -> &'static str {
         .map_or("", |m| m.info.name_en.as_str())
 }
 
+const STORED_PASSWORD: &str = "ВычислитьСохраняемоеЗначениеПароляПользователя";
+
+fn upper_of_password(password: &str) -> String {
+    let one = |c: char| {
+        let mut up = c.to_uppercase();
+        match (up.next(), up.next()) {
+            (Some(u), None) if c.len_utf16() == 1 && u.len_utf16() == 1 => u,
+            _ => c,
+        }
+    };
+    password.chars().map(one).collect()
+}
+
+fn stored_password(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    let refused = |what: &str| refuse(GLOBAL, &format!("{STORED_PASSWORD}{what}"));
+    let password = match arg_value(ex, args, 0)? {
+        Value::String(s) => s.to_string_lossy(),
+        v @ (Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_)) => {
+            crate::settings_storage::text_of(ex, v)?
+        }
+        _ => return Err(refused(": пароль другого типа").into()),
+    };
+    let algorithm = match arg_value(ex, args, 1)? {
+        Value::Undefined => None,
+        v => {
+            let known = |name: &str| {
+                bsl_stdlib::api::system_enum_value(
+                    "ТипАлгоритмаХешированияПаролейПользователей",
+                    name,
+                )
+                .is_some_and(|k| bsl_vm::ops::equal(&k, &v))
+            };
+            let number = ["SHA1", "SHA256", "SHA512", "PBKDF2SHA256"]
+                .into_iter()
+                .position(known)
+                .and_then(|i| u8::try_from(i).ok());
+            Some(number.ok_or_else(|| refused(": тип алгоритма"))?)
+        }
+    };
+    let app = crate::session::application(ex).ok_or_else(outside_call)?;
+    app.stored_password_of()
+        .and_then(|make| make(&password, &upper_of_password(&password), algorithm))
+        .map(|s| Value::from(s.as_str()))
+        .ok_or_else(|| refused("").into())
+}
+
 pub(crate) fn register(app: &Arc<crate::Application>, reg: &mut Registry) {
+    reg.global_fn(
+        STORED_PASSWORD,
+        en_name(STORED_PASSWORD),
+        Arc::new(stored_password),
+    );
     let state = app.auth_settings().clone();
     for &(ru, get) in GETTERS {
         let state = state.clone();
@@ -779,10 +818,7 @@ pub(crate) fn register(app: &Arc<crate::Application>, reg: &mut Registry) {
             ru,
             en_name(ru),
             Arc::new(move |ex, _| {
-                if !READ_BY_ANY_USER.contains(&ru) {
-                    admit(ex, ru)?;
-                }
-                let p = params(&state, GLOBAL, ru)?;
+                let p = params(ex, &state, GLOBAL, ru)?;
                 match get(&p) {
                     Some(v) => v,
                     None => Err(
@@ -798,9 +834,15 @@ pub(crate) fn register(app: &Arc<crate::Application>, reg: &mut Registry) {
             ru,
             en_name(ru),
             Arc::new(move |ex, args| {
-                admit(ex, ru)?;
                 let change = set(ex, args, ru)?;
-                set_in_transaction(ex, &state, GLOBAL, ru, change)?;
+                let stored = state.get(ex);
+                let mut asked = stored.clone().unwrap_or_default();
+                change(&mut asked);
+                if stored.as_ref() == Some(&asked) {
+                    return Ok(Value::Undefined);
+                }
+                administration(ex, crate::ib_timezone::not_admin_error)?;
+                set_in_transaction(ex, &state, GLOBAL, ru, move |p| *p = asked)?;
                 Ok(Value::Undefined)
             }),
         );

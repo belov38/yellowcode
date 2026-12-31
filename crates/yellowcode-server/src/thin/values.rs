@@ -1,5 +1,5 @@
 use crate::process::ProcessError;
-use bsl_vm::{Exception, Execution, TypeId, Value};
+use bsl_vm::{Arg, Exception, Execution, TypeId, Value};
 use md_model::{Configuration, MdKind};
 use yellowcode_core::service::thin as w;
 
@@ -13,7 +13,7 @@ fn fatal<T>(r: Result<T, Exception>) -> Result<Result<T, String>, ProcessError> 
     }
 }
 
-fn applied_name(ex: &Execution, t: TypeId) -> Option<String> {
+pub(super) fn applied_name(ex: &Execution, t: TypeId) -> Option<String> {
     ex.runtime().types().app_type(t)?;
     ex.runtime()
         .app()
@@ -89,7 +89,7 @@ fn to_wire_at(
                 Err(_) => return Ok(Err(format!("the date {text}"))),
             }
         }
-        Value::Type(_) => return Ok(Err("a value of the type Тип".into())),
+        Value::Type(_) => return serialized_to_wire(ex, v),
         Value::Object(_) => return object_to_wire(ex, cfg, v, depth, place),
     }))
 }
@@ -236,6 +236,9 @@ fn object_to_wire(
             None => Err(format!("the reference {name} {text}")),
         });
     }
+    if ex.runtime().types().by_name("TypeDescription") == Some(v.type_id()) {
+        return serialized_to_wire(ex, v);
+    }
     if let Ok(library) = fatal(ex.global_property("БиблиотекаКартинок"))? {
         let mut picture = false;
         for o in cfg.of_kind(MdKind::CommonPicture) {
@@ -250,13 +253,52 @@ fn object_to_wire(
                 return Ok(Ok(w::Value::Picture(o.name.clone())));
             }
         }
-        if picture {
-            return Ok(Err(
-                "a picture other than a common picture of the configuration".into(),
-            ));
+        if picture || ex.runtime().types().by_name("Picture") == Some(v.type_id()) {
+            return Ok(serialized_to_wire(ex, v)?
+                .map_err(|_| "a picture that is not a picture of the library".into()));
         }
     }
     Ok(Err(format!("a value of the type {}", type_name(ex, v))))
+}
+
+fn serialized_to_wire(ex: &mut Execution, v: &Value) -> Converted<w::Value> {
+    let text = match fatal(serialize(ex, v))? {
+        Ok(Value::String(s)) => s.to_string_lossy(),
+        _ => return Ok(Err(format!("a value of the type {}", type_name(ex, v)))),
+    };
+    Ok(w::parse_value_document(&text)
+        .map_err(|e| format!("a value of the type {}: {e}", type_name(ex, v))))
+}
+
+fn serialize(ex: &mut Execution, v: &Value) -> Result<Value, Exception> {
+    let explicit = bsl_stdlib::api::system_enum_value("НазначениеТипаXML", "Явное")
+        .unwrap_or(Value::Undefined);
+    let writer = ex.construct_by_name("ЗаписьXML", &mut [])?;
+    ex.call_method(&writer, "УстановитьСтроку", &mut [], false)?;
+    let serializer = ex.global_property("СериализаторXDTO")?;
+    let args = &mut [
+        Arg::Val(writer.clone()),
+        Arg::Val(v.clone()),
+        Arg::Val(explicit),
+    ];
+    ex.call_method(&serializer, "ЗаписатьXML", args, false)?;
+    ex.call_method(&writer, "Закрыть", &mut [], true)
+}
+
+fn serialized_from_wire(ex: &mut Execution, v: &w::Value) -> Converted<Value> {
+    let read = |ex: &mut Execution, text: &str| {
+        let reader = ex.construct_by_name("ЧтениеXML", &mut [])?;
+        let args = &mut [Arg::Val(Value::from(text))];
+        ex.call_method(&reader, "УстановитьСтроку", args, false)?;
+        ex.call_method(&reader, "Прочитать", &mut [], true)?;
+        let serializer = ex.global_property("СериализаторXDTO")?;
+        ex.call_method(&serializer, "ПрочитатьXML", &mut [Arg::Val(reader)], true)
+    };
+    let text = match w::value_document(v) {
+        Ok(t) => t,
+        Err(e) => return Ok(Err(e.to_string())),
+    };
+    Ok(fatal(read(ex, &text))?.map_err(|_| format!("the value {text}")))
 }
 
 fn ui_part(p: bsl_stdlib::api::WirePart) -> w::UiPart {
@@ -383,6 +425,9 @@ pub fn from_wire(ex: &mut Execution, v: &w::Value) -> Converted<Value> {
         w::Value::SysEnum(t, name) if w::call_enum(t.local(), name).as_ref() == Some(t) => {
             return Ok(bsl_stdlib::api::system_enum_value(t.local(), name)
                 .ok_or_else(|| format!("the value {name} of {}", t.local())));
+        }
+        w::Value::Type(_) | w::Value::TypeDescription { .. } | w::Value::Picture(_) => {
+            return serialized_from_wire(ex, v);
         }
         other => return Ok(Err(format!("a value of the kind {:?}", other.kind()))),
     }))

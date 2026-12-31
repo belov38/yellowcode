@@ -208,11 +208,16 @@ pub(crate) struct Series {
 }
 
 impl Layout<'_> {
-    pub(crate) fn series(&self, ex: &mut Execution, inst: &ObjectInstance) -> CallResult<Series> {
+    fn series_cut(&self) -> (bool, bool) {
         let within = self.def.behavior.code_series;
         let by_parent = self.parent.is_some() && within == CodeSeries::WithinSubordination;
         let by_owner =
             self.owner.is_some() && (within == CodeSeries::WithinOwnerSubordination || by_parent);
+        (by_owner, by_parent)
+    }
+
+    pub(crate) fn series(&self, ex: &mut Execution, inst: &ObjectInstance) -> CallResult<Series> {
+        let (by_owner, by_parent) = self.series_cut();
         let mut series = Series {
             key: SeriesKey {
                 obj: self.obj,
@@ -490,8 +495,8 @@ impl NewCodeArgs {
         NewCodeEvent {
             standard: !matches!(self.standard.temp_value(), Some(Value::Bool(false))),
             prefix: match self.prefix.temp_value() {
-                Some(Value::String(s)) => s.to_string_lossy(),
-                _ => self.given.clone(),
+                Some(Value::String(s)) => s.to_string_lossy().trim_matches(' ').to_string(),
+                _ => self.given.trim_matches(' ').to_string(),
             },
         }
     }
@@ -603,6 +608,7 @@ fn issue(
         )
         .into());
     }
+    numerator.note_given(series.key, holder.clone());
     if let Some(token) = issued.token.clone() {
         keep_in_transaction(ex, &numerator, token, holder);
     }
@@ -682,7 +688,9 @@ pub(crate) struct IssuedInTxn {
 
 fn same_code(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::String(a), Value::String(b)) => a.to_string_lossy() == b.to_string_lossy(),
+        (Value::String(a), Value::String(b)) => {
+            numerator::trimmed(&a.to_string_lossy()) == numerator::trimmed(&b.to_string_lossy())
+        }
         (Value::Number(a), Value::Number(b)) => a.to_xml_string() == b.to_xml_string(),
         _ => false,
     }
@@ -1022,12 +1030,12 @@ pub(crate) fn empty_fixed_number(app: &Application, obj: ObjId) -> Option<(usize
     use crate::model::ObjKind;
     let model = app.model();
     let def = model.obj(obj);
-    let (std, ty, len, prop) = match def.kind {
+    let (std, ty, len, fixed) = match def.kind {
         ObjKind::Document | ObjKind::Task => (
             StdAttr::Number,
             def.behavior.number_type,
             def.behavior.number_length,
-            "NumberAllowedLength",
+            def.behavior.number_fixed,
         ),
         ObjKind::Catalog
         | ObjKind::ChartOfCharacteristicTypes
@@ -1037,23 +1045,15 @@ pub(crate) fn empty_fixed_number(app: &Application, obj: ObjId) -> Option<(usize
             StdAttr::Code,
             def.behavior.code_type,
             def.behavior.code_length,
-            "CodeAllowedLength",
+            def.behavior.code_fixed,
         ),
         _ => return None,
     };
     if ty != CodeType::String || len == 0 {
         return None;
     }
-    let fixed = model
-        .config
-        .object(def.md)
-        .is_some_and(|o| matches!(o.prop(prop), Some(md_model::Value::Text(t)) if t == "Fixed"));
     let i = def.fields.iter().position(|f| f.std == Some(std))?;
     fixed.then(|| (i, " ".repeat(len as usize)))
-}
-
-fn fixed_length(layout: &Layout<'_>) -> bool {
-    layout.def.behavior.number_type == CodeType::String && layout.def.behavior.number_fixed
 }
 
 fn number_series(
@@ -1076,17 +1076,51 @@ fn number_series(
     })
 }
 
-pub(crate) fn number_deleted(layout: &Layout<'_>, period: Option<FieldValue>) {
-    let first = numbered_together(layout).first().copied();
-    layout.app.numerator().number_deleted(SeriesKey {
-        obj: first.unwrap_or(layout.obj),
-        owner: RefId::NIL,
-        parent: RefId::NIL,
-        period: match period {
-            Some(FieldValue::Date(d)) => Some(d),
-            _ => None,
+#[derive(Default)]
+pub(crate) struct DeletedCode {
+    pub code: Option<FieldValue>,
+    pub owner: Option<FieldValue>,
+    pub parent: Option<FieldValue>,
+    pub period: Option<FieldValue>,
+}
+
+pub(crate) fn code_deleted(ex: &mut Execution, layout: &Layout<'_>, row: &DeletedCode) {
+    let key = if layout.def.kind == crate::model::ObjKind::Document {
+        let first = numbered_together(layout).first().copied();
+        SeriesKey {
+            obj: first.unwrap_or(layout.obj),
+            owner: RefId::NIL,
+            parent: RefId::NIL,
+            period: match row.period {
+                Some(FieldValue::Date(d)) => Some(d),
+                _ => None,
+            },
+        }
+    } else {
+        let (by_owner, by_parent) = layout.series_cut();
+        let id = |cut: bool, v: &Option<FieldValue>| match v {
+            Some(FieldValue::Ref { id, .. }) if cut => *id,
+            _ => RefId::NIL,
+        };
+        SeriesKey {
+            obj: layout.obj,
+            owner: id(by_owner, &row.owner),
+            parent: id(by_parent, &row.parent),
+            period: None,
+        }
+    };
+    let code = match &row.code {
+        Some(FieldValue::String(s)) => numerator::Deleted::Text(s.clone()),
+        Some(FieldValue::Number(n)) => match number_of(n) {
+            Some(n) => numerator::Deleted::Number(n),
+            None => return,
         },
-    });
+        _ => return,
+    };
+    let txn = open_txn(ex).map(|(txn, id)| (Rc::as_ptr(&txn) as usize, id));
+    let collating = Collating::of(layout.app);
+    let numerator = layout.app.numerator();
+    numerator.code_deleted(key, &code, txn, |a, b| collating.compare(a, b));
 }
 
 fn number_period(
@@ -1237,7 +1271,7 @@ fn set_new_number(
         )
     }
     .map_err(|e| issue_error(ex, e))?;
-    numerator.note_numbered(series.key, inst.code_holder.holder());
+    numerator.note_given(series.key, inst.code_holder.holder());
     if let Some(token) = issued.token.clone() {
         keep_in_transaction(ex, &numerator, token, inst.code_holder.holder());
     }
@@ -1472,13 +1506,6 @@ pub(crate) fn check_unique_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> Cal
         }
     }
     let value = inst.attr(ex, i)?;
-    if fixed_length(&layout)
-        && let Value::String(s) = &value
-        && numerator::trimmed(&s.to_string_lossy()).chars().count()
-            != layout.def.behavior.number_length as usize
-    {
-        return Err(number_refusal(inst, "номер фиксированной длины другой длины").into());
-    }
     let stored = to_field(&inst.app, layout.field(i)?, &value)?;
     let own = if ctx.is_new {
         None

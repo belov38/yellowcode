@@ -1,4 +1,4 @@
-use super::{Keys, refusal};
+use super::{Keys, Rule, refusal};
 use crate::meta::member_name;
 use bsl_prim::fold_name;
 use bsl_vm::{
@@ -9,6 +9,7 @@ use platform_catalog::{TypeIdx, catalog};
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub(super) const SELECT_TYPE: &str = "СтандартноеХранилищеНастроекВыборка";
 pub(super) const DEFAULTS_TYPE: &str = "СтандартноеХранилищеНастроекВыборкаНастроекПоУмолчанию";
@@ -83,7 +84,7 @@ impl Filter {
                 v => text(v)?,
             };
             match field.as_str() {
-                "ключобъекта" | "objectkey" => f.object = Some(fold_name(&s)),
+                "ключобъекта" | "objectkey" => f.object = Some(s),
                 "ключнастроек" | "settingskey" => f.settings = Some(s),
                 _ => f.user = Some(s),
             }
@@ -107,25 +108,42 @@ impl Filter {
         key.ok_or_else(|| "пустой отбор".into())
     }
 
-    pub(super) fn takes(&self, k: &Keys) -> bool {
-        self.object.as_ref().is_none_or(|o| *o == k.object)
-            && self.settings.as_ref().is_none_or(|s| *s == k.settings)
-            && self.user.as_ref().is_none_or(|u| *u == k.user)
+    pub(super) fn user(&self) -> Option<&str> {
+        self.user.as_deref()
+    }
+
+    pub(super) fn takes(&self, k: &Keys, rule: &Rule) -> bool {
+        self.object
+            .as_ref()
+            .is_none_or(|o| rule.object(&k.object, o))
+            && self
+                .settings
+                .as_ref()
+                .is_none_or(|s| rule.text(&k.settings, s))
+            && self.user.as_ref().is_none_or(|u| rule.text(&k.user, u))
     }
 }
+
+type Guard = (Arc<crate::Application>, crate::SessionUser);
 
 struct Selection {
     ty: TypeIdx,
     rows: Vec<Row>,
+    guard: Option<Guard>,
     at: Cell<usize>,
     hash: i32,
 }
 
-pub(super) fn new_selection(type_name: &str, rows: Vec<Row>) -> Option<Value> {
+pub(super) fn new_selection(
+    type_name: &str,
+    rows: Vec<Row>,
+    guard: Option<Guard>,
+) -> Option<Value> {
     let ty = catalog().find_type(type_name)?;
     Some(Value::Object(Rc::new(Selection {
         ty,
         rows,
+        guard,
         at: Cell::new(0),
         hash: creation_number() as i32,
     })))
@@ -211,9 +229,14 @@ impl HostObject for Selection {
         }
     }
 
-    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         match member_name(catalog(), self.ty, m) {
             Some((true, _, "Next")) => {
+                if let (0, Some((app, user))) = (self.at.get(), &self.guard)
+                    && !super::administers_data(ex, app, user)?
+                {
+                    return Err(crate::rights::access_violation().into());
+                }
                 let next = self.at.get().saturating_add(1).min(self.rows.len() + 1);
                 self.at.set(next);
                 Ok(Value::Bool(next <= self.rows.len()))

@@ -41,6 +41,7 @@ pub use collections::{
     add_repeated_column, array_items, is_fixed_array, is_fixed_map, is_fixed_structure, map_pairs,
     map_put, new_array, new_fixed_array_of, new_fixed_map, new_fixed_structure_of, new_map,
     new_map_of, new_structure, new_value_list, structure_fields, structure_get, value_list_items,
+    value_table_row_cells,
 };
 pub use fs::MemFs;
 pub use globals::data::encoding_from_value;

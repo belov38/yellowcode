@@ -8,11 +8,11 @@ mod strings;
 
 pub(crate) use cast::load_cast_with_budget;
 pub use cast::{cast, load_cast};
-pub(crate) use compare::compare_cmp_with;
 pub use compare::{
     BY_TYPE, BY_VALUE, IN_ORDER, UNKNOWN_CELL, cmp, compare, eq3, rank, try_cmp, try_compare,
     try_eq3,
 };
+pub(crate) use compare::{Kept, compare_cmp_with, compare_kept, compare_kept_values};
 pub(crate) use compare::{
     ListTruth, known_null, no_order, same_by_type, unknown_cells, unordered_cells,
 };

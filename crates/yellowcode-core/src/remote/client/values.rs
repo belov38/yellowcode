@@ -9,8 +9,6 @@ use bsl_vm::{
 use onec_client::{Array, Date, Decimal, Map, RawValue, Structure, Value};
 
 pub(super) const SERVER_VALUE_RU: &str = "ЗначениеСервера";
-const NS_APP: &str = "http://v8.1c.ru/8.2/managed-application/core";
-
 pub(super) const SERVER_VALUE_EN: &str = "ServerValue";
 
 pub(super) struct ServerValue {
@@ -398,6 +396,8 @@ pub(super) fn to_vm(ex: &Execution, v: &Value, server: TypeId) -> VmValue {
         }
         Value::SysEnum(t, name) => bsl_stdlib::api::system_enum_value(t.local(), name)
             .unwrap_or_else(|| server_value(server, Some(v.clone()), &what_of(v))),
+        Value::ErrorInfo(Some(x)) => super::host::error_info_of_server(ex, x)
+            .unwrap_or_else(|| server_value(server, Some(v.clone()), &what_of(v))),
         Value::ValueList(_) => {
             super::value_list::list_value(v, server).unwrap_or(VmValue::Undefined)
         }
@@ -509,6 +509,9 @@ fn from_vm_at(ex: &mut Execution, v: &VmValue, depth: usize) -> Result<Value, St
             if let Some(b) = bsl_stdlib::values::uuid_bytes(v) {
                 return Ok(Value::Uuid(onec_client::Uuid::from_bytes(b)));
             }
+            if let Some(x) = super::host::server_text_of(ex, v) {
+                return Ok(Value::ErrorInfo(Some(x)));
+            }
             if let Some((local, attrs, text)) = bsl_stdlib::api::ui_wire_parts(v) {
                 let part = |p: bsl_stdlib::api::WirePart| match p {
                     bsl_stdlib::api::WirePart::Plain(t) => onec_client::UiPart::Plain(t),
@@ -527,12 +530,9 @@ fn from_vm_at(ex: &mut Execution, v: &VmValue, depth: usize) -> Result<Value, St
                 });
             }
             if let Some((ty, name)) = bsl_stdlib::api::system_enum_names(v) {
-                return match ty {
-                    "ErrorReportingMode" => Ok(Value::SysEnum(
-                        onec_client::TypeName::new(NS_APP, ty),
-                        name.to_owned(),
-                    )),
-                    _ => Err(format!(
+                return match onec_client::xml::call_enum(ty, name) {
+                    Some(t) => Ok(Value::SysEnum(t, name.to_owned())),
+                    None => Err(format!(
                         "a value of the system enumeration {ty} is not sent to the server by this client"
                     )),
                 };

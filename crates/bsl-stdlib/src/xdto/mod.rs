@@ -21,7 +21,7 @@ pub(crate) use io_xml::{ReadMode, read_xml, read_xml_mode, write_xml};
 pub(crate) use types::comparison_input_len;
 pub(crate) use value_map::core;
 pub use value_map::{ReservedXdtoName, XdtoCodec, XdtoCtx, register_xdto_codec};
-pub(crate) use value_map::{type_from_qname, type_qname};
+pub(crate) use value_map::{system_enum_xdto, type_from_qname, type_qname};
 
 use crate::bind::{key_error, msg, with_other};
 use crate::enums::type_by_id;

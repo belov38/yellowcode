@@ -322,6 +322,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Database shared access error",
     },
     L5Msg {
+        key: "backend:IDS_LOCKMAN_FIELD_DISABLED_FOR_USER",
+        ru: "У пространства блокировок %s поле %s недоступно для установки из прикладного кода конфигурации",
+        en: "Lock namespace %s field %s not available to specify from configuration application code",
+    },
+    L5Msg {
         key: "backend:IDS_LOCKMAN_FIELD_NOT_FOUND",
         ru: "У пространства блокировок %s не существует поля с именем %s",
         en: "%s lock namespace does not have a field named %s",
@@ -330,6 +335,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "backend:IDS_LOCKMAN_WRONG_DSFIELD_NAME",
         ru: "Не найдено поле источника данных: %s",
         en: "Data source field not found: %s",
+    },
+    L5Msg {
+        key: "backend:IDS_LOCKMAN_WRONG_TABLE_VALUES",
+        ru: "Неверные значения типов полей : ",
+        en: "Invalid field type values: ",
     },
     L5Msg {
         key: "backend:IDS_LOCKMAN_WRONG_VALUE_TYPE",
@@ -365,6 +375,16 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "backend:IDS_SDBLERR_REFSELFISNTUNIQUE",
         ru: "таблица %s.",
         en: "table %s.",
+    },
+    L5Msg {
+        key: "backend:IDS_SDBLERR_WRONGSEPARATORS",
+        ru: "Из текущего сеанса недопустимо использовать указанные значения разделителей.",
+        en: "In the current session, it is not allowed to use the specified delimiter values.",
+    },
+    L5Msg {
+        key: "backend:IDS_SDBLERR_WRONGSEPARATORSVALUES",
+        ru: ", в то время как допустимым значением является ",
+        en: ", while the valid value is ",
     },
     L5Msg {
         key: "backend:IDS_SESSIONPARAMS_MANAGER_TYPE_PRESENT",
@@ -1133,7 +1153,9 @@ pub mod keys {
     pub const LEVELS_LOOP: &str = "basic:IDS_REFOBJERROR_LEVELSLOOP";
     pub const LIST_STREAM_ERROR: &str = "core85:IDS_LISTSTREAMERROR";
     pub const LOAD_INCOMPATIBLE: &str = "backend:IDS_DBERROR_LOADINCOMPATIBLE";
+    pub const LOCK_FIELD_DISABLED: &str = "backend:IDS_LOCKMAN_FIELD_DISABLED_FOR_USER";
     pub const LOCK_FIELD_NOT_FOUND: &str = "backend:IDS_LOCKMAN_FIELD_NOT_FOUND";
+    pub const LOCK_WRONG_TABLE_VALUES: &str = "backend:IDS_LOCKMAN_WRONG_TABLE_VALUES";
     pub const LOCK_WRONG_VALUE_TYPE: &str = "backend:IDS_LOCKMAN_WRONG_VALUE_TYPE";
     pub const MD_OBJECT_TYPE: &str = "backend:IDS_TYPE_PRESENTATION_MDCONTEXT";
     pub const NON_HIERARCHICAL: &str = "basic:IDS_CANT_PROCEE_FOR_NON_HIERACICAL";
@@ -1338,6 +1360,8 @@ pub mod keys {
     pub const VALUE_NOT_FILLED: &str = "backend:IDS_VALUE_NOT_FILLED";
     pub const WRITE_ERROR: &str = "backend:IDS_DBERROR_WRITE";
     pub const WRONG_ATTRIBUTE: &str = "basic:IDS_WRONG_PARAMETER_FLDNAME";
+    pub const WRONG_SEPARATORS: &str = "backend:IDS_SDBLERR_WRONGSEPARATORS";
+    pub const WRONG_SEPARATORS_VALUES: &str = "backend:IDS_SDBLERR_WRONGSEPARATORSVALUES";
     pub const XML_DATA_CONVERSION: &str = "xml2:IDS_XMLERR_DATACONVERSION";
 }
 

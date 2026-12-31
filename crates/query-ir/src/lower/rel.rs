@@ -40,6 +40,7 @@ pub(super) struct Lower<'a> {
     pub chains: HashMap<u32, Chain>,
     pub chain_log: Option<Vec<(u32, Option<Chain>)>>,
     pub frozen: bool,
+    pub decides: bool,
     pub added: u32,
     pub agg_decs: Vec<super::Dec>,
     pub vt_used: Vec<Vec<QFieldId>>,
@@ -210,6 +211,7 @@ impl<'a> Lower<'a> {
             next_node: 0,
             chains: HashMap::new(),
             chain_log: None,
+            decides: false,
             frozen: false,
             added: 0,
             agg_decs: Vec::new(),
@@ -1177,7 +1179,7 @@ impl<'a> Lower<'a> {
         }
         let mut ps = Vec::with_capacity(post.len());
         for c in post {
-            ps.push(self.expr(c, &mut row)?);
+            ps.push(self.condition(c, &mut row)?);
         }
         let pred = if ps.len() == 1 {
             ps.pop().unwrap_or_else(true_lit)
@@ -1234,7 +1236,7 @@ impl<'a> Lower<'a> {
             rep: Some(root),
             keys: None,
         };
-        let on = self.expr(on, &mut row)?;
+        let on = self.condition(on, &mut row)?;
         let joined_signal = if first.signal.is_some() || second.signal.is_some() {
             let a = first.signal_expr();
             let b = second
@@ -1297,7 +1299,7 @@ impl<'a> Lower<'a> {
         if !plain.is_empty() {
             let mut ps = Vec::with_capacity(plain.len());
             for c in plain {
-                ps.push(self.expr(c, &mut row)?);
+                ps.push(self.condition(c, &mut row)?);
             }
             let pred = if ps.len() == 1 {
                 ps.pop().unwrap_or_else(true_lit)

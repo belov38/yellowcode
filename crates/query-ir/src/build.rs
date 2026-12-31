@@ -553,6 +553,7 @@ impl<'a> Builder<'a> {
             params: self.params,
             values: Vec::new(),
             tables,
+            criterion_members: Vec::new(),
             allowed: false,
             auto_number: None,
             nested: Vec::new(),

@@ -361,6 +361,12 @@ pub struct AggL {
     pub arg_dec: Dec,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kinds {
+    None,
+    Stored { left_null: bool, right_null: bool },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PExpr {
     Col(u16),
@@ -381,6 +387,7 @@ pub enum PExpr {
     And(Vec<PExpr>),
     Or(Vec<PExpr>),
     Compare(CmpOp, Box<PExpr>, Box<PExpr>),
+    CompareKept(CmpOp, Kinds, Box<PExpr>, Box<PExpr>),
     InList {
         l: Vec<PExpr>,
         not: bool,
@@ -681,15 +688,15 @@ pub(crate) fn presentation_roles(kind: MdKind) -> &'static [StdRole] {
 
 pub(crate) fn inline_presentation_exprs<'s>(
     stmt: &'s crate::ir::StmtS,
-) -> Vec<&'s crate::ir::Expr> {
-    let mut out: Vec<&'s crate::ir::Expr> = Vec::new();
+) -> Vec<(&'s crate::ir::Expr, bool)> {
+    let mut out: Vec<(&'s crate::ir::Expr, bool)> = Vec::new();
     let mut look = |e: &'s crate::ir::Expr| {
         if let crate::ir::ExprKind::Func {
             f: Func::Presentation | Func::RefPresentation,
             args,
         } = &e.kind
         {
-            out.extend(args.iter());
+            out.extend(args.first().map(|a| (a, args.len() > 1)));
         }
     };
     with_deep_stack(stmt.max_depth, || {
@@ -702,6 +709,55 @@ pub(crate) fn inline_presentation_exprs<'s>(
         }
     });
     out
+}
+
+pub(crate) fn inline_present_makes_rows(stmt: &crate::ir::StmtS) -> bool {
+    use crate::ir::Rel;
+    fn presents(r: &Rel) -> bool {
+        let mut found = false;
+        crate::ir::visit_rel(r, &mut |e| {
+            found |= matches!(
+                e.kind,
+                crate::ir::ExprKind::Func {
+                    f: Func::Presentation | Func::RefPresentation,
+                    ..
+                }
+            );
+        });
+        found
+    }
+    with_deep_stack(stmt.max_depth, || {
+        if stmt.to_temp || stmt.totals.is_some() {
+            return presents(&stmt.root);
+        }
+        let mut todo = vec![&stmt.root];
+        while let Some(r) = todo.pop() {
+            match r {
+                Rel::Distinct(input) | Rel::Aggregate { input, .. } if presents(input) => {
+                    return true;
+                }
+                Rel::Union { all, .. } if all.contains(&false) && presents(r) => return true,
+                Rel::Subquery { input, .. }
+                | Rel::Distinct(input)
+                | Rel::Top { input, .. }
+                | Rel::Filter { input, .. }
+                | Rel::Aggregate { input, .. }
+                | Rel::Project { input, .. }
+                | Rel::Sort { input, .. }
+                | Rel::Hierarchy { input, .. } => todo.push(input),
+                Rel::Join { l, r, .. } => todo.extend([&**l, &**r]),
+                Rel::Union { parts, .. } => todo.extend(parts),
+                Rel::Empty
+                | Rel::Scan { .. }
+                | Rel::TempScan { .. }
+                | Rel::ParamScan { .. }
+                | Rel::RegisterVt(_)
+                | Rel::Slice(_)
+                | Rel::RunningBalance(_) => {}
+            }
+        }
+        false
+    })
 }
 
 pub(crate) fn has_inline_present(stmt: &crate::ir::StmtS) -> bool {
@@ -720,7 +776,7 @@ pub(crate) fn present_targets(
         .filter_map(|i| presentation_exprs(stmt, *i))
         .flatten()
         .collect();
-    exprs.extend(inline_presentation_exprs(stmt));
+    exprs.extend(inline_presentation_exprs(stmt).into_iter().map(|(e, _)| e));
     let mut out = Vec::new();
     for (number, atom) in storage.ref_atoms() {
         let info = schema.ref_info(atom);

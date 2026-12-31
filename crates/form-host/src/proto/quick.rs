@@ -60,6 +60,7 @@ pub(crate) fn values_list(
         pick: Pick::FoldersAndItems,
         filter: super::choice::choice_values(ex, child("choiceParams"))?,
         extra: super::choice::choice_values(ex, child("addParams"))?,
+        way: None,
     };
     let filter = match for_field(ex, app, obj, request).map_err(super::choice::choice_call_err)? {
         Ok(FieldChoice::List(list)) => {

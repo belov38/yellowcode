@@ -30,8 +30,11 @@ impl Records {
     }
 }
 
+pub(crate) type Options = HashMap<String, Option<Scalar>>;
+
 #[derive(Default)]
 pub(crate) struct View {
+    options: Options,
     params: HashMap<String, Option<Scalar>>,
     seen: Mutex<HashMap<(Uuid16, Uuid16, MdRight, bool), Outcome>>,
 }
@@ -60,7 +63,19 @@ fn item_of(name: &str) -> Option<(&str, usize)> {
 impl Names for ViewNames<'_> {
     fn param(&mut self, name: &str) -> Param {
         if self.app.model().session_param(name).is_none() {
-            return Param::Refused(format!("&{name} не параметр сеанса"));
+            if !crate::functional_option::is_of_constant(self.app, name) {
+                return Param::Refused(format!(
+                    "&{name} не параметр сеанса и не опция в константе"
+                ));
+            }
+            return match self.view.options.get(&fold_name(name)) {
+                Some(Some(v)) => Param::Value(v.clone()),
+                Some(None) => Param::Refused(format!("значение функциональной опции {name}")),
+                None => {
+                    self.unset = Some(name.to_string());
+                    Param::Refused(format!("функциональная опция {name} не прочитана"))
+                }
+            };
         }
         match self.view.params.get(&fold_name(name)) {
             Some(Some(v)) => Param::Value(v.clone()),
@@ -92,6 +107,10 @@ impl Names for ViewNames<'_> {
 
 impl View {
     pub(crate) fn of_call(ex: &mut Execution, app: &Application) -> Option<Arc<View>> {
+        let known: Vec<String> = (call_ctx(ex)?.sess.record_options.keys().cloned()).collect();
+        for name in known {
+            read_option(ex, app, &name);
+        }
         let ctx = call_ctx(ex)?;
         if let Some(view) = &ctx.sess.records {
             return Some(view.clone());
@@ -104,6 +123,7 @@ impl View {
             .filter_map(|(i, p)| Some((fold_name(&p.name), scalar(ctx.param_set(i)?))))
             .collect();
         let view = Arc::new(View {
+            options: ctx.sess.record_options.clone(),
             params,
             seen: Mutex::default(),
         });
@@ -119,7 +139,8 @@ impl View {
         });
         let value = match item {
             Some(item) => item,
-            None => set(name)?,
+            None if app.model().session_param(name).is_some() => set(name)?,
+            None => self.options.get(&fold_name(name))?.as_ref()?,
         };
         Some(match value {
             Scalar::Array(_) => return None,
@@ -144,18 +165,29 @@ impl View {
         right: MdRight,
         named: bool,
     ) -> Records {
-        let config = &app.model().config;
+        let model = app.model();
         let target = MdTarget::Object(object);
         let roles = || {
             user.roles
                 .iter()
-                .filter_map(|id| config.object(*id))
+                .filter_map(|id| model.object_of(*id))
                 .filter_map(|role| Some((role.id, role.rights()?)))
         };
         let conditional = |rights: &Rights| is_conditional(rights, &target, right);
         let gives = |rights: &Rights| rights.value(&target, right) && !conditional(rights);
         if !roles().any(|(_, r)| conditional(r)) {
             return Records::Free;
+        }
+        for (role, rights) in roles() {
+            if gives(rights) {
+                break;
+            }
+            if conditional(rights)
+                && rights.value(&target, right)
+                && let Outcome::Unset(name) = self.outcome(app, role, rights, object, right, named)
+            {
+                return Records::Unset(name);
+            }
         }
         if roles().any(|(_, r)| gives(r)) {
             return Records::Free;
@@ -358,10 +390,10 @@ pub(crate) fn any_condition(
     object: Uuid16,
     right: MdRight,
 ) -> bool {
-    let config = &app.model().config;
+    let model = app.model();
     user.roles
         .iter()
-        .filter_map(|id| config.object(*id))
+        .filter_map(|id| model.object_of(*id))
         .filter_map(|role| role.rights())
         .any(|r| is_conditional(r, &MdTarget::Object(object), right))
 }
@@ -372,10 +404,10 @@ pub(crate) fn by_fields(
     object: Uuid16,
     right: MdRight,
 ) -> bool {
-    let config = &app.model().config;
+    let model = app.model();
     user.roles
         .iter()
-        .filter_map(|id| config.object(*id))
+        .filter_map(|id| model.object_of(*id))
         .filter_map(|role| role.rights())
         .flat_map(|r| r.restrictions(&MdTarget::Object(object), right))
         .any(|r| !r.fields.is_empty())
@@ -387,11 +419,11 @@ pub(crate) fn given_plain(
     object: Uuid16,
     right: MdRight,
 ) -> bool {
-    let config = &app.model().config;
+    let model = app.model();
     let target = MdTarget::Object(object);
     user.roles
         .iter()
-        .filter_map(|id| config.object(*id))
+        .filter_map(|id| model.object_of(*id))
         .filter_map(|role| role.rights())
         .any(|r| r.value(&target, right) && !is_conditional(r, &target, right))
 }
@@ -412,6 +444,27 @@ fn scalar(v: &Value) -> Option<Scalar> {
         ),
         v => Scalar::Ref(crate::values::refs::as_ref(v)?),
     })
+}
+
+fn read_option(ex: &mut Execution, app: &Application, name: &str) {
+    let key = fold_name(name);
+    let pending = call_ctx(ex).is_some_and(|c| c.txn.options_pending());
+    let value = if !pending {
+        crate::functional_option::for_condition(app, ex, name).ok()
+    } else if call_ctx(ex).is_some_and(|c| c.sess.record_options.contains_key(&key)) {
+        return;
+    } else if crate::functional_option::is_privileged(app, name) {
+        None
+    } else {
+        crate::functional_option::for_condition(app, ex, name).ok()
+    };
+    let value = value.and_then(|v| scalar(&v));
+    if let Some(ctx) = call_ctx(ex)
+        && ctx.sess.record_options.get(&key) != Some(&value)
+    {
+        ctx.sess.record_options.insert(key, value);
+        ctx.sess.records = None;
+    }
 }
 
 pub(crate) fn in_call(
@@ -436,6 +489,11 @@ pub(crate) fn in_call(
         let unset = || Records::Restricted(format!("параметр сеанса {name} не инициализирован"));
         if asked.contains(&name) {
             return Ok(unset());
+        }
+        if app.model().session_param(&name).is_none() {
+            read_option(ex, app, &name);
+            asked.push(name);
+            continue;
         }
         let Some(app) = app.me().upgrade() else {
             return Ok(unset());

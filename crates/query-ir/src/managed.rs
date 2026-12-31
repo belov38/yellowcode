@@ -494,6 +494,15 @@ impl<'a> ScratchType<'a> {
         self.value.null = false;
         self
     }
+    pub(crate) fn with_bare_null(mut self) -> Self {
+        self.value.null = true;
+        self.value.nulls.bare = true;
+        self
+    }
+    pub(crate) fn with_nulls(mut self, nulls: crate::types::Nulls) -> Self {
+        self.value.nulls = nulls;
+        self
+    }
     pub(crate) fn with_null(mut self) -> Self {
         self.value.null = true;
         self

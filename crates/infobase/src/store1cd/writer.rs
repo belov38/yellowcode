@@ -280,7 +280,21 @@ impl WriteTxn for Write1cd {
             let txn = txn.as_mut().ok_or_else(ended)?;
             match crate::folder::rewrite_single_part(txn, table, name, data, modified) {
                 Ok(true) => Ok(()),
-                Ok(false) => Err(StoreError::NotFound(format!("{table}/{name}"))),
+                Ok(false) => {
+                    let file = crate::raw::FolderFile {
+                        name: name.to_owned(),
+                        creation: modified,
+                        modified,
+                        attributes: onecd::Numeric::from_i64(0),
+                        data_size: onecd::Numeric::from_i64(0),
+                        data: data.to_vec(),
+                    };
+                    match crate::folder::insert_new(txn, table, &file) {
+                        Ok(()) => Ok(()),
+                        Err(crate::Error::Engine(e)) => Err(write_err(map, phys, e)),
+                        Err(e) => Err(StoreError::Unsupported(format!("{table}/{name}: {e}"))),
+                    }
+                }
                 Err(crate::Error::Engine(e)) => Err(write_err(map, phys, e)),
                 Err(e) => Err(StoreError::Unsupported(format!("{table}/{name}: {e}"))),
             }

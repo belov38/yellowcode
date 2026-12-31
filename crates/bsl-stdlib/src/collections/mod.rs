@@ -15,7 +15,7 @@ mod value_list;
 mod value_table;
 mod value_tree;
 pub use columns::add_repeated_column;
-pub use value_table::ValueTable;
+pub use value_table::{ValueTable, value_table_row_cells};
 pub use value_tree::ValueTree;
 mod xdto;
 pub(crate) use value_list::ValueList;

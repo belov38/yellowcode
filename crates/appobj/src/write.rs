@@ -89,6 +89,7 @@ impl<'a> Plan<'a> {
         {
             return Err(refuse(what));
         }
+        inst.taken_whole()?;
         inst.refuse_group_without_hierarchy("Записать")?;
         if app.options().read_only_scope.is_some() {
             return Err(refuse("приложение только для чтения (read_scope)"));
@@ -362,7 +363,12 @@ fn edits(
                 }
                 _ => {}
             }
-            if is_new && inst.hidden(i) && encode(plan.main, fid, &FieldValue::Null).is_ok() {
+            let type_of_group = group
+                && f.std == Some(StdAttr::ValueType)
+                && matches!(st.attributes.get(i), Some(Some(_)));
+            if (is_new && inst.hidden(i) || type_of_group)
+                && encode(plan.main, fid, &FieldValue::Null).is_ok()
+            {
                 main.push((col, FieldValue::Null));
                 continue;
             }
@@ -1009,6 +1015,7 @@ pub(crate) fn write_with(
     }) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
+            txn.note_failure(ex, &e);
             let _ = txn.rollback(&*app);
             Err(e)
         }
@@ -1330,6 +1337,9 @@ fn steps(
         st.modified.set(false);
         st.new_ref = None;
         st.issued = None;
+        if let Some(landed) = inst.code_holder.note_landed() {
+            txn.on_rollback(move || landed.store(false, std::sync::atomic::Ordering::Relaxed));
+        }
         let id = txn.id().unwrap_or(0);
         let was_new = is_new
             || st.written.as_ref().is_some_and(|w| {
@@ -1344,6 +1354,7 @@ fn steps(
     if ctx.document.is_some() {
         crate::sequences::bind(ex, inst)?;
     }
+    crate::present::forget(ex, r);
     write_hooks::on_write(ex, ctx)?;
     if unposts {
         crate::regread::undoing_unselect(inst)?;

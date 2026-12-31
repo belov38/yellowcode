@@ -80,9 +80,11 @@ pub mod names;
 mod navlink;
 mod numerator;
 mod object_locks;
+mod open_change;
 pub use object_locks::{force_unlock, lock_form_data};
 pub mod objects;
 mod objtab;
+pub use objtab::{SectionState, put_section_state, section_state};
 mod picture_lib;
 pub use picture_lib::{std_picture_name, std_picture_name_by_id};
 mod platform_values;
@@ -143,9 +145,12 @@ pub use query::{
 };
 pub use queryhost::CallQueryProvider;
 pub use read_scope::{DataArea, ReadOnlyScope};
+pub use recordset::is_empty_record_key;
 #[doc(hidden)]
 pub use regread::{FormSetEdit, QueryingMethod, form_set_edit, record_manager_key_names};
-pub use rights::{Right, RightTarget, reads_under_rights};
+pub use rights::{
+    MovementsRead, Right, RightTarget, hides_records, movements_read, reads_under_rights,
+};
 pub use session::*;
 pub use settings_storage::{
     ErrorProcessingRecord, ReadsSetting, SearchHistoryItem, SystemSettingsRecord, UserSettingLoad,
@@ -155,6 +160,10 @@ pub use settings_storage::{
     system_settings_files, system_settings_record, user_settings_delete, user_settings_load,
     user_settings_load_default, user_settings_save, user_settings_save_array,
     user_settings_version,
+};
+pub use txn_globals::{
+    LeftOpen, begin_level, commit_level, end_form_level, end_left_open, roll_back_level,
+    take_undone, transaction_depth, transaction_failed, written_by_platform,
 };
 pub use user_message::{TakenMessage, take_messages};
 pub use xml_strings::register as register_xml_strings;

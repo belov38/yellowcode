@@ -114,6 +114,38 @@ fn constant_of(app: &Application, option: &MdObject) -> Option<ObjId> {
     (model.obj(target).kind == ObjKind::Constant).then_some(target)
 }
 
+fn in_constant<'a>(app: &'a Application, name: &str) -> Option<(&'a MdObject, ObjId)> {
+    let name = fold_name(name);
+    let option = (app.model().config.of_kind(MdKind::FunctionalOption))
+        .find(|o| fold_name(&o.name) == name)?;
+    Some((option, constant_of(app, option)?))
+}
+
+pub(crate) fn is_of_constant(app: &Application, name: &str) -> bool {
+    in_constant(app, name).is_some()
+}
+
+pub(crate) fn is_privileged(app: &Application, name: &str) -> bool {
+    in_constant(app, name)
+        .is_some_and(|(o, _)| matches!(o.prop("PrivilegedGetMode"), Some(MdValue::Bool(true))))
+}
+
+pub(crate) fn for_condition(
+    app: &Application,
+    ex: &mut Execution,
+    name: &str,
+) -> CallResult<Value> {
+    let (option, constant) = in_constant(app, name).ok_or_else(not_found)?;
+    if let Some(v) = by_separation(app, ex, option)? {
+        return Ok(v);
+    }
+    match constants::read_value(ex, app, constant, constants::Reader::Service)? {
+        Value::Undefined if is_boolean(app, constant) => Ok(Value::Bool(false)),
+        Value::Undefined => Err(refused("константа без строки не Булево").into()),
+        v => Ok(v),
+    }
+}
+
 fn functional_option(app: &Application, ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let Value::String(name) = arg_value(ex, args, 0)? else {
         return Err(refused("имя не строка").into());

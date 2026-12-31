@@ -29,7 +29,7 @@ pub(crate) fn get(
     if crate::session::call_ctx(ex).is_none() {
         return Err(refusal(app, obj, "вне вызова").into());
     }
-    if let Some(why) = extension(app, obj) {
+    if let Some(why) = extension(app, obj).or_else(|| subscription(app, obj)) {
         return Err(refusal(app, obj, &why).into());
     }
     let Some(module) = app
@@ -67,7 +67,15 @@ pub(crate) fn get(
     }
 }
 
+fn subscription(app: &Application, obj: ObjId) -> Option<String> {
+    crate::events::has_manager_subscription(app, app.model().obj(obj), HANDLER_EN)
+        .then(|| format!("подписка на {HANDLER}"))
+}
+
 pub fn has_handler(ex: &Execution, app: &Application, obj: ObjId) -> bool {
+    if subscription(app, obj).is_some() {
+        return true;
+    }
     let Some(module) = app
         .modules()
         .of_object(obj, md_model::ModuleKind::ManagerModule)
@@ -85,6 +93,7 @@ pub struct FieldRequest {
     pub pick: Pick,
     pub filter: Vec<(String, Value)>,
     pub extra: Vec<(String, Value)>,
+    pub way: Option<Mode>,
 }
 
 pub enum FieldChoice {
@@ -94,6 +103,7 @@ pub enum FieldChoice {
         search: Option<String>,
         pick: Pick,
         filter: Vec<(String, Value)>,
+        way: Option<Mode>,
     },
 }
 
@@ -106,7 +116,7 @@ pub fn for_field(
     if crate::session::call_ctx(ex).is_none() {
         return Ok(Err("вне вызова".to_string()));
     }
-    if let Some(why) = extension(app, obj) {
+    if let Some(why) = extension(app, obj).or_else(|| subscription(app, obj)) {
         return Ok(Err(why));
     }
     let FieldRequest {
@@ -115,6 +125,7 @@ pub fn for_field(
         pick,
         filter,
         extra,
+        way: asked_way,
     } = request;
     let module = app
         .modules()
@@ -138,6 +149,7 @@ pub fn for_field(
                 search,
                 pick,
                 filter,
+                way: asked_way,
             }),
         );
     };
@@ -160,7 +172,14 @@ pub fn for_field(
         "СтрокаПоиска".into(),
         search.as_deref().map(Value::from).unwrap_or_default(),
     ));
-    items.push(("СпособПоискаСтроки".into(), Value::Undefined));
+    let asked = asked_way.and_then(|w| {
+        let name = match w {
+            Mode::Begin => "Начало",
+            Mode::AnyPart => "ЛюбаяЧасть",
+        };
+        bsl_stdlib::api::system_enum_value("СпособПоискаСтрокиПриВводеПоСтроке", name)
+    });
+    items.push(("СпособПоискаСтроки".into(), asked.unwrap_or_default()));
     items.push(("ПолнотекстовыйПоиск".into(), Value::Undefined));
     if search.is_some() {
         items.push((
@@ -206,11 +225,6 @@ pub fn for_field(
             .map(|(_, v)| v)
             .unwrap_or_default()
     };
-    for key in ["СпособПоискаСтроки", "ПолнотекстовыйПоиск"] {
-        if !matches!(left(key), Value::Undefined) {
-            return Ok(Err(format!("{HANDLER}: параметр {key}")));
-        }
-    }
     let of_handler = left("Отбор");
     let filter = bsl_stdlib::structure_fields(&of_handler)
         .filter(|_| !bsl_stdlib::is_fixed_structure(&of_handler))
@@ -223,6 +237,7 @@ pub fn for_field(
             },
             pick: picked(&left("ВыборГруппИЭлементов")).unwrap_or(pick),
             filter,
+            way: way(&left("СпособПоискаСтроки")),
         }),
     )
 }
@@ -243,17 +258,35 @@ fn known_fields(
         let name = bsl_prim::fold_name(name);
         fields
             .iter()
-            .find(|f| bsl_prim::fold_name(&f.name) == name)
+            .find(|f| {
+                let std = f.std.map(crate::model::StdAttr::names);
+                bsl_prim::fold_name(&f.name) == name
+                    || std.is_some_and(|(ru, en)| {
+                        [ru, en].iter().any(|n| bsl_prim::fold_name(n) == name)
+                    })
+            })
             .map(|f| f.name.clone())
     };
     let mut out = Vec::with_capacity(filter.len());
     for (name, v) in filter {
+        let predefined = crate::model::StdAttr::PredefinedDataName.names();
+        if [predefined.0, predefined.1]
+            .iter()
+            .any(|n| bsl_prim::fold_name(n) == bsl_prim::fold_name(&name))
+        {
+            return Err(format!("отбор по полю {name}"));
+        }
         if let Some(own) = find(&of.fields, &name) {
             let v = match bsl_stdlib::value_list_items(&v) {
                 Some(l) => bsl_stdlib::new_array(l.into_iter().map(|(v, _, _)| v).collect()),
                 None => v,
             };
             out.push((own, v));
+        } else if ["ВерсияДанных", "DataVersion"]
+            .iter()
+            .any(|n| bsl_prim::fold_name(n) == bsl_prim::fold_name(&name))
+        {
+            return Err(format!("отбор по полю {name}"));
         } else if find(&of.common, &name).is_some() {
             return Err(format!("отбор по общему реквизиту {name}"));
         }
@@ -297,90 +330,156 @@ pub(crate) fn standard(
     obj: ObjId,
     params: &Value,
 ) -> CallResult<Value> {
-    let (text, pick, filter) = params_of(app, obj, params)?;
-    let Some(text) = text else {
-        return Err(refusal(app, obj, "стандартная обработка без строки поиска").into());
-    };
-    let hits = by_string(ex, app, obj, &text, pick, &filter, 10)?;
-    let list = ex.construct_by_name("СписокЗначений", &mut [])?;
-    for h in hits {
-        if h.marked {
-            return Err(refuse("найден помеченный на удаление").into());
+    let asked = params_of(app, obj, params)?;
+    let found = match &asked.text {
+        Some(text) => {
+            let hits = by_string(ex, app, obj, text, asked.way, asked.pick, &asked.filter, 10)?;
+            let mut found = Vec::with_capacity(hits.len());
+            for h in hits {
+                let shown = formatted(ex, &h.markup)?;
+                found.push((h.value, shown, h.marked));
+            }
+            found
         }
-        let shown = formatted(ex, &h.markup)?;
+        None => whole(ex, app, obj, asked.pick, &asked.filter)?,
+    };
+    let list = ex.construct_by_name("СписокЗначений", &mut [])?;
+    for (value, shown, marked) in found {
+        let value = if marked {
+            let of = ex.construct_by_name("Структура", &mut [])?;
+            for (key, v) in [("Значение", value), ("ПометкаУдаления", Value::Bool(true))]
+            {
+                ex.call_method(
+                    &of,
+                    "Вставить",
+                    &mut [Arg::Val(Value::from(key)), Arg::Val(v)],
+                    false,
+                )?;
+            }
+            of
+        } else {
+            value
+        };
         ex.call_method(
             &list,
             "Добавить",
-            &mut [Arg::Val(h.value), Arg::Val(shown)],
+            &mut [Arg::Val(value), Arg::Val(shown)],
             false,
         )?;
     }
     Ok(list)
 }
 
-#[allow(clippy::type_complexity)]
-fn params_of(
-    app: &Application,
-    obj: ObjId,
-    params: &Value,
-) -> CallResult<(Option<String>, Pick, Vec<(String, Value)>)> {
+struct Asked {
+    text: Option<String>,
+    pick: Pick,
+    filter: Vec<(String, Value)>,
+    way: Option<Mode>,
+}
+
+fn params_of(app: &Application, obj: ObjId, params: &Value) -> CallResult<Asked> {
     let fields =
         bsl_stdlib::structure_fields(params).ok_or_else(|| crate::meta::type_mismatch(1))?;
-    let mut text = None;
-    let mut pick = Pick::FoldersAndItems;
-    let mut filter: Vec<(String, Value)> = Vec::new();
+    let mut asked = Asked {
+        text: None,
+        pick: Pick::FoldersAndItems,
+        filter: Vec::new(),
+        way: None,
+    };
+    let is = |key: &str, name: &str| bsl_prim::fold_name(key) == bsl_prim::fold_name(name);
     for (key, v) in fields {
-        match bsl_prim::fold_name(&key).as_str() {
-            k if k == bsl_prim::fold_name("СтрокаПоиска") => {
-                if let Value::String(s) = &v {
-                    text = Some(s.to_string_lossy());
-                }
-            }
-            k if k == bsl_prim::fold_name("Отбор") => {
-                if matches!(v, Value::Undefined) {
-                    continue;
-                }
-                let Some(items) = bsl_stdlib::structure_fields(&v) else {
+        if is(&key, "СтрокаПоиска") {
+            asked.text = match &v {
+                Value::String(s) => Some(s.to_string_lossy()),
+                Value::Undefined => None,
+                _ => {
                     return Err(
-                        refusal(app, obj, "стандартная обработка: Отбор не структура").into(),
+                        refusal(app, obj, "стандартная обработка: СтрокаПоиска не строка").into(),
                     );
-                };
-                for (field, value) in items {
-                    let model = app.model();
-                    let known = model
-                        .obj(obj)
-                        .fields
-                        .iter()
-                        .find(|f| bsl_prim::fold_name(&f.name) == bsl_prim::fold_name(&field))
-                        .map(|f| f.name.clone());
-                    match known {
-                        Some(name) if bsl_stdlib::array_items(&value).is_none() => {
-                            filter.push((name, value));
-                        }
-                        _ => {
-                            return Err(refusal(
-                                app,
-                                obj,
-                                &format!("стандартная обработка: отбор {field}"),
-                            )
-                            .into());
-                        }
-                    }
                 }
+            };
+        } else if is(&key, "Отбор") {
+            if matches!(v, Value::Undefined) {
+                continue;
             }
-            k if k == bsl_prim::fold_name("ВыборГруппИЭлементов") => {
-                pick = picked(&v).ok_or_else(|| {
-                    refusal(app, obj, "стандартная обработка: ВыборГруппИЭлементов")
-                })?;
-            }
-            _ => {
-                return Err(
-                    refusal(app, obj, &format!("стандартная обработка: параметр {key}")).into(),
-                );
-            }
+            let Some(items) = bsl_stdlib::structure_fields(&v) else {
+                return Err(refusal(app, obj, "стандартная обработка: Отбор не структура").into());
+            };
+            asked.filter = known_fields(app, obj, items)
+                .map_err(|why| refusal(app, obj, &format!("стандартная обработка: {why}")))?;
+        } else if is(&key, "ВыборГруппИЭлементов") {
+            asked.pick = picked(&v).unwrap_or(Pick::FoldersAndItems);
+        } else if is(&key, "СпособПоискаСтроки") {
+            asked.way = way(&v);
         }
     }
-    Ok((text, pick, filter))
+    Ok(asked)
+}
+
+fn whole(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+    pick: Pick,
+    filter: &[(String, Value)],
+) -> CallResult<Vec<(Value, Value, bool)>> {
+    let model = app.model();
+    let def = model.obj(obj);
+    if def.kind != ObjKind::Catalog {
+        return Err(refuse("не справочник").into());
+    }
+    if crate::rights::read_is_denied(ex, app, def.md)? {
+        return Ok(Vec::new());
+    }
+    let b = &def.behavior;
+    let by_code = model
+        .config
+        .objects
+        .iter()
+        .find(|o| o.id == def.md)
+        .and_then(|o| match o.prop("DefaultPresentation") {
+            Some(md_model::Value::Text(t)) => Some(t == "AsCode"),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let order = if b.description_length > 0 && !(by_code && b.code_length > 0) {
+        "Т.Наименование, "
+    } else if b.code_length > 0 {
+        "Т.Код, "
+    } else {
+        ""
+    };
+    let groups = groups(b.hierarchical, b.hierarchy_folders, pick)?;
+    let (cond, params) = filter_condition(filter);
+    let q = format!(
+        "ВЫБРАТЬ РАЗРЕШЕННЫЕ Т.Ссылка КАК Ссылка, Т.ПометкаУдаления КАК ПометкаУдаления ИЗ Справочник.{} КАК Т \
+         ГДЕ ИСТИНА{groups}{cond} УПОРЯДОЧИТЬ ПО {order}Т.Ссылка",
+        def.name
+    );
+    let result = crate::regread::catalog_choice_data(ex, &q, params)?;
+    let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
+    let mut out = Vec::new();
+    while matches!(
+        ex.call_method(&sel, "Следующий", &mut [], true)?,
+        Value::Bool(true)
+    ) {
+        ex.charge(1)?;
+        let value = ex.get_member(&sel, "Ссылка")?;
+        let marked = matches!(ex.get_member(&sel, "ПометкаУдаления")?, Value::Bool(true));
+        let shown = Value::String(ex.present(&value)?);
+        out.push((value, shown, marked));
+    }
+    Ok(out)
+}
+
+fn groups(hierarchical: bool, folders: bool, pick: Pick) -> Result<&'static str, HostError> {
+    Ok(match (hierarchical, pick) {
+        (false, _) | (true, Pick::FoldersAndItems) => "",
+        (true, Pick::Folders) if folders => " И Т.ЭтоГруппа",
+        (true, Pick::Items) if folders => " И НЕ Т.ЭтоГруппа",
+        (true, Pick::Items) => "",
+        _ => return Err(refuse("выбор групп в иерархии элементов")),
+    })
 }
 
 fn extension(app: &Application, obj: ObjId) -> Option<String> {
@@ -419,9 +518,23 @@ pub struct ChoiceItem {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub enum Mode {
     Begin,
     AnyPart,
+}
+
+fn way(v: &Value) -> Option<Mode> {
+    let is = |name: &str| {
+        bsl_stdlib::api::system_enum_value("СпособПоискаСтрокиПриВводеПоСтроке", name)
+            .is_some_and(|e| bsl_vm::ops::equal(&e, v))
+    };
+    if is("Начало") {
+        Some(Mode::Begin)
+    } else if is("ЛюбаяЧасть") {
+        Some(Mode::AnyPart)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -508,11 +621,18 @@ fn marks(value: &str, text: &str, mode: Mode) -> Option<Vec<(usize, usize)>> {
 }
 
 fn word_marks(value: &str, text: &str) -> Option<Vec<(usize, usize)>> {
-    let mut spans = Vec::new();
+    let mut found = Vec::new();
     for word in text.split_whitespace() {
-        spans.extend(marks(value, word, Mode::AnyPart)?);
+        found.extend(marks(value, word, Mode::AnyPart)?);
     }
-    spans.sort_unstable();
+    found.sort_unstable();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in found {
+        match spans.last_mut() {
+            Some(last) if last.1 >= from => last.1 = last.1.max(to),
+            _ => spans.push((from, to)),
+        }
+    }
     Some(spans)
 }
 
@@ -520,7 +640,7 @@ fn markup(value: &str, other: &str, text: &str, mode: Mode) -> Result<String, Ho
     let (value, other) = (value.trim_end(), other.trim_end());
     let spans = if text.trim().is_empty() {
         Some(Vec::new())
-    } else if mode == Mode::AnyPart && text.split_whitespace().count() > 1 {
+    } else if mode == Mode::AnyPart {
         word_marks(value, text)
     } else {
         marks(value, text, mode)
@@ -555,11 +675,22 @@ fn text_of(ex: &mut Execution, sel: &Value, name: &str) -> CallResult<String> {
     })
 }
 
+const MAX_CHARS: usize = 1000;
+const MAX_WORDS: usize = 32;
+
+struct Pass<'a> {
+    fields: Vec<&'a Field>,
+    patterns: Vec<String>,
+    inner: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn by_string(
     ex: &mut Execution,
     app: &Application,
     obj: ObjId,
     text: &str,
+    way: Option<Mode>,
     pick: Pick,
     filter: &[(String, Value)],
     limit: usize,
@@ -568,6 +699,9 @@ pub fn by_string(
     let def = model.obj(obj);
     if def.kind != ObjKind::Catalog {
         return Err(refuse("не справочник").into());
+    }
+    if crate::rights::read_is_denied(ex, app, def.md)? {
+        return Ok(Vec::new());
     }
     let b = &def.behavior;
     let (coded, named) = (b.code_length > 0, b.description_length > 0);
@@ -583,71 +717,120 @@ pub fn by_string(
         _ => return Err(refuse("ввод по строке без полей").into()),
     };
     let fields = fields(&list, &def.name)?;
-    let mode = match md.prop("SearchStringModeOnInputByString") {
-        Some(md_model::Value::Text(t)) if t == "Begin" => Mode::Begin,
-        Some(md_model::Value::Text(t)) if t == "AnyPart" => Mode::AnyPart,
+    let mode = match (way, md.prop("SearchStringModeOnInputByString")) {
+        (Some(way), _) => way,
+        (None, Some(md_model::Value::Text(t))) if t == "Begin" => Mode::Begin,
+        (None, Some(md_model::Value::Text(t))) if t == "AnyPart" => Mode::AnyPart,
         _ => return Err(refuse("способ поиска строки").into()),
     };
-    let groups = match (b.hierarchical, pick) {
-        (false, _) | (true, Pick::FoldersAndItems) => "",
-        (true, Pick::Folders) if b.hierarchy_folders => " И Т.ЭтоГруппа",
-        (true, Pick::Items) if b.hierarchy_folders => " И НЕ Т.ЭтоГруппа",
-        (true, Pick::Items) => "",
-        _ => return Err(refuse("выбор групп в иерархии элементов").into()),
+    let groups = groups(b.hierarchical, b.hierarchy_folders, pick)?;
+    if text.encode_utf16().count() > MAX_CHARS
+        || mode == Mode::AnyPart && text.split_whitespace().count() > MAX_WORDS
+    {
+        return Err(HostError::text(
+            "Слишком сложный поисковый запрос.",
+            "The search request is too complicated.",
+        )
+        .into());
+    }
+    let words: Vec<String> = text.split_whitespace().map(like_escaped).collect();
+    let column = |field: &Field| match field {
+        Field::Description => "Наименование".to_string(),
+        Field::Code => "Код".to_string(),
+        Field::Attribute(a) => a.clone(),
     };
-    let patterns: Vec<String> = match mode {
-        Mode::Begin => vec![format!("{}%", like_escaped(text))],
-        Mode::AnyPart if text.trim().is_empty() => vec!["%".to_string()],
-        Mode::AnyPart => text
-            .split_whitespace()
-            .map(|w| format!("%{}%", like_escaped(w)))
-            .collect(),
+    let texts = || fields.iter().filter(|f| !(numeric && **f == Field::Code));
+    let each = |pattern: String, inner: bool| {
+        texts()
+            .map(|f| Pass {
+                fields: vec![f],
+                patterns: vec![pattern.clone()],
+                inner,
+            })
+            .collect::<Vec<_>>()
     };
-    let mut hits: Vec<ChoiceItem> = Vec::new();
-    for field in &fields {
-        if hits.len() >= limit {
-            break;
+    let passes: Vec<Pass> = match (mode, words.as_slice()) {
+        (Mode::Begin, _) => each(format!("{}%", like_escaped(text)), false),
+        (Mode::AnyPart, []) => each("%".to_string(), false),
+        (Mode::AnyPart, [word]) => {
+            let mut passes = each(format!("{word}%"), false);
+            passes.extend(each(format!("_%{word}%"), true));
+            passes
         }
-        let column = match field {
-            Field::Description => "Наименование".to_string(),
-            Field::Code => "Код".to_string(),
-            Field::Attribute(a) => a.clone(),
+        (Mode::AnyPart, words) => vec![Pass {
+            fields: texts().collect(),
+            patterns: words.iter().map(|w| format!("%{w}%")).collect(),
+            inner: false,
+        }],
+    };
+    let (cond, of_filter) = filter_condition(filter);
+    if numeric && fields.contains(&Field::Code) {
+        let numbers: Vec<&str> = match mode {
+            Mode::Begin => vec![text.trim()],
+            Mode::AnyPart => text.split_whitespace().collect(),
         };
-        if numeric && *field == Field::Code {
-            let digits = text.trim();
-            if (1..=38).contains(&digits.len()) && digits.chars().all(|c| c.is_ascii_digit()) {
-                let q = format!(
-                    "ВЫБРАТЬ РАЗРЕШЕННЫЕ ПЕРВЫЕ 1 Т.Ссылка КАК Ссылка ИЗ Справочник.{} КАК Т ГДЕ Т.Код = {digits}{groups}",
-                    def.name
-                );
-                let result = crate::regread::catalog_choice_data(ex, &q, Vec::new())?;
-                if !matches!(
-                    ex.call_method(&result, "Пустой", &mut [], true)?,
-                    Value::Bool(true)
-                ) {
-                    return Err(refuse("найден по числовому коду").into());
-                }
+        for digits in numbers {
+            if !(1..=38).contains(&digits.len()) || !digits.chars().all(|c| c.is_ascii_digit()) {
+                continue;
             }
+            let q = format!(
+                "ВЫБРАТЬ РАЗРЕШЕННЫЕ ПЕРВЫЕ 1 Т.Ссылка КАК Ссылка ИЗ Справочник.{} КАК Т ГДЕ Т.Код = {digits}{groups}{cond}",
+                def.name
+            );
+            let result = crate::regread::catalog_choice_data(ex, &q, of_filter.clone())?;
+            if !matches!(
+                ex.call_method(&result, "Пустой", &mut [], true)?,
+                Value::Bool(true)
+            ) {
+                return Err(refuse("найден по числовому коду").into());
+            }
+        }
+    }
+    let (mut starting, mut inside): (Vec<ChoiceItem>, Vec<ChoiceItem>) = Default::default();
+    for Pass {
+        fields: pass,
+        patterns,
+        inner,
+    } in &passes
+    {
+        let enough = if *inner {
+            inside.len() >= limit
+        } else {
+            mode == Mode::Begin && starting.len() >= limit
+        };
+        if enough {
             continue;
         }
+        let Some(first) = pass.first() else {
+            continue;
+        };
         let mut params: Vec<(String, Value)> = patterns
             .iter()
             .enumerate()
             .map(|(k, p)| (format!("Строка{k}"), Value::String(Str::from(p.as_str()))))
             .collect();
+        params.extend(of_filter.iter().cloned());
         let like = (0..patterns.len())
-            .map(|k| format!("Т.{column} ПОДОБНО &Строка{k} СПЕЦСИМВОЛ \"~\""))
+            .map(|k| {
+                let any: Vec<String> = pass
+                    .iter()
+                    .map(|f| format!("Т.{} ПОДОБНО &Строка{k} СПЕЦСИМВОЛ \"~\"", column(f)))
+                    .collect();
+                format!("({})", any.join(" ИЛИ "))
+            })
             .collect::<Vec<_>>()
             .join(" И ");
-        let (cond, of_filter) = filter_condition(filter);
-        params.extend(of_filter);
+        let found: String = pass
+            .iter()
+            .enumerate()
+            .map(|(k, f)| format!("Т.{} КАК Найдено{k}, ", column(f)))
+            .collect();
         let q = format!(
-            "ВЫБРАТЬ РАЗРЕШЕННЫЕ ПЕРВЫЕ {} Т.Ссылка КАК Ссылка, Т.{column} КАК Найдено, {name}{code}\
-             Т.ПометкаУдаления КАК ПометкаУдаления ИЗ Справочник.{} КАК Т ГДЕ {like}{filter}{cond} \
+            "ВЫБРАТЬ РАЗРЕШЕННЫЕ ПЕРВЫЕ {} Т.Ссылка КАК Ссылка, {found}{name}{code}\
+             Т.ПометкаУдаления КАК ПометкаУдаления ИЗ Справочник.{} КАК Т ГДЕ {like}{groups}{cond} \
              УПОРЯДОЧИТЬ ПО Т.{order}",
-            limit + hits.len(),
+            limit,
             def.name,
-            filter = groups,
             name = if named {
                 "Т.Наименование КАК Наименование, "
             } else {
@@ -659,21 +842,23 @@ pub fn by_string(
                 ""
             },
             order = if patterns.len() > 1 {
-                "Ссылка"
+                "Ссылка".to_string()
             } else {
-                column.as_str()
+                column(first)
             },
         );
         let result = crate::regread::catalog_choice_data(ex, &q, params)?;
         let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
-        while hits.len() < limit
-            && matches!(
-                ex.call_method(&sel, "Следующий", &mut [], true)?,
-                Value::Bool(true)
-            )
-        {
+        while matches!(
+            ex.call_method(&sel, "Следующий", &mut [], true)?,
+            Value::Bool(true)
+        ) {
             let value = ex.get_member(&sel, "Ссылка")?;
-            if hits.iter().any(|h| bsl_vm::ops::equal(&h.value, &value)) {
+            if starting
+                .iter()
+                .chain(&inside)
+                .any(|h| bsl_vm::ops::equal(&h.value, &value))
+            {
                 continue;
             }
             let marked = matches!(ex.get_member(&sel, "ПометкаУдаления")?, Value::Bool(true));
@@ -687,22 +872,41 @@ pub fn by_string(
             } else {
                 String::new()
             };
+            let mut shown: Option<(&Field, String)> = None;
+            for (k, field) in pass.iter().enumerate() {
+                let found = text_of(ex, &sel, &format!("Найдено{k}"))?;
+                let has = pass.len() == 1
+                    || !word_marks(&found, text)
+                        .ok_or_else(|| refuse("регистр знака меняет длину"))?
+                        .is_empty();
+                if has || shown.is_none() {
+                    shown = Some((*field, found));
+                }
+                if has {
+                    break;
+                }
+            }
+            let Some((field, found)) = shown else {
+                continue;
+            };
             let other = match field {
                 Field::Description => &code,
                 Field::Code => &name,
                 Field::Attribute(_) if named => &name,
                 Field::Attribute(_) => &code,
             };
-            let found = text_of(ex, &sel, "Найдено")?;
             let markup = markup(&found, other, text, mode)?;
-            hits.push(ChoiceItem {
+            if *inner { &mut inside } else { &mut starting }.push(ChoiceItem {
                 value,
                 markup,
                 marked,
             });
         }
     }
-    Ok(hits)
+    starting.truncate(limit.saturating_sub(inside.len()).max(limit.div_ceil(2)));
+    starting.extend(inside);
+    starting.truncate(limit);
+    Ok(starting)
 }
 
 pub fn formatted(ex: &mut Execution, markup: &str) -> CallResult<Value> {

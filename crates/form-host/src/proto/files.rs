@@ -500,10 +500,13 @@ pub(super) fn get_from_temp_storage(
         .map_err(fail)?;
     let mut body = String::new();
     super::call::write_typed(&mut body, ex, cfg, "response", &value, 1)?;
+    let own = super::call::used_prefixes(&body, &["v8", "xs", "xsi"]);
     let body = body.replacen(
         "<response",
-        "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
-xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"",
+        &format!(
+            "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"{own}"
+        ),
         1,
     );
     Ok(format!(

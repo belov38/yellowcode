@@ -238,6 +238,7 @@ impl AppModel {
                     }
                     .into(),
                     synonym: Default::default(),
+                    usage: super::Usage::ForFolderAndItem,
                     fields: vec![
                         field(
                             StdAttr::Predefined,
@@ -336,6 +337,7 @@ impl AppModel {
             }
             .into(),
             synonym: Default::default(),
+            usage: super::Usage::ForFolderAndItem,
             fields,
         }
     }

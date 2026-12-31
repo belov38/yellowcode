@@ -98,7 +98,7 @@ impl std::fmt::Debug for LoginRecord {
 pub struct UserDirectory {
     users: RwLock<HashMap<Vec<u8>, Entry>>,
     collator: Arc<Mutex<Collator>>,
-    base_algorithm: Result<Algorithm, &'static str>,
+    base_algorithm: Result<BaseAlgorithm, &'static str>,
     rehashing: Mutex<()>,
     writer: Option<Arc<dyn UserRowWriter>>,
     refused: Mutex<HashSet<Vec<u8>>>,
@@ -184,7 +184,13 @@ fn name_key(collator: &Collator, name: &str) -> Result<Vec<u8>, DirectoryError> 
     Ok(key)
 }
 
-fn base_algorithm(read: &onecd::ReadTxn) -> Result<Algorithm, &'static str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BaseAlgorithm {
+    algorithm: Algorithm,
+    set: bool,
+}
+
+fn base_algorithm(read: &onecd::ReadTxn) -> Result<BaseAlgorithm, &'static str> {
     let params = read
         .table("PARAMS")
         .map_err(|_| "the base has no table PARAMS")?;
@@ -219,8 +225,30 @@ fn base_algorithm(read: &onecd::ReadTxn) -> Result<Algorithm, &'static str> {
         });
     }
     let found = found.ok_or("the base has no PARAMS/ibparams.inf")?;
+    if before_algorithms(&found) {
+        return Ok(BaseAlgorithm {
+            algorithm: Algorithm::Sha1,
+            set: false,
+        });
+    }
     v8users::rehash::base_algorithm(&found)
+        .map(|algorithm| BaseAlgorithm {
+            algorithm,
+            set: true,
+        })
         .map_err(|_| "field 22 of ibparams.inf is not an algorithm the replica knows")
+}
+
+fn before_algorithms(ibparams: &[u8]) -> bool {
+    let Some(tree) = std::str::from_utf8(ibparams)
+        .ok()
+        .map(|t| t.strip_prefix('\u{feff}').unwrap_or(t))
+        .and_then(|t| brace::parse(t).ok())
+    else {
+        return false;
+    };
+    tree.as_list()
+        .is_some_and(|f| f.len() <= 22 && f.first().and_then(brace::Node::as_u32) == Some(20))
 }
 
 fn refresh(entry: &mut Entry, data: &UserData) -> Result<(), RehashError> {
@@ -398,6 +426,7 @@ impl UserDirectory {
                 unsafe_operation_protection: card.unsafe_operation_protection,
                 no_email: card.email.is_empty(),
                 no_language: unset(&card.language),
+                language: brace::Guid::parse(&card.language).filter(|g| !g.is_nil()),
                 no_interface: unset(&card.default_interface),
                 no_password_policy: card.password_policy.is_empty(),
                 no_os_user: card.os_user.is_empty(),
@@ -407,14 +436,13 @@ impl UserDirectory {
                 second_factor: data.second_factor(),
                 password_set_utc: data.password_changed_utc(),
             };
-            let secrets = (algorithm == Algorithm::Sha1
-                && matches!(base_algorithm(&read), Ok(Algorithm::Sha1)))
-            .then(|| data.internal_text())
-            .flatten()
-            .map(|text| appobj::UserSecrets {
-                text: Arc::new(text),
-                stored_password: data.stored_password().into(),
-            });
+            let secrets =
+                (base_algorithm(&read).is_ok_and(|b| b.algorithm == algorithm)).then(|| {
+                    appobj::UserSecrets {
+                        text: data.internal_text().map(Arc::new),
+                        stored_password: data.stored_password().into(),
+                    }
+                });
             let entry = Entry {
                 user: SessionUser {
                     uuid: physical_id,
@@ -497,6 +525,29 @@ impl UserDirectory {
         })
     }
 
+    pub fn stored_password_of(&self) -> appobj::StoredPasswordOf {
+        let base = self.base_algorithm();
+        Arc::new(move |password, upper, algorithm| {
+            let algorithm = match algorithm {
+                None => base?,
+                Some(code) => Algorithm::from_code(u32::from(code))?,
+            };
+            let salt = if algorithm == Algorithm::Sha1 {
+                String::new()
+            } else {
+                let mut salt = [0u8; 32];
+                rand::fill(&mut salt[..]);
+                v8users::password::salt_text(&salt)
+            };
+            let hash = |text| v8users::password::stored_hash(algorithm, text, &salt);
+            let (plain, upper) = (hash(password), hash(upper));
+            Some(match algorithm {
+                Algorithm::Sha1 => format!("{plain},{upper}"),
+                _ => format!("{plain},{upper},{},{salt}", algorithm.code()),
+            })
+        })
+    }
+
     pub fn authenticate(
         &self,
         credentials: Option<Credentials<'_>>,
@@ -541,7 +592,7 @@ impl UserDirectory {
     }
 
     pub fn base_algorithm(&self) -> Option<Algorithm> {
-        self.base_algorithm.ok()
+        self.base_algorithm.ok().map(|b| b.algorithm)
     }
 
     pub fn rehash_after_login(
@@ -605,7 +656,15 @@ impl UserDirectory {
             if password.is_empty() {
                 return Ok(None);
             }
-            let base = self.base_algorithm.map_err(RehashError::Base)?;
+            let BaseAlgorithm {
+                algorithm: base,
+                set,
+            } = self.base_algorithm.map_err(RehashError::Base)?;
+            if !set && entry.algorithm != base {
+                return Err(RehashError::Base(
+                    "the base keeps no setting of the password algorithm",
+                ));
+            }
             Ok((entry.algorithm != base).then(|| {
                 (
                     base,

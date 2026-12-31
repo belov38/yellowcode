@@ -1576,13 +1576,102 @@ pub(crate) fn navigation_goto_commands(
     cfg: &Configuration,
     o: &MdObject,
     cmd_denied: &std::collections::HashSet<brace::Guid>,
-) -> Vec<(String, String, AutoItem)> {
-    param_commands(cfg, o, "", "FormNavigationPanelGoTo", cmd_denied)
+    entries: &[AddedCommand],
+) -> Vec<(String, String, String, AutoItem)> {
+    param_commands(cfg, o, "", GO_TO, cmd_denied)
         .into_iter()
+        .filter(|c| {
+            auto_entry_group(entries, &c.cmd_ref).is_none_or(|g| g.is_empty() || g == GO_TO)
+        })
+        .chain(
+            navigation_pool(cfg, o, GO_TO, cmd_denied, entries)
+                .into_iter()
+                .filter(|c| auto_entry_group(entries, &c.cmd_ref) == Some(GO_TO)),
+        )
         .map(|c| {
             let mut item = c.item;
             item.name.push_str("Navigator");
-            (item.title.clone(), c.comp_id, item)
+            (c.cmd_ref, item.title.clone(), c.comp_id, item)
+        })
+        .collect()
+}
+
+pub(crate) fn goto_by_entries(
+    mut rest: Vec<(String, AutoItem)>,
+    entries: &[AddedCommand],
+) -> Vec<AutoItem> {
+    let mut placed: std::collections::BTreeMap<usize, &AddedCommand> = Default::default();
+    for a in entries.iter().filter(|a| a.group == GO_TO) {
+        if let Some(lost) = placed.insert(a.index, a) {
+            rest.retain(|(cmd_ref, _)| *cmd_ref != lost.command);
+        }
+    }
+    let mut ordered = Vec::with_capacity(rest.len());
+    for a in placed.values() {
+        if let Some(at) = rest.iter().position(|(cmd_ref, _)| *cmd_ref == a.command) {
+            ordered.push(rest.remove(at).1);
+        }
+    }
+    ordered.extend(rest.into_iter().map(|(_, item)| item));
+    ordered
+}
+
+const GO_TO: &str = "FormNavigationPanelGoTo";
+
+const NAVIGATION_GROUPS: [&str; 3] = [
+    "FormNavigationPanelImportant",
+    GO_TO,
+    "FormNavigationPanelSeeAlso",
+];
+
+fn navigation_pool(
+    cfg: &Configuration,
+    o: &MdObject,
+    group_key: &str,
+    cmd_denied: &std::collections::HashSet<brace::Guid>,
+    entries: &[AddedCommand],
+) -> Vec<ParamCmd> {
+    if !entries.iter().any(|a| a.auto && a.group == group_key) {
+        return Vec::new();
+    }
+    let configured = (cfg.objects.iter())
+        .filter(|g| g.kind == MdKind::CommandGroup)
+        .filter(
+            |g| matches!(g.prop("Category"), Some(Value::Text(c)) if c == "FormNavigationPanel"),
+        )
+        .map(|g| format!("CommandGroup.{}", g.name));
+    NAVIGATION_GROUPS
+        .iter()
+        .map(|g| g.to_string())
+        .chain(configured)
+        .filter(|g| g != group_key)
+        .flat_map(|g| param_commands(cfg, o, "", &g, cmd_denied))
+        .collect()
+}
+
+pub(crate) fn navigator_buttons(
+    cfg: &Configuration,
+    ref_obj: Option<&MdObject>,
+    group_key: &str,
+    cmd_denied: &std::collections::HashSet<brace::Guid>,
+    entries: &[AddedCommand],
+    decorate: &dyn Fn(&mut AutoItem, &str),
+) -> Vec<AutoItem> {
+    let Some(o) = ref_obj else {
+        return Vec::new();
+    };
+    let pool = navigation_pool(cfg, o, group_key, cmd_denied, entries);
+    let rest = param_commands(cfg, o, "", group_key, cmd_denied);
+    by_form_entries(rest, &pool, entries, group_key)
+        .into_iter()
+        .map(|c| {
+            let mut b = c.item;
+            b.name.push_str("Navigator");
+            b.command = Some(c.comp_id);
+            b.title = String::new();
+            b.auto_cmds = true;
+            decorate(&mut b, &c.cmd_ref);
+            b
         })
         .collect()
 }
@@ -1591,6 +1680,7 @@ pub(crate) fn navigator_cfg_groups(
     cfg: &Configuration,
     ref_obj: Option<&MdObject>,
     cmd_denied: &std::collections::HashSet<brace::Guid>,
+    entries: &[AddedCommand],
     decorate: &dyn Fn(&mut AutoItem, &str),
 ) -> Vec<AutoItem> {
     let mut out = Vec::new();
@@ -1599,20 +1689,7 @@ pub(crate) fn navigator_cfg_groups(
             && matches!(g.prop("Category"), Some(Value::Text(c)) if c == "FormNavigationPanel")
     }) {
         let key = format!("CommandGroup.{}", g.name);
-        let children = ref_obj
-            .map(|o| param_commands(cfg, o, "", &key, cmd_denied))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| {
-                let mut b = c.item;
-                b.name.push_str("Navigator");
-                b.command = Some(c.comp_id);
-                b.title = String::new();
-                b.auto_cmds = true;
-                decorate(&mut b, &c.cmd_ref);
-                b
-            })
-            .collect();
+        let children = navigator_buttons(cfg, ref_obj, &key, cmd_denied, entries, decorate);
         let mut menu = AutoItem::group(
             format!("{}Navigator", g.name),
             "Popup",

@@ -55,7 +55,11 @@ pub(super) fn of_totals(info: &TableInfo, def: &ObjDef) -> Result<Option<Vec<usi
     Ok(Some(out))
 }
 
-pub(crate) fn no_strings(app: &Application, def: &ObjDef) -> Result<(), HostError> {
+pub(crate) fn no_strings(
+    app: &Application,
+    def: &ObjDef,
+    aggregates: bool,
+) -> Result<(), HostError> {
     let Some(table) =
         service(app, def, role::TOTALS).or_else(|| service(app, def, role::TURNOVERS))
     else {
@@ -76,8 +80,10 @@ pub(crate) fn no_strings(app: &Application, def: &ObjDef) -> Result<(), HostErro
                 .and_then(|id| info.field(id))
                 .and_then(|f| info.columns.get(f.columns.clone()));
         let string = columns.is_some_and(|c| {
-            c.iter()
-                .any(|c| matches!(c.ty, ColType::NC(_) | ColType::NVC(_) | ColType::NT))
+            c.iter().any(|c| {
+                matches!(c.ty, ColType::NC(_) | ColType::NT)
+                    || aggregates && matches!(c.ty, ColType::NVC(_))
+            })
         });
         if string && !hashed.contains(&n) {
             return Err(refusal(

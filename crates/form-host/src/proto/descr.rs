@@ -25,7 +25,7 @@ pub(crate) const PICTURE: &str = "e6f51714-91cb-4dce-94fe-90ae3e3e1ad1";
 const COLOR: &str = "9cd510c7-abfc-11d4-9434-004095e12fc7";
 pub(crate) const UUID: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
 const CATALOG_M12: &str = UUID;
-const VALUE_STORAGE: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
+pub(crate) const VALUE_STORAGE: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
 const BINARY_DATA: &str = "87126200-3e98-44e0-b931-ccb1d7edc497";
 pub(crate) const UNDEFINED_UUID: &str = "ee8d3e7c-f930-4a76-8aad-4ff9083a6ea6";
 const ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
@@ -808,6 +808,99 @@ fn qualified(
     ty
 }
 
+pub(crate) fn parameter_type(
+    cfg: &Configuration,
+    text: &str,
+    name: &str,
+    ty: Option<&form_model::TypeDesc>,
+) -> Result<(String, FieldType), DescrError> {
+    let mut own = FieldType::default();
+    if let Some(ty) = ty.filter(|t| !t.types.is_empty()) {
+        let qualifiers = crate::open::field_qualifiers(text);
+        own = qualified(form_type(cfg, ty)?, &qualifiers, &format!("?{name}"));
+    }
+    let mut described = own.clone();
+    described.length = described.length.filter(|l| *l != 10);
+    let types = ty.map_or(&[][..], |t| t.types.as_slice());
+    let set = |q: &String| is_general_set(q) || md_type_set_target(cfg, q).is_some();
+    if types.iter().any(set) {
+        described.ids = (types.iter())
+            .map(|q| direct_qname_uuid(cfg, q))
+            .collect::<Result<_, _>>()?;
+        finalize_ids(&mut described.ids);
+        let names = |q: &str| types.iter().any(|t| t == q);
+        if !names("xs:string") {
+            (described.length, described.fixed_length) = (None, false);
+        }
+        if !names("xs:decimal") {
+            described.number = None;
+        }
+        if !names("xs:dateTime") {
+            described.date = None;
+        }
+        if !names("xs:base64Binary") {
+            described.binary = None;
+        }
+        own.ids.clear();
+    }
+    let mut out = String::new();
+    type_element(&mut out, &described);
+    Ok((out, own))
+}
+
+pub(crate) fn is_general_set(q: &str) -> bool {
+    general_type_set_spec(q).is_some()
+}
+
+pub(crate) fn only_type_of_set(cfg: &Configuration, q: &str) -> Option<String> {
+    let (_, prefix) = general_type_set_spec(q)?;
+    let mut types = (cfg.index.types.iter()).filter(|(_, n)| match prefix {
+        Some(prefix) => n.starts_with(prefix),
+        None => n
+            .split_once('.')
+            .is_some_and(|(kind, _)| kind.ends_with("Ref")),
+    });
+    let (_, only) = types.next()?;
+    types.next().is_none().then(|| format!("cfg:{only}"))
+}
+
+pub(crate) fn is_single_type(cfg: &Configuration, ty: Option<&form_model::TypeDesc>) -> bool {
+    ty.is_some_and(|t| match t.types.as_slice() {
+        [q] => !is_general_set(q) && md_type_set_target(cfg, q).is_none(),
+        _ => false,
+    })
+}
+
+pub(crate) fn parameter_accepts(
+    cfg: &Configuration,
+    ty: Option<&form_model::TypeDesc>,
+    q: &str,
+) -> bool {
+    fn one(cfg: &Configuration, declared: &str, q: &str, depth: usize) -> bool {
+        if declared == q {
+            return true;
+        }
+        if let Some((_, prefix)) = general_type_set_spec(declared) {
+            let applied = q.strip_prefix("cfg:").unwrap_or_default();
+            return match prefix {
+                Some(prefix) => applied.starts_with(prefix),
+                None => applied
+                    .split_once('.')
+                    .is_some_and(|(kind, _)| kind.ends_with("Ref")),
+            };
+        }
+        if let Some((_, inner)) = md_type_set_target(cfg, declared) {
+            return depth < 8
+                && inner.is_some_and(|t| {
+                    (t.types.iter()).any(|t| one(cfg, &t.name.to_string(), q, depth + 1))
+                });
+        }
+        let local = |q: &str| q.split_once(':').map(|(_, n)| n.to_string());
+        !declared.starts_with("cfg:") && !q.starts_with("cfg:") && local(declared) == local(q)
+    }
+    ty.is_none_or(|t| t.types.is_empty() || t.types.iter().any(|d| one(cfg, d, q, 0)))
+}
+
 fn form_type(cfg: &Configuration, t: &form_model::TypeDesc) -> Result<FieldType, DescrError> {
     if let [single] = t.types.as_slice()
         && single.starts_with("cfg:DefinedType.")
@@ -1235,6 +1328,16 @@ fn object_structure(
                     "Наименование",
                     false,
                     FieldType::string(descr),
+                ));
+            }
+            if bool_prop(o, "Hierarchical") {
+                fields.push(std_field("-6", "Parent", "Родитель", false, own_ref()?));
+                fields.push(std_field(
+                    "-7",
+                    "IsFolder",
+                    "ЭтоГруппа",
+                    true,
+                    FieldType::of(&[BOOLEAN]),
                 ));
             }
             fields.push(std_field(
@@ -2156,9 +2259,9 @@ fn added_columns(
     Ok(())
 }
 
-fn not_always_used(text: &str, attr: &str, path: &str, d: &mut Descr) {
+pub(crate) fn fields_out_of_data(text: &str, attr: &str) -> Vec<String> {
     let Ok(doc) = xml_tree::parse(text) else {
-        return;
+        return Vec::new();
     };
     let named = |n: roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
     let table_data = |table: &str| {
@@ -2177,30 +2280,37 @@ fn not_always_used(text: &str, attr: &str, path: &str, d: &mut Descr) {
         .find(|n| named(*n, "Attribute") && n.attribute("name") == Some(attr))
         .and_then(|a| a.children().find(|c| named(*c, "UseAlways")))
     else {
-        return;
+        return Vec::new();
     };
-    for field in list.children().filter(|c| named(*c, "Field")) {
-        let Some(field) = field.text().map(str::trim) else {
-            continue;
-        };
-        let elsewhere = doc.descendants().any(|n| {
-            n.is_element()
-                && n.parent() != Some(list)
-                && n.text().map(str::trim).is_some_and(|t| {
-                    covers(t, field)
-                        || t.strip_prefix("Items.")
-                            .and_then(|t| t.split_once(".CurrentData."))
-                            .and_then(|(table, column)| {
-                                Some(format!("{}.{column}", table_data(table)?))
-                            })
-                            .is_some_and(|t| covers(&t, field))
-                })
-        });
+    list.children()
+        .filter(|c| named(*c, "Field"))
+        .filter_map(|c| c.text().map(str::trim))
+        .filter(|field| {
+            !doc.descendants().any(|n| {
+                n.is_element()
+                    && n.parent() != Some(list)
+                    && n.text().map(str::trim).is_some_and(|t| {
+                        covers(t, field)
+                            || t.strip_prefix("Items.")
+                                .and_then(|t| t.split_once(".CurrentData."))
+                                .and_then(|(table, column)| {
+                                    Some(format!("{}.{column}", table_data(table)?))
+                                })
+                                .is_some_and(|t| covers(&t, field))
+                    })
+            })
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn not_always_used(text: &str, attr: &str, path: &str, d: &mut Descr) {
+    for field in fields_out_of_data(text, attr) {
         let always = matches!(
             field.split('.').collect::<Vec<_>>().as_slice(),
             [_, "Ref" | "Date" | "DeletionMark" | "Posted"]
         );
-        if elsewhere || always {
+        if always {
             continue;
         }
         let parts: Vec<&str> = field.split('.').collect();

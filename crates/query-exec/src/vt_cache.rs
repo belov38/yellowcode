@@ -517,7 +517,7 @@ fn own(e: &mut PExpr) -> bool {
         PExpr::Neg(x) | PExpr::Not(x) => own(x),
         PExpr::Arith { first, steps, .. } => own(first) && steps.iter_mut().all(|(_, x, _)| own(x)),
         PExpr::And(v) | PExpr::Or(v) => v.iter_mut().all(own),
-        PExpr::Compare(_, a, b) => own(a) && own(b),
+        PExpr::Compare(_, a, b) | PExpr::CompareKept(_, _, a, b) => own(a) && own(b),
         PExpr::PointInTime { date, reference } => own(date) && own(reference),
         PExpr::InList { l, rhs, .. } => l.iter_mut().all(own) && rhs.iter_mut().all(own),
         PExpr::Between { l, lo, hi, .. } => own(l) && own(lo) && own(hi),

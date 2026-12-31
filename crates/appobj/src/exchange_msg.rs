@@ -241,6 +241,7 @@ fn in_level(
     match logged {
         Ok(()) => txn.commit(app).map(drop).map_err(|e| e.call_error(ex)),
         Err(e) => {
+            txn.note_failure(ex, &e);
             let _ = txn.rollback(app);
             Err(e)
         }

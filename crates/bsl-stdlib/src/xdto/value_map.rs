@@ -784,7 +784,7 @@ impl XdtoCtx {
         if !matches!(self.factory.model.type_def(&ty), Some(TypeDef::Value(_))) {
             return Err(self.mismatch(ex));
         }
-        let lexical = ev.name_en();
+        let lexical = enum_text(ev);
         if lexical.is_empty() {
             return Err(self.mismatch(ex));
         }
@@ -1043,11 +1043,88 @@ pub(crate) fn type_qname(ex: &Execution, t: TypeId) -> QName {
     }
 }
 
-const ENUM_XDTO_OVERRIDES: &[(&str, &str, &str)] = &[(
-    "ScrollBarUse",
+const ENUM_XDTO_OVERRIDES: &[(&str, &str, &str)] = &[
+    (
+        "ScrollBarUse",
+        "http://v8.1c.ru/8.2/managed-application/logform",
+        "TableScrollBarUse",
+    ),
+    (
+        "FormWindowOpeningMode",
+        "http://v8.1c.ru/8.2/managed-application/logform",
+        "OnFormWindowOpenLockMode",
+    ),
+    (
+        "ChartBoundaryDetectionMethod",
+        "http://v8.1c.ru/8.2/data/chart",
+        "ChartBoundaryDetectionMethod",
+    ),
+    (
+        "FileDragMode",
+        "http://v8.1c.ru/8.2/managed-application/logform",
+        "FileDragMode",
+    ),
+    (
+        "PictureSize",
+        "http://v8.1c.ru/8.2/data/spreadsheet",
+        "PictureSize",
+    ),
+];
+
+const ENUM_XDTO_TEXTS: &[(&str, &str, &str)] = &[
+    ("ChartLabelLocation", "TopLeft", "LeftTop"),
+    ("ChartLabelLocation", "BottomLeft", "LeftBottom"),
+    ("ChartLabelLocation", "TopRight", "RightTop"),
+    ("ChartLabelLocation", "BottomRight", "RightBottom"),
+    (
+        "ChartLabelLocation",
+        "TopAndLeftSpecified",
+        "LeftAndTopSpecified",
+    ),
+    ("ChartValueEditState", "Finished", "Completed"),
+    ("ChartValueEditState", "NotFinished", "InProgress"),
+    ("FormWindowOpeningMode", "LockOwnerWindow", "LockOwner"),
+    ("FormWindowOpeningMode", "Independent", "DontBlock"),
+    ("FormWindowOpeningMode", "Авто", "Auto"),
+    (
+        "MobileApplicationFunctionalities",
+        "АвтоматическаяОтправкаSMS",
+        "AutoSendSMS",
+    ),
+    ("PivotChartScaleKeeping", "ValuesCount", "ValueCount"),
+    ("PostingModeUse", "Запрашивать", "Ask"),
+    (
+        "SpreadsheetDocumentCellHighlightMode",
+        "DontHiglight",
+        "DontHighlight",
+    ),
+    (
+        "SpreadsheetDocumentDrawingType",
+        "ЭлементУправления",
+        "Control",
+    ),
+    (
+        "StandardGlobalSearchType",
+        "AllFunctions",
+        "FunctionsForTechnicalSpecialist",
+    ),
+    ("StandardGlobalSearchType", "FunctionMenu", "FunctionsMenu"),
+];
+
+const ENUM_XDTO_READ: &[(&str, &str, &str)] = &[(
     "http://v8.1c.ru/8.2/managed-application/logform",
-    "TableScrollBarUse",
+    "FormWindowOpeningMode",
+    "FormWindowOpeningMode",
 )];
+
+fn enum_text(ev: &crate::enums::EnumValue) -> &'static str {
+    let of = catalog().type_info(ev.type_idx()).name_en.as_str();
+    let (ru, en) = (ev.name_ru(), ev.name_en());
+    ENUM_XDTO_TEXTS
+        .iter()
+        .find(|(e, n, _)| *e == of && (*n == en || *n == ru))
+        .map_or(en, |(_, _, text)| text)
+}
 
 struct EnumXdtoMaps {
     by_type: HashMap<u16, QName>,
@@ -1155,12 +1232,28 @@ fn enum_xdto_maps() -> &'static EnumXdtoMaps {
                 by_name.entry(q).or_insert(idx);
             }
         }
+        for (ns, name, of) in ENUM_XDTO_READ {
+            if let Some(idx) = catalog().find_type(of) {
+                by_name.entry(QName::new(ns, name)).or_insert(idx);
+            }
+        }
         EnumXdtoMaps { by_type, by_name }
     })
 }
 
 fn enum_xdto_type(idx: TypeIdx) -> Option<QName> {
     enum_xdto_maps().by_type.get(&idx.0).cloned()
+}
+
+pub(crate) fn system_enum_xdto(v: &Value) -> Option<(String, String, &'static str)> {
+    let e = crate::enums::as_enum_value(v)?;
+    let q = enum_xdto_type(e.type_idx())?;
+    let text = enum_text(e);
+    let Some(TypeDef::Value(ty)) = bsl_lib::xdto::platform_model().type_def(&q) else {
+        return None;
+    };
+    (text != e.name_en() || ty.facets.enumeration.iter().any(|f| *f == text))
+        .then(|| (q.ns.to_string(), q.name.to_string(), text))
 }
 
 fn enum_type_by_xdto() -> &'static HashMap<QName, TypeIdx> {
@@ -1178,7 +1271,16 @@ pub(crate) fn expected_type_qname(ex: &Execution, m: &Model, t: TypeId) -> QName
 }
 
 fn enum_from_lexical(idx: TypeIdx, text: &str) -> Option<Value> {
-    crate::enums::enum_value(idx, text).or_else(|| crate::enums::client_enum_value(idx, text))
+    let named = |name: &str| {
+        crate::enums::enum_value(idx, name).or_else(|| crate::enums::client_enum_value(idx, name))
+    };
+    named(text).or_else(|| {
+        let of = catalog().type_info(idx).name_en.as_str();
+        let (_, name, _) = ENUM_XDTO_TEXTS
+            .iter()
+            .find(|(e, _, x)| *e == of && *x == text)?;
+        named(name)
+    })
 }
 
 pub(crate) fn is_mapped_enum(m: &Model, q: &QName) -> bool {
@@ -1191,7 +1293,7 @@ pub(crate) fn enum_xml_string(m: &Model, v: &Value) -> Option<&'static str> {
     if !matches!(m.type_def(&ty), Some(TypeDef::Value(_))) {
         return None;
     }
-    let name = ev.name_en();
+    let name = enum_text(ev);
     (!name.is_empty()).then_some(name)
 }
 

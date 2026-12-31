@@ -126,6 +126,24 @@ fn names_field(word: &str, field: &str) -> bool {
 }
 
 impl ClosedFields {
+    pub(crate) fn without(&self, other: impl Fn(&str) -> bool) -> Self {
+        if self.0.iter().any(|n| other(n)) {
+            Self::of(self.0.iter().filter(|n| !other(n)).cloned().collect())
+        } else {
+            self.clone()
+        }
+    }
+
+    pub(crate) fn and(&self, other: &Self) -> Self {
+        if other.0.is_empty() {
+            return self.clone();
+        }
+        if self.0.is_empty() {
+            return other.clone();
+        }
+        Self::of(self.0.union(&other.0).cloned().collect())
+    }
+
     pub(crate) fn of(names: BTreeSet<String>) -> ClosedFields {
         ClosedFields(names.into())
     }
@@ -811,6 +829,7 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
     let columns = field_imode.clone();
     let tables = table_paths(root);
     let eval_path = |ex: &mut bsl_vm::Execution, path: &str| -> (bool, bool, bool) {
+        let path = &super::elements::path_without_items(path);
         if let Some(column) = current_row_path(&tables, path) {
             let (view, _, _) = eval_data_path(app, cfg, ex, &attrs, &column, view_r, edit_r);
             let closed = column_mode(&columns, &column) == Some(FieldIMode::None);
@@ -1337,7 +1356,8 @@ fn walk_items<F>(
                     .and_then(|c| c.text())
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
-                    && !eval_path(ex, dp).0
+                    && (!eval_path(ex, dp).0
+                        || of_total(dp).is_some_and(|column| !eval_path(ex, &column).0))
                 {
                     out.cleared_aux_paths
                         .insert((name.to_string(), aux.to_string()));
@@ -1352,6 +1372,12 @@ fn walk_items<F>(
             walk_items(app, cfg, ex, cmi_roles, ch, eval_path, out);
         }
     }
+}
+
+fn of_total(path: &str) -> Option<String> {
+    let (head, last) = path.rsplit_once('.')?;
+    let column = last.strip_prefix("Total").filter(|c| !c.is_empty())?;
+    Some(format!("{head}.{column}"))
 }
 
 fn user_visibility(

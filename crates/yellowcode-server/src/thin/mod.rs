@@ -13,6 +13,7 @@ mod history;
 mod model;
 mod panels;
 mod pictures;
+mod predefined;
 mod raised;
 mod sections;
 mod styles;
@@ -32,7 +33,7 @@ use crate::process::{NativeContext, ProcessError, RuntimeProcess, SessionHandle,
 use crate::service::{RequestData, ResponseData};
 use crate::users::{Credentials, LoginRecord};
 use rand::{TryRngCore, rngs::OsRng};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -242,7 +243,12 @@ fn split_url_refs(body: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
 }
 
 fn desktop_answer(desktop: &str) -> String {
-    let rest = desktop.strip_prefix("<desktop").unwrap_or(desktop);
+    let core = "xmlns=\"http://v8.1c.ru/8.2/managed-application/core\"";
+    let rest = desktop
+        .strip_prefix("<desktop")
+        .unwrap_or(desktop)
+        .replace("<left ", &format!("<left {core} "))
+        .replace("<right ", &format!("<right {core} "));
     format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
@@ -677,7 +683,8 @@ impl ThinServer {
             && req.path.starts_with("/e1csys/")
             && req.path != "/e1csys/cn");
         let Some(id) = named_seance(req).filter(|_| !free) else {
-            if !free && self.process.has_users() {
+            let nothing = (req.method.as_str(), req.path.as_str()) == ("GET", "/e1cib/misc/values");
+            if !free && !nothing && self.process.has_users() {
                 return refused(&format!(
                     "запрос {} {} без сеанса в базе с пользователями",
                     req.method, req.path
@@ -912,7 +919,7 @@ impl ThinServer {
             {
                 self.type_client_misc_info(m, p, live)
             }
-            ("GET", "/e1cib/misc/values") => self.predefined_value(req),
+            ("GET", "/e1cib/misc/values") => self.predefined_value(req, live),
             ("POST", "/e1cib/misc") if cmd == Some("refs") => match live {
                 Some(l) => self.refs(req, l.handle),
                 None => refused("представления ссылок вне сеанса"),
@@ -1138,6 +1145,15 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 match live {
                     Some(l) => self.forms(req, l),
                     None => refused(&format!("формы вне сеанса ({m} {p})")),
+                }
+            }
+            ("POST", _)
+                if live.is_some()
+                    && form_host::proto::host::FormSession::carries_data(&req.body) =>
+            {
+                match live {
+                    Some(l) => self.forms(req, l),
+                    None => refused("формы вне сеанса"),
                 }
             }
             (m, p) => refused(&format!(
@@ -3886,6 +3902,11 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             let set = match o.kind {
                 md_model::MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
                 md_model::MdKind::ChartOfAccounts => "ChartOfAccountsRef",
+                md_model::MdKind::ChartOfCalculationTypes => "ChartOfCalculationTypesRef",
+                md_model::MdKind::ExchangePlan => "ExchangePlanRef",
+                md_model::MdKind::BusinessProcess => "BusinessProcessRef",
+                md_model::MdKind::Task => "TaskRef",
+                md_model::MdKind::Enum => "EnumRef",
                 _ => return None,
             };
             o.generated_types
@@ -4268,37 +4289,28 @@ xsi:type=\"xs:string\">{}</response>",
         cached(answer(200, Some(content_type), bytes), "private")
     }
 
-    fn predefined_value(&self, req: &RequestData) -> ResponseData {
-        let name = query(req, "name").unwrap_or_default();
-        let parts: Vec<&str> = name.split('.').collect();
-        let config = &self.process.application().model().config;
-        let found = match parts.as_slice() {
-            ["Перечисление", e, v] => config
-                .of_kind(md_model::MdKind::Enum)
-                .find(|o| o.name == *e)
-                .filter(|o| {
-                    o.children
-                        .iter()
-                        .any(|c| c.tag == md_model::ChildTag::EnumValue && c.name == *v)
-                })
-                .map(|o| (format!("cfg:EnumRef.{}", o.name), (*v).to_string())),
-            _ => None,
+    fn predefined_value(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
+        let Some(name) = query(req, "name") else {
+            return exception(
+                400,
+                &format!(
+                    "HTTP: Bad request\n{}",
+                    texts::request_failed(&req.method, &req.path)
+                ),
+            );
         };
-        let Some((ty, value)) = found else {
-            return refused(&format!("значение {name} (misc/values)"));
+        let Some(live) = live else {
+            return predefined::answer(name, predefined::Found::Nothing);
         };
-        let mut body = String::from(
-            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
-xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
-xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
-        );
-        body.push_str(&format!(
-            "<value name=\"{}\"><value xsi:type=\"{}\">{}</value></value></response>",
-            esc(name),
-            esc(&ty),
-            esc(&value)
-        ));
-        cached(xml(body), "private")
+        let found = self
+            .process
+            .client_call(&self.context(), live.handle, |app, ex| {
+                predefined::find(ex, &app.model().config, name)
+            });
+        match found {
+            Ok(found) => predefined::answer(name, found),
+            Err(e) => exception(e.status(), &e.to_string()),
+        }
     }
 
     fn refs(&self, req: &RequestData, handle: SessionHandle) -> ResponseData {
@@ -4330,19 +4342,23 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             Ok(g) => g,
             Err(e) => return exception(400, &e.to_string()),
         };
-        let mut named = Vec::with_capacity(groups.len());
-        for (clsid, ids) in &groups {
-            match self
-                .model
-                .ref_types
-                .get(&clsid.to_string())
-                .cloned()
-                .or_else(|| self.presented_ref_type(&clsid.to_string()))
+        let mut sorted: BTreeMap<String, (_, BTreeMap<String, _>)> = BTreeMap::new();
+        for (clsid, ids) in groups {
+            (sorted.entry(clsid.to_string()))
+                .or_insert_with(|| (clsid, BTreeMap::new()))
+                .1
+                .extend(ids.into_iter().map(|id| (id.to_string(), id)));
+        }
+        let mut named = Vec::with_capacity(sorted.len());
+        for (text, (clsid, ids)) in sorted {
+            match (self.model.ref_types.get(&text).cloned())
+                .or_else(|| self.presented_ref_type(&text))
             {
-                Some(name) => named.push((*clsid, name, ids.clone())),
+                Some(name) => named.push((clsid, name, ids)),
                 None => return refused(&format!("представление ссылки типа {clsid}")),
             }
         }
+        use appobj::present::ForClient;
         let result = self.process.client_call(&self.context(), handle, |_, ex| {
             let mut out = Vec::with_capacity(named.len());
             for (clsid, name, ids) in &named {
@@ -4350,18 +4366,19 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     return Ok(Err(format!("представление ссылки типа {name}")));
                 };
                 let mut refs = Vec::with_capacity(ids.len());
-                for id in ids {
-                    let r = bsl_stdlib::from_xml_string(ex, t, &id.to_string())?;
-                    let object = ex.call_method(&r, "ПолучитьОбъект", &mut [], true)?;
-                    let text = ex.present(&r)?.to_string_lossy();
-                    refs.push((
-                        *id,
-                        if matches!(object, bsl_vm::Value::Undefined) {
-                            w::Presentation::NotFound(text)
-                        } else {
-                            w::Presentation::Valid(text)
-                        },
-                    ));
+                for (text, id) in ids {
+                    if name.starts_with("EnumRef.") {
+                        refs.push((*id, w::Presentation::NotFound(String::new())));
+                        continue;
+                    }
+                    let r = bsl_stdlib::from_xml_string(ex, t, text)?;
+                    let shown = match appobj::present::for_client(ex, &r)? {
+                        ForClient::Missing(text) => {
+                            w::Presentation::NotFound(text.to_string_lossy())
+                        }
+                        ForClient::Object(text) => w::Presentation::Valid(text.to_string_lossy()),
+                    };
+                    refs.push((*id, shown));
                 }
                 out.push((*clsid, refs));
             }

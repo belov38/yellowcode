@@ -133,11 +133,22 @@ fn writer_closed() {
     WRITERS.with(|w| w.set(w.get().saturating_sub(1)));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Write,
+    Form,
+    FormByCode,
+    Script,
+}
+
 #[derive(Default)]
 pub struct CallTxn {
     depth: Cell<u32>,
-    explicit: RefCell<Vec<bool>>,
+    platform: Cell<bool>,
+    levels: RefCell<Vec<Level>>,
     poisoned: Cell<bool>,
+    first_error: RefCell<Option<String>>,
+    undone: RefCell<Option<String>>,
     id: Cell<u64>,
     last_id: Cell<u64>,
     rolled_back: RefCell<Vec<(u64, u64)>>,
@@ -148,7 +159,7 @@ pub struct CallTxn {
     control: Cell<Option<LockControl>>,
     refused_commit: RefCell<Option<String>>,
     options_changed: Cell<bool>,
-    option_keys: RefCell<Vec<Vec<ibschema::values::Uuid16>>>,
+    option_keys: RefCell<Vec<crate::fo_version::Written>>,
     serial: Cell<u64>,
     log: RefCell<Option<TxnLog>>,
     log_serial: Cell<u64>,
@@ -259,6 +270,7 @@ impl CallTxn {
             self.last_id.set(id);
             self.id.set(id);
             self.poisoned.set(false);
+            self.first_error.borrow_mut().take();
             self.serial.set(
                 SERIALS
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -276,7 +288,7 @@ impl CallTxn {
             }
         }
         self.depth.set(depth.saturating_add(1));
-        self.explicit.borrow_mut().push(false);
+        self.levels.borrow_mut().push(Level::Write);
     }
 
     pub(crate) fn begin_unlogged(&self) {
@@ -306,13 +318,41 @@ impl CallTxn {
 
     pub fn begin_explicit(&self, control: Option<LockControl>) {
         self.begin_with(control);
-        if let Some(top) = self.explicit.borrow_mut().last_mut() {
-            *top = true;
+        self.name_level(Level::Script);
+    }
+
+    pub(crate) fn begin_form(&self, by_client: bool) {
+        self.begin();
+        self.name_level(if by_client {
+            Level::Form
+        } else {
+            Level::FormByCode
+        });
+    }
+
+    fn name_level(&self, level: Level) {
+        if let Some(top) = self.levels.borrow_mut().last_mut() {
+            *top = level;
         }
     }
 
     pub fn innermost_explicit(&self) -> bool {
-        self.depth.get() > 0 && self.explicit.borrow().last() == Some(&true)
+        self.depth.get() > 0
+            && matches!(
+                self.levels.borrow().last(),
+                Some(Level::Script | Level::Form | Level::FormByCode)
+            )
+    }
+
+    pub(crate) fn of_platform(&self) -> bool {
+        let levels = self.levels.borrow();
+        self.depth.get() > 0
+            && !levels.contains(&Level::Script)
+            && (self.platform.get() || levels.contains(&Level::Form))
+    }
+
+    pub(crate) fn set_platform(&self, on: bool) -> bool {
+        self.platform.replace(on)
     }
 
     pub fn control(&self) -> Option<LockControl> {
@@ -357,12 +397,13 @@ impl CallTxn {
         }
         if depth > 1 {
             self.depth.set(depth - 1);
-            self.explicit.borrow_mut().pop();
+            self.levels.borrow_mut().pop();
             return Ok(Commit::Inner);
         }
         let writer = self.take_writer()?;
         let id = self.id.get();
         let poisoned = self.poisoned.get();
+        let first_error = self.first_error.borrow_mut().take();
         let mut refused = self.refused_commit.borrow_mut().take();
         if self.options_changed.get() && refused.is_none() {
             refused = Some("версия функциональных опций не записана".into());
@@ -371,6 +412,11 @@ impl CallTxn {
         if poisoned {
             let wrote = writer.is_some();
             drop(writer);
+            let why = first_error.unwrap_or_else(|| "not noted".to_string());
+            eprintln!(
+                "yellowcode: a transaction with an error in it is rolled back at its commit, the first error: {why}"
+            );
+            self.undone.replace(Some(why));
             self.mark_rolled_back(id);
             self.ended(true);
             if wrote {
@@ -388,6 +434,7 @@ impl CallTxn {
             }
             return Err(TxnError::Unsupported(what));
         }
+        self.undone.take();
         let Some(writer) = writer else {
             self.ended(false);
             return Ok(Commit::Committed);
@@ -426,7 +473,7 @@ impl CallTxn {
         }
         if depth > 1 {
             self.depth.set(depth - 1);
-            self.explicit.borrow_mut().pop();
+            self.levels.borrow_mut().pop();
             self.poisoned.set(true);
             return Ok(Rollback::Inner);
         }
@@ -466,6 +513,31 @@ impl CallTxn {
         }
     }
 
+    pub fn note_error(&self, text: impl FnOnce() -> String) {
+        if self.depth.get() == 0 || self.first_error.borrow().is_some() {
+            return;
+        }
+        let text = text();
+        self.first_error.replace(Some(text));
+    }
+
+    pub fn take_undone(&self) -> Option<String> {
+        self.undone.take()
+    }
+
+    pub(crate) fn note_failure(&self, ex: &mut bsl_vm::Execution, e: &bsl_vm::CallError) {
+        self.note_error(|| crate::errors::told(ex, e));
+    }
+
+    pub fn failure(&self) -> Option<String> {
+        self.poisoned().then(|| {
+            self.first_error
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| "причина не отмечена".to_string())
+        })
+    }
+
     pub fn refuse_commit(&self, what: String) {
         if self.depth.get() == 0 {
             return;
@@ -477,7 +549,7 @@ impl CallTxn {
         }
     }
 
-    pub(crate) fn options_changed_in(&self, key: Vec<ibschema::values::Uuid16>) {
+    pub(crate) fn options_changed_in(&self, key: crate::fo_version::Written) {
         if self.depth.get() > 0 {
             self.options_changed.set(true);
             let mut keys = self.option_keys.borrow_mut();
@@ -487,7 +559,7 @@ impl CallTxn {
         }
     }
 
-    pub(crate) fn option_keys(&self) -> Vec<Vec<ibschema::values::Uuid16>> {
+    pub(crate) fn option_keys(&self) -> Vec<crate::fo_version::Written> {
         self.option_keys.borrow().clone()
     }
 
@@ -553,6 +625,11 @@ impl CallTxn {
         let wrote = writer.is_some();
         drop(writer);
         if open > 0 {
+            if wrote {
+                eprintln!(
+                    "yellowcode: the call ended with a transaction of its code open, what was written in it is rolled back"
+                );
+            }
             self.mark_rolled_back(id);
             self.ended(true);
         } else {
@@ -602,8 +679,9 @@ impl CallTxn {
             *slot = None;
         }
         self.depth.set(0);
-        self.explicit.borrow_mut().clear();
+        self.levels.borrow_mut().clear();
         self.poisoned.set(false);
+        self.first_error.borrow_mut().take();
         self.id.set(0);
         self.control.set(None);
         self.options_changed.set(false);

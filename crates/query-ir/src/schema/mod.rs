@@ -601,6 +601,10 @@ impl QuerySchema {
         })
     }
 
+    pub(crate) fn enumerations_alone(&self, ty: &QType) -> bool {
+        !ty.refs.is_empty() && (ty.refs.iter()).all(|r| self.ref_info(*r).kind == MdKind::Enum)
+    }
+
     pub fn hierarchical_table(&self, r: RefAtom) -> Option<QTableId> {
         let t = self.ref_info(r).table;
         self.table(t)

@@ -130,6 +130,11 @@ pub enum Value {
     },
     ErrorInfo(Option<String>),
     ValueStorage(String),
+    Type(TypeName),
+    TypeDescription {
+        description: crate::tabular::TypeDescription,
+        sets: Vec<TypeName>,
+    },
 }
 
 pub const NS_LOGFORM_EXCEPTION: &str = "http://v8.1c.ru/8.2/managed-application/logformexception";
@@ -162,6 +167,8 @@ pub enum Kind {
     Ui,
     ErrorInfo,
     ValueStorage,
+    Type,
+    TypeDescription,
 }
 
 impl Kind {
@@ -178,6 +185,7 @@ impl Kind {
                 | Kind::Ui
                 | Kind::ErrorInfo
                 | Kind::ValueStorage
+                | Kind::TypeDescription
         )
     }
 }
@@ -205,6 +213,8 @@ impl Value {
             Value::Ui { .. } => Kind::Ui,
             Value::ErrorInfo(_) => Kind::ErrorInfo,
             Value::ValueStorage(_) => Kind::ValueStorage,
+            Value::Type(_) => Kind::Type,
+            Value::TypeDescription { .. } => Kind::TypeDescription,
         }
     }
 
@@ -234,6 +244,8 @@ impl Value {
             Value::Ui { local, .. } => TypeName::new(crate::tabular::NS_UI, local),
             Value::ErrorInfo(_) => TypeName::new(NS_LOGFORM_EXCEPTION, "BSLExceptionValue"),
             Value::ValueStorage(_) => core("ValueStorage"),
+            Value::Type(_) => core("Type"),
+            Value::TypeDescription { .. } => core("TypeDescription"),
         })
     }
 
@@ -248,7 +260,9 @@ impl Value {
             | Value::ValueList(_)
             | Value::Picture(_)
             | Value::Ui { .. }
-            | Value::ErrorInfo(_) => None,
+            | Value::ErrorInfo(_)
+            | Value::Type(_)
+            | Value::TypeDescription { .. } => None,
             Value::Ref(r) => Some(r.uuid().to_string()),
             Value::EnumRef(e) => Some(e.name().to_string()),
             Value::SysEnum(_, name) => Some(name.clone()),
@@ -272,10 +286,13 @@ impl Value {
             | Kind::Picture
             | Kind::Ui
             | Kind::ErrorInfo
-            | Kind::ValueStorage => {
+            | Kind::ValueStorage
+            | Kind::TypeDescription => {
                 return Err(ValueError::NotPrimitive(kind));
             }
-            Kind::Ref | Kind::EnumRef | Kind::SysEnum => return Err(ValueError::NeedsType(kind)),
+            Kind::Ref | Kind::EnumRef | Kind::SysEnum | Kind::Type => {
+                return Err(ValueError::NeedsType(kind));
+            }
             Kind::Undefined => Value::Undefined,
             Kind::Null => Value::Null,
             Kind::Bool => match text {

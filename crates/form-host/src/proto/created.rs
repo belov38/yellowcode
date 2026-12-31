@@ -1684,7 +1684,7 @@ enum FieldLine {
     Org,
     Kind,
     Path,
-    Actions(Vec<(String, String)>),
+    Actions,
     Choice,
     List,
     Data(&'static GroupProp),
@@ -1732,23 +1732,14 @@ fn created_field(
     while k < changes.len() {
         let (p, v) = &changes[k];
         k += 1;
-        if let Some(first) = p.strip_prefix(crate::items::ACTION_CHANGE) {
-            let mut run = vec![(first.to_string(), v.clone())];
-            while let Some((p2, v2)) = changes.get(k) {
-                let Some(e) = p2.strip_prefix(crate::items::ACTION_CHANGE) else {
-                    break;
-                };
-                run.push((e.to_string(), v2.clone()));
+        if p.starts_with(crate::items::ACTION_CHANGE) {
+            while changes
+                .get(k)
+                .is_some_and(|(p2, _)| p2.starts_with(crate::items::ACTION_CHANGE))
+            {
                 k += 1;
             }
-            let run = run
-                .into_iter()
-                .map(|(e, v)| match v {
-                    Value::String(s) => (e, s.to_string_lossy()),
-                    _ => (e, String::new()),
-                })
-                .collect();
-            lines.push(FieldLine::Actions(run));
+            lines.push(FieldLine::Actions);
             continue;
         }
         match p.as_str() {
@@ -2025,9 +2016,9 @@ fn created_field(
                     }
                 }
             }
-            FieldLine::Actions(run) => {
-                let field_events = events_part(run, false);
-                let data_events = events_part(run, true);
+            FieldLine::Actions => {
+                let field_events = events_part(&events, false);
+                let data_events = events_part(&events, true);
                 let data_part = match (clear, data_events.is_empty()) {
                     (true, true) => format!("<{data} clearEvents=\"true\"/>"),
                     (true, false) => {
@@ -3455,6 +3446,7 @@ fn created_group(
         let old = now.iter().position(|(q, _, _)| q.0 == p.0);
         let had = match old {
             Some(k) => Some(now[k].2.clone()),
+            None if p.0 == "Поведение" => Some("Auto".to_string()),
             None => group_default(p),
         };
         if had.as_deref() == Some(text.as_str()) {
@@ -3468,6 +3460,11 @@ fn created_group(
             records.push(Record::Of(p));
         }
         before = Some(prop.as_str());
+    }
+    if let Some(p) = data.iter().find(|p| p.0 == "Поведение")
+        && !now.iter().any(|(q, _, _)| q.0 == p.0)
+    {
+        now.push((p, false, "Auto".to_string()));
     }
     creation(out, it, GROUP_CLASS, id, pid, aid);
     let common = in_order(GROUP_COMMON, &now);
@@ -4141,7 +4138,7 @@ fn collect_described_button_groups<'a>(
     }
 }
 
-fn find_described_item<'a>(items: &'a [Item], name: &str) -> Option<&'a Item> {
+pub(super) fn find_described_item<'a>(items: &'a [Item], name: &str) -> Option<&'a Item> {
     items.iter().find_map(|i| {
         if i.name == name {
             Some(i)
@@ -4250,6 +4247,141 @@ fn placed_in_submenu(
         }
     }
     Ok(Some(out))
+}
+
+fn bar_order(
+    all: &ItemsObject,
+    places: &[crate::items::ItemPlace],
+    parent: &str,
+    out: &mut Vec<String>,
+) {
+    let mut children: Vec<(&str, usize)> = places
+        .iter()
+        .filter(|(_, p, index)| p.as_deref() == Some(parent) && *index != usize::MAX)
+        .map(|(name, _, index)| (name.as_str(), *index))
+        .collect();
+    children.sort_by_key(|(_, index)| *index);
+    for (name, _) in children {
+        let group = all.by_name(name).is_some_and(|i| {
+            i.is_type("ГруппаФормы")
+                && i.property("Вид")
+                    .and_then(|v| enum_name(&v, "FormGroupType"))
+                    == Some("ButtonGroup")
+        });
+        if group {
+            let mut inside = Vec::new();
+            bar_order(all, places, name, &mut inside);
+            if !inside.is_empty() {
+                out.push(format!("{name}#beginSep"));
+                out.append(&mut inside);
+                out.push(format!("{name}#endSep"));
+            }
+        } else {
+            out.push(name.to_string());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reordered_bar_layout(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    items: &[Item],
+    auto_bar: Option<&str>,
+    layout: &str,
+    body: &str,
+    from: usize,
+    before: &[crate::items::ItemPlace],
+    pictures: &std::collections::BTreeMap<String, String>,
+) -> Result<(String, String, String), QueryError> {
+    let refuse = |what: &str| {
+        QueryError::Unobserved(format!(
+            "logForm?cmd=call: the layout of the buttons a call moved: {what}"
+        ))
+    };
+    let Some(all) = items_of(form) else {
+        return Ok(Default::default());
+    };
+    let (pre, post, _) =
+        created_bar_layout(ex, form, items, auto_bar, layout, body, 0, true, pictures)?;
+    let laid = super::hippo::laid_items(&pre).map_err(|e| refuse(&e))?;
+    let base = super::hippo::layout_items(layout).map_err(|e| refuse(&e))?;
+    let now = all.places();
+    let item = |node: &str| node.split_once('#').map_or(node, |(n, _)| n).to_string();
+    let mut parents: Vec<&str> = laid.iter().filter_map(|(_, p, _)| p.as_deref()).collect();
+    parents.sort_unstable();
+    parents.dedup();
+    let (mut was, mut is) = (
+        super::hippo::LaidChildren::new(),
+        super::hippo::LaidChildren::new(),
+    );
+    for parent in parents {
+        let own: Vec<&str> = base
+            .iter()
+            .filter(|(_, p, _)| p.as_deref() == Some(parent))
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        let added = |name: &str| {
+            laid.iter()
+                .any(|(n, p, _)| n == name && p.as_deref() == Some(parent))
+        };
+        let order = |places: &[crate::items::ItemPlace]| {
+            let mut out = Vec::new();
+            bar_order(all, places, parent, &mut out);
+            out
+        };
+        let (mut old, mut new) = (order(before), order(&now));
+        if old == new {
+            continue;
+        }
+        if let Some(gone) = old.iter().find(|n| all.by_name(&item(n)).is_none()) {
+            return Err(refuse(&format!("the button {gone} removed")));
+        }
+        new.retain(|n| own.contains(&n.as_str()) || added(n));
+        let given = |node: &str| {
+            let mut n = String::new();
+            escape(node, &mut n);
+            form.given_parent(&n)
+        };
+        let mut here = String::new();
+        escape(parent, &mut here);
+        if let Some(n) = new
+            .iter()
+            .find(|n| !own.contains(&n.as_str()) && given(n).is_some_and(|p| p != here))
+        {
+            return Err(refuse(&format!("the button {n} moved to {parent}")));
+        }
+        old.retain(|n| new.contains(n) && (own.contains(&n.as_str()) || given(n).is_some()));
+        if let Some(n) = new
+            .iter()
+            .find(|n| !old.contains(n) && !own.contains(&n.as_str()) && given(n).is_some())
+        {
+            return Err(refuse(&format!("the place of {n} the client has")));
+        }
+        if let Some(other) = own.iter().find(|n| !new.iter().any(|x| x == *n)) {
+            return Err(refuse(&format!("the place of {other} in {parent}")));
+        }
+        was.insert(parent.to_string(), old);
+        is.insert(parent.to_string(), new);
+    }
+    let known = |node: &str| was.values().any(|c| c.iter().any(|n| n == node));
+    let made = |node: &str| !known(node) && is.values().any(|c| c.iter().any(|n| n == node));
+    let nodes = super::hippo::reordered_nodes(&was, &is, &known, &laid);
+    let manifests = if nodes.contains("<hlfl:pic") {
+        created_bar_layout(
+            ex, form, items, auto_bar, layout, body, from, true, pictures,
+        )?
+        .2
+    } else {
+        String::new()
+    };
+    let post = super::hippo::laid_items(&post)
+        .map_err(|e| refuse(&e))?
+        .into_iter()
+        .filter(|(name, _, _)| made(name))
+        .map(|(_, _, text)| text)
+        .collect();
+    Ok((nodes, post, manifests))
 }
 
 pub(crate) fn submenu_names(items: &[Item]) -> std::collections::HashSet<String> {
@@ -4458,9 +4590,7 @@ fn emit_bar_command(
         .and_then(|v| enum_name(&v, "ButtonLocationInCommandBar"))
         .ok_or_else(|| refuse("(its location)"))?;
     let loc_attrs = match location {
-        "InAdditionalSubmenu" => {
-            " important=\"false\" locationInCommandBar=\"InAdditionalSubmenu\"".to_string()
-        }
+        "InAdditionalSubmenu" => " locationInCommandBar=\"InAdditionalSubmenu\"".to_string(),
         "Auto" => {
             if !is_v85 {
                 " locationInCommandBar=\"InCommandBarAndInAdditionalSubmenu\"".to_string()
@@ -4480,6 +4610,11 @@ fn emit_bar_command(
         l => format!(" locationInCommandBar=\"{l}\""),
     };
 
+    let important_attr = if location == "InAdditionalSubmenu" {
+        " important=\"false\""
+    } else {
+        ""
+    };
     let def_btn_attr = if !is_v85
         && matches!(b.property("КнопкаПоУмолчанию"), Some(Value::Bool(true)))
     {
@@ -4504,14 +4639,25 @@ fn emit_bar_command(
         } else {
             ""
         };
-    let hyper_attr = if b
-        .property("Вид")
-        .and_then(|v| enum_name(&v, "FormButtonType"))
-        == Some("CommandBarHyperlink")
-    {
+    let hyper_attr = if hyperlink && !is_v85 {
         " hyper=\"true\""
     } else {
         ""
+    };
+    let look = if hyperlink {
+        let font = b
+            .property("Шрифт")
+            .and_then(|v| font_part(ex, "hlfl:fnt", &v))
+            .filter(|f| f != "<hlfl:fnt kind=\"AutoFont\"/>")
+            .unwrap_or_default();
+        let color = b
+            .property("ЦветТекста")
+            .and_then(|v| data_color_part(ex, "hlfl:txtClr", &v))
+            .filter(|c| c != "<hlfl:txtClr>auto</hlfl:txtClr>")
+            .unwrap_or_default();
+        font + &color
+    } else {
+        String::new()
     };
 
     let mut e_attrs = String::new();
@@ -4530,8 +4676,8 @@ fn emit_bar_command(
     escape(bname, &mut bn);
     pre.push_str(&format!(
         "<hlfl:item name=\"{bn}\" create=\"true\"{idx_attr}><hlfl:parent>{parent_escaped}</hlfl:parent>\
-<hlfl:elem xsi:type=\"hlfl:Command\"{repres_attr}{def_btn_attr}{loc_attrs}{sticky_attr}{uniq_attr}{right_attr}{hyper_attr}>\
-{pic}<hlfl:e formItem=\"{bn}\"{e_attrs}><hlfl:title>"
+<hlfl:elem xsi:type=\"hlfl:Command\"{def_btn_attr}{important_attr}{repres_attr}{loc_attrs}{sticky_attr}{uniq_attr}{right_attr}{hyper_attr}>\
+{pic}{look}<hlfl:e formItem=\"{bn}\"{e_attrs}><hlfl:title>"
     ));
     escape_text(&title, pre);
     pre.push_str("</hlfl:title><hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>");
@@ -4838,6 +4984,7 @@ pub(crate) fn created_bar_layout(
     items: &[Item],
     auto_bar: Option<&str>,
     layout: &str,
+    made: &str,
     from: usize,
     body: bool,
     pictures: &std::collections::BTreeMap<String, String>,
@@ -4874,7 +5021,19 @@ pub(crate) fn created_bar_layout(
             .map(|b| b.child_names())
             .unwrap_or_default()
     };
-    let laid_out = |name: &str| layout.contains(&format!("name=\"{name}\""));
+    let given = if body {
+        Default::default()
+    } else {
+        form.given_nodes()
+    };
+    let made_now = |name: &str| {
+        let mut n = String::new();
+        escape(name, &mut n);
+        made.contains(&format!("name=\"{n}\" create=\"true\""))
+    };
+    let laid_out = |name: &str| {
+        layout.contains(&format!("name=\"{name}\"")) || made_now(name) || given.contains(name)
+    };
     let is_v85 = laid_out("ФормаВерхняяКоманднаяПанель")
         || (super::session::window_interface(&form.cfg) == "Версия8_5"
             && !layout.is_empty()
@@ -5330,7 +5489,11 @@ pub(crate) fn created_bar_layout(
         let location = it
             .property("ПоложениеВКоманднойПанели")
             .and_then(|v| enum_name(&v, "ButtonLocationInCommandBar"));
-        if !matches!(kind, Some("UsualButton" | "CommandBarButton")) || location.is_none() {
+        if !matches!(
+            kind,
+            Some("UsualButton" | "CommandBarButton" | "CommandBarHyperlink")
+        ) || location.is_none()
+        {
             return Err(refuse("(a kind or a location of the button)"));
         }
         let target_bar = if in_named_bar {
@@ -5380,6 +5543,9 @@ pub(crate) fn created_bar_layout(
     if body {
         let mut bars = Vec::new();
         collect_table_bars(items, &mut bars);
+        let mut own = Vec::new();
+        collect_command_bars(items, &mut own);
+        bars.extend(own.into_iter().filter(|b| made_now(b)));
         for bar in bars {
             let live = live_names(bar);
             if Some(bar) != auto_bar
@@ -5405,6 +5571,54 @@ fn collect_table_bars<'a>(items: &'a [Item], out: &mut Vec<&'a str>) {
         }
         collect_table_bars(&i.children, out);
         collect_table_bars(&i.parts, out);
+    }
+}
+
+pub(crate) fn push_into_bars(pre: &mut String, bars: &str, items: &[Item]) {
+    let mut own = Vec::new();
+    collect_command_bars(items, &mut own);
+    let mut made: Vec<(Vec<String>, usize, String)> = own
+        .iter()
+        .filter_map(|bar| {
+            let mut n = String::new();
+            escape(bar, &mut n);
+            let at = pre.find(&format!("<hlfl:item name=\"{n}\" create=\"true\""))?;
+            let end = at + pre[at..].find("</hlfl:item>")? + "</hlfl:item>".len();
+            let end = pre[at..]
+                .find("</hlfl:elem></hlfl:item>")
+                .map_or(end, |e| at + e + "</hlfl:elem></hlfl:item>".len());
+            Some((vec![n], end, String::new()))
+        })
+        .collect();
+    let mut rest = String::new();
+    for item in super::hippo::laid_out_items(bars) {
+        let between = |a: &str, b: &str| {
+            item.split_once(a)
+                .and_then(|(_, r)| r.split_once(b))
+                .map(|(t, _)| t.to_string())
+        };
+        let parent = between("<hlfl:parent>", "</hlfl:parent>").unwrap_or_default();
+        match made.iter_mut().find(|(names, ..)| names.contains(&parent)) {
+            Some((names, _, text)) => {
+                names.extend(between("<hlfl:item name=\"", "\""));
+                text.push_str(item);
+            }
+            None => rest.push_str(item),
+        }
+    }
+    made.sort_by_key(|(_, end, _)| std::cmp::Reverse(*end));
+    for (_, end, text) in made {
+        pre.insert_str(end, &text);
+    }
+    pre.push_str(&rest);
+}
+
+fn collect_command_bars<'a>(items: &'a [Item], out: &mut Vec<&'a str>) {
+    for i in items {
+        if i.kind == form_model::ItemKind::CommandBar {
+            out.push(&i.name);
+        }
+        collect_command_bars(&i.children, out);
     }
 }
 
@@ -5674,6 +5888,9 @@ pub(crate) fn emit_body_button(
 <hlfl:elem xsi:type=\"hlfl:RichElement\"><hlfl:e formItem=\"{bn}\"{rich_attrs}/>{rich_fe}</hlfl:elem></hlfl:item>\
 "
     ));
+    let default = super::session::window_interface(&form.cfg) != "Версия8_5"
+        && matches!(b.property("КнопкаПоУмолчанию"), Some(Value::Bool(true)));
+    let def_btn = if default { " defBtn=\"true\"" } else { "" };
     let (node, ty) = if hyperlink {
         pre.push_str(&format!(
             "<hlfl:item name=\"{bn}#text\" create=\"true\"><hlfl:parent>{bn}#richGroup</hlfl:parent>\
@@ -5684,7 +5901,7 @@ pub(crate) fn emit_body_button(
     } else {
         pre.push_str(&format!(
             "<hlfl:item name=\"{bn}\" create=\"true\"><hlfl:parent>{bn}#richGroup</hlfl:parent>\
-<hlfl:elem xsi:type=\"hlfl:Button\"{pic_location}{repres_attr}{shape}>{middle}\
+<hlfl:elem xsi:type=\"hlfl:Button\"{def_btn}{pic_location}{repres_attr}{shape}>{middle}\
 <hlfl:e formItem=\"{bn}\"{e_attrs}>{e_title}<hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e>{grid}</hlfl:elem></hlfl:item>"
         ));
         (bn.clone(), "Button")
@@ -5705,7 +5922,10 @@ pub(crate) fn emit_body_button(
     } else {
         cmd_tip
     };
-    let skip = !matches!(b.property("ПропускатьПриВводе"), Some(Value::Bool(false)));
+    let skip = match b.property("ПропускатьПриВводе") {
+        Some(Value::Bool(v)) => v,
+        _ => !default,
+    };
     let color = b
         .property("ЦветТекста")
         .and_then(|v| data_color_part(ex, "hlfl:txtClr", &v))
@@ -5840,7 +6060,7 @@ enum DecorationLine {
     Common(&'static GroupProp),
     Data(&'static GroupProp),
     PictureColor,
-    Actions(Vec<(String, String)>),
+    Actions,
     Lost,
 }
 
@@ -5878,23 +6098,14 @@ fn created_decoration(
     while k < changes.len() {
         let (p, v) = &changes[k];
         k += 1;
-        if let Some(first) = p.strip_prefix(crate::items::ACTION_CHANGE) {
-            let mut run = vec![(first.to_string(), v.clone())];
-            while let Some((p2, v2)) = changes.get(k) {
-                let Some(e) = p2.strip_prefix(crate::items::ACTION_CHANGE) else {
-                    break;
-                };
-                run.push((e.to_string(), v2.clone()));
+        if p.starts_with(crate::items::ACTION_CHANGE) {
+            while changes
+                .get(k)
+                .is_some_and(|(p2, _)| p2.starts_with(crate::items::ACTION_CHANGE))
+            {
                 k += 1;
             }
-            let run = run
-                .into_iter()
-                .filter_map(|(e, v)| match v {
-                    Value::String(s) if !s.is_empty() => Some((e, s.to_string_lossy())),
-                    _ => None,
-                })
-                .collect();
-            lines.push(DecorationLine::Actions(run));
+            lines.push(DecorationLine::Actions);
             before = None;
             continue;
         }
@@ -6086,8 +6297,8 @@ fn created_decoration(
             }
             DecorationLine::Data(p) => record(out, &[], "", "", &[(p.1, value(p))], ""),
             DecorationLine::PictureColor => record(out, &[], "", "", &[], &picture_color),
-            DecorationLine::Actions(run) => {
-                let inner = events(run)?;
+            DecorationLine::Actions => {
+                let inner = events(&it.actions())?;
                 record(out, &[], "", "", &[("clearEvents", "true")], &inner);
             }
         }

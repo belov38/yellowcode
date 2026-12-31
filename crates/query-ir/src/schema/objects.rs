@@ -680,7 +680,10 @@ fn ext_dimension_types(
     );
     let mut rest = vec![
         std_field(StdRole::ExtDimensionType(0), o.kind, refs_type(kinds)),
-        std_field(StdRole::Predefined, o.kind, QType::boolean()),
+        QField {
+            name_ru: "Предопределенное".into(),
+            ..std_field(StdRole::Predefined, o.kind, QType::boolean())
+        },
         std_field(StdRole::TurnoversOnly, o.kind, QType::boolean()),
     ];
     for c in o

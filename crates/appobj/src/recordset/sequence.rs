@@ -523,6 +523,7 @@ pub(crate) fn write_as(
     let ended = match steps(ex, &tables, &txn, set, replace, privileged) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
+            txn.note_failure(ex, &e);
             let _ = txn.rollback(&*app);
             Err(e)
         }

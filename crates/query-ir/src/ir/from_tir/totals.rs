@@ -1,12 +1,15 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{Builder, R, SortMeta, internal, later};
+use crate::ir::balances::{self, BalancePart, Place, Plan};
 use crate::ir::{ColSel, Expr, ExprKind, SrcKind};
 use crate::schema::{FieldRole, QFieldId, QTableId, StdRole, TableKind};
 use crate::tir::{self, ControlPoint, Query, TExpr, TKind, TotalsHierarchy};
 use crate::totals::{
-    AggArg, AggFunc, AggSpec, ArithOp, DependentS, HierDepS, HierS, HierarchyMode, KeySource,
-    OrderKey, PeriodsS, PointS, TotalsExpr, TotalsS,
+    AggArg, AggFunc, AggSpec, ArithOp, BalanceAgg, Balances, DependentS, HierDepS, HierS,
+    HierarchyMode, KeySource, Net, NetKind, OrderKey, PeriodsS, PointS, StoredKind, TotalsExpr,
+    TotalsS,
 };
 use crate::types::QType;
 use crate::{QValue, QuerySchema};
@@ -173,49 +176,48 @@ impl TotalsContext {
     }
 }
 
-pub(super) fn kids(e: &TExpr) -> Vec<&TExpr> {
+pub(in crate::ir) fn kids(e: &TExpr) -> Vec<&TExpr> {
+    let mut out = Vec::new();
+    any_kid(e, &mut |x| {
+        out.push(x);
+        false
+    });
+    out
+}
+
+fn any_kid<'e>(e: &'e TExpr, f: &mut dyn FnMut(&'e TExpr) -> bool) -> bool {
     match &e.kind {
         TKind::Const(_)
         | TKind::Value(_)
         | TKind::Param(_)
         | TKind::Field { .. }
-        | TKind::Unit(_) => Vec::new(),
-        TKind::Neg(x) | TKind::Not(x) => vec![x],
-        TKind::Arith { first, steps } => std::iter::once(first.as_ref())
-            .chain(steps.iter().map(|s| &s.rhs))
-            .collect(),
-        TKind::And(v) | TKind::Or(v) => v.iter().collect(),
-        TKind::Compare(_, l, r) => vec![l, r],
-        TKind::InList { l, rhs, .. } => l.iter().chain(rhs.iter()).collect(),
-        TKind::InQuery { l, .. } => l.iter().collect(),
-        TKind::Between { l, lo, hi, .. } => vec![l, lo, hi],
-        TKind::IsNull { l, .. } | TKind::Refs { l, .. } => vec![l],
-        TKind::Like { l, pattern, .. } => vec![l, pattern],
+        | TKind::Unit(_) => false,
+        TKind::Neg(x) | TKind::Not(x) => f(x),
+        TKind::Arith { first, steps } => f(first) || steps.iter().any(|s| f(&s.rhs)),
+        TKind::And(v) | TKind::Or(v) => v.iter().any(f),
+        TKind::Compare(_, l, r) => f(l) || f(r),
+        TKind::InList { l, rhs, .. } => l.iter().chain(rhs.iter()).any(f),
+        TKind::InQuery { l, .. } => l.iter().any(f),
+        TKind::Between { l, lo, hi, .. } => f(l) || f(lo) || f(hi),
+        TKind::IsNull { l, .. } | TKind::Refs { l, .. } => f(l),
+        TKind::Like { l, pattern, .. } => f(l) || f(pattern),
         TKind::Case {
             operand,
             whens,
             else_,
-        } => operand
-            .iter()
-            .map(|x| x.as_ref())
-            .chain(whens.iter().flat_map(|(a, b)| [a, b]))
-            .chain(else_.iter().map(|x| x.as_ref()))
-            .collect(),
-        TKind::Cast { e, .. } => vec![e],
-        TKind::Func { args, .. } => args.iter().collect(),
-        TKind::Agg { arg, .. } => arg.iter().map(|x| x.as_ref()).collect(),
+        } => {
+            operand.as_deref().is_some_and(&mut *f)
+                || whens.iter().any(|(a, b)| f(a) || f(b))
+                || else_.as_deref().is_some_and(f)
+        }
+        TKind::Cast { e, .. } => f(e),
+        TKind::Func { args, .. } => args.iter().any(f),
+        TKind::Agg { arg, .. } => arg.as_deref().is_some_and(f),
     }
 }
 
 pub(super) fn has_field(e: &TExpr) -> bool {
-    let mut stack = vec![e];
-    while let Some(x) = stack.pop() {
-        if matches!(x.kind, TKind::Field { .. } | TKind::InQuery { .. }) {
-            return true;
-        }
-        stack.extend(kids(x));
-    }
-    false
+    matches!(e.kind, TKind::Field { .. } | TKind::InQuery { .. }) || any_kid(e, &mut has_field)
 }
 
 fn agg_args<'a>(e: &'a TExpr, hits: &HashMap<(u32, u32), usize>, out: &mut Vec<&'a TExpr>) {
@@ -474,12 +476,23 @@ impl<'a> Builder<'a> {
         if q.parts.len() > 1 && !extra.is_empty() {
             return later("ИТОГИ по выражению вне выборки объединения", "Q4");
         }
+        if let Some(plan) = self.balances {
+            extra.extend(&plan.hidden);
+        }
         self.totals_extra = extra;
         self.totals_extra_cols.clear();
         self.totals_extra_built.clear();
         self.root_sort.clear();
         self.totals_open = true;
         Ok(())
+    }
+
+    pub(super) fn totals_hidden(&self) -> Vec<&'a TExpr> {
+        let of = |plan: &'a Plan| plan.parts.get(self.root_part.checked_sub(1)?);
+        match self.balances.and_then(of) {
+            Some(hidden) => hidden.iter().collect(),
+            None => self.totals_extra.clone(),
+        }
     }
 
     fn extra_col(&self, e: &TExpr) -> R<usize> {
@@ -551,6 +564,7 @@ impl<'a> Builder<'a> {
                     periods: None,
                     hier: Vec::new(),
                     dependent: Vec::new(),
+                    skip_null: false,
                 });
                 point_exprs.push(None);
                 point_origins.push(None);
@@ -655,9 +669,16 @@ impl<'a> Builder<'a> {
                 periods,
                 hier,
                 dependent: Vec::new(),
+                skip_null: false,
             });
             point_exprs.push(Some(&f.expr));
             point_origins.push(origin);
+        }
+        for (point, skip) in points
+            .iter_mut()
+            .zip(balances::skipped_nulls(q, self.schema))
+        {
+            point.skip_null = skip && point.hierarchy != HierarchyMode::Only;
         }
         let united = q.parts.len() > 1;
         let mut dep_tables: Vec<QTableId> = Vec::new();
@@ -708,13 +729,6 @@ impl<'a> Builder<'a> {
         for table in dep_tables {
             self.touch(table);
         }
-        let column = |e: &TExpr| hits.get(&span_key(e.span)).copied();
-        if super::kept::adjusted_totals(q, t, self.schema, column) {
-            return later(
-                "ИТОГИ по остаткам регистра бухгалтерии с уточнением периода",
-                "Q4",
-            );
-        }
         let context = TotalsContext::new(q, hits, self.schema);
         let mut aggs: Vec<AggSpec> = Vec::new();
         let mut items = Vec::with_capacity(t.items.len());
@@ -723,7 +737,21 @@ impl<'a> Builder<'a> {
             items.push((x, *col));
         }
         if t.items.is_empty() {
-            if super::kept::special_balances(q, self.schema) {
+            let planned = |column: usize| {
+                self.balances.is_some_and(|plan| {
+                    plan.arguments.iter().any(|a| a.column == Some(column))
+                        || plan
+                            .nets
+                            .iter()
+                            .any(|n| n.debit == column || n.credit == column)
+                        || plan
+                            .partners
+                            .iter()
+                            .any(|(from, to)| *from == column || *to == column)
+                })
+            };
+            let special = super::kept::special_balances(q, self.schema);
+            if !special.into_iter().all(planned) {
                 return later(
                     "ИТОГИ без списка по остаткам за периоды или по остаткам Дт и Кт",
                     "Q4",
@@ -755,6 +783,12 @@ impl<'a> Builder<'a> {
                 items.push((TotalsExpr::Agg(aggs.len() - 1), c));
             }
         }
+        let balances = match self.balances {
+            Some(plan) => Some(Arc::new(
+                self.totals_balances(plan, t, &points, &mut aggs, &mut items)?,
+            )),
+            None => None,
+        };
         let items_of = q.parts.iter().flat_map(|part| &part.items);
         let type_keys = (items_of.map(|item| &item.expr))
             .chain(q.order.iter().map(|k| &k.expr))
@@ -767,6 +801,110 @@ impl<'a> Builder<'a> {
             items,
             order,
             type_keys,
+            balances,
+        })
+    }
+
+    fn totals_balances(
+        &self,
+        plan: &'a Plan,
+        t: &'a tir::Totals,
+        points: &[PointS],
+        aggs: &mut Vec<AggSpec>,
+        items: &mut Vec<(TotalsExpr, usize)>,
+    ) -> R<Balances> {
+        for &(from, to) in &plan.partners {
+            let Some((e, _)) = items.iter().find(|(_, c)| *c == from) else {
+                return internal("a pair of balances without a total");
+            };
+            let mut e = e.clone();
+            e.for_each_agg(&mut |i| {
+                if let Some(mut agg) = aggs.get(*i).cloned() {
+                    if agg.arg == AggArg::Column(from) {
+                        agg.arg = AggArg::Column(to);
+                    }
+                    aggs.push(agg);
+                    *i = aggs.len() - 1;
+                }
+            });
+            items.push((e, to));
+        }
+        let place = |p: &Place| match *p {
+            Place::Item(c) => Ok(c),
+            Place::Hidden(i) => match plan.hidden.get(i) {
+                Some(e) => self.extra_col(e),
+                None => internal("a hidden column of the balances"),
+            },
+            Place::Point(i) => match points.get(i).and_then(|p| p.column) {
+                Some(c) => Ok(c),
+                None => internal("a control point of the balances without a column"),
+            },
+        };
+        let hits = hit_spans(t);
+        let mut args: Vec<&TExpr> = Vec::new();
+        for (e, _) in &t.items {
+            agg_args(e, &hits, &mut args);
+        }
+        let mut found = Vec::new();
+        for a in &plan.arguments {
+            let columns = match a.column {
+                Some(c) => vec![c],
+                None => (args.iter().filter(|e| e.span == a.span))
+                    .map(|e| self.extra_col(e))
+                    .collect::<R<_>>()?,
+            };
+            let pair = a.pair.as_ref().map(place).transpose()?;
+            for column in columns {
+                for (agg, spec) in aggs.iter().enumerate() {
+                    if spec.arg == AggArg::Column(column) {
+                        found.push(BalanceAgg {
+                            agg,
+                            column,
+                            opening: a.part == BalancePart::Opening,
+                            pair,
+                        });
+                    }
+                }
+            }
+        }
+        let stored_kind = plan.hidden.iter().find_map(|e| match &e.kind {
+            TKind::Field { derefs, .. } => match derefs.last()?.targets.as_slice() {
+                &[(table, field)] => (self.schema.field(table, field)?.role
+                    == FieldRole::Std(StdRole::Type))
+                .then_some(StoredKind::Field(table, field)),
+                _ => None,
+            },
+            _ => None,
+        });
+        let nets = (plan.nets.iter())
+            .map(|n| {
+                Ok(Net {
+                    debit: n.debit,
+                    credit: n.credit,
+                    kind: match &n.kind {
+                        balances::NetKind::Both => NetKind::Both,
+                        balances::NetKind::Condition => NetKind::Condition,
+                        balances::NetKind::First(kind) => NetKind::First(place(kind)?),
+                        balances::NetKind::Point { kind, point } => NetKind::Account {
+                            kind: place(kind)?,
+                            account: match points.get(*point).and_then(|p| p.column) {
+                                Some(c) => c,
+                                None => {
+                                    return internal("an account of the balances without a column");
+                                }
+                            },
+                        },
+                    },
+                })
+            })
+            .collect::<R<_>>()?;
+        Ok(Balances {
+            keys: plan.keys.iter().map(place).collect::<R<_>>()?,
+            periods: plan.periods.iter().map(place).collect::<R<_>>()?,
+            aggs: found,
+            nets,
+            stored_kind,
+            arranged: plan.arranged && !plan.periods.is_empty(),
         })
     }
 
@@ -1051,6 +1189,9 @@ impl<'a> Builder<'a> {
                     out.push(self.totals_expr(x, context, aggs)?);
                 }
                 TotalsExpr::Or(out)
+            }
+            TKind::Compare(_, l, r) if l.ty.kept_moment() && r.ty.kept_moment() => {
+                return later("ИТОГИ: сравнение даты или момента", "Q4");
             }
             TKind::Compare(op, l, r) => TotalsExpr::Cmp(
                 *op,

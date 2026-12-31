@@ -35,6 +35,8 @@ struct Builder<'c, 'a, 'r, 'w, 't> {
     nested_owner: Option<nested::NestedOwner>,
     present: ScratchVec<NativeOwned<'a, u16>>,
     in_select_item: bool,
+    item_beside: bool,
+    union_of: Option<&'t tir::Query>,
     aggs: ScratchVec<NativeOwned<'a, ir::AggCall>>,
     agg_index: Index<u64, ScratchVec<u16>>,
     allowed: bool,
@@ -91,6 +93,8 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             nested_owner: None,
             present: ctx.scratch(0)?,
             in_select_item: false,
+            item_beside: false,
+            union_of: None,
             aggs: ctx.scratch(0)?,
             agg_index: Index::new(),
             allowed: false,
@@ -198,6 +202,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                     params,
                     values,
                     tables,
+                    criterion_members: Vec::new(),
                     allowed,
                     auto_number,
                     nested,
@@ -239,7 +244,10 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             .query_depth
             .checked_add(1)
             .ok_or_else(|| self.ctx.refuse(memory_budget::BudgetError::Overflow))?;
+        let part_of = (query.parts.len() > 1).then_some(query);
+        let outer = std::mem::replace(&mut self.union_of, part_of);
         let result = self.query_inner(query);
+        self.union_of = outer;
         self.query_depth -= 1;
         result
     }
@@ -527,7 +535,11 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             } else if let Some(expr) = self.presentation_item(select, item, col)? {
                 expr
             } else {
-                self.expr(&item.expr)?
+                self.item_beside =
+                    (self.union_of).is_some_and(|q| ir::beside_others(self.schema, q, item, col));
+                let expr = self.expr(&item.expr);
+                self.item_beside = false;
+                expr?
             };
             ctx.parent_depth(std::iter::once(expr.depth()))?;
             ctx.push(&mut exprs, expr)?;
@@ -1368,14 +1380,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         if self.in_select_item
             && let Some(ref_expr) = self.presentation_of_field(level, source, col, derefs)?
         {
-            let mut args = ctx.vector(1)?;
-            ctx.parent_depth(std::iter::once(ref_expr.depth()))?;
-            ctx.push(&mut args, ref_expr)?;
-            let kind = args.finish().map(|args| ir::ExprKind::Func {
-                f: query_syntax::Func::Presentation,
-                args,
-            });
-            return ctx.expr(kind, ctx.copy(ty)?);
+            return self.presented_field(ref_expr, ty);
         }
         let ids = self
             .levels

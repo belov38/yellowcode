@@ -53,7 +53,7 @@ pub(super) fn build(text: &str, parts: &[Vec<u8>], now: BslDate) -> Result<Vec<u
     )
     .ok_or("время записи")?;
     let mut stream = vec![0xef, 0xbb, 0xbf];
-    stream.extend_from_slice(text.as_bytes());
+    stream.extend_from_slice(super::to_stream(text).as_bytes());
     let files = 1 + parts.len();
     let block = |out: &mut Vec<u8>, len: usize, page: usize| {
         out.extend_from_slice(format!("\r\n{len:08x} {page:08x} 7fffffff \r\n").as_bytes());

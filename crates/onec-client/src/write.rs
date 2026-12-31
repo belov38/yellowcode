@@ -444,7 +444,15 @@ fn raw_form_of(body: &[u8], data: Option<&FormData>) -> Result<RawForm, ObjectEr
 }
 
 pub(crate) fn same_name(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    if a == b {
+        return true;
+    }
+    if a.contains('Σ') || b.contains('Σ') {
+        return a.to_lowercase() == b.to_lowercase();
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
 pub(crate) fn named(f: &FormField, name: &str) -> bool {

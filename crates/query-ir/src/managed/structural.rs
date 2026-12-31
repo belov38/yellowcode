@@ -24,7 +24,7 @@ copy_clone!(
     i32,
     i64,
     char,
-    crate::temp::KeptBalance,
+    crate::ir::balances::ColumnRole,
     crate::types::NumQ,
     crate::types::StrQ,
     crate::types::DateQ,
@@ -142,6 +142,11 @@ impl ManagedClone for std::sync::Arc<crate::types::TypeSets> {
         Ok(NativeOwned::leaf(self.clone(), Some(arena), 0))
     }
 }
+impl ManagedClone for crate::types::Nulls {
+    fn clone_owned<'a>(&self, arena: &'a CompileArena) -> AResult<NativeOwned<'a, Self>> {
+        Ok(NativeOwned::leaf(*self, Some(arena), 0))
+    }
+}
 struct_clone!(crate::types::QType {
     null,
     boolean,
@@ -149,6 +154,7 @@ struct_clone!(crate::types::QType {
     string,
     date,
     mixed,
+    nulls,
     refs,
     others,
     sets
@@ -284,7 +290,7 @@ struct_clone!(crate::temp::TempColumn {
     ty,
     unknown,
     stored,
-    balance
+    role
 });
 struct_clone!(crate::temp::TempSchema {
     name,

@@ -18,6 +18,7 @@ use bsl_vm::{
     ModuleContext, ModuleInstanceRef, ObjRef, RetainedMemory, TypeId, Value,
 };
 use filter::Filter;
+pub(crate) use filter::filter_item_text;
 use md_model::{MdKind, MdObject};
 use platform_catalog::messages::Lang;
 use record::Record;
@@ -383,14 +384,14 @@ pub(crate) fn manager_get(
         })
         .map(|(i, _)| i)
         .collect();
-    if dims.is_empty() {
-        return Err(refuse("регистр без измерений"));
-    }
     if !matches!(arg_value(ex, args, 1)?, Value::Undefined | Value::Number(_)) {
         return Err(refuse("второй параметр не число"));
     }
     let given = arg_value(ex, args, 0)?;
     let entries = match &given {
+        Value::Undefined if dims.is_empty() => {
+            return Err(refuse("регистр без измерений, отбор не задан"));
+        }
         Value::Undefined => return Err(crate::select::value_mismatch(1).into()),
         _ if !is_structure(&given) => return Err(crate::meta::type_mismatch(1).into()),
         _ => bsl_stdlib::structure_fields(&given).ok_or_else(|| crate::meta::type_mismatch(1))?,
@@ -510,6 +511,25 @@ pub(crate) fn create_key(
     obj: ObjId,
     args: &[Arg],
 ) -> CallResult<Value> {
+    make_key(ex, app, obj, args, false)
+}
+
+pub(crate) fn empty_key(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    obj: ObjId,
+) -> CallResult<Value> {
+    let none = [Arg::Val(bsl_stdlib::new_structure(Vec::new()))];
+    make_key(ex, app, obj, &none, true)
+}
+
+fn make_key(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    obj: ObjId,
+    args: &[Arg],
+    empty: bool,
+) -> CallResult<Value> {
     let ty = type_of(app, obj, Category::RecordKey)?;
     let def = app.model().obj(obj);
     let given = arg_value(ex, args, 0)?;
@@ -563,6 +583,7 @@ pub(crate) fn create_key(
         obj,
         ty,
         fields,
+        empty,
     })))
 }
 
@@ -574,8 +595,7 @@ pub(crate) fn construct_key(
 ) -> CallResult<Value> {
     let given = arg_value(ex, args, 0)?;
     if matches!(given, Value::Undefined) {
-        let empty = [Arg::Val(bsl_stdlib::new_structure(Vec::new()))];
-        return create_key(ex, app, obj, &empty);
+        return empty_key(ex, app, obj);
     }
     if !is_structure(&given) {
         return Err(crate::meta::type_mismatch(1).into());
@@ -786,6 +806,20 @@ pub(crate) fn movements_emptied(v: &Value) {
         rs.replace_records(Vec::new());
         rs.core.modified.set(false);
     }
+}
+
+pub(crate) fn movements_copy(ex: &mut Execution, from: &Value, to: &Value) -> CallResult<bool> {
+    let (Some(from), Some(to)) = (movements_record_set(from), movements_record_set(to)) else {
+        return Ok(false);
+    };
+    let mut records = Vec::new();
+    for r in from.records() {
+        records.push(r.copy(ex, &to.core)?);
+    }
+    to.replace_records(records);
+    to.core.modified.set(from.core.modified.get());
+    to.core.write_flag.set(from.core.write_flag.get());
+    Ok(true)
 }
 
 fn movements_record_set(v: &Value) -> Option<&RecordSet> {
@@ -1499,6 +1533,7 @@ pub(crate) fn create_accum_key(
         obj,
         ty,
         fields,
+        empty: false,
     })))
 }
 
@@ -1534,6 +1569,7 @@ pub(crate) fn empty_accum_key(
         obj,
         ty,
         fields,
+        empty: true,
     })))
 }
 
@@ -1542,6 +1578,14 @@ pub(crate) struct RecordKey {
     obj: ObjId,
     ty: TypeId,
     fields: Vec<KeyField>,
+    empty: bool,
+}
+
+pub fn is_empty_record_key(value: &Value) -> bool {
+    value
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<RecordKey>())
+        .is_some_and(|k| k.empty)
 }
 
 impl RecordKey {
@@ -1685,6 +1729,22 @@ impl HostObject for RecordKey {
             }
         }
         Ok(true)
+    }
+
+    fn is_empty_value(&self) -> bool {
+        let def = self.app.model().obj(self.obj);
+        let boolean = |f: &KeyField| {
+            def.fields
+                .iter()
+                .find(|d| d.name == f.name)
+                .is_some_and(|d| {
+                    matches!(
+                        crate::values::field::default_of(&self.app, d),
+                        Ok(Value::Bool(_))
+                    )
+                })
+        };
+        self.empty && !self.fields.iter().any(boolean)
     }
 
     fn type_id(&self) -> TypeId {

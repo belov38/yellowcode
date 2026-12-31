@@ -1458,26 +1458,43 @@ impl HostObject for Node {
                     )
                     .into());
                 };
-                let dest = match self.child("UserSettings").filter(|u| !u.fresh.get()) {
+                let settings = self
+                    .child("Settings")
+                    .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                let me = self
+                    .me
+                    .upgrade()
+                    .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                let own = user_settings(&settings, &me)?;
+                let items_of =
+                    |n: &Rc<Node>| n.child("Items").map(|c| c.items_rc()).unwrap_or_default();
+                let own_items = items_of(&own);
+                let id_of = |n: &Rc<Node>| user_id(n).map(|id| bsl_prim::fold_name(&id));
+                let alike = |a: &Rc<Node>, b: &Rc<Node>| {
+                    id_of(a) == id_of(b)
+                        && a.spec.id == b.spec.id
+                        && ["LeftValue", "Parameter"].into_iter().all(|p| {
+                            match (a.get_prop(p), b.get_prop(p)) {
+                                (Some(x), Some(y)) => bsl_vm::ops::equal(&x, &y),
+                                (x, y) => x.is_none() && y.is_none(),
+                            }
+                        })
+                };
+                let made = self.child("UserSettings").filter(|u| {
+                    let items = items_of(u);
+                    !u.fresh.get()
+                        && items.len() == own_items.len()
+                        && items.iter().zip(&own_items).all(|(a, b)| alike(a, b))
+                });
+                let dest = match made {
                     Some(u) => u,
                     None => {
-                        let settings = self
-                            .child("Settings")
-                            .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
-                        let me = self
-                            .me
-                            .upgrade()
-                            .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
-                        let built = user_settings(&settings, &me)?;
-                        self.put("UserSettings", Value::Object(built.clone()));
-                        built
+                        self.put("UserSettings", Value::Object(own.clone()));
+                        own.clone()
                     }
                 };
-                let dest_items = dest
-                    .child("Items")
-                    .map(|c| c.items_rc())
-                    .unwrap_or_default();
-                let src_items = src.child("Items").map(|c| c.items_rc()).unwrap_or_default();
+                let dest_items = items_of(&dest);
+                let src_items = items_of(&src);
                 if let Some(fields) = src
                     .get_prop("AdditionalProperties")
                     .and_then(|v| bsl_stdlib::structure_fields(&v))
@@ -1492,16 +1509,15 @@ impl HostObject for Node {
                         ),
                     );
                 }
-                for u in &src_items {
-                    let Some(uid) = user_id(u) else {
-                        continue;
-                    };
-                    let Some(t) = dest_items
+                for (t, own) in dest_items.iter().zip(&own_items) {
+                    let id = id_of(t);
+                    let u = src_items
                         .iter()
-                        .find(|t| user_id(t).as_deref() == Some(uid.as_str()))
-                    else {
+                        .find(|u| id.is_some() && id_of(u) == id)
+                        .unwrap_or(own);
+                    if Rc::ptr_eq(t, u) {
                         continue;
-                    };
+                    }
                     if t.spec_prop("Use").is_some()
                         && let Some(used) = u.get_prop("Use")
                     {
@@ -1513,8 +1529,9 @@ impl HostObject for Node {
                                 t.put("Value", val);
                             }
                             for mark in [crate::xml::VALUE_RAW, VALUE_UNKNOWN] {
-                                if let Some(m) = u.get_prop(mark) {
-                                    t.put(mark, m);
+                                match u.get_prop(mark) {
+                                    Some(m) => t.put(mark, m),
+                                    None => t.props.borrow_mut().retain(|(n, _)| *n != mark),
                                 }
                             }
                         }
@@ -1526,8 +1543,9 @@ impl HostObject for Node {
                                 t.put("RightValue", rv);
                             }
                             for mark in [crate::xml::VALUE_RAW, VALUE_UNKNOWN] {
-                                if let Some(m) = u.get_prop(mark) {
-                                    t.put(mark, m);
+                                match u.get_prop(mark) {
+                                    Some(m) => t.put(mark, m),
+                                    None => t.props.borrow_mut().retain(|(n, _)| *n != mark),
                                 }
                             }
                         }
@@ -2107,7 +2125,11 @@ fn param_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
 
 fn filter_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
     for it in coll.items_rc() {
-        if it.spec.id == "DataCompositionFilterItem" && user_id(&it).is_some() {
+        if matches!(
+            it.spec.id,
+            "DataCompositionFilterItem" | "DataCompositionFilterItemGroup"
+        ) && user_id(&it).is_some()
+        {
             out.push(it.clone());
         }
         if it.spec.id == "DataCompositionFilterItemGroup"
@@ -2418,8 +2440,24 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
                 if let Some(v) = s.get_prop("Value") {
                     item.put("Value", v);
                 }
+                if let Some(unknown) = s.get_prop(VALUE_UNKNOWN) {
+                    item.put(VALUE_UNKNOWN, unknown);
+                }
                 if let Some(raw) = s.get_prop(crate::xml::VALUE_RAW) {
                     item.put(crate::xml::VALUE_RAW, raw);
+                }
+                item
+            }
+            "DataCompositionFilterItemGroup" => {
+                let item = build("DataCompositionFilterItemGroup", Some(&coll))
+                    .and_then(|o| rc_of_obj(&o))
+                    .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                item.put(
+                    "UserSettingID",
+                    s.get_prop("UserSettingID").unwrap_or(Value::Undefined),
+                );
+                if let Some(u) = s.get_prop("Use") {
+                    item.put("Use", u);
                 }
                 item
             }
@@ -3197,7 +3235,8 @@ fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
                 | "DataCompositionTableGroup"
                 | "DataCompositionChartGroup"
                 | "DataCompositionChart"
-                | "DataCompositionTable" => {
+                | "DataCompositionTable"
+                | "DataCompositionFilterItemGroup" => {
                     if let Some(v) = u.get_prop("Use") {
                         t.put("Use", v);
                     }

@@ -107,10 +107,10 @@ impl Lower<'_> {
         let condition =
             crate::bind::security::reanchor(condition, from, to, self.stmt.sources.len())?;
         self.policy_depth += 1;
-        let pred = self.expr(&condition, &mut row);
+        let pred = self.condition(&condition, &mut row);
         self.policy_depth -= 1;
         let pred = pred?;
-        if self.stmt.allowed {
+        if self.stmt.allowed || self.b.security.hidden.contains(&from) {
             row.rel = RelL::Filter {
                 input: row.take(),
                 pred,
@@ -130,10 +130,10 @@ impl Lower<'_> {
         };
         self.applied_security.insert(src);
         self.policy_depth += 1;
-        let pred = self.expr(condition, &mut row);
+        let pred = self.condition(condition, &mut row);
         self.policy_depth -= 1;
         let pred = pred?;
-        if self.stmt.allowed {
+        if self.stmt.allowed || self.b.security.hidden.contains(&src) {
             row.rel = RelL::Filter {
                 input: row.take(),
                 pred,

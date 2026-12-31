@@ -100,6 +100,93 @@ pub(crate) fn changed_lists(
     Ok(out)
 }
 
+#[derive(Default)]
+pub(crate) struct Changes {
+    pub elchs: String,
+    pub pre: String,
+    pub shown: Vec<String>,
+    pub emptied: Vec<String>,
+}
+
+pub(crate) fn put_radio_lists(now: &mut String, lists: &[ChoiceList]) {
+    for l in lists
+        .iter()
+        .filter(|l| l.kind == ItemKind::RadioButtonField)
+    {
+        let place = xml_tree::parse(now).ok().and_then(|doc| {
+            let field = doc.descendants().find(|n| {
+                n.tag_name().name() == "field" && n.attribute("name") == Some(l.name.as_str())
+            })?;
+            let of = |n: roxmltree::Node, tag: &str| {
+                n.children()
+                    .find(|c| c.tag_name().name() == tag)
+                    .map(|c| c.range())
+            };
+            let data = field
+                .children()
+                .find(|c| c.tag_name().name() == "radioData");
+            Some((field.range(), data.map(|d| (d.range(), of(d, "valList")))))
+        });
+        match place {
+            Some((_, Some((_, Some(list))))) => now.replace_range(list, &l.list),
+            Some((_, Some((data, None)))) => {
+                let text = now[data.clone()].to_string();
+                let with = match text.strip_suffix("/>") {
+                    Some(head) => format!("{head}>{}</lf:radioData>", l.list),
+                    None => match text.find('>') {
+                        Some(at) => format!("{}{}{}", &text[..=at], l.list, &text[at + 1..]),
+                        None => continue,
+                    },
+                };
+                now.replace_range(data, &with);
+            }
+            Some((field, None)) => {
+                let end = field.end - "</lf:field>".len();
+                if now[..field.end].ends_with("</lf:field>") {
+                    now.insert_str(end, &format!("<lf:radioData>{}</lf:radioData>", l.list));
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+pub(crate) fn put_radio_values(now: &mut String, names: &[String], some: bool) {
+    let value = if some {
+        "<v8:item><v8:value xsi:type=\"xs:string\">0</v8:value></v8:item>"
+    } else {
+        ""
+    };
+    let lists: Vec<ChoiceList> = names
+        .iter()
+        .map(|name| ChoiceList {
+            id: 0,
+            name: name.clone(),
+            kind: ItemKind::RadioButtonField,
+            list: format!("<lf:valList>{value}</lf:valList>"),
+            titles: Vec::new(),
+        })
+        .collect();
+    put_radio_lists(now, &lists);
+}
+
+pub(crate) fn put_title(now: &mut String, name: &str, title: &str) {
+    let place = xml_tree::parse(now).ok().and_then(|doc| {
+        let field = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "field" && n.attribute("name") == Some(name))?;
+        let old = field.children().find(|c| c.tag_name().name() == "title");
+        let first = field.children().next().map(|c| c.range().start);
+        Some((old.map(|o| o.range()), first?))
+    });
+    if let Some((old, first)) = place {
+        let mut text = String::from("<lf:title>");
+        super::xml::escape(title, &mut text);
+        text.push_str("</lf:title>");
+        now.replace_range(old.unwrap_or(first..first), &text);
+    }
+}
+
 pub(crate) fn changes(
     ex: &mut Execution,
     cfg: &Configuration,
@@ -107,8 +194,8 @@ pub(crate) fn changes(
     items: &[Item],
     before: &[ChoiceList],
     after: &[ChoiceList],
-) -> Result<(String, String), QueryError> {
-    let (mut elchs, mut pre) = (String::new(), String::new());
+) -> Result<Changes, QueryError> {
+    let mut out = Changes::default();
     for l in after {
         let old = before.iter().find(|b| b.id == l.id);
         if old.is_some_and(|b| b.list == l.list) {
@@ -118,7 +205,7 @@ pub(crate) fn changes(
             ItemKind::RadioButtonField => "lf:radioData",
             _ => "lf:inputData",
         };
-        elchs.push_str(&format!(
+        out.elchs.push_str(&format!(
             "<lf:elemcs type=\"3\" id=\"{}\"><lf:field><{data}>{}</{data}></lf:field></lf:elemcs>",
             l.id, l.list
         ));
@@ -138,15 +225,13 @@ pub(crate) fn changes(
         if shown == l.titles {
             continue;
         }
-        if shown.is_empty() || l.titles.is_empty() {
-            return Err(unobserved(format!(
-                "the layout of the radio buttons {} whose list the code filled from empty or emptied",
-                l.name
-            )));
+        match (shown.is_empty(), l.titles.is_empty()) {
+            (true, _) => out.shown.push(l.name.clone()),
+            (_, true) => out.emptied.push(l.name.clone()),
+            _ => out.pre.push_str(&radio_layout(cfg, items, l, shown.len())),
         }
-        pre.push_str(&radio_layout(cfg, items, l, shown.len()));
     }
-    Ok((elchs, pre))
+    Ok(out)
 }
 
 fn radio_layout(cfg: &Configuration, items: &[Item], l: &ChoiceList, old: usize) -> String {

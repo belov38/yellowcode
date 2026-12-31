@@ -51,13 +51,7 @@ pub struct TempColumn {
     pub ty: Option<QType>,
     pub unknown: bool,
     pub stored: Option<NumQ>,
-    pub balance: KeptBalance,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct KeptBalance {
-    pub periods: bool,
-    pub debit: Option<u16>,
+    pub role: Option<crate::ir::balances::ColumnRole>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

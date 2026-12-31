@@ -88,6 +88,10 @@ impl Properties {
     }
 }
 
+pub(super) fn has(v: &dyn std::any::Any) -> bool {
+    v.is::<Properties>() || v.is::<Property>()
+}
+
 impl HostObject for Properties {
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.ty)

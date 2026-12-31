@@ -24,6 +24,7 @@ pub(crate) struct ScopeSource<'scope> {
     pub alias: mem::NameKey,
     pub cols: SourceCols,
     pub nullable: bool,
+    pub unfound: bool,
     pub from: Option<mem::NativeOwned<'scope, tir::From>>,
     pub on: Option<mem::NativeOwned<'scope, TExpr>>,
     pub vt_check: Option<VtCheck>,
@@ -298,6 +299,7 @@ impl<'scope> Level<'scope> {
                     extra: mem::ScratchVec::new(memory, 0)?,
                 },
                 nullable: false,
+                unfound: false,
                 from: None,
                 on: None,
                 vt_check: None,
@@ -320,6 +322,7 @@ impl<'scope> Level<'scope> {
                 alias: mem::NameKey::raw(memory, "")?,
                 cols: SourceCols::Columns(cols),
                 nullable: false,
+                unfound: false,
                 from: None,
                 on: None,
                 vt_check: None,
@@ -501,6 +504,7 @@ impl<'scope> Analyzer<'scope> {
                 alias,
                 cols: d.cols,
                 nullable: false,
+                unfound: false,
                 from: d.from,
                 on: None,
                 vt_check: d.vt_check,
@@ -771,6 +775,16 @@ impl<'scope> Analyzer<'scope> {
                 Some(src) => src.on = Some(on),
                 None => return Err(self.unsupported("join source out of range", j.kw.start)),
             }
+            let lost = match j.kind {
+                JoinKind::Inner => right..right,
+                JoinKind::Left => right..*next,
+                JoinKind::Right => start..right,
+                JoinKind::Full => start..*next,
+            };
+            let level = self.levels.last_mut();
+            if let Some(sources) = level.and_then(|l| l.sources.get_mut(lost)) {
+                sources.iter_mut().for_each(|s| s.unfound = true);
+            }
         }
         Ok(())
     }
@@ -820,7 +834,7 @@ impl<'scope> Analyzer<'scope> {
                                 ty: None,
                                 unknown: true,
                                 stored: None,
-                                balance: Default::default(),
+                                role: None,
                             }),
                     )?;
                 }
@@ -1051,7 +1065,7 @@ impl<'scope> Analyzer<'scope> {
                     let ty = if qf.only == Only::Any {
                         mem::copy(self.memory, &qf.ty)?
                     } else {
-                        mem::copy(self.memory, &qf.ty)?.with_null()
+                        mem::copy(self.memory, &qf.ty)?.with_bare_null()
                     };
                     (Col::Field(f), ty, qf.nested)
                 }
@@ -1096,7 +1110,11 @@ impl<'scope> Analyzer<'scope> {
                 (Col::Column(i), QType::undefined(), None)
             }
         };
-        let ty = if src.nullable { ty.with_null() } else { ty };
+        let ty = match (src.nullable, src.unfound) {
+            (_, true) => ty.with_bare_null(),
+            (true, false) => ty.with_null(),
+            (false, false) => ty,
+        };
         Ok(Some(FieldRef {
             level,
             source: si,
@@ -1144,7 +1162,7 @@ impl<'scope> Analyzer<'scope> {
                     step_nested = step_nested.or(qf.nested);
                 }
             }
-            ty = step.with_null();
+            ty = step.with_bare_null();
             nested = step_nested;
             out.push(&seg.text, &targets)?;
         }

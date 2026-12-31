@@ -18,11 +18,24 @@ const COMPOSER_EXTENSION: &str = "Extension for settings composer";
 
 const REPORT_TYPE_ID: &str = "ReportObjectTypeID";
 
-const CATALOG_EXTENSION: &str = "Extension for catalogs";
-const DOCUMENT_EXTENSION: &str = "Extension for documents";
-
-const CONSTANTS_EXTENSION: &str = "Extension for constants";
-const CONSTANTS_CLASS: &str = "constObject";
+const CLASS_EXTENSIONS: [(&str, &str); 13] = [
+    ("constObject", "Extension for constants"),
+    ("report", REPORT_EXTENSION),
+    ("settingsComposer", COMPOSER_EXTENSION),
+    ("refObject", "Extension for catalogs"),
+    ("docObject", "Extension for documents"),
+    ("charObject", "Extension for chart of characteristics types"),
+    ("bptaskObject", "Extension for tasks"),
+    ("bpprocessObject", "Extension for business processes"),
+    ("endpointObject", "Extension for objects"),
+    ("object", "Extension for objects"),
+    (
+        "infoRecordManager",
+        "Extension for information register records",
+    ),
+    ("recordset", "Extension for record set"),
+    ("list", "Extension for dynamic lists"),
+];
 
 const COMPOSER_TYPE: &str = "DataCompositionSettingsComposer";
 
@@ -151,24 +164,15 @@ fn guid_text(g: &[u8; 16]) -> String {
 }
 
 pub(crate) fn extensions_of(run: &FormRun) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    match run.opened_form().class.as_deref() {
-        Some(CONSTANTS_CLASS) => out.push(CONSTANTS_EXTENSION),
-        Some("report") => out.push(REPORT_EXTENSION),
-        Some("settingsComposer") => out.push(COMPOSER_EXTENSION),
-        _ => {}
-    }
+    let class = run.opened_form().class.as_deref();
+    let mut out: Vec<&'static str> = CLASS_EXTENSIONS
+        .iter()
+        .filter(|(c, _)| Some(*c) == class)
+        .map(|(_, e)| *e)
+        .collect();
     let Some(main) = run.attributes().iter().find(|a| a.main) else {
         return out;
     };
-    if matches!(&main.value, AttrValue::Object { .. }) {
-        let name = run.view().names.last().map(String::as_str).unwrap_or("");
-        if name.starts_with("Справочник.") {
-            out.push(CATALOG_EXTENSION);
-        } else if name.starts_with("Документ.") {
-            out.push(DOCUMENT_EXTENSION);
-        }
-    }
     if let AttrValue::Object { fields, .. } = &main.value
         && fields
             .iter()
@@ -366,6 +370,11 @@ impl AppNames for ClientNames {
             .filter(|m| !m.global)
             .map(|m| AppGlobal::CommonModule {
                 name: m.full.clone(),
+            })
+            .or_else(|| {
+                super::dialogs::is_error_processing(name).then(|| AppGlobal::CommonModule {
+                    name: super::dialogs::ERROR_PROCESSING[0].to_string(),
+                })
             })
     }
 

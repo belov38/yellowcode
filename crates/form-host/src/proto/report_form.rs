@@ -662,7 +662,11 @@ pub(crate) fn user_settings_storage(
 ) -> Result<Value, bsl_vm::Exception> {
     let md = ex.global_property("Метаданные")?;
     let reports = ex.get_member(&md, "Отчеты")?;
-    let meta = ex.get_member(&reports, report)?;
+    let name = Arg::Val(Value::from(report));
+    let meta = ex.call_method(&reports, "Найти", &mut [name], true)?;
+    if matches!(meta, Value::Undefined) {
+        return ex.global_property("ХранилищеПользовательскихНастроекОтчетов");
+    }
     let own = ex.get_member(&meta, "ХранилищеНастроек")?;
     if matches!(own, Value::Undefined) {
         return ex.global_property("ХранилищеПользовательскихНастроекОтчетов");
@@ -756,7 +760,7 @@ pub(crate) fn save_user_settings(
         ],
         false,
     )
-    .map_err(|e| QueryError::Raised(super::exc_text(&e)))?;
+    .map_err(|e| super::call::raised(o, &e))?;
     if may_save && !last_unread(ex, o, &object, &variant)? {
         let key = format!("{object}/{variant}{suffix}/ТекущиеПользовательскиеНастройки");
         let session_user = ex.call_global("ИмяПользователя", &mut []).map_err(failed)?;
@@ -773,6 +777,192 @@ pub(crate) fn save_user_settings(
         .map_err(failed)?;
     }
     Ok(was)
+}
+
+pub(crate) const LOAD_USER_SETTINGS: &str = "controller::loadSetting";
+
+pub(crate) fn load_user_settings(
+    app: &appobj::Application,
+    ex: &mut Execution,
+    o: &super::query::Opened,
+    args: &[Arg],
+) -> Result<UpdatedUserSettings, QueryError> {
+    let vals: Vec<Value> = args
+        .iter()
+        .map(|a| match a {
+            Arg::Val(v) => v.clone(),
+            Arg::Place(p) => p.temp_value().unwrap_or_default(),
+            _ => Value::Undefined,
+        })
+        .collect();
+    let [object, variant, settings_key, user] = vals.as_slice() else {
+        return Err(refuse(format!(
+            "loadSetting with {} parameters",
+            vals.len()
+        )));
+    };
+    if o.form.form.report_state().is_none() {
+        return Err(refuse(
+            "loadSetting of a form without the state of a report",
+        ));
+    }
+    let failed = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let object = key_text(ex, object);
+    let variant = key_text(ex, variant);
+    let own = |m: &str| Arg::Val(Value::from(m));
+    let composite = format!("{object}/{variant}");
+    let after_8_3_12 = compat_num(&app.model().config) > 80312;
+    let mut found = None;
+    let mut presentation = String::new();
+    if !matches!(settings_key, Value::Undefined) {
+        let storage = user_settings_storage(ex, report_of(&object)).map_err(failed)?;
+        let mut load = vec![own(&composite), Arg::Val(settings_key.clone())];
+        if !matches!(user, Value::Undefined) {
+            load.extend([Arg::Val(Value::Undefined), Arg::Val(user.clone())]);
+        }
+        let saved = ex
+            .call_method(&storage, "Загрузить", &mut load, true)
+            .map_err(|e| super::call::raised(o, &e))?;
+        if dcs_objects::is_user_settings(&saved) {
+            let description = ex
+                .call_method(
+                    &storage,
+                    "ПолучитьОписание",
+                    &mut [own(&composite), Arg::Val(settings_key.clone())],
+                    true,
+                )
+                .map_err(failed)?;
+            if !matches!(description, Value::Undefined) {
+                let p = ex
+                    .get_member(&description, "Представление")
+                    .map_err(failed)?;
+                presentation = key_text(ex, &p);
+            }
+            found = Some(saved);
+        } else if !matches!(saved, Value::Undefined) {
+            return Err(refuse(format!(
+                "loadSetting: the value kept for {composite} is not the user settings of a composition"
+            )));
+        }
+    }
+    let purpose = o.form.form.purpose();
+    let last = crate::open::last_settings_key(&object, &variant, &purpose);
+    let current = last.replace(
+        "/ТекущиеПользовательскиеНастройки",
+        "/КлючТекущихПользовательскихНастроек",
+    );
+    let may_save = appobj::can_save_user_data(app, ex);
+    let system = ex
+        .global_property("ХранилищеСистемныхНастроек")
+        .map_err(failed)?;
+    if may_save {
+        ex.call_method(
+            &system,
+            "Сохранить",
+            &mut [
+                own(&current),
+                Arg::Val(Value::Undefined),
+                Arg::Val(settings_key.clone()),
+            ],
+            false,
+        )
+        .map_err(failed)?;
+    }
+    let deleted = found.is_some() || compat_num(&app.model().config) < 80312;
+    if may_save && deleted && !last_unread(ex, o, &object, &variant)? {
+        let session_user = ex.call_global("ИмяПользователя", &mut []).map_err(failed)?;
+        ex.call_method(
+            &system,
+            "Удалить",
+            &mut [
+                own(&last),
+                Arg::Val(Value::Undefined),
+                Arg::Val(session_user),
+            ],
+            false,
+        )
+        .map_err(failed)?;
+    }
+    let composer = match o.main.as_deref().and_then(|m| o.form.form.attribute(m)) {
+        Some(data) => ex.get_member(&data, "КомпоновщикНастроек").ok(),
+        None => None,
+    };
+    if found.is_some()
+        && let Some(r) = o.form.form.report_state().as_mut()
+    {
+        r.user_settings_unread = false;
+    }
+    let standard = Value::Bool(found.is_none());
+    let settings = match (&composer, found) {
+        (None, _) => None,
+        (Some(_), Some(found)) => Some(found),
+        (Some(c), None) if after_8_3_12 => Some(
+            ex.get_member(c, "ПользовательскиеНастройки")
+                .map_err(failed)?,
+        ),
+        (Some(_), None) => None,
+    };
+    if let (Some(composer), Some(settings)) = (&composer, &settings) {
+        fire(
+            ex,
+            o,
+            "BeforeLoadUserSettingsAtServer",
+            vec![settings.clone(), standard.clone()],
+        )?;
+        ex.call_method(
+            composer,
+            "ЗагрузитьПользовательскиеНастройки",
+            &mut [Arg::Val(settings.clone())],
+            false,
+        )
+        .map_err(|e| refuse(format!("the user settings: {}", super::exc_text(&e))))?;
+    }
+    let shown = {
+        let mut state = o.form.form.report_state();
+        state.as_mut().map(|r| {
+            r.user_settings_modified = false;
+            std::mem::replace(&mut r.user_settings_presentation, presentation.clone())
+        })
+    };
+    if let (Some(_), Some(settings)) = (&composer, settings) {
+        fire(
+            ex,
+            o,
+            "OnLoadUserSettingsAtServer",
+            vec![settings, standard],
+        )?;
+    }
+    let items = update_user_settings_elchs(app, ex, o, &[])?;
+    let (now_shown, sent_key) = {
+        let mut state = o.form.form.report_state();
+        match state.as_mut() {
+            Some(r) => (
+                r.user_settings_presentation.clone(),
+                std::mem::replace(&mut r.user_settings_key, settings_key.clone()),
+            ),
+            None => (String::new(), Value::Undefined),
+        }
+    };
+    let mut elchs = String::new();
+    if shown.is_some_and(|s| s != now_shown) {
+        main_prop(&mut elchs, 19, &string(&now_shown));
+    }
+    let mut out = items.unwrap_or(UpdatedUserSettings {
+        elchs: String::new(),
+        items: None,
+    });
+    elchs.push_str(&out.elchs);
+    if !bsl_vm::ops::equal(&sent_key, settings_key) {
+        match settings_key {
+            Value::Undefined => main_prop(&mut elchs, 15, "<lf:val xsi:nil=\"true\"/>"),
+            k => {
+                let k = key_text(ex, k);
+                main_prop(&mut elchs, 15, &string(&k));
+            }
+        }
+    }
+    out.elchs = elchs;
+    Ok(out)
 }
 
 pub(crate) struct KeptSettings {
@@ -997,7 +1187,7 @@ fn on_save_user_settings(
     let copy = dcs_objects::copy_of_settings(user).unwrap_or_else(|| user.clone());
     o.form
         .fire(ex, "OnSaveUserSettingsAtServer", vec![copy.clone()])
-        .map_err(|e| QueryError::Raised(super::exc_text(&e)))?;
+        .map_err(|e| super::call::raised(o, &e))?;
     Ok(copy)
 }
 
@@ -1185,7 +1375,7 @@ pub(crate) fn compact_view_mode(
     let form_text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
     let result_path = form_prop(&form_text, "ReportResult").filter(|s| !s.is_empty());
     if result_path.is_none() {
-        return Err(QueryError::Raised(
+        return Err(QueryError::Code(
             "Неверный объект для вывода результата отчета.".to_string(),
         ));
     }
@@ -1398,7 +1588,7 @@ fn fire(
     values: Vec<Value>,
 ) -> Result<Vec<Value>, QueryError> {
     let fired = opened.form.fire(ex, event, values);
-    fired.map_err(|e| QueryError::Raised(super::exc_text(&e)))
+    fired.map_err(|e| super::call::raised(opened, &e))
 }
 
 fn save_variant(

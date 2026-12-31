@@ -1,8 +1,9 @@
 use query_builder::available::{AvailableField, AvailableTable};
-use query_builder::{Ctx, Opened, Schema, SelectQuery, Stmt, open};
+use query_builder::{Ctx, Opened, Schema, SelectQuery, Source, Stmt, Table, open};
 use query_ir::temp::{TempColumn, TempSchema, TempSchemas};
 use query_ir::{QuerySchema, TempOut};
-use query_syntax::ast::{Expr, ExprKind, IntoKind, ItemKind, SelectItem};
+use query_syntax::Span;
+use query_syntax::ast::{Alias, Expr, ExprKind, Ident, IntoKind, ItemKind, SelectItem};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -42,6 +43,93 @@ fn makes(st: &Stmt) -> Option<&str> {
             .map(|p| &*p.table),
         Stmt::Drop(_) => None,
     }
+}
+
+struct Reader<'m> {
+    table: &'m mut Table,
+    alias: &'m mut Option<Alias>,
+}
+
+fn readers<'m>(st: &'m mut Stmt, key: &str) -> Vec<Reader<'m>> {
+    let mut out = Vec::new();
+    let Stmt::Select(q) = st else {
+        return out;
+    };
+    let mut stack: Vec<&mut Source> = sources(q).collect();
+    while let Some(s) = stack.pop() {
+        let reads = s.table.is_temp()
+            && matches!(&s.table, Table::Named { path, .. }
+                if path.parts.iter().any(|p| bsl_prim::fold_name(&p.text) == key));
+        let Source {
+            table,
+            alias,
+            joins,
+        } = s;
+        stack.extend(joins.iter_mut().map(|j| &mut j.right));
+        if reads {
+            out.push(Reader { table, alias });
+        } else if let Table::Subquery(q) = table {
+            stack.extend(sources(q));
+        }
+    }
+    out
+}
+
+fn sources(q: &mut SelectQuery) -> impl Iterator<Item = &mut Source> {
+    q.operators.iter_mut().flat_map(|o| &mut o.sources)
+}
+
+fn ambiguous(batch: &mut Schema, stmt: usize, key: &str) -> bool {
+    let named = |t: &str| bsl_prim::fold_name(t) == key;
+    let mut from = None;
+    for (i, st) in batch.batch.iter().enumerate() {
+        if i == stmt || !makes(st).is_some_and(named) {
+            continue;
+        }
+        let (first, last) = (i.min(stmt), i.max(stmt));
+        let dropped = (batch.batch.iter().take(last).skip(first))
+            .any(|st| matches!(st, Stmt::Drop(t) if named(t)));
+        if !dropped {
+            from = Some(from.map_or(last, |f: usize| f.min(last)));
+        }
+    }
+    from.is_some_and(|from| {
+        (batch.batch.iter_mut().skip(from + 1)).any(|st| !readers(st, key).is_empty())
+    })
+}
+
+#[must_use]
+pub(super) fn rename(batch: &mut Schema, stmt: usize, to: Option<&str>) -> bool {
+    let old = batch.batch.get(stmt).and_then(makes);
+    let Some(key) = old.map(bsl_prim::fold_name) else {
+        return true;
+    };
+    if ambiguous(batch, stmt, &key) {
+        return false;
+    }
+    let Some(to) = to else {
+        return true;
+    };
+    let span = Span { start: 0, end: 0 };
+    for st in batch.batch.iter_mut().skip(stmt + 1) {
+        let last = makes(st).is_some_and(|t| bsl_prim::fold_name(t) == key);
+        for r in readers(st, &key) {
+            let Table::Named { path, .. } = r.table else {
+                continue;
+            };
+            for p in &mut path.parts {
+                let was = std::mem::replace(&mut p.text, to.into());
+                r.alias.get_or_insert(Alias {
+                    name: Ident { text: was, span },
+                    as_kw: Some(span),
+                });
+            }
+        }
+        if last {
+            break;
+        }
+    }
+    true
 }
 
 fn add(made: &mut Vec<Arc<TempSchema>>, t: Arc<TempSchema>) {
@@ -121,7 +209,7 @@ pub(super) fn made(batch: &Schema, schema: &QuerySchema, known: &Tables) -> Vec<
                             ty: None,
                             unknown: true,
                             stored: None,
-                            balance: Default::default(),
+                            role: None,
                         })
                         .collect(),
                     open: false,

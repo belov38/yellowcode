@@ -288,7 +288,7 @@ impl Reader<'_> {
                             self.pos += len;
                             self.choice(active, depth + 1)?;
                         }
-                        Some(d) if depth > 0 => {
+                        Some(d) if depth > 0 && d != Directive::Then => {
                             self.pos += len;
                             return Ok(Some(d));
                         }
@@ -326,8 +326,7 @@ impl Reader<'_> {
                         _ => refuse("после #Иначе ожидается #КонецЕсли"),
                     };
                 }
-                Some(Directive::Then) => return refuse("лишнее #Тогда"),
-                Some(Directive::If) | None => {
+                Some(Directive::If | Directive::Then) | None => {
                     return refuse("конструкцию #Если должно завершать #КонецЕсли");
                 }
             }

@@ -484,7 +484,7 @@ fn rows_of(
     let records: Vec<Rc<AccumRecord>> = set.records.borrow().clone();
     let mut hashed = None;
     if !records.is_empty() {
-        crate::totals::dim_hash::no_strings(app, def)?;
+        crate::totals::dim_hash::no_strings(app, def, false)?;
         if let Some(field) = lay.dim_hash {
             let dims = crate::totals::dim_hash::dims(app, def)?
                 .ok_or_else(|| refuse_write("хеш измерений в движениях без хеша в итогах"))?;
@@ -1030,6 +1030,7 @@ pub(super) fn write_set(ex: &mut Execution, set: &AccumSet, args: &[Arg]) -> Cal
     let ended = match written {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
+            txn.note_failure(ex, &e);
             let _ = txn.rollback(&*app);
             Err(e)
         }
@@ -1255,6 +1256,41 @@ pub(crate) fn movements_failed_new(inst: &ObjectInstance, txn: &CallTxn) -> Call
     Ok(())
 }
 
+pub(crate) fn movements_made(movements: &Value) -> bool {
+    movements_of(movements).is_ok_and(|m| m.sets.borrow().iter().any(Option::is_some))
+}
+
+pub(crate) fn movements_copy(ex: &mut Execution, from: &Value, to: &Value) -> CallResult<()> {
+    let (from, to) = (movements_of(from)?, movements_of(to)?);
+    let made = from.sets.borrow().clone();
+    for (i, set) in made.iter().enumerate() {
+        let Some(set) = set else { continue };
+        let copy = to.set_of(ex, i)?;
+        if let (Some(set), Some(copy)) = (super::acc::of(set), super::acc::of(&copy)) {
+            copy.take_copy(ex, set)?;
+        } else if let (Some(set), Some(copy)) = (set_of(set), set_of(&copy)) {
+            let mut records = Vec::new();
+            for r in set.records.borrow().iter() {
+                let cells = r.cells.borrow().clone();
+                records.push(AccumRecord::new(ex, copy, cells, r.new.get())?);
+            }
+            copy.records.replace(records);
+            copy.read.set(set.read.get());
+            copy.read_for.set(set.read_for.get());
+            copy.lock_for_change.set(set.lock_for_change.get());
+            copy.state.modified.set(set.state.modified.get());
+            copy.state.selected.set(set.state.selected.get());
+            copy.state
+                .after_rollback
+                .set(set.state.after_rollback.get());
+        } else if !crate::recordset::movements_copy(ex, set, &copy)? {
+            return Err(internal("a set of the movements").into());
+        }
+    }
+    to.after_rollback.set(from.after_rollback.get());
+    Ok(())
+}
+
 fn movements_of(v: &Value) -> CallResult<&Movements> {
     v.as_object()
         .and_then(|o| o.as_any().downcast_ref::<Movements>())
@@ -1362,6 +1398,7 @@ pub(crate) fn write_collection(ex: &mut Execution, m: &Movements) -> CallResult<
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
             m.written.borrow_mut().truncate(wrote);
+            txn.note_failure(ex, &e);
             let _ = txn.rollback(&*app);
             Err(e)
         }

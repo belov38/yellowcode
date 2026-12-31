@@ -111,5 +111,6 @@ pub use write::{
 };
 pub use xml::{
     CallValues, ExceptionInfo, RawValue, ServerError, error_category, parse_server_error,
+    write_enum,
 };
 pub use xml_tree;

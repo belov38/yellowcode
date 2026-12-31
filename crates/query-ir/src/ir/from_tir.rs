@@ -18,15 +18,14 @@ use std::hash::{Hash, Hasher};
 mod autoorder;
 mod autoorder_union;
 mod hierarchy_union;
-mod kept;
+pub(super) mod kept;
 mod present_union;
 mod qr8;
-mod totals;
+pub(super) mod totals;
 
 use autoorder_union::UnionAutoorder;
 pub(crate) use autoorder_union::{PartOrder, TREE, orders_parts, uniform_union_autoorder};
 pub(crate) use hierarchy_union::{hierarchy_union_shape, union_autoorder_col_orderable};
-pub(crate) use kept::temp_balances;
 pub(crate) use present_union::{UnionPresent, is_pure_ref_type, union_presentation};
 
 type R<T> = Result<T, BuildError>;
@@ -210,6 +209,18 @@ fn same_tir_expr(a: &TExpr, b: &TExpr) -> bool {
         }
         _ => false,
     }
+}
+
+pub(crate) fn beside_others(schema: &QuerySchema, q: &Query, item: &tir::Item, col: usize) -> bool {
+    let field = |item: &tir::Item| match &item.expr.kind {
+        TKind::Field { derefs, .. } => derefs.last().is_some_and(|last| {
+            !last.targets.is_empty()
+                && (last.targets.iter()).all(|(t, f)| schema.is_presentation_field(*t, *f))
+        }),
+        _ => false,
+    };
+    let one_type = matches!(&item.expr.kind, TKind::Field { derefs, .. } if derefs.last().is_some_and(|d| d.targets.len() == 1));
+    one_type && field(item) && !(q.parts.iter()).all(|part| part.items.get(col).is_some_and(field))
 }
 
 pub(crate) fn distinct_paired_presentation(
@@ -415,6 +426,7 @@ fn build(c: &CompiledStmt, schema: &QuerySchema, restriction: bool) -> Result<St
             params: Vec::new(),
             values: Vec::new(),
             tables: Vec::new(),
+            criterion_members: Vec::new(),
             allowed: false,
             auto_number: None,
             nested: Vec::new(),
@@ -425,7 +437,13 @@ fn build(c: &CompiledStmt, schema: &QuerySchema, restriction: bool) -> Result<St
         });
     };
     with_deep_stack(depth, || {
+        let planned = match super::balances::plan(q, schema) {
+            Ok(planned) => planned,
+            Err(what) => return later(what, "Q4"),
+        };
+        let q = planned.as_ref().map_or(q, |(query, _)| query);
         let mut b = Builder::new(c, schema);
+        b.balances = planned.as_ref().map(|(_, plan)| plan);
         let (root, types) = b.query(q)?;
         let columns = match (&c.temp_out, q.parts.first()) {
             (Some(_), Some(first)) => first
@@ -480,6 +498,7 @@ fn build(c: &CompiledStmt, schema: &QuerySchema, restriction: bool) -> Result<St
             params: std::mem::take(&mut b.params),
             values: std::mem::take(&mut b.values),
             tables: std::mem::take(&mut b.tables),
+            criterion_members: std::mem::take(&mut b.criterion_members),
             allowed: b.allowed,
             auto_number,
             nested: std::mem::take(&mut b.nested),
@@ -522,6 +541,7 @@ struct Builder<'a> {
     group_values: Option<usize>,
     tables: Vec<QTableId>,
     seen_tables: HashSet<QTableId>,
+    criterion_members: Vec<SrcId>,
     aggs: Vec<AggCall>,
     agg_index: HashMap<u64, Vec<u16>>,
     joins: u32,
@@ -533,6 +553,8 @@ struct Builder<'a> {
     present: Vec<u16>,
     present_inline: Vec<u16>,
     in_select_item: bool,
+    item_beside: bool,
+    union_of: Option<&'a Query>,
     single_part: bool,
     union_present: Option<UnionPresent>,
     query_depth: u32,
@@ -543,6 +565,8 @@ struct Builder<'a> {
     nested_owner: Option<NestedOwner>,
     totals: Option<crate::totals::TotalsS>,
     totals_open: bool,
+    root_part: usize,
+    balances: Option<&'a super::balances::Plan>,
     totals_extra: Vec<&'a TExpr>,
     totals_inexact: Option<&'static str>,
     totals_extra_cols: Vec<u16>,
@@ -613,6 +637,7 @@ impl<'a> Builder<'a> {
             group_values: None,
             tables: Vec::new(),
             seen_tables: HashSet::new(),
+            criterion_members: Vec::new(),
             aggs: Vec::new(),
             agg_index: HashMap::new(),
             joins: 0,
@@ -624,6 +649,8 @@ impl<'a> Builder<'a> {
             present: Vec::new(),
             present_inline: Vec::new(),
             in_select_item: false,
+            item_beside: false,
+            union_of: None,
             virtual_extra: HashMap::new(),
             vt_account_remap: None,
             single_part: false,
@@ -636,6 +663,8 @@ impl<'a> Builder<'a> {
             nested_owner: None,
             totals: None,
             totals_open: false,
+            root_part: 0,
+            balances: None,
             totals_extra: Vec::new(),
             totals_inexact: None,
             totals_extra_cols: Vec::new(),
@@ -721,6 +750,19 @@ impl<'a> Builder<'a> {
         union_auto: Option<UnionAutoorder>,
         condition: bool,
     ) -> R<(Rel, Vec<QType>)> {
+        let outer = std::mem::replace(&mut self.union_of, (q.parts.len() > 1).then_some(q));
+        let rows = self.parts_rows(q, first, union_auto, condition);
+        self.union_of = outer;
+        rows
+    }
+
+    fn parts_rows(
+        &mut self,
+        q: &'a Query,
+        first: &'a Select,
+        union_auto: Option<UnionAutoorder>,
+        condition: bool,
+    ) -> R<(Rel, Vec<QType>)> {
         if self.query_depth == 1 {
             self.single_part = q.parts.len() == 1;
             self.union_present = if self.temp_out {
@@ -758,6 +800,9 @@ impl<'a> Builder<'a> {
             Err(what) => return later(what, "Q3"),
         };
         for (i, p) in q.parts.iter().enumerate() {
+            if self.query_depth == 1 {
+                self.root_part = i;
+            }
             let mut part = match self.select(p, None)? {
                 Rel::Top { input, n } if ordered != PartOrder::None => Rel::Top {
                     input: Box::new(Rel::Sort {
@@ -861,7 +906,7 @@ impl<'a> Builder<'a> {
         let tir_count = ids.len();
         let mut work: Vec<ImplicitWork<'a>> = Vec::new();
         let extra: Vec<&'a TExpr> = if self.query_depth == 1 && self.totals_open {
-            self.totals_extra.clone()
+            self.totals_hidden()
         } else {
             Vec::new()
         };
@@ -1006,7 +1051,11 @@ impl<'a> Builder<'a> {
             } else if let Some(arg) = self.presentation_item(sel, i, items.len())? {
                 arg
             } else {
-                self.expr(&i.expr)?
+                self.item_beside =
+                    (self.union_of).is_some_and(|q| beside_others(self.schema, q, i, items.len()));
+                let e = self.expr(&i.expr);
+                self.item_beside = false;
+                e?
             };
             items.push(e);
         }
@@ -1320,7 +1369,7 @@ impl<'a> Builder<'a> {
             return later("АВТОУПОРЯДОЧИВАНИЕ с РАЗЛИЧНЫЕ", "Q3");
         }
         if self.query_depth == 1 && self.totals_open {
-            let extra = std::mem::take(&mut self.totals_extra);
+            let extra = self.totals_hidden();
             let mut cols = Vec::with_capacity(extra.len());
             let mut built = Vec::with_capacity(extra.len());
             for e in &extra {
@@ -1328,9 +1377,12 @@ impl<'a> Builder<'a> {
                 built.push(x.clone());
                 cols.push(push_hidden(&mut hidden, items.len(), x)?);
             }
-            self.totals_extra = extra;
-            self.totals_extra_cols = cols;
-            self.totals_extra_built = built;
+            if self.root_part == 0 {
+                self.totals_extra_cols = cols;
+                self.totals_extra_built = built;
+            } else if cols != self.totals_extra_cols {
+                return internal("the hidden columns of the parts of a union differ");
+            }
             self.root_sort = std::mem::take(&mut sort_meta);
         }
         if aggregated && sel.items.iter().any(|i| i.nested.is_some()) {
@@ -1938,14 +1990,7 @@ impl<'a> Builder<'a> {
                 &[],
             );
             self.nested_owner = saved;
-            let ref_expr = ref_expr?;
-            return Ok(Some(Expr {
-                kind: ExprKind::Func {
-                    f: Func::Presentation,
-                    args: vec![ref_expr],
-                },
-                ty: e_ty.clone(),
-            }));
+            return Ok(Some(self.presented_field(ref_expr?, e_ty)));
         }
         let step_name = if !field_info.name_en.is_empty() {
             field_info.name_en.clone()
@@ -2719,13 +2764,7 @@ impl<'a> Builder<'a> {
         if self.in_select_item
             && let Some(ref_expr) = self.presentation_of_field(level, source, col, derefs)?
         {
-            return Ok(Expr {
-                kind: ExprKind::Func {
-                    f: Func::Presentation,
-                    args: vec![ref_expr],
-                },
-                ty: e_ty.clone(),
-            });
+            return Ok(self.presented_field(ref_expr, e_ty));
         }
         let Some(ids) = self
             .levels
@@ -2920,6 +2959,28 @@ impl<'a> Builder<'a> {
             self.present.push(c);
         }
         Ok(Some(e))
+    }
+
+    fn presented_field(&self, reference: Expr, ty: &QType) -> Expr {
+        let mut args = Vec::with_capacity(2);
+        let field = !self.schema.enumerations_alone(&reference.ty);
+        args.push(reference);
+        if field {
+            args.push(Expr {
+                kind: ExprKind::Lit(match self.item_beside {
+                    true => QValue::Bool(true),
+                    false => QValue::Null,
+                }),
+                ty: QType::default(),
+            });
+        }
+        Expr {
+            kind: ExprKind::Func {
+                f: Func::Presentation,
+                args,
+            },
+            ty: ty.clone(),
+        }
     }
 
     fn presentation_of_field(

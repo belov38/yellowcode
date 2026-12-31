@@ -311,6 +311,11 @@ pub(super) fn to_json(v: &Value) -> Json {
         Value::Picture(name) => json!({ "picture": name }),
         Value::ErrorInfo(x) => json!({ "error_info": x }),
         Value::ValueStorage(text) => json!({ "storage": text }),
+        Value::Type(t) => json!({ "type": t.to_string() }),
+        Value::TypeDescription { description, sets } => {
+            let names = |t: &[TypeName]| t.iter().map(ToString::to_string).collect::<Vec<_>>();
+            json!({ "types": names(&description.types), "sets": names(sets) })
+        }
         Value::SysEnum(t, name) => json!({"sysenum": [t.to_string(), name]}),
         Value::Ui { local, attrs, text } => {
             let part = |p: &onec_client::UiPart| match p {

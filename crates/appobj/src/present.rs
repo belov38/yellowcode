@@ -23,9 +23,24 @@ pub const HANDLER_WEIGHT: u32 = 208;
 
 #[derive(Default)]
 pub(crate) struct PresentationCache {
-    done: HashMap<RefValue, Vec<u16>>,
+    done: HashMap<RefValue, Kept>,
     fields: HashMap<ObjId, FieldsInfo>,
     subscribed: HashMap<ObjId, (bool, bool)>,
+}
+
+const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+
+struct Kept {
+    text: Vec<u16>,
+    txn: Option<u64>,
+    made: std::time::Instant,
+}
+
+impl Kept {
+    fn holds(&self, txn: Option<u64>, now: std::time::Instant) -> bool {
+        (self.txn.is_none() || self.txn == txn)
+            && now.saturating_duration_since(self.made) < KEPT_FOR
+    }
 }
 
 #[derive(Clone)]
@@ -38,16 +53,31 @@ impl PresentationCache {
     pub(crate) fn forget(&mut self, r: RefValue) {
         self.done.remove(&r);
     }
+
+    pub(crate) fn forget_texts(&mut self) {
+        self.done.clear();
+    }
 }
 
 fn cache(ex: &mut Execution) -> Option<&mut PresentationCache> {
     call_ctx(ex).map(|c| &mut c.sess.presentations)
 }
 
-#[doc(hidden)]
 pub fn forget(ex: &mut Execution, r: RefValue) {
     if let Some(c) = cache(ex) {
         c.forget(r);
+    }
+}
+
+pub fn forget_value(ex: &mut Execution, v: &Value) {
+    if let Some(r) = crate::values::refs::as_ref(v) {
+        forget(ex, r);
+    }
+}
+
+pub fn forget_texts(ex: &mut Execution) {
+    if let Some(c) = cache(ex) {
+        c.forget_texts();
     }
 }
 
@@ -69,12 +99,13 @@ pub fn ref_presentation(ex: &mut Execution, app: &Application, r: RefValue) -> C
         });
     }
     if crate::rights::reads_under_rights(ex)
-        && let Ok((crate::rights::DataRead::Denied, _)) =
+        && let Ok((crate::rights::DataRead::Denied, _)) = crate::rights::of_presentation(ex, |ex| {
             crate::rights::data_read_conditions(ex, app, def.md)
+        })
     {
         return Ok(broken(app, r));
     }
-    let row = match read_object_row(ex, app, r) {
+    let row = match crate::rights::of_presentation(ex, |ex| read_object_row(ex, app, r)) {
         Err(CallError::Host(e)) if crate::select::is_record_denied(&e) => {
             return Ok(broken(app, r));
         }
@@ -129,7 +160,7 @@ fn broken(app: &Application, r: RefValue) -> Str {
 }
 
 pub fn hidden_in_a_list(ex: &mut Execution, v: &Value) -> Option<Str> {
-    use crate::rights::{DataRead, data_read_conditions};
+    use crate::rights::{DataRead, data_read_conditions, of_presentation};
     if !crate::rights::reads_under_rights(ex) {
         return None;
     }
@@ -139,18 +170,105 @@ pub fn hidden_in_a_list(ex: &mut Execution, v: &Value) -> Option<Str> {
     if def.kind == ObjKind::Enum {
         return None;
     }
-    let hidden = match data_read_conditions(ex, &app, def.md) {
+    let hidden = match of_presentation(ex, |ex| data_read_conditions(ex, &app, def.md)) {
         Ok((DataRead::Denied, _)) => true,
         Ok((DataRead::Allowed, conditions)) => {
             !conditions.is_empty()
                 && matches!(
-                    read_object_row(ex, &app, r),
+                    of_presentation(ex, |ex| read_object_row(ex, &app, r)),
                     Err(CallError::Host(e)) if crate::select::is_record_denied(&e)
                 )
         }
         Err(_) => false,
     };
     hidden.then(|| broken(&app, r))
+}
+
+pub enum ForClient {
+    Object(Str),
+    Missing(Str),
+}
+
+pub fn for_client(ex: &mut Execution, v: &Value) -> Result<ForClient, bsl_vm::Exception> {
+    match missing(ex, v).map_err(|e| ex.call_error(e)) {
+        Ok(Some(text)) => return Ok(ForClient::Missing(text)),
+        Ok(None) => {}
+        Err(e) if stops(&e) => return Err(e),
+        Err(e) => {
+            log_refusal(v, "the rights are not known, told as a missing object", &e);
+            let text = crate::values::refs::as_ref(v)
+                .zip(crate::values::refs::app_of(v))
+                .map_or_else(Str::new, |(r, app)| broken(&app, r));
+            return Ok(ForClient::Missing(text));
+        }
+    }
+    forget_value(ex, v);
+    match ex.present(v) {
+        Ok(text) => Ok(ForClient::Object(text)),
+        Err(e) if stops(&e) => Err(e),
+        Err(e) => {
+            log_refusal(v, "no presentation", &e);
+            Ok(ForClient::Object(Str::new()))
+        }
+    }
+}
+
+fn log_refusal(v: &Value, what: &str, e: &bsl_vm::Exception) {
+    let of = crate::values::refs::as_ref(v)
+        .zip(crate::values::refs::app_of(v))
+        .map(|(r, app)| {
+            let def = app.model().obj(r.obj);
+            format!("{}.{}", def.kind.name(bsl_vm::Lang::Ru), def.name)
+        })
+        .unwrap_or_default();
+    eprintln!("yellowcode: misc?cmd=refs: {of}: {what}: {}", refusal_of(e));
+}
+
+fn refusal_of(e: &bsl_vm::Exception) -> String {
+    let bsl_vm::Exception::Catchable(info) = e else {
+        return "the call ended".into();
+    };
+    let mut at = Some(info);
+    while let Some(i) = at {
+        let text = i.description.to_string_lossy();
+        if let Some(from) = text.find("Не реализовано в реплике") {
+            let mut why = text[from..].lines().next().unwrap_or_default();
+            if let Some(cut) = why.find("ошибка условия") {
+                why = &why[..cut + "ошибка условия".len()];
+            }
+            return why.to_string();
+        }
+        at = i.cause.as_ref();
+    }
+    "an internal error".into()
+}
+
+fn missing(ex: &mut Execution, v: &Value) -> CallResult<Option<Str>> {
+    use crate::rights::{DataRead, data_read_conditions, of_presentation, reads_under_rights};
+    let (Some(r), Some(app)) = (
+        crate::values::refs::as_ref(v),
+        crate::values::refs::app_of(v),
+    ) else {
+        return Ok(Some(Str::new()));
+    };
+    let def = app.model().obj(r.obj);
+    if def.kind == ObjKind::Enum {
+        return Ok(Some(Str::new()));
+    }
+    if reads_under_rights(ex)
+        && let (DataRead::Denied, _) =
+            of_presentation(ex, |ex| data_read_conditions(ex, &app, def.md))?
+    {
+        return Ok(Some(broken(&app, r)));
+    }
+    if r.is_empty() {
+        return Ok(Some(Str::new()));
+    }
+    let found = match of_presentation(ex, |ex| read_object_row(ex, &app, r)) {
+        Err(CallError::Host(e)) if crate::select::is_record_denied(&e) => false,
+        row => row?.found,
+    };
+    Ok((!found).then(|| broken(&app, r)))
 }
 
 pub fn stops(e: &bsl_vm::Exception) -> bool {
@@ -196,18 +314,26 @@ fn present_of(
     let Some(handler) = handler_of(ex, app, obj)? else {
         return standard(ex, app, obj, of);
     };
-    if let Some(k) = key
-        && let Some(c) = cache(ex)
-        && let Some(s) = c.done.get(&k)
-    {
-        return Ok(Str::from_units(s));
+    let txn = |ex: &mut Execution| crate::txn::CallTxn::of_call(ex).and_then(|t| t.id());
+    if let Some(k) = key {
+        let now = txn(ex);
+        if let Some(c) = cache(ex)
+            && let Some(kept) = c.done.get(&k)
+            && kept.holds(now, std::time::Instant::now())
+        {
+            return Ok(Str::from_units(&kept.text));
+        }
     }
     let r = run_handler(ex, app, obj, of, &handler);
     if let Some(k) = key
-        && let Some(c) = cache(ex)
         && let Ok(s) = &r
     {
-        c.done.insert(k, s.units().to_vec());
+        let txn = txn(ex);
+        if let Some(c) = cache(ex) {
+            let text = s.units().to_vec();
+            let made = std::time::Instant::now();
+            c.done.insert(k, Kept { text, txn, made });
+        }
     }
     r
 }

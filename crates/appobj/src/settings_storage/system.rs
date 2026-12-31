@@ -1,10 +1,9 @@
 use super::error_processing::stream_text;
 use super::{
-    Columns, Fresh, Keys, OBJECT_KEY_LEN, Put, change_rows, container, now, put_in, table_in,
-    universal_now,
+    Columns, Fresh, Keys, Mark, OBJECT_KEY_LEN, Put, Rule, change_rows, container, mark_of, now,
+    put_in, table_in, universal_now,
 };
 use crate::Application;
-use bsl_prim::fold_name;
 use bsl_vm::Execution;
 use ibschema::fields::FieldValue;
 use ibschema::values::RefId;
@@ -87,22 +86,33 @@ fn find_record_in(
         Some(FieldValue::String(s)) => s.clone(),
         _ => String::new(),
     };
-    let object = fold_name(object);
+    let rule = Rule::of(app, &Columns::of(&table).map_err(|e| format!("{e:?}"))?);
     let txn = app.store().read().map_err(|e| format!("{e:?}"))?;
+    let (mut found, mut unmarked) = (None, None);
     for item in txn
         .scan_fields(id, &super::key_fields(&table), None)
         .map_err(|e| format!("{e:?}"))?
     {
         let (h, row) = item.map_err(|e| format!("{e:?}"))?;
-        if key(&row, user_at) != user
-            || key(&row, settings_at) != settings
-            || fold_name(&key(&row, object_at)) != object
+        if !rule.text(&key(&row, user_at), user)
+            || !rule.text(&key(&row, settings_at), settings)
+            || !rule.object(&key(&row, object_at), object)
         {
             continue;
         }
         if unscoped {
             return Err("a record of the system settings of a separated base".to_string());
         }
+        match mark_of(app, &table, &row) {
+            Mark::Used => {
+                found = Some(h);
+                break;
+            }
+            Mark::Unmarked => unmarked = unmarked.or(Some(h)),
+            Mark::Foreign => {}
+        }
+    }
+    if let Some(h) = found.or(unmarked) {
         let row = txn.get(id, h).map_err(|e| format!("{e:?}"))?;
         let version = match row.get(version_at) {
             Some(FieldValue::Uuid(u)) => u.to_string(),
@@ -192,12 +202,6 @@ pub fn save_settings_parts_in(
     if object.chars().count() > OBJECT_KEY_LEN {
         return Err("the object key of the settings is too long".to_string());
     }
-    let kept = match presentation {
-        Some(p) => p.to_string(),
-        None => find_record_in(app, table_name, object, settings, user)?
-            .map(|(_, _, p)| p)
-            .unwrap_or_default(),
-    };
     let now = now(ex).map_err(|e| format!("{e:?}"))?;
     let changed = universal_now(ex).map_err(|e| format!("{e:?}"))?;
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -206,7 +210,7 @@ pub fn save_settings_parts_in(
         object,
         settings,
         user,
-        presentation: &kept,
+        presentation,
         data: Some(blob),
         changed,
     };
@@ -248,7 +252,7 @@ pub fn save_system_settings_parts(
         object,
         settings,
         user,
-        presentation: "",
+        presentation: Some(""),
         data: Some(blob),
         changed,
     };
@@ -269,17 +273,17 @@ pub fn delete_system_settings_record(
     }
     let (id, table) = table_in(app, "SystemSettings", "Удалить").map_err(|e| format!("{e:?}"))?;
     let cols = Columns::of(&table).map_err(|e| format!("{e:?}"))?;
-    if cols.hashed.is_none() {
-        return Err("deleting a record from an old-format settings table".to_string());
-    }
-    let folded = fold_name(object);
+    let rule = Rule::of(app, &cols);
     change_rows(
         app,
         ex,
         id,
         |r| {
-            Keys::of(r, &cols)
-                .map(|k| k.user == user && k.object == folded && k.settings == settings)
+            Keys::of(r, &cols).map(|k| {
+                rule.text(&k.user, user)
+                    && rule.object(&k.object, object)
+                    && rule.text(&k.settings, settings)
+            })
         },
         Put::Insert(None),
     )

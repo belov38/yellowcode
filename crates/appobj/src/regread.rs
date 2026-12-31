@@ -35,6 +35,8 @@ const POINT_IN_TIME_KIND: MemberKind = MemberKind::Method {
     max_args: Some(0),
 };
 
+const TOTALS_USE: &str = "ПолучитьИспользованиеИтогов";
+
 pub(crate) fn serves(kind: ObjKind, ru: &str) -> bool {
     match kind {
         ObjKind::InformationRegister => matches!(
@@ -49,11 +51,16 @@ pub(crate) fn serves(kind: ObjKind, ru: &str) -> bool {
         ObjKind::AccumulationRegister => {
             matches!(
                 ru,
-                "Остатки" | "Обороты" | "Выбрать" | "ВыбратьПоРегистратору" | "СоздатьНаборЗаписей"
+                "Остатки"
+                    | "Обороты"
+                    | "Выбрать"
+                    | "ВыбратьПоРегистратору"
+                    | "СоздатьНаборЗаписей"
+                    | TOTALS_USE
             ) || crate::aggregates::serves(ru)
         }
         ObjKind::DocumentJournal => ru == "Выбрать",
-        ObjKind::AccountingRegister => ru == "СоздатьНаборЗаписей",
+        ObjKind::AccountingRegister => matches!(ru, "СоздатьНаборЗаписей" | TOTALS_USE),
         _ => false,
     }
 }
@@ -107,6 +114,43 @@ fn read_right(
     Err(e)
 }
 
+fn totals_use_right(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    reg: &Reg<'_>,
+) -> Result<(), HostError> {
+    let names: &[&str] = match reg.def.kind {
+        ObjKind::AccountingRegister => &["Read", "TotalsControl"],
+        _ => &["Read"],
+    };
+    for name in names {
+        let right = md_model::parts::Right::from_name(name)
+            .ok_or_else(|| internal("a right is not in the list of rights"))?;
+        let target = crate::RightTarget::Object(reg.def.md);
+        if app.session_md_right(ex, target, crate::Right(right)) {
+            return Ok(());
+        }
+    }
+    let table = crate::totals::options_table(app, reg.def)
+        .map(|t| {
+            format!(
+                "\nТаблица: '{}', SDBL-команда: 'SELECT'.",
+                app.store().storage().table(t).phys.trim_start_matches('_')
+            )
+        })
+        .unwrap_or_default();
+    let en = "User does not have sufficient rights to perform the operation on the database.";
+    Err(HostError::text(
+        &format!(
+            "{}\nобъект: '{}.{}'; право: 'Чтение'{table}",
+            crate::select::RECORD_DENIED,
+            reg.def.kind.name(Lang::Ru),
+            reg.def.name
+        ),
+        en,
+    ))
+}
+
 pub(crate) fn manager_call(
     ex: &mut Execution,
     app: &Arc<Application>,
@@ -116,6 +160,16 @@ pub(crate) fn manager_call(
 ) -> CallResult<Value> {
     if app.model().obj(obj).kind == ObjKind::AccumulationRegister && crate::aggregates::serves(ru) {
         return crate::aggregates::manager_call(ex, app, obj, ru, args);
+    }
+    if ru == TOTALS_USE {
+        let reg = Reg::new(app, obj, ru);
+        reg.only_args(args, 0)?;
+        totals_use_right(ex, app, &reg)?;
+        let call_txn = crate::txn::CallTxn::of_call(ex);
+        let mut view = crate::read::read_view(ex, call_txn.as_deref(), app)?;
+        let used =
+            crate::totals::totals_used(app, &*view.txn(), reg.def, &|what| reg.refuse(what))?;
+        return Ok(Value::Bool(used));
     }
     if app.model().obj(obj).kind == ObjKind::AccountingRegister {
         Reg::new(app, obj, ru).only_args(args, 0)?;
@@ -521,6 +575,7 @@ pub enum QueryingMethod {
     AccumSelect,
     AccumByRecorder,
     AccumSetRead,
+    AccSetRead,
     JournalSelect,
     CriterionFind,
     CatalogChoiceData,
@@ -529,7 +584,7 @@ pub enum QueryingMethod {
 }
 
 impl QueryingMethod {
-    pub const ALL: [QueryingMethod; 17] = [
+    pub const ALL: [QueryingMethod; 18] = [
         QueryingMethod::InfoGet,
         QueryingMethod::InfoSliceLast,
         QueryingMethod::InfoSliceFirst,
@@ -542,6 +597,7 @@ impl QueryingMethod {
         QueryingMethod::AccumSelect,
         QueryingMethod::AccumByRecorder,
         QueryingMethod::AccumSetRead,
+        QueryingMethod::AccSetRead,
         QueryingMethod::JournalSelect,
         QueryingMethod::CriterionFind,
         QueryingMethod::CatalogChoiceData,
@@ -565,6 +621,7 @@ impl QueryingMethod {
                 ("РегистрНакопленияМенеджер", "ВыбратьПоРегистратору")
             }
             QueryingMethod::AccumSetRead => ("РегистрНакопленияНаборЗаписей", "Прочитать"),
+            QueryingMethod::AccSetRead => ("РегистрБухгалтерииНаборЗаписей", "Прочитать"),
             QueryingMethod::JournalSelect => ("ЖурналДокументовМенеджер", "Выбрать"),
             QueryingMethod::CriterionFind => ("КритерийОтбораМенеджер", "Найти"),
             QueryingMethod::CatalogChoiceData => ("СправочникМенеджер", "ПолучитьДанныеВыбора"),
@@ -635,6 +692,40 @@ impl Stmt {
         }
         Ok(ex.call_method(&q, "Выполнить", &mut [], true)?)
     }
+}
+
+fn acc_set_records(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    obj: ObjId,
+    recorder: &Value,
+) -> CallResult<(Value, Vec<i64>)> {
+    let reg = Reg::new(app, obj, "Прочитать");
+    let (Some((rec, _)), Some((line, _))) =
+        (reg.std(StdAttr::Recorder), reg.std(StdAttr::LineNumber))
+    else {
+        return Err(internal("a standard field of a register").into());
+    };
+    let mut st = Stmt::new(QueryingMethod::AccSetRead);
+    let p = st.param(recorder.clone());
+    let name = reg.name(line)?;
+    let text = format!(
+        "ВЫБРАТЬ * ИЗ {} КАК Т ГДЕ Т.{} = {p} УПОРЯДОЧИТЬ ПО Т.{name}",
+        reg.table(),
+        reg.name(rec)?,
+    );
+    let result = st.run(ex, &text)?;
+    let table = unload(ex, &result)?;
+    let mut lines = Vec::new();
+    let mut column = [Arg::Val(Value::from(name))];
+    let numbers = ex.call_method(&table, "ВыгрузитьКолонку", &mut column, true)?;
+    for v in bsl_stdlib::array_items(&numbers).unwrap_or_default() {
+        match v {
+            Value::Number(n) => lines.push(n.trunc_to_i64_saturating()),
+            _ => return Err(internal("a line that is not a number").into()),
+        }
+    }
+    Ok((table, lines))
 }
 
 pub(crate) fn catalog_choice_data(
@@ -976,13 +1067,15 @@ fn info_select(
         ord.extend(names_of(reg.std(StdAttr::Recorder).into_iter()));
     }
     ord.extend(dims);
-    let text = format!(
-        "ВЫБРАТЬ {} ИЗ {} КАК Т{} УПОРЯДОЧИТЬ ПО {}",
+    let mut text = format!(
+        "ВЫБРАТЬ {} ИЗ {} КАК Т{}",
         select_list(&cols),
         reg.table(),
-        where_of(&cond),
-        order_list(&ord, desc)
+        where_of(&cond)
     );
+    if !ord.is_empty() {
+        text = format!("{text} УПОРЯДОЧИТЬ ПО {}", order_list(&ord, desc));
+    }
     if let Some(txn) = poisoned_txn(ex) {
         return Selection::poisoned(ex, reg, cols, txn);
     }
@@ -2106,6 +2199,7 @@ impl RecordManager {
                         crate::fo_version::commit(ex, &self.app, &txn)?;
                     }
                     Err(e) => {
+                        txn.note_failure(ex, &e);
                         let _ = txn.rollback(&*self.app);
                         return Err(e);
                     }
@@ -2429,6 +2523,7 @@ impl AccumSet {
                 .ok_or_else(|| internal("a register without a recorder"))?,
             used: Cell::new(true),
             value: RefCell::new(value),
+            title: RefCell::new(None),
         });
         let ty = type_of(app, obj, Category::RecordSet)?;
         let set = Rc::new_cyclic(|me| AccumSet {
@@ -2545,6 +2640,11 @@ impl AccumSet {
         else {
             return Err(internal("a standard field of a register").into());
         };
+        if crate::rights::data_read_conditions(ex, &app, reg.def.md)?.0
+            == crate::rights::DataRead::Denied
+        {
+            return Err(crate::rights::access_violation().into());
+        }
         let mut st = Stmt::new(QueryingMethod::AccumSetRead);
         let p = st.param(recorder);
         let text = format!(
@@ -3253,6 +3353,14 @@ impl AccumFilter {
 }
 
 impl HostObject for AccumFilter {
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        if self.item.used.get() {
+            self.item.presentation(ex)
+        } else {
+            Ok(Some(Str::new()))
+        }
+    }
+
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.ty)
     }
@@ -3337,9 +3445,27 @@ struct AccumFilterItem {
     name: String,
     used: Cell<bool>,
     value: RefCell<Value>,
+    title: RefCell<Option<Str>>,
 }
 
 impl AccumFilterItem {
+    fn shown_name(&self) -> Str {
+        if let Some(title) = &*self.title.borrow() {
+            return title.clone();
+        }
+        let model = self.app.model();
+        let fields = &model.obj(self.obj).fields;
+        let recorder = fields.iter().find(|f| f.std == Some(StdAttr::Recorder));
+        recorder.map_or_else(
+            || Str::from(self.name.as_str()),
+            |f| Str::from(crate::types::synonym(&f.synonym, &self.name, &model.lang_code).as_str()),
+        )
+    }
+
+    fn title(&self) -> Str {
+        (self.title.borrow().clone()).unwrap_or_else(|| Str::from(self.name.as_str()))
+    }
+
     fn refuse(&self, member: &str) -> HostError {
         HostError::not_implemented("ЭлементОтбора", member)
     }
@@ -3371,6 +3497,13 @@ impl AccumFilterItem {
 }
 
 impl HostObject for AccumFilterItem {
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        let value = self.value.borrow().clone();
+        let shown = ex.present(&value)?;
+        crate::recordset::filter_item_text(ex, &self.title(), &shown)
+            .map(|t| Some(Str::from(t.as_str())))
+    }
+
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.ty)
     }
@@ -3384,6 +3517,7 @@ impl HostObject for AccumFilterItem {
             Some((false, "Имя" | "ПутьКДанным", _)) => {
                 Ok(Value::from(self.name.as_str()))
             }
+            Some((false, "Представление", _)) => Ok(Value::String(self.shown_name())),
             Some((false, "Использование", _)) => Ok(Value::Bool(self.used.get())),
             Some((false, "Значение", _)) => Ok(self.value.borrow().clone()),
             Some((false, "ТипЗначения", _)) => {
@@ -3420,6 +3554,13 @@ impl HostObject for AccumFilterItem {
                 _ => Err(self.refuse("Использование: значение не Булево").into()),
             },
             Some((false, "Значение", _)) => self.set_value(v),
+            Some((false, "Представление", _)) => match v {
+                Value::String(s) => {
+                    *self.title.borrow_mut() = (!s.is_empty()).then_some(s);
+                    Ok(())
+                }
+                _ => Err(self.refuse("Представление: значение не Строка").into()),
+            },
             Some((_, ru, _)) => Err(self.refuse(ru).into()),
             None => Err(self.refuse(&m.0.to_string()).into()),
         }
@@ -3449,10 +3590,10 @@ mod accum;
 mod set_events;
 
 pub(crate) use accum::{
-    movements_after_rollback, movements_failed, movements_failed_new, movements_modified,
-    movements_unposted, movements_written, posting_begin, posting_end, posting_finish,
-    remove_own_records, set_has_handlers, undoing_begin, undoing_finish, undoing_unselect,
-    write_movements,
+    movements_after_rollback, movements_copy, movements_failed, movements_failed_new,
+    movements_made, movements_modified, movements_unposted, movements_written, posting_begin,
+    posting_end, posting_finish, remove_own_records, set_has_handlers, undoing_begin,
+    undoing_finish, undoing_unselect, write_movements,
 };
 
 pub(crate) struct Movements {

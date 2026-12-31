@@ -85,6 +85,7 @@ impl Query {
         })))
     }
     fn columns(&self, ex: &mut Execution) -> CallResult<Value> {
+        self.rows_failed.set(false);
         let text = self.text.borrow().to_string_lossy();
         let fields = bsl_stdlib::structure_fields(&self.params)
             .ok_or_else(|| errors::internal("query parameters are not a structure"))?;
@@ -101,12 +102,15 @@ impl Query {
                 .map_err(|e| failed(ex, query_exec::BatchError::Exec(e)))?;
             host.prepare_text(ex, &text)
                 .map_err(|e| failed(ex, query_exec::BatchError::Exec(e)))?;
-            let params = Params::new(ex, host, &fields)?;
+            let params = Params::new(ex, host, &fields, &text)?;
             let columns = {
                 let adapter = VmExecHost::new(ex, host);
                 batch_columns(&adapter, &text, &params)
             }
-            .map_err(|e| failed(ex, e))?
+            .map_err(|e| {
+                self.rows_failed.set(errors::of_the_rows(&e));
+                failed(ex, e)
+            })?
             .ok_or_else(|| errors::internal("a batch without a result of a query"))?;
             crate::columns::columns(ex, host, &columns, false)
         })
@@ -126,7 +130,7 @@ impl Query {
                 .map_err(|e| errors::batch_error(ex, &text, query_exec::BatchError::Exec(e)))?;
             host.prepare_text(ex, &text)
                 .map_err(|e| errors::batch_error(ex, &text, query_exec::BatchError::Exec(e)))?;
-            let params = Params::new(ex, host, &fields)?;
+            let params = Params::new(ex, host, &fields, &text)?;
             if matches!(manager, Value::Undefined) && mode == RunMode::One {
                 let batch =
                     query_ir::compile_batch(&text, query_syntax::ParseMode::Query, host.schema())
@@ -286,16 +290,41 @@ pub fn rows_failed(query: &Value) -> bool {
     }
 }
 
+fn named_params(text: &str) -> std::collections::HashSet<String> {
+    text.split('&')
+        .skip(1)
+        .map(|rest| {
+            rest.trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .collect()
+}
 struct Params(HashMap<String, crate::values::ConvertedParam>);
 impl Params {
     fn new(
         ex: &mut Execution,
         host: &dyn QueryHost,
         fields: &[(String, Value)],
+        text: &str,
     ) -> CallResult<Self> {
+        let named = named_params(text);
         let mut out = HashMap::new();
         for (name, v) in fields {
-            out.insert(name.to_lowercase(), crate::values::from_value(ex, host, v)?);
+            let name = name.to_lowercase();
+            if named.contains(&name) {
+                out.insert(name, crate::values::from_value(ex, host, v)?);
+            }
+        }
+        let untyped = |p: &crate::values::ConvertedParam| matches!(&p.value, Some(ParamValue::Table { columns, .. }) if columns.iter().any(|c| c.ty.is_none()));
+        if out.values().any(|p| p.nested) && out.values().any(untyped) {
+            return Err(HostError::not_implemented(
+                "Запрос",
+                "список с вложенными значениями рядом с колонкой таблицы параметра без типа",
+            )
+            .into());
         }
         Ok(Self(out))
     }

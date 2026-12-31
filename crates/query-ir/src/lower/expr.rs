@@ -2,7 +2,7 @@ use super::dec::{ArithDec, Dec, MAX_DIGITS, dec_of, dec_op_k, opd_of};
 use super::deref::{Sf, plan_expr};
 use super::layout::{R, Row, fatal, internal, later, p16};
 use super::rel::Lower;
-use super::{HierSeeds, PExpr, RelL, SizeKind};
+use super::{HierSeeds, Kinds, PExpr, RelL, SizeKind};
 use crate::bind::{PBound, fold_chain};
 use crate::ir::{ColSel, Expr, ExprKind, Rel, SrcId, SrcKind};
 use crate::types::QType;
@@ -65,6 +65,33 @@ fn moment_date(op: CmpOp, moment: &PExpr, with: &PExpr) -> Option<PExpr> {
     };
     let bound = PExpr::Lit(QValue::Date(m.date));
     Some(PExpr::Compare(op, date.clone(), Box::new(bound)))
+}
+
+fn stored(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Col { .. }
+            | ExprKind::KeyRef(_)
+            | ExprKind::LocalKey { .. }
+            | ExprKind::OuterKey { .. }
+    )
+}
+
+fn kinds(op: CmpOp, l: &Expr, r: &Expr) -> R<Kinds> {
+    if !(stored(l) && stored(r)) {
+        return Ok(Kinds::None);
+    }
+    let unclear = |e: &Expr| e.ty.nulls.branch && e.ty.nulls.bare;
+    if matches!(op, CmpOp::Eq | CmpOp::Ne) && (unclear(l) || unclear(r)) {
+        return later(
+            "сравнение с моментом времени значения NULL, которое записано в ВЫБОР или получено от ненайденной строки",
+            "Q4",
+        );
+    }
+    Ok(Kinds::Stored {
+        left_null: l.ty.nulls.branch,
+        right_null: r.ty.nulls.branch,
+    })
 }
 
 fn moment_compare(op: CmpOp, a: PExpr, b: PExpr) -> PExpr {
@@ -130,20 +157,22 @@ impl Lower<'_> {
         Ok(out)
     }
 
-    pub(super) fn rhs_item(&mut self, e: &Expr, row: &mut Row) -> R<PExpr> {
+    pub(super) fn rhs_item(&mut self, e: &Expr, single: bool, row: &mut Row) -> R<PExpr> {
         if let ExprKind::Param(i) = &e.kind {
             match self.b.params.get(usize::from(*i)) {
                 Some(PBound::Set(s)) => return Ok(PExpr::Set(s.clone())),
-                Some(PBound::Rows(r)) if r.width == 1 => {
-                    return Ok(PExpr::Set(Arc::new(crate::ValueSet {
-                        values: r
-                            .rows
-                            .iter()
-                            .filter_map(|x| x.first())
-                            .filter(|v| **v != QValue::Null)
-                            .cloned()
-                            .collect(),
-                    })));
+                Some(PBound::Rows(r)) if single || r.width == 1 => {
+                    let opaque = |x: &Vec<QValue>| matches!(x.first(), Some(QValue::Storage(_)));
+                    if r.width > 1 && r.rows.iter().any(opaque) {
+                        return later("В (таблица с непростым значением в первой колонке)", "Q3");
+                    }
+                    let values: Vec<QValue> =
+                        r.rows.iter().filter_map(|x| x.first()).cloned().collect();
+                    let nulls = !values.is_empty() && values.iter().all(|v| *v == QValue::Null);
+                    if r.width > 1 && nulls {
+                        return later("В (таблица с одними NULL в первой колонке)", "Q3");
+                    }
+                    return Ok(PExpr::Set(Arc::new(crate::ValueSet { values })));
                 }
                 _ => {}
             }
@@ -174,7 +203,7 @@ impl Lower<'_> {
     pub(super) fn hier_values(&mut self, rhs: &[Expr], row: &mut Row) -> R<HierSeeds> {
         let mut seeds = Vec::with_capacity(rhs.len());
         for x in rhs {
-            let p = self.rhs_item(x, row)?;
+            let p = self.rhs_item(x, true, row)?;
             if !matches!(p, PExpr::Lit(_) | PExpr::Set(_)) {
                 return later("В ИЕРАРХИИ (выражение вместо параметра или значения)", "Q3");
             }
@@ -204,11 +233,12 @@ impl Lower<'_> {
     }
 
     pub(super) fn expr(&mut self, e: &Expr, row: &mut Row) -> R<PExpr> {
+        let decides = std::mem::take(&mut self.decides);
         if !matches!(
             e.kind,
             ExprKind::Neg(_) | ExprKind::Not(_) | ExprKind::Compare(..)
         ) {
-            return self.expr_node(e, row);
+            return self.expr_node(e, decides, row);
         }
         let mut spine = vec![e];
         let mut cur = e;
@@ -217,7 +247,7 @@ impl Lower<'_> {
             cur = x;
         }
         let innermost = spine.pop().unwrap_or(e);
-        let mut acc = self.expr_node(innermost, row)?;
+        let mut acc = self.expr_node(innermost, false, row)?;
         for node in spine.iter().rev() {
             acc = match &node.kind {
                 ExprKind::Neg(_) => {
@@ -234,7 +264,9 @@ impl Lower<'_> {
                 ExprKind::Compare(op, a, b) => {
                     let b_l = self.boxed(b, row)?;
                     let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
-                    if ordered && (has_type(a) || has_type(b)) {
+                    if a.ty.kept_moment() && b.ty.kept_moment() {
+                        PExpr::CompareKept(*op, kinds(*op, a, b)?, Box::new(acc), b_l)
+                    } else if ordered && (has_type(a) || has_type(b)) {
                         PExpr::Compare(
                             *op,
                             Box::new(self.type_order(acc)),
@@ -262,7 +294,21 @@ impl Lower<'_> {
         }
     }
 
-    fn expr_node(&mut self, e: &Expr, row: &mut Row) -> R<PExpr> {
+    pub(super) fn condition(&mut self, e: &Expr, row: &mut Row) -> R<PExpr> {
+        self.decides = true;
+        self.expr(e, row)
+    }
+
+    fn conditions(&mut self, v: &[Expr], decides: bool, row: &mut Row) -> R<Vec<PExpr>> {
+        let mut out = Vec::with_capacity(v.len());
+        for e in v {
+            self.decides = decides;
+            out.push(self.expr(e, row)?);
+        }
+        Ok(out)
+    }
+
+    fn expr_node(&mut self, e: &Expr, decides: bool, row: &mut Row) -> R<PExpr> {
         Ok(match &e.kind {
             ExprKind::Lit(v) => PExpr::Lit(v.clone()),
             ExprKind::Param(i) => match self.b.params.get(usize::from(*i)) {
@@ -329,8 +375,8 @@ impl Lower<'_> {
                     }
                 }
             }
-            ExprKind::And(v) => PExpr::And(self.exprs(v, row)?),
-            ExprKind::Or(v) => PExpr::Or(self.exprs(v, row)?),
+            ExprKind::And(v) => PExpr::And(self.conditions(v, decides, row)?),
+            ExprKind::Or(v) => PExpr::Or(self.conditions(v, decides, row)?),
             ExprKind::InList {
                 l,
                 not,
@@ -369,6 +415,14 @@ impl Lower<'_> {
                     }
                 }
                 let k = l.len();
+                let number = l.iter().any(|x| x.ty.number.is_some());
+                let nullable = l.iter().any(|x| x.ty.null);
+                let of = l.iter().find_map(|x| match x.ty.others.as_slice() {
+                    [crate::Other::SysEnum(of)] if x.ty.atom_count() == 1 => Some(Some(*of)),
+                    others => (others.iter())
+                        .any(|o| matches!(o, crate::Other::SysEnum(_)))
+                        .then_some(None),
+                });
                 let l = self.exprs(l, row)?;
                 let mut items = Vec::with_capacity(rhs.len());
                 if let ([x], true) = (rhs.as_slice(), k > 1)
@@ -392,8 +446,38 @@ impl Lower<'_> {
                         exists
                     });
                 } else {
+                    let any = |x: &PExpr, bad: &dyn Fn(&QValue) -> bool| match x {
+                        PExpr::Set(s) => s.values.iter().any(bad),
+                        _ => false,
+                    };
+                    let foreign = |v: &QValue| match v {
+                        QValue::Null => false,
+                        QValue::SysEnum(t, _) => of.flatten() != Some(*t),
+                        _ => true,
+                    };
                     for x in rhs {
-                        items.push(self.rhs_item(x, row)?);
+                        let item = self.rhs_item(x, k == 1, row)?;
+                        if number && any(&item, &|v| matches!(v, QValue::SysEnum(..))) {
+                            return later(
+                                "В (список с перечислением платформы) при числе слева",
+                                "Q3",
+                            );
+                        }
+                        let nulls = matches!(&item, PExpr::Set(s)
+                            if !s.values.is_empty() && s.values.iter().all(|v| *v == QValue::Null));
+                        if of.is_some() && nullable && nulls && (*not || !decides) {
+                            return later(
+                                "НЕ … В (список из одних NULL) при перечислении платформы слева",
+                                "Q3",
+                            );
+                        }
+                        if of.is_some() && any(&item, &foreign) {
+                            return later(
+                                "В (таблица разных значений) при перечислении платформы слева",
+                                "Q3",
+                            );
+                        }
+                        items.push(item);
                     }
                 }
                 PExpr::InList {
@@ -459,6 +543,27 @@ impl Lower<'_> {
                     hi,
                 }
             }
+            ExprKind::Between { l, not, lo, hi }
+                if l.ty.kept_moment() && (lo.ty.kept_moment() || hi.ty.kept_moment()) =>
+            {
+                let bound = |op, x: &Expr, value: PExpr, end: PExpr| {
+                    let (value, end) = (Box::new(value), Box::new(end));
+                    Ok(match x.ty.kept_moment() {
+                        true => PExpr::CompareKept(op, kinds(op, l, x)?, value, end),
+                        false => PExpr::Compare(op, value, end),
+                    })
+                };
+                let value = self.expr(l, row)?;
+                let (from, to) = (self.expr(lo, row)?, self.expr(hi, row)?);
+                let both = PExpr::And(vec![
+                    bound(CmpOp::Ge, lo, value.clone(), from)?,
+                    bound(CmpOp::Le, hi, value, to)?,
+                ]);
+                match not {
+                    true => PExpr::Not(Box::new(both)),
+                    false => both,
+                }
+            }
             ExprKind::Between { l, not, lo, hi } => {
                 let between = PExpr::Between {
                     l: self.boxed(l, row)?,
@@ -518,12 +623,19 @@ impl Lower<'_> {
                 whens,
                 else_,
             } => {
+                if operand.as_ref().is_some_and(|o| o.ty.kept_moment()) {
+                    return super::layout::later(
+                        "ВЫБОР … КОГДА по значению даты или момента",
+                        "Q4",
+                    );
+                }
                 let operand = match operand {
                     Some(o) => Some(self.boxed(o, row)?),
                     None => None,
                 };
                 let mut out = Vec::with_capacity(whens.len());
                 for (c, r) in whens {
+                    self.decides = operand.is_none();
                     out.push((self.expr(c, row)?, self.expr(r, row)?));
                 }
                 let else_ = match else_ {

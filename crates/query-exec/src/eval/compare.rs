@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use bsl_prim::Collation;
-use query_ir::{PExpr, QValue};
+use query_ir::{Kinds, PExpr, QValue};
 use query_syntax::Func;
 use query_syntax::ast::CmpOp;
 
@@ -163,6 +163,87 @@ fn eq3_with<C: Keys>(a: &QValue, b: &QValue, c: C) -> Result<Option<bool>, C::Er
 
 pub fn compare(op: CmpOp, a: &QValue, b: &QValue, c: &dyn Collation) -> Option<bool> {
     infallible(compare_with(op, a, b, c))
+}
+
+pub(crate) enum Kept {
+    Null,
+    Undefined,
+    Date(i64),
+    Moment(query_ir::value::Moment),
+}
+
+impl Kept {
+    fn of(v: &QValue) -> Kept {
+        match v {
+            QValue::PointInTime(m) => Kept::Moment(**m),
+            QValue::Date(d) => Kept::Date(d.ticks()),
+            QValue::Undefined => Kept::Undefined,
+            _ => Kept::Null,
+        }
+    }
+
+    fn date(&self) -> Option<i64> {
+        match self {
+            Kept::Moment(m) => Some(m.date.ticks()),
+            Kept::Date(ticks) => Some(*ticks),
+            Kept::Null | Kept::Undefined => None,
+        }
+    }
+}
+
+pub(crate) fn compare_kept(op: CmpOp, kinds: Kinds, left: &Kept, right: &Kept) -> Option<bool> {
+    use Ordering::{Equal, Greater, Less};
+    let moment = |v: &Kept| matches!(v, Kept::Moment(_));
+    let undefined = |a: &Kept, b: &Kept| matches!(a, Kept::Undefined) && moment(b);
+    let moments = match (left, right) {
+        (Kept::Moment(a), Kept::Moment(b)) => Some(a.compare(b)),
+        _ => None,
+    };
+    let dates = match (left.date(), right.date()) {
+        (Some(a), Some(b)) => Some(a.cmp(&b)),
+        _ => None,
+    };
+    let kinds_differ = match kinds {
+        Kinds::None => false,
+        Kinds::Stored {
+            left_null,
+            right_null,
+        } => {
+            let has_kind = |v: &Kept, null| null || !matches!(v, Kept::Null);
+            moment(left) != moment(right)
+                && has_kind(left, left_null)
+                && has_kind(right, right_null)
+        }
+    };
+    let equal = match (moments, dates) {
+        _ if undefined(left, right) || undefined(right, left) => Some(false),
+        _ if kinds_differ => Some(false),
+        (Some(order), _) => Some(order == Equal),
+        (None, Some(Less | Greater)) => Some(false),
+        (None, _) => None,
+    };
+    let order = match (left, right) {
+        (Kept::Undefined, Kept::Moment(_)) => Some(Less),
+        (Kept::Moment(_), Kept::Undefined) => Some(Greater),
+        _ => moments.or(dates.filter(|d| *d != Equal)),
+    };
+    match op {
+        CmpOp::Eq => equal,
+        CmpOp::Ne => equal.map(|e| !e),
+        CmpOp::Lt => order.map(|o| o == Less),
+        CmpOp::Gt => order.map(|o| o == Greater),
+        CmpOp::Le => order.map(|o| o != Greater),
+        CmpOp::Ge => order.map(|o| o != Less),
+    }
+}
+
+pub(crate) fn compare_kept_values(
+    op: CmpOp,
+    kinds: Kinds,
+    left: &QValue,
+    right: &QValue,
+) -> Option<bool> {
+    compare_kept(op, kinds, &Kept::of(left), &Kept::of(right))
 }
 
 pub fn try_compare(

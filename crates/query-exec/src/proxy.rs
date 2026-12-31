@@ -4,7 +4,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use ibschema::storage::{FieldId, IndexId, StorageMap, TableId};
 use query_ir::host::PresentationInput;
-use query_ir::{ExecError, QStr, QValue, RefAtom};
+use query_ir::{ExecError, PresentTarget, QStr, QValue, RefAtom};
 use query_syntax::{INLINE_DEPTH, Lang, MAX_DEPTH};
 
 use crate::host::MissingPresentation;
@@ -49,6 +49,7 @@ enum Req {
     TypeName(RefAtom),
     HostPresentation(PresentationInput),
     HostPresentationOfMissing(PresentationInput),
+    Leaves(Box<PresentTarget>, QValue),
 }
 
 enum BatchTail {
@@ -67,6 +68,7 @@ enum Resp {
     Text(String),
     Presented(Result<QStr, ExecError>),
     PresentedMissing(Result<Option<MissingPresentation>, ExecError>),
+    Leaves(Result<bool, ExecError>),
 }
 
 fn gone() -> ExecError {
@@ -329,6 +331,18 @@ impl Presenter for Proxy<'_> {
             _ => Err(protocol()),
         }
     }
+
+    fn leaves(
+        &self,
+        target: &PresentTarget,
+        v: &QValue,
+        _: &dyn DataSource,
+    ) -> Result<bool, ExecError> {
+        match self.call(Req::Leaves(Box::new(target.clone()), v.clone()))? {
+            Resp::Leaves(r) => r,
+            _ => Err(protocol()),
+        }
+    }
 }
 
 struct Open<'s> {
@@ -462,6 +476,10 @@ fn serve(
             Req::HostPresentationOfMissing(input) => Resp::PresentedMissing(match presenter {
                 Some(p) => p.host_presentation_of_missing(&input),
                 None => Ok(None),
+            }),
+            Req::Leaves(target, v) => Resp::Leaves(match presenter {
+                Some(p) => p.leaves(&target, &v, src),
+                None => Ok(false),
             }),
         };
         if tx.send(resp).is_err() {

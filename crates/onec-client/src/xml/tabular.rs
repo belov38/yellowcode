@@ -4,14 +4,14 @@ use roxmltree::Node;
 
 use super::{
     MAX_DEPTH, NS_XSI, XmlError, escape_attr, escape_text, is_nil, leaf_text, push_value_as,
-    qname_of, resolve_qname, value_in,
+    qname_of, resolve_qname, resolve_type_text, value_in,
 };
 use crate::tabular::{
     AllowedLength, AllowedSign, Column, DateFractions, DateQualifiers, ListItem, NS_UI,
     NumberQualifiers, Picture, StringQualifiers, TreeRow, TypeDescription, ValueList, ValueTable,
     ValueTree,
 };
-use crate::value::{NS_CORE, NS_XS, TypeName};
+use crate::value::{NS_CORE, NS_XS, TypeName, Value};
 
 fn shape(msg: impl Into<String>) -> XmlError {
     XmlError::Shape(msg.into())
@@ -166,15 +166,36 @@ fn name_of<T: PartialEq>(names: &[(&'static str, T)], v: T) -> &'static str {
 
 fn type_description_of(n: Node) -> Result<TypeDescription, XmlError> {
     let mut cur = Children::bare(n)?;
-    let mut td = TypeDescription::default();
-    for t in cur.take_all("Type") {
+    let types = type_names(&mut cur, "Type")?;
+    qualified(cur, types)
+}
+
+pub(super) fn type_description(n: Node) -> Result<Value, XmlError> {
+    let mut cur = Children::of(n)?;
+    let types = type_names(&mut cur, "Type")?;
+    let sets = type_names(&mut cur, "TypeSet")?;
+    let description = qualified(cur, types)?;
+    Ok(Value::TypeDescription { description, sets })
+}
+
+fn type_names(cur: &mut Children, elem: &str) -> Result<Vec<TypeName>, XmlError> {
+    let mut names = Vec::new();
+    for t in cur.take_all(elem) {
         let text = schema_text(t, &["QName"])?;
-        let ty = resolve_qname(t, &text).ok_or_else(|| shape(format!("<Type> {text:?}")))?;
-        if td.types.contains(&ty) {
-            return Err(shape(format!("repeated <Type> {text}")));
+        let ty = resolve_type_text(t, &text).ok_or_else(|| shape(format!("<{elem}> {text:?}")))?;
+        if names.contains(&ty) {
+            return Err(shape(format!("repeated <{elem}> {text}")));
         }
-        td.types.push(ty);
+        names.push(ty);
     }
+    Ok(names)
+}
+
+fn qualified(mut cur: Children, types: Vec<TypeName>) -> Result<TypeDescription, XmlError> {
+    let mut td = TypeDescription {
+        types,
+        ..TypeDescription::default()
+    };
     if let Some(q) = cur.take("NumberQualifiers") {
         let mut f = Children::bare(q)?;
         td.number = Some(NumberQualifiers {
@@ -398,15 +419,24 @@ pub(super) fn list_of(n: Node, depth: usize) -> Result<ValueList, XmlError> {
     Ok(list)
 }
 
-fn push_type_description(r: &mut String, elem: &str, td: &TypeDescription) {
-    if td.is_empty() {
-        r.push_str(&format!("<{elem}/>"));
+pub(super) fn push_type_description(
+    r: &mut String,
+    elem: &str,
+    attr: &str,
+    td: &TypeDescription,
+    sets: &[TypeName],
+) {
+    if td.is_empty() && sets.is_empty() {
+        r.push_str(&format!("<{elem}{attr}/>"));
         return;
     }
-    r.push_str(&format!("<{elem}>"));
-    for ty in &td.types {
-        let (decl, qname) = qname_of(ty, "d5p1");
-        r.push_str(&format!("<v8:Type{decl}>{}</v8:Type>", escape_text(&qname)));
+    r.push_str(&format!("<{elem}{attr}>"));
+    for (tag, names) in [("Type", td.types.as_slice()), ("TypeSet", sets)] {
+        for ty in names {
+            let (decl, qname) = qname_of(ty, "d5p1");
+            let text = escape_text(&qname);
+            r.push_str(&format!("<v8:{tag}{decl}>{text}</v8:{tag}>"));
+        }
     }
     if let Some(q) = td.number {
         r.push_str(&format!(
@@ -440,7 +470,7 @@ fn push_columns(r: &mut String, columns: &[Column]) {
             "<v8:column><v8:Name xsi:type=\"xs:string\">{}</v8:Name>",
             escape_text(&c.name)
         ));
-        push_type_description(r, "v8:ValueType", &c.value_type);
+        push_type_description(r, "v8:ValueType", "", &c.value_type, &[]);
         if !c.title.is_empty() {
             r.push_str(&format!("<v8:Title>{}</v8:Title>", escape_text(&c.title)));
         }
@@ -525,7 +555,7 @@ fn push_picture(r: &mut String, p: &Picture) {
 }
 
 pub(super) fn push_list(r: &mut String, l: &ValueList) {
-    push_type_description(r, "v8:valueType", &l.value_type);
+    push_type_description(r, "v8:valueType", "", &l.value_type, &[]);
     r.push_str(&format!(
         "<v8:lastId xsi:type=\"xs:decimal\">{}</v8:lastId>",
         l.last_id()

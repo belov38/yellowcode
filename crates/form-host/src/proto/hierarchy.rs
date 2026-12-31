@@ -23,7 +23,7 @@ const REF_KINDS: &[(&str, MdKind, &str)] = &[
     ("TaskRef.", MdKind::Task, ""),
 ];
 
-fn has_groups(o: &MdObject) -> bool {
+pub(crate) fn has_groups(o: &MdObject) -> bool {
     match o.kind {
         MdKind::Catalog => {
             matches!(o.prop("Hierarchical"), Some(Value::Bool(true)))

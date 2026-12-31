@@ -2,7 +2,9 @@ use super::{
     collation::{CollationError, ManagedCollation},
     key::try_key_of,
 };
+use crate::eval::Kept;
 use memory_budget::MemoryBudget;
+use query_ir::Kinds;
 use query_ir::managed_value::ValueRef;
 use query_syntax::ast::CmpOp;
 use std::cmp::Ordering;
@@ -69,6 +71,21 @@ pub fn try_eq3(
     Ok(Some(
         try_cmp(left, right, collator, budget)? == Ordering::Equal,
     ))
+}
+
+pub(crate) fn compare_kept(
+    op: CmpOp,
+    kinds: Kinds,
+    left: ValueRef<'_>,
+    right: ValueRef<'_>,
+) -> Option<bool> {
+    let kept = |v: ValueRef<'_>| match v {
+        ValueRef::PointInTime(m) => Kept::Moment(*m),
+        ValueRef::Date(d) => Kept::Date(d.ticks()),
+        ValueRef::Undefined => Kept::Undefined,
+        _ => Kept::Null,
+    };
+    crate::eval::compare_kept(op, kinds, &kept(left), &kept(right))
 }
 
 pub fn try_compare(

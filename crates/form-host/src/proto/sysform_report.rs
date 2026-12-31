@@ -556,6 +556,42 @@ pub(crate) fn opening_of(body: &[u8], own: bool) -> Result<Opening, super::query
     Ok(out)
 }
 
+pub(crate) fn window_opener(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body)
+        .ok()?
+        .trim_start_matches('\u{feff}');
+    if !text.contains("AvailableSettingsSource") {
+        return None;
+    }
+    let doc = xml_tree::parse(text).ok()?;
+    let root = doc.root_element();
+    let named = |tag: &str| kid(root, tag).and_then(|n| n.text()).map(str::trim);
+    let window = named("id")
+        .is_some_and(|i| i.starts_with("urn:form:md:9:") || i.starts_with("urn:form:md:12:"))
+        || named("key")
+            .and_then(|k| k.rsplit('.').next())
+            .is_some_and(|w| {
+                matches!(
+                    w,
+                    "ФормаНастроек" | "ФормаВарианта" | "SettingsForm" | "VariantForm"
+                )
+            });
+    if !window {
+        return None;
+    }
+    let prms = kid(root, "prms")?;
+    let source = prms
+        .children()
+        .filter(|p| kid(*p, "name").and_then(|n| n.text()) == Some("ИсточникДоступныхНастроек"))
+        .find_map(|p| kid(kid(p, "val")?, "sourceID"))?;
+    source
+        .children()
+        .filter(|c| c.is_element())
+        .nth(1)
+        .and_then(|c| c.text())
+        .map(|t| t.trim().to_lowercase())
+}
+
 pub(crate) fn user_items(
     cfg: &md_model::Configuration,
     o: &Opening,

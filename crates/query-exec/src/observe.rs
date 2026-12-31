@@ -371,6 +371,7 @@ impl ObservationSession {
                 reference: r,
             }
             | PExpr::Compare(_, l, r)
+            | PExpr::CompareKept(_, _, l, r)
             | PExpr::Like { l, pat: r, .. } => self.expressions([l.as_ref(), r.as_ref()], path),
             PExpr::InList { l, rhs, .. } => self.expressions(l.iter().chain(rhs), path),
             PExpr::InQuery { l, q, .. } => {

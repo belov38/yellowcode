@@ -230,13 +230,11 @@ impl<'t> Parser<'t> {
         let unit = self.word_ident()?;
         let (mut begin, mut end) = (None, None);
         if self.eat_punct(Punct::Comma)?.is_some() {
-            if self.eat_punct(Punct::Comma)?.is_some() {
-                end = Some(self.expr()?);
-            } else {
+            if !self.at_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
                 begin = Some(self.expr()?);
-                if self.eat_punct(Punct::Comma)?.is_some() {
-                    end = Some(self.expr()?);
-                }
+            }
+            if self.eat_punct(Punct::Comma)?.is_some() && !self.at_punct(Punct::RParen) {
+                end = Some(self.expr()?);
             }
         }
         self.close_paren()?;

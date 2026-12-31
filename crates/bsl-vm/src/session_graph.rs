@@ -275,6 +275,28 @@ impl SessionExport for Exporter<'_> {
         }
     }
 }
+struct Carried(crate::SharedValue);
+impl SessionObject for Carried {
+    fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<(), Exception> {
+        visit.bytes(CARRIED_BYTES)
+    }
+    fn create(&self, ex: &mut Execution, _: &mut SessionImports) -> Result<Value, Exception> {
+        self.0.to_value(ex)
+    }
+    fn fill(&self, ex: &mut Execution, _: &Value, children: Vec<Value>) -> Result<(), Exception> {
+        if children.is_empty() {
+            Ok(())
+        } else {
+            Err(ex.out_of_memory())
+        }
+    }
+    fn clear(&self, _: &Value) {}
+    fn restore_bytes(&self, _: usize) -> u64 {
+        CARRIED_BYTES
+    }
+}
+const CARRIED_BYTES: u64 = 256;
+
 impl Graph {
     pub(crate) fn export(
         ex: &mut Execution,
@@ -322,8 +344,8 @@ impl Graph {
         }
         Ok(Some(graph))
     }
-    pub(crate) fn snapshot_object(object: &dyn crate::HostObject) -> Option<Self> {
-        retire::acyclic(object, None)?;
+    pub(crate) fn snapshot_object(object: &dyn crate::HostObject, carry: bool) -> Option<Self> {
+        retire::acyclic(object, None, carry)?;
         let mut out = Exporter {
             ex: None,
             offset: 1,
@@ -347,7 +369,11 @@ impl Graph {
         let mut index = 0;
         while let Some(object) = out.objects.get(index).cloned() {
             out.reserve((2 * size_of::<Node>()) as u64).ok()?;
-            let state = object.session_transfer(&mut out).ok()??;
+            let state = match object.session_transfer(&mut out).ok()? {
+                Some(state) => state,
+                None if carry => Box::new(Carried(object.to_shared()?)),
+                None => return None,
+            };
             nodes.try_reserve_exact(1).ok()?;
             nodes.push(Node {
                 state,

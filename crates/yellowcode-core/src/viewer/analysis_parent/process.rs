@@ -202,7 +202,7 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         Group::prepare(&mut command);
-        let mut child = command.spawn().unwrap();
+        let mut child = yellowcode_testkit::programs::start(|| command.spawn()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -248,7 +248,7 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         Group::prepare(&mut command);
-        let mut child = command.spawn().unwrap();
+        let mut child = yellowcode_testkit::programs::start(|| command.spawn()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while !output.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));

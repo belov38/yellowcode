@@ -149,7 +149,7 @@ pub struct InfoBaseUserCard {
 
 #[derive(Clone, PartialEq)]
 pub struct UserSecrets {
-    pub text: Arc<brace::Node>,
+    pub text: Option<Arc<brace::Node>>,
     pub stored_password: Arc<str>,
 }
 
@@ -176,6 +176,7 @@ pub struct UserProperties {
     pub unsafe_operation_protection: bool,
     pub no_email: bool,
     pub no_language: bool,
+    pub language: Option<Uuid16>,
     pub no_interface: bool,
     pub no_password_policy: bool,
     pub no_os_user: bool,
@@ -187,6 +188,8 @@ pub struct UserProperties {
 }
 
 pub type UserNameKey = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+pub type StoredPasswordOf = Arc<dyn Fn(&str, &str, Option<u8>) -> Option<String> + Send + Sync>;
 
 pub(crate) struct InfoBaseUsers {
     cards: Vec<(Vec<u8>, InfoBaseUserCard)>,
@@ -372,6 +375,7 @@ pub struct Application {
     md: Mutex<Weak<crate::meta::MdCtx>>,
     write_epoch: AtomicU64,
     vt_cache: Arc<query_exec::vt_cache::VtCache>,
+    pub(crate) section_types: crate::readtab::SectionTypes,
     exclusive: Arc<crate::exclusive::ExclusiveState>,
     session_lock: Arc<crate::session_lock::SessionLockState>,
     auth_settings: Arc<crate::auth_settings::AuthState>,
@@ -388,6 +392,7 @@ pub struct Application {
     real_time_marks: Mutex<std::collections::HashMap<String, bsl_prim::BslDate>>,
     poisoned_constants: Arc<Mutex<std::collections::HashSet<crate::model::ObjId>>>,
     users: OnceLock<InfoBaseUsers>,
+    stored_password_of: OnceLock<StoredPasswordOf>,
     lost_role_rights: OnceLock<Vec<(Uuid16, String, String)>>,
     pub(crate) bg_jobs: crate::bgjobs::record::Jobs,
     pub(crate) job_host: Mutex<Option<Weak<dyn crate::bgjobs::JobHost>>>,
@@ -484,8 +489,10 @@ impl Application {
             me: me.clone(),
             md: Mutex::new(Weak::new()),
             write_epoch: AtomicU64::new(0),
+            stored_password_of: OnceLock::new(),
             lost_role_rights: OnceLock::new(),
             vt_cache: Default::default(),
+            section_types: Default::default(),
             event_usages: Default::default(),
             exclusive: Default::default(),
             session_lock: Default::default(),
@@ -672,6 +679,14 @@ impl Application {
 
     pub fn modules(&self) -> &Modules {
         &self.modules
+    }
+
+    pub fn install_stored_password(&self, make: StoredPasswordOf) {
+        let _ = self.stored_password_of.set(make);
+    }
+
+    pub(crate) fn stored_password_of(&self) -> Option<&StoredPasswordOf> {
+        self.stored_password_of.get()
     }
 
     pub fn install_users(&self, cards: Vec<InfoBaseUserCard>, key: UserNameKey) -> Result<()> {
@@ -1303,6 +1318,7 @@ impl Application {
 
     pub fn begin_call(&self, ex: &mut Execution, mut sess: SessionState, opts: CallOptions) {
         self.edit_locks.call_begins(sess.number());
+        sess.presentations.forget_texts();
         let shared = std::mem::take(&mut sess.params);
         let reuse = std::mem::take(&mut sess.reuse);
         let mut params: Vec<ParamSlot> = shared
@@ -1334,6 +1350,7 @@ impl Application {
             md_cache: HashMap::new(),
             mgr_cache: HashMap::new(),
             read_cache: HashMap::new(),
+            presenting: false,
             selections: Vec::new(),
             opts,
             handler_modes: Vec::new(),

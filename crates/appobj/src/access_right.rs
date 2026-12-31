@@ -269,6 +269,8 @@ pub(crate) enum Whom {
     Session,
     Role(Uuid16, Arc<Application>),
     User(Vec<Uuid16>, Arc<Application>),
+    NewUser,
+    NoRole,
 }
 
 fn not_admin() -> HostError {
@@ -299,23 +301,20 @@ pub(crate) fn third_parameter(who: &Value) -> Result<Whom, &'static str> {
             .map(|(roles, owner)| Whom::User(roles, owner))
             .ok_or("пользователь сеанса с пользователями"),
         Some(UserValue::Restored) => Err("пользователь из внутренней строки"),
-        Some(UserValue::Created) => Err("новый пользователь"),
-        None => key_with_app(who)
-            .and_then(|(key, owner)| match key {
-                MdKey::Path(MdPath::Other(i)) => owner
-                    .model()
-                    .config
-                    .objects
-                    .get(i)
-                    .filter(|o| o.kind == MdKind::Role)
-                    .map(|o| Whom::Role(o.id, owner.clone())),
-                _ => None,
-            })
-            .ok_or(NEITHER),
+        Some(UserValue::Created) if crate::users::given_roles(who) => {
+            Err("новый пользователь с ролями")
+        }
+        Some(UserValue::Created) => Ok(Whom::NewUser),
+        None => Ok(match key_with_app(who) {
+            None if crate::meta::is_other_part(who) => return Err("часть объекта метаданных"),
+            None => Whom::Session,
+            Some((MdKey::Path(MdPath::Other(i)), owner)) => (owner.model().config.objects.get(i))
+                .filter(|o| o.kind == MdKind::Role)
+                .map_or(Whom::NoRole, |o| Whom::Role(o.id, owner.clone())),
+            Some(_) => Whom::NoRole,
+        }),
     }
 }
-
-const NEITHER: &str = "пользователь или роль";
 
 fn kind_label(app: &Application, key: MdKey) -> String {
     let Some(cx) = app.md_ctx() else {
@@ -623,36 +622,25 @@ fn whom_has(
             }
             gives(roles)
         }
+        Whom::NewUser if !administers(ex, owner, user) => return Err(not_admin().into()),
+        Whom::NewUser | Whom::NoRole => false,
     };
     Ok(Value::Bool(answer))
 }
 
 fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-    let no_users = call_ctx(ex).ok_or_else(outside_call)?.sess.user().no_users;
     let whom = if given(args, 2) {
-        let who = arg_value(ex, args, 2)?;
-        match third_parameter(&who) {
-            Ok(w) => w,
-            Err(NEITHER) if no_users && matches!(arg_value(ex, args, 3)?, Value::Undefined) => {
-                if key_with_app(&who).is_some() {
-                    return Ok(Value::Bool(false));
-                }
-                Whom::Session
-            }
-            Err(what) => return Err(refused(what).into()),
-        }
+        third_parameter(&arg_value(ex, args, 2)?).map_err(refused)?
     } else {
         Whom::Session
     };
-    let third = !matches!(whom, Whom::Session);
     let attribute = arg_value(ex, args, 3)?;
     let attribute = (!matches!(attribute, Value::Undefined)).then_some(attribute);
     let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
     let object = arg_value(ex, args, 1)?;
     let named = matches!(arg_value(ex, args, 0)?, Value::String(_));
-    if (user.no_users || matches!(object, Value::Undefined))
+    if (user.no_users || !ex.effective_flags().privileged || matches!(object, Value::Undefined))
         && named
-        && (!given(args, 2) || matches!(whom, Whom::Role(..)))
         && key_with_app(&object).is_none()
         && (matches!(
             object,
@@ -669,9 +657,6 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     };
     let name = name.to_string_lossy();
     let Some(right) = known_right(&name) else {
-        if third && (attribute.is_none() || matches!(whom, Whom::User(..))) {
-            return Err(refused(&format!("неизвестное право {name} с третьим параметром")).into());
-        }
         return Err(HostError::text(
             &format!("Указанное право не существует: {name}"),
             &format!("The right specified doesn't exist: {name}"),
@@ -738,14 +723,11 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
                     }
                     roles_right(owner, roles, key, right)
                 }
+                Whom::NewUser if !administers(ex, owner, &user) => return Err(not_admin().into()),
+                Whom::NewUser | Whom::NoRole => Some(false),
             };
             answer.map(Value::Bool).ok_or_else(|| unknown().into())
         }
-        (Some(false), _) if third => Err(refused(&format!(
-            "право {name} неприменимо к виду «{}» с третьим параметром",
-            kind_label(owner, key)
-        ))
-        .into()),
         (Some(false), MdKey::Path(path)) => {
             let cx = owner
                 .md_ctx()

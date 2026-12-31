@@ -34,8 +34,56 @@ fn settings_xml(ex: &mut Execution, v: &Value) -> Result<String, Exception> {
 
 fn stored_bytes(xml: &str) -> Vec<u8> {
     let mut out = String::from(DECL);
-    out.push_str(&xml.replace("\r\n", "\n").replace('\n', "\r\n"));
+    each_text(xml, |text, value| {
+        if value {
+            out.push_str(text);
+        } else {
+            out.push_str(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
+        }
+    });
     out.into_bytes()
+}
+
+fn read_bytes(bytes: &[u8]) -> Vec<u8> {
+    let Ok(xml) = std::str::from_utf8(bytes) else {
+        return bytes.to_vec();
+    };
+    let mut out = String::with_capacity(xml.len());
+    each_text(xml, |text, value| {
+        if value {
+            out.push_str(&text.replace('\r', "&#13;"));
+        } else {
+            out.push_str(text);
+        }
+    });
+    out.into_bytes()
+}
+
+fn each_text(xml: &str, mut piece: impl FnMut(&str, bool)) {
+    let mut rest = xml;
+    let mut opened = false;
+    while let Some(start) = rest.find('<') {
+        let (text, tag) = rest.split_at(start);
+        piece(text, opened && tag.starts_with("</"));
+        let mut quote = None;
+        let end = tag.char_indices().find(|(_, c)| {
+            match quote {
+                Some(q) if q == *c => quote = None,
+                None if matches!(c, '"' | '\'') => quote = Some(*c),
+                _ => {}
+            }
+            quote.is_none() && *c == '>'
+        });
+        let end = end.map_or(tag.len(), |(e, _)| e + 1);
+        let (tag, after) = tag.split_at(end);
+        opened = !(tag.starts_with("</")
+            || tag.starts_with("<?")
+            || tag.starts_with("<!")
+            || tag.ends_with("/>"));
+        piece(tag, false);
+        rest = after;
+    }
+    piece(rest, false);
 }
 
 impl ValueCodec for SettingsStorage {
@@ -90,7 +138,7 @@ impl ValueCodec for SettingsStorage {
 }
 
 fn read(ex: &mut Execution, bytes: &[u8]) -> CallResult<Value> {
-    crate::xml::settings_from_xml(ex, bytes)
+    crate::xml::settings_from_xml(ex, &read_bytes(bytes))
 }
 
 fn stored_data(
@@ -165,6 +213,6 @@ impl ValueCodec for UserSettingsStorage {
         r: &mut InternalReader,
     ) -> Result<Value, Exception> {
         let bytes = stored_data(ex, items, r)?;
-        crate::xml::user_settings_from_xml(ex, &bytes).map_err(|e| exc(ex, e))
+        crate::xml::user_settings_from_xml(ex, &read_bytes(&bytes)).map_err(|e| exc(ex, e))
     }
 }

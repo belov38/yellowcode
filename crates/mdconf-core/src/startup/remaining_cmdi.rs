@@ -73,12 +73,17 @@ impl Context<'_> {
         Ok(())
     }
     fn adjbool(&self, node: &Node) -> Result<()> {
+        self.visibility(node, |raw| self.name(raw).is_some())
+    }
+    fn visibility(&self, node: &Node, known: impl Fn(&str) -> bool) -> Result<()> {
         let inner = at(node, 1)?;
         txt(at(at(inner, 1)?, 1)?)?;
         for i in 0..count(at(inner, 2)?)? {
             let raw = txt(pair(inner, i, 3)?)?;
             let val = pair(inner, i, 4)?;
-            self.name(raw).ok_or("role")?;
+            if !known(raw) {
+                return Err("role");
+            }
             txt(at(val, 1)?)?;
         }
         Ok(())
@@ -169,9 +174,9 @@ pub(super) fn home_page(index: &ManagedIndex, node: &Node) -> Result<()> {
         }
         for item in items {
             let form = txt(at(at(item, 1)?, 1)?)?;
-            cx.name(form).ok_or("form")?;
+            Guid::parse(form).ok_or("form")?;
             txt(at(item, 2)?)?;
-            cx.adjbool(at(item, 3)?)?;
+            cx.visibility(at(item, 3)?, |raw| Guid::parse(raw).is_some())?;
         }
     }
     Ok(())

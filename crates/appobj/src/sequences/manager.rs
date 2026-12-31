@@ -322,6 +322,7 @@ impl Call<'_> {
         match done {
             Ok(()) => crate::fo_version::commit(ex, self.app, &txn).map(drop),
             Err(e) => {
+                txn.note_failure(ex, &e);
                 let _ = txn.rollback(&**self.app);
                 Err(e)
             }

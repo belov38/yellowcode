@@ -172,8 +172,12 @@ fn access_parameters(
         who => match access_right::third_parameter(&who) {
             Ok(Whom::Role(id, owner)) if Arc::ptr_eq(&owner, app) => Some(id),
             Ok(Whom::Role(..)) => return Err(refused(ACCESS, "роль другой конфигурации").into()),
-            Ok(Whom::Session | Whom::User(..)) => {
+            Ok(Whom::Session) if crate::users::user_value(&who).is_none() => None,
+            Ok(Whom::Session | Whom::User(..) | Whom::NewUser) => {
                 return Err(refused(ACCESS, "пользователь четвёртым параметром").into());
+            }
+            Ok(Whom::NoRole) => {
+                return Err(refused(ACCESS, "объект метаданных четвёртым параметром").into());
             }
             Err(what) => return Err(refused(ACCESS, what).into()),
         },

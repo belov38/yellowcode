@@ -55,6 +55,21 @@ fn picture_files(
     })
 }
 
+const NOT_IN_THE_TABLE: [(&str, &str); 6] = [
+    ("167a160b-fa48-4337-87ab-7e0fe95c4b5a", "DeleteListItem"),
+    ("da0c4924-973c-4ef0-9dcf-f1fc3307e5e2", "ChangeListItem"),
+    ("7168f070-087c-448e-ae3a-6740f424076a", "ChooseFromList"),
+    (
+        "6cbf8f9a-3d2f-427b-bfce-5e2bc7a8589d",
+        "DeleteListItemDirectly",
+    ),
+    (
+        "4bf588d5-b8d8-47fd-8f41-eb9b668981ce",
+        "SetListItemDeletionMark",
+    ),
+    ("ea3383df-7098-42f2-ba46-2fc891f799cb", "NewFolder"),
+];
+
 fn std_picture_rows() -> Vec<(String, String)> {
     let Some((_, table)) = mdschema::static_schema()
         .tables()
@@ -111,5 +126,10 @@ fn platform_pictures() -> Vec<(String, [u8; 16])> {
             let g = brace::Guid::parse(key)?;
             Some((name.as_str()?.to_string(), *g.as_bytes()))
         })
+        .chain(
+            NOT_IN_THE_TABLE.iter().filter_map(|(g, name)| {
+                Some((name.to_string(), *brace::Guid::parse(g)?.as_bytes()))
+            }),
+        )
         .collect()
 }

@@ -9,8 +9,12 @@ use bsl_vm::{
     MemberKind, TypeId, Value,
 };
 use std::any::Any;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+type SetColumns = HashMap<usize, bsl_stdlib::TypeDescription>;
+pub(crate) type SectionTypes = Mutex<HashMap<(ObjId, usize), Arc<SetColumns>>>;
 
 const METHOD_BASE: u32 = 1 << 20;
 const COLUMN_BASE: u32 = 1 << 21;
@@ -270,6 +274,52 @@ impl TabView<'_> {
         HostError::not_implemented(&self.type_name(), &format!("{method}: {form}"))
     }
 
+    fn set_columns(&self, ex: &mut Execution) -> CallResult<Arc<SetColumns>> {
+        let key = (self.obj, self.tab);
+        let kept = || {
+            self.app
+                .section_types
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        if let Some(found) = kept().get(&key) {
+            return Ok(found.clone());
+        }
+        let model = self.app.model();
+        let (object, def) = (model.obj(self.obj).md, self.def());
+        let section = model
+            .config
+            .objects
+            .iter()
+            .find(|o| o.id == object)
+            .and_then(|o| o.children.iter().find(|c| Some(c.id) == def.map(|t| t.md)));
+        let mut columns = SetColumns::new();
+        for (at, f) in def.iter().flat_map(|t| t.fields.iter().enumerate()) {
+            let route_point = |a: &TypeAtom| matches!(a, TypeAtom::Platform(n) if n == "BusinessProcessRoutePointRef");
+            if f.std.is_some() || f.types.atoms.is_empty() || f.types.atoms.iter().any(route_point)
+            {
+                continue;
+            }
+            let Some(td) = section
+                .and_then(|t| t.children.iter().find(|c| Some(c.id) == f.md))
+                .and_then(|c| c.type_desc())
+                .filter(|td| td.types.iter().any(|t| t.set))
+            else {
+                continue;
+            };
+            match crate::values::typedesc::metadata_description(self.app, ex, td) {
+                Ok(description) => {
+                    columns.insert(at, description);
+                }
+                Err(CallError::Host(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let columns = Arc::new(columns);
+        kept().insert(key, columns.clone());
+        Ok(columns)
+    }
+
     fn atoms(&self, at: usize) -> &[TypeAtom] {
         self.def()
             .and_then(|def| def.fields.get(at))
@@ -500,13 +550,16 @@ impl TabView<'_> {
             .collect();
         let line_number = TypeSet::number(0, 0, false);
         let mut types = Vec::with_capacity(picked.len());
-        for (_, f) in &picked {
-            let set = if f.std == Some(StdAttr::LineNumber) {
-                &line_number
+        let sets = self.set_columns(ex)?;
+        for (at, f) in &picked {
+            let ty = if let Some(description) = sets.get(at) {
+                Ok(bsl_stdlib::new_type_description(description.clone()))
+            } else if f.std == Some(StdAttr::LineNumber) {
+                crate::values::typedesc::from_standard(self.app, ex, &line_number)
             } else {
-                &f.types
+                crate::values::typedesc::from_standard(self.app, ex, &f.types)
             };
-            match crate::values::typedesc::from_standard(self.app, ex, set) {
+            match ty {
                 Err(CallError::Host(_)) => {
                     let form = format!("тип колонки {}", f.name);
                     return Err(self.refuse("Выгрузить", &form).into());

@@ -16,6 +16,14 @@ pub(crate) fn from_metadata(
     ex: &mut Execution,
     td: &md_model::TypeDescription,
 ) -> CallResult<Value> {
+    Ok(new_type_description(metadata_description(app, ex, td)?))
+}
+
+pub(crate) fn metadata_description(
+    app: &Application,
+    ex: &mut Execution,
+    td: &md_model::TypeDescription,
+) -> CallResult<TypeDescription> {
     let model = app.model();
     let lookup = |id| {
         model.objects.iter().find_map(|o| {
@@ -34,7 +42,7 @@ pub(crate) fn from_metadata(
     let all = description_with(app, ex, &set, &generated)?;
     let sets: Vec<String> = td.types.iter().filter(|t| t.set).map(clark).collect();
     if sets.is_empty() {
-        return Ok(new_type_description(all));
+        return Ok(all);
     }
     let beside = md_model::TypeDescription {
         types: td.types.iter().filter(|t| !t.set).cloned().collect(),
@@ -48,7 +56,7 @@ pub(crate) fn from_metadata(
         let beside = description_with(app, ex, &set, &generated)?;
         (beside.types().to_vec(), beside.qualifiers())
     };
-    Ok(new_type_description(all.with_sets(sets, &beside, own)))
+    Ok(all.with_sets(sets, &beside, own))
 }
 
 fn clark(t: &md_model::TypeRef) -> String {

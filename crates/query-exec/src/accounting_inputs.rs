@@ -107,7 +107,7 @@ pub(crate) fn walk<'a>(
                     expr(e, d, f)?;
                 }
             }
-            PExpr::Compare(_, a, b) => {
+            PExpr::Compare(_, a, b) | PExpr::CompareKept(_, _, a, b) => {
                 expr(a, d, f)?;
                 expr(b, d, f)?;
             }

@@ -12,7 +12,7 @@ use super::client::{CloseNotify, CloseNotifyTarget, CloseResult, NotifyCall, Not
 pub use super::client::{CodeWindowMode, FieldChange, FormOwner, ListChosen, RowAction};
 use super::client::{
     after_write_live, before_write_live, create_value_live, list_settings_live, open_help_live,
-    refresh_help_live, show_in_list_live, write_choice_live,
+    refresh_help_live, show_in_list_live, write_choice_live, write_params_of,
 };
 
 const SHOW_IN_LIST: &str = "0:3a17e914-ec6a-4280-b4df-78914f40522b";
@@ -3414,11 +3414,13 @@ impl LiveForms {
     }
 
     pub fn write(&mut self, k: usize, document: bool) -> Result<bool, String> {
+        self.give_write_params(k, document, None);
         if self.before_write(k)? {
             return Ok(false);
         }
         let was_new = self.is_new_object(k);
-        self.with_live(k, |s, l| write_live(s, l, document, None))?;
+        let params = self.state.write_params();
+        self.with_live(k, |s, l| write_live(s, l, document, None, params))?;
         if self
             .forms
             .get(k)
@@ -3433,6 +3435,12 @@ impl LiveForms {
             self.refresh_lists_after_write(k, was_new);
         }
         Ok(ok)
+    }
+
+    fn give_write_params(&mut self, k: usize, document: bool, mode: Option<&'static str>) {
+        let live = self.forms.get(k).and_then(Option::as_ref);
+        let params = live.map(|l| write_params_of(l, document, mode));
+        self.state.give_write_params(params);
     }
 
     fn after_write(&mut self, k: usize) -> Result<(), String> {
@@ -3498,11 +3506,13 @@ impl LiveForms {
     }
 
     pub fn write_document(&mut self, k: usize, mode: &'static str) -> Result<bool, String> {
+        self.give_write_params(k, true, Some(mode));
         if self.before_write(k)? {
             return Ok(false);
         }
         let was_new = self.is_new_object(k);
-        self.with_live(k, |s, l| write_live(s, l, true, Some(mode)))?;
+        let params = self.state.write_params();
+        self.with_live(k, |s, l| write_live(s, l, true, Some(mode), params))?;
         let ok = !self.last_write_refused(k);
         if ok {
             self.after_write(k)?;

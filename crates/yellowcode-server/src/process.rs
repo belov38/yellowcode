@@ -292,6 +292,7 @@ impl RuntimeProcess {
             directory.with_cards(app.event_sink().enabled());
             app.install_users(directory.cards(), directory.name_key())
                 .map_err(|_| ProcessError::Open)?;
+            app.install_stored_password(directory.stored_password_of());
             let mut registry = Registry::new(catalog);
             bsl_stdlib::register(&mut registry);
             app.register(&mut registry)

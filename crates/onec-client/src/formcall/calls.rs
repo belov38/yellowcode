@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::code::Code;
-use super::{ServerMethod, body_of, find_method, words};
+use super::index::{CallKind, is_this};
+use super::{ServerMethod, is_ident_char};
 use crate::modules::{ModuleDef, ModuleId, ModuleKind};
-use crate::write::same_name;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommonTexts {
@@ -18,6 +18,14 @@ pub(crate) struct Commons<'c, 'f> {
     pub(crate) texts: &'c mut CommonTexts,
     pub(crate) fetch: &'c mut Fetch<'f>,
     pub(crate) warnings: Vec<String>,
+    by_code: HashMap<String, Common<'c>>,
+    globals: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone)]
+struct Common<'c> {
+    code: String,
+    def: &'c ModuleDef,
 }
 
 impl<'c, 'f> Commons<'c, 'f> {
@@ -26,38 +34,67 @@ impl<'c, 'f> Commons<'c, 'f> {
         texts: &'c mut CommonTexts,
         fetch: &'c mut Fetch<'f>,
     ) -> Commons<'c, 'f> {
+        let mut by_code = HashMap::with_capacity(defs.len());
+        for def in defs {
+            if matches!(
+                def.kind,
+                ModuleKind::Client | ModuleKind::Server | ModuleKind::Global
+            ) && let Some(code) = module_code(def)
+            {
+                by_code
+                    .entry(code.to_lowercase())
+                    .or_insert(Common { code, def });
+            }
+        }
         Commons {
             defs,
             texts,
             fetch,
             warnings: Vec::new(),
+            by_code,
+            globals: None,
         }
     }
 
-    fn module(&self, name: &str) -> Option<(String, &'c ModuleDef)> {
-        self.defs.iter().find_map(|m| {
-            if !matches!(
-                m.kind,
-                ModuleKind::Client | ModuleKind::Server | ModuleKind::Global
-            ) {
-                return None;
-            }
-            let code = module_code(m)?;
-            same_name(&code, name).then_some((code, m))
-        })
-    }
-
-    fn text(&mut self, code: &str, def: &ModuleDef) -> Option<Arc<Code>> {
-        let key = code.to_lowercase();
-        if !self.texts.texts.contains_key(&key) {
+    fn text(&mut self, key: &str, code: &str, def: &ModuleDef) -> Option<Arc<Code>> {
+        if !self.texts.texts.contains_key(key) {
             let read = (self.fetch)(&def.id).map(|t| Arc::new(Code::of(&t)));
             if let Err(e) = &read {
                 self.warnings
                     .push(format!("the client common module {code} was not read: {e}"));
             }
-            self.texts.texts.insert(key.clone(), read);
+            self.texts.texts.insert(key.to_string(), read);
         }
-        self.texts.texts.get(&key)?.as_ref().ok().cloned()
+        self.texts.texts.get(key)?.as_ref().ok().cloned()
+    }
+
+    fn text_of(&mut self, key: &str) -> Option<Arc<Code>> {
+        if let Some(read) = self.texts.texts.get(key) {
+            return read.as_ref().ok().cloned();
+        }
+        let Common { code, def } = self.by_code.get(key)?.clone();
+        self.text(key, &code, def)
+    }
+
+    fn global_of(&mut self, folded: &str) -> Option<String> {
+        if self.globals.is_none() {
+            let mut globals = HashMap::new();
+            for def in self.defs.iter().filter(|m| m.kind == ModuleKind::Global) {
+                let Some(code) = module_code(def) else {
+                    continue;
+                };
+                let key = code.to_lowercase();
+                if let Some(text) = self.text(&key, &code, def) {
+                    for name in text.index().names() {
+                        globals
+                            .entry(name.to_string())
+                            .or_insert_with(|| key.clone());
+                    }
+                }
+            }
+            self.globals = Some(globals);
+        }
+        self.globals.as_ref()?.get(folded).cloned()
     }
 }
 
@@ -70,44 +107,9 @@ fn module_code(m: &ModuleDef) -> Option<String> {
     (!code.is_empty()).then(|| code.to_string())
 }
 
-fn is_this(w: &str) -> bool {
-    matches!(w, "этаформа" | "этотобъект" | "thisform" | "thisobject")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Ctx {
-    Form,
-    Module(String),
-}
-
-impl Ctx {
-    fn key(&self) -> String {
-        match self {
-            Ctx::Form => String::new(),
-            Ctx::Module(m) => m.to_lowercase(),
-        }
-    }
-}
-
-pub(super) fn defined_names(code: &str) -> Vec<String> {
-    let w = words(code);
-    let starts = ["процедура", "procedure", "функция", "function"];
-    w.iter()
-        .zip(w.iter().skip(1))
-        .filter(|((_, k), _)| starts.contains(&k.to_lowercase().as_str()))
-        .map(|(_, (_, n))| n.to_lowercase())
-        .collect()
-}
-
-fn last_word(s: &str) -> Option<&str> {
-    let s = s.trim_end();
-    let start = s
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
-        .last()
-        .map(|(i, _)| i)?;
-    Some(&s[start..])
+fn first_word(s: &str) -> Option<&str> {
+    let s = &s[s.find(is_ident_char)?..];
+    Some(&s[..s.find(|c| !is_ident_char(c)).unwrap_or(s.len())])
 }
 
 fn offset(text: &str, part: &str) -> usize {
@@ -115,155 +117,99 @@ fn offset(text: &str, part: &str) -> usize {
 }
 
 struct Walk<'w, 'c, 'f> {
-    form: Arc<Code>,
-    methods: &'w [ServerMethod],
+    methods: HashMap<String, &'w ServerMethod>,
     commons: Option<&'w mut Commons<'c, 'f>>,
-    defined: HashMap<String, Vec<String>>,
-    globals: Option<Vec<(String, Vec<String>)>>,
-    seen: Vec<(String, String)>,
+    seen: HashMap<String, HashSet<usize>>,
     calls: Vec<String>,
+    called: HashSet<String>,
 }
 
-impl Walk<'_, '_, '_> {
+type Ctx<'a> = Option<&'a str>;
+
+impl<'w> Walk<'w, '_, '_> {
     fn call(&mut self, c: String) {
-        if !self.calls.iter().any(|x| same_name(x, &c)) {
+        if self.called.insert(c.to_lowercase()) {
             self.calls.push(c);
         }
     }
 
-    fn code_of(&mut self, ctx: &Ctx) -> Option<Arc<Code>> {
-        match ctx {
-            Ctx::Form => Some(self.form.clone()),
-            Ctx::Module(m) => {
-                let commons = self.commons.as_deref_mut()?;
-                let (code, def) = commons.module(m)?;
-                commons.text(&code, def)
-            }
-        }
-    }
-
-    fn defines(&mut self, ctx: &Ctx, text: &str, name: &str) -> bool {
-        self.defined
-            .entry(ctx.key())
-            .or_insert_with(|| defined_names(text))
-            .contains(&name.to_lowercase())
-    }
-
-    fn global_of(&mut self, name: &str) -> Option<String> {
-        if self.globals.is_none() {
-            let mut globals = Vec::new();
-            if let Some(commons) = self.commons.as_deref_mut() {
-                let defs: Vec<(String, &ModuleDef)> = commons
-                    .defs
-                    .iter()
-                    .filter(|m| m.kind == ModuleKind::Global)
-                    .filter_map(|m| Some((module_code(m)?, m)))
-                    .collect();
-                for (code, def) in defs {
-                    if let Some(text) = commons.text(&code, def) {
-                        globals.push((code, defined_names(&text.text)));
-                    }
-                }
-            }
-            self.globals = Some(globals);
-        }
-        let key = name.to_lowercase();
-        self.globals
-            .as_ref()?
-            .iter()
-            .find(|(_, names)| names.contains(&key))
-            .map(|(code, _)| code.clone())
-    }
-
-    fn name(&mut self, ctx: &Ctx, name: &str) {
-        if *ctx == Ctx::Form
-            && let Some(m) = find_method(self.methods, name)
+    fn name(&mut self, ctx: Ctx, code: &Code, folded: &str) {
+        if ctx.is_none()
+            && let Some(m) = self.methods.get(folded)
         {
             let n = m.name.clone();
             self.call(n);
             return;
         }
-        let Some(code) = self.code_of(ctx) else {
-            return;
-        };
-        if self.defines(ctx, &code.text, name) {
-            self.procedure(ctx, name);
+        if code.index().proc(folded).is_some() {
+            self.procedure(ctx, code, folded);
             return;
         }
-        if let Some(g) = self.global_of(name) {
-            self.procedure(&Ctx::Module(g), name);
-        }
-    }
-
-    fn module_call(&mut self, module: &str, name: &str) {
-        let Some((code, def)) = self.commons.as_deref().and_then(|c| c.module(module)) else {
-            return;
-        };
-        if def.kind == ModuleKind::Server {
-            self.call(format!("{code}.{name}"));
-        } else {
-            self.procedure(&Ctx::Module(code), name);
+        if let Some(commons) = self.commons.as_deref_mut()
+            && let Some(g) = commons.global_of(folded)
+            && let Some(code) = commons.text_of(&g)
+        {
+            self.procedure(Some(&g), &code, folded);
         }
     }
 
-    fn procedure(&mut self, ctx: &Ctx, name: &str) {
-        let key = (ctx.key(), name.to_lowercase());
-        if self.seen.contains(&key) {
-            return;
-        }
-        self.seen.push(key);
-        let Some(code) = self.code_of(ctx) else {
+    fn module_call(&mut self, module: &str, folded: &str, name: &str) {
+        let Some(commons) = self.commons.as_deref_mut() else {
             return;
         };
-        if let Some(b) = body_of(&code.text, name) {
-            let from = offset(&code.text, b);
-            self.body(ctx, &code, from, from + b.len());
+        let Some(common) = commons.by_code.get(module) else {
+            return;
+        };
+        if common.def.kind == ModuleKind::Server {
+            let call = format!("{}.{name}", common.code);
+            self.call(call);
+        } else if let Some(code) = commons.text_of(module) {
+            self.procedure(Some(module), &code, folded);
         }
     }
 
-    fn body(&mut self, ctx: &Ctx, code: &Code, from: usize, to: usize) {
-        let text = &code.text;
-        for (at, w) in words(&text[from..to]) {
-            let at = from + at;
-            let after = text[at + w.len()..to].trim_start();
-            if !after.starts_with('(') {
+    fn procedure(&mut self, ctx: Ctx, code: &Code, folded: &str) {
+        let index = code.index();
+        let Some(proc) = index.proc(folded) else {
+            return;
+        };
+        let key = ctx.unwrap_or_default();
+        let new = match self.seen.get_mut(key) {
+            Some(seen) => seen.insert(proc),
+            None => self
+                .seen
+                .insert(key.to_string(), HashSet::from([proc]))
+                .is_none(),
+        };
+        if new && let Some((from, to)) = index.body(proc) {
+            self.body(ctx, code, from, to);
+        }
+    }
+
+    fn body(&mut self, ctx: Ctx, code: &Code, from: usize, to: usize) {
+        let calls = &code.index().calls;
+        let start = calls.partition_point(|c| c.at < from);
+        for c in calls[start..].iter().take_while(|c| c.at < to) {
+            if c.open >= to {
                 continue;
             }
-            let open = to - after.len();
-            let before = text[..at].trim_end();
-            let folded = w.to_lowercase();
-            let prev = last_word(before).map(str::to_lowercase);
-            if matches!(folded.as_str(), "описаниеоповещения" | "notifydescription")
-                && matches!(prev.as_deref(), Some("новый" | "new"))
-            {
-                self.notify(ctx, code, open, to);
-                continue;
-            }
-            if let Some(q) = before.strip_suffix('.') {
-                let Some(q) = last_word(q) else {
-                    continue;
-                };
-                if is_this(&q.to_lowercase()) {
-                    self.name(ctx, w);
-                } else {
-                    self.module_call(q, w);
+            match &c.kind {
+                CallKind::Own(name) => self.name(ctx, code, name),
+                CallKind::Of(module, name) => {
+                    self.module_call(module, name, &code.text[c.at..c.at + c.len])
                 }
-                continue;
-            }
-            if matches!(
-                folded.as_str(),
-                "подключитьобработчикожидания" | "attachidlehandler"
-            ) {
-                if let Some((name, _)) = literal_arg(code, open + 1, to) {
-                    self.name(ctx, &name);
+                CallKind::Notify => self.notify(ctx, code, c.open, to),
+                CallKind::Idle => {
+                    if let Some((name, _)) = literal_arg(code, c.open + 1, to) {
+                        self.name(ctx, code, &name.to_lowercase());
+                    }
                 }
-                continue;
+                CallKind::Nameless => {}
             }
-            self.name(ctx, w);
         }
     }
 
-    fn notify(&mut self, ctx: &Ctx, code: &Code, open: usize, to: usize) {
+    fn notify(&mut self, ctx: Ctx, code: &Code, open: usize, to: usize) {
         let Some((name, after)) = literal_arg(code, open + 1, to) else {
             return;
         };
@@ -271,18 +217,23 @@ impl Walk<'_, '_, '_> {
         let Some(rest) = rest.strip_prefix(',') else {
             return;
         };
-        let Some((_, owner)) = words(rest).first().copied() else {
+        let Some(owner) = first_word(rest) else {
             return;
         };
         if !rest.trim_start().starts_with(owner) {
             return;
         }
-        if is_this(&owner.to_lowercase()) {
-            self.name(ctx, &name);
-        } else if let Some((m, def)) = self.commons.as_deref().and_then(|c| c.module(owner))
-            && def.kind != ModuleKind::Server
+        let (owner, name) = (owner.to_lowercase(), name.to_lowercase());
+        if is_this(&owner) {
+            self.name(ctx, code, &name);
+        } else if let Some(commons) = self.commons.as_deref_mut()
+            && commons
+                .by_code
+                .get(&owner)
+                .is_some_and(|m| m.def.kind != ModuleKind::Server)
+            && let Some(code) = commons.text_of(&owner)
         {
-            self.procedure(&Ctx::Module(m), &name);
+            self.procedure(Some(&owner), &code, &name);
         }
     }
 }
@@ -302,15 +253,13 @@ pub(super) fn calls_in(
     commons: Option<&mut Commons>,
 ) -> Vec<String> {
     let mut walk = Walk {
-        form: Arc::new(form.clone()),
-        methods,
+        methods: methods.iter().map(|m| (m.name.to_lowercase(), m)).collect(),
         commons,
-        defined: HashMap::new(),
-        globals: None,
-        seen: Vec::new(),
+        seen: HashMap::new(),
         calls: Vec::new(),
+        called: HashSet::new(),
     };
-    walk.body(&Ctx::Form, form, from, to);
+    walk.body(None, form, from, to);
     walk.calls
 }
 

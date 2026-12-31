@@ -76,10 +76,12 @@ pub(crate) fn is_poisoned_transaction(text: &str) -> bool {
 pub(crate) fn of_the_rows(e: &BatchError) -> bool {
     match e {
         BatchError::Exec(ExecError::Runtime(_)) => true,
+        BatchError::Exec(ExecError::Rights(e)) => {
+            (e.chain.iter()).any(|m| m.msg == query_syntax::MsgId::SELECT_ERROR_ACCESSDENIEDTABLE)
+        }
         BatchError::Compile(_)
         | BatchError::Exec(
-            ExecError::Rights(_)
-            | ExecError::Host(_)
+            ExecError::Host(_)
             | ExecError::Fatal(_)
             | ExecError::Later { .. }
             | ExecError::Memory(_)

@@ -70,6 +70,10 @@ fn tab_value(cx: &Arc<MdCtx>, i: usize) -> Value {
     Value::Object(std::rc::Rc::new(StdTab { cx: cx.clone(), i }))
 }
 
+pub(super) fn has(v: &dyn std::any::Any) -> bool {
+    v.is::<StdTabs>() || v.is::<StdTab>() || v.is::<StdTabAttr>()
+}
+
 impl HostObject for StdTabs {
     fn type_id(&self) -> TypeId {
         type_of(&self.cx, "ОписанияСтандартныхТабличныхЧастей")

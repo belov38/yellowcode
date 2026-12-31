@@ -146,6 +146,19 @@ fn refuse_in_form_data(ex: &Execution, v: &Value) -> CallResult<()> {
 }
 const CURRENT_ITEM: &str = "ТекущийЭлемент";
 
+#[derive(Clone, Debug)]
+pub(crate) enum Lost {
+    Document(String),
+    Part { field: String, reread: bool },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NotTaken {
+    pub(crate) attribute: String,
+    pub(crate) field: Option<String>,
+    pub(crate) stays: Value,
+}
+
 pub struct ServerFormObject {
     t: TypeIdx,
     attrs: RefCell<Vec<(String, Value)>>,
@@ -168,6 +181,11 @@ pub struct ServerFormObject {
     modified_set: std::cell::Cell<bool>,
     opened_modified: std::cell::Cell<bool>,
     data_locked: std::cell::Cell<bool>,
+    changes_lost: RefCell<Option<Lost>>,
+    not_taken: RefCell<(Vec<NotTaken>, bool)>,
+    closing_refused: std::cell::Cell<bool>,
+    method_skipped: std::cell::Cell<bool>,
+    refilled: std::cell::Cell<u64>,
     created: std::cell::Cell<bool>,
     report: RefCell<Option<ReportExtension>>,
     write_spec: RefCell<Option<WriteSpec>>,
@@ -717,6 +735,11 @@ impl ServerFormObject {
             modified_set: std::cell::Cell::new(false),
             opened_modified: std::cell::Cell::new(false),
             data_locked: std::cell::Cell::new(false),
+            changes_lost: RefCell::new(None),
+            not_taken: RefCell::new((Vec::new(), false)),
+            closing_refused: std::cell::Cell::new(false),
+            method_skipped: std::cell::Cell::new(false),
+            refilled: std::cell::Cell::new(0),
             created: std::cell::Cell::new(false),
             report: RefCell::new(None),
             write_spec: RefCell::new(None),
@@ -920,6 +943,14 @@ impl ServerFormObject {
         .collect()
     }
 
+    pub(crate) fn note_refilled(&self) {
+        self.refilled.set(self.refilled.get().saturating_add(1));
+    }
+
+    pub(crate) fn take_refilled(&self) -> u64 {
+        self.refilled.take()
+    }
+
     pub(crate) fn filled_by_code(&self, name: &str) -> bool {
         self.by_code.borrow().iter().any(|n| same(n, name))
     }
@@ -939,6 +970,72 @@ impl ServerFormObject {
 
     pub(crate) fn seed_data_locked(&self, on: bool) {
         self.data_locked.set(on);
+    }
+
+    pub(crate) fn changes_refused(&self, field: &str) {
+        let mut lost = self.changes_lost.borrow_mut();
+        if !matches!(*lost, Some(Lost::Document(_))) {
+            *lost = Some(Lost::Document(field.to_string()));
+        }
+    }
+
+    pub(crate) fn lines_lost(&self, field: String, reread: bool) {
+        let mut lost = self.changes_lost.borrow_mut();
+        match &*lost {
+            None => {}
+            Some(Lost::Part { reread: true, .. }) if !reread => {}
+            Some(_) => return,
+        }
+        *lost = Some(Lost::Part { field, reread });
+    }
+
+    pub(crate) fn values_lost(&self, values: Vec<NotTaken>) {
+        if values.is_empty() {
+            return;
+        }
+        let mut kept = self.not_taken.borrow_mut();
+        for v in values {
+            if !(kept.0.iter()).any(|k| k.attribute == v.attribute && k.field == v.field) {
+                kept.0.push(v);
+            }
+        }
+        kept.1 = false;
+    }
+
+    pub(crate) fn take_values_lost(&self) -> (Vec<NotTaken>, bool) {
+        self.not_taken.take()
+    }
+
+    pub(crate) fn values_told(&self, values: Vec<NotTaken>) {
+        *self.not_taken.borrow_mut() = (values, true);
+    }
+
+    pub(crate) fn read_anew(&self, main: &str) {
+        self.not_taken
+            .borrow_mut()
+            .0
+            .retain(|v| v.attribute != main);
+        let mut lost = self.changes_lost.borrow_mut();
+        if matches!(*lost, Some(Lost::Part { reread: true, .. })) {
+            *lost = None;
+            self.closing_refused.set(false);
+        }
+    }
+
+    pub(crate) fn changes_lost(&self) -> Option<Lost> {
+        self.changes_lost.borrow().clone()
+    }
+
+    pub(crate) fn refuse_closing(&self) -> bool {
+        self.closing_refused.replace(true)
+    }
+
+    pub(crate) fn skip_method(&self) {
+        self.method_skipped.set(true);
+    }
+
+    pub(crate) fn take_skipped(&self) -> bool {
+        self.method_skipped.replace(false)
     }
 
     pub(crate) fn data_locked(&self) -> bool {
@@ -1229,9 +1326,18 @@ impl ServerFormObject {
     }
 
     fn write_on_server(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
-        if !args.is_empty() {
-            return Err(HostError::not_implemented(FORM, "Записать (с параметрами записи)").into());
-        }
+        let params = match crate::args::value(ex, args, 0)? {
+            Value::Undefined => None,
+            given
+                if bsl_stdlib::structure_fields(&given).is_some()
+                    && !bsl_stdlib::is_fixed_structure(&given) =>
+            {
+                Some(given)
+            }
+            _ => {
+                return Err(bsl_stdlib::bind::type_mismatch(1).into());
+            }
+        };
         if self.written_by_client.get() {
             return Err(HostError::not_implemented(
                 FORM,
@@ -1247,13 +1353,34 @@ impl ServerFormObject {
             );
         };
         let events = self.events_now();
+        let document = crate::open::is_document(ex, self, &main)?;
+        let named = |key, of: &str| -> CallResult<Option<&'static str>> {
+            match (params.as_ref()).and_then(|p| crate::open::write_parameter(p, key).0) {
+                Some(v) if document => match bsl_stdlib::api::system_enum_names(&v) {
+                    Some((t, name)) if t == of => Ok(Some(name)),
+                    _ => Err(HostError::text(
+                        "Недопустимое значение параметра (параметр номер '1')",
+                        "Invalid parameter value (parameter number '1')",
+                    )
+                    .into()),
+                },
+                _ => Ok(None),
+            }
+        };
+        let asked = named(crate::open::WRITE_MODE, "DocumentWriteMode")?.unwrap_or("Write");
+        let posting = match named(crate::open::POSTING_MODE, "DocumentPostingMode")? {
+            Some("RealTime") => crate::open::PostingAsked::RealTime,
+            Some(_) => crate::open::PostingAsked::Regular,
+            None => crate::open::PostingAsked::Form,
+        };
         let ev = crate::WriteEvents {
             events: &events,
             command: false,
-            posting: crate::open::PostingAsked::Form,
+            posting,
+            params,
         };
-        let mode = if crate::open::is_document(ex, self, &main)? {
-            Some(crate::open::mode_of_write(ex, self, &main, "Write")?)
+        let mode = if document {
+            Some(crate::open::mode_of_write(ex, self, &main, asked)?)
         } else {
             None
         };
@@ -1307,7 +1434,7 @@ impl ServerFormObject {
         let data = self
             .attribute(&spec.main)
             .ok_or_else(|| no_attribute(&spec.main))?;
-        let object = data::from_form(ex, &data)?
+        let object = data::object_of(ex, &data)?
             .filter(appobj::objects::is_reference_object)
             .ok_or_else(|| refuse("основной реквизит не объект ссылочного типа"))?;
         let reference = ex.get_member(&object, "Ссылка")?;
@@ -1318,9 +1445,10 @@ impl ServerFormObject {
         if matches!(read, Value::Undefined | Value::Null) {
             return Err(refuse("объекта нет в базе"));
         }
-        data::fill_form(ex, &read, &data)?;
+        data::fill_form_as(ex, &read, &data, true)?;
         crate::open::read_movements(ex, &data, &spec.registers)?;
         self.main_changed(true);
+        self.note_refilled();
         if let Some(handler) = self.handler("OnReadAtServer") {
             crate::open::call_handler(ex, &inst, &handler, vec![read])?;
         }

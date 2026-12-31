@@ -463,7 +463,8 @@ impl InterimSelectionSecurity {
                 })
             }
             crate::rights::DataRead::Denied
-                if def.kind == ObjKind::ExchangePlan && what == "Выбрать" =>
+                if def.kind == ObjKind::ExchangePlan && what == "Выбрать"
+                    || refused_as_in_1c(def.kind) && matches!(what, "Выбрать" | "НайтиПо") =>
             {
                 Err(crate::rights::access_violation())
             }
@@ -626,7 +627,7 @@ impl Drop for State {
     }
 }
 
-const RECORD_DENIED: &str =
+pub(crate) const RECORD_DENIED: &str =
     "У пользователя недостаточно прав на исполнение операции над базой данных.";
 
 pub(crate) fn is_record_denied(e: &HostError) -> bool {
@@ -1154,6 +1155,16 @@ impl HostObject for SelectionObject {
     }
 }
 
+fn refused_as_in_1c(kind: ObjKind) -> bool {
+    matches!(
+        kind,
+        ObjKind::Catalog
+            | ObjKind::Document
+            | ObjKind::ChartOfAccounts
+            | ObjKind::ChartOfCharacteristicTypes
+    )
+}
+
 pub(crate) fn select(
     ex: &mut Execution,
     app: &Application,
@@ -1446,20 +1457,34 @@ fn rounded_number(v: &Value) -> Option<bsl_prim::Number> {
     (!r.is_negative()).then_some(r)
 }
 
-fn trimmed_sample(s: &bsl_prim::Str) -> Value {
-    Value::from(s.to_string_lossy().trim_end_matches(' '))
+fn number_sample(v: &Value, length: u32) -> Option<Value> {
+    let n = rounded_number(v)?;
+    let digits = n.to_xml_string().len();
+    if length == 0 || digits <= length as usize {
+        return Some(Value::Number(n));
+    }
+    bsl_prim::Number::parse(&"9".repeat(length as usize)).map(Value::Number)
 }
 
-fn digits_of(n: &bsl_prim::Number) -> Option<Value> {
-    n.is_integer()
-        .then(|| Value::from(n.to_xml_string().as_str()))
+fn text_sample(s: &bsl_prim::Str, length: u32) -> Value {
+    let text = s.to_string_lossy();
+    let text = match text.char_indices().nth(length as usize) {
+        Some((end, _)) if length > 0 => text.get(..end).unwrap_or(&text),
+        _ => &text,
+    };
+    Value::from(text.trim_end_matches(' '))
+}
+
+fn digits_of(n: &bsl_prim::Number, length: u32) -> Option<Value> {
+    let text = n.is_integer().then(|| n.to_xml_string())?;
+    (length == 0 || text.len() <= length as usize).then(|| Value::from(text.as_str()))
 }
 
 fn code_value(def: &crate::model::ObjDef, v: &Value) -> Option<Value> {
     match (def.behavior.code_type, v) {
-        (CodeType::String, Value::String(s)) => Some(trimmed_sample(s)),
-        (CodeType::String, Value::Number(n)) => digits_of(n),
-        (CodeType::Number, v) => rounded_number(v).map(Value::Number),
+        (CodeType::String, Value::String(s)) => Some(text_sample(s, 0)),
+        (CodeType::String, Value::Number(n)) => digits_of(n, def.behavior.code_length),
+        (CodeType::Number, v) => number_sample(v, def.behavior.code_length),
         _ => None,
     }
 }
@@ -1544,6 +1569,14 @@ pub(crate) fn manager_call(
         owner_no: p.number("Владелец"),
         ..SelectSpec::default()
     };
+    let search = match name {
+        "НайтиПоНаименованию" | "НайтиПоНомеру" => true,
+        "НайтиПоКоду" => field_index(def, "Код").is_some(),
+        _ => false,
+    };
+    if search && refused_as_in_1c(def.kind) && !crate::rights::may_read(ex, app, def.md) {
+        return Err(crate::rights::access_violation().into());
+    }
     match name {
         "Выбрать" | "ВыбратьИерархически" => {
             spec.hierarchical = name == "ВыбратьИерархически";
@@ -1706,9 +1739,9 @@ pub(crate) fn manager_call(
 fn number_value(def: &crate::model::ObjDef, v: Option<&Value>) -> Option<Value> {
     let v = v?;
     match (def.behavior.number_type, v) {
-        (CodeType::String, Value::String(s)) => Some(trimmed_sample(s)),
-        (CodeType::String, Value::Number(n)) => digits_of(n),
-        (CodeType::Number, v) => rounded_number(v).map(Value::Number),
+        (CodeType::String, Value::String(s)) => Some(text_sample(s, def.behavior.number_length)),
+        (CodeType::String, Value::Number(n)) => digits_of(n, def.behavior.number_length),
+        (CodeType::Number, v) => number_sample(v, def.behavior.number_length),
         _ => None,
     }
 }

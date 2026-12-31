@@ -79,6 +79,18 @@ pub(crate) fn columns(
     columns_of(ex, &cols)
 }
 
+pub(crate) fn nothing_open(
+    ex: &mut bsl_vm::Execution,
+    attr: &ListAttr,
+) -> Result<bool, QueryError> {
+    let closed =
+        super::super::closed_columns::closed(ex, attr.query_text.as_deref().unwrap_or_default())?;
+    if closed.is_empty() {
+        return Ok(false);
+    }
+    Ok(columns(ex, attr)?.iter().all(|(n, _)| closed.has(None, n)))
+}
+
 pub(crate) fn result_columns(
     ex: &mut bsl_vm::Execution,
     result: &bsl_vm::Value,
@@ -129,9 +141,7 @@ fn computed_map(
         return Ok(None);
     };
     for f in &attr.use_always {
-        let Some((c, _)) = columns.iter().find(|(c, _)| same_word(c, f)) else {
-            return Ok(None);
-        };
+        let c = (columns.iter().find(|(c, _)| same_word(c, f))).map_or(f, |(c, _)| c);
         if !fields.contains(c) {
             fields.push(c.clone());
         }
@@ -144,6 +154,7 @@ pub(crate) struct Source {
     pub(crate) used: Vec<(String, u32)>,
     pub(crate) key_fields: Vec<String>,
     pub(crate) several: bool,
+    pub(crate) needed: Vec<String>,
 }
 
 pub(crate) fn source(
@@ -182,7 +193,11 @@ pub(crate) fn source(
     let used = (used.into_iter())
         .filter(|(n, _)| !closed.has(None, n))
         .collect();
+    let mut needed = attr.use_always.clone();
+    shown_fields(items, name, &mut needed);
+    needed.retain(|n| !closed.has(None, n));
     Ok(Source {
+        needed,
         attr,
         used,
         key_fields,
@@ -254,25 +269,22 @@ fn code_settings(
     })
 }
 
-fn list_params(query: &str) -> Vec<String> {
+pub(super) fn list_params(query: &str) -> Vec<String> {
     let w = words(&strip_query_comments(query));
-    let mut out = Vec::new();
-    for (i, v) in w.iter().enumerate() {
-        if !(same_word(v, "В") || same_word(v, "IN")) {
-            continue;
-        }
-        if let [open, amp, name, close, ..] = &w[i + 1..]
-            && open == "("
-            && amp == "&"
-            && close == ")"
-        {
-            out.push(name.clone());
-        }
+    let (mut lists, mut others) = (Vec::new(), Vec::new());
+    for i in (0..w.len()).filter(|i| w[*i] == "&") {
+        let Some(name) = w.get(i + 1) else { continue };
+        let alone = i >= 2
+            && (same_word(&w[i - 2], "В") || same_word(&w[i - 2], "IN"))
+            && w[i - 1] == "("
+            && w.get(i + 2).is_some_and(|c| c == ")");
+        if alone { &mut lists } else { &mut others }.push(name.clone());
     }
-    out
+    lists.retain(|n| !others.iter().any(|o| same_word(o, n)));
+    lists
 }
 
-fn list_default(value_type: &str, default: &str) -> Option<String> {
+pub(super) fn list_default(value_type: &str, default: &str) -> Option<String> {
     let inner = value_type
         .strip_prefix("<valueType>")?
         .strip_suffix("</valueType>")?;
@@ -521,6 +533,14 @@ fn changes_version(is_static: bool, old_compat: bool, table: bool, connected: bo
         return loading;
     }
     loading + 2 + if old_compat { 0 } else { 2 } + if connected { 2 } else { 0 }
+}
+
+fn shown_fields(items: &[form_model::Item], name: &str, out: &mut Vec<String>) {
+    for it in items {
+        let of_list = |p: &String| Some(p.strip_prefix(name)?.strip_prefix('.')?.to_string());
+        out.extend(it.props.data_path.as_ref().and_then(of_list));
+        shown_fields(&it.children, name, out);
+    }
 }
 
 pub(crate) fn shown_columns(

@@ -401,6 +401,96 @@ fn show_warning(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
     Ok(Value::Undefined)
 }
 
+pub(super) struct ErrorProcessing {
+    library: bsl_vm::ObjRef,
+}
+
+pub(super) const ERROR_PROCESSING: [&str; 2] = ["ОбработкаОшибок", "ErrorProcessing"];
+const SHOW_ERROR: &str = "ПоказатьИнформациюОбОшибке";
+
+pub(super) fn is_error_processing(name: &str) -> bool {
+    let n = fold_name(name);
+    ERROR_PROCESSING.iter().any(|p| fold_name(p) == n)
+}
+
+pub(super) fn error_processing(ex: &mut Execution) -> Result<Value, bsl_vm::Exception> {
+    let v = ex.global_property(ERROR_PROCESSING[0])?;
+    Ok(match v {
+        Value::Object(library) => Value::Object(std::rc::Rc::new(ErrorProcessing { library })),
+        other => other,
+    })
+}
+
+impl bsl_vm::HostObject for ErrorProcessing {
+    fn type_id(&self) -> bsl_vm::TypeId {
+        bsl_vm::HostObject::type_id(&*self.library)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn get(&self, ex: &mut Execution, m: bsl_vm::MemberId) -> CallResult<Value> {
+        self.library.get(ex, m)
+    }
+    fn set(&self, ex: &mut Execution, m: bsl_vm::MemberId, v: Value) -> CallResult<()> {
+        self.library.set(ex, m, v)
+    }
+    fn call(&self, ex: &mut Execution, m: bsl_vm::MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let show = platform_catalog::catalog()
+            .find_type("МенеджерОбработкиОшибок")
+            .and_then(|t| super::collections::platform_member(t, m))
+            == Some(SHOW_ERROR);
+        if show {
+            show_error(ex, &self.library, args)
+        } else {
+            self.library.call(ex, m, args)
+        }
+    }
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
+        self.library.presentation(ex)
+    }
+}
+
+const MESSAGE_FOR_USER: u32 = 80317;
+
+fn show_error(ex: &mut Execution, library: &bsl_vm::ObjRef, args: &[Arg]) -> CallResult<Value> {
+    if args.iter().skip(1).any(|a| !matches!(a, Arg::Omitted)) {
+        return Err(CallError::Exc(super::stop(
+            ex,
+            &format!(
+                "{SHOW_ERROR}: the parameters after the error are not implemented on this client"
+            ),
+            false,
+        )));
+    }
+    let info = arg(ex, args, 0)?;
+    let brief = host_data(ex)
+        .and_then(|d| d.bridge.borrow().session.compatibility_live())
+        .is_some_and(|m| m < MESSAGE_FOR_USER);
+    let text = ex.call_method(
+        &Value::Object(library.clone()),
+        if brief {
+            "КраткоеПредставлениеОшибки"
+        } else {
+            "СообщениеОбОшибкеДляПользователя"
+        },
+        &mut [Arg::Val(info)],
+        true,
+    )?;
+    let parsed = WarningArgs {
+        text: ex.present(&text)?.to_string_lossy(),
+        positive_timeout: 0,
+        title: String::new(),
+    };
+    let scenario = host_data(ex)
+        .is_some_and(|d| d.bridge.borrow().ui.answers.unanswered == super::ui::Unanswered::Wait);
+    if scenario {
+        warning_in_scenario(ex, SHOW_ERROR, &parsed, true)?;
+    } else {
+        super::platform::output(ex, SHOW_ERROR, parsed.text);
+    }
+    Ok(Value::Undefined)
+}
+
 fn modal_warning(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
     const KIND: &str = "Предупреждение";
     let parsed = parse_warning_args(ex, args, 0)?;

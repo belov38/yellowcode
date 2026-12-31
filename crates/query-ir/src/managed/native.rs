@@ -318,6 +318,11 @@ impl<'a, T> NativeOwned<'a, Option<T>> {
         Self::leaf(None, scope, 0)
     }
 }
+impl<T> NativeOwned<'_, Vec<T>> {
+    pub(crate) fn empty() -> Self {
+        Self::leaf(Vec::new(), None, 0)
+    }
+}
 impl<T> NativeVec<'_, T> {
     pub(crate) fn items(&self) -> &[T] {
         self.owner.trusted_borrow()

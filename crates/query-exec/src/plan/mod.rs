@@ -1,6 +1,8 @@
 mod access;
 pub(crate) mod balance;
 mod joins;
+mod late;
+mod led;
 mod listed;
 mod temp;
 
@@ -312,7 +314,7 @@ pub fn plan_rel(
             collated,
             one_area,
         }
-        .rel(rel, false, Vec::new())
+        .statement(rel)
     })
 }
 
@@ -334,7 +336,7 @@ pub(crate) fn plan_rel_driven(
             collated,
             one_area,
         }
-        .rel(rel, false, Vec::new())
+        .statement(rel)
     })
 }
 
@@ -374,6 +376,20 @@ pub(crate) struct Planner<'m> {
 }
 
 impl Planner<'_> {
+    fn statement(&self, r: &query_ir::RelL) -> Result<Plan, ExecError> {
+        match self.opts.force {
+            Some(Force::Written) => self.rel(r, false, Vec::new()),
+            _ => self.rel(&self.led(&late::late(r)), false, Vec::new()),
+        }
+    }
+
+    fn led<'r>(&self, r: &'r query_ir::RelL) -> std::borrow::Cow<'r, query_ir::RelL> {
+        match self.opts.force {
+            None | Some(Force::Index) => led::led(r, &|t, f| self.begins_an_index(t, f)),
+            _ => std::borrow::Cow::Borrowed(r),
+        }
+    }
+
     fn own_reference(
         &self,
         input: &query_ir::RelL,
@@ -477,11 +493,19 @@ impl Planner<'_> {
             ),
             R::Filter { input, pred } => {
                 let mut p = pending;
-                conjuncts(pred, &mut p);
-                match self.one_balance(input, &p)? {
+                let mut last = Vec::new();
+                if self.opts.force == Some(Force::Written) {
+                    conjuncts(pred, &mut p);
+                } else {
+                    let mut own = Vec::new();
+                    conjuncts(pred, &mut own);
+                    (p, last) = late::in_order(p, own);
+                }
+                let plan = match self.one_balance(input, &p)? {
                     Some(plan) => plan,
                     None => self.rel(input, rep, p)?,
-                }
+                };
+                wrap(plan, last)
             }
             R::Join {
                 kind,
@@ -581,7 +605,7 @@ impl Planner<'_> {
             } => Plan::SemiJoin {
                 input: Box::new(self.rel(input, rep, pending)?),
                 l: l.clone(),
-                q: Box::new(self.rel(q, false, Vec::new())?),
+                q: Box::new(self.rel(&self.led(q), false, Vec::new())?),
                 not: *not,
                 correlated: *correlated,
                 id: SubqueryId::next(),
@@ -632,6 +656,12 @@ impl Planner<'_> {
                 },
                 pending,
             ),
+        })
+    }
+
+    fn begins_an_index(&self, t: TableId, f: FieldId) -> bool {
+        self.map.try_table(t).is_some_and(|info| {
+            (info.indexes.iter()).any(|ix| !ix.absent && ix.fields.get(ix.prefix) == Some(&f))
         })
     }
 
@@ -716,7 +746,8 @@ pub(crate) fn walk(e: &PExpr, f: &mut dyn FnMut(&PExpr)) {
             recorder: b,
             ..
         }
-        | PExpr::Compare(_, a, b) => {
+        | PExpr::Compare(_, a, b)
+        | PExpr::CompareKept(_, _, a, b) => {
             go(a);
             go(b);
         }
@@ -845,6 +876,7 @@ fn extract_balance_hash_spec(input: &Plan) -> Option<crate::ops::dbeng_hash::Bal
                     cond.push(pred.clone());
                     inner = input;
                 }
+                cond.reverse();
                 let Plan::RegisterRows { step, .. } = inner else {
                     return None;
                 };
@@ -934,6 +966,7 @@ fn balance_group_spec(
             _ => return None,
         }
     };
+    cond.reverse();
     if step.kind != VtKind::Balance {
         return None;
     }
@@ -1012,6 +1045,7 @@ fn staged_group_spec(
             _ => return None,
         }
     };
+    cond.reverse();
     let RegisterRowsKindL::Accumulation(st) = &step.rows else {
         return None;
     };
@@ -1163,12 +1197,15 @@ fn sorted_table_spec(p: &Plan) -> Option<crate::ops::sorted_table::SortedSpec> {
     }
 
     let mut preds = Vec::new();
+    let (mut levels, mut level) = (Vec::new(), 0usize);
     let mut cur = p;
     let mut join: Option<(TableId, &[FieldId], &PExpr)> = None;
     loop {
         match cur {
             Plan::Filter { input, pred } => {
+                level += 1;
                 conjuncts(pred, &mut preds);
+                levels.resize(preds.len(), level);
                 cur = input;
             }
             Plan::IndexJoin {
@@ -1188,10 +1225,15 @@ fn sorted_table_spec(p: &Plan) -> Option<crate::ops::sorted_table::SortedSpec> {
     }
     let mut own_preds = Vec::new();
     while let Plan::Filter { input, pred } = cur {
+        level += 1;
         if join.is_some() {
-            conjuncts(pred, &mut own_preds);
+            let mut lower = Vec::new();
+            conjuncts(pred, &mut lower);
+            lower.append(&mut own_preds);
+            own_preds = lower;
         } else {
             conjuncts(pred, &mut preds);
+            levels.resize(preds.len(), level);
         }
         cur = input;
     }
@@ -1231,17 +1273,13 @@ fn sorted_table_spec(p: &Plan) -> Option<crate::ops::sorted_table::SortedSpec> {
     let mut tests: Vec<(usize, FieldPred)> = Vec::new();
     let mut cond = Vec::new();
     let mut cond_fields = Vec::new();
-    for c in preds {
-        let mut own = true;
+    for (c, level) in preds.into_iter().zip(levels) {
         let mut read = Vec::new();
-        walk(c, &mut |x| {
-            if let PExpr::Col(i) = *x {
-                match columns.get(usize::from(i)) {
-                    Some(f) => read.push(*f),
-                    None => own = false,
-                }
-            }
-        });
+        let own = late::moved(c, &mut |i| {
+            read.push(*columns.get(usize::from(i))?);
+            Some(i)
+        })
+        .is_some();
         let candidate = tested(c).filter(|(col, pred)| match join {
             Some(_) => usize::from(*col) >= lw,
             None => {
@@ -1260,16 +1298,18 @@ fn sorted_table_spec(p: &Plan) -> Option<crate::ops::sorted_table::SortedSpec> {
             if bounds(c) {
                 cond_fields.extend(read.into_iter().flatten());
             }
-            cond.push(c.clone());
+            cond.push((level, c.clone()));
         }
     }
+    cond.sort_by_key(|(level, _)| std::cmp::Reverse(*level));
+    let upper = cond.into_iter().map(|(_, c)| c);
+    let mut cond = Vec::new();
     for c in own_preds {
         let mut read = Vec::new();
-        walk(c, &mut |x| {
-            if let PExpr::Col(i) = *x {
-                read.push(columns.get(usize::from(i)).copied().flatten());
-            }
-        });
+        late::moved(c, &mut |i| {
+            read.push(*columns.get(usize::from(i))?);
+            Some(i)
+        })?;
         if read.iter().any(Option::is_none) {
             return None;
         }
@@ -1278,6 +1318,7 @@ fn sorted_table_spec(p: &Plan) -> Option<crate::ops::sorted_table::SortedSpec> {
         }
         cond.push(c.clone());
     }
+    cond.extend(upper);
     let mut tests = tests.into_iter();
     let (col, pred) = tests.next()?;
     let (key_col, catalog) = match join {

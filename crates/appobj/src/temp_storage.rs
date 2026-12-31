@@ -1,10 +1,13 @@
 use crate::session::{SessionState, call_ctx};
 use crate::session_info::outside_call;
+use crate::transfer::Kept;
 use bsl_prim::Str;
 use bsl_vm::{Arg, CallResult, Cause, Execution, HostError, MsgRef, Registry, SharedValue, Value};
 use platform_catalog::catalog;
 use platform_catalog::messages::{Lang, text_key};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const ADDRESS_PREFIX: &str = "e1cib/tempstorage/";
@@ -137,24 +140,85 @@ pub(crate) struct CallTemp {
     live: HashMap<[u8; 16], (Option<[u8; 16]>, Value)>,
 }
 
+pub fn release_owner(ex: &mut Execution, owner: &[u8; 16]) {
+    if let Some(c) = call_ctx(ex) {
+        c.temp.live.retain(|_, (o, _)| o.as_ref() != Some(owner));
+        c.sess.release_temp_owner(owner);
+    }
+}
+
 pub(crate) fn end_call(ex: &mut Execution, call: CallTemp, sess: &mut SessionState) {
     lock(&sess.temp.jobs).known.retain(|_, o| o.is_some());
     for (key, (owner, value)) in call.live {
         let Some(owner) = owner else { continue };
         let shared = SharedValue::from_value(&value)
+            .or_else(|| SharedValue::kept(&value))
             .or_else(|| crate::transfer::kept_copy(ex, &value).ok().flatten())
-            .unwrap_or_else(|| SharedValue::Object(std::sync::Arc::new(Untransferred)));
+            .unwrap_or_else(|| stay(ex, &value));
         sess.temp.owned.insert(key, (owner, shared));
     }
 }
 
-struct Untransferred;
+fn stay(ex: &mut Execution, value: &Value) -> SharedValue {
+    let forms = LIVE.with_borrow(Option::is_some);
+    let what = match crate::transfer::kept_as_is(ex, value) {
+        Ok(Kept::AsItIs) if forms => {
+            return SharedValue::Object(Arc::new(Live::keep(value.clone())));
+        }
+        Ok(Kept::AsItIs) => crate::transfer::unmoved(ex, value, None),
+        Ok(Kept::Not(o)) => crate::transfer::unmoved(ex, value, Some(&o)),
+        Err(e) => Err(e),
+    };
+    SharedValue::Object(Arc::new(Untransferred(what.ok())))
+}
+
+thread_local! {
+    static LIVE: RefCell<Option<HashMap<u64, Value>>> = const { RefCell::new(None) };
+}
+
+pub fn on_forms_thread() {
+    LIVE.with_borrow_mut(|all| _ = all.get_or_insert_default());
+}
+
+struct Live(u64);
+
+impl Live {
+    fn keep(value: Value) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        LIVE.with_borrow_mut(|all| all.get_or_insert_default().insert(id, value));
+        Self(id)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let value = LIVE.try_with(|all| all.borrow_mut().as_mut()?.remove(&self.0));
+        drop(value);
+    }
+}
+
+impl bsl_vm::SharedObject for Live {
+    fn to_value(&self, ex: &mut Execution) -> Result<Value, bsl_vm::Exception> {
+        let value = LIVE.with_borrow(|all| all.as_ref()?.get(&self.0).cloned());
+        value.ok_or_else(|| {
+            ex.error(refusal(
+                "ПолучитьИзВременногоХранилища: данные формы в вызове не из формы",
+            ))
+        })
+    }
+}
+
+struct Untransferred(Option<String>);
 
 impl bsl_vm::SharedObject for Untransferred {
     fn to_value(&self, ex: &mut Execution) -> Result<Value, bsl_vm::Exception> {
-        Err(ex.error(refusal(
-            "ПолучитьИзВременногоХранилища: объект без передачи между вызовами",
-        )))
+        let mut text =
+            "ПолучитьИзВременногоХранилища: объект без передачи между вызовами".to_string();
+        if let Some(what) = &self.0 {
+            text = format!("{text}: {what}");
+        }
+        Err(ex.error(refusal(&text)))
     }
 }
 

@@ -393,6 +393,38 @@ pub(crate) fn patch_key(pre: &str, post: &str) -> String {
     key
 }
 
+pub(crate) fn with_layout_keys(text: &str) -> Option<String> {
+    const EMPTY: &str = "<key/>";
+    let mut out = String::new();
+    let mut done = 0;
+    for (at, _) in text.match_indices(EMPTY) {
+        let of_layout = text[..at]
+            .rfind('<')
+            .is_some_and(|k| text[k..at].starts_with("<hippo") && text[k..at].ends_with('>'));
+        if !of_layout {
+            continue;
+        }
+        let rest = &text[at + EMPTY.len()..];
+        let rest = &rest[..rest.find("</hippo>").unwrap_or(rest.len())];
+        let part = |tag: &str| {
+            rest.split_once(&format!("<{tag}>"))
+                .and_then(|(_, r)| r.split_once(&format!("</{tag}>")))
+                .map_or("", |(inside, _)| inside)
+        };
+        let (pre, post) = (part("pre"), part("post"));
+        out.push_str(&text[done..at]);
+        if !pre.is_empty() {
+            out.push_str(&format!("<key>{}</key>", patch_key(pre, post)));
+        }
+        done = at + EMPTY.len();
+    }
+    if done == 0 {
+        return None;
+    }
+    out.push_str(&text[done..]);
+    Some(out)
+}
+
 #[derive(Clone)]
 struct PageIds {
     a: usize,
@@ -2523,6 +2555,41 @@ pub(crate) fn child_fields(
     Ok(answer(&out))
 }
 
+pub(crate) fn with_access(
+    ex: &mut bsl_vm::Execution,
+    body: &[u8],
+    t: &MainTable,
+    fields: String,
+) -> Result<String, QueryError> {
+    let asked = kid_text(parse(body)?.root_element(), "onlyWithUserAccess") == "true";
+    if !asked || !super::closed_columns::closes_something(ex) {
+        return Ok(fields);
+    }
+    let text = fields.trim_start_matches('\u{feff}');
+    let doc = xml_tree::parse(text).map_err(|e| unobserved(format!("getChildFields: {e}")))?;
+    let mut out = String::with_capacity(fields.len());
+    let mut at = 0;
+    let items: Vec<(Node, &str)> = (doc.root_element().children())
+        .filter(|c| c.tag_name().name() == "item")
+        .map(|c| (c, kid_text(c, "dataPathInt")))
+        .filter(|(_, path)| !path.is_empty())
+        .collect();
+    let paths: Vec<&str> = items.iter().map(|(_, path)| *path).collect();
+    let closed = super::closed_columns::closed_of(ex, t, &paths);
+    for ((item, _), closed) in items.iter().zip(closed) {
+        if closed {
+            out.push_str(text.get(at..item.range().start).unwrap_or_default());
+            at = item.range().end;
+        }
+    }
+    out.push_str(text.get(at..).unwrap_or_default());
+    Ok(fields
+        .get(..fields.len() - text.len())
+        .unwrap_or_default()
+        .to_string()
+        + &out)
+}
+
 pub(crate) fn list_level(
     cfg: &Configuration,
     t: &MainTable,
@@ -3953,14 +4020,17 @@ fn fields_for(
                 Some("FoldersAndItems"),
             ),
             "Code" => {
-                if text_of(o, "CodeType").is_some_and(|t| t != "String") {
-                    return Err(unobserved("an available field Code of a number"));
-                }
-                (
-                    Kind::Str(super::dlist::num_prop(o, "CodeLength")),
-                    "Код",
-                    None,
-                )
+                let length = super::dlist::num_prop(o, "CodeLength");
+                let kind = if text_of(o, "CodeType").is_some_and(|t| t == "Number") {
+                    Kind::Num {
+                        digits: length,
+                        fraction: 0,
+                        nonnegative: true,
+                    }
+                } else {
+                    Kind::Str(length)
+                };
+                (kind, "Код", None)
             }
             "Description" => (
                 Kind::Str(super::dlist::num_prop(o, "DescriptionLength")),

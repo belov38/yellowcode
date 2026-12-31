@@ -303,6 +303,7 @@ impl<'a> Builder<'a> {
                 return later("Q7d-CriterionMemberRef");
             };
             let (id, scan) = self.qr8_scan(member)?;
+            self.criterion_members.push(id);
             let reference = self.qr8_col(id, member, reference)?;
             let member_value = self.qr8_col(id, member, field)?;
             reference_ty = reference_ty.merge(&reference.ty);

@@ -194,7 +194,25 @@ impl State {
         let r = {
             let mut m = self.model.try_borrow_mut().map_err(|_| busy())?;
             let changes = moves::changes(&m, op);
-            ops::apply_tracked(&mut m, op, &ctx).map(|t| {
+            let before = match op {
+                Op::SetPlacement { q, table } if q.nested.is_empty() => {
+                    let before = m.deep_clone();
+                    if !temp::rename(&mut m, q.stmt, table.as_deref()) {
+                        return Err(HostError::not_implemented(
+                            "СхемаЗапроса",
+                            "ТаблицаДляПомещения: имя таблицы, которую создают два запроса пакета",
+                        )
+                        .into());
+                    }
+                    Some(before)
+                }
+                _ => None,
+            };
+            let done = ops::apply_tracked(&mut m, op, &ctx);
+            if let (Err(_), Some(before)) = (&done, before) {
+                *m = before;
+            }
+            done.map(|t| {
                 let mut changes = changes;
                 if let (Some(q), Some(t)) = (query_of(op), t) {
                     let from = match op {

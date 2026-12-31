@@ -94,6 +94,7 @@ impl QueryHostProvider for CallQueryProvider {
                 records: std::sync::Mutex::new(records),
                 performers: std::sync::Mutex::new(performers),
                 view: std::sync::atomic::AtomicBool::new(false),
+                prepared: std::sync::Mutex::default(),
             },
             cancel,
             mem_limit: ex
@@ -125,6 +126,7 @@ struct SessionView {
     records: std::sync::Mutex<Option<Arc<crate::records::View>>>,
     performers: std::sync::Mutex<Vec<(String, Option<QValue>)>>,
     view: std::sync::atomic::AtomicBool,
+    prepared: std::sync::Mutex<Vec<crate::model::Uuid16>>,
 }
 
 fn performers(app: &Arc<Application>, ex: &mut Execution) -> Vec<(String, Option<QValue>)> {
@@ -185,9 +187,10 @@ impl SessionView {
             table.part,
             query_ir::TablePart::Main | query_ir::TablePart::Tabular(_)
         ) || self.app.model().by_uuid(table.object).is_some_and(|id| {
-            use crate::model::ObjKind::{AccumulationRegister, InformationRegister};
+            use crate::model::ObjKind::{AccumulationRegister, InformationRegister, Task};
             let kind = self.app.model().obj(id).kind;
             matches!(kind, AccumulationRegister | InformationRegister)
+                || kind == Task && matches!(table.part, query_ir::TablePart::Virtual(_))
         });
         let found = view
             .as_ref()
@@ -196,6 +199,14 @@ impl SessionView {
             Some(Records::Free) => return Ok(Vec::new()),
             Some(Records::Conditions(conditions)) => return Ok(conditions),
             Some(Records::Restricted(why)) => why,
+            Some(Records::Unset(_))
+                if !(self.prepared.lock())
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&table.object)
+                    && crate::records::given_plain(&self.app, user, table.object, read) =>
+            {
+                return Ok(Vec::new());
+            }
             Some(Records::Unset(name)) => format!("параметр сеанса {name} не прочитан до запроса"),
             None => "вне вызова".into(),
         };
@@ -225,6 +236,9 @@ impl AccessPolicy for SessionView {
             return Err(rights_later("P6-UnknownObject"));
         };
         if obj.kind == md_model::MdKind::Enum {
+            return Ok(Access::Unrestricted);
+        }
+        if obj.kind == md_model::MdKind::FilterCriterion {
             return Ok(Access::Unrestricted);
         }
         if !read.is_applicable(obj.kind) {
@@ -433,6 +447,9 @@ impl CallQueryHost<'_> {
             crate::records::in_call(ex, app, user, object, read).map_err(|_| {
                 ExecError::Host(rights_later("P6-RecordLevelRestriction: вне вызова"))
             })?;
+            (self.session.prepared.lock())
+                .unwrap_or_else(|e| e.into_inner())
+                .push(object);
         }
         let view = crate::records::View::of_call(ex, app);
         *self
@@ -675,6 +692,12 @@ impl QueryHost for CallQueryHost<'_> {
     fn runtime_failed(&self) {
         if let Some(txn) = self.txn {
             txn.poison();
+        }
+    }
+    fn failed_with(&self, ex: &mut Execution, text: &str) {
+        if let Some(txn) = self.txn {
+            let e = bsl_vm::HostError::text(text, text);
+            txn.note_failure(ex, &e.into());
         }
     }
     fn presentation(&self, ex: &mut Execution, p: &PresentationInput) -> Result<QStr, HostError> {

@@ -190,7 +190,7 @@ pub(crate) fn temp_schema<'a>(
     open: bool,
     schema: &crate::QuerySchema,
 ) -> R<NativeOwned<'a, TempSchema>> {
-    let balances = crate::ir::temp_balances(query, schema);
+    let roles = crate::ir::balances::query_roles(scope, query, schema)?;
     let types = select::column_types_scoped(scope, &query.parts, query.totals.as_ref())?;
     let items = query.parts.first().map_or(&[][..], |p| p.items.as_slice());
     let mut out = NativeVec::new(scope, items.len())?;
@@ -246,7 +246,7 @@ pub(crate) fn temp_schema<'a>(
                 ty,
                 unknown,
                 stored,
-                balance: balances.get(i).copied().unwrap_or_default(),
+                role: roles.trusted_borrow().get(i).copied().flatten(),
             }),
         )?;
     }

@@ -146,6 +146,7 @@ struct ListState {
     auto_order: RefCell<Vec<String>>,
     table_off: std::cell::Cell<Option<bool>>,
     settings_changed: std::cell::Cell<bool>,
+    settings_refused: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -425,6 +426,7 @@ pub(crate) fn dynamic_list(
             auto_order: RefCell::new(Vec::new()),
             table_off: std::cell::Cell::new(None),
             settings_changed: std::cell::Cell::new(false),
+            settings_refused: std::cell::Cell::new(false),
         }),
         choices: Vec::new(),
         described_choices: RefCell::new(None),
@@ -604,21 +606,22 @@ impl ItemObject {
     }
 
     fn give_fields(&self, composer: &Value, query: &str) {
-        if let Some(cfg) = self.list.as_ref().and_then(|l| l.cfg.clone()) {
-            dcs_objects::set_fields_host(
-                composer,
-                std::rc::Rc::new(crate::proto::list_fields::ListFields {
-                    cfg,
-                    main_table: match self.prop("ОсновнаяТаблица") {
-                        Some(Value::String(s)) => s.to_string_lossy(),
-                        _ => String::new(),
-                    },
-                    manual: matches!(self.prop("ПроизвольныйЗапрос"), Some(Value::Bool(true))),
-                    params: query_parameters(query),
-                    query: query.to_string(),
-                }),
-            );
+        if let Some(fields) = self.fields_of(query) {
+            dcs_objects::set_fields_host(composer, std::rc::Rc::new(fields));
         }
+    }
+
+    fn fields_of(&self, query: &str) -> Option<crate::proto::list_fields::ListFields> {
+        Some(crate::proto::list_fields::ListFields {
+            cfg: self.list.as_ref()?.cfg.clone()?,
+            main_table: match self.prop("ОсновнаяТаблица") {
+                Some(Value::String(s)) => s.to_string_lossy(),
+                _ => String::new(),
+            },
+            manual: matches!(self.prop("ПроизвольныйЗапрос"), Some(Value::Bool(true))),
+            params: query_parameters(query),
+            query: query.to_string(),
+        })
     }
 
     fn follow_query(&self, ex: &mut Execution, query: &str) -> CallResult<()> {
@@ -771,6 +774,22 @@ pub(crate) fn list_settings_changed(v: &Value) -> bool {
     list.settings_changed.get()
 }
 
+pub(crate) fn refuse_list_settings_kept(v: &Value) {
+    if let Some(list) = (v.as_object())
+        .and_then(|o| o.as_any().downcast_ref::<ItemObject>())
+        .and_then(|i| i.list.as_ref())
+    {
+        list.settings_refused.set(true);
+    }
+}
+
+pub(crate) fn list_settings_refused(v: &Value) -> bool {
+    (v.as_object())
+        .and_then(|o| o.as_any().downcast_ref::<ItemObject>())
+        .and_then(|i| i.list.as_ref())
+        .is_some_and(|l| l.settings_refused.get())
+}
+
 pub(crate) fn settle_list(ex: &mut Execution, v: &Value) -> CallResult<()> {
     let Some(item) = (v.as_object()).and_then(|o| o.as_any().downcast_ref::<ItemObject>()) else {
         return Ok(());
@@ -828,6 +847,21 @@ pub(crate) fn list_composer(v: &Value) -> Option<Value> {
     let item = o.as_any().downcast_ref::<ItemObject>()?;
     item.list.as_ref()?;
     item.prop(COMPOSER)
+}
+
+pub(crate) fn list_fields(v: &Value) -> Option<crate::proto::list_fields::ListFields> {
+    let item = v.as_object()?.as_any().downcast_ref::<ItemObject>()?;
+    let query = match item.prop("ТекстЗапроса") {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    item.fields_of(&query)
+}
+
+pub(crate) fn is_list(v: &Value) -> bool {
+    v.as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ItemObject>())
+        .is_some_and(|i| i.list.is_some())
 }
 
 pub(crate) fn list_changes_delta(v: &Value) -> u32 {
@@ -1866,24 +1900,72 @@ impl ItemsObject {
             .any(|op| matches!(op, ItemOp::Move { .. } | ItemOp::Delete { .. }))
     }
 
-    pub(crate) fn appended_and_removed(&self) -> Option<(Vec<String>, Vec<String>)> {
-        let (mut made, mut gone) = (Vec::new(), Vec::new());
+    pub(crate) fn appended_and_removed(
+        &self,
+        apart: &dyn Fn(&str) -> bool,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let (mut made, mut gone) = (Vec::<String>::new(), Vec::new());
+        let mut moved = false;
         for op in self.ops.borrow().iter() {
             match op {
-                ItemOp::Create(name) => made.push(name.clone()),
-                ItemOp::Delete { item, .. } => gone.push(item.clone()),
-                ItemOp::Move { .. } => return None,
+                ItemOp::Create(name) if !apart(name) => made.push(name.clone()),
+                ItemOp::Delete { item, .. } if !apart(item) => gone.push(item.clone()),
+                ItemOp::Move { item, .. } if !apart(item) => {
+                    if !made.iter().any(|m| same(m, item)) {
+                        return Err(format!("{item} moved"));
+                    }
+                    moved = true;
+                }
+                _ => {}
             }
         }
-        let is_new = |name: &str| made.iter().any(|m| same(m, name));
+        let turn = |name: &str| made.iter().position(|m| same(m, name));
         let places = self.places();
-        let before_an_older_one = places.iter().any(|(name, parent, index)| {
-            is_new(name)
-                && places
-                    .iter()
-                    .any(|(n, p, i)| p == parent && i > index && *i != usize::MAX && !is_new(n))
-        });
-        (!before_an_older_one).then_some((made, gone))
+        for (name, parent, index) in &places {
+            let Some(own) = turn(name) else { continue };
+            let next = places.iter().find(|(n, p, i)| {
+                p == parent
+                    && i > index
+                    && *i != usize::MAX
+                    && turn(n).is_none_or(|t| moved && t < own)
+            });
+            if let Some((next, _, _)) = next {
+                return Err(format!("{name} created before {next}"));
+            }
+        }
+        Ok((made, gone))
+    }
+
+    pub(crate) fn made_again(&self, of_bar: &dyn Fn(&str) -> bool) -> Option<String> {
+        let ops = self.ops.borrow();
+        let removed = |name: &str| {
+            ops.iter()
+                .any(|op| matches!(op, ItemOp::Delete { item, .. } if same(item, name)))
+        };
+        ops.iter().find_map(|op| match op {
+            ItemOp::Create(name) if of_bar(name) && removed(name) => Some(name.clone()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn has_changes_of(&self, of_bar: &dyn Fn(&str) -> bool) -> bool {
+        self.ops.borrow().iter().any(|op| match op {
+            ItemOp::Create(item) | ItemOp::Delete { item, .. } | ItemOp::Move { item, .. } => {
+                of_bar(item)
+            }
+        })
+    }
+
+    pub(crate) fn created_now(&self) -> Vec<String> {
+        self.ops
+            .borrow()
+            .iter()
+            .filter_map(|op| match op {
+                ItemOp::Create(name) => Some(name.clone()),
+                _ => None,
+            })
+            .filter(|name| self.by_name(name).is_some())
+            .collect()
     }
 
     pub(crate) fn places(&self) -> Vec<ItemPlace> {
@@ -2300,7 +2382,7 @@ impl ItemObject {
     pub(crate) fn state(&self) -> Option<Value> {
         self.prop(STATE)
     }
-    fn prop(&self, name: &str) -> Option<Value> {
+    pub(crate) fn prop(&self, name: &str) -> Option<Value> {
         self.props
             .borrow()
             .iter()
@@ -3480,6 +3562,16 @@ impl HostObject for ItemObject {
             && let Some(place) = bsl_stdlib::api::system_enum_value(
                 "ButtonLocationInCommandBar",
                 "InCommandBarAndInAdditionalSubmenu",
+            )
+        {
+            self.put("ПоложениеВКоманднойПанели", place);
+        }
+        if self.t == type_idx("КнопкаФормы")
+            && name == "ТолькоВоВсехДействиях"
+            && matches!(v, Value::Bool(true))
+            && let Some(place) = bsl_stdlib::api::system_enum_value(
+                "ButtonLocationInCommandBar",
+                "InAdditionalSubmenu",
             )
         {
             self.put("ПоложениеВКоманднойПанели", place);

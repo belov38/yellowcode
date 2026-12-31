@@ -22,14 +22,9 @@ fn refused(what: &str) -> bsl_vm::CallError {
     HostError::not_implemented(OWNER, what).into()
 }
 
-impl dcs_objects::FieldsHost for ListFields {
-    fn level(
-        &self,
-        ex: &mut Execution,
-        field_use: u8,
-        parent: &str,
-    ) -> CallResult<Vec<dcs_objects::HostField>> {
-        let xml = if self.manual {
+impl ListFields {
+    fn level_xml(&self, manual: bool, field_use: u8, parent: &str) -> CallResult<String> {
+        let xml = if manual {
             super::report_fields::list_query_level(
                 &self.cfg,
                 &self.query,
@@ -48,6 +43,81 @@ impl dcs_objects::FieldsHost for ListFields {
             super::dcs::list_level(&self.cfg, &t, field_use, parent)
                 .map_err(|e| refused(&format!("доступные поля: {e:?}")))?
         };
+        Ok(xml)
+    }
+
+    pub(crate) fn filters_by(&self, path: &str) -> CallResult<bool> {
+        let named = self.knows(path);
+        let rest = path.split_once('.');
+        if named && rest.is_none() {
+            return Ok(true);
+        }
+        let found = |r: CallResult<bool>| if named { Ok(r.unwrap_or(true)) } else { r };
+        if found(self.has_field(self.manual, path))? {
+            return Ok(true);
+        }
+        Ok(self.manual && !self.main_table.is_empty() && found(self.has_field(false, path))?)
+    }
+
+    pub(crate) fn knows(&self, path: &str) -> bool {
+        let first = path.split('.').next().unwrap_or(path);
+        let same = |n: &str| super::dlist::same_word(n, first);
+        self.manual && super::dlist::query_has_column(&self.query, first)
+            || super::dlist::main_table(&self.cfg, &self.main_table).is_ok_and(|t| {
+                t.fields
+                    .iter()
+                    .any(|f| f.en.is_some_and(same) || same(&f.ru))
+                    || t.standard.iter().any(|(en, ru)| same(en) || same(ru))
+            })
+    }
+
+    fn has_field(&self, manual: bool, path: &str) -> CallResult<bool> {
+        let mut parent = String::new();
+        let mut asked = String::new();
+        for segment in path.split('.') {
+            if !asked.is_empty() {
+                asked.push('.');
+            }
+            asked.push_str(segment);
+            let last = |full: &str| full.rsplit('.').next().unwrap_or("").to_lowercase();
+            let xml = self.level_xml(manual, 2, &parent)?;
+            let text = xml.strip_prefix(PROLOG).unwrap_or(&xml);
+            let doc = xml_tree::parse(text)
+                .map_err(|e| refused(&format!("доступные поля отбора: {e}")))?;
+            let found = doc
+                .root_element()
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "item")
+                .find_map(|it| {
+                    let kid = |name: &str| {
+                        it.children()
+                            .find(|c| c.is_element() && c.tag_name().name() == name)
+                            .and_then(|n| n.text())
+                    };
+                    let int = kid("dataPathInt")?;
+                    [Some(int), kid("dataPathRus")]
+                        .into_iter()
+                        .flatten()
+                        .any(|n| last(n) == segment.to_lowercase())
+                        .then(|| int.to_string())
+                });
+            match found {
+                Some(int) => parent = int,
+                None => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl dcs_objects::FieldsHost for ListFields {
+    fn level(
+        &self,
+        ex: &mut Execution,
+        field_use: u8,
+        parent: &str,
+    ) -> CallResult<Vec<dcs_objects::HostField>> {
+        let xml = self.level_xml(self.manual, field_use, parent)?;
         let text = xml.strip_prefix(PROLOG).unwrap_or(&xml);
         let doc =
             xml_tree::parse(text).map_err(|e| refused(&format!("доступные поля отбора: {e}")))?;

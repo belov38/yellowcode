@@ -29,10 +29,14 @@ pub mod scenario;
 mod state_presentation;
 
 pub use form::{AddedAttribute, AttributeChanges, ServerFormObject};
+#[doc(hidden)]
+pub use open::refuse_route_step;
 pub use open::{
     FormSpec, OpenError, OpenOutcome, OpenParams, PostingAsked, ServerForm, WriteEvents,
     WriteOutcome, form_names, open_on_server,
 };
+#[doc(hidden)]
+pub use proto::unread::sample as unread_parameter;
 
 pub fn register_form_data(reg: &mut bsl_vm::Registry) {
     data::register(reg);

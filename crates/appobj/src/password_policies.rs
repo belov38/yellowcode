@@ -1,5 +1,6 @@
+use crate::auth_settings::administration;
 use crate::meta::{arg_value, fold, member_name};
-use crate::session::call_ctx;
+use crate::open_change::{self, OpenChange};
 use crate::session_info::outside_call;
 use crate::txn::CallTxn;
 use brace::Node;
@@ -11,9 +12,8 @@ use platform_catalog::{TypeIdx, catalog};
 use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-const GLOBAL: &str = "Глобальный контекст";
 const MANAGER: &str = "МенеджерПолитикПаролейПользователей";
 const POLICY: &str = "ПолитикаПаролейПользователей";
 const ACTION: &str = "ДействиеПриНесоответствииПароляТребованиямПриАутентификации";
@@ -57,35 +57,22 @@ impl Policy {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Policies(Mutex<Option<Vec<Policy>>>);
+pub(crate) struct Policies(Arc<OpenChange<Option<Vec<Policy>>>>);
 
 impl Policies {
     pub(crate) fn of_rows(rows: Option<&[Vec<u8>]>) -> Policies {
-        Policies(Mutex::new(rows.and_then(|rows| {
+        Policies(OpenChange::new(rows.and_then(|rows| {
             rows.iter().map(|r| Policy::parse(r)).collect()
         })))
     }
 
-    fn get(&self) -> Option<Vec<Policy>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    fn put(&self, all: Vec<Policy>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(all);
+    fn get(&self, ex: &mut Execution) -> Option<Vec<Policy>> {
+        self.0.seen_by(CallTxn::of_call(ex).as_ref())
     }
 }
 
 fn refuse(owner: &str, what: &str) -> HostError {
     HostError::not_implemented(owner, what)
-}
-
-fn admit(ex: &mut Execution, what: &str) -> CallResult<()> {
-    let ctx = call_ctx(ex).ok_or_else(outside_call)?;
-    if ctx.sess.user().no_users {
-        return Ok(());
-    }
-    Err(refuse(GLOBAL, &format!("{what}: сеанс с пользователями")).into())
 }
 
 fn num(v: u32) -> Value {
@@ -110,20 +97,17 @@ fn write_in_transaction(
     what: &str,
     change: impl FnOnce(&mut Vec<Policy>) -> CallResult<()>,
 ) -> CallResult<()> {
-    let Some(old) = app.password_policies().get() else {
+    let Some(mut new) = app.password_policies().get(ex) else {
         return Err(not_read(POLICY, what));
     };
-    let mut new = old.clone();
     change(&mut new)?;
     let Some(txn) = CallTxn::of_call(ex) else {
         return Err(outside_call().into());
     };
-    let back = app.clone();
-    if !txn.on_rollback(move || back.password_policies().put(old)) {
+    if !open_change::change(&app.password_policies().0, &txn, Some(new)) {
         return Err(refuse(POLICY, &format!("{what}: запись вне транзакции")).into());
     }
     txn.refuse_commit("политики паролей пользователей".to_string());
-    app.password_policies().put(new);
     Ok(())
 }
 
@@ -266,7 +250,7 @@ impl HostObject for PolicyObject {
     fn call(&self, ex: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         match member_name(catalog(), self.ty, m) {
             Some((true, "Записать", _)) => {
-                admit(ex, "ПолитикаПаролейПользователей.Записать")?;
+                administration(ex, crate::ib_timezone::not_admin_error)?;
                 let p = self.p.borrow().clone();
                 if p.name.is_empty() {
                     return Err(HostError::text(
@@ -306,7 +290,7 @@ impl HostObject for PolicyObject {
                 Ok(Value::Undefined)
             }
             Some((true, "Удалить", _)) => {
-                admit(ex, "ПолитикаПаролейПользователей.Удалить")?;
+                administration(ex, crate::ib_timezone::not_admin_error)?;
                 let Some(stored) = self.stored.borrow().clone() else {
                     return Ok(Value::Undefined);
                 };
@@ -335,19 +319,11 @@ struct Manager {
 }
 
 impl Manager {
-    fn all(&self, what: &str) -> CallResult<Vec<Policy>> {
+    fn all(&self, ex: &mut Execution, what: &str) -> CallResult<Vec<Policy>> {
         self.app
             .password_policies()
-            .get()
+            .get(ex)
             .ok_or_else(|| not_read(MANAGER, what))
-    }
-
-    fn admit_search(&self, ex: &mut Execution) -> CallResult<()> {
-        let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
-        if user.no_users || crate::access_right::administers(ex, &self.app, &user) {
-            return Ok(());
-        }
-        Err(crate::users::access_denied().into())
     }
 
     fn object(&self, p: Policy, stored: bool) -> Value {
@@ -381,7 +357,7 @@ impl HostObject for Manager {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         match member_name(catalog(), self.ty, m) {
             Some((true, "НайтиПоИмени", _)) => {
-                self.admit_search(ex)?;
+                administration(ex, crate::users::access_denied)?;
                 let name = match arg_value(ex, args, 0)? {
                     Value::Undefined => return Ok(Value::Undefined),
                     Value::String(s) => s.to_string_lossy(),
@@ -389,36 +365,33 @@ impl HostObject for Manager {
                 };
                 let key = fold(&name);
                 Ok(self
-                    .all("НайтиПоИмени")?
+                    .all(ex, "НайтиПоИмени")?
                     .into_iter()
                     .find(|p| fold(&p.name) == key)
                     .map_or(Value::Undefined, |p| self.object(p, true)))
             }
             Some((true, "ПолучитьПолитики", _)) => {
-                admit(ex, "ПолитикиПаролейПользователей.ПолучитьПолитики")?;
-                let mut list = self.all("ПолучитьПолитики")?;
+                administration(ex, crate::users::access_denied)?;
+                let mut list = self.all(ex, "ПолучитьПолитики")?;
                 list.sort_by_cached_key(|p| fold(&p.name));
                 Ok(bsl_stdlib::new_array(
                     list.into_iter().map(|p| self.object(p, true)).collect(),
                 ))
             }
-            Some((true, "СоздатьПолитику", _)) => {
-                admit(ex, "ПолитикиПаролейПользователей.СоздатьПолитику")?;
-                Ok(self.object(
-                    Policy {
-                        name: String::new(),
-                        complexity: false,
-                        min_length: 0,
-                        min_term: 0,
-                        max_term: 0,
-                        repeats: 0,
-                        warn_term: 432_000,
-                        disclosure: false,
-                        action: 2,
-                    },
-                    false,
-                ))
-            }
+            Some((true, "СоздатьПолитику", _)) => Ok(self.object(
+                Policy {
+                    name: String::new(),
+                    complexity: false,
+                    min_length: 0,
+                    min_term: 0,
+                    max_term: 0,
+                    repeats: 0,
+                    warn_term: 432_000,
+                    disclosure: false,
+                    action: 2,
+                },
+                false,
+            )),
             Some((_, ru, _)) => Err(refuse(MANAGER, ru).into()),
             None => Err(refuse(MANAGER, &m.0.to_string()).into()),
         }

@@ -299,6 +299,18 @@ pub(crate) fn is_metadata_object(v: &Value) -> bool {
     matches!(key_with_app(v), Some((MdKey::Path(_), _)))
 }
 
+pub(crate) fn is_other_part(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        let o = o.as_any();
+        stdtab::has(o)
+            || chars::has(o)
+            || ca_content::has(o)
+            || fo_content::has(o)
+            || plan_content::has(o)
+            || objprops::has(o)
+    })
+}
+
 pub(crate) fn key_with_app(v: &Value) -> Option<(MdKey, &Arc<Application>)> {
     let any = v.as_object()?.as_any();
     if let Some(o) = any.downcast_ref::<object::MdRoot>() {

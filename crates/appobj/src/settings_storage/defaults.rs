@@ -1,6 +1,6 @@
 use super::{
-    OBJECT_KEY_LEN, Storage, container, fitting, internal, key_of, now, refusal, select,
-    settings_text, storage_error,
+    Mark, OBJECT_KEY_LEN, Storage, container, fitting, internal, key_of, mark_of, marks, now,
+    refusal, select, settings_text, storage_error,
 };
 use crate::meta::arg_value;
 use crate::read::{read_view, store_call_error};
@@ -79,7 +79,7 @@ impl Storage {
         keep: impl Fn(&str) -> bool,
     ) -> CallResult<Vec<DefaultRecord>> {
         self.admit_read(ex)?;
-        let (id, _, cols) = self.defaults_table(member)?;
+        let (id, table, cols) = self.defaults_table(member)?;
         let call_txn = CallTxn::of_call(ex);
         let mut view = read_view(ex, call_txn.as_deref(), &self.app)?;
         let ceiling = ex.options().memory_limit.unwrap_or(u64::MAX);
@@ -88,21 +88,29 @@ impl Storage {
             .read_memory(remaining)
             .map_err(|e| store_call_error(ex, e))?;
         let txn = view.txn();
-        let mut found = Vec::new();
+        let mut found: Vec<(Mark, DefaultRecord)> = Vec::new();
         for item in txn.scan(id).map_err(|e| store_call_error(ex, e))? {
             ex.charge(1)?;
             let (_, row) = item.map_err(|e| store_call_error(ex, e))?;
             budget::admit(ex, &memory, budget::stored_row(&row))?;
+            let mark = mark_of(&self.app, &table, &row);
             let key = key_of(&row, cols.object)?;
-            if keep(&fold_name(&key)) {
+            if mark != Mark::Foreign && keep(&fold_name(&key)) {
                 let data = match row.get(cols.data) {
                     Some(FieldValue::Storage(b) | FieldValue::Binary(b)) => Some(b.clone()),
                     _ => None,
                 };
-                found.push((key, data, row.get(cols.changed).cloned()));
+                found.push((mark, (key, data, row.get(cols.changed).cloned())));
             }
         }
-        Ok(found)
+        let marked: std::collections::HashSet<String> = (found.iter())
+            .filter(|(mark, _)| *mark == Mark::Used)
+            .map(|(_, (key, ..))| fold_name(key))
+            .collect();
+        Ok((found.into_iter())
+            .filter(|(mark, (key, ..))| *mark == Mark::Used || !marked.contains(&fold_name(key)))
+            .map(|(_, record)| record)
+            .collect())
     }
 
     fn decoded(ex: &mut Execution, data: &Option<Vec<u8>>) -> CallResult<Value> {
@@ -143,6 +151,11 @@ impl Storage {
         ];
         for (at, cands) in fields {
             let value = fitting(&table, at, cands)?;
+            if let Some(slot) = row.get_mut(at) {
+                *slot = value;
+            }
+        }
+        for (at, value) in marks(&table) {
             if let Some(slot) = row.get_mut(at) {
                 *slot = value;
             }
@@ -195,7 +208,8 @@ impl Storage {
                 changed: super::date_value(changed.as_ref()),
             });
         }
-        select::new_selection(select::DEFAULTS_TYPE, rows).ok_or_else(|| refusal(MEMBER).into())
+        select::new_selection(select::DEFAULTS_TYPE, rows, None)
+            .ok_or_else(|| refusal(MEMBER).into())
     }
 
     pub(super) fn delete_default(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {

@@ -667,6 +667,7 @@ fn run_batch_leased(
                 compile_stage,
             }) => {
                 if !matches!(e, ExecError::Later { .. }) && !compile_stage {
+                    host.failed_with(&e);
                     host.runtime_failed();
                 }
                 return Err(BatchError::Exec(e));
@@ -1368,7 +1369,7 @@ fn step_prepared(
         .transpose()?;
     let forms = lowered.map(|lowered| present::forms(&p.compiled, lowered));
     if let (Some(lowered), Some(forms)) = (lowered, &forms) {
-        present::check_denied(lowered, forms).map_err(exec)?;
+        present::check_denied(&p.compiled, lowered, forms).map_err(exec)?;
     }
     let computed = how != How::Columns;
     if computed && let Some(lowered) = lowered {
@@ -1887,7 +1888,8 @@ fn field_beside_others<'a>(
 ) {
     let fields: Vec<_> = (items.map(|item| presentation_field(schema, &item.expr))).collect();
     if fields.iter().any(Option::is_none) {
-        out.extend(fields.into_iter().flatten().flatten());
+        let one_type = fields.into_iter().flatten().filter(|t| t.len() == 1);
+        out.extend(one_type.flatten());
     }
 }
 

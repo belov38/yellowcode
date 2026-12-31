@@ -496,7 +496,7 @@ fn journal_line(
         return Some(format!("thin-fail {at}{reason} {text}"));
     }
     let mut marks = Vec::new();
-    if header(&response.headers, "vrs-messages") == Some("1") {
+    if header(&response.headers, "vrs-messages").is_some() {
         marks.push("messages");
     }
     if cmd == "?cmd=synchException" {

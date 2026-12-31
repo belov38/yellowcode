@@ -33,6 +33,7 @@ pub trait QueryHost: BindHost {
     fn txn_rolled_back(&self, t: TxnId) -> bool;
     fn check_txn(&self) -> Result<(), HostError>;
     fn runtime_failed(&self);
+    fn failed_with(&self, _: &mut Execution, _: &str) {}
     fn presentation(&self, ex: &mut Execution, p: &PresentationInput) -> Result<QStr, HostError>;
     fn presentation_of_missing(
         &self,
@@ -139,6 +140,11 @@ impl ExecHost for VmExecHost<'_> {
     }
     fn runtime_failed(&self) {
         self.host.runtime_failed();
+    }
+    fn failed_with(&self, e: &query_ir::ExecError) {
+        if let Ok(mut ex) = self.ex.try_borrow_mut() {
+            self.host.failed_with(&mut ex, &e.to_string());
+        }
     }
     fn presentation(&self, p: &PresentationInput) -> Result<QStr, HostError> {
         let mut ex = self.ex.try_borrow_mut().map_err(|_| {

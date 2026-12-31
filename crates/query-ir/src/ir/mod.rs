@@ -1,3 +1,4 @@
+pub mod balances;
 mod from_tir;
 pub(crate) mod implicit_tabular;
 pub(crate) mod nested_union;
@@ -9,7 +10,6 @@ pub mod stats;
 
 pub(crate) use from_tir::build_restriction;
 pub use from_tir::build_stmt;
-pub(crate) use from_tir::temp_balances;
 pub(crate) use from_tir::visit_expr as visit_expr_in_place;
 pub(crate) use from_tir::visit_rel;
 pub(crate) use from_tir::{
@@ -17,8 +17,8 @@ pub(crate) use from_tir::{
     union_autoorder_col_orderable,
 };
 pub(crate) use from_tir::{
-    UnionPresent, distinct_movement_presentation, distinct_paired_presentation, is_pure_ref_type,
-    keeps_other_values, union_presentation,
+    UnionPresent, beside_others, distinct_movement_presentation, distinct_paired_presentation,
+    is_pure_ref_type, keeps_other_values, union_presentation,
 };
 pub use print::print;
 
@@ -50,6 +50,7 @@ pub struct StmtS {
     pub params: Vec<String>,
     pub values: Vec<ValuePath>,
     pub tables: Vec<QTableId>,
+    pub criterion_members: Vec<SrcId>,
     pub allowed: bool,
     pub auto_number: Option<u16>,
     pub nested: Vec<NestedS>,

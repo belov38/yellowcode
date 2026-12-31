@@ -281,6 +281,17 @@ pub(crate) fn data_read_register_get(
     unconditional(data_read_of(ex, app, md, unread)?)
 }
 
+pub(crate) fn read_is_denied(
+    ex: &mut bsl_vm::Execution,
+    app: &crate::Application,
+    md: Uuid16,
+) -> Result<bool, HostError> {
+    Ok(matches!(
+        data_read_of(ex, app, md, true)?.0,
+        DataRead::Denied
+    ))
+}
+
 fn unconditional(
     (read, conditions): (DataRead, Vec<std::sync::Arc<query_ir::AccessPredicate>>),
 ) -> Result<DataRead, HostError> {
@@ -311,6 +322,7 @@ fn data_read_of(
             "application read security provider",
         ));
     };
+    let presenting = std::mem::take(&mut ctx.presenting);
     if ctx.sess.user().no_users || privileged {
         return Ok((DataRead::Allowed, Vec::new()));
     }
@@ -318,17 +330,19 @@ fn data_read_of(
     let Some(read) = MdRight::from_name("Read") else {
         return Err(read_refusal("право Чтение не найдено"));
     };
-    let config = &app.model().config;
-    let Some(obj) = config.object(md) else {
+    let Some(kind) = app.model().object_of(md).map(|o| o.kind) else {
         return Err(read_refusal("объект вне конфигурации"));
     };
-    if !read.is_applicable(obj.kind) {
+    if !read.is_applicable(kind) {
         return Err(read_refusal("вид объекта без права Чтение"));
     }
     if !app.has_right(&user, RightTarget::Object(md), Right(read)) {
         return Ok((DataRead::Denied, Vec::new()));
     }
     if unread {
+        return Ok((DataRead::Allowed, Vec::new()));
+    }
+    if presenting && crate::records::given_plain(app, &user, md, read) {
         return Ok((DataRead::Allowed, Vec::new()));
     }
     let conditions = match crate::records::in_call(ex, app, &user, md, read)? {
@@ -342,17 +356,93 @@ fn data_read_of(
             }
         },
     };
-    if obj.kind == md_model::MdKind::DocumentJournal
-        && crate::journal::hides_documents(app, &user, md)
+    if kind == md_model::MdKind::DocumentJournal && crate::journal::hides_documents(app, &user, md)
     {
         return Err(read_refusal("журнал с видом документа без права"));
     }
     Ok((DataRead::Allowed, conditions))
 }
 
+pub(crate) fn of_presentation<T>(
+    ex: &mut bsl_vm::Execution,
+    read: impl FnOnce(&mut bsl_vm::Execution) -> T,
+) -> T {
+    let set = |ex: &mut bsl_vm::Execution, on: bool| {
+        if let Some(ctx) = crate::session::call_ctx(ex) {
+            ctx.presenting = on;
+        }
+    };
+    set(ex, true);
+    let out = read(ex);
+    set(ex, false);
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MovementsRead {
+    NoRight,
+    Conditions(String),
+}
+
+pub fn movements_read(
+    ex: &mut bsl_vm::Execution,
+    app: &crate::Application,
+    doc: &bsl_vm::Value,
+    asked: impl Fn(&str) -> bool,
+) -> Result<Vec<MovementsRead>, HostError> {
+    let mut out = Vec::new();
+    if !reads_under_rights(ex) {
+        return Ok(out);
+    }
+    let Some(r) = crate::values::refs::as_ref(doc) else {
+        return Ok(out);
+    };
+    for &md in &app.model().obj(r.obj).behavior.register_records {
+        let Some(register) = app.model().by_uuid(md).map(|id| app.model().obj(id)) else {
+            continue;
+        };
+        if !asked(&register.name) {
+            continue;
+        }
+        let (read, conditions) = data_read_conditions(ex, app, md)?;
+        if read == DataRead::Denied {
+            out.push(MovementsRead::NoRight);
+            break;
+        }
+        if !conditions.is_empty() {
+            out.push(MovementsRead::Conditions(format!(
+                "{}.{}",
+                register.kind.name(platform_catalog::messages::Lang::Ru),
+                register.name
+            )));
+        }
+    }
+    Ok(out)
+}
+
+pub fn hides_records(e: &bsl_vm::error::ErrorInfo) -> bool {
+    let mut at = Some(e);
+    while let Some(e) = at {
+        if e.description
+            .to_string_lossy()
+            .contains(crate::select::RECORD_DENIED)
+        {
+            return true;
+        }
+        at = e.cause.as_deref();
+    }
+    false
+}
+
 pub fn reads_under_rights(ex: &mut bsl_vm::Execution) -> bool {
     !ex.effective_flags().privileged
         && crate::session::call_ctx(ex).is_some_and(|ctx| !ctx.sess.user().no_users)
+}
+
+pub(crate) fn may_read(ex: &mut bsl_vm::Execution, app: &crate::Application, md: Uuid16) -> bool {
+    !reads_under_rights(ex)
+        || MdRight::from_name("Read")
+            .is_some_and(|read| app.session_md_right(ex, RightTarget::Object(md), Right(read)))
 }
 
 pub(crate) fn usable(

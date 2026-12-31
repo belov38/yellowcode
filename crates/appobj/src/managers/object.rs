@@ -517,8 +517,7 @@ impl HostObject for ObjMgr {
                 crate::recordset::create_accum_key(ex, &self.app, self.obj, args)
             }
             "ПустойКлюч" if self.kind() == ObjKind::InformationRegister => {
-                let empty = [bsl_vm::Arg::Val(bsl_stdlib::new_structure(Vec::new()))];
-                crate::recordset::create_key(ex, &self.app, self.obj, &empty)
+                crate::recordset::empty_key(ex, &self.app, self.obj)
             }
             "ПолучитьМакет" => crate::templates::get(ex, &self.app, self.obj, args),
             "ПолучитьИмяПредопределенного"

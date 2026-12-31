@@ -121,7 +121,7 @@ impl ClientHost {
         host_data(ex).map(|d| d.bridge.clone())
     }
 
-    fn server_type(ex: &mut Execution) -> TypeId {
+    pub(super) fn server_type(ex: &mut Execution) -> TypeId {
         host_data(ex).map_or(TypeId::UNDEFINED, |d| d.types.server)
     }
 
@@ -237,7 +237,13 @@ fn write_back(
     place.set(ex, v)
 }
 
-fn answered(ex: &mut Execution, bridge: &Shared, k: usize, c: &Cell, ty: TypeId) -> VmValue {
+pub(super) fn answered(
+    ex: &mut Execution,
+    bridge: &Shared,
+    k: usize,
+    c: &Cell,
+    ty: TypeId,
+) -> VmValue {
     let raw = match c {
         Cell::Value(v) => return to_vm(ex, v, ty),
         Cell::Raw(raw) => raw,
@@ -277,6 +283,9 @@ impl AppHost for ClientHost {
 
     fn global_value(&self, ex: &mut Execution, g: &AppGlobal) -> Result<VmValue, Exception> {
         let AppGlobal::CommonModule { name } = g;
+        if name == super::dialogs::ERROR_PROCESSING[0] {
+            return super::dialogs::error_processing(ex);
+        }
         let Some(m) = self
             .servers
             .iter()
@@ -489,6 +498,33 @@ pub(super) fn server_exception(ex: &mut Execution, bridge: &Shared, other: HostE
         return raised;
     };
     Exception::Catchable(Rc::new(error_info(&error, &here.stack)))
+}
+
+pub(super) fn error_info_of_server(ex: &Execution, exception: &str) -> Option<VmValue> {
+    let kept = &host_data_ref(ex)?.server_errors;
+    if let Some((info, _)) = kept.borrow().iter().find(|(_, t)| t == exception) {
+        return Some(bsl_vm::error_info_value(info.clone()));
+    }
+    let error = onec_client::xml::error_info_error(exception)?;
+    let info = Rc::new(error_info(&error, &[]));
+    let mut kept = kept.borrow_mut();
+    if kept.len() >= super::SERVER_ERRORS_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back((info.clone(), exception.to_string()));
+    Some(bsl_vm::error_info_value(info))
+}
+
+pub(super) fn server_text_of(ex: &Execution, v: &VmValue) -> Option<String> {
+    let info = bsl_vm::error_info_of(v)?;
+    let kept = host_data_ref(ex)?.server_errors.borrow();
+    kept.iter()
+        .find(|(i, _)| Rc::ptr_eq(i, &info))
+        .map(|(_, t)| t.clone())
+}
+
+fn host_data_ref(ex: &Execution) -> Option<&super::HostData> {
+    ex.host_data_ref()?.downcast_ref()
 }
 
 const MAX_CAUSES: usize = 400;

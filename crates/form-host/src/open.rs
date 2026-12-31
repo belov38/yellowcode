@@ -51,6 +51,7 @@ pub struct FormSpec {
     pub desc: FormDesc,
     pub parameters: Vec<String>,
     parameter_types: Vec<(String, TypeDesc)>,
+    parameter_fields: Vec<(String, FieldType)>,
     key_parameters: Vec<String>,
     list_queries: Vec<ListSpec>,
     additional_columns: Vec<(String, String, form_model::TypeDesc)>,
@@ -747,6 +748,23 @@ impl FormSpec {
             .collect()
     }
 
+    pub(crate) fn parameter_value(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+        v: &Value,
+    ) -> Result<Value, Exception> {
+        let field = (self.parameter_fields.iter()).find(|(p, _)| fold_name(p) == fold_name(name));
+        let types = match field {
+            Some((_, f)) => attribute_description(ex, f)?,
+            None => None,
+        };
+        match types {
+            Some(t) => ex.call_method(&t, "ПривестиЗначение", &mut [Arg::Val(v.clone())], true),
+            None => Ok(v.clone()),
+        }
+    }
+
     pub(crate) fn parameter_names(&self) -> &[String] {
         &self.parameters
     }
@@ -899,6 +917,7 @@ impl FormSpec {
         let list_cfg = crate::proto::extmd::active_ext()
             .as_ref()
             .map_or_else(|| app.model().config.clone(), |e| e.overlay_cfg.clone());
+        let parameter_fields = parameter_fields(&list_cfg, text, &parameter_types);
         for q in &mut list_queries {
             q.cfg = Some(list_cfg.clone());
         }
@@ -1084,6 +1103,7 @@ impl FormSpec {
             desc,
             parameters,
             parameter_types,
+            parameter_fields,
             key_parameters,
             list_queries,
             additional_columns,
@@ -2144,14 +2164,15 @@ pub(crate) fn field_qualifiers(text: &str) -> std::collections::HashMap<String, 
                 _ => continue,
             };
             let mut up = q.ancestors().filter_map(|a| match a.tag_name().name() {
-                "Attribute" | "Column" => a.attribute("name"),
-                "AdditionalColumns" => a.attribute("table"),
+                "Attribute" | "Column" => a.attribute("name").map(str::to_string),
+                "AdditionalColumns" => a.attribute("table").map(str::to_string),
+                "Parameter" => a.attribute("name").map(|n| format!("?{n}")),
                 _ => None,
             });
             let Some(own) = up.next() else { continue };
             let path = up
                 .next()
-                .map_or_else(|| own.to_string(), |of| format!("{of}.{own}"));
+                .map_or_else(|| own.clone(), |of| format!("{of}.{own}"));
             let flags = described.entry(path).or_default();
             if fixed {
                 flags.0 = true;
@@ -2807,6 +2828,38 @@ fn initial(
     })
 }
 
+fn parameter_fields(
+    cfg: &md_model::Configuration,
+    text: &str,
+    types: &[(String, TypeDesc)],
+) -> Vec<(String, FieldType)> {
+    let described = field_qualifiers(text);
+    (types.iter())
+        .filter(|(_, ty)| !ty.types.is_empty())
+        .filter_map(|(name, ty)| {
+            let (fixed, nonnegative) =
+                (described.get(&format!("?{name}")).copied()).unwrap_or_default();
+            let own = FieldType {
+                ty: ty.clone(),
+                fixed,
+                nonnegative,
+            };
+            let mut field = match type_set(cfg, &own) {
+                Some(set) if set.many || set.field.ty.types.is_empty() => return None,
+                Some(set) => set.field,
+                None => own,
+            };
+            if let [q] = field.ty.types.as_mut_slice()
+                && let Some(only) = crate::proto::descr::only_type_of_set(cfg, q)
+            {
+                *q = only;
+            }
+            let general = |t: &String| crate::proto::descr::is_general_set(t);
+            (!field.ty.types.iter().any(general)).then(|| (name.clone(), field))
+        })
+        .collect()
+}
+
 fn parameter_types(text: &str) -> Vec<(String, TypeDesc)> {
     let Ok(doc) = xml_tree::parse(text) else {
         return Vec::new();
@@ -2831,7 +2884,7 @@ fn parameter_types(text: &str) -> Vec<(String, TypeDesc)> {
         };
         let types: Vec<String> = t
             .children()
-            .filter(|c| c.tag_name().name() == "Type")
+            .filter(|c| matches!(c.tag_name().name(), "Type" | "TypeSet"))
             .filter_map(|c| c.text())
             .map(|s| s.trim().to_string())
             .collect();
@@ -2840,7 +2893,11 @@ fn parameter_types(text: &str) -> Vec<(String, TypeDesc)> {
             string_len: text_of("Length").and_then(|v| v.parse().ok()),
             number: text_of("Digits")
                 .and_then(|d| Some((d.parse().ok()?, text_of("FractionDigits")?.parse().ok()?))),
-            date: None,
+            date: text_of("DateFractions").map(|f| match f {
+                "Date" => form_model::DateParts::Date,
+                "Time" => form_model::DateParts::Time,
+                _ => form_model::DateParts::DateTime,
+            }),
         };
         out.push((name.to_string(), ty));
     }
@@ -2978,7 +3035,7 @@ pub(crate) fn read_movements(
     if registers.is_empty() {
         return Ok(());
     }
-    let Some(object) = data::from_form(ex, data)? else {
+    let Some(object) = data::object_of(ex, data)? else {
         return Ok(());
     };
     let Ok(movements) = ex.get_member(&object, "Движения") else {
@@ -3872,6 +3929,7 @@ pub struct WriteEvents<'a> {
     pub events: &'a [(String, String)],
     pub command: bool,
     pub posting: PostingAsked,
+    pub params: Option<Value>,
 }
 
 impl WriteEvents<'_> {
@@ -3894,7 +3952,7 @@ pub(crate) fn is_document(
     if !data::is_struct(&data) || data::has_source_key(&data) {
         return Ok(false);
     }
-    let object = data::from_form(ex, &data)?;
+    let object = data::object_of(ex, &data)?;
     Ok(object
         .and_then(|o| data::applied_name(ex, &o))
         .is_some_and(|n| n.starts_with("ДокументОбъект.")))
@@ -4158,6 +4216,10 @@ impl ServerForm {
         self.note_layout(hippo);
     }
 
+    pub(crate) fn given_parent(&self, name: &str) -> Option<String> {
+        self.nodes.borrow().get(name).cloned()
+    }
+
     pub(crate) fn given_nodes(&self) -> std::collections::HashSet<String> {
         self.nodes.borrow().keys().cloned().collect()
     }
@@ -4180,6 +4242,7 @@ impl ServerForm {
             ev,
             &self.fill_attrs,
             self.auto_fill_check,
+            true,
         );
         self.form.set_written_by_client(before);
         done
@@ -4603,7 +4666,7 @@ pub(crate) fn write_form(
     ev: &WriteEvents,
 ) -> Result<WriteOutcome, Exception> {
     let fill_attrs = form.fill_attrs();
-    write_form_with(ex, form, inst, main, mode, ev, &fill_attrs, true)
+    write_form_with(ex, form, inst, main, mode, ev, &fill_attrs, true, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4635,6 +4698,7 @@ pub(crate) fn fill_check_form(
         events,
         command: false,
         posting: PostingAsked::Form,
+        params: None,
     };
     check_form_filling(
         ex,
@@ -4966,6 +5030,59 @@ fn refuse_extension_handlers(
     )))
 }
 
+pub(crate) const WRITE_MODE: (&str, &str) = ("РежимЗаписи", "WriteMode");
+pub(crate) const POSTING_MODE: (&str, &str) = ("РежимПроведения", "PostingMode");
+
+pub(crate) fn write_parameter(
+    params: &Value,
+    names: (&'static str, &'static str),
+) -> (Option<Value>, &'static str) {
+    let fields = bsl_stdlib::structure_fields(params).unwrap_or_default();
+    [names.1, names.0]
+        .into_iter()
+        .find_map(|name| {
+            let (_, v) = (fields.iter()).find(|(k, _)| fold_name(k) == fold_name(name))?;
+            Some((Some(v.clone()), name))
+        })
+        .unwrap_or((None, names.0))
+}
+
+#[doc(hidden)]
+pub fn refuse_route_step(
+    ex: &mut Execution,
+    object: Option<&str>,
+    params: &Value,
+) -> Result<(), Exception> {
+    let (names, what) = match object {
+        Some(n) if n.starts_with("БизнесПроцессОбъект.") => {
+            (("Старт", "Start"), "старт бизнес-процесса")
+        }
+        Some(n) if n.starts_with("ЗадачаОбъект.") => {
+            (("ВыполнитьЗадачу", "ExecuteTask"), "выполнение задачи")
+        }
+        _ => return Ok(()),
+    };
+    let (Some(v), key) = write_parameter(params, names) else {
+        return Ok(());
+    };
+    match ex.call_global("Булево", &mut [Arg::Val(v)]) {
+        Ok(Value::Bool(false)) => Ok(()),
+        _ => Err(ex.error(bsl_vm::HostError::not_implemented(
+            crate::form::FORM,
+            &format!("{what} не поддерживается, объект не записан; параметр записи {key}"),
+        ))),
+    }
+}
+
+struct WriteObject(Value);
+
+impl Drop for WriteObject {
+    fn drop(&mut self) {
+        let object = std::mem::take(&mut self.0);
+        bsl_vm::with_drop_form(bsl_vm::DropForm::Observed, || drop(object));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_form_with(
     ex: &mut Execution,
@@ -4976,6 +5093,39 @@ fn write_form_with(
     ev: &WriteEvents,
     fill_attrs: &[FormFillAttr],
     auto_fill_check: bool,
+    by_client: bool,
+) -> Result<WriteOutcome, Exception> {
+    let depth = appobj::transaction_depth(ex);
+    let done = write_form_from(
+        ex,
+        form,
+        inst,
+        main,
+        mode,
+        ev,
+        fill_attrs,
+        auto_fill_check,
+        by_client,
+        depth,
+    );
+    if !matches!(done, Ok(WriteOutcome::Written(_))) {
+        appobj::end_left_open(ex, depth);
+    }
+    done
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_form_from(
+    ex: &mut Execution,
+    form: &ServerFormObject,
+    inst: Option<ModuleInstanceRef>,
+    main: &str,
+    mode: Option<&str>,
+    ev: &WriteEvents,
+    fill_attrs: &[FormFillAttr],
+    auto_fill_check: bool,
+    by_client: bool,
+    depth: u32,
 ) -> Result<WriteOutcome, Exception> {
     refuse_extension_handlers(
         ex,
@@ -4999,6 +5149,7 @@ fn write_form_with(
         data.clone()
     } else {
         let obj = data::from_form(ex, &data)?.unwrap_or_default();
+        data::taken_whole(ex, &data)?;
         if new_record
             && let Some(reg) = data::applied_name(ex, &obj).and_then(|n| {
                 n.strip_prefix("РегистрСведенийМенеджерЗаписи.")
@@ -5030,27 +5181,33 @@ fn write_form_with(
             obj
         }
     };
+    let own = match appobj::objects::own_for_write(ex, &object) {
+        Ok(own) => WriteObject(own.unwrap_or(object)),
+        Err(bsl_vm::CallError::Exc(e)) => return Err(e),
+        Err(bsl_vm::CallError::Host(h)) => return Err(ex.error(h)),
+    };
+    let object = &own.0;
     let kind = (new_object, is_record_set, is_record);
     if let Some(refused) =
-        crate::interactive_rights::of_form_write(ex, form, &object, kind, mode, ev.posting)?
+        crate::interactive_rights::of_form_write(ex, form, object, kind, mode, ev.posting)?
     {
         return Err(ex.error(refused.error()));
     }
     if mode == Some("Posting") {
-        appobj::objects::fresh_movements(&object);
+        appobj::objects::fresh_movements(object);
     }
     let real_time = mode == Some("Posting")
-        && match posting_mode(ex, form, &object, ev.posting)? {
+        && match posting_mode(ex, form, object, ev.posting)? {
             PostingMode::RealTime => true,
             PostingMode::Regular => false,
             PostingMode::Refused(e) => return Err(ex.error(e)),
         };
     if mode.is_some() && !real_time {
-        timed_by_form(ex, form, &object)?;
+        timed_by_form(ex, form, object)?;
     }
     let mut checked = auto_fill_check
         && (mode.is_none_or(|m| m == "Posting")
-            || (mode == Some("Write") && posting_denied(ex, &object)?));
+            || (mode == Some("Write") && posting_denied(ex, object)?));
     if checked && all_off_object(ex, form)? {
         if !ev.command {
             return Err(ex.error(bsl_vm::HostError::not_implemented(
@@ -5076,7 +5233,7 @@ fn write_form_with(
             inst.as_ref(),
             &[],
             Some(main),
-            Some(&object),
+            Some(object),
             ev,
             &[],
             fill_attrs,
@@ -5084,7 +5241,10 @@ fn write_form_with(
     {
         return Ok(WriteOutcome::NotFilled);
     }
-    let params = ex.construct_by_name("Структура", &mut [])?;
+    let params = match &ev.params {
+        Some(given) => given.clone(),
+        None => ex.construct_by_name("Структура", &mut [])?,
+    };
     let doc_mode = match mode {
         Some(m) => {
             let name = match m {
@@ -5103,7 +5263,10 @@ fn write_form_with(
             ex.call_method(
                 &params,
                 "Вставить",
-                &mut [Arg::Val(Value::from("РежимЗаписи")), Arg::Val(v.clone())],
+                &mut [
+                    Arg::Val(Value::from(write_parameter(&params, WRITE_MODE).1)),
+                    Arg::Val(v.clone()),
+                ],
                 false,
             )?;
             let posting = if m == "Posting" {
@@ -5123,7 +5286,7 @@ fn write_form_with(
                     &params,
                     "Вставить",
                     &mut [
-                        Arg::Val(Value::from("РежимПроведения")),
+                        Arg::Val(Value::from(write_parameter(&params, POSTING_MODE).1)),
                         Arg::Val(p.clone()),
                     ],
                     false,
@@ -5147,23 +5310,37 @@ fn write_form_with(
             return Ok(WriteOutcome::Cancelled);
         }
     }
-    let constants = crate::consts::Closed::of(ex, &object)?;
-    let in_tx = ex.call_global("НачатьТранзакцию", &mut []).is_ok();
+    let written = data::applied_name(ex, object);
+    refuse_route_step(ex, written.as_deref(), &params)?;
+    let constants = crate::consts::Closed::of(ex, object)?;
+    if by_client {
+        match appobj::end_left_open(ex, depth) {
+            appobj::LeftOpen::Nothing => {}
+            appobj::LeftOpen::Empty => eprintln!(
+                "yellowcode: a handler before the write of a form left a transaction open, it is rolled back"
+            ),
+            appobj::LeftOpen::Data => {
+                eprintln!("yellowcode: a write of a form is not made: {LEFT_DATA}");
+                return Err(ex.error(undone(crate::form::FORM, "Записать", LEFT_DATA, false)));
+            }
+        }
+    }
+    let in_tx = appobj::begin_level(ex, by_client);
     let tx_outcome = (|| -> Result<bool, Exception> {
         match doc_mode {
             Some((m, Some(p))) => {
-                ex.call_method(&object, "Записать", &mut [Arg::Val(m), Arg::Val(p)], false)?
+                ex.call_method(object, "Записать", &mut [Arg::Val(m), Arg::Val(p)], false)?
             }
-            Some((m, _)) => ex.call_method(&object, "Записать", &mut [Arg::Val(m)], false)?,
+            Some((m, _)) => ex.call_method(object, "Записать", &mut [Arg::Val(m)], false)?,
             None if is_record => ex.call_method(
-                &object,
+                object,
                 "Записать",
                 &mut [Arg::Val(Value::Bool(false))],
                 false,
             )?,
             None => match &constants {
-                Some(closed) => closed.write(ex, &object)?,
-                None => ex.call_method(&object, "Записать", &mut [], false)?,
+                Some(closed) => closed.write(ex, object)?,
+                None => ex.call_method(object, "Записать", &mut [], false)?,
             },
         };
         if let (Some(inst), Some(h)) = (&inst, ev.handler("OnWriteAtServer")) {
@@ -5181,30 +5358,45 @@ fn write_form_with(
     })();
     match tx_outcome {
         Ok(true) => {
+            if let Some(why) = in_tx.then(|| appobj::transaction_failed(ex)).flatten() {
+                eprintln!(
+                    "yellowcode: a write of a form is undone by an error a handler caught: {why}"
+                );
+                appobj::end_form_level(ex, depth);
+                return Err(ex.error(undone(crate::form::FORM, "Записать", &why, true)));
+            }
             if in_tx {
-                ex.call_global("ЗафиксироватьТранзакцию", &mut [])?;
+                appobj::commit_level(ex).map_err(|e| match e {
+                    bsl_vm::CallError::Exc(e) => e,
+                    bsl_vm::CallError::Host(h) => ex.error(h),
+                })?;
+            }
+            if appobj::end_left_open(ex, depth) != appobj::LeftOpen::Nothing {
+                eprintln!("yellowcode: a write of a form is undone: {LEFT_OPEN}");
+                return Err(ex.error(undone(crate::form::FORM, "Записать", LEFT_OPEN, true)));
             }
         }
         Ok(false) => {
             if in_tx {
-                let _ = ex.call_global("ОтменитьТранзакцию", &mut []);
+                appobj::end_form_level(ex, depth);
             }
             return Ok(WriteOutcome::Cancelled);
         }
         Err(e) => {
             if in_tx {
-                let _ = ex.call_global("ОтменитьТранзакцию", &mut []);
+                appobj::end_form_level(ex, depth);
             }
             return Err(e);
         }
     }
     if !is_record_set && constants.as_ref().is_none_or(|c| c.any_written()) {
-        data::fill_form(ex, &object, &data)?;
+        data::fill_form(ex, object, &data)?;
+        form.note_refilled();
         if let Some(closed) = &constants {
-            closed.show(ex, &object, &data)?;
+            closed.show(ex, object, &data)?;
         }
         let written = ex
-            .get_member(&object, "Ссылка")
+            .get_member(object, "Ссылка")
             .or_else(|_| ex.get_member(&data, "ИсходныйКлючЗаписи"));
         if let Ok(v) = written
             && let Ok(Value::String(link)) =
@@ -5220,9 +5412,54 @@ fn write_form_with(
         })?;
     }
     if let (Some(inst), Some(h)) = (&inst, ev.handler("AfterWriteAtServer")) {
+        crate::proto::unread::object_written(&params);
         call_handler(ex, inst, h, vec![object.clone(), params])?;
     }
-    Ok(WriteOutcome::Written(object))
+    Ok(WriteOutcome::Written(object.clone()))
+}
+
+pub(crate) const LEFT_OPEN: &str = "обработчик начал транзакцию и не закрыл её";
+
+pub(crate) const LEFT_DATA: &str =
+    "обработчик записал данные в транзакции, которую начал и не закрыл; ничего не записано";
+
+pub(crate) fn undone(of: &str, method: &str, why: &str, data: bool) -> bsl_vm::HostError {
+    const LACKS: &str = "Не реализовано в реплике (";
+    let lacks = why.find(LACKS).map(|at| {
+        let rest = &why[at..];
+        let mut depth = 0usize;
+        let end = rest.char_indices().find_map(|(i, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+            None
+        });
+        format!(": {}", &rest[..end.unwrap_or(rest.len())])
+    });
+    let what = if why == LEFT_OPEN || why == LEFT_DATA {
+        why
+    } else {
+        "ошибка в транзакции записи, которую перехватил обработчик; причина в журнале сервера"
+    };
+    bsl_vm::HostError::not_implemented(
+        of,
+        &format!(
+            "{method}: {what}{}{}",
+            lacks.unwrap_or_default(),
+            if data {
+                "; данные не записаны"
+            } else {
+                ""
+            },
+        ),
+    )
 }
 
 fn described_attributes(spec: &FormSpec) -> Vec<crate::form::DescribedAttribute> {

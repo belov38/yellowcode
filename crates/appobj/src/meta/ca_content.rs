@@ -223,6 +223,10 @@ fn type_name(ty: TypeIdx, ex: &mut Execution) -> Option<bsl_prim::Str> {
     }))
 }
 
+pub(super) fn has(v: &dyn std::any::Any) -> bool {
+    v.is::<Content>() || v.is::<ContentItem>()
+}
+
 impl HostObject for Content {
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.bytes(self.items.len() as u64 * std::mem::size_of::<Item>() as u64)?;

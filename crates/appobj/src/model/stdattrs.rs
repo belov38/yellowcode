@@ -278,7 +278,7 @@ fn std_type(a: StdAttr, b: &Behavior, cx: &StdCtx<'_>) -> TypeSet {
         | S::ReversingEntry => one(TypeAtom::Bool),
         S::PredefinedDataName => TypeSet::string(0, false),
         S::Code => match b.code_type {
-            CodeType::String => TypeSet::string(b.code_length, false),
+            CodeType::String => TypeSet::string(b.code_length, b.code_fixed),
             CodeType::Number => TypeSet::number(b.code_length, 0, true),
         },
         S::Description => TypeSet::string(b.description_length, false),
@@ -331,7 +331,7 @@ fn std_type(a: StdAttr, b: &Behavior, cx: &StdCtx<'_>) -> TypeSet {
 
 pub(crate) fn number_type(b: &Behavior) -> TypeSet {
     match b.number_type {
-        CodeType::String => TypeSet::string(b.number_length, false),
+        CodeType::String => TypeSet::string(b.number_length, b.number_fixed),
         CodeType::Number => TypeSet::number(b.number_length, 0, true),
     }
 }

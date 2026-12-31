@@ -49,6 +49,7 @@ enum KeyPart {
 struct Touched {
     period: DateTime,
     dims: Vec<FieldValue>,
+    key: Vec<FieldValue>,
     found: Option<(RowHandle, Row)>,
     delta: Vec<Number>,
 }
@@ -435,6 +436,30 @@ impl Layout {
         Ok(row.get(usize::from(self.period.0)) != Some(&FieldValue::Date(CURRENT_TOTALS_PERIOD)))
     }
 
+    fn in_key(&self, i: usize) -> bool {
+        self.key
+            .iter()
+            .any(|p| matches!(p, KeyPart::Dim(n) if *n == i))
+    }
+
+    fn key_dims(
+        &self,
+        collation: &mut Option<bsl_prim::IcuCollation>,
+        locale: &str,
+        dims: &[FieldValue],
+    ) -> Vec<FieldValue> {
+        let part = |(i, v): (usize, &FieldValue)| match v {
+            FieldValue::String(_) if self.in_key(i) => {
+                let collation =
+                    collation.get_or_insert_with(|| bsl_prim::IcuCollation::new(locale));
+                let key = crate::recordset::store::key_part(collation, v);
+                FieldValue::String(key.into_iter().map(char::from).collect())
+            }
+            other => other.clone(),
+        };
+        dims.iter().enumerate().map(part).collect()
+    }
+
     fn find(
         &self,
         view: &dyn ReadTxn,
@@ -473,11 +498,12 @@ impl Layout {
                 continue;
             }
             let same = row.get(usize::from(self.period.0)) == Some(&FieldValue::Date(period))
-                && self
-                    .dims
-                    .iter()
-                    .zip(dims)
-                    .all(|(f, v)| row.get(usize::from(f.0)).is_some_and(|x| same_value(x, v)));
+                && self.dims.iter().zip(dims).enumerate().all(|(i, (f, v))| {
+                    row.get(usize::from(f.0)).is_some_and(|x| match (x, v) {
+                        (FieldValue::String(_), FieldValue::String(_)) => self.in_key(i) || x == v,
+                        _ => same_value(x, v),
+                    })
+                });
             if !same {
                 return Err(refusal(name, "строка итогов с ключом, равным по индексу"));
             }
@@ -728,21 +754,24 @@ pub(super) fn plan(
         net(&mut steps);
     }
     if !steps.is_empty() {
-        super::dim_hash::no_strings(app, def)?;
+        super::dim_hash::no_strings(app, def, false)?;
     }
+    let mut collation = None;
     for (m, removed) in steps {
         let delta = signed(m, removed);
+        let key = layout.key_dims(&mut collation, &app.options().locale, &m.dims);
         for p in periods(kind, calc, m.period) {
-            let (i, known) = places.at(p, &m.dims, touched.len(), |i| {
+            let (i, known) = places.at(p, &key, touched.len(), |i| {
                 touched
                     .get(i)
-                    .is_some_and(|t| t.period == p && same_dims(&t.dims, &m.dims))
+                    .is_some_and(|t| t.period == p && same_dims(&t.key, &key))
             });
             if !known {
                 let found = layout.find(view, name, p, &m.dims)?;
                 touched.push(Touched {
                     period: p,
                     dims: m.dims.clone(),
+                    key: key.clone(),
                     found,
                     delta: vec![Number::zero(); layout.res.len()],
                 });
@@ -845,6 +874,9 @@ fn new_turnovers(
     let name = &def.name;
     if !ch.removed.is_empty() {
         return Err(refusal(name, "снятие движений в режиме агрегатов"));
+    }
+    if !ch.added.is_empty() {
+        super::dim_hash::no_strings(app, def, true)?;
     }
     let table = service(app, def, role::NEW_TURNOVERS)
         .ok_or_else(|| refusal(name, "нет таблицы новых оборотов"))?;

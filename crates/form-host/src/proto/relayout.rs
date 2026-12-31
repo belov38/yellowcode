@@ -71,6 +71,13 @@ static TABLE: LazyLock<Table> = LazyLock::new(|| {
     Table { kinds, silent }
 });
 
+pub(super) fn default_of(kind: &str, place: &str) -> Option<&'static str> {
+    let kind = TABLE.kinds.get(kind.trim_start_matches("hlfl:"));
+    let kind = kind.or_else(|| TABLE.kinds.get("*"))?;
+    let mut all = kind.pre.iter().chain(&kind.post);
+    all.find(|p| p.place == place)?.default.as_deref()
+}
+
 fn prefixed(place: &str, text: &str) -> String {
     match place.split_once('<') {
         Some((_, name)) => text
@@ -1090,8 +1097,10 @@ pub(crate) fn begin(
         }
     }
     let items = super::call::item_state(o, &flat);
-    if let Some(elchs) = child(r, "elchs") {
-        super::call::apply_elchs(ex, o, &flat, elchs, false)?;
+    if let Some(elchs) = child(r, "elchs")
+        && let Some(e) = super::call::apply_elchs(ex, o, &flat, elchs, false)?.refused
+    {
+        return Err(e);
     }
     Ok(Before {
         forced,

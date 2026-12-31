@@ -13,8 +13,6 @@ fn quoted(s: &str) -> String {
     for c in s.chars() {
         if c == '"' {
             out.push_str("\"\"");
-        } else if c == '\n' {
-            out.push_str("\r\n");
         } else if u32::from(c) > 0xFFFF {
             for u in c.encode_utf16(&mut [0; 2]) {
                 out.push_str(&format!("\"\\{u:04x}"));

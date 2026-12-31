@@ -77,6 +77,7 @@ pub struct Behavior {
     pub owners: Vec<Uuid16>,
     pub subordination_use: Usage,
     pub code_length: u32,
+    pub code_fixed: bool,
     pub code_type: CodeType,
     pub code_series: CodeSeries,
     pub check_unique: bool,
@@ -125,6 +126,7 @@ impl Default for Behavior {
             owners: Vec::new(),
             subordination_use: Usage::ForItem,
             code_length: 0,
+            code_fixed: false,
             code_type: CodeType::default(),
             code_series: CodeSeries::default(),
             check_unique: false,
@@ -293,6 +295,7 @@ pub(crate) fn parse<'a>(
         unknown,
     );
     b.code_length = number(o, "CodeLength").unwrap_or(if has_code { 9 } else { 0 });
+    b.code_fixed = text(o, "CodeAllowedLength") == Some("Fixed");
     b.code_type = choice(o, "CodeType", CODE_TYPES, CodeType::String, unknown);
     b.code_series = choice(
         o,

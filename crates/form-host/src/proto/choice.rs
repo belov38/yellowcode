@@ -1,5 +1,5 @@
 use appobj::Application;
-use appobj::choice_data::{FieldChoice, FieldRequest, Pick, by_string, for_field};
+use appobj::choice_data::{FieldChoice, FieldRequest, Mode, Pick, by_string, for_field};
 use appobj::model::ObjKind;
 use bsl_vm::Execution;
 use md_model::MdKind;
@@ -84,6 +84,16 @@ pub(crate) fn search(
         pick,
         filter: choice_values(ex, child("choiceParams"))?,
         extra: choice_values(ex, child("addParams"))?,
+        way: match child("inputByStringMode").map(text_of).as_deref() {
+            None => None,
+            Some("Begin") => Some(Mode::Begin),
+            Some("AnyPart") => Some(Mode::AnyPart),
+            Some(other) => {
+                return Err(unobserved(format!(
+                    "querySearchResult inputByStringMode {other}"
+                )));
+            }
+        },
     };
     let mut out = String::from(super::xml::PROLOG);
     out.push_str(
@@ -112,9 +122,10 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
             search: Some(search),
             pick,
             filter,
+            way,
         }) => {
-            let hits =
-                by_string(ex, app, obj, &search, pick, &filter, count).map_err(choice_call_err)?;
+            let hits = by_string(ex, app, obj, &search, way, pick, &filter, count)
+                .map_err(choice_call_err)?;
             if !hits.is_empty() {
                 out.push_str(&format!(
                     "<values><v8:valueType/><v8:lastId xsi:type=\"xs:decimal\">{}</v8:lastId>",

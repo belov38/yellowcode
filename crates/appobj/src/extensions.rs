@@ -631,6 +631,7 @@ pub(crate) fn write_refusal(
         .get_or_init(|| Index::build(app))
     {
         Err(why) => Some(why.clone()),
+        Ok(index) if index.targets.is_empty() => None,
         Ok(index) => index.refusal(app, def, category),
     };
     if let Ok(mut owners) = app.extension_refusals.owners.lock() {
@@ -648,77 +649,35 @@ enum Tok {
 }
 
 fn tokens(text: &str) -> std::result::Result<Vec<Tok>, String> {
-    let chars: Vec<char> = text.chars().collect();
-    let at = |i: usize| chars.get(i).copied();
-    let ident = |c: char| c == '_' || c.is_alphanumeric();
-    let to_eol = |mut i: usize| {
-        while at(i).is_some_and(|c| c != '\n') {
-            i += 1;
-        }
-        i
-    };
-    let skip_ident = |mut i: usize| {
-        while at(i).is_some_and(ident) {
-            i += 1;
-        }
-        i
-    };
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut line_start = true;
-    while let Some(c) = at(i) {
-        if c == '\n' {
-            line_start = true;
-            i += 1;
-            continue;
-        }
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        let at_line_start = line_start;
-        line_start = false;
-        if (c == '#' && at_line_start) || (c == '/' && at(i + 1) == Some('/')) {
-            i = to_eol(i);
-            continue;
-        }
-        if c == '"' || c == '\'' {
-            let close = c;
-            i += 1;
-            loop {
-                match at(i) {
-                    None => return Err("незакрытая строка".into()),
-                    Some(x) if x == close => {
-                        if close == '"' && at(i + 1) == Some('"') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    Some(_) => i += 1,
-                }
+    use bsl_syntax::{ExecContext, PreprocSymbols, SourceText, TokenKind, preprocess, tokenize};
+    let src = SourceText::from_module_str("", text);
+    let read = preprocess(
+        &src,
+        &tokenize(&src),
+        PreprocSymbols::for_context(ExecContext::Server),
+        false,
+    );
+    let mut out = Vec::with_capacity(read.tokens.len());
+    let mut mark = false;
+    for t in &read.tokens {
+        let marked = std::mem::replace(
+            &mut mark,
+            matches!(t.kind, TokenKind::Amp | TokenKind::Tilde),
+        );
+        out.push(match t.kind {
+            TokenKind::Ident | TokenKind::Kw(_) if marked => continue,
+            TokenKind::Ident | TokenKind::Kw(_) => Tok::Ident(fold_name(&src.text(t.span))),
+            TokenKind::Amp | TokenKind::Tilde => continue,
+            TokenKind::Dot => Tok::Dot,
+            TokenKind::LParen => Tok::Open,
+            TokenKind::Bad(_) | TokenKind::Unknown => {
+                return Err(format!(
+                    "строка {}: текст не читается",
+                    src.pos(t.span.start).line
+                ));
             }
-            out.push(Tok::Other);
-            continue;
-        }
-        if c == '&' || c == '~' {
-            i = skip_ident(i + 1);
-            continue;
-        }
-        if ident(c) {
-            let start = i;
-            i = skip_ident(i);
-            let word: String = chars.iter().skip(start).take(i - start).collect();
-            out.push(Tok::Ident(bsl_prim::fold_name(&word)));
-            continue;
-        }
-        out.push(match c {
-            '.' => Tok::Dot,
-            '(' => Tok::Open,
             _ => Tok::Other,
         });
-        i += 1;
     }
     Ok(out)
 }
@@ -740,12 +699,12 @@ fn is(t: Option<&Tok>, words: &[&str]) -> bool {
 fn split(text: &str) -> std::result::Result<Text, String> {
     let tokens = tokens(text)?;
     let mut methods = std::collections::HashMap::new();
+    let keyword = |k: usize, words: &[&str]| {
+        is(tokens.get(k), words) && k.checked_sub(1).and_then(|p| tokens.get(p)) != Some(&Tok::Dot)
+    };
     let mut i = 0;
     while i < tokens.len() {
-        if is(
-            tokens.get(i),
-            &["процедура", "функция", "procedure", "function"],
-        ) {
+        if keyword(i, &["процедура", "функция", "procedure", "function"]) {
             let Some(Tok::Ident(name)) = tokens.get(i + 1) else {
                 return Err("метод без имени".into());
             };
@@ -754,8 +713,8 @@ fn split(text: &str) -> std::result::Result<Text, String> {
             }
             let end = (i + 3..tokens.len())
                 .find(|&k| {
-                    is(
-                        tokens.get(k),
+                    keyword(
+                        k,
                         &[
                             "конецпроцедуры",
                             "конецфункции",
@@ -765,15 +724,11 @@ fn split(text: &str) -> std::result::Result<Text, String> {
                     )
                 })
                 .ok_or(format!("метод {name} не закрыт"))?;
-            if (i + 3..end).any(|k| {
-                is(
-                    tokens.get(k),
-                    &["процедура", "функция", "procedure", "function"],
-                )
-            }) {
+            if (i + 3..end).any(|k| keyword(k, &["процедура", "функция", "procedure", "function"]))
+            {
                 return Err(format!("метод {name} не закрыт"));
             }
-            let export = (i + 3..end).any(|k| is(tokens.get(k), &["экспорт", "export"]));
+            let export = (i + 3..end).any(|k| keyword(k, &["экспорт", "export"]));
             if methods
                 .insert(
                     name.clone(),
@@ -847,6 +802,7 @@ impl Index {
         let mut modules = Vec::new();
         let mut by_name = std::collections::HashMap::new();
         let mut exports: std::collections::HashMap<String, Vec<usize>> = Default::default();
+        let mut unread = None;
         for i in 0..names.module_count() {
             let Some(m) = names.module_at(i) else {
                 continue;
@@ -856,18 +812,24 @@ impl Index {
             let text = std::str::from_utf8(m.text)
                 .map_err(|_| "текст модуля не UTF-8".to_string())
                 .and_then(split);
-            if let Ok(t) = &text
-                && matches!(
-                    m.kind,
-                    bsl_compiler::ModuleKind::Object
-                        | bsl_compiler::ModuleKind::Manager
-                        | bsl_compiler::ModuleKind::RecordSet
-                        | bsl_compiler::ModuleKind::ValueManager
-                )
-            {
-                for (name, method) in &t.methods {
-                    if method.export {
-                        exports.entry(name.clone()).or_default().push(at);
+            if matches!(
+                m.kind,
+                bsl_compiler::ModuleKind::Object
+                    | bsl_compiler::ModuleKind::Manager
+                    | bsl_compiler::ModuleKind::RecordSet
+                    | bsl_compiler::ModuleKind::ValueManager
+            ) {
+                match &text {
+                    Ok(t) => {
+                        for (name, method) in &t.methods {
+                            if method.export {
+                                exports.entry(name.clone()).or_default().push(at);
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        unread
+                            .get_or_insert_with(|| format!("модуль {} не разобран: {why}", m.name));
                     }
                 }
             }
@@ -909,6 +871,11 @@ impl Index {
                     (e.name.clone(), x.annotation.clone(), x.target.clone()),
                 );
             }
+        }
+        if !targets.is_empty()
+            && let Some(why) = unread
+        {
+            return Err(why);
         }
         let mut extension_exports = std::collections::HashMap::new();
         for m in app.modules().extension_modules() {

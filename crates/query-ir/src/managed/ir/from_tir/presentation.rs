@@ -78,6 +78,34 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
         }
         Ok(Some(expr))
     }
+    pub(super) fn presented_field(
+        &self,
+        reference: NativeOwned<'a, ir::Expr>,
+        ty: &crate::QType,
+    ) -> BuildResult<NativeOwned<'a, ir::Expr>> {
+        let ctx = self.ctx;
+        let field = !(self.schema).enumerations_alone(&reference.trusted_borrow().ty);
+        let mut args = ctx.vector(1 + usize::from(field))?;
+        ctx.parent_depth(std::iter::once(reference.depth()))?;
+        ctx.push(&mut args, reference)?;
+        if field {
+            let mark = ctx.scalar(self.item_beside).map(|item| {
+                ir::ExprKind::Lit(match item {
+                    true => crate::QValue::Bool(true),
+                    false => crate::QValue::Null,
+                })
+            });
+            ctx.push(
+                &mut args,
+                ctx.expr(mark, ctx.copy(&crate::QType::default())?)?,
+            )?;
+        }
+        let kind = args.finish().map(|args| ir::ExprKind::Func {
+            f: query_syntax::Func::Presentation,
+            args,
+        });
+        ctx.expr(kind, ctx.copy(ty)?)
+    }
     pub(super) fn presentation_of_field(
         &mut self,
         level: u16,

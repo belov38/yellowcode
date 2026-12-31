@@ -4,8 +4,8 @@ use crate::read::{admit_data_read, internal, read_view, store_call_error};
 use crate::read_budget as budget;
 use crate::settings_desc::{Fields, as_description, new_description};
 use crate::txn::CallTxn;
-use bsl_prim::Str;
 use bsl_prim::fold_name;
+use bsl_prim::{Collation, Str};
 use bsl_vm::{
     Arg, BslDate, CallError, CallResult, Execution, HostError, HostObject, MemberId, Registry,
     TypeId, Value,
@@ -201,7 +201,7 @@ pub(super) fn observed_kind(v: &Value) -> bool {
     ) || crate::values::refs::as_ref(v).is_some()
 }
 
-fn text_of(ex: &mut Execution, v: Value) -> CallResult<String> {
+pub(crate) fn text_of(ex: &mut Execution, v: Value) -> CallResult<String> {
     match ex.call_global("Строка", &mut [Arg::Val(v)])? {
         Value::String(s) => Ok(s.to_string_lossy()),
         _ => Err(internal("Строка").into()),
@@ -232,7 +232,35 @@ pub(super) fn key_fields(table: &TableInfo) -> Vec<FieldId> {
     ["UserId", "ObjectKey", "SettingsKey"]
         .iter()
         .filter_map(|name| table.field_by_name(name))
+        .chain(table.separators.iter().filter_map(|s| s.use_field))
         .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Mark {
+    Used,
+    Unmarked,
+    Foreign,
+}
+
+pub(super) fn mark_of(app: &Application, table: &TableInfo, row: &[FieldValue]) -> Mark {
+    let used = |at: FieldId| matches!(row.get(usize::from(at.0)), Some(FieldValue::Bool(true)));
+    if (table.separators.iter())
+        .filter_map(|s| s.use_field)
+        .all(used)
+    {
+        Mark::Used
+    } else if app.options().separator_params_fixed {
+        Mark::Unmarked
+    } else {
+        Mark::Foreign
+    }
+}
+
+pub(super) fn marks(table: &TableInfo) -> impl Iterator<Item = (usize, FieldValue)> {
+    (table.separators.iter())
+        .filter_map(|s| s.use_field)
+        .map(|f| (usize::from(f.0), FieldValue::Bool(true)))
 }
 
 fn key_hash(key: &str) -> u32 {
@@ -292,11 +320,6 @@ impl Columns {
         })
     }
 
-    fn hashed(&self, member: &str) -> Result<Hashed, HostError> {
-        self.hashed
-            .ok_or_else(|| refusal(&format!("{member}: таблица настроек старого формата")))
-    }
-
     fn changed(&self, row: &[FieldValue]) -> Option<FieldValue> {
         self.hashed.and_then(|h| row.get(h.changed).cloned())
     }
@@ -312,6 +335,73 @@ fn fitting(table: &TableInfo, at: usize, cands: Vec<FieldValue>) -> Result<Field
         .ok_or_else(|| internal("the settings table does not take a value of the record"))
 }
 
+pub(super) struct Rule {
+    icu: bsl_prim::IcuCollation,
+    old: bool,
+}
+
+impl Rule {
+    fn of(app: &Application, cols: &Columns) -> Self {
+        Self {
+            icu: bsl_prim::IcuCollation::new(&app.options().locale),
+            old: cols.hashed.is_none(),
+        }
+    }
+
+    fn order(&self, a: &str, b: &str) -> std::cmp::Ordering {
+        let key = |s: &str| {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            self.icu.try_sort_key_for_sorting(&units).ok()
+        };
+        match (key(a), key(b)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => fold_name(a).cmp(&fold_name(b)),
+        }
+    }
+
+    pub(super) fn object(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        let (a, b) = (a.trim_end_matches(' '), b.trim_end_matches(' '));
+        let usual = |s: &str| {
+            s.chars()
+                .all(|c| (' '..='~').contains(&c) || ('\u{400}'..='\u{45f}').contains(&c))
+        };
+        if usual(a) && usual(b) {
+            return fold_name(a) == fold_name(b);
+        }
+        self.order(a, b).is_eq()
+    }
+
+    pub(super) fn text(&self, a: &str, b: &str) -> bool {
+        a == b || self.old && self.object(a, b)
+    }
+
+    fn identity(&self, k: &Keys) -> [Vec<u8>; 3] {
+        let object = |s: &str| {
+            let s = s.trim_end_matches(' ');
+            let units: Vec<u16> = s.encode_utf16().collect();
+            (self.icu.try_sort_key_for_sorting(&units)).unwrap_or_else(|_| fold_name(s).into())
+        };
+        let text = |s: &str| if self.old { object(s) } else { s.into() };
+        [object(&k.object), text(&k.settings), text(&k.user)]
+    }
+
+    fn records(&self, a: &Record, b: &Record) -> std::cmp::Ordering {
+        let text = |x: &str, y: &str| {
+            if self.old {
+                self.order(x, y)
+            } else {
+                key_hash(x).cmp(&key_hash(y))
+            }
+        };
+        text(&a.keys.user, &b.keys.user)
+            .then_with(|| self.order(&a.keys.object, &b.keys.object))
+            .then_with(|| text(&a.keys.settings, &b.keys.settings))
+    }
+}
+
 struct Keys {
     object: String,
     settings: String,
@@ -321,30 +411,38 @@ struct Keys {
 impl Keys {
     fn of(row: &[FieldValue], cols: &Columns) -> Result<Self, HostError> {
         Ok(Self {
-            object: fold_name(&key_of(row, cols.object)?),
+            object: key_of(row, cols.object)?,
             settings: key_of(row, cols.settings)?,
             user: key_of(row, cols.user)?,
         })
     }
 }
 
-fn structure_breaks(text: &str, from: &str, to: &str) -> String {
+fn breaks(text: &str, quoted: bool, from: &str, to: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 16);
-    let mut quoted = false;
+    let mut inside = false;
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        if !quoted && rest.starts_with(from) {
+        if inside == quoted && rest.starts_with(from) {
             out.push_str(to);
             rest = rest.get(from.len()..).unwrap_or_default();
             continue;
         }
         if c == '"' {
-            quoted = !quoted;
+            inside = !inside;
         }
         out.push(c);
         rest = rest.get(c.len_utf8()..).unwrap_or_default();
     }
     out
+}
+
+pub(super) fn to_stream(text: &str) -> String {
+    breaks(text, true, "\n", "\r\n")
+}
+
+fn of_stream(text: &str) -> String {
+    text.trim_end_matches('\0').replace("\r\n", "\n")
 }
 
 fn storage_error(key: &str, detail: Option<(&str, &str)>) -> HostError {
@@ -410,7 +508,7 @@ fn decode(ex: &mut Execution, blob: &[u8]) -> CallResult<Value> {
     let data = c.read_data(entry).map_err(|_| undecoded())?;
     let text = std::str::from_utf8(&data).map_err(|_| undecoded())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut text = structure_breaks(text.trim_end_matches('\0'), "\r\n", "\n");
+    let mut text = of_stream(text);
     if text.contains("{#file:") {
         ex.reserve((blob.len() as u64).saturating_mul(4))?;
         let mut node = brace::parse(&text).map_err(|_| undecoded())?;
@@ -490,14 +588,6 @@ impl Record {
         })
     }
 
-    fn order(&self) -> (u32, String, u32) {
-        (
-            key_hash(&self.keys.user),
-            self.keys.object.clone(),
-            key_hash(&self.keys.settings),
-        )
-    }
-
     fn value(&self, ex: &mut Execution) -> CallResult<Value> {
         match &self.data {
             Some(b) => decode(ex, b),
@@ -539,6 +629,17 @@ enum Access {
     Read,
     Save,
     Write,
+}
+
+fn administers_data(
+    ex: &Execution,
+    app: &crate::Application,
+    user: &crate::SessionUser,
+) -> CallResult<bool> {
+    let right = md_model::parts::Right::from_name("DataAdministration")
+        .ok_or_else(|| internal("the right DataAdministration"))?;
+    Ok(ex.effective_flags().privileged
+        || app.has_right(user, crate::RightTarget::Configuration, crate::Right(right)))
 }
 
 impl Storage {
@@ -585,19 +686,12 @@ impl Storage {
                 .has_right(&user, crate::RightTarget::Configuration, crate::Right(r)))
         };
         let privileged = ex.effective_flags().privileged;
-        if access != Access::Read && !right("SaveUserData")? {
-            if privileged {
-                return Err(HostError::not_implemented(
-                    "P6",
-                    "a write of the settings in the privileged mode without the right to save the data of the user",
-                )
-                .into());
-            }
+        if access != Access::Read && !privileged && !right("SaveUserData")? {
             return Err(crate::rights::access_violation().into());
         }
         match given {
             Some(other) if other != user.name => {
-                if privileged || right("Administration")? {
+                if privileged || right("DataAdministration")? {
                     Ok(other)
                 } else {
                     Err(crate::rights::access_violation().into())
@@ -605,6 +699,10 @@ impl Storage {
             }
             _ => Ok(user.name.clone()),
         }
+    }
+
+    fn rule(&self, member: &str) -> CallResult<Rule> {
+        Ok(Rule::of(&self.app, &Columns::of(&self.table(member)?.1)?))
     }
 
     fn records(
@@ -625,8 +723,11 @@ impl Storage {
         settings: &str,
         user: &str,
     ) -> CallResult<Option<Record>> {
+        let rule = self.rule(member)?;
         let found = self.records(ex, member, true, |k| {
-            k.user == user && k.object == object && k.settings == settings
+            rule.text(&k.user, user)
+                && rule.object(&k.object, object)
+                && rule.text(&k.settings, settings)
         })?;
         Ok(found.into_iter().next())
     }
@@ -634,7 +735,7 @@ impl Storage {
     fn load(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "Загрузить";
         self.admit_own_read(ex)?;
-        let object = fold_name(&key_arg(ex, args, 0, MEMBER, "ключ объекта")?.unwrap_or_default());
+        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.unwrap_or_default();
         let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?.unwrap_or_default();
         let description = match arg_value(ex, args, 2)? {
             Value::Undefined => None,
@@ -662,7 +763,7 @@ impl Storage {
     fn get_description(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "ПолучитьОписание";
         self.admit_own_read(ex)?;
-        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
+        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?;
         let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?.unwrap_or_default();
         let named = user_arg(ex, args, 2, MEMBER)?;
         let user = self.own_user(ex, MEMBER, named, Access::Read)?;
@@ -709,19 +810,11 @@ impl Storage {
         let now = now(ex)?;
         let container = container::build(&text, &parts, now)
             .map_err(|why| internal(&format!("the container of the settings: {why}")))?;
-        let folded = fold_name(&object);
-        let presentation = match presentation {
-            Some(p) => p,
-            None => self
-                .find(ex, MEMBER, &folded, &settings, &user)?
-                .map(|r| r.presentation)
-                .unwrap_or_default(),
-        };
         let fresh = Fresh {
             object: &object,
             settings: &settings,
             user: &user,
-            presentation: &presentation,
+            presentation: presentation.as_deref(),
             data: Some(container),
             changed: universal_now(ex)?,
         };
@@ -752,16 +845,12 @@ impl Storage {
         };
         let named = user_arg(ex, args, 3, MEMBER)?;
         let user = self.own_user(ex, MEMBER, named, Access::Write)?;
-        let folded = fold_name(&object);
-        let data = self
-            .find(ex, MEMBER, &folded, &settings, &user)?
-            .and_then(|r| r.data);
         let fresh = Fresh {
             object: &object,
             settings: &settings,
             user: &user,
-            presentation: &presentation,
-            data,
+            presentation: Some(&presentation),
+            data: None,
             changed: universal_now(ex)?,
         };
         self.put(ex, MEMBER, &fresh)?;
@@ -776,7 +865,7 @@ impl Storage {
     fn delete(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "Удалить";
         self.admit_own_write(ex, MEMBER)?;
-        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
+        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?;
         let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?;
         let named = user_arg(ex, args, 2, MEMBER)?;
         let sess_user = crate::session::call_ctx(ex).map(|c| c.sess.user().clone());
@@ -789,7 +878,9 @@ impl Storage {
                         .app
                         .has_right(u, crate::RightTarget::Configuration, crate::Right(r)))
                 };
-                if !has("SaveUserData")? || !has("Administration")? {
+                if !ex.effective_flags().privileged
+                    && (!has("SaveUserData")? || !has("DataAdministration")?)
+                {
                     return Err(crate::rights::access_violation().into());
                 }
                 None
@@ -805,28 +896,20 @@ impl Storage {
         };
         let (id, table) = self.table(MEMBER)?;
         let cols = Columns::of(&table)?;
+        let rule = Rule::of(&self.app, &cols);
         let matches = |k: &Keys| {
-            user.as_ref().is_none_or(|u| *u == k.user)
-                && object.as_ref().is_none_or(|o| *o == k.object)
-                && settings.as_ref().is_none_or(|s| *s == k.settings)
+            user.as_ref().is_none_or(|u| rule.text(&k.user, u))
+                && object.as_ref().is_none_or(|o| rule.object(&k.object, o))
+                && settings.as_ref().is_none_or(|s| rule.text(&k.settings, s))
         };
-        if cols.hashed.is_none() {
-            if self.records(ex, MEMBER, true, matches)?.is_empty() {
-                return Ok(Value::Undefined);
-            }
-            return Err(refusal(&format!(
-                "{MEMBER}: удаление записи в таблице настроек старого формата"
-            ))
-            .into());
-        }
         self.change(ex, id, &cols, matches, Put::Insert(None))?;
         Ok(Value::Undefined)
     }
 
     fn select(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "Выбрать";
-        self.admit_read(ex)?;
-        Columns::of(&self.table(MEMBER)?.1)?.hashed(MEMBER)?;
+        self.admit_own_read(ex)?;
+        let rule = self.rule(MEMBER)?;
         let filter = match arg_value(ex, args, 0)? {
             Value::Undefined => select::Filter::default(),
             v => {
@@ -841,8 +924,8 @@ impl Storage {
                     .map_err(|why| refusal(&format!("{MEMBER}: {why}")))?
             }
         };
-        let mut found = self.records(ex, MEMBER, false, |k| filter.takes(k))?;
-        found.sort_by_key(Record::order);
+        let mut found = self.records(ex, MEMBER, false, |k| filter.takes(k, &rule))?;
+        found.sort_by(|a, b| rule.records(a, b));
         let mut rows = Vec::with_capacity(found.len());
         for r in found {
             let changed = date_value(r.changed.as_ref());
@@ -855,23 +938,28 @@ impl Storage {
                 changed,
             });
         }
-        select::new_selection(select::SELECT_TYPE, rows).ok_or_else(|| refusal(MEMBER).into())
+        let user = crate::session::call_ctx(ex).map(|c| c.sess.user().clone());
+        let asked = user.filter(|u| !u.no_users && filter.user() != Some(u.name.as_str()));
+        let guard = asked.map(|u| (self.app.clone(), u));
+        select::new_selection(select::SELECT_TYPE, rows, guard)
+            .ok_or_else(|| refusal(MEMBER).into())
     }
 
     fn get_list(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "ПолучитьСписок";
         self.admit_own_read(ex)?;
-        Columns::of(&self.table(MEMBER)?.1)?.hashed(MEMBER)?;
-        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
+        let rule = self.rule(MEMBER)?;
+        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?;
         let named = user_arg(ex, args, 1, MEMBER)?;
         let user = self.own_user(ex, MEMBER, named, Access::Read)?;
         let list = ex.construct_by_name("СписокЗначений", &mut [])?;
         let Some(object) = object else {
             return Ok(list);
         };
-        let mut found =
-            self.records(ex, MEMBER, false, |k| k.user == user && k.object == object)?;
-        found.sort_by_key(Record::order);
+        let mut found = self.records(ex, MEMBER, false, |k| {
+            rule.text(&k.user, &user) && rule.object(&k.object, &object)
+        })?;
+        found.sort_by(|a, b| rule.records(a, b));
         for r in found {
             let mut add = [
                 Arg::Val(Value::from(r.keys.settings.as_str())),
@@ -953,7 +1041,7 @@ pub(super) struct Fresh<'a> {
     pub(super) object: &'a str,
     pub(super) settings: &'a str,
     pub(super) user: &'a str,
-    pub(super) presentation: &'a str,
+    pub(super) presentation: Option<&'a str>,
     pub(super) data: Option<Vec<u8>>,
     pub(super) changed: BslDate,
 }
@@ -992,7 +1080,7 @@ fn records_in(
         .read_memory(remaining)
         .map_err(|e| store_call_error(ex, e))?;
     let txn = view.txn();
-    let mut found = Vec::new();
+    let mut found: Vec<(Keys, Mark, Record)> = Vec::new();
     for item in txn
         .scan_fields(id, &key_fields(&table), None)
         .map_err(|e| store_call_error(ex, e))?
@@ -1000,15 +1088,33 @@ fn records_in(
         ex.charge(1)?;
         let (h, row) = item.map_err(|e| store_call_error(ex, e))?;
         budget::admit(ex, &memory, budget::stored_row(&row))?;
+        let mark = mark_of(app, &table, &row);
+        if mark == Mark::Foreign {
+            continue;
+        }
         let keys = Keys::of(&row, &cols)?;
         if keep(&keys) {
             let row = txn.get(id, h).map_err(|e| store_call_error(ex, e))?;
             budget::admit(ex, &memory, budget::stored_row(&row))?;
-            found.push(Record::of(&row, &cols)?);
-            if first {
+            found.push((keys, mark, Record::of(&row, &cols)?));
+            if first && mark == Mark::Used {
                 break;
             }
         }
+    }
+    if found.iter().any(|(_, mark, _)| *mark == Mark::Unmarked) {
+        let rule = Rule::of(app, &cols);
+        let marked: std::collections::HashSet<_> = (found.iter())
+            .filter(|(_, mark, _)| *mark == Mark::Used)
+            .map(|(keys, _, _)| rule.identity(keys))
+            .collect();
+        found.retain(|(keys, mark, _)| {
+            *mark == Mark::Used || !marked.contains(&rule.identity(keys))
+        });
+    }
+    let mut found: Vec<Record> = (found.into_iter()).map(|(_, _, record)| record).collect();
+    if first {
+        found.truncate(1);
     }
     Ok(found)
 }
@@ -1023,20 +1129,25 @@ pub(super) fn change_rows(
     let txn = CallTxn::of_call(ex).ok_or_else(|| internal("a write of settings outside a call"))?;
     txn.check().map_err(|e| e.host())?;
     txn.begin_unlogged();
-    let keys = key_fields(app.store().storage().table(id));
+    let table = app.store().storage().table(id);
+    let keys = key_fields(table);
     let written = txn.with_write(app, |w| -> StoreResult<Result<(), HostError>> {
-        let mut handles = Vec::new();
+        let (mut handles, mut unmarked) = (Vec::new(), Vec::new());
         for item in w.scan_fields(id, &keys, None)? {
             let (h, stored) = item?;
             match doomed(&stored) {
-                Ok(true) => handles.push(h),
+                Ok(true) => match mark_of(app, table, &stored) {
+                    Mark::Used => handles.push(h),
+                    Mark::Unmarked => unmarked.push(h),
+                    Mark::Foreign => {}
+                },
                 Ok(false) => {}
                 Err(e) => return Ok(Err(e)),
             }
         }
         match put {
             Put::Insert(row) => {
-                for h in handles {
+                for h in handles.into_iter().chain(unmarked) {
                     w.delete(id, h)?;
                 }
                 if let Some(row) = &row {
@@ -1044,19 +1155,21 @@ pub(super) fn change_rows(
                 }
             }
             Put::InPlace(fields) => {
-                let mut found = handles.into_iter();
-                let (Some(h), None) = (found.next(), found.next()) else {
-                    return Ok(Err(refusal(
-                        "Сохранить: несколько записей одного ключа в таблице настроек старого формата",
-                    )));
-                };
-                let mut row = w.get(id, h)?;
-                for (at, value) in fields {
-                    if let Some(slot) = row.get_mut(*at) {
-                        *slot = value.clone();
-                    }
+                if handles.is_empty() {
+                    std::mem::swap(&mut handles, &mut unmarked);
                 }
-                w.update(id, h, &row)?;
+                for h in unmarked {
+                    w.delete(id, h)?;
+                }
+                for h in handles {
+                    let mut row = w.get(id, h)?;
+                    for (at, value) in fields.iter().cloned().chain(marks(table)) {
+                        if let Some(slot) = row.get_mut(at) {
+                            *slot = value;
+                        }
+                    }
+                    w.update(id, h, &row)?;
+                }
             }
         }
         Ok(Ok(()))
@@ -1070,6 +1183,7 @@ pub(super) fn change_rows(
     match result {
         Ok(()) => crate::fo_version::commit(ex, app, &txn).map(|_| ()),
         Err(e) => {
+            txn.note_failure(ex, &e);
             let _ = txn.rollback(app);
             Err(e)
         }
@@ -1087,22 +1201,30 @@ pub(super) fn put_in(
         .ok_or_else(|| internal("the date of the write of the settings"))?;
     let (id, table) = table_in(app, table_name, member)?;
     let cols = Columns::of(&table)?;
-    let old = cols.hashed.is_none();
-    let object = fold_name(fresh.object);
-    let mut in_place = false;
-    if old {
-        if member != "Сохранить" {
-            cols.hashed(member)?;
-        }
-        in_place = !records_in(app, table_name, ex, member, true, |k| {
-            k.user == fresh.user && k.object == object && k.settings == fresh.settings
-        })?
-        .is_empty();
-    }
+    let rule = Rule::of(app, &cols);
+    let keys = |k: &Keys| {
+        rule.text(&k.user, fresh.user)
+            && rule.object(&k.object, fresh.object)
+            && rule.text(&k.settings, fresh.settings)
+    };
+    let stored = records_in(app, table_name, ex, member, true, keys)?.pop();
+    let in_place = rule.old && stored.is_some();
+    let (user, object, settings) =
+        stored
+            .as_ref()
+            .map_or((fresh.user, fresh.object, fresh.settings), |r| {
+                let k = &r.keys;
+                (k.user.as_str(), k.object.as_str(), k.settings.as_str())
+            });
+    let presentation = fresh
+        .presentation
+        .or(stored.as_ref().map(|r| r.presentation.as_str()));
+    let content = fresh.data.as_ref();
+    let content = content.or(stored.as_ref().and_then(|r| r.data.as_ref()));
     let mut row = crate::predefined::blank_row(app, &table, &[]);
     let version = crate::history::random_v4();
     let number = |n: u32| FieldValue::Number(Numeric::from_i64(i64::from(n)));
-    let data = match &fresh.data {
+    let data = match content {
         Some(c) => vec![
             FieldValue::Storage(c.clone()),
             FieldValue::Binary(c.clone()),
@@ -1110,14 +1232,11 @@ pub(super) fn put_in(
         None => vec![FieldValue::Null],
     };
     let fields = [
-        (cols.user, vec![FieldValue::String(fresh.user.to_string())]),
-        (
-            cols.object,
-            vec![FieldValue::String(fresh.object.to_string())],
-        ),
+        (cols.user, vec![FieldValue::String(user.to_string())]),
+        (cols.object, vec![FieldValue::String(object.to_string())]),
         (
             cols.settings,
-            vec![FieldValue::String(fresh.settings.to_string())],
+            vec![FieldValue::String(settings.to_string())],
         ),
         (
             cols.version,
@@ -1128,7 +1247,9 @@ pub(super) fn put_in(
         ),
         (
             cols.presentation,
-            vec![FieldValue::String(fresh.presentation.to_string())],
+            vec![FieldValue::String(
+                presentation.unwrap_or_default().to_string(),
+            )],
         ),
         (cols.data, data),
     ];
@@ -1136,9 +1257,13 @@ pub(super) fn put_in(
         .into_iter()
         .map(|(at, cands)| Ok((at, fitting(&table, at, cands)?)))
         .collect::<Result<Vec<_>, HostError>>()?;
-    let keys =
-        |k: &Keys| k.user == fresh.user && k.object == object && k.settings == fresh.settings;
     if in_place {
+        let own = |at: usize| {
+            [cols.user, cols.object, cols.settings].contains(&at)
+                || at == cols.presentation && fresh.presentation.is_none()
+                || at == cols.data && fresh.data.is_none()
+        };
+        let record: Vec<_> = record.into_iter().filter(|(at, _)| !own(*at)).collect();
         change_rows(
             app,
             ex,
@@ -1165,13 +1290,10 @@ pub(super) fn put_in(
                 *slot = value;
             }
         }
-    } else {
-        for s in &table.separators {
-            if let Some(use_field) = s.use_field
-                && let Some(slot) = row.get_mut(usize::from(use_field.0))
-            {
-                *slot = FieldValue::Bool(true);
-            }
+    }
+    for (at, value) in marks(&table) {
+        if let Some(slot) = row.get_mut(at) {
+            *slot = value;
         }
     }
     change_rows(

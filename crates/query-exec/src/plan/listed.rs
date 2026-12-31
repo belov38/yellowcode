@@ -229,7 +229,13 @@ impl Planner<'_> {
             match cur {
                 RelL::Scan { table, fields } => break (*table, fields),
                 RelL::Filter { input, pred } => {
-                    conjuncts(pred, &mut down);
+                    let mut own = Vec::new();
+                    conjuncts(pred, &mut own);
+                    let last;
+                    (down, last) = super::late::in_order(down, own);
+                    if !last.is_empty() {
+                        layers.push((Layer::Filter(last), columns(&order)));
+                    }
                     cur = input;
                 }
                 RelL::Project { input, exprs } => {

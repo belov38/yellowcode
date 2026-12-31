@@ -337,14 +337,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
             );
             self.nested_owner = saved;
             let ref_expr = ref_expr?;
-            let mut args = ctx.vector(1)?;
-            ctx.parent_depth(std::iter::once(ref_expr.depth()))?;
-            ctx.push(&mut args, ref_expr)?;
-            let kind = args.finish().map(|args| ir::ExprKind::Func {
-                f: query_syntax::Func::Presentation,
-                args,
-            });
-            return ctx.expr(kind, ctx.copy(ty)?).map(Some);
+            return self.presented_field(ref_expr, ty).map(Some);
         }
         let step_name = if !field_info.name_en.is_empty() {
             field_info.name_en.as_str()
@@ -411,14 +404,7 @@ impl<'c, 'a, 'r, 'w, 't> Builder<'c, 'a, 'r, 'w, 't> {
                 .allocated(base.zip(steps.finish()))?
                 .map(|(base, steps)| ir::ExprKind::Deref { base, steps });
             let ref_expr = ctx.expr(ref_kind, pres_ty)?;
-            let mut args = ctx.vector(1)?;
-            ctx.parent_depth(std::iter::once(ref_expr.depth()))?;
-            ctx.push(&mut args, ref_expr)?;
-            let kind = args.finish().map(|args| ir::ExprKind::Func {
-                f: query_syntax::Func::Presentation,
-                args,
-            });
-            return ctx.expr(kind, ctx.copy(ty)?).map(Some);
+            return self.presented_field(ref_expr, ty).map(Some);
         }
         let cap = 1usize
             .checked_add(derefs.len())

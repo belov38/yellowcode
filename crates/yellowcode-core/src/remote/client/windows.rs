@@ -848,10 +848,24 @@ pub(super) fn close_by_user(ex: &mut Execution, _all: bool) -> CallResult<bool> 
     close_as(ex, 0, VmValue::Undefined, true)
 }
 
+pub(super) fn standard_parameters(mode: Option<&'static str>) -> onec_client::Structure {
+    let mut out = onec_client::Structure::new();
+    if let Some(mode) = mode
+        && let Some(ty) = onec_client::write_enum("DocumentWriteMode", mode)
+    {
+        let _ = out.insert(WRITE_MODE, Value::SysEnum(ty, mode.to_owned()));
+    }
+    out
+}
+
 pub(super) fn before_write(ex: &mut Execution) -> CallResult<bool> {
+    let given = host_data(ex).and_then(|d| d.write_params.take());
+    let posting = given.as_ref().and_then(|g| g.posting);
+    let given = given.map(|g| g.given);
+    let ty = super::host::ClientHost::server_type(ex);
+    let params = super::values::to_vm(ex, &Value::Structure(given.unwrap_or_default()), ty);
     let cancel = flag(false);
-    let params = bsl_stdlib::new_structure(Vec::new());
-    let mut args = [Arg::Place(cancel.clone()), Arg::Val(params)];
+    let mut args = [Arg::Place(cancel.clone()), Arg::Val(params.clone())];
     run_event(ex, 0, FormEvent::BeforeWrite, &mut args)?;
     if flag_value(&cancel) {
         journal(
@@ -862,11 +876,35 @@ pub(super) fn before_write(ex: &mut Execution) -> CallResult<bool> {
         );
         return Ok(true);
     }
+    if posting.is_some() {
+        mode_of(&params)?;
+    }
+    let given = sent_parameters(ex, &params)?;
+    if let Some(d) = host_data(ex) {
+        d.write_params = Some(super::WriteParams { given, posting });
+    }
     Ok(false)
 }
 
 pub(super) fn after_write(ex: &mut Execution) -> CallResult<()> {
-    let params = bsl_stdlib::new_structure(Vec::new());
+    let b = bridge(ex)?;
+    let back = {
+        let b = b.borrow();
+        let last = b.run.view().calls.iter().rev();
+        last.into_iter()
+            .find(|c| c.method == "controller::write")
+            .and_then(|c| {
+                let given = c.params.first().cloned().map(onec_client::Cell::Value);
+                c.returned.first().cloned().flatten().or(given)
+            })
+    };
+    let params = match back {
+        Some(c) => {
+            let ty = super::host::ClientHost::server_type(ex);
+            super::host::answered(ex, &b, 0, &c, ty)
+        }
+        None => bsl_stdlib::new_structure(Vec::new()),
+    };
     let mut args = [Arg::Val(params)];
     run_event(ex, 0, FormEvent::AfterWrite, &mut args)?;
     Ok(())
@@ -936,81 +974,11 @@ fn save_on_close(ex: &mut Execution, k: usize) -> CallResult<bool> {
         }
         super::dialogs::SaveAnswer::Yes => {}
     }
-    if handler(ex, k, FormEvent::BeforeWrite).is_some() {
-        return Err(super::refused(
-            ex,
-            "ФормаКлиентскогоПриложения",
-            "the write of the answer «Да» on the close of a form with its handler of ПередЗаписью",
-        )
-        .into());
+    let written = write_form(ex, k, VmValue::Undefined, true)?;
+    if !written {
+        journal(ex, "not closed", k, Some("not written".to_string()));
     }
-    let b = bridge(ex)?;
-    super::collections::keep_rows(&b);
-    let written = {
-        let mut bb = b.borrow_mut();
-        let bb = &mut *bb;
-        let mut event = None;
-        let r = match bb.form_parts(k) {
-            Some((session, run, pending)) => {
-                let document = run
-                    .view()
-                    .names
-                    .last()
-                    .is_some_and(|n| n.starts_with("Документ."));
-                let flag = |name: &str| matches!(run.value_of(name), Some(Value::Bool(true)));
-                let mode = document.then(|| {
-                    onec_client::write::default_document_mode(
-                        flag("Объект.Проведен"),
-                        flag("Объект.ПометкаУдаления"),
-                    )
-                });
-                let change = super::pending_change(pending, onec_client::MethodPlace::Server);
-                let r = session.form_write_close_call(run, &change, mode);
-                if r.is_ok() {
-                    pending.clear();
-                }
-                r.map(|at| {
-                    event = Some(at);
-                    let outcome = run
-                        .view()
-                        .calls
-                        .get(at)
-                        .map(|c| c.outcome.clone())
-                        .unwrap_or(CallOutcome::Unknown("the call was not kept".to_string()));
-                    if super::write_refused(&outcome) {
-                        if let Some(id) = super::checked_field(run, at) {
-                            run.current_mut().item = Some(id);
-                        }
-                    } else if matches!(outcome, CallOutcome::Done { .. }) {
-                        run.view_mut().modified = false;
-                    }
-                    outcome
-                })
-            }
-            None => Err(onec_client::SessionError::Protocol(
-                "the form is gone".into(),
-            )),
-        };
-        if let Some(at) = event {
-            bb.events.push(match k {
-                0 => ClientEvent::Call(at),
-                k => ClientEvent::FormCall { form: k, call: at },
-            });
-        }
-        r
-    };
-    match written {
-        Ok(o @ CallOutcome::Done { .. }) => {
-            let refused = super::write_refused(&o);
-            if refused {
-                journal(ex, "not closed", k, Some("not written".to_string()));
-            }
-            Ok(!refused)
-        }
-        Ok(CallOutcome::Failed { text, .. }) => Err(failed_on_server(ex, &text).into()),
-        Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
-        Err(e) => Err(stop(ex, &format!("Записать: {e}"), false).into()),
-    }
+    Ok(written)
 }
 
 pub(super) fn context_form(
@@ -1445,48 +1413,151 @@ fn result_view_mode(ex: &mut Execution, k: usize) -> CallResult<VmValue> {
     }
 }
 
+pub(super) fn document_mode(run: &onec_client::FormRun) -> Option<&'static str> {
+    if run.opened_form().class.as_deref() != Some("docObject") {
+        return None;
+    }
+    let main = run.attributes().iter().find(|a| a.main)?;
+    let main = main.attribute.field.display_name();
+    let flag = |name: &str| {
+        matches!(
+            run.value_of(&format!("{main}.{name}")),
+            Some(Value::Bool(true))
+        )
+    };
+    Some(onec_client::write::default_document_mode(
+        flag("Проведен"),
+        flag("ПометкаУдаления"),
+    ))
+}
+
+pub(super) const WRITE_MODE: &str = "РежимЗаписи";
+
+fn write_parameters(
+    ex: &mut Execution,
+    given: VmValue,
+    document: Option<&'static str>,
+) -> CallResult<VmValue> {
+    let p = match given {
+        VmValue::Undefined => bsl_stdlib::new_structure(Vec::new()),
+        v if bsl_stdlib::structure_fields(&v).is_some() && !bsl_stdlib::is_fixed_structure(&v) => v,
+        _ => return Err(bsl_stdlib::bind::type_mismatch(1).into()),
+    };
+    if let Some(mode) = document
+        && bsl_stdlib::structure_get(&p, WRITE_MODE).is_none()
+        && let Some(mode) = bsl_stdlib::api::system_enum_value("DocumentWriteMode", mode)
+    {
+        let mut args = [Arg::Val(VmValue::from(WRITE_MODE)), Arg::Val(mode)];
+        ex.call_method(&p, "Вставить", &mut args, false)?;
+    }
+    Ok(p)
+}
+
+fn mode_of(p: &VmValue) -> CallResult<&'static str> {
+    match bsl_stdlib::structure_get(p, WRITE_MODE)
+        .as_ref()
+        .and_then(bsl_stdlib::api::system_enum_names)
+    {
+        Some(("DocumentWriteMode", mode)) => Ok(mode),
+        _ => Err(HostError::text(
+            "Неправильное значение параметра функции. Функция: \"write\"",
+            "Invalid function parameter value. Function: \"write\"",
+        )
+        .into()),
+    }
+}
+
+fn sent_parameters(ex: &mut Execution, p: &VmValue) -> CallResult<onec_client::Structure> {
+    let mut out = onec_client::Structure::new();
+    for (key, v) in bsl_stdlib::structure_fields(p).unwrap_or_default() {
+        let value = match bsl_stdlib::api::system_enum_names(&v)
+            .and_then(|(ty, name)| Some((onec_client::write_enum(ty, name)?, name)))
+        {
+            Some((ty, name)) => Ok(Value::SysEnum(ty, name.to_owned())),
+            None => super::values::from_vm(ex, &v),
+        };
+        let put = value.and_then(|v| out.insert(&key, v).map_err(|e| e.to_string()));
+        if let Err(e) = put {
+            return Err(stop(
+                ex,
+                &format!("Записать(ПараметрыЗаписи): the key {key}: {e}"),
+                false,
+            )
+            .into());
+        }
+    }
+    Ok(out)
+}
+
 fn write(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<VmValue> {
     let given = arg(ex, args, 0)?;
-    if !matches!(&given, VmValue::Undefined) {
-        return Err(stop(
-            ex,
-            "Записать(ПараметрыЗаписи): the parameters of the write are not implemented on this client",
-            false,
-        )
-        .into());
-    }
+    write_form(ex, k, given, false).map(VmValue::Bool)
+}
+
+fn write_form(ex: &mut Execution, k: usize, given: VmValue, close: bool) -> CallResult<bool> {
     let b = bridge(ex)?;
+    if k > 0
+        && (handler(ex, k, FormEvent::BeforeWrite).is_some()
+            || handler(ex, k, FormEvent::AfterWrite).is_some())
+    {
+        instantiate_host_form(ex, k)?;
+    }
+    let document = b
+        .borrow_mut()
+        .form_parts(k)
+        .and_then(|(_, run, _)| document_mode(run));
+    let params = write_parameters(ex, given, document)?;
+    let posting = document.map(|_| matches!(mode_of(&params), Ok("Posting")));
+    let cancel = flag(false);
+    let mut before = [Arg::Place(cancel.clone()), Arg::Val(params.clone())];
+    run_event(ex, k, FormEvent::BeforeWrite, &mut before)?;
+    if flag_value(&cancel) {
+        let why = "Отказ in ПередЗаписью".to_string();
+        journal(ex, "not written", k, Some(why));
+        return Ok(false);
+    }
+    if document.is_some() {
+        mode_of(&params)?;
+    }
+    let sent = sent_parameters(ex, &params)?;
+    let lists = super::listvalue::param_changes(ex, &b, k)?;
+    super::form::collection_changes(ex);
+    super::form::period_changes(ex);
+    super::items::sync_table_periods(ex, &b);
+    super::listvalue::sync_list_filters(ex, &b);
+    let planners = super::planner::changes(ex, &b, k)?;
     super::collections::keep_rows(&b);
+    let mut back = None;
     let outcome = {
         let mut bb = b.borrow_mut();
         let bb = &mut *bb;
         let mut event = None;
         let r = match bb.form_parts(k) {
             Some((session, run, pending)) => {
-                let document = run
-                    .view()
-                    .names
-                    .last()
-                    .is_some_and(|n| n.starts_with("Документ."));
-                let flag = |name: &str| matches!(run.value_of(name), Some(Value::Bool(true)));
-                let mode = document.then(|| {
-                    onec_client::write::default_document_mode(
-                        flag("Объект.Проведен"),
-                        flag("Объект.ПометкаУдаления"),
-                    )
+                let mut change = super::pending_change(pending, onec_client::MethodPlace::Server);
+                change.set.extend(planners);
+                change.set.extend(lists);
+                let r = super::checks_unsent(pending).and_then(|()| {
+                    session.form_write_params_call(run, &change, &sent, posting, close)
                 });
-                let change = super::pending_change(pending, onec_client::MethodPlace::Server);
-                let r = session.form_write_call(run, &change, mode);
                 if r.is_ok() {
                     pending.clear();
                 }
                 r.map(|at| {
                     event = Some(at);
-                    run.view()
-                        .calls
-                        .get(at)
+                    let call = run.view().calls.get(at);
+                    back = call.and_then(|c| c.returned.first().cloned().flatten());
+                    let outcome = call
                         .map(|c| c.outcome.clone())
-                        .unwrap_or(CallOutcome::Unknown("the call was not kept".to_string()))
+                        .unwrap_or(CallOutcome::Unknown("the call was not kept".to_string()));
+                    if super::write_refused(&outcome) {
+                        if close && let Some(id) = super::checked_field(run, at) {
+                            run.current_mut().item = Some(id);
+                        }
+                    } else if close && matches!(outcome, CallOutcome::Done { .. }) {
+                        run.view_mut().modified = false;
+                    }
+                    outcome
                 })
             }
             None => Err(onec_client::SessionError::Protocol(
@@ -1502,10 +1573,18 @@ fn write(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<VmValue> 
         r
     };
     match outcome {
-        Ok(CallOutcome::Done { ret, .. }) => Ok(VmValue::Bool(matches!(
-            ret,
-            Some(onec_client::Cell::Value(Value::Bool(true)))
-        ))),
+        Ok(CallOutcome::Done { ret, .. }) => {
+            let written = matches!(ret, Some(onec_client::Cell::Value(Value::Bool(true))));
+            if written {
+                let ty = super::host::ClientHost::server_type(ex);
+                let after = match back {
+                    Some(c) => super::host::answered(ex, &b, k, &c, ty),
+                    None => super::values::to_vm(ex, &Value::Structure(sent), ty),
+                };
+                run_event(ex, k, FormEvent::AfterWrite, &mut [Arg::Val(after)])?;
+            }
+            Ok(written)
+        }
         Ok(CallOutcome::Failed { text, .. }) => Err(failed_on_server(ex, &text).into()),
         Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
         Err(e) => Err(stop(ex, &format!("Записать: {e}"), false).into()),

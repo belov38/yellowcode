@@ -145,6 +145,10 @@ impl Descs {
     }
 }
 
+pub(super) fn has(v: &dyn std::any::Any) -> bool {
+    v.is::<Descs>() || v.is::<DescObj>() || v.is::<Field>()
+}
+
 impl HostObject for Descs {
     fn type_id(&self) -> TypeId {
         type_of(&self.cx, DESCS)

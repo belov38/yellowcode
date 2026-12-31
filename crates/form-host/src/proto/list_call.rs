@@ -802,13 +802,14 @@ fn portion(
     current: Option<&(String, String)>,
 ) -> Result<String, QueryError> {
     let mut out = String::new();
-    if !visible {
+    if !visible || l.may_give_rows().is_err() {
         super::dlist::write_dsfd_not_shown(&mut out, l.table);
     } else if let Some(m) = &l.manual {
-        if current.is_some() {
-            return Err(unobserved(
-                "the rows around the current row of a list with a query of its own in a call",
-            ));
+        if let Some((ty, key)) = current
+            && !l.main.is_empty()
+        {
+            let current = Some((ty.as_str(), key.as_str()));
+            return super::rows::rows_again(app, ex, l, &o.fid, current, &o.form, &o.spec_items);
         }
         let v = o
             .form

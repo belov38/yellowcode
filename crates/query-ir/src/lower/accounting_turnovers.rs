@@ -133,9 +133,6 @@ fn nonbalanced_refusal(item: &Item) -> Option<&'static str> {
     {
         return Some("Q6b-TurnoversNonBalancedFlagBinding");
     }
-    if matches!(facts.ext_dimension, AccountingFlagBinding::Present { .. }) {
-        return Some("Q6b-TurnoversNonBalancedExtDimensionFlag");
-    }
     None
 }
 
@@ -1842,9 +1839,6 @@ impl Lower<'_> {
                     .iter()
                     .find(|item| item.id == resource.metadata)
                     .ok_or_else(|| fatal("missing selected resource metadata"))?;
-                if !item.balance {
-                    continue;
-                }
                 match item.accounting_flags.ext_dimension {
                     AccountingFlagBinding::Absent => {}
                     AccountingFlagBinding::Present { chart, child }

@@ -7,8 +7,8 @@ use crate::ir::{Expr, ExprKind};
 use crate::schema::{FieldRole, Only, QField, StdRole};
 use crate::totals::{
     DependentS, DependentSpec, HierDepS, HierDepSpec, HierDepStep, HierFieldRead,
-    HierFieldTransform, HierKey, HierTableSpec, PeriodsSpec, PointSpec, TotalsExpr, TotalsS,
-    TotalsSpec,
+    HierFieldTransform, HierKey, HierTableSpec, PeriodsSpec, PointSpec, StoredKind, TotalsExpr,
+    TotalsS, TotalsSpec,
 };
 use crate::value::QValue;
 use crate::{QuerySchema, StorageBinding};
@@ -249,6 +249,7 @@ pub(super) fn lower_totals(
             periods,
             hier,
             dependent,
+            skip_null: p.skip_null,
         });
     }
     let items = t
@@ -265,5 +266,15 @@ pub(super) fn lower_totals(
         types: t
             .type_keys
             .then(|| std::sync::Arc::new(storage.type_numbers())),
+        balances: t.balances.as_ref().map(|b| {
+            let mut bound = b.as_ref().clone();
+            bound.stored_kind = match b.stored_kind {
+                Some(StoredKind::Field(table, field)) => (storage.table(table))
+                    .zip(storage.field(table, field))
+                    .map(|(table, field)| StoredKind::Bound(table, field)),
+                other => other,
+            };
+            std::sync::Arc::new(bound)
+        }),
     })
 }

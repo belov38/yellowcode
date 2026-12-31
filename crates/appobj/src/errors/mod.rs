@@ -73,3 +73,48 @@ pub fn render(key: &str, args: &[&str], lang: Lang) -> String {
     }
     out
 }
+
+pub(crate) fn told(ex: &mut bsl_vm::Execution, e: &bsl_vm::CallError) -> String {
+    use bsl_vm::{CallError, Cause, Exception, HostError, MsgRef};
+    use platform_catalog::messages::{Lang, render_key};
+    let host = |h: &HostError| {
+        let mut out = String::new();
+        let mut next = Some(h);
+        while let Some(h) = next.take() {
+            if !out.is_empty() {
+                out.push_str(": ");
+            }
+            match &h.msg {
+                MsgRef::Text { ru, .. } => out.push_str(ru),
+                MsgRef::Key(k) => out.push_str(
+                    &render_key(k.key, &k.args, &k.suffix, Lang::Ru)
+                        .unwrap_or_else(|| k.key.into()),
+                ),
+            }
+            if let Some(a) = h.arg.as_deref().filter(|a| !a.is_empty()) {
+                out.push_str(&format!(" ({a})"));
+            }
+            match &h.cause {
+                Some(Cause::Host(c)) => next = Some(c),
+                Some(Cause::Bsl(i)) => {
+                    out.push_str(": ");
+                    out.push_str(&i.description_text(Lang::Ru));
+                }
+                None => {}
+            }
+        }
+        out
+    };
+    let text = match e {
+        CallError::Exc(Exception::Catchable(i)) => i.description_text(Lang::Ru),
+        CallError::Exc(_) => "неперехватываемая ошибка".to_string(),
+        CallError::Host(h) => {
+            let text = host(h);
+            match ex.error(HostError::text(&text, &text)) {
+                Exception::Catchable(i) => i.description_text(Lang::Ru),
+                _ => text,
+            }
+        }
+    };
+    text.replace(['\r', '\n'], " ")
+}

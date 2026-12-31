@@ -190,6 +190,10 @@ impl PlanContent {
     }
 }
 
+pub(super) fn has(v: &dyn std::any::Any) -> bool {
+    v.is::<PlanContent>() || v.is::<PlanItem>()
+}
+
 impl HostObject for PlanContent {
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         let walk = self

@@ -259,6 +259,9 @@ pub(super) fn object_props(
     o: &ObjectInstance,
     writer: Writer,
 ) -> Result<Result<Vec<AppXdtoProp>, HostError>, Exception> {
+    if let Err(e) = o.taken_whole() {
+        return Ok(Err(e));
+    }
     let def = app.model().obj(o.obj);
     macro_rules! refuse {
         ($e:expr) => {
@@ -546,6 +549,9 @@ pub(super) fn document_props_old(
     app: &Application,
     o: &ObjectInstance,
 ) -> Result<Result<Vec<AppXdtoProp>, HostError>, Exception> {
+    if let Err(e) = o.taken_whole() {
+        return Ok(Err(e));
+    }
     let def = app.model().obj(o.obj);
     macro_rules! refuse {
         ($e:expr) => {

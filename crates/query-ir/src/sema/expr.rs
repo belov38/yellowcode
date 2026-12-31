@@ -6,7 +6,7 @@ use crate::params::{ParamConst, ParamShape};
 use crate::schema::{TableKind, ValuePath};
 use crate::tir::{TExpr, TKind};
 use crate::types::rules::{self, Arg, ArgError, ArithError};
-use crate::types::{DateQ, NumQ, Other, QType, StrQ};
+use crate::types::{DateQ, Nulls, NumQ, Other, QType, StrQ};
 use crate::value::QValue;
 use crate::{AnalyzeMode, CompileError};
 use query_syntax::ast::{self, BinOp, CastType, ExprKind, InRhs, Lit, UnOp};
@@ -30,6 +30,7 @@ pub(crate) struct ExprCtx {
     pub in_agg: bool,
     pub clause_at: u32,
     pub and_root: Option<Span>,
+    pub truth: bool,
 }
 
 impl ExprCtx {
@@ -41,7 +42,12 @@ impl ExprCtx {
             in_agg: false,
             clause_at,
             and_root: None,
+            truth: matches!(clause, Clause::Where | Clause::Having | Clause::On),
         }
+    }
+
+    fn with_truth(self, truth: bool) -> ExprCtx {
+        ExprCtx { truth, ..self }
     }
 }
 
@@ -64,6 +70,16 @@ const NUM0: NumQ = NumQ {
 
 pub(crate) fn is_type_ref(e: &TExpr) -> bool {
     matches!(e.kind, TKind::Value(ValuePath::TypeRef(_)))
+}
+
+fn is_type_of(e: &TExpr) -> bool {
+    matches!(
+        e.kind,
+        TKind::Func {
+            f: Func::ValueType,
+            ..
+        }
+    )
 }
 
 pub(crate) fn unlimited_view() -> QType {
@@ -106,6 +122,15 @@ enum MomentList {
 }
 
 fn moment_compare_mismatch(mode: AnalyzeMode, a: &QType, b: &QType) -> bool {
+    if a.date_or_moment() && b.date_or_moment() {
+        return false;
+    }
+    let null = |t: &QType| t.null && t.atom_count() == 0;
+    if mode == AnalyzeMode::Execute
+        && (a.date_or_moment() && null(b) || null(a) && b.date_or_moment())
+    {
+        return false;
+    }
     let moment = |t: &QType| t.others.contains(&Other::PointInTime);
     let fits = |t: &QType| match t.atom_count() {
         0 => t.null || mode != AnalyzeMode::Execute,
@@ -348,9 +373,11 @@ impl<'scope> Analyzer<'scope> {
             arena.checkpoint()?;
         }
         let span = e.span;
+        let truth = ctx.truth;
+        let ctx = ctx.with_truth(false);
         match &e.kind {
             ExprKind::Path(p) => self.path_expr_owned(p),
-            ExprKind::Paren(inner) => self.expr_value(inner, ctx),
+            ExprKind::Paren(inner) => self.expr_value(inner, ctx.with_truth(truth)),
             ExprKind::Lit(l) => self.literal(l, span),
             ExprKind::Param(p) => self.param_expr(p, Hint::Plain),
             ExprKind::Compare {
@@ -364,6 +391,9 @@ impl<'scope> Analyzer<'scope> {
                 let lr = self.pair(l_ast, r_ast, ctx, op_span.start);
                 self.frames.pop();
                 let (l, r) = lr?;
+                let l_is_type_of = is_type_of(&l);
+                let l = self.type_beside(l, truth && is_type_of(&r))?;
+                let r = self.type_beside(r, truth && l_is_type_of)?;
                 if !self.comparable(&l)
                     || !self.comparable(&r)
                     || sys_enum_mismatch(self.opts.mode, &l.ty, &r.ty)
@@ -381,7 +411,10 @@ impl<'scope> Analyzer<'scope> {
                     span,
                 )
             }
-            ExprKind::Chain { first, rest } => self.chain(e, first, rest, ctx),
+            ExprKind::Chain { first, rest } => {
+                let logic = rest.iter().all(|o| matches!(o.op, BinOp::And | BinOp::Or));
+                self.chain(e, first, rest, ctx.with_truth(truth && logic))
+            }
             ExprKind::Unary { op, expr, .. } => self.unary(*op, expr, ctx, span),
             ExprKind::IsNull { l, not, .. } => {
                 let l = self.expr_value(l, ctx)?;
@@ -400,7 +433,10 @@ impl<'scope> Analyzer<'scope> {
                 hierarchy,
                 kw,
                 rhs,
-            } => self.in_pred(l, *not, *hierarchy, kw.start, rhs, ctx, span),
+            } => {
+                let ctx = ctx.with_truth(truth);
+                self.in_pred(l, *not, *hierarchy, kw.start, rhs, ctx, span)
+            }
             ExprKind::Between {
                 l, not, kw, lo, hi, ..
             } => {
@@ -670,13 +706,12 @@ impl<'scope> Analyzer<'scope> {
                 Some(shape) if in_rhs && matches!(&*shape, ParamShape::Table(_)) => {
                     QType::undefined()
                 }
-                Some(shape) if matches!(&*shape, ParamShape::List(_) | ParamShape::Structure) => {
+                Some(_) => {
                     return Err(match hint {
                         Hint::Cmp(_, op, _) => self.wrong_compare(op),
                         _ => self.message_error(MsgId::SELECT_ERROR_WRONGPARAMETER, at),
                     });
                 }
-                Some(_) => return Err(self.message_error(MsgId::SELECT_ERROR_WRONGPARAMETER, at)),
             };
             let use_ty = self.scalar_type(ty);
             let ty = mem::type_copy(self.memory, &use_ty)?;
@@ -1095,6 +1130,8 @@ impl<'scope> Analyzer<'scope> {
         span: Span,
     ) -> R<mem::ExprValue<'scope>> {
         self.in_allowed(not, hierarchy, kw, rhs, ctx)?;
+        let truth = ctx.truth && !not;
+        let ctx = ctx.with_truth(false);
         let param_left = !matches!(l.kind, ExprKind::Tuple(_)) && as_param(l).is_some();
         let mut l_exprs = mem::ExprList::new(self.memory, 0)?;
         if !param_left {
@@ -1132,6 +1169,9 @@ impl<'scope> Analyzer<'scope> {
                         Hint::In(left_ty)
                     };
                     let x = self.operand_value(ax, ctx, hint)?;
+                    let beside =
+                        truth && !hierarchy && matches!(l_exprs.as_slice(), [l] if is_type_of(l));
+                    let x = self.type_beside(x, beside)?;
                     let moments = moment_left
                         && match as_param(ax) {
                             None => true,
@@ -1159,7 +1199,8 @@ impl<'scope> Analyzer<'scope> {
                                 }
                             }
                         };
-                    if !self.comparable(&x) || moments {
+                    let kept_left = moment_left && left_ty.date_or_moment();
+                    if !self.comparable(&x) || moments || kept_left {
                         return Err(self.wrong_compare(kw));
                     }
                     let uuid_left = !hierarchy
@@ -1186,6 +1227,20 @@ impl<'scope> Analyzer<'scope> {
                     };
                     if undefined_value {
                         return Err(self.wrong_compare(kw));
+                    }
+                    if let Some(p) = as_param(ax)
+                        && self.opts.mode == AnalyzeMode::Execute
+                        && let [l] = l_exprs.as_slice()
+                        && let Some(of) = l.ty.others.iter().find_map(|o| match o {
+                            Other::SysEnum(of) => Some(*of),
+                            _ => None,
+                        })
+                    {
+                        let only = (l.ty.atom_count() == 1).then_some(of);
+                        let name = mem::OwnedString::new(self.memory, &p.name.text)?;
+                        if !self.enumeration_list(&name, only)? {
+                            return Err(self.wrong_compare(kw));
+                        }
                     }
                     nullable |= x.ty.null;
                     if as_param(ax).is_none() {
@@ -1231,6 +1286,13 @@ impl<'scope> Analyzer<'scope> {
                         at,
                         [of],
                     ));
+                }
+                let of_type = l_exprs.iter().any(|l| l.ty.others.contains(&Other::Type));
+                let codes = (q.trusted_borrow().parts.iter())
+                    .flat_map(|part| part.items.iter())
+                    .any(|item| is_type_ref(&item.expr));
+                if of_type && codes {
+                    return Err(self.wrong_compare(kw));
                 }
                 if (types.iter()).any(|t| t.others.contains(&Other::PointInTime)) {
                     return Err(self.wrong_compare(kw));
@@ -1287,18 +1349,28 @@ impl<'scope> Analyzer<'scope> {
         };
         let mut ws = mem::WhenList::new(self.memory, whens.len())?;
         let mut ty: Option<mem::ScratchType<'_>> = None;
+        let mut nulls = Nulls {
+            branch: false,
+            bare: else_.is_none(),
+        };
+        let mut branch = |ty: &QType| {
+            nulls.branch |= ty.is_null() || ty.nulls.branch;
+            nulls.bare |= !ty.is_null() && ty.nulls.bare;
+        };
         let boolean = QType::boolean();
+        let when = ctx.with_truth(operand.is_none());
         for w in whens {
             let cond = if operand.is_none() && matches!(ctx.clause, Clause::Select | Clause::Where)
             {
-                self.operand_value(&w.cond, ctx, Hint::Required(&boolean))?
+                self.operand_value(&w.cond, when, Hint::Required(&boolean))?
             } else {
-                self.expr_value(&w.cond, ctx)?
+                self.expr_value(&w.cond, when)?
             };
             if operand.is_none() && !bool_like(&cond.ty) && !is_const(&cond) {
                 return Err(self.wrong_param(mem::Argument::Kw(Kw::Case), elem_at(&w.cond)));
             }
             let then = self.expr_value(&w.then, ctx)?;
+            branch(&then.ty);
             ty = Some(match ty {
                 Some(t) => mem::type_merge(self.memory, &t, &then.ty)?,
                 None => mem::type_copy(self.memory, &then.ty)?,
@@ -1309,13 +1381,17 @@ impl<'scope> Analyzer<'scope> {
             Some(x) => Some(self.expr_value(x, ctx)?.boxed(self.memory)?),
             None => None,
         };
+        if let Some(x) = &else_ {
+            branch(&x.ty);
+        }
         let ty = match (ty, &else_) {
             (Some(t), Some(x)) if x.ty.null && x.ty.atom_count() == 0 => t.with_null(),
             (Some(t), Some(x)) => mem::type_merge(self.memory, &t, &x.ty)?,
             (Some(t), None) => t.with_null(),
             (None, Some(x)) => mem::type_copy(self.memory, &x.ty)?,
             (None, None) => self.scalar_type(QType::null_only()),
-        };
+        }
+        .with_nulls(nulls);
         self.scalar(
             mem::ScalarKind::Case {
                 operand,
@@ -1611,6 +1687,19 @@ impl<'scope> Analyzer<'scope> {
         )
     }
 
+    fn type_beside(&self, x: mem::ExprValue<'scope>, beside: bool) -> R<mem::ExprValue<'scope>> {
+        let atom = match &x.kind {
+            TKind::Value(ValuePath::TypeRef(t)) if beside => self.schema.table(*t).reference,
+            _ => None,
+        };
+        let Some(atom) = atom else {
+            return Ok(x);
+        };
+        let of = self.scalar_type(mem::reference(self.memory, atom)?);
+        let ty = self.scalar_type(mem::other(self.memory, Other::Type)?);
+        self.scalar(mem::ScalarKind::Type(of), ty, x.span)
+    }
+
     fn comparable(&self, expr: &TExpr) -> bool {
         if is_type_ref(expr) {
             return false;
@@ -1628,6 +1717,26 @@ impl<'scope> Analyzer<'scope> {
         drop(constant);
         self.note_value_dep(name)?;
         Ok(all_undefined)
+    }
+
+    fn enumeration_list(&mut self, name: &str, only: Option<platform_catalog::TypeIdx>) -> R<bool> {
+        let constant = self.params.constant(name)?;
+        let all = match constant.as_deref() {
+            Some(ParamConst::List(v)) => {
+                v.iter().all(|x| matches!(x, QValue::Null))
+                    || only.is_some_and(|of| {
+                        (v.iter()).all(|x| match x {
+                            QValue::SysEnum(t, _) => *t == of,
+                            x => matches!(x, QValue::Null),
+                        })
+                    })
+            }
+            Some(ParamConst::Value(v)) => only.is_some() || matches!(v, QValue::Null),
+            None => true,
+        };
+        drop(constant);
+        self.note_value_dep(name)?;
+        Ok(all)
     }
 
     fn moment_list(&mut self, name: &str) -> R<MomentList> {

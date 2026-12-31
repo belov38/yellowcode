@@ -465,7 +465,9 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                 ),
             }
         }
-        _ if FormSession::serves(&req.method, &req.path) => {
+        _ if FormSession::serves(&req.method, &req.path)
+            || (req.method == "POST" && FormSession::carries_data(&req.body)) =>
+        {
             st.forms
                 .answer(app, &mut st.lazy, &req.method, &req.path, &req.body)
         }

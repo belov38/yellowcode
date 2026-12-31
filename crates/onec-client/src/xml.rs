@@ -28,6 +28,24 @@ const CALL_ENUMS: &[CallEnum] = &[
         prefix: "lf",
         values: Some(&["Directly"]),
     },
+    CallEnum {
+        ns: "http://v8.1c.ru/8.2/managed-application/logform",
+        local: "ButtonRepresentation",
+        prefix: "lf",
+        values: None,
+    },
+    CallEnum {
+        ns: NS_ENTERPRISE,
+        local: "ComparisonType",
+        prefix: "d3p1",
+        values: None,
+    },
+    CallEnum {
+        ns: "http://v8.1c.ru/8.1/data-composition-system/settings",
+        local: "DataCompositionComparisonType",
+        prefix: "dcsset",
+        values: None,
+    },
 ];
 
 struct CallEnum {
@@ -42,6 +60,17 @@ pub fn call_enum(local: &str, name: &str) -> Option<TypeName> {
         .iter()
         .find(|e| e.local == local && e.values.is_none_or(|v| v.contains(&name)))
         .map(|e| TypeName::new(e.ns, e.local))
+}
+const WRITE_ENUMS: [(&str, &[&str]); 2] = [
+    ("DocumentWriteMode", &["Write", "Posting", "UndoPosting"]),
+    ("DocumentPostingMode", &["Regular", "RealTime"]),
+];
+
+pub fn write_enum(local: &str, name: &str) -> Option<TypeName> {
+    WRITE_ENUMS
+        .iter()
+        .find(|(l, names)| *l == local && names.contains(&name))
+        .map(|(l, _)| TypeName::new(NS_ENTERPRISE, l))
 }
 const NS_STYLE: &str = "http://v8.1c.ru/8.1/data/ui/style";
 const NS_SYS_FONTS: &str = "http://v8.1c.ru/8.1/data/ui/fonts/system";
@@ -86,6 +115,7 @@ pub struct LoginInfo {
     pub seance_no: Option<String>,
     pub roles_id: Option<String>,
     pub compatibility_mode: Option<u32>,
+    pub compatibility_live: Option<u32>,
 }
 
 fn strip_bom(body: &[u8]) -> &[u8] {
@@ -116,6 +146,7 @@ pub fn parse_login(body: &[u8]) -> Result<LoginInfo, XmlError> {
         seance_no: g("seanceNo"),
         roles_id: g("rolesID"),
         compatibility_mode: g("compatibilityMode").and_then(|t| t.trim().parse().ok()),
+        compatibility_live: g("compatibilityModeLive").and_then(|t| t.trim().parse().ok()),
     };
     if info.config.is_none() {
         return Err(XmlError::MissingLoginField("config"));
@@ -311,6 +342,7 @@ fn value_in(n: Node, depth: usize, implied: Option<&TypeName>) -> Result<Value, 
             match ty.local() {
                 "Font" => return font_of(n, &ty),
                 "Border" => return border_of(n),
+                "Picture" => return library_picture_of(n),
                 _ => {}
             }
         }
@@ -338,6 +370,13 @@ fn value_in(n: Node, depth: usize, implied: Option<&TypeName>) -> Result<Value, 
             .cloned()
             .ok_or_else(|| XmlError::UnsupportedType("(no xsi:type)".to_string()))?,
     };
+    if ty.ns() == crate::value::NS_LOGFORM_EXCEPTION && ty.local() == "BSLExceptionValue" {
+        let exception = n
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "exception")
+            .map(|c| raw_text(c).to_string());
+        return Ok(Value::ErrorInfo(exception));
+    }
     value_of_type(n, &ty, depth)
 }
 
@@ -535,6 +574,38 @@ fn raw_at(n: Node, depth: usize) -> RawValue {
             RawValue::Map { fixed, pairs }
         }
         _ => RawValue::Other(written.to_string()),
+    }
+}
+
+fn raw_text<'a>(n: Node<'a, '_>) -> &'a str {
+    n.document().input_text().get(n.range()).unwrap_or_default()
+}
+
+fn library_picture_of(n: Node) -> Result<Value, XmlError> {
+    let bad = |what: &str| XmlError::UnsupportedPart(format!("{what} of a picture"));
+    if n.children().any(|c| !c.is_comment()) || n.attribute("t") != Some("false") {
+        return Err(bad("the data"));
+    }
+    if let Some(a) = n
+        .attributes()
+        .find(|a| a.namespace().is_none() && !matches!(a.name(), "t" | "ref"))
+    {
+        return Err(bad(&format!("the attribute {}", a.name())));
+    }
+    let Some(name) = n.attribute("ref") else {
+        return Ok(Value::Picture(String::new()));
+    };
+    resolve_type_text(n, name)
+        .filter(|t| t.ns() == crate::tabular::NS_UI)
+        .map(|t| Value::Picture(t.local().to_string()))
+        .ok_or_else(|| bad(&format!("the name {name}")))
+}
+
+fn resolve_type_text(n: Node, text: &str) -> Option<TypeName> {
+    match text.strip_prefix('{').and_then(|r| r.split_once('}')) {
+        Some((ns, local)) if !local.is_empty() => Some(TypeName::new(ns, local)),
+        Some(_) => None,
+        None => resolve_qname(n, text),
     }
 }
 
@@ -743,10 +814,14 @@ fn value_of_type(n: Node, ty: &TypeName, depth: usize) -> Result<Value, XmlError
         return color_of(n);
     }
     if CALL_ENUMS.iter().any(|e| e.ns == ns) {
-        if !CALL_ENUMS.iter().any(|e| (e.ns, e.local) == (ns, local)) {
+        let mode = ns == NS_ENTERPRISE && WRITE_ENUMS.iter().any(|(l, _)| *l == local);
+        if !mode && !CALL_ENUMS.iter().any(|e| (e.ns, e.local) == (ns, local)) {
             return Err(unsupported());
         }
         let name = leaf_text(n)?.into_owned();
+        if mode && write_enum(local, &name).is_some() {
+            return Ok(Value::SysEnum(ty.clone(), name));
+        }
         if call_enum(local, &name).is_none() {
             return Err(XmlError::UnsupportedType(format!("{{{ns}}}{local} {name}")));
         }
@@ -777,6 +852,15 @@ fn value_of_type(n: Node, ty: &TypeName, depth: usize) -> Result<Value, XmlError
             "ValueListType" => tabular::list_of(n, depth + 1).map(Value::ValueList),
             _ => collection_of(n, local, depth + 1),
         };
+    }
+    if (ns, local) == (NS_CORE, "Type") {
+        let text = leaf_text(n)?;
+        return resolve_type_text(n, text.trim())
+            .map(Value::Type)
+            .ok_or_else(|| XmlError::Shape(format!("the type {text:?}")));
+    }
+    if (ns, local) == (NS_CORE, "TypeDescription") {
+        return tabular::type_description(n);
     }
     let primitive = matches!(
         (ns, local),
@@ -1176,6 +1260,16 @@ pub fn parse_server_error(body: &[u8]) -> Option<ServerError> {
     out
 }
 
+pub fn error_info_error(exception: &str) -> Option<ServerError> {
+    let text = format!(
+        "<v xmlns:lfexc=\"{}\" xmlns:v8=\"{NS_CORE}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{exception}</v>",
+        crate::value::NS_LOGFORM_EXCEPTION
+    );
+    parse_server_error(text.as_bytes())
+}
+
+const RAISED: [usize; 2] = [5, 7];
+
 fn one_error(node: &roxmltree::Node<'_, '_>) -> ServerError {
     let bsl = |n: &roxmltree::Node<'_, '_>, name: &str| {
         n.children()
@@ -1198,7 +1292,20 @@ fn one_error(node: &roxmltree::Node<'_, '_>) -> ServerError {
         .map(|c| place(&c))
         .collect();
     stack.reverse();
-    let bits = node_bits(node);
+    let categories = match node_core(node, "category") {
+        Some(_) => {
+            let bits = node_bits(node);
+            (0..bits.len()).filter(|n| category_bit(bits, *n)).collect()
+        }
+        None if node.attribute("reason") == Some("36")
+            && node
+                .attribute("clsid")
+                .is_some_and(|c| c.eq_ignore_ascii_case(CLSID_BSL_RUNTIME)) =>
+        {
+            RAISED.to_vec()
+        }
+        None => Vec::new(),
+    };
     ServerError {
         description: bsl(node, "message").unwrap_or_else(|| node_descr(node).unwrap_or_default()),
         module,
@@ -1206,7 +1313,7 @@ fn one_error(node: &roxmltree::Node<'_, '_>) -> ServerError {
         source,
         code: bsl(node, "code").unwrap_or_default(),
         additional: bsl(node, "additionalInfo").unwrap_or_default(),
-        categories: (0..bits.len()).filter(|n| category_bit(bits, *n)).collect(),
+        categories,
         stack,
         cause: None,
     }
@@ -1531,6 +1638,23 @@ pub fn value_element(elem: &str, v: &Value) -> Result<String, XmlError> {
     Ok(r)
 }
 
+fn root_namespaces() -> String {
+    format!(
+        "xmlns:cfg=\"{NS_CONFIG}\" xmlns:v8=\"{NS_CORE}\" xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\""
+    )
+}
+
+pub fn value_document(v: &Value) -> Result<String, XmlError> {
+    let _server = ServerWrites::enter();
+    let text = value_element("value", v)?;
+    Ok(text.replacen("<value", &format!("<value {}", root_namespaces()), 1))
+}
+
+pub fn parse_value_document(xml: &str) -> Result<Value, XmlError> {
+    let doc = crate::xml_tree::parse(xml).map_err(|e| XmlError::Parse(e.to_string()))?;
+    value_of(doc.root_element())
+}
+
 pub(crate) fn value_element_as(
     elem: &str,
     v: &Value,
@@ -1574,6 +1698,10 @@ fn push_value_as(r: &mut String, elem: &str, v: &Value, implied: Option<&TypeNam
     }
     if let Value::Picture(name) = v {
         let (decl, qname) = qname_of(&ty, "d3p1");
+        if name.is_empty() {
+            r.push_str(&format!("<{elem}{decl} xsi:type=\"{qname}\" t=\"false\"/>"));
+            return;
+        }
         let reference = if SERVER_WRITES.with(std::cell::Cell::get) {
             format!("{}:{name}", qname.split_once(':').map_or("", |(p, _)| p))
         } else {
@@ -1666,12 +1794,31 @@ xsi:type=\"d3p1:ControlBorderType\">{}</d3p1:style></{elem}>",
             Value::SysEnum(..) => CALL_ENUMS
                 .iter()
                 .find(|e| (ty.ns(), ty.local()) == (e.ns, e.local))
-                .map_or("app", |e| e.prefix),
+                .map_or(
+                    if ty.ns() == NS_ENTERPRISE {
+                        "d5p1"
+                    } else {
+                        "app"
+                    },
+                    |e| e.prefix,
+                ),
             _ => "d3p1",
         };
         let (decl, qname) = qname_of(&ty, prefix);
         format!("{decl} xsi:type=\"{qname}\"")
     };
+    if let Value::Type(t) = v {
+        let (decl, qname) = qname_of(t, "d3p1");
+        r.push_str(&format!(
+            "<{elem}{decl}{attr}>{}</{elem}>",
+            escape_text(&qname)
+        ));
+        return;
+    }
+    if let Value::TypeDescription { description, sets } = v {
+        tabular::push_type_description(r, elem, &attr, description, sets);
+        return;
+    }
     let text = v.lexical().unwrap_or_default();
     let empty = match v {
         Value::Array(a) => a.items.is_empty(),

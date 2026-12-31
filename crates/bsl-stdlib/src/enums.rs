@@ -345,7 +345,44 @@ struct Manager {
     value: MemberValue,
 }
 
+fn walk(t: TypeIdx) -> Option<&'static [usize]> {
+    static WALK: OnceLock<HashMap<TypeIdx, Vec<usize>>> = OnceLock::new();
+    let walk = WALK.get_or_init(|| {
+        let lines: HashMap<&str, &str> = include_str!("enum_walk.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once(' '))
+            .collect();
+        let mut map = HashMap::with_capacity(lines.len());
+        for (i, info) in catalog().types().iter().enumerate() {
+            let Ok(i) = u16::try_from(i) else { break };
+            let Some(numbers) = lines.get(info.name_ru.as_str()) else {
+                continue;
+            };
+            if info.kind != TypeKind::Enum {
+                continue;
+            }
+            let order: Option<Vec<usize>> = numbers
+                .split(',')
+                .map(|n| {
+                    let n = n.parse().ok()?;
+                    info.values.iter().position(|v| v.ordinal == Some(n))
+                })
+                .collect();
+            if let Some(order) = order {
+                map.insert(TypeIdx(i), order);
+            }
+        }
+        map
+    });
+    walk.get(&t).map(Vec::as_slice)
+}
+
 impl Manager {
+    fn walk_refused(&self) -> bsl_vm::CallError {
+        HostError::not_implemented(&catalog().type_info(self.t).name_ru, "Для Каждого").into()
+    }
+
     fn member(&self, m: MemberId) -> CallResult<Value> {
         let i = usize::try_from(m.0).unwrap_or(usize::MAX);
         (self.value)(self.t, i).ok_or_else(|| no_field(value_name(self.t, i)).into())
@@ -405,6 +442,24 @@ impl HostObject for Manager {
         match self.find_member(&name) {
             Some(m) => self.member(m),
             None => Err(no_field(&name).into()),
+        }
+    }
+
+    fn iter_len(&self, _ex: &mut Execution) -> Option<usize> {
+        Some(walk(self.t).map_or(1, <[usize]>::len))
+    }
+
+    fn iter_get(&self, _ex: &mut Execution, i: usize) -> CallResult<Value> {
+        match walk(self.t).and_then(|w| w.get(i)) {
+            Some(i) => self.member(MemberId(u32::try_from(*i).unwrap_or(u32::MAX))),
+            None => Err(self.walk_refused()),
+        }
+    }
+
+    fn iter_keys(&self, _ex: &mut Execution) -> CallResult<Option<Vec<Value>>> {
+        match walk(self.t) {
+            Some(_) => Ok(None),
+            None => Err(self.walk_refused()),
         }
     }
 }

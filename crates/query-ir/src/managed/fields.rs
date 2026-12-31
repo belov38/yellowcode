@@ -46,6 +46,7 @@ impl<'a> FieldItem<'a> {
     }
     pub(crate) fn set_nullable(&mut self, nullable: bool) {
         self.value.expr.ty.null |= nullable;
+        self.value.expr.ty.nulls.bare |= nullable;
     }
     pub(crate) fn set_unknown(&mut self, unknown: bool) {
         self.value.unknown = unknown;

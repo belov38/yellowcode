@@ -48,6 +48,10 @@ pub fn system_enum_names(v: &Value) -> Option<(&'static str, &'static str)> {
     ))
 }
 
+pub fn system_enum_xdto(v: &Value) -> Option<(String, String, &'static str)> {
+    crate::xdto::system_enum_xdto(v)
+}
+
 pub use crate::ui::WirePart;
 
 pub type UiWireParts = (

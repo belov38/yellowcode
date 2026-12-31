@@ -354,7 +354,10 @@ pub(crate) fn hidden(
         let Some(path) = it.props.data_path.as_deref() else {
             continue;
         };
-        let parts: Vec<&str> = path.split('.').collect();
+        let parts: Vec<&str> = path
+            .split('.')
+            .map(|s| super::elements::step_and_item(s).0)
+            .collect();
         let Some((m, rest)) = parts.split_first() else {
             continue;
         };
@@ -1161,7 +1164,7 @@ fn created_from(full: &str, of: &str, created: &BTreeSet<&str>) -> Vec<(String, 
         if let Some(parent) = parent
             && !created_parent(&doc, parent, created)
         {
-            let siblings: Vec<&str> = doc
+            let siblings: Vec<(&str, bool)> = doc
                 .root_element()
                 .descendants()
                 .filter(|n| {
@@ -1172,10 +1175,18 @@ fn created_from(full: &str, of: &str, created: &BTreeSet<&str>) -> Vec<(String, 
                             .and_then(|p| p.text())
                             == Some(parent)
                 })
-                .filter_map(|n| n.attribute("name"))
+                .filter_map(|n| {
+                    let form_item = n
+                        .children()
+                        .find(|c| c.has_tag_name((HL, "elem")))
+                        .and_then(|e| e.children().find(|c| c.has_tag_name((HL, "e"))))
+                        .and_then(|e| e.attribute("formItem"));
+                    let new = form_item.is_some_and(|f| created.contains(f));
+                    Some((n.attribute("name")?, new))
+                })
                 .collect();
-            if let Some(k) = siblings.iter().position(|x| *x == name)
-                && k + 1 < siblings.len()
+            if let Some(k) = siblings.iter().position(|(x, _)| *x == name)
+                && siblings[k + 1..].iter().any(|(_, new)| !new)
             {
                 pre = pre.replacen(
                     " create=\"true\"",

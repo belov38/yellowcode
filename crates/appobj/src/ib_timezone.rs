@@ -410,7 +410,7 @@ fn allowed_in_separation_error() -> HostError {
     )
 }
 
-fn not_admin_error() -> HostError {
+pub(crate) fn not_admin_error() -> HostError {
     let mut e = HostError::text(
         "Для выполнения операции необходимо наличие административных прав.",
         "You need administrative rights to perform operation.",

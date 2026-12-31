@@ -137,6 +137,10 @@ pub(crate) fn has_subscription(
     !subscribed(app, def, category, event).is_empty()
 }
 
+pub(crate) fn has_manager_subscription(app: &Application, def: &ObjDef, event: &str) -> bool {
+    !subscribed_to(app, def, "Manager", event).is_empty()
+}
+
 pub(crate) fn has_write_subscriptions(app: &Application, def: &ObjDef, category: &str) -> bool {
     [Event::BeforeWrite, Event::OnWrite]
         .into_iter()
@@ -167,6 +171,15 @@ fn subscribed(
     category: &str,
     event: Event,
 ) -> Vec<(String, String)> {
+    subscribed_to(app, def, category, event.names().1)
+}
+
+fn subscribed_to(
+    app: &Application,
+    def: &ObjDef,
+    category: &str,
+    event: &str,
+) -> Vec<(String, String)> {
     let kind_word = format!("cfg:{}{category}", def.kind.name(Lang::En));
     let named = |q: &str| {
         q.strip_prefix(kind_word.as_str())
@@ -177,7 +190,7 @@ fn subscribed(
         app.model()
             .subscriptions
             .iter()
-            .filter(|s| s.event == event.names().1)
+            .filter(|s| s.event == event)
     };
     let mut out: Vec<(String, String)> = of_event()
         .filter(|s| platform(s).any(named))
@@ -859,19 +872,19 @@ fn check_filling_inner(ex: &mut Execution, inst: &Rc<ObjectInstance>) -> CallRes
     let md = app.model().config.object(def.md);
     let mut parts = Vec::new();
     let mut paths: Vec<(String, Option<usize>)> = Vec::new();
-    for (_, f) in def
-        .fields
-        .iter()
-        .enumerate()
-        .filter(|(i, f)| f.fill_check && !inst.hidden(*i))
-    {
+    let group = def.behavior.hierarchy_folders && inst.folder_flag() == Some(true);
+    for (_, f) in def.fields.iter().enumerate().filter(|(i, f)| {
+        f.fill_check
+            && !inst.hidden(*i)
+            && !(group && f.std == Some(crate::model::StdAttr::ValueType))
+    }) {
         let part = f.std.is_none().then(|| {
             parts.push((f.md, format!("Attribute.{}", f.name)));
             parts.len() - 1
         });
         paths.push((f.name.clone(), part));
     }
-    for t in &def.tabular {
+    for (_, t) in (def.tabular.iter().enumerate()).filter(|(t, _)| !inst.section_hidden(*t)) {
         if section_checked(md, t.md) {
             parts.push((Some(t.md), format!("TabularSection.{}", t.name)));
             paths.push((t.name.clone(), Some(parts.len() - 1)));
@@ -947,6 +960,12 @@ fn check_set(ex: &mut Execution, inst: &ObjectInstance, set: &[String]) -> CallR
     let message = |ex: &mut Execution, text: String, field: String| {
         crate::user_message::send_about(ex, text, field, String::new(), None, about.clone());
     };
+    let not_taken = inst.state.borrow().not_taken.clone();
+    if let Some(field) =
+        (not_taken.iter()).find(|f| has(f) || has(f.split('.').next().unwrap_or(f)))
+    {
+        return Err(crate::objects::not_taken_error(field).into());
+    }
     let mut ok = true;
     let named: Vec<usize> = def
         .fields
@@ -988,6 +1007,9 @@ fn check_set(ex: &mut Execution, inst: &ObjectInstance, set: &[String]) -> CallR
         .into());
     }
     for (t, tab) in def.tabular.iter().enumerate() {
+        if inst.section_hidden(t) {
+            continue;
+        }
         let lines = inst
             .state
             .borrow()

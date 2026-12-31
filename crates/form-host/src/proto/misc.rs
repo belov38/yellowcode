@@ -42,6 +42,9 @@ pub fn answer(
         Some(c) => format!("{}?cmd={c}", route.trim_start_matches("/e1cib/")),
         None => route.trim_start_matches("/e1cib/").to_string(),
     };
+    if method == "POST" && super::host::FormSession::carries_data(body) {
+        eprintln!("yellowcode: {what}: the data of a form it carries are not taken");
+    }
     match (method, route, cmd) {
         ("POST", "/e1cib/logForm", Some("queryTypesAvailability")) => {
             return match types_availability(&app.model().config, body) {
@@ -253,7 +256,11 @@ fn view_of(cfg: &md_model::Configuration, clsid: &str) -> Result<String, String>
         .ok_or_else(|| format!("no reference type {clsid}"))?;
     let served = matches!(
         o.kind,
-        md_model::MdKind::Document | md_model::MdKind::Catalog
+        md_model::MdKind::Document
+            | md_model::MdKind::Catalog
+            | md_model::MdKind::ChartOfCharacteristicTypes
+            | md_model::MdKind::BusinessProcess
+            | md_model::MdKind::Task
     );
     if !served {
         return Err(format!("the type of {:?} {}", o.kind, o.name));

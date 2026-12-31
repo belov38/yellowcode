@@ -2,11 +2,12 @@ use query_ir::{Dec, ExecError, PExpr, QType, QValue, SizeKind};
 use query_syntax::Func;
 use query_syntax::ast::{BinOp, CmpOp};
 
+use super::present::Inline;
 use super::{Cx, fatal};
 use crate::eval::{
-    ListTruth, and3, case_truth, cast, func_with, known_null, like_cost, load_cast_with_budget,
-    not3, predef_name_value, rank, to_value, truth, try_compare, try_eq3, try_like, type_of_value,
-    unit_arg, unknown_cells, unordered_cells,
+    ListTruth, and3, case_truth, cast, compare_kept_values, func_with, known_null, like_cost,
+    load_cast_with_budget, not3, predef_name_value, rank, to_value, truth, try_compare, try_eq3,
+    try_like, type_of_value, unit_arg, unknown_cells, unordered_cells,
 };
 use crate::model::{key_sizes_charged, walk_bytes};
 use crate::num::{
@@ -91,6 +92,10 @@ pub fn eval<'a>(e: &PExpr, row: &[QValue], cx: &Cx<'a>) -> R<QValue> {
             to_value(keys_charged(&a, &b, cx, || {
                 try_compare(*op, &a, &b, coll)
             })??)
+        }
+        PExpr::CompareKept(op, kinds, a, b) => {
+            let (a, b) = (eval(a, row, cx)?, eval(b, row, cx)?);
+            to_value(compare_kept_values(*op, *kinds, &a, &b))
         }
         PExpr::InQuery {
             l,
@@ -473,7 +478,9 @@ fn call(
             Err(fatal("an aggregate outside an aggregation"))
         }
         Func::Presentation | Func::RefPresentation => match a.as_slice() {
-            [v] => super::present::eval_inline(f, ty, v, cx),
+            [v] => super::present::eval_inline(f, ty, v, Inline::Function, cx),
+            [v, QValue::Null] => super::present::eval_inline(f, ty, v, Inline::Field, cx),
+            [v, _] => super::present::eval_inline(f, ty, v, Inline::Beside, cx),
             _ => Err(fatal("ПРЕДСТАВЛЕНИЕ takes one argument")),
         },
         Func::BeginOfPeriod | Func::EndOfPeriod | Func::Week => match cx.week_start {

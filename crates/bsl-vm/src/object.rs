@@ -181,6 +181,14 @@ pub trait HostObject: Any {
         None
     }
 
+    fn cast_check(&self) -> Option<HostError> {
+        None
+    }
+
+    fn type_check(&self) -> Option<HostError> {
+        None
+    }
+
     fn to_shared(&self) -> Option<SharedValue> {
         None
     }

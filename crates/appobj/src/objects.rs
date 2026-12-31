@@ -60,6 +60,7 @@ pub(crate) struct State {
     pub(crate) history: Option<Rc<HistoryParams>>,
     pub(crate) movements: Option<Value>,
     pub(crate) sequences: Option<Value>,
+    pub(crate) not_taken: Vec<String>,
     pub(crate) module: Option<ModuleInstanceRef>,
     pub(crate) attributes: Vec<Option<Value>>,
     pub(crate) common: Vec<Option<Value>>,
@@ -105,12 +106,26 @@ pub struct ObjectInstance {
     me: Weak<ObjectInstance>,
     pub(crate) state: RefCell<State>,
     pub(crate) code_holder: Arc<crate::numerator::HolderMark>,
-    lock_id: u64,
+    lock: Rc<ObjectLock>,
 }
 
-impl Drop for ObjectInstance {
+struct ObjectLock {
+    app: Arc<Application>,
+    id: u64,
+}
+
+impl ObjectLock {
+    fn new(app: &Arc<Application>) -> Rc<ObjectLock> {
+        Rc::new(ObjectLock {
+            app: app.clone(),
+            id: app.edit_locks().object_id(),
+        })
+    }
+}
+
+impl Drop for ObjectLock {
     fn drop(&mut self) {
-        self.app.edit_locks().object_ends(self.lock_id);
+        self.app.edit_locks().object_ends(self.id);
     }
 }
 
@@ -147,6 +162,46 @@ fn internal(text: &str) -> HostError {
 pub fn is_reference_object(v: &Value) -> bool {
     v.as_object()
         .is_some_and(|o| o.as_any().is::<ObjectInstance>())
+}
+
+pub fn note_not_taken(v: &Value, fields: &[String]) -> bool {
+    let Some(o) = v
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ObjectInstance>())
+    else {
+        return false;
+    };
+    o.state.borrow_mut().not_taken = fields.to_vec();
+    true
+}
+
+pub fn not_taken_of(v: &Value) -> Vec<String> {
+    v.as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ObjectInstance>())
+        .map(|o| o.state.borrow().not_taken.clone())
+        .unwrap_or_default()
+}
+
+pub fn not_taken_error(field: &str) -> HostError {
+    HostError::not_implemented(
+        "ЗаписьИзФормы",
+        &format!("поле {field}: изменённое значение не сохраняется, запись отменена"),
+    )
+}
+
+pub fn without_attribute(v: &Value, name: &str) -> bool {
+    let Some(o) = v
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ObjectInstance>())
+    else {
+        return false;
+    };
+    let name = bsl_prim::fold_name(name);
+    let fields = &o.app.model().obj(o.obj).fields;
+    (fields
+        .iter()
+        .position(|f| bsl_prim::fold_name(&f.name) == name))
+    .is_some_and(|i| o.hidden(i))
 }
 
 pub fn fresh_movements(v: &Value) {
@@ -507,9 +562,9 @@ fn instance(
     if folder && let Some(slot) = folder_field.and_then(|i| attributes.get_mut(i)) {
         *slot = Some(Value::Bool(true));
     }
-    let lock_id = arc.edit_locks().object_id();
+    let lock = ObjectLock::new(&arc);
     let inst = Rc::new_cyclic(|me| ObjectInstance {
-        lock_id,
+        lock,
         app: arc,
         obj: r.obj,
         ty,
@@ -527,6 +582,7 @@ fn instance(
             history: None,
             movements: None,
             sequences: None,
+            not_taken: Vec::new(),
             module: None,
             attributes,
             common: Vec::new(),
@@ -543,17 +599,22 @@ fn instance(
             schema: None,
         }),
     });
+    run_module(ex, app, &inst)?;
+    Ok(inst)
+}
+
+fn run_module(ex: &mut Execution, app: &Application, inst: &Rc<ObjectInstance>) -> CallResult<()> {
     if let Some(m) = app
         .modules()
-        .of_object(r.obj, md_model::ModuleKind::ObjectModule)
+        .of_object(inst.obj, md_model::ModuleKind::ObjectModule)
     {
         let compiled = app
             .modules()
             .compiled_or_fatal(m, ex.lang())
             .map_err(CallError::Exc)?;
         let ctx: ObjRef = Rc::new(ObjectCtx {
-            inst: Rc::downgrade(&inst),
-            ty,
+            inst: Rc::downgrade(inst),
+            ty: inst.ty,
         });
         let mi = ex
             .instantiate_weighted(&compiled, ModuleContext::Object(ctx.clone()), BODY_WEIGHT)
@@ -563,7 +624,81 @@ fn instance(
             .map_err(CallError::Exc)?;
         inst.state.borrow_mut().module = Some(mi);
     }
-    Ok(inst)
+    Ok(())
+}
+
+pub fn own_for_write(ex: &mut Execution, v: &Value) -> CallResult<Option<Value>> {
+    let Some(from) = v
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ObjectInstance>())
+    else {
+        return Ok(None);
+    };
+    let app = from.app.clone();
+    let modified = Rc::new(Cell::new(from.state.borrow().modified.get()));
+    let mut tabular = Vec::new();
+    let sections = from.state.borrow().tabular.clone();
+    let live = sections
+        .iter()
+        .map(|t| t.bytes())
+        .fold(0, u64::saturating_add);
+    crate::read_budget::reserve(ex, live)?;
+    for (i, t) in sections.iter().enumerate() {
+        let tab = ObjTab::new(&app, from.obj, i, Vec::new(), modified.clone())?;
+        tab.set_state(t.state());
+        tabular.push(tab);
+    }
+    let state = {
+        let st = from.state.borrow();
+        State {
+            r: st.r,
+            row: st.row.clone(),
+            tabular,
+            is_new: st.is_new,
+            modified,
+            data_version: st.data_version.clone(),
+            extra: None,
+            exchange: None,
+            history: None,
+            movements: None,
+            sequences: None,
+            not_taken: st.not_taken.clone(),
+            module: None,
+            attributes: st.attributes.clone(),
+            common: st.common.clone(),
+            new_ref: st.new_ref,
+            dead: st.dead,
+            written: st.written.clone(),
+            group_without_hierarchy: st.group_without_hierarchy,
+            issued: st.issued.clone(),
+            created_in: st.created_in.clone(),
+            number_taken: st.number_taken,
+            failed_new_write: st.failed_new_write.clone(),
+            document_write: st.document_write.clone(),
+            composer: st.composer.clone(),
+            schema: st.schema.clone(),
+        }
+    };
+    let code_holder = match state.issued {
+        Some(_) => from.code_holder.clone(),
+        None => crate::numerator::HolderMark::new(),
+    };
+    let inst = Rc::new_cyclic(|me| ObjectInstance {
+        lock: from.lock.clone(),
+        app: app.clone(),
+        obj: from.obj,
+        ty: from.ty,
+        me: me.clone(),
+        code_holder,
+        state: RefCell::new(state),
+    });
+    run_module(ex, &app, &inst)?;
+    let made = (from.state.borrow().movements.clone()).filter(crate::regread::movements_made);
+    if let Some(made) = made {
+        let own = inst.movements_of(ex)?;
+        crate::regread::movements_copy(ex, &made, &own)?;
+    }
+    Ok(Some(Value::Object(inst)))
 }
 
 thread_local! {
@@ -580,6 +715,14 @@ pub fn fill_with_text(
     let r = ex.call_method(object, "Заполнить", &mut [Arg::Val(data)], false);
     FILLING_TEXT.with(|t| t.borrow_mut().take());
     r
+}
+
+fn not_of(usage: Usage, folder: bool) -> bool {
+    match usage {
+        Usage::ForItem => folder,
+        Usage::ForFolder => !folder,
+        Usage::ForFolderAndItem => false,
+    }
 }
 
 impl ObjectInstance {
@@ -1020,11 +1163,44 @@ impl ObjectInstance {
         let Some(folder) = self.folder_flag() else {
             return false;
         };
-        match f.usage {
-            Usage::ForItem => folder,
-            Usage::ForFolder => !folder,
-            Usage::ForFolderAndItem => false,
+        not_of(f.usage, folder)
+    }
+
+    pub(crate) fn section_hidden(&self, t: usize) -> bool {
+        let def = self.app.model().obj(self.obj);
+        def.behavior.hierarchy_folders
+            && matches!((def.tabular.get(t), self.folder_flag()), (Some(tab), Some(folder)) if not_of(tab.usage, folder))
+    }
+
+    pub(crate) fn taken_whole(&self) -> Result<(), HostError> {
+        match self.state.borrow().not_taken.first() {
+            Some(field) => Err(not_taken_error(field)),
+            None => Ok(()),
         }
+    }
+
+    fn not_taken_member(&self, ex: &mut Execution, m: MemberId) -> Option<String> {
+        if self.state.borrow().not_taken.is_empty() {
+            return None;
+        }
+        let def = self.app.model().obj(self.obj);
+        let name = if (ATTR_BASE..COMMON_BASE).contains(&m.0) {
+            &def.fields.get((m.0 - ATTR_BASE) as usize)?.name
+        } else if (TAB_BASE..VAR_BASE).contains(&m.0) {
+            &def.tabular.get((m.0 - TAB_BASE) as usize)?.name
+        } else if (COMMON_BASE..TAB_BASE).contains(&m.0) {
+            &def.common.get((m.0 - COMMON_BASE) as usize)?.name
+        } else {
+            match self.member(ex, m) {
+                Some((false, name)) => name,
+                _ => return None,
+            }
+        };
+        let name = bsl_prim::fold_name(name);
+        let st = self.state.borrow();
+        (st.not_taken.iter())
+            .find(|f| bsl_prim::fold_name(f.split('.').next().unwrap_or(f)) == name)
+            .cloned()
     }
 
     pub(crate) fn attr(&self, ex: &mut Execution, i: usize) -> CallResult<Value> {
@@ -1617,6 +1793,7 @@ impl ObjectInstance {
     }
 
     fn copy(&self, ex: &mut Execution) -> CallResult<Value> {
+        self.taken_whole()?;
         self.refuse_group_without_hierarchy("Скопировать")?;
         let new = new_instance(ex, &self.app, self.obj, self.folder_flag().unwrap_or(false))?;
         let def = self.app.model().obj(self.obj);
@@ -1986,6 +2163,9 @@ impl HostObject for ObjectInstance {
         if let Some(e) = self.document_property_after_rollback(ex, m) {
             return Err(e.into());
         }
+        if let Some(field) = self.not_taken_member(ex, m) {
+            return Err(not_taken_error(&field).into());
+        }
         if (ATTR_BASE..COMMON_BASE).contains(&m.0) {
             return self.attr(ex, (m.0 - ATTR_BASE) as usize);
         }
@@ -2261,16 +2441,16 @@ impl HostObject for ObjectInstance {
             Some((true, "Заблокировать")) if (catalog || document) && args.is_empty() =>
             {
                 let r = self.state.borrow().r;
-                crate::object_locks::lock_object(ex, &self.app, r, self.lock_id)
+                crate::object_locks::lock_object(ex, &self.app, r, self.lock.id)
             }
             Some((true, "Заблокирован")) if (catalog || document) && args.is_empty() => {
                 let r = self.state.borrow().r;
-                crate::object_locks::object_locked(ex, &self.app, r, self.lock_id)
+                crate::object_locks::object_locked(ex, &self.app, r, self.lock.id)
             }
             Some((true, "Разблокировать")) if (catalog || document) && args.is_empty() =>
             {
                 let r = self.state.borrow().r;
-                crate::object_locks::unlock_object(ex, &self.app, r, self.lock_id)
+                crate::object_locks::unlock_object(ex, &self.app, r, self.lock.id)
             }
             Some((true, "Модифицированность")) => {
                 Ok(Value::Bool(self.state.borrow().modified.get()))

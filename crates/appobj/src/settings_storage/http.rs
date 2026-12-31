@@ -1,6 +1,6 @@
 use super::{
-    Access, Columns, Fresh, Keys, OBJECT_KEY_LEN, Put, Storage, container, decode, key_of,
-    key_too_long, names_a_storage, now, put_in, settings_text, structure_breaks, too_long,
+    Access, Columns, Fresh, Keys, OBJECT_KEY_LEN, Put, Rule, Storage, breaks, container, decode,
+    key_of, key_too_long, names_a_storage, now, of_stream, put_in, settings_text, too_long,
     universal_now,
 };
 use crate::Application;
@@ -278,6 +278,7 @@ fn read_default_row(
         .read_memory(remaining)
         .map_err(|e| classify_call_error(ex, store_call_error(ex, e)))?;
     let txn = view.txn();
+    let (mut found, mut unmarked) = (None, None);
     for item in txn
         .scan_fields(id, &super::key_fields(&table), None)
         .map_err(|e| classify_call_error(ex, store_call_error(ex, e)))?
@@ -289,25 +290,33 @@ fn read_default_row(
             .map_err(|e| classify_call_error(ex, CallError::Exc(e)))?;
         let key = key_of(&row, obj_at).map_err(|e| classify_call_error(ex, e.into()))?;
         if fold_name(&key) == folded_object {
-            let row = txn
-                .get(id, h)
-                .map_err(|e| classify_call_error(ex, store_call_error(ex, e)))?;
-            budget::admit(ex, &memory, budget::stored_row(&row))
-                .map_err(|e| classify_call_error(ex, CallError::Exc(e)))?;
-            let version = extract_uuid(row.get(ver_at)).unwrap_or(Uuid16::NIL);
-            let data = match row.get(data_at) {
-                Some(FieldValue::Storage(b) | FieldValue::Binary(b)) if !b.is_empty() => {
-                    Some(b.clone())
+            match super::mark_of(app, &table, &row) {
+                super::Mark::Used => {
+                    found = Some(h);
+                    break;
                 }
-                _ => None,
-            };
-            return Ok(Some(DefaultRow {
-                version,
-                blob: data,
-            }));
+                super::Mark::Unmarked => unmarked = unmarked.or(Some(h)),
+                super::Mark::Foreign => {}
+            }
         }
     }
-    Ok(None)
+    let Some(h) = found.or(unmarked) else {
+        return Ok(None);
+    };
+    let row = txn
+        .get(id, h)
+        .map_err(|e| classify_call_error(ex, store_call_error(ex, e)))?;
+    budget::admit(ex, &memory, budget::stored_row(&row))
+        .map_err(|e| classify_call_error(ex, CallError::Exc(e)))?;
+    let version = extract_uuid(row.get(ver_at)).unwrap_or(Uuid16::NIL);
+    let data = match row.get(data_at) {
+        Some(FieldValue::Storage(b) | FieldValue::Binary(b)) if !b.is_empty() => Some(b.clone()),
+        _ => None,
+    };
+    Ok(Some(DefaultRow {
+        version,
+        blob: data,
+    }))
 }
 
 fn brace_quote(s: &str) -> String {
@@ -431,7 +440,7 @@ fn encode_setting(
         UserSettingValue::WindowSettings(entries) => {
             let mut out = format!("{{\"#\",{CLSID_WINDOW_SETTINGS},\r\n{{3,{}", entries.len());
             for (k, v) in entries {
-                let normalized = v.replace("\r\n", "\n").replace('\n', "\r\n");
+                let normalized = v.replace("\r\n", "\n");
                 out.push(',');
                 out.push_str(&brace_quote(k));
                 out.push(',');
@@ -465,13 +474,13 @@ fn decode_setting(
         UserSettingsError::NotImplemented("userSettings: $Stream$ не UTF-8".to_owned())
     })?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let clean = structure_breaks(text.trim_end_matches('\0'), "\r\n", "\n");
+    let clean = of_stream(text);
     if clean.starts_with(&format!("{{\"#\",{CLSID_SEARCH_HISTORY},")) {
         return decode_search_history(ex, &clean).map(Some);
     }
     if clean.starts_with(&format!("{{\"#\",{TYPE_CLIENT_INTERFACE},")) {
-        return Ok(Some(UserSettingValue::ClientInterface(structure_breaks(
-            &clean, "\n", "\r\n",
+        return Ok(Some(UserSettingValue::ClientInterface(breaks(
+            &clean, false, "\n", "\r\n",
         ))));
     }
     if clean.starts_with(&format!("{{\"#\",{CLSID_WINDOW_SETTINGS},")) {
@@ -774,7 +783,7 @@ fn bump_all_forms_version(
         object: key,
         settings: "",
         user: target_user,
-        presentation: "",
+        presentation: Some(""),
         data: Some(blob),
         changed,
     };
@@ -943,13 +952,12 @@ pub fn user_settings_save(
             ))
         })?;
     }
-    let presentation = stored.map(|r| r.presentation).unwrap_or_default();
     let changed = universal_now(ex).map_err(|e| classify_call_error(ex, e))?;
     let fresh = Fresh {
         object: object_key,
         settings: settings_key,
         user: &user,
-        presentation: &presentation,
+        presentation: None,
         data: Some(blob),
         changed,
     };
@@ -1053,23 +1061,12 @@ pub fn user_settings_delete(
         .table(MEMBER)
         .map_err(|e| classify_call_error(ex, e))?;
     let cols = Columns::of(&table).map_err(|e| classify_call_error(ex, e.into()))?;
-    let folded_object = object_key.map(fold_name);
+    let rule = Rule::of(&storage.app, &cols);
     let matches = |k: &Keys| {
-        target_user.as_ref().is_none_or(|u| *u == k.user)
-            && folded_object.as_ref().is_none_or(|o| *o == k.object)
-            && settings_key.is_none_or(|s| s == k.settings)
+        target_user.as_ref().is_none_or(|u| rule.text(&k.user, u))
+            && object_key.is_none_or(|o| rule.object(&k.object, o))
+            && settings_key.is_none_or(|s| rule.text(&k.settings, s))
     };
-    if cols.hashed.is_none() {
-        let existing = storage
-            .records(ex, MEMBER, true, matches)
-            .map_err(|e| classify_call_error(ex, e))?;
-        if existing.is_empty() {
-            return Ok(());
-        }
-        return Err(UserSettingsError::NotImplemented(
-            "userSettings delete: таблица настроек старого формата".to_owned(),
-        ));
-    }
     storage
         .change(ex, id, &cols, matches, Put::Insert(None))
         .map_err(|e| classify_call_error(ex, e))?;

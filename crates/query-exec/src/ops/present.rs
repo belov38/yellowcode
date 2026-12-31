@@ -19,6 +19,12 @@ pub(crate) trait Presenter {
         &self,
         input: &PresentationInput,
     ) -> Result<Option<MissingPresentation>, ExecError>;
+    fn leaves(
+        &self,
+        target: &PresentTarget,
+        v: &QValue,
+        src: &dyn DataSource,
+    ) -> Result<bool, ExecError>;
 }
 
 pub(crate) struct HostPresenter<'a> {
@@ -54,6 +60,44 @@ impl Presenter for HostPresenter<'_> {
         }
         Ok(given)
     }
+
+    fn leaves(
+        &self,
+        target: &PresentTarget,
+        v: &QValue,
+        src: &dyn DataSource,
+    ) -> Result<bool, ExecError> {
+        let refs = std::slice::from_ref(v);
+        Ok(!left_of(&target.restrictions, refs, self.host, src)?.is_empty())
+    }
+}
+
+fn left_of(
+    restrictions: &[query_ir::PresentRestriction],
+    refs: &[QValue],
+    host: &dyn ExecHost,
+    src: &dyn DataSource,
+) -> Result<HashSet<[u8; 16]>, ExecError> {
+    let ctx = crate::access::quiet_host(host);
+    let mut left: Option<HashSet<[u8; 16]>> = None;
+    for restriction in restrictions {
+        let mut seen = HashSet::new();
+        for predicate in &restriction.predicates {
+            seen.extend(crate::access::visible(
+                restriction,
+                predicate,
+                refs,
+                src,
+                host,
+                &ctx,
+            )?);
+        }
+        left = Some(match left {
+            Some(left) => &left & &seen,
+            None => seen,
+        });
+    }
+    Ok(left.unwrap_or_default())
 }
 
 pub(crate) fn null_beside_tested() -> ExecError {
@@ -104,10 +148,18 @@ impl PresentCache {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Inline {
+    Function,
+    Field,
+    Beside,
+}
+
 pub(crate) fn eval_inline(
     f: Func,
     ty: &QType,
     v: &QValue,
+    form: Inline,
     cx: &Cx<'_>,
 ) -> Result<QValue, ExecError> {
     let Some(presenter) = cx.presenter else {
@@ -119,6 +171,16 @@ pub(crate) fn eval_inline(
     let Some(cache_cell) = cx.present.as_ref() else {
         return Err(fatal("inline presentation without cache"));
     };
+    if form == Inline::Field
+        && match v {
+            QValue::Ref { table, .. } => {
+                (cx.present_targets.iter()).any(|t| t.number == *table && is_enumeration(t))
+            }
+            other => !matches!(other, QValue::Type(_)),
+        }
+    {
+        return Ok(QValue::Null);
+    }
     let kept = f == Func::RefPresentation && ty.atom_count() > 0;
     Ok(match v {
         QValue::Null => QValue::Null,
@@ -132,17 +194,22 @@ pub(crate) fn eval_inline(
             QValue::String(QStr(crate::eval::text_of_charged(v, &cx.mem)?.into()))
         }
         QValue::Ref { table, id } => {
-            let key = (*table, *id);
-            if let Some(hit) = cache_cell
-                .try_borrow()
-                .map_err(|_| fatal("re-entrant inline presentation cache"))?
-                .cache
-                .get(&key)
-                .cloned()
+            let key = |found| match (found, form) {
+                (true, _) => (*table, *id),
+                (false, Inline::Function) => (*table | 1 << 30, *id),
+                (false, Inline::Field) => (*table | 2 << 30, *id),
+                (false, Inline::Beside) => (*table | 3 << 30, *id),
+            };
             {
-                return Ok(hit);
+                let state = (cache_cell.try_borrow())
+                    .map_err(|_| fatal("re-entrant inline presentation cache"))?;
+                let hit = (state.cache.get(&key(true))).or_else(|| state.cache.get(&key(false)));
+                if let Some(hit) = hit {
+                    return Ok(hit.clone());
+                }
             }
-            let s = inline_reference(v, *table, id, presenter, cx)?;
+            let (s, found) = inline_reference(v, *table, id, form, presenter, cx)?;
+            let key = key(found);
             let val_bytes = value_model(&s);
             cx.mem.check_value(val_bytes)?;
             let mut state = cache_cell
@@ -233,7 +300,7 @@ pub(crate) fn is_null(
     not: bool,
     cx: &Cx<'_>,
 ) -> Result<bool, ExecError> {
-    if eval_inline(f, ty, v, cx)? != QValue::Null {
+    if eval_inline(f, ty, v, Inline::Function, cx)? != QValue::Null {
         return Ok(not);
     }
     if let (QValue::Ref { table, .. }, Some(presenter)) = (v, cx.presenter) {
@@ -250,18 +317,22 @@ fn inline_reference(
     v: &QValue,
     table: u32,
     id: &[u8; 16],
+    form: Inline,
     presenter: &dyn Presenter,
     cx: &Cx<'_>,
-) -> Result<QValue, ExecError> {
+) -> Result<(QValue, bool), ExecError> {
     let target = cx.present_targets.iter().find(|t| t.number == table);
     if target.is_some_and(|t| t.route_point) {
-        return Ok(string("<>"));
+        return Ok((string("<>"), true));
     }
-    let missing = |own: String| -> Result<QValue, ExecError> {
+    let missing = |own: String| -> Result<(QValue, bool), ExecError> {
+        if form == Inline::Field {
+            return Ok((QValue::Null, false));
+        }
         cx.mem.grow(FIXED_PRESENT)?;
         let presented = presenter.host_presentation_of_missing(&missing_input(v, target));
         cx.mem.shrink(FIXED_PRESENT);
-        Ok(string_or(presented?, own))
+        Ok((string_or(presented?, own), false))
     };
     if *id == [0; 16] {
         return missing(String::new());
@@ -273,6 +344,18 @@ fn inline_reference(
     let Some(row) = cx.src.get_by_id_fields(target.storage, v, &wanted)? else {
         return missing(not_found(presenter.lang(), table, id));
     };
+    if !target.restrictions.is_empty() && !presenter.leaves(target, v, cx.src)? {
+        if !target.restrictions.iter().all(|r| r.allowed) {
+            return Err(super::security::denied());
+        }
+        if form == Inline::Beside {
+            return Err(ExecError::Later {
+                what: "Q7b-HiddenPresentation",
+                stage: "Q7b",
+            });
+        }
+        return missing(not_found(presenter.lang(), table, id));
+    }
     let fields: Vec<(query_ir::schema::StdRole, QValue)> = target
         .fields
         .iter()
@@ -292,7 +375,7 @@ fn inline_reference(
     };
     let presented = presenter.host_presentation(&input);
     cx.mem.shrink(temp);
-    Ok(QValue::String(presented?))
+    Ok((QValue::String(presented?), true))
 }
 
 const FIXED_PRESENT: u64 = 256;
@@ -391,14 +474,49 @@ pub(crate) fn forms(compiled: &query_ir::CompiledStmt, stmt: &StmtL) -> Vec<Form
     stmt.present.iter().map(|c| form(*c)).collect()
 }
 
-pub(crate) fn check_denied(stmt: &StmtL, forms: &[Form]) -> Result<(), ExecError> {
-    if columns(stmt, forms).all(|(_, form)| form == Form::Function) {
+pub(crate) fn check_denied(
+    compiled: &query_ir::CompiledStmt,
+    stmt: &StmtL,
+    forms: &[Form],
+) -> Result<(), ExecError> {
+    use query_ir::tir::{StmtKind, TKind};
+    let mut fields = (columns(stmt, forms))
+        .filter(|(_, form)| *form != Form::Function)
+        .peekable();
+    if fields.peek().is_none() {
         return Ok(());
     }
-    let denied = (stmt.present_targets.iter())
-        .flat_map(|t| &t.restrictions)
-        .find_map(|r| r.denied_error());
-    denied.map_or(Ok(()), Err)
+    let denied_of = |t: &PresentTarget| t.restrictions.iter().find_map(|r| r.denied_error());
+    let Some(denied) = stmt.present_targets.iter().find_map(denied_of) else {
+        return Ok(());
+    };
+    let restrictions = stmt.present_targets.iter().flat_map(|t| &t.restrictions);
+    let StmtKind::Query(query) = &compiled.typed.kind else {
+        return Err(denied);
+    };
+    if !restrictions.into_iter().all(|r| r.allowed) {
+        return Err(denied);
+    }
+    let readable = |(table, _): &(query_ir::QTableId, query_ir::QFieldId)| {
+        (stmt.present_targets.iter())
+            .find(|t| t.table == Some(*table))
+            .is_none_or(|t| denied_of(t).is_none())
+    };
+    let some_readable = fields.all(|(column, _)| {
+        query.parts.iter().all(|part| {
+            match (part.items.get(usize::from(column))).map(|item| &item.expr.kind) {
+                Some(TKind::Field { derefs, .. } | TKind::Cast { derefs, .. }) => {
+                    (derefs.last()).is_none_or(|d| d.targets.iter().any(readable))
+                }
+                Some(TKind::Func { .. }) => true,
+                _ => false,
+            }
+        })
+    });
+    match some_readable {
+        true => Ok(()),
+        false => Err(denied),
+    }
 }
 
 fn columns<'a>(stmt: &'a StmtL, forms: &'a [Form]) -> impl Iterator<Item = (u16, Form)> + 'a {
@@ -571,23 +689,9 @@ impl Hidden {
                     asked.push(v);
                 }
             }
-            let ctx = crate::access::quiet_host(host);
             for portion in asked.chunks(Self::PORTION) {
                 let refs: Vec<QValue> = portion.iter().map(|v| (*v).clone()).collect();
-                let mut left: Option<HashSet<[u8; 16]>> = None;
-                for restriction in &target.restrictions {
-                    let mut seen = HashSet::new();
-                    for predicate in &restriction.predicates {
-                        let found =
-                            crate::access::visible(restriction, predicate, &refs, src, host, &ctx)?;
-                        seen.extend(found);
-                    }
-                    left = Some(match left {
-                        Some(left) => &left & &seen,
-                        None => seen,
-                    });
-                }
-                for id in left.unwrap_or_default() {
+                for id in left_of(&target.restrictions, &refs, host, src)? {
                     out.refs.remove(&(target.number, id));
                 }
             }

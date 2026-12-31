@@ -252,6 +252,25 @@ impl Drop for TableRow {
         release(self.take_values());
     }
 }
+pub fn value_table_row_cells(ex: &mut Execution, v: &Value) -> CallResult<Option<Vec<Value>>> {
+    let Some(row) = v
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<TableRow>())
+    else {
+        return Ok(None);
+    };
+    if !row.record.member.get() {
+        return Ok(Some(Vec::new()));
+    }
+    let n = row.state.columns.len();
+    ex.reserve((n as u64).saturating_mul(std::mem::size_of::<Value>() as u64))?;
+    let mut cells = Vec::with_capacity(n);
+    for i in 0..n {
+        cells.push(row.index_get(ex, &Value::from(i as i64))?);
+    }
+    Ok(Some(cells))
+}
+
 impl HostObject for TableRow {
     fn property_names(&self, ex: &mut Execution, retained: u64) -> CallResult<Option<Vec<Str>>> {
         self.state.columns.property_names(ex, retained).map(Some)

@@ -103,10 +103,53 @@ pub(crate) fn denied_table(full_name: &str) -> ExecError {
     })
 }
 
+#[derive(Default)]
+struct DeniedReads {
+    presents: bool,
+    allowed: bool,
+    fields: Vec<Vec<usize>>,
+    members: std::collections::HashSet<SrcId>,
+}
+
+impl DeniedReads {
+    fn hides(
+        &self,
+        index: usize,
+        keys: &[Occurrence],
+        accesses: &[(SourceTable, FieldSet)],
+        ctx: &BindCtx<'_>,
+    ) -> Result<bool, ExecError> {
+        let function = match keys.get(index) {
+            Some(Occurrence::Direct(src)) if self.members.contains(src) => return Ok(true),
+            Some(Occurrence::Presentation(..)) if self.presents => true,
+            Some(Occurrence::Presentation(..) | Occurrence::Target(..)) => false,
+            _ => return Ok(false),
+        };
+        let mut hidden = function;
+        for uses in self.fields.iter().filter(|uses| uses.contains(&index)) {
+            hidden = false;
+            if self.allowed {
+                let others = uses.iter().filter(|i| **i != index);
+                for (table, fields) in others.filter_map(|i| accesses.get(*i)) {
+                    let other = ctx.security.access.read_policy(table, fields);
+                    if !matches!(other.map_err(ExecError::Host)?, Access::Deny) {
+                        hidden = true;
+                        break;
+                    }
+                }
+            }
+            if !hidden {
+                break;
+            }
+        }
+        Ok(hidden)
+    }
+}
+
 fn check(
     accesses: &[(SourceTable, FieldSet)],
     ctx: &BindCtx<'_>,
-    (keys, presents_denied): (&[Occurrence], bool),
+    (keys, denied): (&[Occurrence], &DeniedReads),
     temp_scan_seen: bool,
     mut proof: Option<&mut provenance::Proof>,
     aliases: &std::collections::HashMap<SrcId, SrcId>,
@@ -120,10 +163,7 @@ fn check(
             .access
             .read_policy(table, fields)
             .map_err(ExecError::Host)?;
-        if presents_denied
-            && matches!(decision, Access::Deny)
-            && matches!(keys.get(index), Some(Occurrence::Presentation(..)))
-        {
+        if matches!(decision, Access::Deny) && denied.hides(index, keys, accesses, ctx)? {
             decision = Access::Restricted(Vec::new());
         }
         match &decision {
@@ -569,7 +609,7 @@ struct Collector<'a, 'p> {
     uses: Vec<Use>,
     index: std::collections::HashMap<Occurrence, usize>,
     opaque: u64,
-    presents_denied: bool,
+    denied: DeniedReads,
     aliases: std::collections::HashMap<SrcId, SrcId>,
     balance_with_ext_arg: std::collections::HashSet<SrcId>,
     record_bounds: Vec<(SrcId, QTableId)>,
@@ -598,7 +638,7 @@ impl<'a, 'p> Collector<'a, 'p> {
             turnovers_roles_seen: Default::default(),
             accounting_params: Vec::new(),
             temp_scan_seen: false,
-            presents_denied: false,
+            denied: DeniedReads::default(),
             proof: None,
             temp_origins: None,
         }
@@ -1078,6 +1118,7 @@ impl<'a, 'p> Collector<'a, 'p> {
 
     fn derefs(&mut self, mut path: Path, steps: &[crate::tir::Deref]) -> Result<(), ExecError> {
         for step in steps {
+            let mut uses = Vec::new();
             for &(table, field) in &step.targets {
                 if self
                     .schema
@@ -1086,8 +1127,11 @@ impl<'a, 'p> Collector<'a, 'p> {
                 {
                     continue;
                 }
-                self.field(Occurrence::Target(path.clone(), table), table, field)?;
+                let key = Occurrence::Target(path.clone(), table);
+                self.field(key.clone(), table, field)?;
+                uses.extend(self.index.get(&key));
             }
+            self.denied.fields.push(uses);
             path.steps.push(step.targets.clone());
         }
         Ok(())
@@ -1156,7 +1200,8 @@ impl<'a, 'p> Collector<'a, 'p> {
         ty: &crate::QType,
         unconstrained: bool,
         storage: &crate::StorageBinding,
-    ) -> Result<(), ExecError> {
+    ) -> Result<Vec<usize>, ExecError> {
+        let mut uses = Vec::new();
         for (_, atom) in storage.ref_atoms() {
             if !unconstrained && !ty.refs.contains(&atom) {
                 continue;
@@ -1166,7 +1211,7 @@ impl<'a, 'p> Collector<'a, 'p> {
                 continue;
             }
             let key = Occurrence::Presentation(path.clone(), info.table);
-            self.register(key.clone(), info.table, false)?;
+            uses.extend(self.register(key.clone(), info.table, false)?);
             for &role in crate::lower::presentation_roles(info.kind) {
                 let field = self
                     .schema
@@ -1182,7 +1227,7 @@ impl<'a, 'p> Collector<'a, 'p> {
                 }
             }
         }
-        Ok(())
+        Ok(uses)
     }
 
     fn ir_present(
@@ -1203,14 +1248,17 @@ impl<'a, 'p> Collector<'a, 'p> {
                 )?;
             }
         }
-        for e in crate::lower::inline_presentation_exprs(stmt) {
+        for (e, field) in crate::lower::inline_presentation_exprs(stmt) {
             let path = self.ir_path(e);
-            self.present(
+            let uses = self.present(
                 path,
                 &e.ty,
                 crate::lower::unconstrained_presentation(stmt, e),
                 storage,
             )?;
+            if field {
+                self.denied.fields.push(uses);
+            }
         }
         Ok(())
     }
@@ -1353,7 +1401,7 @@ impl<'a, 'p> Collector<'a, 'p> {
             ctx,
             (
                 &keys.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
-                self.presents_denied,
+                &self.denied,
             ),
             self.temp_scan_seen,
             self.proof,
@@ -1594,9 +1642,7 @@ fn turnovers_ir_guards(
         "Q6b-TurnoversStar" => 0,
         "Q6b-TurnoversPeriodFields" => 1,
         "Q6b-TurnoversDimensions" => 2,
-        "Q6b-TurnoversNonBalancedResource"
-        | "Q6b-TurnoversNonBalancedExtDimensionFlag"
-        | "Q6b-TurnoversNonBalancedFlagBinding" => 3,
+        "Q6b-TurnoversNonBalancedResource" | "Q6b-TurnoversNonBalancedFlagBinding" => 3,
         "Q6b-TurnoversColumns" => 4,
         "Q6b-TurnoversNoResource" => 5,
         _ => 6,
@@ -1651,7 +1697,9 @@ fn discover(
     let mut collector = query_syntax::with_deep_stack(stmt.max_depth, || {
         let mut c = Collector::with_phase(schema, phase);
         c.temp_origins = temps;
-        c.presents_denied = !crate::lower::has_inline_present(stmt);
+        c.denied.presents = !crate::lower::inline_present_makes_rows(stmt);
+        c.denied.allowed = stmt.allowed;
+        c.denied.members = stmt.criterion_members.iter().copied().collect();
         if stmt.totals.is_some() || !stmt.nested.is_empty() {
             proof.disable();
         }

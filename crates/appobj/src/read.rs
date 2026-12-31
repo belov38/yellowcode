@@ -105,6 +105,16 @@ pub(crate) fn read_written(
     app: &Application,
     r: RefValue,
 ) -> CallResult<ReadRow> {
+    let md = app.model().obj(r.obj).md;
+    if !r.is_empty()
+        && crate::rights::data_read_conditions(ex, app, md)?.0 == crate::rights::DataRead::Denied
+    {
+        return Err(HostError::not_implemented(
+            "P6",
+            "чтение записанного объекта без права Чтение",
+        )
+        .into());
+    }
     admit_read(ex, app, r)?;
     load_row(ex, app, r, 0, false)
 }
@@ -116,11 +126,7 @@ fn admit_read(ex: &mut Execution, app: &Application, r: RefValue) -> CallResult<
     let md = app.model().obj(r.obj).md;
     let (read, conditions) = crate::rights::data_read_conditions(ex, app, md)?;
     if read == crate::rights::DataRead::Denied {
-        return Err(HostError::not_implemented(
-            "P6",
-            "чтение ссылки без права Чтение в сеансе с пользователями",
-        )
-        .into());
+        return Err(crate::rights::access_violation().into());
     }
     if let Some(c) = call_ctx(ex) {
         c.txn.check().map_err(|e| e.host())?;

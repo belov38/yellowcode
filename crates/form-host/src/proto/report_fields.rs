@@ -1843,7 +1843,7 @@ fn push_unique_ref(out: &mut Vec<String>, r: String) {
     }
 }
 
-fn collect_ref_names(cfg: &Configuration, ty: &TypeDescription, out: &mut Vec<String>) {
+pub(super) fn collect_ref_names(cfg: &Configuration, ty: &TypeDescription, out: &mut Vec<String>) {
     for t in &ty.types {
         let s = t.name.to_string();
         let Some(local) = s.strip_prefix("cfg:") else {
